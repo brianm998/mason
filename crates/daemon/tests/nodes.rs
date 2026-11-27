@@ -1237,7 +1237,14 @@ fn a_finished_node_run_is_taken_again_not_run_again() {
     let nid = mason_daemon::node_exec::recorded_node(&p.a, &log, "run-replayed");
     assert!(nid.is_some());
     let first = done(mason_daemon::node_exec::execute(
-        &p.a, None, &s, &p.sa.repo, &base, &log, &|| None, &mut |_, _| {},
+        &p.a,
+        None,
+        &s,
+        &p.sa.repo,
+        &base,
+        &log,
+        &|| None,
+        &mut |_, _| {},
     ));
     assert_eq!(first.output, "once\n");
     assert!(mason_daemon::node_exec::result_path(&log, "run-replayed").exists());
@@ -1248,7 +1255,14 @@ fn a_finished_node_run_is_taken_again_not_run_again() {
         nid
     );
     let again = done(mason_daemon::node_exec::execute(
-        &p.a, None, &s, &p.sa.repo, &base, &log, &|| None, &mut |_, _| {},
+        &p.a,
+        None,
+        &s,
+        &p.sa.repo,
+        &base,
+        &log,
+        &|| None,
+        &mut |_, _| {},
     ));
     assert_eq!((again.code, again.output.as_str()), (0, "once\n"));
     assert_eq!(job_dirs_on_b(&p), 0);
