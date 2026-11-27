@@ -740,6 +740,10 @@ message Banner {
   // numbers. `text` is one short line (no newline, about 80 characters at most); a client
   // shows a "?" button that opens a dialog with the summary and this. May be empty. Additive.
   string detail = 7;
+  // Where "open it to look" leads (#1259): a `mason://` address of the page that holds the
+  // detail (for example `mason://landing`). A client shows an Open button that follows it.
+  // May be empty. Additive.
+  string target = 8;
 }
 
 message HeaderView {

@@ -1200,3 +1200,78 @@ fn a_label_added_after_the_cancel_files_the_issue_again_but_a_label_it_had_does_
         "{w:?}"
     );
 }
+
+const TRACKER_TOML: &str =
+    "[tracker]\nkind = \"github\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T1259_UNSET\"\n";
+
+fn stop_the_poll(d: &Arc<Daemon>, pid: ProjectId) {
+    let fake = Fake::default();
+    fake.script
+        .lock()
+        .unwrap()
+        .push(Err(ApiError::new(ErrorKind::Auth, "token is not set")));
+    poll_once(d, pid, &fake, &cfg()).unwrap_err();
+    assert!(d.tracker_stopped(pid).is_some());
+}
+
+#[test]
+fn a_stopped_tracker_is_one_action_banner_naming_the_project_and_file_until_it_clears() {
+    use mason_daemon::views::Ctx;
+    let (s, d, pid) = world_with(TRACKER_TOML);
+    stop_the_poll(&d, pid);
+    mason_daemon::attention::sync_alerts(&d);
+    let banners = |d: &Arc<Daemon>| {
+        Ctx::new(d, &d.world().unwrap())
+            .header("")
+            .banners
+            .into_iter()
+            .filter(|b| b.kind == "tracker")
+            .collect::<Vec<_>>()
+    };
+    let got = banners(&d);
+    assert_eq!(got.len(), 1, "one banner, not one per place: {got:?}");
+    let b = &got[0];
+    assert_eq!(b.level, "action");
+    assert!(
+        b.text.starts_with("scratch: the tracker poll stopped"),
+        "{}",
+        b.text
+    );
+    assert!(b.detail.contains("token is not set"), "{}", b.detail);
+    let file = s.config_dir.join("projects").join("scratch.toml");
+    assert!(
+        b.detail.contains(&file.display().to_string()),
+        "{}",
+        b.detail
+    );
+    assert_eq!(b.target, "mason://landing");
+    // Acknowledged, it is still open and still shown.
+    let a = d.store.alerts(true).unwrap();
+    let a = a.iter().find(|a| a.kind == "tracker").unwrap();
+    d.store.ack_alert(&a.key, 1).unwrap();
+    assert_eq!(banners(&d).len(), 1);
+    // Cleared: the banner is gone with the alert.
+    d.landing().clear(pid, "tracker");
+    mason_daemon::attention::sync_alerts(&d);
+    assert!(banners(&d).is_empty());
+}
+
+#[test]
+fn reloading_a_changed_tracker_polls_a_stopped_poller_again_and_an_unrelated_edit_does_not() {
+    let (s, d, pid) = world_with(TRACKER_TOML);
+    stop_the_poll(&d, pid);
+    // An edit to something else leaves the stopped poll stopped.
+    s.write_project("scratch", "echo hi", TRACKER_TOML);
+    let changed = d.reload_registration("scratch").unwrap();
+    assert!(!changed.iter().any(|k| k == "tracker"), "{changed:?}");
+    assert!(d.tracker_stopped(pid).is_some());
+    // A new token reference is one more try at once.
+    s.write_project(
+        "scratch",
+        "echo hi",
+        &TRACKER_TOML.replace("MASON_T1259_UNSET", "MASON_T1259_SET"),
+    );
+    let changed = d.reload_registration("scratch").unwrap();
+    assert!(changed.iter().any(|k| k == "tracker"), "{changed:?}");
+    assert!(d.tracker_stopped(pid).is_none());
+}

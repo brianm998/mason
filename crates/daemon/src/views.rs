@@ -690,6 +690,62 @@ impl<'a> Ctx<'a> {
         project.is_empty() || self.project_name(t) == project
     }
 
+    /// One banner for each open alert that shows nowhere else (#1259): the alert table's live
+    /// rows whose place is `Header`. The text is the alert's own, in full (`one_line` keeps the
+    /// rest in `detail`); it is gone with the alert, acknowledged or not.
+    fn alert_banners(&self, project: &str) -> Vec<Banner> {
+        use mason_core::notify::{place_of, Place};
+        let rows = crate::notify::live_alerts(self.d, true).unwrap_or_default();
+        let mut out = vec![];
+        for a in rows {
+            if place_of(&a.key, &a.kind) != Place::Header {
+                continue;
+            }
+            // A project's own alert (`landing:<project id>:<what>`) belongs to that project.
+            let pid = a
+                .key
+                .strip_prefix("landing:")
+                .and_then(|r| r.split(':').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(mason_core::ProjectId);
+            let pname = pid.and_then(|p| self.d.project(p)).map(|p| p.id.clone());
+            if let Some(n) = &pname {
+                if !project.is_empty() && n != project {
+                    continue;
+                }
+            }
+            let mut b = Banner {
+                kind: a.kind.clone(),
+                text: a.text.clone(),
+                target: if pid.is_some() {
+                    "mason://landing".into()
+                } else {
+                    "mason://health".into()
+                },
+                ..Default::default()
+            };
+            if a.kind == "tracker" && a.text.contains(crate::tracker::STOPPED) {
+                // Stopped for good until the registration changes: the owner edits the file.
+                let name = pname.unwrap_or_default();
+                let file = self
+                    .d
+                    .cfg
+                    .config_dir
+                    .join("projects")
+                    .join(format!("{name}.toml"));
+                b.level = "action".into();
+                b.detail = format!(
+                    "{}. Edit {} and run `mason project reload --project {name}`; \
+                     the poll tries again at once.",
+                    a.text.trim_end_matches('.'),
+                    file.display()
+                );
+            }
+            out.push(b);
+        }
+        out
+    }
+
     // ---- the views ----
 
     pub fn header(&self, project: &str) -> HeaderView {
@@ -805,6 +861,7 @@ impl<'a> Ctx<'a> {
                 ..Default::default()
             });
         }
+        banners.extend(self.alert_banners(project));
         if let Some((session, text)) = crate::health::banner(self.d, &self.owner_sessions) {
             banners.push(Banner {
                 kind: "health".into(),

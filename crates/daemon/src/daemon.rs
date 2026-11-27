@@ -605,11 +605,22 @@ impl Daemon {
             if let Some(t) = &new.services.tracker {
                 self.tracker.set_interval(pid, t.interval_s);
             }
+            let tracker_gone = new.services.tracker.is_none();
             let leaked: &'static ProjectCfg = Box::leak(Box::new(new));
             self.registry
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(pid, leaked);
+            // A stopped poll keeps its permanent error until it is asked again; a changed
+            // tracker (the token, the repository) is a reason to ask at once (#1259).
+            if changed.iter().any(|k| k == "tracker") {
+                self.tracker.refresh(pid);
+                // A tracker taken out of the file is never polled again, so nothing would
+                // clear what its stopped poll raised.
+                if tracker_gone {
+                    self.landing().clear(pid, "tracker");
+                }
+            }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
         }
         Ok(changed)
