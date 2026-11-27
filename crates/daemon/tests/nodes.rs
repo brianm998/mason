@@ -1224,6 +1224,37 @@ fn a_restarted_coordinator_picks_up_the_job_its_record_names() {
     assert_eq!(job_dirs_on_b(&p), 0);
 }
 
+/// A finished node run keeps its result on disk, so a replay of the same call after a takeover
+/// takes it and starts nothing; an in-flight record names the node before any placement (#1244).
+#[test]
+fn a_finished_node_run_is_taken_again_not_run_again() {
+    let p = working_pair(2);
+    let s = spec("run-replayed", None, "echo once");
+    let base = remote::base_ref_of(&p.a, "scratch").unwrap();
+    let log = p.sa.root.path().join("logs");
+    // A job sent and not yet finished: its record names the node.
+    mason_daemon::node_exec::start(&p.a, None, &s, &p.sa.repo, &base, &log).unwrap();
+    let nid = mason_daemon::node_exec::recorded_node(&p.a, &log, "run-replayed");
+    assert!(nid.is_some());
+    let first = done(mason_daemon::node_exec::execute(
+        &p.a, None, &s, &p.sa.repo, &base, &log, &|| None, &mut |_, _| {},
+    ));
+    assert_eq!(first.output, "once\n");
+    assert!(mason_daemon::node_exec::result_path(&log, "run-replayed").exists());
+    assert_eq!(job_dirs_on_b(&p), 0);
+    // The replay: the node has forgotten the job, yet nothing is sent and the result is the same.
+    assert_eq!(
+        mason_daemon::node_exec::recorded_node(&p.a, &log, "run-replayed"),
+        nid
+    );
+    let again = done(mason_daemon::node_exec::execute(
+        &p.a, None, &s, &p.sa.repo, &base, &log, &|| None, &mut |_, _| {},
+    ));
+    assert_eq!((again.code, again.output.as_str()), (0, "once\n"));
+    assert_eq!(job_dirs_on_b(&p), 0);
+    assert_eq!(p.b.node.jobs.list().len(), 0);
+}
+
 /// A node that restarts still has a finished job on disk, and gives the result from it.
 #[test]
 fn a_finished_job_survives_a_restart_of_the_node() {

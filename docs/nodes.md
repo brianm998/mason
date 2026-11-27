@@ -636,7 +636,14 @@ node the ref only moves forward. Both commands need a node on this runtime (`mas
 - **The node is too hot or busy with your own work.** It takes no new job; a job already running
   continues, since there is no pre-emption.
 - **The iMac restarts mid-run.** It finds the record of the run it sent and asks the Studio for that
-  job; nothing is sent again.
+  job; nothing is sent again. A develop check whose record is on disk is attached to that node
+  before any placement is asked, whatever room the node reports. Every 30 s the iMac also asks the
+  node after each recorded check job that no call is following yet, so the lease does not run out
+  while earlier checks of the replayed call run; a job whose task run is over is cancelled on the
+  node. A finished run keeps its result on disk (`<id>.noderesult`) before the node is told to
+  forget the job, so a replay of the same call takes it and starts nothing. A node that no longer
+  has the job, or is lost, sends the check elsewhere. A test step or landing batch is attached
+  by the same record, but the periodic asking covers develop checks only.
 
 ## Troubleshooting
 

@@ -17,7 +17,7 @@ use crate::remote::{Fail, Finished, Outcome, RunSpec, StopWhy};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// How long past a run's limit the coordinator waits for the node's own enforcement of it.
@@ -66,6 +66,134 @@ fn save(path: &Path, r: &Record) {
     if std::fs::write(&tmp, r.to_json().to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
+}
+
+/// Where the result of a finished node run is kept until its id is used again.
+pub fn result_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.noderesult"))
+}
+
+fn save_result(dir: &Path, id: &str, nid: &str, f: &Finished) {
+    let v = json!({
+        "nid": nid, "code": f.code, "signal": f.signal, "timed_out": f.timed_out,
+        "ran_ms": f.ran_ms, "phase": f.phase, "ran_on": f.ran_on,
+    });
+    let p = result_path(dir, id);
+    let tmp = p.with_extension("noderesult.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, p);
+    }
+}
+
+/// The kept result of a finished run (and the node it ran on), with its output read from the log.
+fn load_result(dir: &Path, id: &str) -> Option<(String, Finished)> {
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(result_path(dir, id)).ok()?).ok()?;
+    Some((
+        v["nid"].as_str()?.to_string(),
+        Finished {
+            code: v["code"].as_i64()? as i32,
+            signal: v["signal"].as_i64().unwrap_or(0) as i32,
+            output: crate::jobs::read_lossy(&dir.join(format!("{id}.log"))).unwrap_or_default(),
+            timed_out: v["timed_out"].as_bool().unwrap_or(false),
+            stop: None,
+            ran_ms: v["ran_ms"].as_u64(),
+            phase: v["phase"].as_str().map(str::to_string),
+            ran_on: v["ran_on"].as_str().unwrap_or_default().to_string(),
+            parts: vec![],
+            missing: vec![],
+        },
+    ))
+}
+
+/// Records being followed by [`follow`] in this process.
+fn following() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+struct Following(PathBuf);
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        following()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// After a restart: ask the node after every develop check's job that no call is following, so
+/// its lease is renewed while the replayed call is still on earlier checks. A job whose task run
+/// is over (nobody can collect it) is cancelled on the node and its record removed. Called often
+/// (well inside the lease); one pass at a time, off the caller's thread.
+pub fn keep_alive(d: &Arc<Daemon>) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let d = d.clone();
+    std::thread::spawn(move || {
+        keep_alive_pass(&d);
+        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+fn keep_alive_pass(d: &Arc<Daemon>) {
+    let Ok(w) = d.world() else { return };
+    let Ok(tasks) = std::fs::read_dir(d.cfg.data_dir.join("t")) else {
+        return;
+    };
+    for t in tasks.flatten() {
+        let Ok(files) = std::fs::read_dir(t.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let path = f.path();
+            let Some(id) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".node"))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some((task, run)) = crate::hostedcheck::check_owner(&id) else {
+                continue;
+            };
+            if following()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&path)
+            {
+                continue;
+            }
+            let Some(rec) = load(&path) else { continue };
+            let Some((_, client, _)) = d.nodes.client_for(d, &rec.nid) else {
+                continue;
+            };
+            let over = w.open_run(mason_core::TaskId(task)) != Some(mason_core::StepRunId(run));
+            if over {
+                let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
+                let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+                let _ = std::fs::remove_file(&path);
+                tracing::info!(run = %id, "cancelled a node job whose run is over: nobody can collect it");
+            } else {
+                // The answer is not used: asking is what renews the lease.
+                let _ = block_on(client.request("GET", &format!("/node/jobs/{id}"), None));
+            }
+        }
+    }
+}
+
+/// The node a replayed call attaches to before any placement is asked: the one a finished run's
+/// result names, or the one an in-flight record names while that node is still paired.
+pub fn recorded_node(d: &Arc<Daemon>, dir: &Path, id: &str) -> Option<String> {
+    if let Some((nid, _)) = load_result(dir, id) {
+        return Some(nid);
+    }
+    let r = load(&record_path(dir, id))?;
+    d.nodes.client_for(d, &r.nid).map(|_| r.nid)
 }
 
 /// The text a finished run carries: "ran on node studio (arm64), 3 min".
@@ -636,6 +764,9 @@ fn attempt(
     stop: &dyn Fn() -> Option<StopWhy>,
     live: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Outcome, Fail> {
+    if let Some((_, f)) = load_result(dir, &spec.id) {
+        return Ok(Outcome::Done(f));
+    }
     let rec = match load(&record_path(dir, &spec.id)) {
         // The node it names is paired still: ask it for the job it has, taking no new snapshot.
         Some(r) if d.nodes.client_for(d, &r.nid).is_some() => r,
@@ -677,6 +808,11 @@ pub fn follow(
     live: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Outcome, Fail> {
     let rec_path = record_path(dir, &spec.id);
+    following()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(rec_path.clone());
+    let _following = Following(rec_path.clone());
     let log = dir.join(format!("{}.log", spec.id));
     let poll = poll_interval();
     let cfg = d.nodes.cfg(&d.cfg.config_dir);
@@ -895,6 +1031,9 @@ pub fn follow(
         dir.join(format!("{}.where", spec.id)),
         format!("{}\n", finished.ran_on),
     );
+    // Kept on disk before the node is told it may forget the job: a replay of the call after a
+    // takeover (the agent has no answer yet) takes this instead of running the check again.
+    save_result(dir, &spec.id, &rec.nid, &finished);
     let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
     let _ = std::fs::remove_file(&rec_path);
     Ok(Outcome::Done(finished))

@@ -470,7 +470,7 @@ pub fn run_with(
             match read_kv(&rec) {
                 Err(_) => {
                     // A free number: this run is new.
-                    for ext in ["log", "exit", "remote"] {
+                    for ext in ["log", "exit", "remote", "noderesult"] {
                         let _ = std::fs::remove_file(spec.log_dir.join(format!("{id}.{ext}")));
                     }
                     let _ = write_kv(&rec, &[("key", key.clone()), ("delivered", "0".into())]);
@@ -989,7 +989,12 @@ fn node_check(
     use crate::remote as rm;
     let nid = match spill {
         Some(n) => n,
-        None => node_for(d, spec)?.0,
+        // A job already sent (or finished) for this id is attached to whatever room the node
+        // reports now: a fresh placement could name no node while the job's own slot is taken.
+        None => match crate::node_exec::recorded_node(d, &spec.log_dir, id) {
+            Some(n) => n,
+            None => node_for(d, spec)?.0,
+        },
     };
     let project = rm::project_of(d, &spec.cwd)?;
     let base_ref = rm::base_ref_of(d, &project)?;
