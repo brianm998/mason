@@ -423,7 +423,9 @@ struct BannersView: View {
         case .push: if let b { model.chooseSSHKey(project: MonitorModel.pushAuthProject(b)) }
         case .health: if let b { model.openOwnerSession(b.session) }
         default:
-            if row.clientID == "daemon-update" {
+            if row.kind == .banner, let b, !b.target.isEmpty, let url = URL(string: b.target) {
+                model.open(url: url)
+            } else if row.clientID == "daemon-update" {
                 if model.downloadURL.isEmpty { model.pressUpdateDaemon() } else { model.openDownloadPage() }
             } else if row.clientID == "monitor-update" {
                 if model.canCancelMonitorUpdate { model.cancelMonitorUpdate() } else { model.updateMonitor() }
