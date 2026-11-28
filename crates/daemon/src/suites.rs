@@ -4724,6 +4724,43 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         return c.conclude(Outcome::Red, "a gate failed".into(), Some(feedback));
     }
 
+    // The CI jobs the landing batch sent this task back for (decision 1329): the suites above
+    // do not include them, so run them on GitHub now. Red sends the task back to develop;
+    // green is their proof, and they are owed no more.
+    let owed = crate::batch_jobs::owed(&c.task_dir());
+    if !owed.is_empty() {
+        // Nothing local is used while GitHub runs: give the step's slots back.
+        drop(c.lease.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let say = |t: &str| {
+            d.progress_message(c.run, t);
+        };
+        match crate::batch_jobs::prove(d, &c.project, &c.wt, c.task, &owed, &say) {
+            crate::batch_jobs::Proof::Green(note) => {
+                crate::batch_jobs::record(&c.task_dir(), &[]);
+                notes.push(note);
+            }
+            crate::batch_jobs::Proof::Red(note) => {
+                let reason = format!("CI job red: {}", owed.join(", "));
+                let _ = d
+                    .store
+                    .set_closing(c.task.0, Closing::Unverified.name(), &note, now_ms());
+                let feedback = format!(
+                    "The landing batch sent you back because {} was red in its CI. Run on your \
+                     branch alone, it is still red.\n{note}\nYour `run_check` can run the job by \
+                     name to prove a fix before you submit.",
+                    owed.join(", ")
+                );
+                return c.conclude(Outcome::Red, reason, Some(feedback));
+            }
+            crate::batch_jobs::Proof::Unknown(why) => {
+                return c.fail(format!(
+                    "the CI jobs {} gave no answer: {why}",
+                    owed.join(", ")
+                ));
+            }
+        }
+    }
+
     let (verdict, note) = closing(&outcomes);
     let note = if details.is_empty() {
         note

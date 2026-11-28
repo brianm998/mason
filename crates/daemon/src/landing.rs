@@ -1360,6 +1360,7 @@ fn run_batch(
                     batch_id: Default::default(),
                     ci,
                     real_ci_red: std::sync::atomic::AtomicBool::new(false),
+                    ci_red_jobs: Default::default(),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
                     floor_red: std::sync::atomic::AtomicBool::new(false),
                     reused: std::sync::atomic::AtomicUsize::new(0),
@@ -1511,6 +1512,9 @@ struct Runner {
     /// Set by the last CI or PR verdict when a red job was judged a real failure (the
     /// judge is on): the red ladder then sends the batch back without a rerun.
     real_ci_red: std::sync::atomic::AtomicBool,
+    /// The jobs the last CI or PR verdict named as failed: what a send-back for them leaves for
+    /// the task's next test step to run (decision 1329).
+    ci_red_jobs: Mutex<Vec<String>>,
     /// The batch being verified had every task's testing skipped: `verify` runs the suites' fast
     /// unit tier after the build floor (s509).
     fast_tier: std::sync::atomic::AtomicBool,
@@ -3386,6 +3390,10 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
+        self.ci_red_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         // Force lands past verification, CI included.
         if self.kind == "force" || self.forced() {
             return green();
@@ -3482,6 +3490,7 @@ impl Runner {
             }
             Ok((false, notes, failed)) => {
                 r.green = false;
+                *self.ci_red_jobs.lock().unwrap_or_else(|e| e.into_inner()) = failed.clone();
                 r.failed.extend(failed);
                 r.notes.extend(notes);
             }
@@ -5525,7 +5534,9 @@ impl Runner {
         batch_id: u64,
         vr: &crate::suites::OverRun,
     ) {
+        let jobs = self.ci_jobs_of(vr);
         for id in blamed {
+            self.leave_jobs(*id, &jobs);
             parked.push(Parked {
                 task: *id,
                 reason: format!(
@@ -5542,6 +5553,30 @@ impl Runner {
             });
         }
         active.retain(|t| !blamed.contains(&t.id));
+    }
+
+    /// The CI jobs `vr`'s red is made of, when it is the CI's red alone (not a suite's, which a
+    /// task's own test step runs); none otherwise.
+    fn ci_jobs_of(&self, vr: &crate::suites::OverRun) -> Vec<String> {
+        let jobs = self
+            .ci_red_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let same = !jobs.is_empty()
+            && vr.failed.len() == jobs.iter().collect::<BTreeSet<_>>().len()
+            && jobs.iter().all(|j| vr.failed.contains(j));
+        if same {
+            jobs
+        } else {
+            vec![]
+        }
+    }
+
+    /// Leave the CI jobs a task was sent back for, for its next test step (decision 1329);
+    /// with none, forget the ones an earlier send-back left.
+    fn leave_jobs(&self, task: u64, jobs: &[String]) {
+        crate::batch_jobs::record(&self.d.task_dir(TaskId(task)), jobs);
     }
 
     /// Where the lint pointed, for a parked task's reason, when every failed suite is in the
@@ -5888,7 +5923,9 @@ impl Runner {
                     ),
                 )
             };
+            let jobs = self.ci_jobs_of(vr);
             for t in g.iter().filter(|t| !self.left(**t)) {
+                self.leave_jobs(*t, &jobs);
                 parked.push(Parked {
                     task: *t,
                     reason: reason.clone(),

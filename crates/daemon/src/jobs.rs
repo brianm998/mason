@@ -3153,7 +3153,55 @@ impl TestChecks {
         }
     }
 
+    /// `run_check` named for a CI job the landing batch sent this task back for (decision
+    /// 1329): the project's CI runs on the task's commit, and the check passes when that job
+    /// does. `None` for any other name.
+    fn ci_job_check(&self, name: &str) -> Option<CheckRun> {
+        let d = &self.slots.d;
+        let owed = crate::batch_jobs::owed(&d.task_dir(TaskId(self.task)));
+        if !owed.iter().any(|j| j == name) {
+            return None;
+        }
+        let Some(p) = self
+            .base_fold
+            .as_ref()
+            .and_then(|(pid, _)| d.project(*pid).cloned())
+        else {
+            return Some(CheckRun::Done {
+                passed: false,
+                summary: "the project is not known here".into(),
+            });
+        };
+        self.edit_check(|c, _| c.github = true);
+        let proof = credit_remote_wait(&self.extra, CHECK_CREDIT_EVERY, || {
+            crate::batch_jobs::prove(
+                d,
+                &p,
+                &self.wt,
+                TaskId(self.task),
+                &[name.to_string()],
+                &|t| d.progress_message(StepRunId(self.run), t),
+            )
+        });
+        use crate::batch_jobs::Proof;
+        Some(match proof {
+            Proof::Green(summary) => CheckRun::Done {
+                passed: true,
+                summary,
+            },
+            Proof::Red(summary) | Proof::Unknown(summary) => CheckRun::Done {
+                passed: false,
+                summary,
+            },
+        })
+    }
+
     fn check_unskipped(&self, name: &str, scope: &CheckScope, light: bool) -> CheckRun {
+        if name != "tests" {
+            if let Some(r) = self.ci_job_check(name) {
+                return r;
+            }
+        }
         if name == "tests" {
             if let Some(dev) = &self.suites {
                 // Under a skip the agent's own narrowing is not used: the run is fixed.

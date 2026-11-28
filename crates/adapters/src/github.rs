@@ -1055,6 +1055,64 @@ impl BuildSystemAdapter for GitHub {
         self.finished(&runs).map(|s| (s, vec![]))
     }
 
+    /// The named jobs of the runs of this commit on this branch (decision 1329). Red as soon
+    /// as one has failed, green when all of them have passed or the runs are over, else
+    /// pending. Names are compared whole, as the failed-job names of a landing CI are.
+    fn job_verdict(
+        &self,
+        run: &str,
+        git_ref: &str,
+        jobs: &[String],
+    ) -> Result<JobVerdict, ApiError> {
+        let v = self.json(Request::get(
+            &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
+        ))?;
+        let runs: Vec<Value> = v["workflow_runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| git_ref.is_empty() || r["head_branch"].as_str() == Some(git_ref))
+            .cloned()
+            .collect();
+        if runs.is_empty() {
+            return Ok(JobVerdict::Pending);
+        }
+        let mut failed: Vec<String> = vec![];
+        let mut passed: std::collections::BTreeSet<String> = Default::default();
+        for r in &runs {
+            let Some(id) = r["id"].as_u64() else { continue };
+            let read = self.json(Request::get(&self.url(&format!(
+                "/actions/runs/{id}/jobs?filter=latest&per_page=100"
+            ))))?;
+            for j in read["jobs"].as_array().into_iter().flatten() {
+                let name = j["name"].as_str().unwrap_or("?");
+                if !jobs.iter().any(|n| n == name) {
+                    continue;
+                }
+                match j["conclusion"].as_str() {
+                    None => {}
+                    Some("success" | "neutral" | "skipped") => {
+                        passed.insert(name.to_string());
+                    }
+                    Some(_) => {
+                        if !failed.iter().any(|f| f == name) {
+                            failed.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return Ok(JobVerdict::Red(failed));
+        }
+        let over = runs.iter().all(|r| r["status"] == "completed");
+        Ok(if over || jobs.iter().all(|n| passed.contains(n)) {
+            JobVerdict::Green
+        } else {
+            JobVerdict::Pending
+        })
+    }
+
     /// The jobs by state for each run of the commit. Asked right after an unfinished
     /// `status_detail` of the same commit (the landing does, every poll), it uses what that
     /// read: the list of runs and the jobs of each unfinished one, so a poll costs one set of
