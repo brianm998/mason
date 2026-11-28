@@ -418,6 +418,8 @@ mod tests {
             priority_jump: false,
             hold_back_secs: 7200,
             park_extra: None,
+            max_in_flight: None,
+            stuck_after_h: 6,
             small_run_s: 180,
             reuse_green: false,
             reuse_full_hours: 24,
