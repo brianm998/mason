@@ -68,6 +68,9 @@ pub struct CiSpec {
     pub suites: Vec<String>,
     pub group_by: mason_core::ci_schedule::GroupBy,
     pub max_tickets: usize,
+    /// The most runners the dispatched full run's matrices use at once (`max-parallel`), sent to
+    /// the workflow as the `max_runners` input (#1280).
+    pub max_runners: u32,
 }
 
 impl Default for CiSpec {
@@ -85,6 +88,7 @@ impl Default for CiSpec {
             suites: vec![],
             group_by: Default::default(),
             max_tickets: 6,
+            max_runners: 6,
         }
     }
 }
@@ -232,6 +236,15 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         .filter(|n| *n >= 0)
                         .ok_or_else(|| format!("{at} `max_tickets` must be a whole number"))?
                         as usize;
+                }
+                "max_runners" => {
+                    ci_keys.push(k);
+                    ci.max_runners = v
+                        .as_integer()
+                        .filter(|n| (1..=256).contains(n))
+                        .ok_or_else(|| {
+                            format!("{at} `max_runners` must be a whole number from 1 to 256")
+                        })? as u32;
                 }
                 other => return Err(format!("{at} has an unknown key `{other}`")),
             }
@@ -662,6 +675,29 @@ every = "7d"
         ] {
             assert!(parse("web", &bad.parse().unwrap()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn max_runners_defaults_to_six_and_is_read() {
+        let doc: DocumentMut = "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\n[schedule.b]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nmax_runners = 3\n"
+            .parse()
+            .unwrap();
+        let s = parse("p", &doc).unwrap();
+        let get = |n: &str| {
+            s.iter()
+                .find(|x| x.name == n)
+                .unwrap()
+                .ci
+                .clone()
+                .unwrap()
+                .max_runners
+        };
+        assert_eq!((get("a"), get("b")), (6, 3));
+        let bad: DocumentMut =
+            "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nmax_runners = 0\n"
+                .parse()
+                .unwrap();
+        assert!(parse("p", &bad).is_err());
     }
 
     #[test]
