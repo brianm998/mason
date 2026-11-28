@@ -121,23 +121,14 @@ category = "landing"
 /// the commit holds `red.integration`.
 const CHECKS: &str = "#!/bin/sh\nif [ \"$1\" = integration ]; then [ -f red.integration ] && exit 1; exit 0; fi\necho \"1..4\"\necho \"ok 1 - a\"\necho \"ok 2 - b\"\necho \"ok 3 - c\"\necho \"ok 4 - d\"\n";
 
-/// A task whose develop step commits `file`, held until the test has written down the job the
-/// task was sent back for (the file `go` in the returned directory); then its test step runs.
-fn start(
-    file: &str,
-) -> (
-    Scratch,
-    std::sync::Arc<mason_daemon::Daemon>,
-    PathBuf,
-    tempfile::TempDir,
-) {
-    let gate = tempfile::tempdir().unwrap();
+/// A task whose develop step commits `file` (after a pause, so the test can write down the job
+/// the task was sent back for before its test step starts); then its test step runs.
+fn start(file: &str) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>, PathBuf) {
     let s = Scratch::new(
         "true",
         json!({"steps": {"develop": [
             {"sh": format!(
-                "until [ -f '{}/go' ]; do sleep 0.2; done; echo x > {file} && git add -A && git -c user.name=t -c user.email=t@t commit -qm change",
-                gate.path().display()
+                "sleep 3; echo x > {file} && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"
             )},
             {"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}
         ]}}),
@@ -157,10 +148,10 @@ fn start(
         "project setup",
     );
     let d = s.start_with(|c| c.env_retry = std::time::Duration::from_millis(200));
-    (s, d, log, gate)
+    (s, d, log)
 }
 
-fn file_it(d: &std::sync::Arc<mason_daemon::Daemon>, gate: &tempfile::TempDir) -> TaskId {
+fn file_it(d: &std::sync::Arc<mason_daemon::Daemon>) -> TaskId {
     let t = file_task_as(
         d,
         "Fix the job",
@@ -170,14 +161,13 @@ fn file_it(d: &std::sync::Arc<mason_daemon::Daemon>, gate: &tempfile::TempDir) -
         false,
     );
     batch_jobs::record(&d.task_dir(t), &jobs());
-    std::fs::write(gate.path().join("go"), "").unwrap();
     t
 }
 
 #[test]
 fn a_task_sent_back_for_a_ci_job_is_held_out_of_landing_while_the_job_is_red() {
-    let (_s, d, log, gate) = start("red.integration");
-    let t = file_it(&d, &gate);
+    let (_s, d, log) = start("red.integration");
+    let t = file_it(&d);
     wait_for("the CI to run for the test step", 300, || {
         triggers(&log) >= 1
     });
@@ -190,8 +180,8 @@ fn a_task_sent_back_for_a_ci_job_is_held_out_of_landing_while_the_job_is_red() {
 
 #[test]
 fn a_green_job_is_proved_once_and_the_task_lands() {
-    let (_s, d, log, gate) = start("ok.txt");
-    let t = file_it(&d, &gate);
+    let (_s, d, log) = start("ok.txt");
+    let t = file_it(&d);
     wait_state(&d, t, State::Landed, 300);
     assert!(triggers(&log) >= 1);
     assert!(
