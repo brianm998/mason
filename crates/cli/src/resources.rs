@@ -841,10 +841,9 @@ const CARGO_NO_COMPILE: &[&str] = &[
 /// for it is a slot every waiting task goes without.
 fn runs_wrapped(command: &str) -> bool {
     split_unquoted(command).iter().any(|part| {
-        let mut words = part
-            .split_whitespace()
-            .skip_while(|w| w.contains('=') && !w.starts_with('='));
-        match words.next() {
+        let all: Vec<&str> = part.split_whitespace().collect();
+        let mut words = all[tool_start(&all)..].iter().copied();
+        match words.next().map(base_name) {
             Some("cargo") => words
                 .find(|w| !w.starts_with('+'))
                 .is_none_or(|sub| !CARGO_NO_COMPILE.contains(&sub)),
@@ -852,6 +851,49 @@ fn runs_wrapped(command: &str) -> bool {
             None => false,
         }
     })
+}
+
+/// `/usr/bin/timeout` is `timeout`.
+fn base_name(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
+}
+
+/// Where the tool a command part runs starts, past variable assignments and the commands that
+/// run another command (`timeout 590 cargo check`, `nice -n 10 cargo build`, `env A=1 cargo
+/// test`, `time cargo test`). On 2026-11-28 an agent's `timeout 590 cargo check` went past the
+/// compile queue while sixteen agents shared a heat-throttled coordinator.
+fn tool_start(words: &[&str]) -> usize {
+    let assignment = |w: &str| w.contains('=') && !w.starts_with('=') && !w.starts_with('-');
+    let mut i = 0;
+    loop {
+        while words.get(i).is_some_and(|w| assignment(w)) {
+            i += 1;
+        }
+        let Some(w) = words.get(i).map(|w| base_name(w)) else {
+            return i;
+        };
+        // The options of each runner that take a value as the next word.
+        let with_value: &[&str] = match w {
+            "timeout" | "gtimeout" => &["-k", "-s", "--kill-after", "--signal"],
+            "nice" => &["-n", "--adjustment"],
+            "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+            "xargs" => &["-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a"],
+            "time" | "command" | "exec" | "nohup" | "stdbuf" | "caffeinate" => &[],
+            _ => return i,
+        };
+        i += 1;
+        while let Some(o) = words.get(i).filter(|o| o.starts_with('-')) {
+            i += if with_value.contains(o) { 2 } else { 1 };
+        }
+        // `timeout`'s duration comes before the command.
+        if matches!(w, "timeout" | "gtimeout")
+            && words
+                .get(i)
+                .is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            i += 1;
+        }
+    }
 }
 
 /// The parts of a command line between `& | ; ( ) { }` and newlines, leaving
@@ -999,6 +1041,15 @@ mod tests {
             "ls; cargo build",
             "(cd x && cargo test)",
             "true | make",
+            "timeout 590 cargo check -p mason-daemon",
+            "timeout -k 5 10m cargo test",
+            "/usr/bin/timeout 60 cargo build",
+            "nice -n 10 cargo clippy --workspace",
+            "env RUST_LOG=debug cargo test",
+            "time cargo test -p x",
+            "cd x && nohup cargo build &",
+            "find . -name '*.rs' | xargs -n 1 cargo check",
+            "FOO=1 timeout 30 make",
         ] {
             assert!(hook_bash(&input(c), "compile", "mason").is_some(), "{c}");
         }
@@ -1016,6 +1067,11 @@ mod tests {
             "cargo +nightly fmt",
             "cd x && cargo metadata --format-version 1",
             "cargo --version",
+            "timeout 30 cargo fmt --all --check",
+            "timeout 5 ls",
+            "env",
+            "time",
+            "nice -n 5 grep cargo notes.txt",
         ] {
             assert!(hook_bash(&input(c), "compile", "mason").is_none(), "{c}");
         }
