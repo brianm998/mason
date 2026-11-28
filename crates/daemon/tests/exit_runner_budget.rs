@@ -98,6 +98,14 @@ impl Repo {
     }
 }
 
+/// The output without the runner's `MASON-EXIT-TIME` lines (timings are not compared).
+fn verdicts(out: &str) -> String {
+    out.lines()
+        .filter(|l| !l.starts_with("MASON-EXIT-TIME "))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
 fn lines_with(out: &str, prefix: &str) -> Vec<String> {
     out.lines()
         .filter(|l| l.starts_with(prefix))
@@ -299,19 +307,19 @@ fn without_a_budget_or_a_cache_the_output_is_what_it_was() {
     let r = Repo::new(&[("s10", "exit 0"), ("s11", "exit 0")]);
     let (out, code) = r.run(&[]);
     assert_eq!(code, 0);
-    assert_eq!(out, "PASS s10\nPASS s11\n");
+    assert_eq!(verdicts(&out), "PASS s10\nPASS s11\n");
     // A cache directory that does not exist (a remote run's coordinator path) is not used.
     let (out, code) = r.run(&[
         ("MASON_TASK_CACHE", "/nonexistent/mason/cache"),
         ("MASON_EXIT_CACHE", "1"),
     ]);
     assert_eq!(code, 0);
-    assert_eq!(out, "PASS s10\nPASS s11\n");
+    assert_eq!(verdicts(&out), "PASS s10\nPASS s11\n");
 
     let r = Repo::new(&[("s10", "echo boom; exit 1"), ("s11", "exit 0")]);
     let (out, code) = r.run(&[]);
     assert_ne!(code, 0);
-    assert_eq!(out, "FAIL s10\n    | boom\nPASS s11\n");
+    assert_eq!(verdicts(&out), "FAIL s10\n    | boom\nPASS s11\n");
 }
 
 #[test]
@@ -330,7 +338,7 @@ fn a_test_step_keeps_no_passes_without_the_check_opt_in() {
     assert_eq!(code, 0, "{out}");
     let (out, code) = r.run(&env);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(out, "PASS s10\n");
+    assert_eq!(verdicts(&out), "PASS s10\n");
     assert_eq!(runs_of(&mark, "s10"), 2);
     assert!(
         std::fs::read_dir(cache.path()).unwrap().next().is_none(),
