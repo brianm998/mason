@@ -4439,6 +4439,7 @@ fn agent_job(c: &Ctx) {
                 plan: plan.as_ref(),
                 feedback: feedback.as_deref(),
                 tried: tried.as_deref(),
+                review: kind == StepKind::Review,
             },
         )
     } else {
