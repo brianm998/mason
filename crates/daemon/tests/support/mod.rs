@@ -1342,7 +1342,7 @@ pub fn crash_selected(key: &str, env: &dyn Fn(&str) -> Option<String>) -> bool {
         return true;
     }
     let id = crash_run_id(env).unwrap_or(0);
-    (fnv(key) % CRASH_SLICES + id) % CRASH_SLICES == 0
+    (fnv(key) % CRASH_SLICES + id).is_multiple_of(CRASH_SLICES)
 }
 
 /// `crash_selected` against the process environment. A skipped boundary says so on stderr; a
