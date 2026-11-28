@@ -1657,6 +1657,7 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         last_red: std::sync::Mutex::new(None),
         check_failing: Default::default(),
         replay: Default::default(),
+        calls: Arc::new(Calls::at(&c.task_dir(), c.run.0)),
     });
     let validator = change_validator(
         c.wt.clone(),
@@ -1963,7 +1964,158 @@ pub fn classify(cmd: &str, body: &str) -> bool {
     ok && out.trim().eq_ignore_ascii_case("clear")
 }
 
-/// `run_check` for the develop step: the only check is the project's tests.
+/// The `run_check` calls of one develop run: which are still going, and what this round's
+/// checks used of the runners (#1284). A newer call supersedes the older ones: their queued
+/// waits end and their runs are cancelled, so one task never holds units for two checks.
+#[derive(Default)]
+struct Calls {
+    latest: std::sync::atomic::AtomicU64,
+    /// Calls begun and not yet answered, by number, with their scope text.
+    active: std::sync::Mutex<std::collections::BTreeMap<u64, String>>,
+    /// Wall time (ms) that runs held a runner, by suite, over the round.
+    used: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Runs this round's newer calls cancelled, to be told on the reply.
+    cancelled: std::sync::Mutex<Vec<String>>,
+    /// Where `used` is kept, so a restart does not lose the round's total.
+    file: Option<PathBuf>,
+}
+
+/// The file of a develop run's runner time, in the task folder.
+fn runner_time_file(dir: &Path, run: u64) -> PathBuf {
+    dir.join(format!("runner-time-r{run}.kv"))
+}
+
+/// What a round's checks used of the runners, by suite, as saved (empty if none).
+fn read_runner_time(dir: &Path, run: u64) -> std::collections::BTreeMap<String, u64> {
+    std::fs::read_to_string(runner_time_file(dir, run))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once('\t')?;
+            Some((k.to_string(), v.parse().ok()?))
+        })
+        .collect()
+}
+
+thread_local! {
+    /// The call this thread is answering: its record and number.
+    static MY_CALL: std::cell::RefCell<Option<(Arc<Calls>, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ends the call on drop: it is no longer active, and the thread is no one's call.
+struct CallGuard(Arc<Calls>, u64);
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+        MY_CALL.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+impl Calls {
+    /// A new call: it becomes the latest. Returns its guard and the older calls it supersedes.
+    fn begin(self: &Arc<Self>, scope: String) -> (CallGuard, Vec<String>) {
+        let n = self
+            .latest
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let older = active.values().cloned().collect();
+        active.insert(n, scope);
+        drop(active);
+        MY_CALL.with(|c| *c.borrow_mut() = Some((self.clone(), n)));
+        (CallGuard(self.clone(), n), older)
+    }
+
+    fn at(dir: &Path, run: u64) -> Calls {
+        Calls {
+            used: std::sync::Mutex::new(read_runner_time(dir, run)),
+            file: Some(runner_time_file(dir, run)),
+            ..Default::default()
+        }
+    }
+
+    fn add_used(&self, suite: &str, ms: u64) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used.entry(suite.to_string()).or_default() += ms;
+        if let Some(f) = &self.file {
+            let text: String = used.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+            let _ = std::fs::write(f, text);
+        }
+    }
+
+    fn used_total(&self) -> u64 {
+        self.used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .sum()
+    }
+}
+
+/// Has a newer call than this thread's replaced it? Always `None` off a call's own thread.
+fn superseded_now() -> Option<&'static str> {
+    MY_CALL.with(|c| {
+        c.borrow().as_ref().and_then(|(calls, n)| {
+            (calls.latest.load(std::sync::atomic::Ordering::SeqCst) != *n)
+                .then_some("superseded: a newer check of the same task replaced it")
+        })
+    })
+}
+
+/// "1.5 min" from milliseconds.
+fn minutes(ms: u64) -> String {
+    format!("{}.{} min", ms / 60_000, (ms % 60_000) / 6_000)
+}
+
+/// The runner time a check reply and the develop summary give: this check's and the round's,
+/// with the per-suite split.
+fn runner_line(this_ms: u64, round: &std::collections::BTreeMap<String, u64>) -> String {
+    let total: u64 = round.values().sum();
+    let split = round
+        .iter()
+        .map(|(k, v)| format!("{k} {}", minutes(*v)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Runner time: this check {}; this round {} in all{}",
+        minutes(this_ms),
+        minutes(total),
+        if split.is_empty() {
+            String::new()
+        } else {
+            format!(" ({split})")
+        }
+    )
+}
+
+/// A `run_check` of one task that cancelled older ones says which.
+fn cancelled_line(older: &[String], runs: &[String]) -> Option<String> {
+    if older.is_empty() && runs.is_empty() {
+        return None;
+    }
+    let mut parts = vec![];
+    if !older.is_empty() {
+        parts.push(format!(
+            "your earlier check(s) still going ({})",
+            older.join("; ")
+        ));
+    }
+    if !runs.is_empty() {
+        parts.push(format!("the run(s) {}", runs.join(", ")));
+    }
+    Some(format!(
+        "Cancelled by this check, which replaces them: {}. Their units are freed. Wait for a \
+         check's answer before starting another.",
+        parts.join(" and ")
+    ))
+}
+
+/// A `run_check` for the develop step: the only check is the project's tests.
 struct TestChecks {
     cmd: Option<TestCommands>,
     wt: PathBuf,
@@ -1994,6 +2146,8 @@ struct TestChecks {
     check_failing: std::sync::Mutex<Vec<String>>,
     /// The call in hand is the replay of one a restart cut off (#1051).
     replay: std::sync::atomic::AtomicBool,
+    /// The calls in flight and the runner time of this round's checks (#1284).
+    calls: Arc<Calls>,
 }
 
 /// A command that runs `rerun` (the failing tests) and `dev` (the changed crates) one after the
@@ -2267,6 +2421,10 @@ impl TestChecks {
             if !sel.selected {
                 lines.push(format!("{}: not run, {}", sel.suite.name, sel.why));
                 continue;
+            }
+            // A newer call replaced this one: it starts no more suites (#1284).
+            if superseded_now().is_some() {
+                return over();
             }
             any = true;
             let name = sel.suite.name.clone();
@@ -2709,11 +2867,14 @@ impl TestChecks {
                         self.phase(mason_core::checks::CheckPhase::Building);
                         self.phase(mason_core::checks::CheckPhase::Building);
                         let grant = grant_of(lease);
+                        let began = Instant::now();
                         // A run that waits again at its place (#822) waits inside this call.
                         let res = self.remote_credited(&bspec, || {
                             crate::hostedcheck::run(&self.slots.d, &bspec, &grant)
                         });
                         drop(grant);
+                        self.calls
+                            .add_used(&name, began.elapsed().as_millis() as u64);
                         if matches!(&res, Ok(o) if o.stopped.is_some()) {
                             if let Some(r) = self.skipped_run(&name) {
                                 return r;
@@ -2767,6 +2928,17 @@ impl TestChecks {
                 ),
                 &suite,
             ));
+            // Older runs of this suite that are not this run are cancelled before this one
+            // queues, so their units are free for it (#1284).
+            {
+                let ids =
+                    crate::hostedcheck::cancel_superseded(&self.slots.d, self.task, &name, &rspec);
+                self.calls
+                    .cancelled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(ids);
+            }
             let want = want_of(&self.slots.d, &rspec);
             self.phase(mason_core::checks::CheckPhase::Waiting);
             let merges = self.merges();
@@ -2795,10 +2967,13 @@ impl TestChecks {
             self.edit_check(|c, _| c.usual_ms = usual);
             let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()));
             let grant = grant_of(lease);
+            let began = Instant::now();
             let res = self.remote_credited(&rspec, || {
                 crate::hostedcheck::run_with(&self.slots.d, &rspec, pr.as_ref(), &grant)
             });
             drop(grant);
+            self.calls
+                .add_used(&name, began.elapsed().as_millis() as u64);
             // The owner skipped testing while it waited or ran: the same answer as a call made
             // after the skip (#873).
             if matches!(&res, Ok(o) if o.stopped.is_some()) {
@@ -3307,6 +3482,58 @@ impl TestChecks {
     }
 
     fn check(&self, name: &str, scope: &CheckScope) -> CheckRun {
+        // This call is the newest: older calls of the task stop waiting and their runs are
+        // cancelled (#1284). A replay after a restart is the same call, not a newer one.
+        let (_call, older) = self.calls.begin(scope_text(scope));
+        let older = if self.replay.load(std::sync::atomic::Ordering::SeqCst) {
+            vec![]
+        } else {
+            older
+        };
+        let used_before = self.calls.used_total();
+        let mut out = self.check_one(name, scope);
+        if let Some(why) = superseded_now() {
+            out = CheckRun::Done {
+                passed: false,
+                summary: format!("Cancelled, {why}."),
+            };
+        }
+        let runs = std::mem::take(
+            &mut *self
+                .calls
+                .cancelled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let line = cancelled_line(&older, &runs);
+        let used = self.calls.used_total();
+        let ran = self
+            .calls
+            .used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match out {
+            CheckRun::Done { passed, summary } if name == "tests" && summary != STEP_OVER => {
+                let mut tail = vec![];
+                tail.extend(line);
+                if used > 0 {
+                    tail.push(runner_line(used - used_before, &ran));
+                }
+                CheckRun::Done {
+                    passed,
+                    summary: if tail.is_empty() {
+                        summary
+                    } else {
+                        format!("{summary}\n\n{}", tail.join("\n"))
+                    },
+                }
+            }
+            out => out,
+        }
+    }
+
+    fn check_one(&self, name: &str, scope: &CheckScope) -> CheckRun {
         // On 2026-11-13 the owner skipped testing for every active task to drain the queue,
         // but their agents kept queueing `run_check` for compile slots. A skip before the
         // check, or one that ends its wait for a slot (`CheckSlots::acquire`), is answered
@@ -3614,10 +3841,13 @@ impl TestChecks {
         };
         self.phase(mason_core::checks::CheckPhase::Running);
         let pr = self.check_progress("check tests", None);
+        let began = Instant::now();
         let res = self.remote_credited(&tspec, || {
             crate::hostedcheck::run_with(&self.slots.d, &tspec, pr.as_ref(), &grant)
         });
         drop(grant);
+        self.calls
+            .add_used("tests", began.elapsed().as_millis() as u64);
         self.slots.take_agent_slot_back();
         if stopped_by_fold(&res) {
             return self.check_unskipped(name, scope, light);
@@ -3891,13 +4121,18 @@ impl CheckSlots {
         // slots it still ranks as the agent's step (s262).
         let rank = d.rank_for(&t, &self.def, as_step).check();
         let (d2, task, run) = (d.clone(), self.task, self.run);
+        // A newer call of the same task ends this wait (#1284): the call is read here, on its thread.
+        let newer = MY_CALL.with(|c| c.borrow().clone());
         let test_step = self
             .test_step
             .clone()
             .filter(|_| end_on_skip && !self.light.load(std::sync::atomic::Ordering::SeqCst));
         // A skip of the task's test step ends a check's wait too: the check then says so.
         let wanted = move || {
-            d2.world()
+            newer.as_ref().is_none_or(|(calls, n)| {
+                calls.latest.load(std::sync::atomic::Ordering::SeqCst) == *n
+            }) && d2
+                .world()
                 .map(|w| w.open_run(task) == Some(run))
                 .unwrap_or(true)
                 && test_step
@@ -4952,6 +5187,7 @@ fn agent_job(c: &Ctx) {
         last_red: std::sync::Mutex::new(load_last_red(&c.task_dir(), c.task.0, c.run.0)),
         check_failing: Default::default(),
         replay: Default::default(),
+        calls: Arc::new(Calls::at(&c.task_dir(), c.run.0)),
     });
     let validator = (kind == StepKind::Develop && !review_task).then(|| {
         let (d, task, project) = (c.d.clone(), c.task, c.project.id.clone());
@@ -5858,6 +6094,17 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     let _ = std::fs::write(dir.join("change.json"), submission.to_string());
                     let _ = std::fs::remove_file(dir.join("feedback.txt"));
                     crate::reviewfindings::advice_given(dir);
+                    // What this round's checks used of the runners, kept with the step's record.
+                    let used = read_runner_time(dir, c.run.0);
+                    if !used.is_empty() {
+                        append_history(
+                            dir,
+                            c.run.0,
+                            &c.step.name,
+                            "runner time of this round's checks",
+                            &runner_line(0, &used).replace("this check 0.0 min; ", ""),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -8272,5 +8519,78 @@ mod pool_or_node_tests {
             |_| panic!("no node had room"),
         );
         assert_eq!(got, Err(Cancelled));
+    }
+}
+
+#[cfg(test)]
+mod superseded_check_tests {
+    use super::*;
+
+    #[test]
+    fn a_newer_call_supersedes_the_older_one_and_names_it() {
+        let calls = Arc::new(Calls::default());
+        let (first, older) = calls.begin("full".into());
+        assert!(older.is_empty());
+        assert!(superseded_now().is_none());
+        // The second call begins on another thread, as an agent's second tool call would.
+        let c2 = calls.clone();
+        let older2 = std::thread::spawn(move || {
+            let (_g, older) = c2.begin("tests: a".into());
+            older
+        })
+        .join()
+        .unwrap();
+        assert_eq!(older2, vec!["full".to_string()]);
+        // Back on the first call's thread: it was replaced.
+        assert!(superseded_now().is_some());
+        drop(first);
+        assert!(superseded_now().is_none());
+    }
+
+    #[test]
+    fn a_finished_call_is_not_superseded_by_the_next() {
+        let calls = Arc::new(Calls::default());
+        drop(calls.begin("full".into()).0);
+        let (_g, older) = calls.begin("changed packages".into());
+        assert!(older.is_empty());
+        assert!(superseded_now().is_none());
+    }
+
+    #[test]
+    fn runner_time_is_summed_by_suite_and_kept() {
+        let dir = std::env::temp_dir().join(format!("mason-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = Calls::at(&dir, 7);
+        calls.add_used("cargo-workspace", 90_000);
+        calls.add_used("exit-scripts", 30_000);
+        calls.add_used("cargo-workspace", 30_000);
+        assert_eq!(calls.used_total(), 150_000);
+        let again = Calls::at(&dir, 7);
+        assert_eq!(again.used_total(), 150_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_reply_lines_give_minutes_and_the_cancelled() {
+        let mut round = std::collections::BTreeMap::new();
+        round.insert("cargo-workspace".to_string(), 120_000);
+        round.insert("exit-scripts".to_string(), 60_000);
+        let line = runner_line(60_000, &round);
+        assert!(line.contains("this check 1.0 min"), "{line}");
+        assert!(line.contains("this round 3.0 min"), "{line}");
+        assert!(
+            line.contains("cargo-workspace 2.0 min, exit-scripts 1.0 min"),
+            "{line}"
+        );
+        assert!(cancelled_line(&[], &[]).is_none());
+        let said = cancelled_line(
+            &["full".to_string()],
+            &["t1r2-check-cargo-workspace0".to_string()],
+        )
+        .unwrap();
+        assert!(
+            said.contains("full") && said.contains("t1r2-check-cargo-workspace0"),
+            "{said}"
+        );
     }
 }
