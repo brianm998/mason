@@ -6,6 +6,6 @@ cd "$(git rev-parse --show-toplevel)"
 bash scripts/check-workflows.sh
 grep -q '^      max_runners:' .github/workflows/ci.yml || { echo "FAILED: no max_runners input" >&2; exit 1; }
 grep -q 'max-parallel:' .github/workflows/ci.yml || { echo "FAILED: no max-parallel" >&2; exit 1; }
-cargo test -q -p mason-daemon --bin mason-daemon -- max_runners the_dispatch_carries the_scheduled_full_test_is_shown
+cargo test -q -p mason-daemon --bin masond -- max_runners the_dispatch_carries the_scheduled_full_test_is_shown
 cargo test -q -p mason-conformance --test ci_gates
 echo "s1349 ok"
