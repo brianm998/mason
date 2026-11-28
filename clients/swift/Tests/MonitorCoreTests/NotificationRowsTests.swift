@@ -166,6 +166,26 @@ final class NotificationLevelTests: XCTestCase {
         XCTAssertEqual(m.infoNotices.count, 2)
     }
 
+    /// #1259: a stopped tracker is an action row with the full text as detail and an Open button.
+    func testAStoppedTrackerBannerIsAnActionRowThatOpensItsPage() {
+        let m = MonitorModel(preferences: MemoryPreferences())
+        m.connected = true
+        var h = HeaderView()
+        var b = banner("tracker", "action", "mason: the tracker poll stopped: Auth: token is not set")
+        b.detail = "mason: the tracker poll stopped: Auth: token is not set. Edit /c/projects/mason.toml and run `mason project reload --project mason`."
+        b.target = "mason://landing"
+        h.banners = [b]
+        m.header = h
+        let rows = m.notificationRows()
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].button, "Open")
+        XCTAssertTrue(rows[0].detail.contains("/c/projects/mason.toml"))
+        // Cleared: the header has no banner, so the row is gone.
+        h.banners = []
+        m.header = h
+        XCTAssertTrue(m.notificationRows().isEmpty)
+    }
+
     func testNoLevelStaysARow() {
         let m = MonitorModel(preferences: MemoryPreferences())
         m.connected = true

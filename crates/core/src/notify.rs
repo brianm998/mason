@@ -460,14 +460,126 @@ impl Sound {
     }
 }
 
+/// The kinds that make the decision sound.
+pub const DECISION_KINDS: &[&str] = &["needs_you", "diagnosis", "recovery_handoff"];
+/// The kinds that make the "broke" sound.
+pub const BROKE_KINDS: &[&str] = &[
+    "failed",
+    "daemon_bug",
+    "landing",
+    "daemon_down",
+    "credentials",
+    "provider_outage",
+    "stalled",
+    "environment",
+    "runtime",
+    "definition",
+    "disk",
+    "blocked",
+    "host_lost",
+    "tracker",
+    "provider_limit",
+    "provider_overage",
+    "provider_budget",
+    "git_stuck",
+    "numbers",
+];
+
 pub fn sound_for(kind: &str) -> Sound {
-    match kind {
-        "needs_you" | "diagnosis" | "recovery_handoff" => Sound::Decision,
-        "failed" | "daemon_bug" | "landing" | "daemon_down" | "credentials" | "provider_outage"
-        | "stalled" | "environment" | "runtime" | "definition" | "disk" | "blocked"
-        | "host_lost" | "tracker" | "provider_limit" | "provider_overage" | "provider_budget"
-        | "git_stuck" | "numbers" => Sound::Broke,
-        _ => Sound::Info,
+    if DECISION_KINDS.contains(&kind) {
+        Sound::Decision
+    } else if BROKE_KINDS.contains(&kind) {
+        Sound::Broke
+    } else {
+        Sound::Info
+    }
+}
+
+/// Where the monitors show an open alert (#1259). Each alert is shown in exactly one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// A task's alert: the monitors list the task while it is open (the Needs you, Proposed
+    /// or Failed section, or its row's wait line) and its page holds the text.
+    Attention,
+    /// A banner the header already builds from the same condition (pauses, SSH keys, the
+    /// definition, a landing freeze, the provider holds): no second banner.
+    Banner,
+    /// A banner of its own, built from the open alert: its full text, gone when it clears.
+    Header,
+    /// Decided by the alert's key: see [`place_of`].
+    ByKey,
+}
+
+/// The place of every alert kind that is spoken or repeated. A kind spoken with no entry here
+/// is a defect (a test over the kinds fails); a kind not listed still shows, as a `Header`
+/// banner, so it is never invisible.
+pub const KIND_PLACES: &[(&str, Place)] = &[
+    ("needs_you", Place::Attention),
+    ("diagnosis", Place::Attention),
+    ("recovery_handoff", Place::Header),
+    ("failed", Place::Attention),
+    ("blocked", Place::Attention),
+    ("environment", Place::ByKey),
+    ("landing", Place::ByKey),
+    ("credentials", Place::Banner),
+    ("provider_outage", Place::Banner),
+    ("provider_limit", Place::Banner),
+    ("provider_overage", Place::Banner),
+    ("provider_budget", Place::Banner),
+    ("provider_hold", Place::Banner),
+    ("provider_warning", Place::Banner),
+    ("provider_extra_billing", Place::Banner),
+    ("definition", Place::Banner),
+    ("paused", Place::Banner),
+    ("daemon_bug", Place::Header),
+    ("daemon_down", Place::Header),
+    ("stalled", Place::Header),
+    ("runtime", Place::Header),
+    ("disk", Place::Header),
+    ("host_lost", Place::Header),
+    ("tracker", Place::Header),
+    ("git_stuck", Place::Header),
+    ("numbers", Place::Header),
+    ("review", Place::Header),
+    ("debt", Place::Header),
+    ("known_red", Place::Header),
+    ("never_fits", Place::Header),
+    ("long_wait", Place::Header),
+    ("node", Place::Header),
+];
+
+/// Alert keys that name a task or a condition the header already shows, by prefix.
+const SHOWN_ELSEWHERE: &[(&str, Place)] = &[
+    ("question:", Place::Attention),
+    ("proposed:", Place::Attention),
+    ("approval:", Place::Attention),
+    ("circling:", Place::Attention),
+    ("failed:", Place::Attention),
+    ("held-blocker:", Place::Attention),
+    ("environment:", Place::Attention),
+    ("diagnosis:", Place::Attention),
+    ("red-fix:", Place::Attention),
+    ("push-auth:", Place::Banner),
+    ("paused:", Place::Banner),
+    ("definition:", Place::Banner),
+    ("frozen:", Place::Banner),
+    ("account-hold:", Place::Banner),
+    ("extra-billing:", Place::Banner),
+    ("usage-warn:", Place::Banner),
+];
+
+/// Where the open alert `key` of `kind` shows in the monitors.
+pub fn place_of(key: &str, kind: &str) -> Place {
+    // A project's agent CLI that cannot start asks for the owner but names no task.
+    if key.starts_with("agent-bin:") {
+        return Place::Header;
+    }
+    if let Some((_, p)) = SHOWN_ELSEWHERE.iter().find(|(pre, _)| key.starts_with(pre)) {
+        return *p;
+    }
+    match KIND_PLACES.iter().find(|(k, _)| *k == kind) {
+        Some((_, Place::Header | Place::ByKey)) | None => Place::Header,
+        Some((_, p)) => *p,
     }
 }
 
@@ -701,6 +813,38 @@ pub fn daemon_should_speak(enabled: bool, last_claim_ms: Option<u64>, now_ms: u6
 
 #[cfg(test)]
 mod tests {
+    use super::{place_of, Place, BROKE_KINDS, DECISION_KINDS, KIND_PLACES};
+
+    #[test]
+    fn every_spoken_alert_kind_has_a_declared_place_in_the_monitors() {
+        for k in BROKE_KINDS.iter().chain(DECISION_KINDS) {
+            assert!(
+                KIND_PLACES.iter().any(|(d, _)| d == k),
+                "alert kind `{k}` is spoken but has no declared place in KIND_PLACES (#1259)"
+            );
+        }
+        let mut seen = vec![];
+        for (k, _) in KIND_PLACES {
+            assert!(!seen.contains(k), "`{k}` is declared twice");
+            seen.push(k);
+        }
+    }
+
+    #[test]
+    fn alerts_shown_elsewhere_are_not_shown_twice() {
+        assert_eq!(place_of("question:4", "needs_you"), Place::Attention);
+        assert_eq!(place_of("agent-bin:p", "needs_you"), Place::Header);
+        assert_eq!(place_of("push-auth:p", "landing"), Place::Banner);
+        assert_eq!(place_of("frozen:p", "landing"), Place::Banner);
+        assert_eq!(place_of("landing:1:tracker", "tracker"), Place::Header);
+        assert_eq!(place_of("cpu-reading", "environment"), Place::Header);
+        assert_eq!(place_of("environment:3", "environment"), Place::Attention);
+        assert_eq!(place_of("whatever", "unlisted-kind"), Place::Header);
+        assert_eq!(
+            place_of("recovery-handoff:3:9", "recovery_handoff"),
+            Place::Header
+        );
+    }
 
     fn items(v: &[(&str, &str, usize)]) -> Vec<(String, String)> {
         v.iter()

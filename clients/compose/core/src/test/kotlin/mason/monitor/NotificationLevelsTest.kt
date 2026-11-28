@@ -25,6 +25,22 @@ class NotificationLevelsTest {
     }
 
     @Test
+    fun aStoppedTrackerBannerIsAnActionRowWithItsFullTextAndAnAddress() {
+        val b = Banner(
+            kind = "tracker", level = "action", text = "mason: the tracker poll stopped: Auth: token is not set",
+            detail = "Edit /c/projects/mason.toml and run `mason project reload --project mason`.", target = "mason://landing",
+        )
+        val m = MonitorModel(MemoryPreferences())
+        m.header = HeaderView(banners = listOf(b))
+        val shown = m.header!!.banners.filter { it.level != "info" }
+        assertEquals(1, shown.size)
+        assertEquals("mason://landing", shown[0].target)
+        assertTrue(shown[0].detail.contains("mason.toml"))
+        m.header = HeaderView(banners = emptyList())
+        assertTrue(m.header!!.banners.isEmpty())
+    }
+
+    @Test
     fun noLevelReadsAsAWarning() {
         val m = MonitorModel(MemoryPreferences())
         m.header = HeaderView(banners = listOf(banner("x", "", "old daemon")))
