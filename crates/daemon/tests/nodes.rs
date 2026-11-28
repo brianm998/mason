@@ -1077,6 +1077,7 @@ fn a_cancelled_job_is_run_again_here_and_the_node_cleans_up() {
             support::wait_for("the job to run on the node", 60, || {
                 b.node.jobs.running() == 1
             });
+            wait_followed_on_b(&p, "t0r1-cancel");
             if how == "stop-jobs" {
                 let n = run(&p, node_serve::stop_jobs(State(p.b.clone())))
                     .unwrap()
@@ -1106,6 +1107,18 @@ fn a_cancelled_job_is_run_again_here_and_the_node_cleans_up() {
             b.node.jobs.list().is_empty() && job_dirs_on_b(&p) == 0
         });
     }
+}
+
+/// Wait for the coordinator to be following a run whose id starts with `prefix` on node b.
+/// The node counts a job before the coordinator has its answer, and a job taken back or
+/// cancelled in that window is handled as a placement failure, not as a job given back.
+fn wait_followed_on_b(p: &Pair, prefix: &str) {
+    support::wait_for("the coordinator to follow the job on the node", 60, || {
+        mason_daemon::remote_runs::view(&p.a, &|_| None, "")
+            .runs
+            .iter()
+            .any(|r| r.id.starts_with(prefix) && r.runs_on == "node b" && r.state == "running")
+    });
 }
 
 /// #1149: a check holds the machine's compile slots while a node has it. The node gives it
@@ -1176,6 +1189,7 @@ fn a_check_the_node_gives_back_runs_under_the_slot_its_task_holds() {
             support::wait_for("the job to run on the node", 60, || {
                 p.b.node.jobs.running() == t as u32
             });
+            wait_followed_on_b(&p, &format!("t{t}r1-check"));
         }
         support::wait_for("the step start to queue", 60, || {
             p.a.broker.snapshot()["waiting"].as_array().unwrap().len() == 1
@@ -1517,6 +1531,7 @@ fn a_check_in_flight_is_listed_under_its_host_until_it_ends() {
     };
     std::thread::scope(|sc| {
         let h = sc.spawn(|| run_check(&p.a, &spec, &mason_daemon::remote::Grant::attached()));
+        wait_followed_on_b(&p, &format!("t{t}r1-check"));
         wait_for("the check to be listed on the node", 60, || {
             p.b.node.jobs.running() == 1 && running_on(&p, t) == ["node:b"]
         });
