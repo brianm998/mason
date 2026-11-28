@@ -2627,7 +2627,6 @@ impl Broker {
         blocks: Option<u64>,
     ) -> Result<Lease, Cancelled> {
         let (rank, asked_ms) = {
-            let st = lock(&self.st);
             match again {
                 Some((r, since)) => (r, since),
                 None => {
