@@ -2012,7 +2012,8 @@ pub fn running_check_lines(d: &Daemon) -> Vec<String> {
 
 /// `waiting for 2 checks and 1 batch: <lines>` (#1329); a part with none is left out.
 pub fn wait_text(checks: &[String], batches: &[String]) -> String {
-    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts = vec![];
     if !checks.is_empty() {
         parts.push(plural(checks.len(), "check", "checks"));
@@ -2815,6 +2816,42 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_waiting_update_names_the_running_checks_and_what_update_now_drops() {
+        let check = "#1291 check (exit-scripts, marmot, 12 min)".to_string();
+        assert_eq!(
+            wait_text(&[check.clone()], &[]),
+            format!("waiting for 1 check: {check}")
+        );
+        assert_eq!(
+            wait_text(
+                &[check.clone(), check.clone()],
+                &["star #3 (verifying)".into()]
+            ),
+            format!("waiting for 2 checks and 1 batch: {check}, {check}, star #3 (verifying)")
+        );
+        let mut s = waiting();
+        s.wait.as_mut().unwrap().checks = vec![check.clone()];
+        let text = wait_view(&s, true).0;
+        assert!(
+            text.contains(&check) && text.contains("or at 20:53 at the latest"),
+            "{text}"
+        );
+        let confirm = button_for(&s, true).1;
+        assert!(
+            confirm.contains(&check) && confirm.contains("star #142"),
+            "{confirm}"
+        );
+        let line = status_line(&s, 0).unwrap();
+        assert!(
+            line.contains("1 check(s) and 1 batch(es)") && line.contains(&check),
+            "{line}"
+        );
+        // Only a check: nothing to say about batches, and Update now still names it.
+        s.wait.as_mut().unwrap().batches.clear();
+        assert!(button_for(&s, true).1.contains(&check));
     }
 
     #[test]

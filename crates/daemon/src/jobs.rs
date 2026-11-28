@@ -3726,7 +3726,11 @@ impl CheckSlots {
         // The door of a takeover (#1329): a check that has not begun waits while one drains,
         // before it queues; a later phase of one that has begun goes on.
         let (task, run) = (self.task.0, self.run.0);
-        if !self.d.live.has_begun(crate::livework::Kind::Check, task, run) {
+        if !self
+            .d
+            .live
+            .has_begun(crate::livework::Kind::Check, task, run)
+        {
             let d = &self.d;
             let ok = crate::livework::Live::hold_new(&|| d.landing.draining(), &|| {
                 d.world()

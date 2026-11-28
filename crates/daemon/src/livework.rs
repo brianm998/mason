@@ -152,7 +152,10 @@ mod tests {
         l.begin_check(1291, 5, "marmot", 1_000);
         let r = l.running();
         assert_eq!(r.len(), 1);
-        assert_eq!(r[0].line(721_000), "#1291 check (exit-scripts, marmot, 12 min)");
+        assert_eq!(
+            r[0].line(721_000),
+            "#1291 check (exit-scripts, marmot, 12 min)"
+        );
         l.leave(Kind::Check, 1291, 5);
         assert!(l.running().is_empty());
     }
