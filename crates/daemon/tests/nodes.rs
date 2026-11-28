@@ -979,42 +979,7 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
         "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\", \"beta\"]\n",
         &[("checks.sh", &checks)],
     );
-    // The node: its own data and configuration, serving on loopback.
-    let sb = Scratch::new("true", json!({"steps": {}}));
-    let b = sb.start_with(|c| {
-        c.node.serve = true;
-        c.node.port = 0;
-        c.node.bind = vec![std::net::IpAddr::from([127, 0, 0, 1])];
-    });
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let port = rt.block_on(node_serve::start(b.clone())).unwrap();
-    std::fs::write(
-        w.s.config_dir.join("daemon.toml"),
-        "[nodes]\nenabled = true\n",
-    )
-    .unwrap();
-    let v = rt
-        .block_on(node_serve::issue_code(State(b.clone())))
-        .unwrap()
-        .0;
-    let _ = rt
-        .block_on(nodes::add(
-            State(w.d.clone()),
-            Json(json!({
-                "host": format!("127.0.0.1:{port}"), "fp": v["fingerprint"], "code": v["code"],
-                "name": "b",
-            })),
-        ))
-        .map_err(|e| e.1 .0["error"].clone())
-        .unwrap();
-    let _ = rt
-        .block_on(node_serve::accept(
-            State(b.clone()),
-            axum::http::HeaderMap::new(),
-            Json(json!({"on": true})),
-        ))
-        .unwrap();
-    rt.block_on(nodes::poll_once(&w.d));
+    let (sb, _rt) = node_for(&w);
     set_mode(&w.d);
 
     let t1 = w.task("one", &[("a/x1.txt", "1")]);
@@ -1062,6 +1027,106 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
         hits.iter().all(|h| !h.ends_with("config")),
         "the node's git config names the coordinator's origin: {hits:?}"
     );
+}
+
+/// A bisect half of a batch whose suite runs on a node is built there, with the run, and not on
+/// the coordinator first.
+#[test]
+fn a_bisect_of_a_suite_on_a_node_builds_nothing_on_the_coordinator() {
+    use support::lw::world_rerun;
+    std::env::set_var(
+        "MASON_NODE_TOOLCHAINS",
+        r#"{"rust":["1.96.0"],"xcode":[],"java":[]}"#,
+    );
+    std::env::set_var("MASON_NODE_POLL_MS", "50");
+    std::env::set_var("MASON_NO_MDNS", "1");
+    let _one_at_a_time = worlds();
+    let marks = tempfile::tempdir().unwrap();
+    let built = marks.path().join("built");
+    let build = format!(
+        "#!/bin/sh\necho \"node=$MASON_NODE\" >> {}\n",
+        built.display()
+    );
+    let w = world_rerun(
+        "window = \"2s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        &[("build.sh", &build)],
+    );
+    let (_sb, _rt) = node_for(&w);
+    let name = w.d.projects().values().next().unwrap().id.clone();
+    mason_daemon::place::set_project_mode(&w.d, &name, mason_daemon::place::Mode::Remote).unwrap();
+
+    let t1 = w.task("one", &[("x/one.txt", "1")]);
+    let t2 = w.task("two", &[("x/red.integration", "boom")]);
+    let t3 = w.task("three", &[("x/three.txt", "3")]);
+    support::wait_for("the innocent two to land", 240, || {
+        w.landed(t1) && w.landed(t3)
+    });
+    support::wait_for("the culprit to go back", 60, || w.sent_back(t2).is_some());
+
+    let batches = w.d.store.batches(Some("scratch"), 10).unwrap();
+    let first = batches.iter().map(|b| b.id).min().unwrap();
+    let dir = w.d.cfg.task_dir(0).parent().unwrap().join("batches");
+    let logs: Vec<String> = std::fs::read_dir(dir.join(first.to_string()))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        logs.iter()
+            .any(|n| n.contains("-bis") && n.contains("-n-integration")),
+        "a bisect ran the failing test: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|n| n.contains("-b0-integration")),
+        "no build step of its own on the coordinator: {logs:?}"
+    );
+    let text = std::fs::read_to_string(&built).unwrap_or_default();
+    assert!(
+        !text.is_empty() && text.lines().all(|l| l != "node="),
+        "every build was on the node: {text:?}"
+    );
+}
+
+/// A node paired with the coordinator of `w`, accepting work. Both returned values must outlive
+/// the runs: the node's directories and the runtime its listener is on.
+fn node_for(w: &support::lw::W) -> (Scratch, tokio::runtime::Runtime) {
+    // The node: its own data and configuration, serving on loopback.
+    let sb = Scratch::new("true", json!({"steps": {}}));
+    let b = sb.start_with(|c| {
+        c.node.serve = true;
+        c.node.port = 0;
+        c.node.bind = vec![std::net::IpAddr::from([127, 0, 0, 1])];
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let port = rt.block_on(node_serve::start(b.clone())).unwrap();
+    std::fs::write(
+        w.s.config_dir.join("daemon.toml"),
+        "[nodes]\nenabled = true\n",
+    )
+    .unwrap();
+    let v = rt
+        .block_on(node_serve::issue_code(State(b.clone())))
+        .unwrap()
+        .0;
+    let _ = rt
+        .block_on(nodes::add(
+            State(w.d.clone()),
+            Json(json!({
+                "host": format!("127.0.0.1:{port}"), "fp": v["fingerprint"], "code": v["code"],
+                "name": "b",
+            })),
+        ))
+        .map_err(|e| e.1 .0["error"].clone())
+        .unwrap();
+    let _ = rt
+        .block_on(node_serve::accept(
+            State(b.clone()),
+            axum::http::HeaderMap::new(),
+            Json(json!({"on": true})),
+        ))
+        .unwrap();
+    rt.block_on(nodes::poll_once(&w.d));
+    (sb, rt)
 }
 
 // ---- phase 3: what happens when things go wrong ------------------------------------------------

@@ -3460,7 +3460,8 @@ pub fn can_run_alone(
 }
 
 /// Run only the failing tests of each suite in `wt` (#682), one at a time when `serial`;
-/// with `build`, after the suite's own `build` (a bisect subset is a fresh tree). Green when
+/// with `build`, after the suite's own `build` (a bisect subset is a fresh tree). A suite that
+/// goes to GitHub or a node is not built here: its build is sent with the run. Green when
 /// none of them still fails. A build that fails, or a run that cannot tell, is red for the
 /// suite, with no names. This proves less than a whole run: nothing lands on it alone.
 #[allow(clippy::too_many_arguments)]
@@ -3537,7 +3538,16 @@ pub fn run_alone(
             }
         };
         if build {
-            if let Some(b) = suite.build.as_deref() {
+            // On GitHub or a node the build is the first part of the suite's own run, as in a
+            // test step: one made here would be thrown away.
+            let off = crate::remote::executor_for(
+                d,
+                &p.id,
+                crate::remote::Kind::Suite,
+                who.place(&suite),
+            )
+            .is_off_machine();
+            if let Some(b) = suite.build.as_deref().filter(|_| !off) {
                 match run_build(who, &suite, b, 0, wt) {
                     Built::Ok => {}
                     Built::Gone => {

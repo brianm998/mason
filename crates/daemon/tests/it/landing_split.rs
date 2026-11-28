@@ -136,6 +136,13 @@ fn a_red_batch_reruns_and_bisects_on_the_failing_tests_and_runs_the_whole_suite_
         .filter(|(n, _)| n.contains("-bis") && n.contains("-n-"))
         .collect();
     assert!(!bis.is_empty(), "{names:?}");
+    // A half that runs here is built first, as a step of its own.
+    assert!(
+        names
+            .iter()
+            .any(|n| n.contains("-bis") && n.ends_with("-b0-integration.log")),
+        "{names:?}"
+    );
     for (n, t) in bis {
         assert!(t.contains("rerun asked for: integration"), "{n}: {t}");
     }
