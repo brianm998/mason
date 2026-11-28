@@ -121,8 +121,16 @@ pub fn text(d: &Daemon, task: TaskId, c: &Circle, now_ms: u64) -> String {
             c.tests.len()
         )
     };
+    // A fresh-eyes diagnosis of this red ran, or is running (task 1269).
+    let diagnosed = match crate::repeatred::ran_for(d, task, &c.tests) {
+        Some(id) => format!(" A fresh-eyes diagnosis ran (diagnosis #{id})."),
+        None if crate::diagnose::running(d, task.0).is_some() => {
+            " A fresh-eyes diagnosis is running.".to_string()
+        }
+        None => String::new(),
+    };
     format!(
-        "Task #{} has ended its last {} full run_check runs red on the same tests for {}: {names}; {red}",
+        "Task #{} has ended its last {} full run_check runs red on the same tests for {}: {names}; {red}.{diagnosed}",
         task.0,
         c.runs,
         span(now_ms.saturating_sub(c.since_ms)),

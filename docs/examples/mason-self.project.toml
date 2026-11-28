@@ -16,6 +16,10 @@ test_reruns = 1
 # `{ model = "...", effort = "..." }`. Project, then provider file, then built-in (s1000).
 # diagnose_model = "opus"
 # diagnose_effort = "medium"
+# A develop step that circles, or a test step red on the same failing tests twice, gets one
+# fresh-eyes diagnosis (task 1269) on the deep tier's model; these two name another.
+# diagnose_repeat_model = "opus"
+# diagnose_repeat_effort = "high"
 # Where a task's build directory is, if the test command puts it outside the worktree. It must
 # contain `{task}`. When the task lands the directory is removed (a canceled or failed task keeps
 # its, like its worktree), and the reconcile sweep removes those of landed tasks that were missed.
