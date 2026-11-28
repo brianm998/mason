@@ -50,6 +50,7 @@ mod hosts;
 mod init;
 mod node;
 mod progress;
+mod prompts;
 mod remote;
 mod remove;
 mod resources;
@@ -136,6 +137,9 @@ mason: command-line client for the MASON pipeline
   mason debt list | run <id>          what was skipped and not yet proven; run one on the base branch
   mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
   mason test parse <parser> <file> [--min N]   read a results file the way a suite would, and judge it
+  mason prompts eval [--project P] [--step review|diagnose|explore] [--against REV] [--candidate REV]
+                                      replay past read-only steps under the prompts of two revisions and grade both
+  mason prompts eval add <task> --step S --expect TEXT [--head REV]   write a case from a finished task
   mason logs <id> [--follow]
   mason status [--json] [--watch]     with --watch, follow every running step's progress
   mason hosts [--json]                this Mac, each node and GitHub, with what runs on each now
@@ -146,6 +150,7 @@ mason: command-line client for the MASON pipeline
              [--tracker local|github] [--agent claude|codex] [--agent-bin P] [--sessions N]
              [--suites accept|skip] [--base B] [--landing direct|direct-ci|pr|batched]
              [--alerts sound,speech,email,push|none] [--ci-workflow yes|no] [--id ID]
+             [--test CMD] [--placement local|favor-local|favor-remote|remote]
              [--land no|merge|push|pr] [--no-prove] [--force]
                                       guided setup: writes .mason/ and the Filing notes on branch
                                       mason/setup and the project file; lands it only on --land
@@ -666,6 +671,13 @@ fn main() {
                 remote::COMMANDS
             )),
         }
+    }
+    if cmd == "prompts" {
+        exit(prompts::run(
+            std::mem::take(&mut a.rest),
+            &config_dir,
+            &data_dir,
+        ));
     }
     if cmd == "remove" {
         exit(remove::run(std::mem::take(&mut a.rest), &config_dir));
