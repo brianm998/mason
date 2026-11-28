@@ -209,6 +209,22 @@ pub fn develop_prompt(
     )
 }
 
+/// The prompt for a develop round whose only reason is a conflict: resolve it and submit.
+pub fn conflict_prompt(task: u64, title: &str, p: &ProjectCfg, feedback: &str) -> String {
+    format!(
+        "You are developing task #{task} (\"{title}\") in project {proj}, in your own git worktree \
+         on its own branch. Your change is done; this round is only about a merge conflict.\n\n\
+         ---\n{feedback}\n---\n\n\
+         Resolve the conflict, keeping the intent of both sides: your change and every line the \
+         base branch landed. Check each conflicted file for leftover markers and for lines the \
+         merge dropped, build what you touched, commit, and call submit_change with the commit \
+         hash from `git rev-parse HEAD`. The test step then tests the merged tree. Do not start \
+         other work and do not run the whole workspace's tests. {progress}",
+        proj = p.id,
+        progress = PROGRESS_LINE,
+    )
+}
+
 pub fn review_prompt(
     task: u64,
     title: &str,
@@ -342,6 +358,14 @@ pub fn from_pack(pack: &str, v: &PackVars) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conflict_prompt_asks_only_for_the_resolution() {
+        let p = proj();
+        let t = conflict_prompt(7, "Title", &p, "files: a.rs");
+        assert!(t.contains("only about a merge conflict") && t.contains("a.rs"));
+        assert!(!t.contains("run_check"));
+    }
+
     use super::*;
     use std::path::PathBuf;
     use std::time::Duration;

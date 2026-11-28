@@ -4017,6 +4017,30 @@ fn change_validator(
                 problems.push(crate::markers::refusal(&found));
             }
         }
+        // Landing's dropped-lines audit, now: a merge of the base that lost a landed line is
+        // refused with the lines, so the agent fixes it in this round (s1338). Lines the
+        // submission lists under `removes` are on purpose.
+        if !analyst {
+            let removes: Vec<mason_landing::audit::Removal> = args["removes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| {
+                            Some(mason_landing::audit::Removal {
+                                file: r["file"].as_str()?.to_string(),
+                                line: r["line"].as_str()?.to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Ok(dropped) = crate::landing::dropped_in_branch(&wt, &base_ref, "HEAD", &removes)
+            {
+                if !dropped.is_empty() {
+                    problems.push(mason_landing::audit::feedback(&dropped));
+                }
+            }
+        }
         // Nor is a secret or an owner-banned word.
         if let Ok(found) = crate::contentscan::added_since(&content.rules(), &wt, &base_ref, "HEAD")
         {
@@ -4261,6 +4285,21 @@ fn pack_candidates(step_prompt: Option<&str>, kind: &str, reason: Option<&str>) 
     v
 }
 
+/// Is a develop round only about a conflict (with the base, the batch, or dropped lines)? The
+/// merge conflicts now (`conflicts_now`) or the last send-back was a conflict; no other
+/// feedback came with it and the owner left no note.
+fn conflict_only_round(
+    conflicts_now: bool,
+    prior_reason: Option<&str>,
+    prior_blank: bool,
+    no_note: bool,
+) -> bool {
+    let prior_conflict = prior_reason.is_some_and(|r| r.trim() == "conflict");
+    no_note
+        && ((conflicts_now && (prior_blank || prior_conflict))
+            || (!conflicts_now && prior_conflict))
+}
+
 fn agent_job(c: &Ctx) {
     let Some(kind) = contract_kind(c.state) else {
         return c.fail(format!(
@@ -4278,7 +4317,19 @@ fn agent_job(c: &Ctx) {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok());
     let mut feedback = std::fs::read_to_string(dir.join("feedback.txt")).ok();
+    // Whether this round is only about a conflict: nothing but the conflict's own feedback (or
+    // none yet, when the merge conflicts now) and no owner note (s1338).
+    let prior_reason = feedback
+        .as_ref()
+        .and_then(|_| std::fs::read_to_string(dir.join(ROUND_REASON)).ok());
+    let prior_blank = feedback.as_deref().is_none_or(|f| f.trim().is_empty());
     let one_shot = take_retry_note(&dir);
+    let conflict_only = conflict_only_round(
+        conflicts.is_some(),
+        prior_reason.as_deref(),
+        prior_blank,
+        one_shot.is_none(),
+    );
     let note_shown = one_shot.is_some();
     // A launch that never happens must not use the note up (s1287).
     let unshown = one_shot.clone();
@@ -4365,6 +4416,8 @@ fn agent_job(c: &Ctx) {
     } else {
         None
     };
+    // A conflict round mixed with another reason gets the normal prompt.
+    let round_reason = round_reason.filter(|r| r.trim() != "conflict" || conflict_only);
     let candidates = pack_candidates(c.step.prompt.as_deref(), pack_name, round_reason.as_deref());
     let mut found: Option<String> = None;
     for (i, name) in candidates.iter().enumerate() {
@@ -4400,6 +4453,12 @@ fn agent_job(c: &Ctx) {
         )
     } else {
         match kind {
+            StepKind::Develop if conflict_only && !review_task => crate::prompts::conflict_prompt(
+                c.task.0,
+                &c.title,
+                &c.project,
+                feedback.as_deref().unwrap_or_default(),
+            ),
             StepKind::Develop => crate::prompts::develop_prompt(
                 c.task.0,
                 &c.title,
@@ -6683,7 +6742,12 @@ fn land_job(c: &Ctx) {
             let _ = c.d.reload_definition(c.project_id);
         }
         crate::landing::Verdict::SentBack { reason, feedback } => {
-            c.conclude(Outcome::Red, reason, Some(feedback))
+            if reason.starts_with(mason_landing::audit::REASON_PREFIX) {
+                let round = c.round();
+                c.conclude_round(Outcome::Red, reason, Some(feedback), round, "conflict")
+            } else {
+                c.conclude(Outcome::Red, reason, Some(feedback))
+            }
         }
         crate::landing::Verdict::Conflict { reason, feedback } => c.conflict(reason, feedback),
         crate::landing::Verdict::Failed(why) => c.fail(format!("landing failed: {why}")),
@@ -7408,6 +7472,84 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
         let text = std::fs::read_to_string(note).unwrap();
         assert!(text.contains("scripts/run.sh:2"), "{text}");
+    }
+
+    /// `main` adds `base_line` to `f.txt` after the branch point; the branch merges main and
+    /// resolves with `merged`. Returns the submit result (with `removes`).
+    fn submit_merge(merged: &str, removes: serde_json::Value) -> Result<(), Vec<String>> {
+        let dir = tempfile::tempdir().unwrap().keep();
+        sh(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("f.txt"), "one\ntwo\n").unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-qm", "init"]);
+        sh(&dir, &["checkout", "-q", "-b", "work"]);
+        std::fs::write(dir.join("f.txt"), "one\ntwo\nmine\n").unwrap();
+        sh(&dir, &["commit", "-qam", "work"]);
+        sh(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("f.txt"), "one\ntwo\nlanded line\n").unwrap();
+        sh(&dir, &["commit", "-qam", "landed"]);
+        sh(&dir, &["checkout", "-q", "work"]);
+        let o = mason_landing::git::command()
+            .arg("-C")
+            .arg(&dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["merge", "main", "-m", "merge"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "the merge must conflict");
+        std::fs::write(dir.join("f.txt"), merged).unwrap();
+        sh(&dir, &["commit", "-qam", "resolve"]);
+        let head = git::rev_parse(&dir, "HEAD").unwrap();
+        let v = change_validator(
+            dir.clone(),
+            "main".into(),
+            "work".into(),
+            mason_definition::Capabilities::now(),
+            None,
+            None,
+            Default::default(),
+            Box::new(|| false),
+        );
+        v(
+            "submit_change",
+            &serde_json::json!({"head": head, "removes": removes}),
+        )
+    }
+
+    #[test]
+    fn submit_refuses_a_merge_that_drops_a_landed_line_and_names_it() {
+        let r = submit_merge("one\ntwo\nmine\n", serde_json::json!([]));
+        let problems = r.unwrap_err();
+        assert!(
+            problems.iter().any(|p| p.contains("f.txt: landed line")),
+            "{problems:?}"
+        );
+        let r = submit_merge(
+            "one\ntwo\nmine\n",
+            serde_json::json!([{"file": "f.txt", "line": "landed line", "reason": "mine replaces it"}]),
+        );
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn submit_accepts_a_merge_that_keeps_both_sides() {
+        let r = submit_merge("one\ntwo\nlanded line\nmine\n", serde_json::json!([]));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn a_conflict_round_is_conflict_only_unless_mixed() {
+        // The merge conflicts now, nothing else came with it.
+        assert!(conflict_only_round(true, None, true, true));
+        // The last send-back was a conflict (or dropped lines).
+        assert!(conflict_only_round(false, Some("conflict"), false, true));
+        // A test failure's feedback is still there: mixed.
+        assert!(!conflict_only_round(true, Some("fix"), false, true));
+        // A plain fix round.
+        assert!(!conflict_only_round(false, Some("fix"), false, true));
+        assert!(!conflict_only_round(false, None, true, true));
+        // An owner's note makes it mixed.
+        assert!(!conflict_only_round(true, None, true, false));
     }
 
     #[test]

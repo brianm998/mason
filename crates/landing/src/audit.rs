@@ -430,11 +430,14 @@ pub fn review_block(pairs: &[Replaced]) -> String {
     s
 }
 
+/// How [`reason`] starts.
+pub const REASON_PREFIX: &str = "conflict resolution dropped";
+
 /// The one-line reason for a send-back.
 pub fn reason(d: &[Dropped]) -> String {
     let files: BTreeSet<&str> = d.iter().map(|x| x.file.as_str()).collect();
     format!(
-        "conflict resolution dropped {} landed line(s) in: {}",
+        "{REASON_PREFIX} {} landed line(s) in: {}",
         d.len(),
         files.into_iter().collect::<Vec<_>>().join(", ")
     )
