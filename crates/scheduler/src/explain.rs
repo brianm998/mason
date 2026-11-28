@@ -833,6 +833,27 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_says_who_is_next_ahead_with_priority_and_start() {
+        let mut w = wait(vec![], "#91");
+        w.next_ahead = Some(Place {
+            label: "#41 test".into(),
+            priority: 1,
+            started: 1_000,
+        });
+        let text = explain(&w, 1_000 + 3 * 3_600_000);
+        assert!(
+            text.ends_with("; ahead: #41 high, started 3 h ago"),
+            "{text}"
+        );
+        w.next_ahead = Some(Place {
+            label: "#7".into(),
+            priority: 3,
+            started: 0,
+        });
+        assert!(explain(&w, 60_000).ends_with("; ahead: #7 low, started 1 min ago"));
+    }
+
+    #[test]
     fn the_sentence_from_the_design() {
         let w = wait(
             vec![Ahead {

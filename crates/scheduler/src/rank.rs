@@ -254,4 +254,90 @@ mod tests {
         assert_eq!(u.priority(), 0);
         assert_eq!((u.started(), u.id()), (7, 3));
     }
+
+    #[test]
+    fn priority_levels_go_urgent_high_normal_low_whatever_the_start() {
+        let urgent = r(false, 0, 90, 1);
+        let high = r(false, 1, 50, 2);
+        let normal = r(false, 2, 10, 3);
+        let low = r(false, 3, 1, 4);
+        assert!(urgent < high);
+        assert!(high < normal);
+        assert!(normal < low);
+        assert!(urgent < normal && urgent < low && high < low);
+        assert!(low > urgent && low > high && low > normal);
+    }
+
+    #[test]
+    fn the_same_priority_goes_by_start_then_by_id() {
+        let early = r(false, 2, 5, 9);
+        let late = r(false, 2, 6, 1);
+        assert!(early < late, "the earlier start wins over the lower id");
+        assert!(r(false, 2, 5, 1) < r(false, 2, 5, 2));
+        assert!(r(false, 2, 5, 2) > r(false, 2, 5, 1));
+        assert_eq!(r(false, 2, 5, 1), r(false, 2, 5, 1));
+        assert_ne!(r(false, 2, 5, 1), r(false, 2, 6, 1));
+        assert!(early.started() < late.started());
+        assert!(late.id() < early.id());
+    }
+
+    #[test]
+    fn the_bands_go_person_landing_holding_work_debt() {
+        let person = r(true, 3, 99, 5);
+        let landing = r(false, 3, 99, 5).landing();
+        let holding = r(false, 3, 99, 5).holding();
+        let work = r(false, 0, 1, 1);
+        let debt = r(false, 0, 1, 1).debt();
+        assert!(person < landing);
+        assert!(landing < holding);
+        assert!(holding < work);
+        assert!(work < debt);
+        assert!(landing.is_landing() && !holding.is_landing() && !work.is_landing());
+        assert!(debt.is_debt() && !work.is_debt() && !landing.is_debt());
+        assert!(!person.is_debt() && !person.is_landing());
+    }
+
+    #[test]
+    fn a_debt_ignores_priority_and_goes_by_when_it_was_owed() {
+        let urgent_late = r(false, 0, 30, 1).debt();
+        let low_early = r(false, 3, 20, 2).debt();
+        assert!(
+            low_early < urgent_late,
+            "oldest first, whatever the priority"
+        );
+        assert!(r(false, 3, 20, 2).debt() < r(false, 3, 20, 3).debt());
+        assert!(
+            r(false, 0, 99, 1) < low_early,
+            "any task work goes before a debt"
+        );
+        assert!(r(false, 3, 99, 1).holding() < low_early);
+        assert!(r(false, 3, 99, 1).landing() < urgent_late);
+    }
+
+    #[test]
+    fn steps_left_are_shown_and_never_order() {
+        let far = Rank::new(false, 9, 2, 1, 1, false);
+        let near = Rank::new(false, 0, 2, 2, 2, false);
+        assert_eq!(far.steps(), 9);
+        assert_eq!(near.steps(), 0);
+        assert!(
+            far < near,
+            "the older task goes first although it is further from landing"
+        );
+        assert!(Rank::new(false, 0, 2, 1, 1, true) == Rank::new(false, 0, 2, 1, 1, false));
+        assert_eq!(far.check(), far);
+        assert!(far.check() < near.check());
+        assert_eq!(far.priority(), 2);
+    }
+
+    #[test]
+    fn a_person_keeps_the_place_whatever_is_asked_of_the_rank() {
+        let person = r(true, 3, 99, 9);
+        assert!(person.interactive());
+        assert_eq!(person.landing(), person);
+        assert_eq!(person.holding(), person);
+        assert_eq!(person.debt(), person);
+        assert!(person < r(false, 0, 0, 0).landing());
+        assert!(!r(false, 0, 0, 0).interactive());
+    }
 }

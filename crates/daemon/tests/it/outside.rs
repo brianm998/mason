@@ -213,6 +213,8 @@ fn steps_remaining_do_not_order_outside_work_and_priority_does() {
         at(&order, "m-near-low") < at(&order, "other done"),
         "{order:?}"
     );
+    assert_eq!(order.len(), 2, "{order:?}");
+    assert!(matches!(b.lease_poll(id), LeaseState::Waiting { .. }));
     b.lease_close(id);
     near.stop();
 }

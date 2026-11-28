@@ -683,6 +683,89 @@ fn an_older_task_goes_first_however_far_along_a_younger_one_is_and_a_landing_goe
     assert_eq!(order, vec![land, old, near]);
 }
 
+#[test]
+fn a_waiting_queue_is_granted_by_priority_then_start_with_debts_and_landings_at_the_ends() {
+    let mut l = Ledger::new();
+    l.set_capacity("test-suite", 1, Kind::Machine);
+    let ts = || Needs::of(&[("test-suite", 1)]);
+    let hold = l.submit(Rank::new(false, 1, 2, 0, 0, false), ts(), "h", 0);
+    assert_eq!(l.schedule(0, None, None).grants, vec![hold]);
+    let debt = l.submit(Rank::new(false, 0, 0, 1, 1, false).debt(), ts(), "debt", 1);
+    let low_old = l.submit(Rank::new(false, 1, 3, 5, 2, false), ts(), "low old", 2);
+    let normal_new = l.submit(Rank::new(false, 1, 2, 90, 3, false), ts(), "normal new", 3);
+    let normal_old = l.submit(Rank::new(false, 9, 2, 10, 4, false), ts(), "normal old", 4);
+    let high_new = l.submit(Rank::new(false, 9, 1, 99, 5, false), ts(), "high new", 5);
+    let land = l.submit(
+        Rank::new(false, 9, 3, 99, 6, false).landing(),
+        ts(),
+        "land",
+        6,
+    );
+    let mut got = vec![];
+    let mut held = hold;
+    for n in 0..6 {
+        l.release(held);
+        let p = l.schedule(10 + n, None, None);
+        assert_eq!(p.grants.len(), 1);
+        held = p.grants[0];
+        got.push(held);
+    }
+    assert_eq!(
+        got,
+        vec![land, high_new, normal_old, normal_new, low_old, debt]
+    );
+    assert_eq!(got.len(), 6);
+    assert!(got.iter().all(|g| *g != hold));
+    assert_eq!(got[0], land);
+    assert_eq!(got[5], debt);
+    assert_ne!(got[1], got[2]);
+    assert!(l.snapshot().waiting.is_empty());
+}
+
+#[test]
+fn the_snapshot_lists_waiters_in_the_order_the_plan_takes_them() {
+    let mut l = Ledger::new();
+    l.set_capacity("compile", 1, Kind::Machine);
+    let hold = l.submit(
+        Rank::new(false, 1, 2, 0, 0, false),
+        Needs::of(&[("compile", 1)]),
+        "h",
+        0,
+    );
+    assert_eq!(l.schedule(0, None, None).grants, vec![hold]);
+    let young_high = l.submit(
+        Rank::new(false, 5, 1, 50, 1, false),
+        Needs::of(&[("compile", 1)]),
+        "young high",
+        1,
+    );
+    let old_normal = l.submit(
+        Rank::new(false, 1, 2, 10, 2, false),
+        Needs::of(&[("compile", 1)]),
+        "old normal",
+        2,
+    );
+    let order: Vec<u64> = l.snapshot().waiting.iter().map(|r| r.id).collect();
+    assert_eq!(order, vec![young_high, old_normal]);
+    let late: Vec<u64> = l
+        .snapshot_at(10_000_000)
+        .waiting
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(late, order, "waiting longer does not move a request");
+    let p = l.schedule(3, None, None);
+    assert!(p.grants.is_empty());
+    assert_eq!(p.waits[&young_high].position, 1);
+    assert_eq!(p.waits[&old_normal].position, 2);
+    assert!(l.is_waiting(young_high) && l.is_waiting(old_normal));
+    assert!(explain(&p.waits[&old_normal], 3).contains("ahead: young high"));
+    assert!(!explain(&p.waits[&old_normal], 3).contains("normal"));
+    assert!(explain(&p.waits[&old_normal], 3).contains("high"));
+    assert!(p.waits[&old_normal].next_ahead.is_some());
+    assert!(p.waits[&young_high].next_ahead.is_none());
+}
+
 /// 2026-11-13: two waiters that need one `compile` and one `test-suite` each, with every
 /// test-suite slot taken, held back every compile-only request with `compile` idle. Then they set
 /// aside one compile slot each; since s471 only the first in line does.

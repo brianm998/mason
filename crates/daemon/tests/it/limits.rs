@@ -340,6 +340,10 @@ fn priority_orders_waiters_before_start_and_start_before_progress() {
     let c = b.compilation();
     let order: Vec<&str> = c.pending.iter().map(|w| w.label.as_str()).collect();
     assert_eq!(order, ["far, P0, young", "far, P2, old", "near, P2, young"]);
+    assert_eq!(c.pending.len(), 3);
+    assert!(c.pending.iter().all(|w| !w.landing && !w.interactive));
+    assert_eq!(c.pending[0].steps_remaining, 4);
+    assert_eq!(c.pending[2].steps_remaining, 2);
     assert!(c.rules.contains("the most urgent task"), "{}", c.rules);
 }
 
