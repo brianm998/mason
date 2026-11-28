@@ -163,11 +163,11 @@ pub fn execute_split(
                     std::thread::sleep(pause);
                 }
                 loop {
-                    let n = next.fetch_add(1, Ordering::SeqCst);
-                    if n >= jobs.len() || abort.load(Ordering::SeqCst) {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= jobs.len() || abort.load(Ordering::SeqCst) {
                         break;
                     }
-                    let i = order[n];
+                    let i = order[i];
                     let mut waited = 0u32;
                     let r = loop {
                         let started = std::cell::Cell::new(false);
