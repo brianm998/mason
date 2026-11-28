@@ -197,6 +197,7 @@ mason: command-line client for the MASON pipeline
   mason editor show|op|undo|redo|discard|simulate|apply [--project P]   the pipeline editor, without a screen
   mason definition show [--project P] | reload [--project P]
   mason project reload [--project P]      re-read ~/.config/mason/projects/P.toml, no restart
+  mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
   mason node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]
@@ -1380,6 +1381,31 @@ fn main() {
                 } else {
                     println!("Nothing was changed. Run `mason project rename {old} {new} --yes` to do it.");
                 }
+                return;
+            }
+            if sub == "set" {
+                let project = project_of(&mut a);
+                let key = a.pos().unwrap_or_else(|| {
+                    die("set which key? mason project set --project P KEY VALUE")
+                });
+                let val = a.pos().unwrap_or_else(|| {
+                    die("set it to what? mason project set --project P KEY VALUE")
+                });
+                finish(&a);
+                let v: Value = if val == "none" {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&val).unwrap_or(Value::String(val))
+                };
+                let r = or_die(d.call(
+                    "POST",
+                    &format!("/projects/{project}/settings"),
+                    Some(&json!({"set": {key.clone(): v}})),
+                ));
+                if json_out {
+                    return println!("{r:#}");
+                }
+                println!("{project}: {key} set; {r}");
                 return;
             }
             if sub != "reload" {

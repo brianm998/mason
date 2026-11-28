@@ -56,6 +56,7 @@ pub mod hostloss;
 pub mod http;
 pub mod hung;
 pub mod improve;
+pub mod inflight;
 pub mod introspect;
 pub mod jobs;
 pub mod knownred;

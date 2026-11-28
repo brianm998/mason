@@ -436,7 +436,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "full": {"type": "boolean",
                     "description": "Optional. Run everything, as the landing batch does. Rarely needed: the test step runs what your change affects. After a red run, an unscoped run_check re-runs only the tests that failed and the crates you changed."},
                 "why": {"type": "string",
-                    "description": "Optional. With full: true, say why everything is needed; it is logged with the check."}
+                    "description": "Optional. With full: true, say why everything is needed; it is logged with the check."},
+                "merge_base": {"type": "boolean",
+                    "description": "Optional. Merge the base into your branch before this check. Without it the base is merged only when it changed a file you changed, a red you saw is fixed on it, or it moved far; the test step always merges it."}
             }),
             &["name"],
         ),
@@ -1243,6 +1245,9 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             if a.get("changed").is_some_and(|c| !c.is_boolean()) {
                 p.push("changed: must be true or false".into());
             }
+            if a.get("merge_base").is_some_and(|c| !c.is_boolean()) {
+                p.push("merge_base: must be true or false".into());
+            }
         }
         "report_progress" => {
             text(a, "message", 300, &mut p);
@@ -1315,6 +1320,9 @@ pub struct CheckScope {
     pub changed: bool,
     /// Run everything, even after a red full run (s523). Not a narrowing: `is_empty` ignores it.
     pub full: bool,
+    /// Merge the base into the worktree before this check, even if it changed nothing the branch
+    /// changed (#1282). Not a narrowing.
+    pub merge_base: bool,
     /// Why `full` was asked for (logged with the check; never required).
     pub why: Option<String>,
     /// The call's id, made by `mason-mcp` and sent again unchanged when it replays the call
@@ -1339,6 +1347,10 @@ impl CheckScope {
             packages: list("packages"),
             changed: a.get("changed").and_then(Value::as_bool).unwrap_or(false),
             full: a.get("full").and_then(Value::as_bool).unwrap_or(false),
+            merge_base: a
+                .get("merge_base")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             why: a
                 .get("why")
                 .and_then(Value::as_str)
@@ -2767,6 +2779,7 @@ mod tests {
                 packages: vec!["mason-daemon".into()],
                 changed: true,
                 full: false,
+                merge_base: false,
                 why: None,
                 call: None
             }
