@@ -123,6 +123,25 @@ pub fn diagnose_entry(
     )
 }
 
+/// The model and effort of the repeated-red diagnosis (task 1269): the deep tier's entry, then
+/// the project's `diagnose_repeat_model` and `diagnose_repeat_effort`.
+pub fn repeat_entry(
+    eff: &Effective,
+    project: (Option<String>, Option<String>),
+) -> (Entry, MapSource) {
+    mason_definition::tiers::resolve_diagnose(
+        eff.mapping.entry(
+            mason_definition::tiers::Tier::Deep,
+            mason_definition::tiers::Level::default(),
+        ),
+        None,
+        Entry {
+            model: project.0,
+            effort: project.1,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

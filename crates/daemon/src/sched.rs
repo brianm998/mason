@@ -3884,7 +3884,7 @@ pub fn is_check_lease(label: &str) -> bool {
 pub fn gha_kind(label: &str) -> &'static str {
     if label.starts_with("batch") {
         "landing"
-    } else if label.starts_with("debt") {
+    } else if label.starts_with("debt") || label.contains("scheduled full test") {
         "debt"
     } else if label.contains(" check") {
         "check"
@@ -5141,6 +5141,12 @@ pub(crate) mod tests {
 
     fn macos_run() -> BTreeMap<String, u32> {
         BTreeMap::from([("gha".to_string(), 1), ("gha-macos".to_string(), 1)])
+    }
+
+    #[test]
+    fn the_scheduled_full_test_is_shown_at_debt_rank() {
+        assert_eq!(gha_kind("scheduled full test"), "debt");
+        assert_eq!(gha_kind("debt #1"), "debt");
     }
 
     #[test]

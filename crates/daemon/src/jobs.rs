@@ -2406,7 +2406,20 @@ impl TestChecks {
                     match narrow(scope, crate::scope::wants_tests(&dc)) {
                         Ok(n) => {
                             suite.command = crate::scope::expand(&dc, &n, false);
-                            suite.dev_shard_command = crate::suites::dev_shard_for(&suite, &n);
+                            // A pick with name filters splits too when its recorded time is
+                            // long (#1278).
+                            let est = match &n {
+                                crate::scope::Narrow::Targets(g) => self
+                                    .slots
+                                    .d
+                                    .store
+                                    .target_medians(&self.project, &suite.name)
+                                    .ok()
+                                    .and_then(|m| crate::targettimes::upper_estimate_ms(g, &m)),
+                                _ => None,
+                            };
+                            suite.dev_shard_command =
+                                crate::suites::dev_shard_for_long(&suite, &n, est);
                             // Split across the suite's runners on GitHub (#880, #873).
                             if suite.dev_shard_command.is_some() && suite.shards > 1 {
                                 suite.narrowed = true;
@@ -2794,6 +2807,22 @@ impl TestChecks {
             let red = (failed && !failing.is_empty()).then(|| failing.clone());
             save_last_red(&self.log_dir, self.task, self.run, red.as_deref());
             *self.last_red.lock().unwrap_or_else(|e| e.into_inner()) = red;
+            // A develop step's full runs are recorded, so one that goes in circles is seen
+            // (s511), and gets a fresh-eyes diagnosis when it does (task 1269).
+            if self.base_fold.is_some() {
+                let d = &self.slots.d;
+                let _ = d
+                    .store
+                    .put_check_run(self.task, self.run, now_ms(), !failed, &failing);
+                if let Some(circle) = crate::circling::of_task(d, TaskId(self.task)) {
+                    crate::repeatred::on_circling(
+                        d,
+                        TaskId(self.task),
+                        StepRunId(self.run),
+                        circle.tests,
+                    );
+                }
+            }
         }
         if auto_narrowed {
             let n = red.as_ref().map_or(0, |r| r.len());
@@ -4361,6 +4390,16 @@ fn agent_job(c: &Ctx) {
                     _ => note,
                 });
             }
+        }
+    }
+    // Four send-backs in all, or two for one reason: the round starts with a diagnosis note
+    // (task 1288). Rounds are still allowed.
+    if kind == StepKind::Develop {
+        if let Some(note) = crate::roundbudget::note(&crate::roundbudget::of_task(&dir)) {
+            feedback = Some(match feedback {
+                Some(f) if !f.trim().is_empty() => format!("{note}\n{f}"),
+                _ => note,
+            });
         }
     }
     let decisions = std::fs::read_to_string(dir.join("decisions.txt")).ok();
@@ -6042,6 +6081,16 @@ fn command_job(c: &Ctx) {
                 // known red. (A timeout, a signal or a red with no names read is never recorded.)
                 if let Some(p) = persistent.as_ref().filter(|p| !p.is_empty()) {
                     record(false, p);
+                }
+                // The same red as the round before: a fresh-eyes note for the next develop round
+                // (task 1269). Not on the last round, which has none after it. A red whose tests
+                // were not read breaks the chain.
+                if is_test {
+                    if !rest_new.is_empty() && !crate::exhausted::is_last_round(c) {
+                        crate::repeatred::on_test_red(&c.d, c.task, c.run, &rest_new);
+                    } else {
+                        crate::repeatred::keep_last_red(&c.task_dir(), &rest_new);
+                    }
                 }
                 let (reason, feedback) = match &persistent {
                     Some(p) if k > 0 => {

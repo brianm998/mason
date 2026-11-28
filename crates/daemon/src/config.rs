@@ -1203,6 +1203,11 @@ pub struct ProjectCfg {
     pub diagnose_model: Option<String>,
     /// Its effort (`diagnose_effort`), one of the provider's efforts.
     pub diagnose_effort: Option<String>,
+    /// The model of the repeated-red diagnosis (`diagnose_repeat_model`, task 1269); the deep
+    /// tier's when unset.
+    pub diagnose_repeat_model: Option<String>,
+    /// Its effort (`diagnose_repeat_effort`).
+    pub diagnose_repeat_effort: Option<String>,
     /// `[review] validate` (default true): a review that asks for changes is first checked by a
     /// read-only validation session (task 1134).
     pub review_validate: bool,
@@ -2017,6 +2022,14 @@ impl ProjectCfg {
                 "diagnose_effort",
                 self.diagnose_effort.clone().unwrap_or_default(),
             ),
+            (
+                "diagnose_repeat_model",
+                self.diagnose_repeat_model.clone().unwrap_or_default(),
+            ),
+            (
+                "diagnose_repeat_effort",
+                self.diagnose_repeat_effort.clone().unwrap_or_default(),
+            ),
             ("priority_jump", self.priority_jump.to_string()),
             ("reuse_green", self.reuse_green.to_string()),
         ]
@@ -2095,6 +2108,34 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             }
         }
     };
+    let diagnose_repeat_model = match doc.get("diagnose_repeat_model") {
+        None => None,
+        Some(v) => match v.as_str().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => Some(m.to_string()),
+            None => {
+                return Err(format!(
+                    "{id}: `diagnose_repeat_model` must be a non-empty string"
+                ))
+            }
+        },
+    };
+    let diagnose_repeat_effort = match doc.get("diagnose_repeat_effort") {
+        None => None,
+        Some(v) => {
+            let efforts = crate::tiermap::effort_levels(agent.provider);
+            match v.as_str() {
+                Some(e) if efforts.iter().any(|x| x == e) => Some(e.to_string()),
+                Some(e) => {
+                    return Err(mason_definition::tiers::bad_effort(
+                        &format!("{id}: `diagnose_repeat_effort`"),
+                        e,
+                        &efforts,
+                    ))
+                }
+                None => return Err(format!("{id}: `diagnose_repeat_effort` must be a string")),
+            }
+        }
+    };
     let validate_model = match doc.get("validate_model") {
         None => None,
         Some(v) => match v.as_str().map(str::trim).filter(|m| !m.is_empty()) {
@@ -2169,6 +2210,8 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .unwrap_or(true),
         diagnose_model,
         diagnose_effort,
+        diagnose_repeat_model,
+        diagnose_repeat_effort,
         review_validate,
         validate_model,
         validate_effort,
