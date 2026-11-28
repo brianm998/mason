@@ -287,7 +287,7 @@ fn a_floor_set_to_github_goes_there() {
     });
     std::thread::sleep(std::time::Duration::from_secs(3));
     let all = reqs.lock().unwrap().clone();
-    assert!(all.iter().any(|r| r.contains("build.sh")), "DUMP {all:#?}");
+    assert!(all.iter().any(|r| r.contains("build.sh")), "DUMP {:#?}", all.iter().map(|r| r.split("\r\n\r\n").nth(1).unwrap_or("").to_string()).collect::<Vec<_>>());
 }
 
 #[test]
