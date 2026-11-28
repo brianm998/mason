@@ -1,0 +1,3 @@
+crates/daemon/src/affected.rs
+crates/core/src/usage_text.rs
+docs/x.md
