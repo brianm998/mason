@@ -23,8 +23,7 @@ use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::*;
 use mason_store::TriageRow;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A row's `action` when the session answered.
@@ -33,8 +32,6 @@ pub const ANSWERED: &str = "answered";
 pub const ESCALATED: &str = "escalated";
 /// The most sessions one task gets: a task that asks again and again is the owner's.
 pub const MAX_PER_TASK: usize = 4;
-
-static RUNNING: Mutex<BTreeSet<(u64, String)>> = Mutex::new(BTreeSet::new());
 
 /// A task just asked a question.
 pub fn on_question(d: &Arc<Daemon>, task: TaskId) {
@@ -61,10 +58,13 @@ fn start(d: &Arc<Daemon>, task: TaskId) {
     let failure = matches!(t.state, State::Failed | State::Landing);
     drop(w);
     // One session for one card.
-    if !RUNNING
+    let mark = format!("triage:{}:{hash}", task.0);
+    if !d
+        .intro
+        .running
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert((task.0, hash.clone()))
+        .insert(mark.clone())
     {
         return;
     }
@@ -87,10 +87,11 @@ fn start(d: &Arc<Daemon>, task: TaskId) {
                     false,
                 );
             }
-            RUNNING
+            d.intro
+                .running
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&(task.0, hash));
+                .remove(&mark);
             d.poke();
         });
 }

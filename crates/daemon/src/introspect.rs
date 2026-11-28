@@ -174,7 +174,7 @@ impl ProjectCfg {
 /// What the daemon remembers between ticks.
 #[derive(Default)]
 pub struct Runtime {
-    running: Mutex<BTreeSet<String>>,
+    pub(crate) running: Mutex<BTreeSet<String>>,
     /// The last cycle's summary, for the Health page.
     last: Mutex<Option<Value>>,
     /// The quiet timer of each full-test schedule, by row name (s782). Kept in memory: a

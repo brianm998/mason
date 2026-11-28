@@ -162,7 +162,7 @@ pub fn topics(text: &str) -> Vec<Topic> {
 /// Paths in `text` that are on `PROTECTED`.
 pub fn protected_paths(text: &str) -> Vec<String> {
     text.split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;:".contains(c))
-        .map(|t| t.trim_matches(|c: char| ".!?*".contains(c)))
+        .map(|t| t.trim_end_matches(|c: char| ".!?*".contains(c)))
         .filter(|t| t.contains('/') || t.contains('.'))
         .filter(|t| crate::protect::protected_because(t, &[]).is_some())
         .map(String::from)
