@@ -126,12 +126,12 @@ const CHECKS: &str = "#!/bin/sh\nif [ \"$1\" = integration ]; then [ -f red.inte
 fn start(file: &str) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>, PathBuf) {
     let s = Scratch::new(
         "true",
-        json!({"steps": {"develop": [
+        json!({"steps": {"develop": [[
             {"sh": format!(
                 "sleep 3; echo x > {file} && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"
             )},
             {"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}
-        ]}}),
+        ]]}}),
     );
     let (trigger, status, log) = ci_scripts(s.root.path(), &s.origin);
     s.write_project(
