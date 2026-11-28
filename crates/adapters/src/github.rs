@@ -1094,11 +1094,10 @@ impl BuildSystemAdapter for GitHub {
                     Some("success" | "neutral" | "skipped") => {
                         passed.insert(name.to_string());
                     }
-                    Some(_) => {
-                        if !failed.iter().any(|f| f == name) {
-                            failed.push(name.to_string());
-                        }
+                    Some(_) if !failed.iter().any(|f| f == name) => {
+                        failed.push(name.to_string());
                     }
+                    Some(_) => {}
                 }
             }
         }
