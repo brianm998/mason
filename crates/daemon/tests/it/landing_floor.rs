@@ -263,12 +263,14 @@ fn floor_github_world(landing: &str, files: &[(&str, &str)]) -> (W, Arc<AtomicUs
 
 #[test]
 fn the_floor_builds_here_while_the_switch_says_github_and_lands() {
-    let (w, _github, reqs) = floor_github_world("window = \"1s\"\n", &[]);
+    let (w, github, reqs) = floor_github_world("window = \"1s\"\n", &[]);
     let t = w.task("alpha", &[("a/ok.txt", "1")]);
     wait_for("the batch to land", 90, || w.landed(t));
     // Other runs in this world (the task's own suites) follow the global switch and may reach
-    // GitHub; the floor's build must not. Wait out the recorder's read timeout first.
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    // GitHub; the floor's build must not. Wait until every connection's request is recorded.
+    wait_for("every request to be recorded", 30, || {
+        reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
+    });
     let hit = reqs
         .lock()
         .unwrap()
@@ -285,7 +287,9 @@ fn a_floor_set_to_github_goes_there() {
     wait_for("the floor to reach GitHub", 90, || {
         github.load(Ordering::SeqCst) > 0
     });
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    wait_for("the request to be recorded", 30, || {
+        !reqs.lock().unwrap().is_empty()
+    });
     let all = reqs.lock().unwrap().clone();
     assert!(
         all.iter().any(|r| r.contains("-floor-")),
