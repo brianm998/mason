@@ -96,9 +96,9 @@ pub fn category_order(s: State) -> u8 {
     match s {
         State::Exploring => 0,
         State::Developing => 1,
-        State::Testing => 2,
-        State::Review => 3,
-        State::Landing => 4,
+        // Testing and review may come in either order.
+        State::Testing | State::Review => 2,
+        State::Landing => 3,
         _ => 99,
     }
 }

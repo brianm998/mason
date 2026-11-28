@@ -126,9 +126,45 @@ pub fn warnings(def: &Definition, caps: &Capabilities) -> Vec<Problem> {
         look(format!("step.{}", s.name), &s.model, &s.effort);
     }
     unlisted_suites(def, &mut w);
+    review_after_test(def, &mut w);
     dead_empty_impact_entries(def, &mut w);
     pytest_names(def, &mut w);
     w
+}
+
+/// An agent review step that follows a test step, both sending reds back to develop: every
+/// review red then runs the test step again.
+fn review_after_test(def: &Definition, w: &mut Vec<Problem>) {
+    use std::collections::BTreeSet;
+    for r in def
+        .steps
+        .iter()
+        .filter(|s| s.kind == StepType::Agent && s.category == State::Review)
+    {
+        if r.on_red.as_deref() != Some("develop") {
+            continue;
+        }
+        // Does a test step that sends reds to develop lead to this review (transitively)?
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut todo: Vec<&str> = vec![r.name.as_str()];
+        let mut found = false;
+        while let Some(n) = todo.pop() {
+            for s in &def.steps {
+                if s.next.iter().any(|x| x == n) && seen.insert(s.name.as_str()) {
+                    if s.category == State::Testing && s.on_red.as_deref() == Some("develop") {
+                        found = true;
+                    }
+                    todo.push(s.name.as_str());
+                }
+            }
+        }
+        if found {
+            w.push(Problem::new(
+                format!("step.{}", r.name),
+                "a review red re-runs the test step; put review before test",
+            ));
+        }
+    }
 }
 
 /// A suite that narrows a `pytest` run by `{}` alone names its tests as dotted names, which

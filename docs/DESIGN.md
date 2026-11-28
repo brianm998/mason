@@ -173,6 +173,8 @@ Your ten states become fixed categories that every step belongs to, so counts an
 
 *Size: M | Depends on: 3 | If discarded: Parts 5 and 17 need another way to group steps*
 
+Testing and review share a rank: a definition may put either first (the templates run review first, so a review red does not re-run the test step). The diagram shows the default order.
+
 ```mermaid
 flowchart LR
   P[proposed] --> Q[queued] --> E[exploring] --> D[developing] --> T[testing] --> R[review] --> L[landing] --> Z[landed]

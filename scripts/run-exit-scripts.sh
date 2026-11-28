@@ -14,12 +14,19 @@
 #   MASON_EXIT_FALLBACK=1         use the watcher even where timeout(1) exists (tests).
 #   MASON_EXIT_PLAN=1             print the scripts of the shard and exit.
 #   MASON_EXIT_DIR, MASON_EXIT_WEIGHTS   other script directory / weights file (tests).
+#   MASON_EXIT_MEASURED           weights measured from finished runs (scripts/record-exit-weights.sh),
+#                                 same format; they override weights.txt. Default: weights.measured.txt
+#                                 in the script directory, if it exists.
+#   MASON_EXIT_SELECTED           space-separated script paths (even empty, when set): plan over
+#                                 these only, not the whole directory (#1277). The changed-scripts
+#                                 runner uses it, so a shard's load is balanced on what it runs.
 #   MASON_EXIT_REPEAT=N           read by the repetition scripts (s80, s99, s169, s170, s482,
 #                                 s497): how many times each runs its cargo test.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 dir=${MASON_EXIT_DIR:-scripts/exit}
 weights=${MASON_EXIT_WEIGHTS:-$dir/weights.txt}
+measured=${MASON_EXIT_MEASURED:-$dir/weights.measured.txt}
 limit=${MASON_EXIT_SCRIPT_LIMIT_S:-0}
 shard=${MASON_EXIT_SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 
@@ -27,12 +34,17 @@ shard=${MASON_EXIT_SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 plan() {
   local list=()
   local s
-  for s in "$dir"/s[0-9][0-9].sh "$dir"/s[0-9][0-9][0-9].sh "$dir"/s[0-9][0-9][0-9][0-9].sh; do
-    [ -e "$s" ] && list+=("$s")
-  done
+  if [ "${MASON_EXIT_SELECTED+x}" = x ]; then
+    for s in $(printf '%s\n' $MASON_EXIT_SELECTED | sort -u); do list+=("$s"); done
+  else
+    for s in "$dir"/s[0-9][0-9].sh "$dir"/s[0-9][0-9][0-9].sh "$dir"/s[0-9][0-9][0-9][0-9].sh; do
+      [ -e "$s" ] && list+=("$s")
+    done
+  fi
   [ ${#list[@]} -gt 0 ] || return 0
-  printf '%s\n' "${list[@]}" | awk -v si="$si" -v sn="$sn" -v wf="$weights" -v dw="${MASON_EXIT_DEFAULT_WEIGHT:-60}" '
-    BEGIN { while ((getline line < wf) > 0) { split(line, f, " "); if (f[1] ~ /^s[0-9]+$/ && f[2] ~ /^[0-9]+$/) w[f[1]] = f[2] + 0 } }
+  printf '%s\n' "${list[@]}" | awk -v si="$si" -v sn="$sn" -v wf="$weights" -v mf="$measured" -v dw="${MASON_EXIT_DEFAULT_WEIGHT:-60}" '
+    BEGIN { while ((getline line < wf) > 0) { split(line, f, " "); if (f[1] ~ /^s[0-9]+$/ && f[2] ~ /^[0-9]+$/) w[f[1]] = f[2] + 0 }
+      while ((getline line < mf) > 0) { split(line, f, " "); if (f[1] ~ /^s[0-9]+$/ && f[2] ~ /^[0-9]+$/) w[f[1]] = f[2] + 0 } }
     { n++; path[n] = $0; name = $0; sub(/.*\//, "", name); sub(/\.sh$/, "", name)
       wt[n] = (name in w) ? w[name] : dw + 0 }
     END {
