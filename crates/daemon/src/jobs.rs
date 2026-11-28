@@ -2197,6 +2197,20 @@ impl TestChecks {
         // 2026-11-18, 87 of 111 develop checks ran every test binary (about 15 minutes each,
         // docs-only changes too) and the queue for the test slots was hours long. `full: true`
         // runs everything; the test step and the landing batch always do.
+        let orig_scope = scope;
+        // What a suite's last green carries (#1283): an unscoped, `changed` or full check keeps
+        // the task's greens; a scoped one (named tests, packages) neither reads nor moves them.
+        let use_greens = !light && scope.tests.is_empty() && scope.packages.is_empty();
+        let apply_delta = use_greens && !scope.full;
+        let mut greens = if use_greens {
+            crate::greenreuse::load(&self.log_dir)
+        } else {
+            Default::default()
+        };
+        let now_tree = use_greens
+            .then(|| crate::greenreuse::worktree_tree(&self.wt))
+            .flatten();
+        let greens_before = greens.clone();
         let by_default = !light && red.is_none() && scope.is_empty() && !scope.full;
         let defaulted = CheckScope {
             changed: true,
@@ -2258,10 +2272,85 @@ impl TestChecks {
                     continue;
                 }
             };
+            // The suite's last green (#1283): what changed since its tree, and what failed since.
+            let green = greens.get(&name).cloned();
+            let delta: Option<Vec<String>> = match (apply_delta, &green, &now_tree, &paths) {
+                (true, Some(g), Some(now), Some(branch)) => {
+                    crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch)
+                }
+                _ => None,
+            };
+            let from_green = green.clone().filter(|_| delta.is_some());
+            let exit_suite = crate::suites::runs_changed_exit_scripts(&suite);
+            let mut exit_handled = false;
+            let mut exit_picked: Option<Vec<String>> = None;
+            if let (Some(g), Some(d), Some(branch)) = (&from_green, &delta, &paths) {
+                let selected = crate::suites::plan_for(
+                    &def,
+                    &dev.step,
+                    Some(d.clone()),
+                    mason_testing::When::Development,
+                )
+                .iter()
+                .any(|s| s.suite.name == name && s.selected);
+                let own =
+                    exit_suite && !crate::greenreuse::own_exit_scripts(&self.wt, branch).is_empty();
+                let mut carry = crate::greenreuse::plan(selected, &g.failed, own)
+                    == crate::greenreuse::Plan::Carry;
+                if !carry && exit_suite {
+                    // The scripts the changed files select, the branch's own and the failed.
+                    match crate::greenreuse::exit_scripts_to_run(&self.wt, d, branch, &g.failed) {
+                        Some(v) if v.is_empty() => carry = true,
+                        Some(v) => exit_picked = Some(v),
+                        None => {}
+                    }
+                }
+                if carry {
+                    lines.push(crate::greenreuse::carried_line(
+                        &name,
+                        g,
+                        &format!("{} file(s) changed since, none selects it", d.len()),
+                    ));
+                    if let (Some(now), Some(m)) = (&now_tree, greens.get_mut(&name)) {
+                        m.tree = now.clone();
+                    }
+                    continue;
+                }
+                if !exit_suite || exit_picked.is_some() {
+                    lines.push(format!(
+                        "{name}: green since {} carried; this ran what {} file(s) changed since                          it select{}",
+                        g.from,
+                        d.len(),
+                        if g.failed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", and {} that failed since", g.failed.len())
+                        }
+                    ));
+                }
+            }
             // Only the paths this suite may read narrow it; the rest go to other suites.
-            let kept: Option<Vec<String>> = paths
-                .as_deref()
+            let kept: Option<Vec<String>> = delta
+                .as_ref()
+                .or(paths.as_ref())
                 .map(|p| crate::suites::split_for_suite(&def, &sel.suite, p).0);
+            // With a green, the failed names since it are what the suite re-runs; without one,
+            // the last red run's.
+            let red: Option<Vec<String>> = match &from_green {
+                Some(g) => (!g.failed.is_empty()).then(|| g.failed.clone()),
+                None => red.clone(),
+            };
+            let scope: &CheckScope = if from_green.is_some()
+                && red.is_none()
+                && orig_scope.is_empty()
+                && !orig_scope.full
+            {
+                &defaulted
+            } else if from_green.is_some() {
+                orig_scope
+            } else {
+                scope
+            };
             let limit = suite.timeout.unwrap_or(self.timeout).min(self.timeout);
             // The one function that decides where runs go (#698) is asked for this suite.
             let tests_ran = cargo_ran;
@@ -2303,8 +2392,18 @@ impl TestChecks {
             // whole integration binary: on 2026-11-18 two such runs of the daemon's `it` held
             // the small lane for 80 minutes beside the one test-suite slot the owner allowed.
             let mut small = false;
+            if let Some(v) = &exit_picked {
+                suite.command = light_exit_command(&suite.command, v);
+                exit_handled = true;
+                narrowed.push(format!(
+                    "{name}: {} script(s): those the changes since the green select, your own and \
+                     the ones that failed",
+                    v.len()
+                ));
+            }
             // Only this develop-phase check narrows. The test step runs `command` whole.
-            if let Some(names) = &red {
+            if exit_handled {
+            } else if let Some(names) = &red {
                 if let (Some(t), Some(dc)) = (suite.rerun.clone(), suite.dev_command.clone()) {
                     let tests_mode = crate::scope::wants_tests(&dc);
                     let pk = touched
@@ -2329,6 +2428,21 @@ impl TestChecks {
                             suite.build = Some(crate::scope::expand(db, &pk, true));
                         }
                         auto_narrowed = true;
+                    } else if from_green.is_some() && kept.as_deref().is_some_and(|k| k.is_empty())
+                    {
+                        // Nothing changed since the green that this suite reads: only what
+                        // failed since runs again.
+                        let tests = names
+                            .iter()
+                            .map(|n| shell_word(n))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        suite.command = t.replace("{tests}", &tests);
+                        small = true;
+                        narrowed.push(format!(
+                            "{name}: only the {} test(s) that failed since its green",
+                            names.len()
+                        ));
                     }
                 }
             } else if !scope.is_empty() {
@@ -2731,6 +2845,21 @@ impl TestChecks {
                 });
             match &res {
                 Ok(o) if o.passed => {
+                    // A pass over what changed since the green (or over the branch's whole
+                    // selection) is a green of the whole tree; a re-run after a red with no
+                    // green behind it is not (#1283).
+                    if let (true, Some(now)) = (use_greens, &now_tree) {
+                        if from_green.is_some() || red.is_none() {
+                            greens.insert(
+                                name.clone(),
+                                crate::greenreuse::Green {
+                                    tree: now.clone(),
+                                    from: o.id.clone(),
+                                    failed: vec![],
+                                },
+                            );
+                        }
+                    }
                     self.reds.passed(&name);
                     let _ = self
                         .slots
@@ -2738,7 +2867,28 @@ impl TestChecks {
                         .store
                         .clear_red_sightings(self.task, &name, None);
                 }
-                Ok(o) => self.remember_red(&name, &o.id),
+                Ok(o) => {
+                    self.remember_red(&name, &o.id);
+                    // The names that failed stay with the green until a run passes them. A
+                    // failure with no name to keep drops the green: the next run starts from the
+                    // base again.
+                    if use_greens && greens.contains_key(&name) {
+                        let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                            .unwrap_or_else(|| o.full.clone());
+                        let names = if exit_suite {
+                            crate::greenreuse::failed_exit_names(&text)
+                        } else {
+                            crate::rerun::failing_names(&text)
+                        };
+                        if names.is_empty() {
+                            greens.remove(&name);
+                        } else if let Some(g) = greens.get_mut(&name) {
+                            g.failed.extend(names);
+                            g.failed.sort();
+                            g.failed.dedup();
+                        }
+                    }
+                }
                 Err(_) => {}
             }
             match res {
@@ -2791,6 +2941,9 @@ impl TestChecks {
             lines.extend(too_slow);
         }
         self.slots.take_agent_slot_back();
+        if use_greens && greens != greens_before {
+            crate::greenreuse::save(&self.log_dir, &greens);
+        }
         if !any {
             lines.insert(
                 0,
@@ -4539,6 +4692,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Validate => "validate",
         StepKind::Chat => "chat",
         StepKind::Health => "health",
+        StepKind::Triage => "triage",
     };
     // Only while the feedback it was written with is still there.
     let round_reason = if conflicts.is_some() {
@@ -4627,9 +4781,11 @@ fn agent_job(c: &Ctx) {
                     None => p,
                 }
             }
-            StepKind::Diagnose | StepKind::Validate | StepKind::Chat | StepKind::Health => {
-                String::new()
-            }
+            StepKind::Diagnose
+            | StepKind::Validate
+            | StepKind::Chat
+            | StepKind::Health
+            | StepKind::Triage => String::new(),
         }
     };
 

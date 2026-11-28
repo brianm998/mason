@@ -126,6 +126,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             v["edited"] = json!({"count": edits.len(), "at": last["at"], "who": last["who"],
                 "reason": last["reason"], "original_title": edits[0]["title"], "original_body": edits[0]["body"]});
         }
+        v["triage"] = crate::triage::view(d, t.id.0);
         v["owner_notes"] = json!(crate::ownernotes::list(&d.task_dir(t.id)));
         v["review_findings"] = json!(crate::reviewfindings::lines(&d.task_dir(t.id)));
         v["review_rounds"] = json!(crate::reviewrounds::lines(&d.task_dir(t.id)));

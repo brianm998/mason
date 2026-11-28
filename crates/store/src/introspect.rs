@@ -87,7 +87,8 @@ pub struct TriageRow {
     pub id: u64,
     pub task: u64,
     pub question: String,
-    /// `answer`, `close` or `escalate`: what the agent would do. It never does it.
+    /// `answer`, `close` or `escalate`: what the command would do (it does none of it); or
+    /// `answered` / `escalated`: what the answering session did (task 1271).
     pub action: String,
     pub answer: String,
     pub evidence: String,
@@ -434,6 +435,15 @@ impl Store {
             })?;
             rows.collect()
         })
+    }
+
+    /// One task's rows, oldest first.
+    pub fn triage_of(&self, task: u64) -> Result<Vec<TriageRow>, StoreError> {
+        Ok(self
+            .triage()?
+            .into_iter()
+            .filter(|t| t.task == task)
+            .collect())
     }
 
     /// The owner reviewed a queued sample. Returns whether one was waiting.
