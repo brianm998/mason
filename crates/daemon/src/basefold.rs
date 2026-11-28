@@ -69,8 +69,8 @@ pub fn needs_fold(wt: &Path, base: &str, merge_base: bool, after: u64) -> Result
         return Ok(());
     };
     let uncommitted = status.lines().any(|l| {
-        // `XY path` or `XY old -> new`.
-        l.get(3..).is_some_and(|p| {
+        // `XY path` or `XY old -> new`; `git::run` may have trimmed the first line's indent.
+        l.trim_start().split_once(' ').is_some_and(|(_, p)| {
             p.split(" -> ")
                 .any(|f| theirs.contains(f.trim().trim_matches('"')))
         })
