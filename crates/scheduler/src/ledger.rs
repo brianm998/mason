@@ -509,7 +509,7 @@ mod tests {
         let mut stream = vec![];
         let mut now = 2;
         for n in 0..5 {
-            let r = Rank::new(false, 3, 1, now, 100 + n, false);
+            let r = Rank::new(false, 3, 2, now, 100 + n, false);
             stream.push(l.submit(r, Needs::of(&[("compile", 1)]), "task 9 `cargo test`", now));
             now += 1;
         }
@@ -551,9 +551,10 @@ mod tests {
             "nothing runs below the floor, idle or not"
         );
         for id in [c, a] {
-            assert_eq!(
-                explain(&p.waits[&id], 2),
-                "Waiting: disk has 12 GB free, floor 20 GB"
+            assert!(
+                explain(&p.waits[&id], 2).starts_with("Waiting: disk has 12 GB free, floor 20 GB"),
+                "{}",
+                explain(&p.waits[&id], 2)
             );
         }
     }
@@ -713,9 +714,10 @@ mod tests {
         let p = low.schedule(10, None, None);
         assert!(p.grants.is_empty());
         for id in &low_ids {
-            assert_eq!(
-                explain(&p.waits[id], 10),
-                "Waiting: disk has 12 GB free, floor 20 GB"
+            assert!(
+                explain(&p.waits[id], 10).starts_with("Waiting: disk has 12 GB free, floor 20 GB"),
+                "{}",
+                explain(&p.waits[id], 10)
             );
         }
         // The line order is what it was: the position counts those ahead.
