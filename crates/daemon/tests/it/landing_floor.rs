@@ -269,7 +269,12 @@ fn the_floor_builds_here_while_the_switch_says_github_and_lands() {
     // Other runs in this world (the task's own suites) follow the global switch and may reach
     // GitHub; the floor's build must not. Wait out the recorder's read timeout first.
     std::thread::sleep(std::time::Duration::from_secs(3));
-    let hit = reqs.lock().unwrap().iter().find(|r| r.contains("build.sh")).cloned();
+    let hit = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.contains("build.sh"))
+        .cloned();
     assert!(hit.is_none(), "the floor reached GitHub: {hit:?}");
 }
 
