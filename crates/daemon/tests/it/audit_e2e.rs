@@ -5,7 +5,8 @@
 //!
 //! The base lands a line in a function while the task is being developed (as another task
 //! would). The task's resolution of the merge takes its own side and loses that line;
-//! landing sends it back naming the line; the agent restores it; it lands.
+//! the submission is refused naming the line (s1338, decision 1328), so landing has nothing
+//! to send back; the agent restores the line; it lands.
 
 use crate::support;
 use mason_core::*;
@@ -54,7 +55,8 @@ fn a_resolution_that_took_its_own_side_is_sent_back_naming_the_line_and_then_lan
     let w = d.world().unwrap();
     assert_eq!(w.tasks[&t].failures, 0, "a dropped line is not a failure");
     assert_eq!(w.tasks[&t].attempts[&State::Developing], 3);
-    // Sent back once for the dropped line, naming the file; the feedback is checked by the script.
+    // The submission refusal (s1338), not landing, caught the dropped line: the develop3 script
+    // checks that the refusal named lib.rs and the line. Landing records no send-back.
     let reasons: Vec<String> = d
         .store
         .read_since(0, 100_000)
@@ -66,10 +68,8 @@ fn a_resolution_that_took_its_own_side_is_sent_back_naming_the_line_and_then_lan
         })
         .collect();
     assert!(
-        reasons
-            .iter()
-            .any(|r| r == "conflict resolution dropped 1 landed line(s) in: lib.rs"),
-        "{reasons:?}"
+        reasons.is_empty(),
+        "the submission refusal, not landing, sent it back: {reasons:?}"
     );
     // What reached the remote has the base's line and the task's.
     let lib = sh(&s.origin, &["show", "main:lib.rs"]);
