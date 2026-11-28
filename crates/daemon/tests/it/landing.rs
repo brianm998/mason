@@ -913,6 +913,10 @@ fn lint_never_reached(w: &W, github: &Arc<std::sync::atomic::AtomicUsize>, reqs:
         .find(|r| r.contains("-lint-"))
         .cloned();
     assert!(hit.is_none(), "the lint reached the fake GitHub: {hit:?}");
+    assert!(
+        reqs.lock().unwrap().len() <= github.load(std::sync::atomic::Ordering::SeqCst),
+        "the recorder saw more requests than connections"
+    );
 }
 
 type Reqs = Arc<std::sync::Mutex<Vec<String>>>;
