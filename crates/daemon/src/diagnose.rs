@@ -801,9 +801,9 @@ fn diagnose(
 }
 
 /// The checkout of the base [`diagnose`] made for a session, removed when the session is over.
-struct BaseCheckout<'a> {
-    project: &'a crate::config::ProjectCfg,
-    dir: Option<std::path::PathBuf>,
+pub(crate) struct BaseCheckout<'a> {
+    pub(crate) project: &'a crate::config::ProjectCfg,
+    pub(crate) dir: Option<std::path::PathBuf>,
 }
 
 impl Drop for BaseCheckout<'_> {
@@ -874,6 +874,7 @@ pub fn recommended_first(mut a: Value) -> Value {
 /// Store a submitted diagnosis, and apply its recommended option or leave the card pending.
 pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     let a = recommended_first(a);
+    let cause = a["cause"].as_str().unwrap_or("code").to_string();
     // A hand-off stands in for the card: the brief is kept and the owner is told.
     if a["handoff"].is_object() {
         crate::recovery::record_handoff(d, task, &a);
@@ -923,6 +924,11 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     };
     if let Some(card) = build_card(id, task, &a) {
         let _ = d.store.set_diagnosis_card(id, &card.to_string());
+    }
+    // A failure the diagnosis puts outside the code is read by triage before the owner is asked
+    // (task 1271, only where the project turned it on).
+    if action != Action::Apply && cause != "code" {
+        crate::triage::on_failure_card(d, TaskId(task));
     }
     if action == Action::Apply {
         let _ = d.store.set_diagnosis_status(id, "applied", now);

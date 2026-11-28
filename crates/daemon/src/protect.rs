@@ -85,6 +85,14 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "trust: fencing of outside text",
     ),
     ("crates/daemon/src/attention.rs", "trust: who may answer"),
+    (
+        "crates/daemon/src/triageguard.rs",
+        "guards: what triage may never answer",
+    ),
+    (
+        "crates/daemon/src/triage.rs",
+        "trust: triage's answers, and the switch that lets it answer",
+    ),
     ("crates/core/src/task.rs", "trust: task trust sources"),
     (
         "crates/definition/src/layers.rs",
