@@ -4475,7 +4475,10 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Err(why) => return c.fail(why),
         };
         if let Some(s) = &since {
-            if since_keeps_green(&c.def, &sel.suite, &s.paths, reds.contains_key(&name)) {
+            // An identical tree is left to the exact-tree reuse below (#677).
+            if !s.paths.is_empty()
+                && since_keeps_green(&c.def, &sel.suite, &s.paths, reds.contains_key(&name))
+            {
                 let note = format!(
                     "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths)",
                     s.run,
