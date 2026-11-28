@@ -348,6 +348,11 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "handoff": {"type": "object", "description": "Instead of `options`, when you can neither fix the task nor recommend an option: a brief the owner or another agent can pick up from", "properties": {
                     "brief": {"type": "string", "description": "What failed, what was tried, what is suspected and ruled out, and how to resume; up to 4000 characters"}},
                     "required": ["brief"]},
+                "repeat": {"type": "object", "description": "Only when the prompt says this is a repeated red: instead of `options`, a note for the next develop round", "properties": {
+                    "note": {"type": "string", "description": "What the next agent is told: why the last attempt did not fix the red, the root cause with file:line, and what to change; up to 2000 characters"},
+                    "check_at_fault": {"type": "boolean", "description": "true only if the check itself is at fault (red on the base too, or the environment), so more code changes cannot help"},
+                    "check_why": {"type": "string", "description": "When check_at_fault: what shows it"}},
+                    "required": ["note"]},
                 "quote": {"type": "string", "description": "The decisive lines, copied exactly from the failure output, the test log or the code you blame (1 to 10 lines). The contract checks that they are there."},
                 "cause": {"type": "string", "enum": ["code", "outside", "base", "pipeline"], "description": "Whose fault it is: the task's own code, or something outside it (outside), the base branch (base) or MASON (pipeline). When it is not the code, the recommended option must contain a fix-later action (file_task, or wait_for on an open task) and a fix-now action (land_now, retry, wait_for or open_session). land_now is allowed only when every one of the task's own suites is green, or red the same way on the base"},
                 "no_code_change": {"type": "boolean", "description": "true only if the task's code needs no change and running it again is expected to pass (a flaky or environment failure); a recommended retry is then applied by itself"},
@@ -459,7 +464,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "full": {"type": "boolean",
                     "description": "Optional. Run everything, as the landing batch does. Rarely needed: the test step runs what your change affects. After a red run, an unscoped run_check re-runs only the tests that failed and the crates you changed."},
                 "why": {"type": "string",
-                    "description": "Optional. With full: true, say why everything is needed; it is logged with the check."}
+                    "description": "Optional. With full: true, say why everything is needed; it is logged with the check."},
+                "merge_base": {"type": "boolean",
+                    "description": "Optional. Merge the base into your branch before this check. Without it the base is merged only when it changed a file you changed, a red you saw is fixed on it, or it moved far; the test step always merges it."}
             }),
             &["name"],
         ),
@@ -630,6 +637,28 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>) {
             crate::card::EVIDENCE_LINES
         )),
     }
+    // A repeated red (task 1269): a note for the next round stands in for the card.
+    if let Some(r) = a.get("repeat") {
+        if a.get("options").is_some() || a.get("handoff").is_some() {
+            p.push("repeat: give `repeat` alone, not with `options` or `handoff`".into());
+        }
+        match r.as_object() {
+            Some(o) => {
+                text(r, "note", REPEAT_NOTE_MAX, p);
+                match o.get("check_at_fault") {
+                    None => {}
+                    Some(Value::Bool(true)) => {
+                        text(r, "check_why", 1000, p);
+                    }
+                    Some(Value::Bool(false)) => {}
+                    Some(_) => p.push("repeat.check_at_fault: must be true or false".into()),
+                }
+            }
+            None => p.push("repeat: must be an object with a `note`".into()),
+        }
+        quote_shape(a, "quote", 10, p);
+        return;
+    }
     // A hand-off stands in for the card: a brief for whoever picks the task up.
     if let Some(h) = a.get("handoff") {
         if a.get("options").is_some() {
@@ -717,6 +746,9 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>) {
         },
     }
 }
+
+/// The longest note a repeated-red diagnosis may leave for the next round.
+pub const REPEAT_NOTE_MAX: usize = 2000;
 
 /// The longest recovery brief a session may hand off with.
 pub const HANDOFF_BRIEF_MAX: usize = 4000;
@@ -1252,6 +1284,9 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             if a.get("changed").is_some_and(|c| !c.is_boolean()) {
                 p.push("changed: must be true or false".into());
             }
+            if a.get("merge_base").is_some_and(|c| !c.is_boolean()) {
+                p.push("merge_base: must be true or false".into());
+            }
         }
         "report_progress" => {
             text(a, "message", 300, &mut p);
@@ -1324,6 +1359,9 @@ pub struct CheckScope {
     pub changed: bool,
     /// Run everything, even after a red full run (s523). Not a narrowing: `is_empty` ignores it.
     pub full: bool,
+    /// Merge the base into the worktree before this check, even if it changed nothing the branch
+    /// changed (#1282). Not a narrowing.
+    pub merge_base: bool,
     /// Why `full` was asked for (logged with the check; never required).
     pub why: Option<String>,
     /// The call's id, made by `mason-mcp` and sent again unchanged when it replays the call
@@ -1348,6 +1386,10 @@ impl CheckScope {
             packages: list("packages"),
             changed: a.get("changed").and_then(Value::as_bool).unwrap_or(false),
             full: a.get("full").and_then(Value::as_bool).unwrap_or(false),
+            merge_base: a
+                .get("merge_base")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             why: a
                 .get("why")
                 .and_then(Value::as_str)
@@ -2006,6 +2048,28 @@ mod tests {
         // At most four actions, at least one.
         assert!(ok(card("code", vec![retry.clone(); 5])).is_err());
         assert!(ok(card("code", vec![])).is_err());
+    }
+
+    #[test]
+    fn a_repeated_red_diagnosis_is_a_note_with_a_quote() {
+        let ok = |v: Value| validate("submit_diagnosis", &v).is_ok();
+        let base = json!({"summary": "s", "quote": "left == right",
+            "repeat": {"note": "change foo.rs:12"}});
+        assert!(ok(base.clone()));
+        let mut at_fault = base.clone();
+        at_fault["repeat"]["check_at_fault"] = json!(true);
+        assert!(!ok(at_fault.clone()), "a check at fault needs its why");
+        at_fault["repeat"]["check_why"] = json!("red on the base too");
+        assert!(ok(at_fault));
+        let mut no_quote = base.clone();
+        no_quote.as_object_mut().unwrap().remove("quote");
+        assert!(!ok(no_quote));
+        let mut empty = base.clone();
+        empty["repeat"]["note"] = json!("  ");
+        assert!(!ok(empty));
+        let mut both = base;
+        both["handoff"] = json!({"brief": "b"});
+        assert!(!ok(both));
     }
 
     #[test]
@@ -2774,6 +2838,7 @@ mod tests {
                 packages: vec!["mason-daemon".into()],
                 changed: true,
                 full: false,
+                merge_base: false,
                 why: None,
                 call: None
             }

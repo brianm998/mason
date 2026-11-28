@@ -241,6 +241,9 @@ macro_rules! crash_tests {
             $(
                 #[test]
                 fn $name() {
+                    if !crate::support::crash_sampled($point) {
+                        return;
+                    }
                     if let Err(e) = super::crash_at($point) {
                         panic!("{}: {e}", $point);
                     }

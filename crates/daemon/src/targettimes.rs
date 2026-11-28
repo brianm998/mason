@@ -98,6 +98,20 @@ pub fn estimate_ms(groups: &[String], medians: &BTreeMap<String, u64>) -> Option
         .try_fold(0u64, |a, k| Some(a.saturating_add(*medians.get(k)?)))
 }
 
+/// What a narrowed run is expected to take at most, in ms: [`estimate_ms`] with each group's
+/// name filter (after ` -- `) left off, as the filter only drops tests from its targets. `None`
+/// when a target has no record (#1278).
+pub fn upper_estimate_ms(groups: &[String], medians: &BTreeMap<String, u64>) -> Option<u64> {
+    let heads: Vec<String> = groups
+        .iter()
+        .map(|g| g.split(" -- ").next().unwrap_or(g).trim().to_string())
+        .collect();
+    estimate_ms(&heads, medians)
+}
+
+/// A narrowed run expected to take longer than this is split across runners (#1278).
+pub const LONG_RUN_MS: u64 = 15 * 60 * 1000;
+
 /// The estimate, if the narrowed run is under `small_run_s` seconds (0: never small).
 pub fn small_estimate_ms(
     groups: &[String],
@@ -116,6 +130,20 @@ pub fn label(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_upper_estimate_ignores_name_filters() {
+        let m: BTreeMap<String, u64> = [("a".to_string(), 600_000), ("b".to_string(), 300_000)]
+            .into_iter()
+            .collect();
+        let g = vec![
+            "-p a --lib -- some::mod".to_string(),
+            "-p b --lib".to_string(),
+        ];
+        assert_eq!(upper_estimate_ms(&g, &m), Some(900_000));
+        assert_eq!(estimate_ms(&g, &m), None);
+        assert_eq!(upper_estimate_ms(&["-p c --lib".to_string()], &m), None);
+    }
 
     const LOG: &str = "\
    Compiling mason-core v0.1.0

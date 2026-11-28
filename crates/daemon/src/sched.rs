@@ -52,8 +52,8 @@ pub const EXCLUSIVE: &str = "exclusive";
 /// floor_gb = 20
 /// stall_ms = 2000        # no further compile while the build disk is this slow (0: off)
 /// [order]    # who goes first when work waits for a resource
-/// priority_first = false # true: tracker priority before steps remaining
-/// max_wait_s = 1800      # a request waiting this long goes ahead of other work as far along (0: never)
+/// # Line order is fixed (#1273): priority, then when the task first started. `priority_first`
+/// # and `max_wait_s` are still read and ignored, so an older file loads.
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceCfg {
@@ -87,14 +87,8 @@ pub struct ResourceCfg {
     /// some is running (0: never). Also turns off the SMC power-limit check. Read from the SMC,
     /// since `pmset`'s speed limit stays at 100 while the package is power-limited.
     pub thermal_max_c: u32,
-    /// Order waiting work by tracker priority before steps remaining. It applies to
-    /// every project at once, since one queue serves them all.
-    pub priority_first: bool,
     /// The gates (see `GATES`) that resources.toml sets, for `mason resources`.
     pub from_file: std::collections::BTreeSet<String>,
-    /// Seconds after which a waiting request goes ahead of all other pipeline
-    /// work that is not a landing, oldest first (0: requests do not age).
-    pub max_wait_s: u64,
     /// Seconds a waiting exclusive request freezes ordinary work before it gives that up, and
     /// work runs again until the machine drains (0: no bound), `[order] exclusive_max_wait_s`.
     pub exclusive_max_wait_s: u64,
@@ -106,9 +100,6 @@ pub struct ResourceCfg {
 
 /// The default `order.exclusive_max_wait_s`: ten minutes.
 pub const DEFAULT_EXCLUSIVE_MAX_WAIT_S: u64 = 600;
-
-/// The default `order.max_wait_s`: half an hour.
-pub const DEFAULT_MAX_WAIT_S: u64 = 1800;
 
 /// The default `compile_cpu_max`: half the machine.
 pub const DEFAULT_COMPILE_CPU_MAX: u32 = 50;
@@ -218,9 +209,7 @@ impl Default for ResourceCfg {
             syspolicyd_max_pct: DEFAULT_SYSPOLICYD_MAX_PCT,
             thermal_min_pct: DEFAULT_THERMAL_MIN_PCT,
             thermal_max_c: DEFAULT_THERMAL_MAX_C,
-            priority_first: false,
             from_file: Default::default(),
-            max_wait_s: DEFAULT_MAX_WAIT_S,
             exclusive_max_wait_s: DEFAULT_EXCLUSIVE_MAX_WAIT_S,
             exclusive_origins: vec![],
         }
@@ -235,16 +224,8 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
             .as_table_like()
             .ok_or_else(|| format!("resources.toml: `{key}` must be a table"))?;
         for (name, v) in table.iter() {
-            if key == "order" && name == "priority_first" {
-                c.priority_first = v.as_bool().ok_or_else(|| {
-                    "resources.toml: order.priority_first must be true or false".to_string()
-                })?;
-                continue;
-            }
-            if key == "order" && name == "max_wait_s" {
-                c.max_wait_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
-                    "resources.toml: order.max_wait_s must be a whole number".to_string()
-                })? as u64;
+            // Retired by #1273: priority is always first and nothing ages. Still accepted.
+            if key == "order" && matches!(name, "priority_first" | "max_wait_s") {
                 continue;
             }
             if key == "order" && name == "exclusive_max_wait_s" {
@@ -520,8 +501,6 @@ struct State {
     cpu_busy: Option<u32>,
     /// Seconds between compile starts, for the report (0: not paced).
     compile_settle_s: u32,
-    /// Tracker priority before steps remaining (`[order] priority_first`).
-    priority_first: bool,
     /// How long each compile holder has used almost no CPU, by lease (from `hung`).
     idle: HashMap<u64, u64>,
     compile_idle_kill_s: u32,
@@ -952,10 +931,12 @@ impl Drop for Lease {
 /// behalf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Standing {
+    /// Steps left, for display; they do not order anything.
     pub steps_remaining: u32,
-    /// Steps on the shortest start-to-landed path of the task's definition.
-    pub span: u32,
     pub priority: u8,
+    /// When the task was first admitted, in ms (#1273): the place every request of the task
+    /// holds in every queue, among work of its priority.
+    pub started_at: u64,
 }
 
 /// The origin of a request made by a person at a terminal (s552).
@@ -1108,9 +1089,6 @@ impl Broker {
         if cfg.exclusive_max_wait_s > 0 {
             ledger.set_exclusive_max_wait(Some(cfg.exclusive_max_wait_s.saturating_mul(1000)));
         }
-        if cfg.max_wait_s > 0 {
-            ledger.set_max_wait(Some(cfg.max_wait_s.saturating_mul(1000)));
-        }
         let b = Broker {
             st: Mutex::new(State {
                 ledger,
@@ -1133,7 +1111,6 @@ impl Broker {
                 cpu_max: cfg.compile_cpu_max,
                 cpu,
                 cpu_busy: None,
-                priority_first: cfg.priority_first,
                 lease_tasks: HashMap::new(),
                 self_waits: BTreeMap::new(),
                 deadlocks_logged: BTreeSet::new(),
@@ -2650,7 +2627,6 @@ impl Broker {
         blocks: Option<u64>,
     ) -> Result<Lease, Cancelled> {
         let (rank, asked_ms) = {
-            let st = lock(&self.st);
             match again {
                 Some((r, since)) => (r, since),
                 None => {
@@ -2660,7 +2636,7 @@ impl Broker {
                         Some(_) => rank.holding(),
                         None => rank,
                     };
-                    (order(&st, rank), crate::daemon::now_ms())
+                    (rank, crate::daemon::now_ms())
                 }
             }
         };
@@ -3180,12 +3156,10 @@ impl Broker {
                 if person {
                     return Rank::new(true, 0, 0, now, st.rank_seq, false);
                 }
-                let (steps, priority, span) =
-                    standing.map_or((0, 0, 1), |s| (s.steps_remaining, s.priority, s.span));
-                order(
-                    st,
-                    Rank::new(false, steps, priority, now, st.rank_seq, false).with_span(span),
-                )
+                let (steps, priority, started) = standing.map_or((0, 0, now), |s| {
+                    (s.steps_remaining, s.priority, s.started_at)
+                });
+                Rank::new(false, steps, priority, started, st.rank_seq, false)
             },
         );
         Opened {
@@ -3243,12 +3217,7 @@ impl Broker {
             Some(o.pipeline.clone()),
             None,
             converted.is_some(),
-            |st, now| {
-                order(
-                    st,
-                    Rank::new(false, o.steps, o.priority, now, st.rank_seq, false),
-                )
-            },
+            |st, now| Rank::new(false, o.steps, o.priority, now, st.rank_seq, false),
         )
     }
 
@@ -3758,15 +3727,11 @@ impl Broker {
                 since(st.compile_idle_kill_s as u64 * 1000, 0)
             ));
         }
-        rules.push_str(if st.priority_first {
+        rules.push_str(
             ". A landing starts whatever the CPU reads. Line order: a person's command \
-             first, then a landing, then a task that has waited past order.max_wait_s (oldest first), then the most urgent task, then the one fewest steps \
-             from landing, then the oldest."
-        } else {
-            ". A landing starts whatever the CPU reads. Line order: a person's command \
-             first, then a landing, then a task that has waited past order.max_wait_s (oldest first), then the task fewest steps from landing, then \
-             priority, then the oldest."
-        });
+             first, then a landing, then the most urgent task, then the task that started \
+             first, then the lowest task number.",
+        );
         Compilation {
             limit,
             used: snap.used.get(COMPILE).copied().unwrap_or(0),
@@ -3874,7 +3839,6 @@ impl Broker {
                     "steps_remaining": r.rank.steps(),
                     "task": task_of.get(&r.id),
                     "priority": (!r.rank.interactive()).then(|| r.rank.priority()),
-                    "aged": r.rank.is_aged() || waits.waits.get(&r.id).is_some_and(|w| w.aged_ms.is_some()),
                     "uses": r.needs.amounts,
                     "exclusive": r.needs.exclusive,
                     "explain": explain,
@@ -3919,7 +3883,7 @@ pub fn is_check_lease(label: &str) -> bool {
 pub fn gha_kind(label: &str) -> &'static str {
     if label.starts_with("batch") {
         "landing"
-    } else if label.starts_with("debt") {
+    } else if label.starts_with("debt") || label.contains("scheduled full test") {
         "debt"
     } else if label.contains(" check") {
         "check"
@@ -4067,14 +4031,6 @@ fn is_person(st: &State, id: u64) -> bool {
     )
 }
 
-fn order(st: &State, rank: Rank) -> Rank {
-    if st.priority_first {
-        rank.priority_first()
-    } else {
-        rank
-    }
-}
-
 fn kind_for(st: &State, name: &str) -> Kind {
     if name.starts_with("llm:") {
         Kind::Llm
@@ -4170,7 +4126,7 @@ pub(crate) fn broker_with_waiting(dir: &Path, n: u64) -> Arc<Broker> {
         let mut st = lock(&b.st);
         for t in 1..=n {
             st.rank_seq += 1;
-            let rank = order(&st, Rank::new(false, 3, 0, t, st.rank_seq, false));
+            let rank = Rank::new(false, 3, 0, t, st.rank_seq, false);
             let id = st.ledger.submit(rank, needs_of(&one, None), "t", t);
             st.meta.insert(id, Meta::Task);
             st.by_task.insert(TaskId(t), id);
@@ -5019,7 +4975,7 @@ pub(crate) mod tests {
     fn queue_task(b: &Broker, t: u64, uses: &BTreeMap<String, u32>) -> u64 {
         let mut st = lock(&b.st);
         st.rank_seq += 1;
-        let rank = order(&st, Rank::new(false, 3, 0, t, st.rank_seq, false));
+        let rank = Rank::new(false, 3, 0, t, st.rank_seq, false);
         let id = st
             .ledger
             .submit(rank, needs_of(uses, None), &format!("#{t}"), t);
@@ -5184,6 +5140,12 @@ pub(crate) mod tests {
 
     fn macos_run() -> BTreeMap<String, u32> {
         BTreeMap::from([("gha".to_string(), 1), ("gha-macos".to_string(), 1)])
+    }
+
+    #[test]
+    fn the_scheduled_full_test_is_shown_at_debt_rank() {
+        assert_eq!(gha_kind("scheduled full test"), "debt");
+        assert_eq!(gha_kind("debt #1"), "debt");
     }
 
     #[test]
@@ -5441,7 +5403,6 @@ pub(crate) mod tests {
         if landing {
             rank = rank.landing();
         }
-        let rank = order(&st, rank);
         let id = st
             .ledger
             .submit(rank, needs_of(uses, None), &format!("#{t}"), t);
@@ -5483,11 +5444,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A check that gave its unit back and asks again keeps its kind (a check goes before a
-    /// test step even when the test step is more urgent and older) and the time it first began
-    /// to wait (it goes before a check that arrived after that but before it asked again).
+    /// A check that gave its unit back and asks again keeps its rank (#1273): it goes behind a
+    /// more urgent request and before a task that started after it, whenever it asks.
     #[test]
-    fn a_runner_request_made_again_keeps_its_kind_rank_and_its_wait_start() {
+    fn a_runner_request_made_again_keeps_its_rank() {
         let dir = tempfile::tempdir().unwrap();
         let b = runner_broker(dir.path(), 1, 1, 0);
         let check_rank = |id: u64| Rank::new(false, 3, 2, id, id, false).check();
@@ -5515,10 +5475,9 @@ pub(crate) mod tests {
                 &mut |_| {},
             )
             .unwrap();
-        // Made later than the first check's request, so its wait start is later.
         std::thread::sleep(Duration::from_millis(3));
         let (tx, rx) = std::sync::mpsc::channel();
-        // An urgent test step that arrived before the first check began to wait.
+        // An urgent test step.
         ask_on_thread(
             &b,
             "test step",
@@ -5544,7 +5503,7 @@ pub(crate) mod tests {
             // One unit: the next in line is granted when this one is dropped.
             drop(lease);
         }
-        assert_eq!(order, ["again", "later check", "test step"]);
+        assert_eq!(order, ["test step", "again", "later check"]);
         drop(first);
     }
 

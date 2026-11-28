@@ -701,6 +701,7 @@ mod tests {
             explore_returns: 0,
             approved: false,
             force_explore: false,
+            started_at: None,
         };
         if started {
             t.attempts.insert(State::Developing, 1);
