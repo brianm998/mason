@@ -36,6 +36,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+/// What a stopped poll's alert says after the project name; the header tells a stopped poll
+/// (the owner must edit the registration) from a transient outage by it (#1259).
+pub const STOPPED: &str = "the tracker poll stopped";
+
 #[derive(Default)]
 pub struct Hub {
     pollers: Mutex<HashMap<ProjectId, Poller>>,
@@ -400,7 +404,7 @@ pub fn poll_once(
     let mut summary = Summary::default();
     match event {
         PollEvent::Stopped { why } => {
-            let text = format!("{}: the tracker poll stopped: {why}", p.id);
+            let text = format!("{}: {STOPPED}: {why}", p.id);
             d.landing().raise(pid, key, "tracker", &text);
             d.tracker.set_record(pid, None, Some(why));
             d.poke();

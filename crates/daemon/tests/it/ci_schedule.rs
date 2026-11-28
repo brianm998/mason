@@ -4,6 +4,7 @@
 //! parameter of every step, so the three-day give-up needs no waiting.
 
 use crate::support;
+use crate::support::lw;
 use mason_adapters::github::{ActionsJob, WorkflowRun};
 use mason_core::ci_schedule::{Follow, Phase, GIVE_UP_MS};
 use mason_core::*;
@@ -23,6 +24,8 @@ struct Fake {
     second: Mutex<BTreeMap<u64, Vec<ActionsJob>>>,
     calls: Mutex<Vec<String>>,
     refuse_rerun: Mutex<bool>,
+    /// The log of a job, where a test says more than the default.
+    logs: Mutex<BTreeMap<u64, String>>,
 }
 
 fn job(id: u64, name: &str, c: &str) -> ActionsJob {
@@ -86,7 +89,8 @@ impl Host for Fake {
             .unwrap_or_default())
     }
     fn log_tail(&self, job: u64) -> Option<String> {
-        Some(format!("log of job {job}\nFAILED test_x"))
+        let said = self.logs.lock().unwrap().get(&job).cloned();
+        Some(said.unwrap_or_else(|| format!("log of job {job}\nFAILED test_x")))
     }
     fn rerun_failed(&self, run: u64) -> Result<(), String> {
         self.calls.lock().unwrap().push(format!("rerun {run}"));
@@ -924,4 +928,201 @@ fn a_full_run_is_deferred_while_the_pool_is_over_its_share_and_a_forced_run_is_n
     assert!(say.contains("dispatched"), "{say}");
     assert_eq!(dispatches(&f), 1);
     assert_eq!(d.store.full_tests("scratch", "nightly").unwrap().len(), 1);
+}
+
+// ---- narrowing past a ticketed red (s1323) -------------------------------------------------
+
+/// Echoes the cargo words it is run with into the log named by `$1`.
+const NARROW: &str = r#"#!/bin/sh
+log="$1"; shift
+echo "$*" >> "$log"
+echo "1..1"
+echo "ok 1 - ran"
+"#;
+
+/// A project whose batch tier narrows `cargo` over a two-crate workspace, with a full-test
+/// schedule behind it. `log` collects what each run of the suite was asked to run.
+fn narrowing_world(log: &std::path::Path) -> lw::W {
+    let def = format!(
+        r#"schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 3
+
+[impact]
+"crates/**" = ["cargo"]
+
+[suite.cargo]
+command = "sh narrow.sh {log} whole"
+dev_command = "sh narrow.sh {log} {{tests_for_change}}"
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#,
+        log = log.display()
+    );
+    let landing =
+        "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\nnarrow = true\n";
+    let schedule = |_: &Scratch| {
+        "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nrun_name = \"Full\"\nwhen_quiet = \"24h\"\n"
+            .to_string()
+    };
+    let manifest =
+        |n: &str| format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let (a, b) = (manifest("a"), manifest("b"));
+    lw::world_with(
+        landing,
+        &schedule,
+        &[
+            (".mason/mason.toml", &def),
+            ("narrow.sh", NARROW),
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+            ),
+            ("crates/a/Cargo.toml", &a),
+            ("crates/a/src/lib.rs", ""),
+            ("crates/b/Cargo.toml", &b),
+            ("crates/b/src/lib.rs", ""),
+        ],
+    )
+}
+
+/// A full test of `tipsha` whose jobs `test/linux` and `windows` are red on both attempts.
+fn red_full_test(d: &Arc<Daemon>, pid: ProjectId) {
+    d.store
+        .add_full_test(&mason_store::FullTestRow {
+            project: "scratch".into(),
+            schedule: "nightly".into(),
+            commit: "tipsha".into(),
+            trigger: "nightly".into(),
+            started_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let f = Fake::default();
+    let red = [("test/linux", "failure"), ("windows", "failure")];
+    finished(&f, 9, &red, &red);
+    // The rerun's jobs are 950 and 951.
+    f.logs.lock().unwrap().insert(
+        950,
+        "test tests::broke ... FAILED\nerror: test failed, to rerun pass `-p b --lib`".into(),
+    );
+    let mut r = row();
+    r.follow = following(9, 500);
+    follow_all(d, pid, &spec(6), &f, &mut r);
+}
+
+fn gate(d: &Arc<Daemon>, pid: ProjectId) -> mason_core::full_test::Gate {
+    let cfg = mason_daemon::landing::load_config(d, pid).unwrap();
+    mason_daemon::landing::batch_gate(d, d.project(pid).unwrap(), &cfg).unwrap()
+}
+
+#[test]
+fn a_batch_past_a_ticketed_red_runs_the_narrowed_selection_plus_the_red_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("ran");
+    let w = narrowing_world(&log);
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    red_full_test(&w.d, pid);
+    let rows = w.d.store.full_tests("scratch", "nightly").unwrap();
+    assert_eq!(rows[0].verdict, "red");
+    assert!(rows[0].red.contains("-p b --lib"), "{}", rows[0].red);
+    let filed: Vec<u64> = tasks(&w.d).iter().map(|t| t.id.0).collect();
+    assert_eq!(filed.len(), 2, "one ticket a red group");
+    let t = w.task("one", &[("crates/a/src/lib.rs", "// changed\n")]);
+    wait_for("the task to land", 120, || w.landed(t));
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert!(!ran.contains("whole"), "{ran}");
+    assert!(ran.lines().any(|l| l.contains("-p a")), "{ran}");
+    assert!(
+        ran.lines().any(|l| l == "-p b --lib -- tests::broke"),
+        "{ran}"
+    );
+    wait_for("the batch note", 30, || {
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .iter()
+            .any(|b| {
+                b.note.contains("every red job has an open ticket")
+                    && filed.iter().all(|n| b.note.contains(&format!("(#{n})")))
+            })
+    });
+}
+
+#[test]
+fn a_red_job_is_ticketed_by_an_open_task_the_ci_watch_or_a_quarantine_and_else_runs_whole() {
+    use mason_core::full_test::Gate;
+    let dir = tempfile::tempdir().unwrap();
+    let w = narrowing_world(&dir.path().join("ran"));
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    // A red with its jobs recorded and nothing filed for them.
+    let id =
+        w.d.store
+            .add_full_test(&mason_store::FullTestRow {
+                project: "scratch".into(),
+                schedule: "nightly".into(),
+                commit: "tipsha".into(),
+                trigger: "nightly".into(),
+                started_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
+    w.d.store
+        .set_full_test_red(
+            id,
+            r#"[{"workflow":"CI","job":"windows","group":"windows","signatures":[]},
+                {"workflow":"CI","job":"test/linux","group":"test","signatures":["-p b --lib","tests::broke"]}]"#,
+        )
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    w.d.store.finish_full_test(id, now, "red", "").unwrap();
+    let whole = |why: &str| match gate(&w.d, pid) {
+        Gate::Whole(w) => assert!(w.contains(why), "{w}"),
+        g => panic!("not whole: {g:?}"),
+    };
+    whole("no open ticket for CI/windows, CI/test/linux");
+    // The CI watch holds an open task for one job.
+    let held = file_task(&w.d, "the windows build");
+    let state = format!(
+        r#"{{"workflows":{{"CI":{{"last_run":1,"jobs":{{"windows":{{"red":true,"ticket":{}}}}}}}}}}}"#,
+        held.0
+    );
+    w.d.store
+        .put_ci_watch_state("scratch", &state, now)
+        .unwrap();
+    whole("no open ticket for CI/test/linux");
+    // The other job's one failing test is quarantined.
+    w.d.store
+        .put_quarantine("cargo", "tests::broke", "owner", now + 3_600_000, "", now)
+        .unwrap();
+    let Gate::NarrowPlus(jobs) = gate(&w.d, pid) else {
+        panic!("not NarrowPlus: {:?}", gate(&w.d, pid));
+    };
+    let held = format!("#{}", held.0);
+    assert_eq!(jobs[0].ticket.as_deref(), Some(held.as_str()));
+    assert_eq!(
+        jobs[1].ticket.as_deref(),
+        Some("quarantine of tests::broke")
+    );
+    // Without the quarantine, an open task whose title names the test stands behind it.
+    w.d.store
+        .remove_quarantine("cargo", "tests::broke")
+        .unwrap();
+    whole("no open ticket for CI/test/linux");
+    file_task(&w.d, "tests::broke fails on main");
+    assert!(matches!(gate(&w.d, pid), Gate::NarrowPlus(_)));
 }

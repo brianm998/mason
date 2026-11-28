@@ -284,6 +284,11 @@ fun BannersView(model: MonitorModel) {
             } else if (b.kind == "paused") {
                 // The whole pause group is drawn once, where the first pause is.
                 if (i == model.header?.banners?.indexOfFirst { it.kind == "paused" }) PauseGroup(model, theme, sep)
+            } else if (b.target.isNotEmpty()) {
+                // "Open it to look" (#1259): the button follows the banner's own address.
+                updateRow(model, b.text, "Open", "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
+                    model.open(b.target)
+                }
             } else {
                 banner(model, b.text, "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail)
             }
