@@ -1238,8 +1238,9 @@ pub struct ProjectCfg {
     /// `unclear`. Optional, and only consulted when the deterministic check is
     /// unsure. Anything but `clear`, or a failure, means explore.
     pub clarity_classifier: Option<String>,
-    /// Opt in to letting top-priority tasks jump the "fewest steps remaining"
-    /// term of the scheduling rank (Part 7). Off by default.
+    /// Formerly: let top-priority tasks jump the "fewest steps remaining" term of the
+    /// scheduling rank (Part 7). Progress no longer orders anything (#1273); the setting is
+    /// still read and has no effect.
     pub priority_jump: bool,
     /// Seconds a queued task is held back for an in-flight task that changes the same files
     /// (`hold_back_secs`, default 7200; 0 turns the hold off) (s398).

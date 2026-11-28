@@ -3729,12 +3729,9 @@ impl CheckSlots {
                 .broker
                 .declare(name, self.def.resources.get(name).copied().unwrap_or(1));
         }
-        // Ranked as the agent's own step, not the test step: a task that has reached
-        // its test step is further along and goes first (s262). The check used to
-        // rank as the test step so that a long wait could not run the agent out of
-        // time; the wait is now added back to the agent's deadline (`extra`), and on
-        // 2026-11-13 develop checks tied with test steps and took every compile
-        // slot ahead of four tasks already in test.
+        // A check shares its task's place in every queue (#1273): the rank orders by the task's
+        // priority and start, so the step it is ranked as does not matter. It is still ranked
+        // as the agent's own step; the wait is added back to the agent's deadline (`extra`).
         let needs = crate::sched::needs_of(uses, None);
         let needs = if flexible { needs.flexible() } else { needs };
         let rank_step = check_rank_step(&self.step, self.test_step.as_deref());
@@ -7208,10 +7205,9 @@ mod tests {
     }
 
     #[test]
-    fn a_develop_check_ranks_behind_a_task_already_in_test() {
-        // On 2026-11-13 develop checks ranked as the test step tied with real test
-        // steps, so priority and filing age decided, and four tasks in test waited
-        // behind every older or higher-priority develop agent.
+    fn a_check_ranks_by_its_tasks_start_not_by_how_far_along_the_task_is() {
+        // #1273: an older task's develop check goes ahead of a younger task's test step, and a
+        // higher-priority younger task goes ahead of both.
         let def = mason_definition::parse::parse(
             "schema = 1\nstart = \"develop\"\n\n[step.develop]\ntype = \"agent\"\n\
              category = \"developing\"\nnext = \"test\"\n\n[step.test]\ntype = \"test\"\n\
@@ -7222,13 +7218,14 @@ mod tests {
         let steps = |s: &str| mason_definition::graph::steps_remaining(&def, s);
         let check = check_rank_step("develop", Some("test"));
         assert_eq!(check, "develop");
-        // A high-priority develop check filed long ago, against a normal test step filed later.
-        let develop_check = mason_scheduler::Rank::new(false, steps(check), 1, 100, 1, false);
+        let develop_check = mason_scheduler::Rank::new(false, steps(check), 2, 100, 1, false);
         let test_step = mason_scheduler::Rank::new(false, steps("test"), 2, 900, 2, false);
         assert!(
-            test_step < develop_check,
-            "the task in test goes first: {test_step:?} vs {develop_check:?}"
+            develop_check < test_step,
+            "the older task goes first: {develop_check:?} vs {test_step:?}"
         );
+        let high = mason_scheduler::Rank::new(false, steps("test"), 1, 900, 3, false);
+        assert!(high < develop_check);
     }
 
     // ---- Task 180: the weakening scan at submit_change -----------------------------------

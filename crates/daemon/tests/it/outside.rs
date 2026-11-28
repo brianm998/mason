@@ -105,8 +105,8 @@ fn pending(b: &Broker) -> Vec<String> {
         .collect()
 }
 
-/// Line order of one outside request among MASON steps (all queued first, so
-/// at a tie MASON's arrive earlier) at equal steps remaining.
+/// Line order of one outside request among MASON steps. The steps' tasks started long before
+/// the request arrived, so at equal priority they go first (#1273).
 fn line(mason: &[(&str, u8)], o: Outside) -> Vec<String> {
     let dir = scratch("line");
     let b = broker(&dir, &ResourceCfg::default());
@@ -139,7 +139,7 @@ fn at(order: &[String], label: &str) -> usize {
 }
 
 #[test]
-fn outside_work_is_interleaved_with_mason_tasks_by_priority_at_equal_steps() {
+fn outside_work_is_interleaved_with_mason_tasks_by_priority_then_start() {
     // MASON tasks of every priority, queued before the outside request.
     let mason = [
         ("m-urgent", 0),
@@ -150,9 +150,21 @@ fn outside_work_is_interleaved_with_mason_tasks_by_priority_at_equal_steps() {
     // Each outside request is ranked as the same task priority would be.
     let cases = [
         // (outside priority, behind these, ahead of these)
-        ("urgent", vec![], vec!["m-high", "m-normal", "m-low"]),
-        ("high", vec!["m-urgent"], vec!["m-normal", "m-low"]),
-        ("normal", vec!["m-urgent", "m-high"], vec!["m-low"]),
+        (
+            "urgent",
+            vec!["m-urgent"],
+            vec!["m-high", "m-normal", "m-low"],
+        ),
+        (
+            "high",
+            vec!["m-urgent", "m-high"],
+            vec!["m-normal", "m-low"],
+        ),
+        (
+            "normal",
+            vec!["m-urgent", "m-high", "m-normal"],
+            vec!["m-low"],
+        ),
         (
             "low",
             vec!["m-urgent", "m-high", "m-normal", "m-low"],
@@ -175,7 +187,7 @@ fn outside_work_is_interleaved_with_mason_tasks_by_priority_at_equal_steps() {
 }
 
 #[test]
-fn fewer_steps_remaining_win_by_default_and_priority_wins_when_asked() {
+fn steps_remaining_do_not_order_outside_work_and_priority_does() {
     let dir = scratch("steps");
     let b = broker(&dir, &ResourceCfg::default());
     b.declare("compile", 1);
@@ -183,44 +195,22 @@ fn fewer_steps_remaining_win_by_default_and_priority_wins_when_asked() {
     assert!(matches!(b.lease_poll(held), LeaseState::Granted { .. }));
     let mut near = Step::spawn(&b, 1, "m-near-low", "compile", 1, 3);
     until("the step to queue", || pending(&b).len() == 1);
-    // Outside urgent, six steps out (progress 0): it does not pass a task one
-    // step from landing.
-    let id = b.lease_open_outside("far", &uses("compile"), &outside("urgent", None));
-    until("both to queue", || pending(&b).len() == 2);
-    let order = pending(&b);
-    assert!(
-        at(&order, "m-near-low") < at(&order, "other far"),
-        "{order:?}"
-    );
-    // Progress 6 is zero steps remaining: it passes.
-    b.lease_close(id);
-    let id = b.lease_open_outside("done", &uses("compile"), &outside("low", Some(6)));
-    until("both to queue", || pending(&b).len() == 2);
-    let order = pending(&b);
-    assert!(
-        at(&order, "other done") < at(&order, "m-near-low"),
-        "{order:?}"
-    );
-    b.lease_close(id);
-    near.stop();
-
-    // With [order] priority_first the priority decides first.
-    let dir = scratch("steps-pf");
-    let cfg = ResourceCfg {
-        priority_first: true,
-        ..ResourceCfg::default()
-    };
-    let b = broker(&dir, &cfg);
-    b.declare("compile", 1);
-    let held = b.lease_open("holder", &uses("compile"));
-    assert!(matches!(b.lease_poll(held), LeaseState::Granted { .. }));
-    let mut near = Step::spawn(&b, 1, "m-near-low", "compile", 1, 3);
-    until("the step to queue", || pending(&b).len() == 1);
+    // Outside urgent, however many steps it reports: it passes a low-priority task one step
+    // from landing.
     let id = b.lease_open_outside("far", &uses("compile"), &outside("urgent", None));
     until("both to queue", || pending(&b).len() == 2);
     let order = pending(&b);
     assert!(
         at(&order, "other far") < at(&order, "m-near-low"),
+        "{order:?}"
+    );
+    b.lease_close(id);
+    // Outside low, reporting itself done: it does not pass the low task that started first.
+    let id = b.lease_open_outside("done", &uses("compile"), &outside("low", Some(6)));
+    until("both to queue", || pending(&b).len() == 2);
+    let order = pending(&b);
+    assert!(
+        at(&order, "m-near-low") < at(&order, "other done"),
         "{order:?}"
     );
     b.lease_close(id);
