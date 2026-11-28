@@ -367,6 +367,8 @@ mod tests {
             diagnose: true,
             diagnose_model: None,
             diagnose_effort: None,
+            diagnose_repeat_model: None,
+            diagnose_repeat_effort: None,
             review_validate: true,
             validate_model: None,
             validate_effort: None,
