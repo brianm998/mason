@@ -1274,3 +1274,61 @@ fn an_edit_of_a_developing_task_changes_the_text_the_next_step_reads() {
     assert_eq!(sim.state(t), S::Developing);
     assert_eq!(sim.w.tasks[&t].body, "new criterion");
 }
+
+fn go(sim: &mut Sim, t: TaskId, step: &str, state: State) {
+    sim.ok(E::StepSucceeded {
+        task: t,
+        next: Some(Next {
+            step: step.into(),
+            state,
+        }),
+    });
+}
+
+fn back(sim: &mut Sim, t: TaskId) {
+    sim.ok(E::SentBack {
+        task: t,
+        reason: "red".into(),
+        to_step: String::new(),
+    });
+}
+
+#[test]
+fn review_then_test_walks_to_landing_with_send_backs_from_each() {
+    let mut sim = Sim::new();
+    let t = sim.task_in(S::Developing);
+    go(&mut sim, t, "review", S::Review);
+    back(&mut sim, t); // a review red goes to develop without a test step
+    assert_eq!(sim.state(t), S::Developing);
+    go(&mut sim, t, "review", S::Review);
+    go(&mut sim, t, "test", S::Testing);
+    assert_eq!(sim.state(t), S::Testing);
+    back(&mut sim, t); // a test red
+    assert_eq!(sim.state(t), S::Developing);
+    go(&mut sim, t, "review", S::Review);
+    go(&mut sim, t, "test", S::Testing);
+    go(&mut sim, t, "land", S::Landing);
+    go(&mut sim, t, "", S::Landed);
+    assert_eq!(sim.w.tasks[&t].landed, Some(LandedOutcome::Merged));
+}
+
+#[test]
+fn test_then_review_still_walks_and_going_back_by_next_is_illegal() {
+    let mut sim = Sim::new();
+    let t = sim.task_in(S::Testing);
+    go(&mut sim, t, "review", S::Review);
+    go(&mut sim, t, "land", S::Landing);
+    let u = sim.task_in(S::Review);
+    assert!(sim
+        .try_at(
+            1,
+            E::StepSucceeded {
+                task: u,
+                next: Some(Next {
+                    step: "develop".into(),
+                    state: S::Developing
+                })
+            }
+        )
+        .is_err());
+}
