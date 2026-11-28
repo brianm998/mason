@@ -33,6 +33,8 @@
 # sent) and MASON_EXIT_PASSES (the keys it kept, space-separated), a script whose key is listed
 # prints `PASS sNNN (cached)`, and each script that passes here prints `MASON-EXIT-KEY <key>`, which
 # the coordinator reads and removes from the output. The keys are made as above, from the given tree.
+# Each script that runs prints `MASON-EXIT-TIME sNNN <seconds>` (#1277); the daemon feeds these to
+# scripts/record-exit-weights.sh, which keeps the weights file the shard plan reads.
 # Scripts that need a real service, person or device (`sNN-real.sh`, `sNN-manual.sh`) are skipped,
 # as scripts/run-exit-scripts.sh skips them.
 set -uo pipefail
@@ -83,16 +85,18 @@ if [ -n "${MASON_EXIT_ONLY:-}" ]; then
 else
   selected=$(bash "$here/select-exit-scripts.sh" "$base") || { echo "FAIL select-exit-scripts"; exit 1; }
 fi
-# MASON_EXIT_SHARD=i/n (a GitHub shard, s843): keep only the scripts that scripts/run-exit-scripts.sh
-# plans for shard i. Its plan covers the whole directory, so a script's shard does not move with the
-# selection, and every selected script runs on exactly one shard.
+# MASON_EXIT_SHARD=i/n (a GitHub shard, s843): every shard computes the same selection, and
+# scripts/run-exit-scripts.sh splits the selected scripts only, heaviest first onto the lightest
+# shard (measured weights, #1277), so the shards carry about the same load; every selected script
+# runs on exactly one shard.
 if [ -n "${MASON_EXIT_SHARD:-}" ]; then
-  mine=$(MASON_EXIT_PLAN=1 bash "$here/run-exit-scripts.sh") || { echo "FAIL exit-shard-plan"; exit 1; }
-  keep=
+  runnable=
   for s in $selected; do
-    printf '%s\n' "$mine" | grep -qxF -- "$s" && keep="$keep $s"
+    case "$s" in *-real.sh|*-manual.sh) continue ;; esac
+    runnable="$runnable $s"
   done
-  selected=$keep
+  mine=$(MASON_EXIT_PLAN=1 MASON_EXIT_SELECTED="$runnable" bash "$here/run-exit-scripts.sh") || { echo "FAIL exit-shard-plan"; exit 1; }
+  selected=$(printf '%s\n' "$mine" | tr '\n' ' ')
 fi
 # Read here and not passed on: a script that drives this runner itself is not in the agent's check.
 in_check=${MASON_EXIT_IN_CHECK:-}
@@ -181,7 +185,10 @@ for s in $selected; do
     if ! [ "$this" -gt 0 ] 2>/dev/null || [ "$left" -lt "$this" ]; then this=$left; fi
   fi
   rc=0
+  t0=$SECONDS
   run_limited "$s" "$this" "$log" || rc=$?
+  # The measured time of a finished run, read by scripts/record-exit-weights.sh (#1277).
+  echo "MASON-EXIT-TIME $id $((SECONDS - t0))"
   if [ "$rc" -eq 0 ]; then
     echo "PASS $id"
     passed=$((passed + 1))
