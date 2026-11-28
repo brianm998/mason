@@ -794,7 +794,15 @@ fn execute(c: &Ctx, step: State) {
         StepType::Gate if !c.step.suites.is_empty() => {
             c.fail("a gate step runs its `command`; suites are for test steps".to_string())
         }
-        StepType::Command | StepType::Test | StepType::Gate => command_job(c),
+        // A test step with no suites runs the project's one command. The CI jobs a landing
+        // batch sent the task back for are run first (decision 1329); the suites path runs
+        // them last.
+        StepType::Test => {
+            if crate::batch_jobs::gate(c, &mut vec![]) {
+                command_job(c)
+            }
+        }
+        StepType::Command | StepType::Gate => command_job(c),
         StepType::Approval => approval_job(c),
         StepType::Landing => land_job(c),
         StepType::Plugin => crate::plugins::plugin_job(c),

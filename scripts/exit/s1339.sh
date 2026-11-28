@@ -8,7 +8,6 @@ if [ -n "${MASON_TESTS_ALREADY_RAN:-}" ]; then
   echo "s1339 OK (the cargo suite ran these tests)"
   exit 0
 fi
-cargo build -q --workspace --bins
 echo "== the fake CI job: red holds the task, green lets it land"
 out=$(cargo test -q -p mason-daemon --test it batch_jobs:: 2>&1) || { tail -40 <<<"$out" >&2; exit 1; }
 grep -q 'test result: ok. 3 passed' <<<"$out" || { tail -40 <<<"$out" >&2; exit 1; }

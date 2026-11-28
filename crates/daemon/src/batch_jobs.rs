@@ -143,6 +143,52 @@ pub fn prove(
     out
 }
 
+/// The test step's part of it: when the task was sent back for CI jobs, run them on its commit.
+/// Red sends the task to develop, no answer fails the step (either way the step has concluded and
+/// this says `false`); green removes the jobs from what is owed, adds a note, and says `true`.
+/// Does nothing, and says `true`, when no job is owed.
+pub(crate) fn gate(c: &crate::jobs::Ctx, notes: &mut Vec<String>) -> bool {
+    use mason_definition::graph::Outcome;
+    let owed = owed(&c.task_dir());
+    if owed.is_empty() {
+        return true;
+    }
+    // Nothing local is used while GitHub runs: give the step's slots back.
+    drop(c.lease.lock().unwrap_or_else(|e| e.into_inner()).take());
+    let say = |t: &str| c.d.progress_message(c.run, t);
+    match prove(&c.d, &c.project, &c.wt, c.task, &owed, &say) {
+        Proof::Green(note) => {
+            record(&c.task_dir(), &[]);
+            notes.push(note);
+            true
+        }
+        Proof::Red(note) => {
+            let reason = format!("CI job red: {}", owed.join(", "));
+            let _ = c.d.store.set_closing(
+                c.task.0,
+                mason_testing::Closing::Unverified.name(),
+                &note,
+                now_ms(),
+            );
+            let feedback = format!(
+                "The landing batch sent you back because {} was red in its CI. Run on your \
+                 branch alone, it is still red.\n{note}\nYour `run_check` can run the job by \
+                 name to prove a fix before you submit.",
+                owed.join(", ")
+            );
+            c.conclude(Outcome::Red, reason, Some(feedback));
+            false
+        }
+        Proof::Unknown(why) => {
+            c.fail(format!(
+                "the CI jobs {} gave no answer: {why}",
+                owed.join(", ")
+            ));
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -21,6 +21,9 @@ mason, 22 for trd, 9 for star).
   Red: the task goes to develop with the job's name. Green: the file is removed, so a later round
   that is red-free does not carry the job. No answer (no remote, outage, timeout): the step
   fails, as for any step that cannot reach what it needs.
+- A test step with no suites (the project's one command) runs the jobs first, before the
+  command, through the same `batch_jobs::gate`; a green proof is cleared even if the command
+  then fails, so a fix for that failure is not re-proved. The suites path clears it last.
 - `jobs.rs`: `run_check` with a kept job's name runs the same proof (credited to the step's
   deadline as GitHub time). Other names are unchanged (`tests`, unknown).
 - `BuildSystemAdapter::job_verdict` is new. GitHub judges the named jobs of the runs of the commit
