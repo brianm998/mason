@@ -10,8 +10,9 @@
 //! - Closing the loop: each cycle looks at the findings whose proposal has landed and compares
 //!   the metric since then with the metric when it was found.
 //! - The digest and the Health report are computed from recorded data only.
-//! - Triage records what an optional cheap agent would do with a question, for the owner to
-//!   review. It never answers anything.
+//! - Triage (decision 1333, which supersedes 0048's "never answers"): with `[triage] answer` a
+//!   read-only session answers a question before the owner sees it (`crate::triage`). Without
+//!   it, an optional command only records what it would do, for the owner to review.
 
 use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
@@ -37,6 +38,11 @@ pub const ANALYST_FILE: &str = "analyst-result.json";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriageCfg {
+    /// `[triage] answer` (task 1271): a read-only session answers a question before the owner
+    /// sees it, where [`crate::triageguard`] allows. Independent of `enabled`/`command`: when it
+    /// is on, the session takes the place of the command for that project's questions. Default:
+    /// on for the project with a `[self]` table (MASON), off for the rest.
+    pub answer: bool,
     pub enabled: bool,
     pub percent: u32,
     /// Reads `{"task":N,"question":"..."}` on stdin, prints `{"action","answer","evidence"}`.
@@ -60,6 +66,7 @@ impl Default for Cfg {
             window_ms: DAY_MS,
             th: Thresholds::default(),
             triage: TriageCfg {
+                answer: false,
                 enabled: false,
                 percent: 20,
                 command: None,
@@ -71,6 +78,9 @@ impl Default for Cfg {
 /// `[introspect]` and `[triage]` of a project file.
 pub fn parse_cfg(id: &str, doc: &DocumentMut) -> Result<Cfg, String> {
     let mut cfg = Cfg::default();
+    // On for the project that is MASON itself (it has a `[self]` table), off for every other
+    // until the owner turns it on; `[triage] answer` says either way (decision 1333).
+    cfg.triage.answer = doc.get("self").is_some();
     if let Some(t) = doc.get("introspect").and_then(|v| v.as_table_like()) {
         for (k, v) in t.iter() {
             let at = format!("{id}: `[introspect] {k}`");
@@ -115,6 +125,11 @@ pub fn parse_cfg(id: &str, doc: &DocumentMut) -> Result<Cfg, String> {
         for (k, v) in t.iter() {
             let at = format!("{id}: `[triage] {k}`");
             match k {
+                "answer" => {
+                    cfg.triage.answer = v
+                        .as_bool()
+                        .ok_or_else(|| format!("{at} must be true or false"))?
+                }
                 "enabled" => {
                     cfg.triage.enabled = v
                         .as_bool()
@@ -159,7 +174,7 @@ impl ProjectCfg {
 /// What the daemon remembers between ticks.
 #[derive(Default)]
 pub struct Runtime {
-    running: Mutex<BTreeSet<String>>,
+    pub(crate) running: Mutex<BTreeSet<String>>,
     /// The last cycle's summary, for the Health page.
     last: Mutex<Option<Value>>,
     /// The quiet timer of each full-test schedule, by row name (s782). Kept in memory: a
@@ -1452,6 +1467,11 @@ fn note_review(d: &Daemon, say: &str) {
 /// do and keep that for review. The question still goes to the owner, always.
 pub fn triage_question(d: &Arc<Daemon>, project: &ProjectCfg, task: TaskId, question: &str) {
     let cfg = project.introspect().triage;
+    // The answering session supersedes the suggestion-only command (decision 1333).
+    if cfg.answer {
+        crate::triage::on_question(d, task);
+        return;
+    }
     let (true, Some(cmd)) = (cfg.enabled, cfg.command.clone()) else {
         return;
     };
@@ -1505,6 +1525,38 @@ pub fn triage_question(d: &Arc<Daemon>, project: &ProjectCfg, task: TaskId, ques
 
 fn evidence_ok_text(e: &str) -> Result<(), String> {
     mason_core::proposal::evidence_ok(e)
+}
+
+/// The triage figures of a window's rows: suggestions of the old command, and the answering
+/// session's answered, escalated and audited (shown to the owner), with how often the owner
+/// agreed on the audited ones they have reviewed.
+fn triage_counts(rows: &[&TriageRow]) -> Value {
+    let (answered, escalated): (Vec<&TriageRow>, Vec<&TriageRow>) = rows
+        .iter()
+        .copied()
+        .filter(|t| t.action == crate::triage::ANSWERED || t.action == crate::triage::ESCALATED)
+        .partition(|t| t.action == crate::triage::ANSWERED);
+    let audited: Vec<_> = answered
+        .iter()
+        .filter(|t| t.status != "unsampled")
+        .collect();
+    let reviewed = |v: &str| audited.iter().filter(|t| t.verdict == v).count();
+    let suggestions: Vec<_> = rows
+        .iter()
+        .filter(|t| t.action != crate::triage::ANSWERED && t.action != crate::triage::ESCALATED)
+        .collect();
+    json!({
+        "suggested": suggestions.len(),
+        "answered_by_triage": answered.len(),
+        "escalated_by_triage": escalated.len(),
+        "audited": audited.len(),
+        "queued_for_review": rows.iter().filter(|t| t.status == "queued").count(),
+        "reviewed": rows.iter().filter(|t| t.status == "reviewed").count(),
+        "agreed": rows.iter().filter(|t| t.verdict == "agree").count(),
+        "disagreed": rows.iter().filter(|t| t.verdict == "disagree").count(),
+        "audited_agreed": reviewed("agree"),
+        "audited_disagreed": reviewed("disagree"),
+    })
 }
 
 // ---- the digest and the Health report ----------------------------------------------------
@@ -1629,14 +1681,7 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
         "force_skipped_suites": stats.force_skips,
         "flaky": flaky,
         "debts_outstanding": open_debts,
-        "triage": {
-            "suggested": tri.len(),
-            "answered_by_triage": 0,
-            "queued_for_review": tri.iter().filter(|t| t.status == "queued").count(),
-            "reviewed": tri.iter().filter(|t| t.status == "reviewed").count(),
-            "agreed": tri.iter().filter(|t| t.verdict == "agree").count(),
-            "disagreed": tri.iter().filter(|t| t.verdict == "disagree").count(),
-        },
+        "triage": triage_counts(&tri),
         "findings": findings,
         "attempts": stats.attempts.len(),
         "trace": {
@@ -1781,7 +1826,10 @@ pub fn health(d: &Daemon) -> Value {
         .filter(|t| t.status == "queued")
         .map(|t| json!({"id": t.id, "task": t.task, "question": t.question, "action": t.action, "answer": t.answer, "evidence": t.evidence}))
         .collect();
-    let triage_on = d.projects().values().any(|p| p.introspect().triage.enabled);
+    let triage_on = d
+        .projects()
+        .values()
+        .any(|p| p.introspect().triage.enabled || p.introspect().triage.answer);
     // Tests that flaked in the last 7 days (the suites path and a test command's reruns
     // both record them), with how many times.
     let mut flaky: BTreeMap<String, u64> = BTreeMap::new();
@@ -1829,6 +1877,57 @@ mod tests {
         assert!(!c.triage.enabled, "triage is off unless asked for");
         assert_eq!(c.window_ms, DAY_MS);
         assert_eq!(c.th, Thresholds::default());
+    }
+
+    #[test]
+    fn answering_is_on_for_the_self_project_only_and_the_key_overrides_either_way() {
+        assert!(
+            !cfg("").unwrap().triage.answer,
+            "off for an ordinary project"
+        );
+        assert!(
+            cfg("[self]\nx = 1\n").unwrap().triage.answer,
+            "on for MASON itself"
+        );
+        assert!(cfg("[triage]\nanswer = true\n").unwrap().triage.answer);
+        assert!(
+            !cfg("[self]\nx = 1\n[triage]\nanswer = false\n")
+                .unwrap()
+                .triage
+                .answer
+        );
+        assert!(cfg("[triage]\nanswer = 1\n")
+            .unwrap_err()
+            .contains("answer"));
+        // `answer` is independent of the command: it needs none.
+        let t = cfg("[triage]\nanswer = true\n").unwrap().triage;
+        assert!(t.answer && !t.enabled && t.command.is_none());
+    }
+
+    #[test]
+    fn the_digest_counts_answered_escalated_audited_and_agreed() {
+        let row = |action: &str, status: &str, verdict: &str| TriageRow {
+            action: action.into(),
+            status: status.into(),
+            verdict: verdict.into(),
+            ..Default::default()
+        };
+        let rows = [
+            row("answered", "unsampled", ""),
+            row("answered", "queued", ""),
+            row("answered", "reviewed", "agree"),
+            row("escalated", "unsampled", ""),
+            row("answer", "unsampled", ""),
+        ];
+        let v = triage_counts(&rows.iter().collect::<Vec<_>>());
+        assert_eq!(v["answered_by_triage"], 3);
+        assert_eq!(v["escalated_by_triage"], 1);
+        assert_eq!(v["audited"], 2);
+        assert_eq!(v["audited_agreed"], 1);
+        assert_eq!(
+            v["suggested"], 1,
+            "the old command's suggestion is counted apart"
+        );
     }
 
     #[test]
