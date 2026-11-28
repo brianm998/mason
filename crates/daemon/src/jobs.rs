@@ -4395,6 +4395,16 @@ fn agent_job(c: &Ctx) {
             }
         }
     }
+    // Four send-backs in all, or two for one reason: the round starts with a diagnosis note
+    // (task 1288). Rounds are still allowed.
+    if kind == StepKind::Develop {
+        if let Some(note) = crate::roundbudget::note(&crate::roundbudget::of_task(&dir)) {
+            feedback = Some(match feedback {
+                Some(f) if !f.trim().is_empty() => format!("{note}\n{f}"),
+                _ => note,
+            });
+        }
+    }
     let decisions = std::fs::read_to_string(dir.join("decisions.txt")).ok();
     // The pipeline review's task: its facts go into the worktree now, it takes no numbers,
     // and its submission is the result file, with nothing committed.

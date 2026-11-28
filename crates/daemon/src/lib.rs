@@ -108,6 +108,7 @@ pub mod reuse;
 pub mod review;
 pub mod reviewfindings;
 pub mod reviewrounds;
+pub mod roundbudget;
 pub mod rules;
 pub mod running;
 pub mod runtimes;
