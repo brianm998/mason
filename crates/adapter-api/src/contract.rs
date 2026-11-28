@@ -2727,6 +2727,7 @@ mod tests {
                 packages: vec!["mason-daemon".into()],
                 changed: true,
                 full: false,
+                merge_base: false,
                 why: None,
                 call: None
             }
