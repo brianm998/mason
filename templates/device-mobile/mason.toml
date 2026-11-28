@@ -15,6 +15,17 @@ type = "agent"
 category = "developing"
 agent = "deep"
 budget = "4h"
+next = "review"
+
+# Review comes before test: a review red sends the work back to develop, and with test
+# first every such red would run the (queued, slow) test step again after the fix.
+# Review first costs one more review; the test step then runs on reviewed code.
+[step.review]
+type = "agent"
+category = "review"
+agent = "light"
+max_rounds = 2
+on_red = "develop"
 next = "test"
 
 [step.test]
@@ -22,14 +33,6 @@ type = "test"
 category = "testing"
 # suites: mason init fills this in
 max_rounds = 3
-on_red = "develop"
-next = "review"
-
-[step.review]
-type = "agent"
-category = "review"
-agent = "light"
-max_rounds = 2
 on_red = "develop"
 next = "land"
 

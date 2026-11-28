@@ -157,6 +157,8 @@ pub static KEYS: &[K] = &[
     k("diagnose", "models", Bool, "true", Plain, Live),
     k("diagnose_model", "models", Str, "null", Plain, Live),
     k("diagnose_effort", "models", Str, "null", Plain, Live),
+    k("diagnose_repeat_model", "models", Str, "null", Plain, Live),
+    k("diagnose_repeat_effort", "models", Str, "null", Plain, Live),
     k(
         "sandbox",
         "models",
