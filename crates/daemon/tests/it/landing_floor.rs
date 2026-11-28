@@ -285,9 +285,9 @@ fn a_floor_set_to_github_goes_there() {
     wait_for("the floor to reach GitHub", 90, || {
         github.load(Ordering::SeqCst) > 0
     });
-    wait_for("the recorder to see the floor's build", 30, || {
-        reqs.lock().unwrap().iter().any(|r| r.contains("build.sh"))
-    });
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let all = reqs.lock().unwrap().clone();
+    assert!(all.iter().any(|r| r.contains("build.sh")), "DUMP {all:#?}");
 }
 
 #[test]
