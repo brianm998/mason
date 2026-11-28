@@ -273,7 +273,7 @@ fn the_floor_builds_here_while_the_switch_says_github_and_lands() {
         .lock()
         .unwrap()
         .iter()
-        .find(|r| r.contains("build.sh"))
+        .find(|r| r.contains("-floor-"))
         .cloned();
     assert!(hit.is_none(), "the floor reached GitHub: {hit:?}");
 }
@@ -287,7 +287,10 @@ fn a_floor_set_to_github_goes_there() {
     });
     std::thread::sleep(std::time::Duration::from_secs(3));
     let all = reqs.lock().unwrap().clone();
-    assert!(all.iter().any(|r| r.contains("build.sh")), "DUMP {:#?}", all.iter().map(|r| r.split("\r\n\r\n").nth(1).unwrap_or("").to_string()).collect::<Vec<_>>());
+    assert!(
+        all.iter().any(|r| r.contains("-floor-")),
+        "no request names the floor's run: {all:?}"
+    );
 }
 
 #[test]
