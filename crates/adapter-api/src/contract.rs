@@ -34,6 +34,11 @@ pub enum StepKind {
     /// A session about the pipeline's health, in a checkout of MASON's own project (s432). It
     /// ends with `submit_health`; the daemon does what the verdicts allow.
     Health,
+    /// A read-only session that reads a question the owner would be asked, or a failure that is
+    /// not the task's code, and either answers it or sends it on to the owner (task 1271). Not a
+    /// step of the graph. It ends with `submit_triage`; the daemon's guard decides what an
+    /// answer may be.
+    Triage,
 }
 
 /// The operational actions a health session may take, each one the owner can already take.
@@ -45,7 +50,8 @@ pub const HEALTH_ACTIONS: [&str; 5] = [
     "restart_round",
 ];
 
-pub const ALL_TOOLS: [&str; 12] = [
+pub const ALL_TOOLS: [&str; 13] = [
+    "submit_triage",
     "submit_validation",
     "submit_health",
     "submit_close",
@@ -70,6 +76,7 @@ impl StepKind {
             StepKind::Validate => "validate",
             StepKind::Chat => "chat",
             StepKind::Health => "health",
+            StepKind::Triage => "triage",
         }
     }
 
@@ -82,6 +89,7 @@ impl StepKind {
             StepKind::Validate,
             StepKind::Chat,
             StepKind::Health,
+            StepKind::Triage,
         ]
         .into_iter()
         .find(|k| k.name() == s)
@@ -111,6 +119,7 @@ impl StepKind {
             StepKind::Validate => &["submit_validation", "report_progress"],
             StepKind::Chat => &[],
             StepKind::Health => &["submit_health", "report_progress"],
+            StepKind::Triage => &["submit_triage", "report_progress"],
         }
     }
 
@@ -124,6 +133,7 @@ impl StepKind {
             StepKind::Validate => &["submit_validation"],
             StepKind::Chat => &[],
             StepKind::Health => &["submit_health"],
+            StepKind::Triage => &["submit_triage"],
         }
     }
 
@@ -350,6 +360,24 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
             }),
             &["summary"],
         ),
+        "submit_triage" => s(
+            "End your triage with a verdict. 'answer': the question can be settled from the task, \
+             the code and what you read, and you give the answer: for a card with options, the \
+             option's number; for a question with none, the answer in words. Give the decisive \
+             lines as `evidence`. 'escalate': it needs a person (a judgement of the owner's, a \
+             fact only the owner has, or you are not sure); say why in `reasoning`. 'escalate' is \
+             an expected and acceptable answer, and cheaper than a wrong answer. You may never \
+             answer a question about skipping a test or suite, landing now, changing a gate, \
+             budget, verdict rule or trust file, or a release or credential; escalate those. You \
+             may not change files.",
+            json!({
+                "verdict": {"type": "string", "enum": ["answer", "escalate"]},
+                "answer": {"type": "string", "description": "verdict answer: an option's number, or the answer in words; up to 1000 characters"},
+                "reasoning": {"type": "string", "description": "Why, in a few sentences; up to 2000 characters. The owner reads it when you escalate"},
+                "evidence": {"type": "string", "description": "verdict answer: the decisive lines you read, copied exactly (file and lines)"}
+            }),
+            &["verdict", "reasoning"],
+        ),
         "submit_validation" => s(
             "End your validation with one verdict per blocking finding you were given. \
              'confirmed': you read the code and the problem is real and serious enough to send the \
@@ -436,7 +464,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "full": {"type": "boolean",
                     "description": "Optional. Run everything, as the landing batch does. Rarely needed: the test step runs what your change affects. After a red run, an unscoped run_check re-runs only the tests that failed and the crates you changed."},
                 "why": {"type": "string",
-                    "description": "Optional. With full: true, say why everything is needed; it is logged with the check."}
+                    "description": "Optional. With full: true, say why everything is needed; it is logged with the check."},
+                "merge_base": {"type": "boolean",
+                    "description": "Optional. Merge the base into your branch before this check. Without it the base is merged only when it changed a file you changed, a red you saw is fixed on it, or it moved far; the test step always merges it."}
             }),
             &["name"],
         ),
@@ -1141,6 +1171,17 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
                 }
             }
         }
+        "submit_triage" => {
+            text(a, "reasoning", 2000, &mut p);
+            match a.get("verdict").and_then(Value::as_str) {
+                Some("answer") => {
+                    text(a, "answer", 1000, &mut p);
+                    text(a, "evidence", 2000, &mut p);
+                }
+                Some("escalate") => {}
+                _ => p.push("verdict: required, 'answer' or 'escalate'".into()),
+            }
+        }
         "submit_health" => health_problems(a, &mut p),
         "submit_diagnosis" => diagnosis_problems(a, &mut p),
         "submit_validation" => match a.get("verdicts").and_then(Value::as_array) {
@@ -1243,6 +1284,9 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             if a.get("changed").is_some_and(|c| !c.is_boolean()) {
                 p.push("changed: must be true or false".into());
             }
+            if a.get("merge_base").is_some_and(|c| !c.is_boolean()) {
+                p.push("merge_base: must be true or false".into());
+            }
         }
         "report_progress" => {
             text(a, "message", 300, &mut p);
@@ -1315,6 +1359,9 @@ pub struct CheckScope {
     pub changed: bool,
     /// Run everything, even after a red full run (s523). Not a narrowing: `is_empty` ignores it.
     pub full: bool,
+    /// Merge the base into the worktree before this check, even if it changed nothing the branch
+    /// changed (#1282). Not a narrowing.
+    pub merge_base: bool,
     /// Why `full` was asked for (logged with the check; never required).
     pub why: Option<String>,
     /// The call's id, made by `mason-mcp` and sent again unchanged when it replays the call
@@ -1339,6 +1386,10 @@ impl CheckScope {
             packages: list("packages"),
             changed: a.get("changed").and_then(Value::as_bool).unwrap_or(false),
             full: a.get("full").and_then(Value::as_bool).unwrap_or(false),
+            merge_base: a
+                .get("merge_base")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             why: a
                 .get("why")
                 .and_then(Value::as_str)
@@ -2184,7 +2235,8 @@ mod tests {
                     StepKind::Diagnose,
                     StepKind::Validate,
                     StepKind::Chat,
-                    StepKind::Health
+                    StepKind::Health,
+                    StepKind::Triage
                 ]
                 .iter()
                 .any(|s| s.tools().contains(&t)),
@@ -2208,6 +2260,25 @@ mod tests {
         assert!(StepKind::Validate.read_only());
         assert_eq!(StepKind::Validate.terminal_tools(), &["submit_validation"]);
         assert!(!StepKind::Review.tools().contains(&"submit_validation"));
+    }
+
+    #[test]
+    fn a_triage_answer_needs_an_answer_and_evidence_and_an_escalation_only_reasoning() {
+        let ok = |v: Value| validate("submit_triage", &v).is_ok();
+        assert!(StepKind::Triage.read_only());
+        assert_eq!(StepKind::Triage.terminal_tools(), &["submit_triage"]);
+        assert!(ok(json!({"verdict": "escalate", "reasoning": "r"})));
+        assert!(ok(
+            json!({"verdict": "answer", "answer": "1", "reasoning": "r", "evidence": "a.rs:3"})
+        ));
+        assert!(!ok(
+            json!({"verdict": "answer", "answer": "1", "reasoning": "r"})
+        ));
+        assert!(!ok(
+            json!({"verdict": "answer", "reasoning": "r", "evidence": "e"})
+        ));
+        assert!(!ok(json!({"verdict": "maybe", "reasoning": "r"})));
+        assert!(!ok(json!({"verdict": "escalate"})));
     }
 
     #[test]
@@ -2767,6 +2838,7 @@ mod tests {
                 packages: vec!["mason-daemon".into()],
                 changed: true,
                 full: false,
+                merge_base: false,
                 why: None,
                 call: None
             }

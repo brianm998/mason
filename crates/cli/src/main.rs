@@ -128,7 +128,7 @@ mason: command-line client for the MASON pipeline
   mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now (a full test follows the record unless --force)
   mason review [status | run]         the nightly pipeline review: its settings, last and next run; run one now
   mason review set [--enabled true|false] [--at HH:MM] [--every-days N] [--model M] [--effort E] [--max-proposals N]
-  mason triage list | review <id> (--agree | --disagree)   the triage agent's sampled suggestions; it never answers
+  mason triage list | review <id> (--agree | --disagree)   triage's audited answers and the command's suggestions
   mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
                                       skip a suite or step by force, even mid-run; records a debt;
                                       --all is a fast track: the task skips the suites, but run_check
@@ -197,6 +197,7 @@ mason: command-line client for the MASON pipeline
   mason editor show|op|undo|redo|discard|simulate|apply [--project P]   the pipeline editor, without a screen
   mason definition show [--project P] | reload [--project P]
   mason project reload [--project P]      re-read ~/.config/mason/projects/P.toml, no restart
+  mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
   mason node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]
@@ -1382,6 +1383,31 @@ fn main() {
                 }
                 return;
             }
+            if sub == "set" {
+                let project = project_of(&mut a);
+                let key = a.pos().unwrap_or_else(|| {
+                    die("set which key? mason project set --project P KEY VALUE")
+                });
+                let val = a.pos().unwrap_or_else(|| {
+                    die("set it to what? mason project set --project P KEY VALUE")
+                });
+                finish(&a);
+                let v: Value = if val == "none" {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&val).unwrap_or(Value::String(val))
+                };
+                let r = or_die(d.call(
+                    "POST",
+                    &format!("/projects/{project}/settings"),
+                    Some(&json!({"set": {key.clone(): v}})),
+                ));
+                if json_out {
+                    return println!("{r:#}");
+                }
+                println!("{project}: {key} set; {r}");
+                return;
+            }
             if sub != "reload" {
                 die(&format!("unknown project command {sub:?}\n\n{HELP}"));
             }
@@ -2326,7 +2352,7 @@ fn main() {
                     }
                     for t in list {
                         println!(
-                            "#{:<4} task {:<4} {:<9} {:<9} {}\n      would {}: {}",
+                            "#{:<4} task {:<4} {:<9} {:<9} {}\n      triage {}: {}",
                             t["id"],
                             t["task"],
                             t["status"].as_str().unwrap_or("?"),
@@ -3703,6 +3729,21 @@ fn main() {
                     for l in t["review_rounds"].as_array().into_iter().flatten() {
                         println!("  rounds    {}", l.as_str().unwrap_or(""));
                     }
+                    for x in t["triage"].as_array().into_iter().flatten() {
+                        println!(
+                            "  triage    {}{}: {}",
+                            x["action"].as_str().unwrap_or("?"),
+                            if x["audited"].as_bool().unwrap_or(false) {
+                                " (audited)"
+                            } else {
+                                ""
+                            },
+                            x["answer"].as_str().unwrap_or("")
+                        );
+                        if let Some(w) = x["reasoning"].as_str().filter(|w| !w.is_empty()) {
+                            println!("            why: {w}");
+                        }
+                    }
                     for l in t["send_backs"].as_array().into_iter().flatten() {
                         println!("  send-backs {}", l.as_str().unwrap_or(""));
                     }
@@ -4736,6 +4777,20 @@ fn print_digest(r: &serde_json::Value) {
             f["project"].as_str().unwrap_or("?"),
             f["kind"].as_str().unwrap_or("?"),
             f["reason"].as_str().unwrap_or("")
+        );
+    }
+    let tri = &r["triage"];
+    if tri["answered_by_triage"].as_u64().unwrap_or(0)
+        + tri["escalated_by_triage"].as_u64().unwrap_or(0)
+        > 0
+    {
+        println!(
+            "Triage: {} answered, {} escalated, {} audited (owner agreed {}, disagreed {})",
+            tri["answered_by_triage"],
+            tri["escalated_by_triage"],
+            tri["audited"],
+            tri["audited_agreed"],
+            tri["audited_disagreed"]
         );
     }
     println!("Flaky: {}", r["flaky"].as_object().map_or(0, |m| m.len()));

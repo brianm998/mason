@@ -253,6 +253,15 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    k(
+        "max_in_flight",
+        "limits",
+        Int(0, u32::MAX as i64),
+        "null",
+        Plain,
+        Live,
+    ),
+    k("stuck_after_h", "limits", Int(0, NOLIM), "6", Plain, Live),
     k("small_run_s", "limits", Int(0, NOLIM), "180", Plain, Live),
     // -- Testing and builds
     k(
@@ -628,6 +637,8 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    // Who may answer is a trust setting (task 1271): turning it on is the owner's, on the machine.
+    k("triage.answer", "proposals", Bool, "false", Guard, Live),
     k("triage.enabled", "proposals", Bool, "false", Plain, Live),
     k(
         "triage.sample_percent",
@@ -895,6 +906,7 @@ fn effective_special(cfg: &crate::config::ProjectCfg, path: &str, legacy: &Value
         "introspect.no_result_rate" => json!(intro.th.no_result_rate),
         "introspect.wait_share" => json!(intro.th.wait_share),
         "introspect.landing_idle_ms" => json!(intro.th.landing_idle_ms),
+        "triage.answer" => json!(intro.triage.answer),
         "triage.enabled" => json!(intro.triage.enabled),
         "triage.sample_percent" => json!(intro.triage.percent),
         "triage.command" => json!(intro.triage.command),

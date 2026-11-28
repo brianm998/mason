@@ -329,6 +329,8 @@ fn every_writable_key_sets_and_unsets_with_comments_intact() {
         ("hold_back_ignore", json!(["a"])),
         ("park_extra", json!(2)),
         ("small_run_s", json!(10)),
+        ("max_in_flight", json!(3)),
+        ("stuck_after_h", json!(12)),
         ("test_reruns", json!(2)),
         ("rerun_filter", json!("cargo")),
         ("reuse_green", json!(true)),
@@ -488,6 +490,7 @@ fn a_paired_owner_may_set_plain_keys_but_never_the_program_or_guard_keys() {
         "clarity_classifier",
         "card_rewriter",
         "triage.command",
+        "triage.answer",
         "ci.trigger",
         "ci.url",
         "ci.trigger_url",
@@ -539,4 +542,71 @@ fn no_response_holds_a_secret() {
         "an error echoes the secret: {r}"
     );
     assert!(!file(&s).contains("ghp_literal_secret"));
+}
+
+#[test]
+fn the_in_flight_cap_holds_admission_even_for_urgent_and_lifts_when_a_task_lands() {
+    use mason_core::*;
+    let (_s, d) = world();
+    let (code, r) = set(&d, "brian", false, json!({"set": {"max_in_flight": 1}}));
+    assert_eq!(code, 200, "{r}");
+    let e = entry(&get(&d, "brian", false), "max_in_flight");
+    assert_eq!(
+        e["effective"], 1,
+        "the setting is read back through the API"
+    );
+    let pid = *d.projects().keys().next().unwrap();
+    let file = |n: u64, priority: Priority| {
+        d.emit(EventKind::TaskFiled {
+            project: pid,
+            title: format!("task {n}"),
+            body: String::new(),
+            priority,
+            trust: TrustSource::Owner,
+            explored: false,
+            proposed: false,
+            blockers: vec![],
+            not_before: None,
+        })
+        .unwrap();
+    };
+    file(1, Priority::Normal);
+    let a = d.world().unwrap().tasks.keys().next().copied().unwrap();
+    let entry_for = |state| Entry {
+        def: mason_definition::builtin::builtin().hash.clone(),
+        step: "explore".into(),
+        state,
+        route: Route::Explore,
+    };
+    // The daemon may already have admitted it; if not, admit it here.
+    if d.world().unwrap().tasks[&a].state == State::Queued {
+        let _ = d.emit(EventKind::Admitted {
+            task: a,
+            entry: Some(entry_for(State::Exploring)),
+        });
+    }
+    file(2, Priority::Urgent);
+    let w = d.world().unwrap();
+    let b = *w.tasks.keys().find(|k| **k != a).unwrap();
+    assert_eq!(d.in_flight_hold(&w, pid), Some(1));
+    assert_ne!(d.next_admission(&w), Some(b), "an urgent task is held too");
+    assert_eq!(
+        d.queued_wait_text(&w, &w.tasks[&b]).as_deref(),
+        Some("Held: at the in-flight cap (1)")
+    );
+    let _ = d.emit(EventKind::StepSucceeded {
+        task: a,
+        next: Some(Next {
+            step: "land".into(),
+            state: State::Landed,
+        }),
+    });
+    let w = d.world().unwrap();
+    if w.tasks[&a].state == State::Landed {
+        assert_eq!(
+            d.in_flight_hold(&w, pid),
+            None,
+            "the cap lifts when it lands"
+        );
+    }
 }
