@@ -22,19 +22,19 @@ list=.mason/changed-files.txt
 all=$(ls scripts/exit/*.sh 2>/dev/null | grep -Ev -- '-(real|manual)\.sh$' || true)
 [ -n "$all" ] || exit 0
 if [ -f "$list" ]; then changed=$(cat "$list"); else changed=$(git diff --name-only --diff-filter=ACDMRT "$base" HEAD); fi
-sel=$(mktemp); trap 'rm -f "$sel"' EXIT
+sel=$(mktemp); fixed=$(mktemp); rx=$(mktemp)
+trap 'rm -f "$sel" "$fixed" "$rx"' EXIT
+# Every script is read once per kind, not once per changed path (s1350): patterns are collected while
+# the changed list is walked, then `grep -lF -f` (fixed strings) and `grep -lE -f` (regexes) run over
+# all scripts in one pass each. Scripts have no spaces in their names (s<N>.sh).
+# shellcheck disable=SC2206
+files=($all)
 pick() { # pick FIXED_STRING | pick -E REGEX
-  local s
-  while IFS= read -r s; do
-    if [ "$1" = "-E" ]; then grep -Eq -- "$2" "$s" && echo "$s"; else grep -Fq -- "$1" "$s" && echo "$s"; fi
-  done <<< "$all" >> "$sel"
+  if [ "$1" = "-E" ]; then printf '%s\n' "$2" >> "$rx"; else printf '%s\n' "$1" >> "$fixed"; fi
   return 0
 }
-pick2() { # pick2 REGEX1 REGEX2: scripts matching both
-  local s
-  while IFS= read -r s; do
-    grep -Eq -- "$1" "$s" && grep -Eq -- "$2" "$s" && echo "$s"
-  done <<< "$all" >> "$sel"
+pick2() { # pick2 REGEX1 REGEX2: scripts matching both; the pair is rare (src modules), so two greps
+  grep -lE -e "$1" -- "${files[@]}" 2>/dev/null | { xargs grep -lE -e "$2" -- 2>/dev/null || true; } >> "$sel"
   return 0
 }
 while IFS= read -r f; do
@@ -78,5 +78,7 @@ while IFS= read -r f; do
       ;;
   esac
 done <<< "$changed"
+[ -s "$fixed" ] && grep -lF -f "$fixed" -- "${files[@]}" >> "$sel" 2>/dev/null
+[ -s "$rx" ] && grep -lE -f "$rx" -- "${files[@]}" >> "$sel" 2>/dev/null
 sort -u "$sel" | while IFS= read -r s; do [ -e "$s" ] && echo "$s"; done
 exit 0
