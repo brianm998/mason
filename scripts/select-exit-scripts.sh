@@ -34,7 +34,11 @@ pick() { # pick FIXED_STRING | pick -E REGEX
   return 0
 }
 pick2() { # pick2 REGEX1 REGEX2: scripts matching both; the pair is rare (src modules), so two greps
-  grep -lE -e "$1" -- "${files[@]}" 2>/dev/null | { xargs grep -lE -e "$2" -- 2>/dev/null || true; } >> "$sel"
+  local first
+  first=$(grep -lE -e "$1" -- "${files[@]}" 2>/dev/null)
+  [ -n "$first" ] || return 0
+  # shellcheck disable=SC2086
+  grep -lE -e "$2" -- $first >> "$sel" 2>/dev/null
   return 0
 }
 while IFS= read -r f; do
