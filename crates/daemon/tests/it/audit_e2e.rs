@@ -39,8 +39,7 @@ fn a_resolution_that_took_its_own_side_is_sent_back_naming_the_line_and_then_lan
                 git add -A && git -c user.name=t -c user.email=t@t commit -qm 'restore the landed call'"},
         {"call": {"tool": "submit_change", "args": {"summary": "restored", "head": "$HEAD"}}}
     ]);
-    let script =
-        json!({"steps": {"explore": [explore_turn()], "develop": [develop1, develop2]}});
+    let script = json!({"steps": {"explore": [explore_turn()], "develop": [develop1, develop2]}});
     let s = Scratch::new("test -f hello.txt && test -f fixed.txt", script);
     s.push_files(
         &[("lib.rs", "fn run() {\n    setup();\n    finish();\n}\n")],
@@ -53,8 +52,9 @@ fn a_resolution_that_took_its_own_side_is_sent_back_naming_the_line_and_then_lan
     let w = d.world().unwrap();
     assert_eq!(w.tasks[&t].failures, 0, "a dropped line is not a failure");
     assert_eq!(w.tasks[&t].attempts[&State::Developing], 2);
-    // The submission refusal (s1338), not landing, caught the dropped line: a dropped line that
-    // reached landing would be sent back, and nothing was.
+    // The one landing send-back is the first conflict (the base moved). The submission refusal
+    // (s1338), not landing, caught the dropped line: one that reached landing would be sent
+    // back as "dropped", and none was.
     let reasons: Vec<String> = d
         .store
         .read_since(0, 100_000)
@@ -66,7 +66,7 @@ fn a_resolution_that_took_its_own_side_is_sent_back_naming_the_line_and_then_lan
         })
         .collect();
     assert!(
-        reasons.is_empty(),
+        reasons.iter().all(|r| !r.contains("dropped")),
         "the submission refusal, not landing, sent it back: {reasons:?}"
     );
     // What reached the remote has the base's line and the task's.
