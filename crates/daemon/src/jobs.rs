@@ -4295,9 +4295,7 @@ fn conflict_only_round(
     no_note: bool,
 ) -> bool {
     let prior_conflict = prior_reason.is_some_and(|r| r.trim() == "conflict");
-    no_note
-        && ((conflicts_now && (prior_blank || prior_conflict))
-            || (!conflicts_now && prior_conflict))
+    no_note && (prior_conflict || (conflicts_now && prior_blank))
 }
 
 fn agent_job(c: &Ctx) {
