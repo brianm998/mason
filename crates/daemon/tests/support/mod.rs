@@ -1304,3 +1304,120 @@ mod wait_tests {
         assert!(why.is_some());
     }
 }
+
+/// How many rotating slices a sampled run divides the crash boundaries into: a run visits one
+/// slice, so any `CRASH_SLICES` consecutive run ids together visit every boundary.
+pub const CRASH_SLICES: u64 = 4;
+
+/// Whether a run visits every crash boundary: `MASON_CRASH_ALL=1`, a nightly run
+/// (`MASON_NIGHTLY=1` or a scheduled GitHub event), or no run id to rotate by.
+pub fn crash_all(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    let on = |k: &str| env(k).is_some_and(|v| !v.is_empty() && v != "0");
+    on("MASON_CRASH_ALL")
+        || on("MASON_NIGHTLY")
+        || env("GITHUB_EVENT_NAME").as_deref() == Some("schedule")
+        || crash_run_id(env).is_none()
+}
+
+/// The run id the sample rotates with: `MASON_RUN_ID`, else `GITHUB_RUN_ID`. A non-number is
+/// hashed, so any string rotates.
+pub fn crash_run_id(env: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
+    let v = env("MASON_RUN_ID").or_else(|| env("GITHUB_RUN_ID"))?;
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    Some(v.parse().unwrap_or_else(|_| fnv(v)))
+}
+
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Whether the boundary named `key` is in this run's sample. Deterministic in (`key`, run id).
+pub fn crash_selected(key: &str, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    if crash_all(env) {
+        return true;
+    }
+    let id = crash_run_id(env).unwrap_or(0);
+    (fnv(key) % CRASH_SLICES + id) % CRASH_SLICES == 0
+}
+
+/// `crash_selected` against the process environment. A skipped boundary says so on stderr; a
+/// failing one panics with its own name, so it can be rerun exactly with `MASON_CRASH_ALL=1`
+/// and the test's name filter.
+pub fn crash_sampled(key: &str) -> bool {
+    let env = |k: &str| std::env::var(k).ok();
+    let yes = crash_selected(key, &env);
+    if !yes {
+        eprintln!(
+            "crash boundary {key} is not in this run's sample (MASON_CRASH_ALL=1 visits all)"
+        );
+    }
+    yes
+}
+
+#[cfg(test)]
+mod crash_sample_tests {
+    use super::*;
+
+
+    const KEYS: &[&str] = &[
+        "batch_formed",
+        "batch_merged",
+        "land_after_fetch",
+        "after_append:TaskFiled@1",
+        "x",
+        "y",
+        "z",
+    ];
+
+    fn sample(id: &str) -> Vec<&'static str> {
+        let id = id.to_string();
+        let env = move |k: &str| (k == "MASON_RUN_ID").then(|| id.clone());
+        KEYS.iter()
+            .copied()
+            .filter(|k| crash_selected(k, &env))
+            .collect()
+    }
+
+    #[test]
+    fn the_sample_is_deterministic() {
+        assert_eq!(sample("1001"), sample("1001"));
+    }
+
+    #[test]
+    fn consecutive_run_ids_cover_every_boundary() {
+        let mut seen: Vec<&str> = (1000..1000 + CRASH_SLICES)
+            .flat_map(|i| sample(&i.to_string()))
+            .collect();
+        seen.sort();
+        let mut want = KEYS.to_vec();
+        want.sort();
+        assert_eq!(seen, want);
+    }
+
+    #[test]
+    fn different_run_ids_pick_different_samples() {
+        assert_ne!(sample("1000"), sample("1001"));
+    }
+
+    #[test]
+    fn crash_all_and_nightly_pick_everything() {
+        for pairs in [
+            &[("MASON_RUN_ID", "7"), ("MASON_CRASH_ALL", "1")][..],
+            &[("MASON_RUN_ID", "7"), ("MASON_NIGHTLY", "1")][..],
+            &[("GITHUB_RUN_ID", "7"), ("GITHUB_EVENT_NAME", "schedule")][..],
+            &[][..],
+        ] {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+            let env = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+            assert!(KEYS.iter().all(|k| crash_selected(k, &env)));
+        }
+    }
+}
