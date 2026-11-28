@@ -1474,8 +1474,7 @@ fn a_replay_whose_node_lost_the_job_sends_the_check_elsewhere() {
     let p = working_pair(1);
     mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
     let logs = p.a.cfg.task_dir(1);
-    let cmd = "echo \"where=${MASON_NODE:+node}\"";
-    let check = check_spec(&p, "t1r1-check-c", cmd, &logs);
+    let check = check_spec(&p, "t1r1-check-c", "echo checked", &logs);
     let id = "t1r1-check-c0";
     left_on_the_node(&p, &check, id);
     support::wait_for("the job to end", 60, || p.b.node.jobs.running() == 0);
@@ -1487,7 +1486,9 @@ fn a_replay_whose_node_lost_the_job_sends_the_check_elsewhere() {
     set_switch(&p, false);
     poll(&p);
     let r = hostedcheck::run(&p.a, &check, &Grant::attached()).unwrap();
-    assert!(r.passed && r.full.contains("where=\n"), "{}", r.full);
+    assert!(r.passed && r.full.contains("checked"), "{}", r.full);
+    // Where it ran is read from the result: this test may itself be running on a node.
+    assert!(!r.output.contains("ran on node"), "{}", r.output);
     assert!(!mason_daemon::node_exec::record_path(&logs, id).exists());
 }
 
