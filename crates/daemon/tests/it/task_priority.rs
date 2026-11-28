@@ -2,7 +2,7 @@
 
 //! `mason task priority`: it re-ranks a task's waiting resource requests in
 //! place, keeping their arrival time, leaves other tasks' requests alone, and
-//! is the owner's alone. Also `order.max_wait_s` in resources.toml.
+//! is the owner's alone.
 
 use crate::support;
 use mason_core::*;
@@ -48,8 +48,8 @@ fn a_priority_change_reranks_that_tasks_waiting_requests_and_keeps_their_arrival
     assert!(matches!(b.lease_poll(held), LeaseState::Granted { .. }));
     let standing = Some(Standing {
         steps_remaining: 2,
-        span: 4,
         priority: 2,
+        started_at: 1,
     });
     let open = |label: &str, task: u64| {
         let id = b.lease_open_as(label, &compile(), standing);
@@ -72,6 +72,33 @@ fn a_priority_change_reranks_that_tasks_waiting_requests_and_keeps_their_arrival
     // A task with nothing waiting changes nothing.
     assert_eq!(b.set_task_priority(TaskId(99), 0), 0);
     assert_eq!(order(&b), ["two", "three", "one"]);
+}
+
+/// #1273's exit test: two tasks of equal priority, the younger one further along. The older one
+/// is first; raised to high, the younger one is.
+#[test]
+fn the_older_task_is_first_among_equals_and_a_raised_younger_task_goes_ahead() {
+    let b = broker("older-first");
+    let held = b.lease_open("cc", &compile());
+    assert!(matches!(b.lease_poll(held), LeaseState::Granted { .. }));
+    let open = |label: &str, task: u64, steps: u32, started_at: u64| {
+        let id = b.lease_open_as(
+            label,
+            &compile(),
+            Some(Standing {
+                steps_remaining: steps,
+                priority: 2,
+                started_at,
+            }),
+        );
+        b.lease_set_task(id, TaskId(task));
+    };
+    // The younger task asks first and has only one step left; the older has four.
+    open("younger", 2, 1, 2_000);
+    open("older", 1, 4, 1_000);
+    assert_eq!(order(&b), ["older", "younger"]);
+    assert_eq!(b.set_task_priority(TaskId(2), 1), 1);
+    assert_eq!(order(&b), ["younger", "older"]);
 }
 
 #[test]
@@ -111,22 +138,10 @@ fn only_the_owner_may_change_a_tasks_priority() {
 }
 
 #[test]
-fn max_wait_s_is_read_and_a_negative_one_is_refused() {
-    assert_eq!(parse_resource_cfg("").unwrap().max_wait_s, 1800);
-    assert_eq!(
-        parse_resource_cfg("[order]\nmax_wait_s = 90\n")
-            .unwrap()
-            .max_wait_s,
-        90
-    );
-    assert_eq!(
-        parse_resource_cfg("[order]\nmax_wait_s = 0\n")
-            .unwrap()
-            .max_wait_s,
-        0
-    );
-    assert!(parse_resource_cfg("[order]\nmax_wait_s = -1\n").is_err());
-    assert!(parse_resource_cfg("[order]\nmax_wait_s = \"soon\"\n").is_err());
+fn the_retired_order_keys_are_still_read_and_ignored() {
+    // `priority_first` and `max_wait_s` are gone (#1273); an older resources.toml still loads.
+    let cfg = parse_resource_cfg("[order]\npriority_first = true\nmax_wait_s = 90\n").unwrap();
+    assert_eq!(cfg, parse_resource_cfg("").unwrap());
 }
 
 fn post(d: &Arc<mason_daemon::Daemon>, who: &str, path: String, body: Value) -> (u16, Value) {

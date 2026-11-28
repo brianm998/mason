@@ -348,13 +348,13 @@ One ordering rule for every contended resource, across every project, and always
 
 ```text
 rank = (interactive caller first,
-        fewest steps remaining to landed,
+        landing band, then holding band,
         tracker priority,
-        earliest enqueue time,
+        the task's first admission, earliest first,
         task id)
 ```
 
-Steps remaining is the shortest graph path from the current step to `landed`, ignoring loops, which makes tasks comparable across projects with different graphs. A project can opt in to letting top-priority tasks jump the progress rule. It's off by default, matching your answer.
+Since #1273 one rule orders every queue (local slots, GitHub runner units, node slots, LLM sessions and admission), and progress is not part of it: work that has been in the pipeline longest goes first, so it is not passed over by younger work further along. A task's place is its `started_at`, the time of its first admission; send-backs, retries, takeovers and moves between states keep it, and a revived task gets a new one. Checks and test steps of one task share the task's place. A debt payment goes last, oldest first. 
 
 ### Resources
 
@@ -765,7 +765,7 @@ Sketch with invented example data, showing content and hierarchy rather than fin
 ### Sidebar
 
 - **Sections** run needs you first, then lifecycle order: queued, exploring, developing, testing, review, landing, then proposed, failed, landed and canceled. Each header shows the state and its count, and collapses with one click. Collapse choices are remembered per device.
-- **Sorting:** each section is sorted by what it is for. Queued is the real queue, the order the daemon would admit in (`queued_rank`: fewest steps remaining, then tracker priority, then enqueue time), with tasks that can go first and tasks that are held, paused or waiting on `not_before` after them. Every other section puts the task that entered it most recently on top (`state_entered_at`, not filing time). Failed, landed and canceled start collapsed.
+- **Sorting:** each section is sorted by what it is for. Queued is the real queue, the order the daemon would admit in (`queued_rank`: tracker priority, then the task's start, then task id), with tasks that can go first and tasks that are held, paused or waiting on `not_before` after them. Every other section puts the task that entered it most recently on top (`state_entered_at`, not filing time). Failed, landed and canceled start collapsed.
 - **Each row** shows the key and title, then the project, the current activity, time in state, progress cells, and the model when one is running. A blocker's key is a link.
 - **Search** filters every section by name, title or body, each with its own checkbox.
 - **A proposal** is a row in the proposed section, and its detail view offers approve, reject and edit with the evidence.

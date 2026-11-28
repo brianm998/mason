@@ -715,39 +715,49 @@ enum Prep {
 /// The lines the base landed that each merge of it into the task's branch lost, less what
 /// the task declares under `removes` (decision 0117).
 fn dropped_in_merges(c: &Ctx, removes: &[Removal]) -> Result<Vec<audit::Dropped>, String> {
-    let repo = &c.project.path;
-    let base_ref = c.project.base_ref();
+    let (repo, base_ref) = (&c.project.path, c.project.base_ref());
     crate::jobs::wait_out_environment(c, "auditing the task's merges with the base", || {
-        let revs = git::run(
-            repo,
-            &[
-                "rev-list",
-                "--merges",
-                "--first-parent",
-                "--parents",
-                &format!("{base_ref}..{}", c.branch),
-            ],
-        )?;
-        let mut found: Vec<audit::Dropped> = vec![];
-        for line in revs.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let Some((&p1, others)) = parts.get(1..).and_then(<[&str]>::split_first) else {
+        dropped_in_branch(repo, &base_ref, &c.branch, removes)
+    })
+}
+
+/// [`dropped_in_merges`] for a branch of `repo`: each merge of a base commit into it, audited
+/// against its head. Also run when the agent submits (s1338).
+pub fn dropped_in_branch(
+    repo: &std::path::Path,
+    base_ref: &str,
+    branch: &str,
+    removes: &[Removal],
+) -> Result<Vec<audit::Dropped>, git::GitError> {
+    let revs = git::run(
+        repo,
+        &[
+            "rev-list",
+            "--merges",
+            "--first-parent",
+            "--parents",
+            &format!("{base_ref}..{branch}"),
+        ],
+    )?;
+    let mut found: Vec<audit::Dropped> = vec![];
+    for line in revs.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let Some((&p1, others)) = parts.get(1..).and_then(<[&str]>::split_first) else {
+            continue;
+        };
+        for b in others {
+            if !git::is_ancestor(repo, b, base_ref) {
                 continue;
-            };
-            for b in others {
-                if !git::is_ancestor(repo, b, &base_ref) {
-                    continue;
-                }
-                let mb = git::run(repo, &["merge-base", p1, b])?;
-                for d in audit::audit(repo, &mb, b, p1, Some(&base_ref), &c.branch, removes)? {
-                    if !found.contains(&d) {
-                        found.push(d);
-                    }
+            }
+            let mb = git::run(repo, &["merge-base", p1, b])?;
+            for d in audit::audit(repo, &mb, b, p1, Some(base_ref), branch, removes)? {
+                if !found.contains(&d) {
+                    found.push(d);
                 }
             }
         }
-        Ok(found)
-    })
+    }
+    Ok(found)
 }
 
 /// Undeclared dropped lines that the task's merge replaced in place, as a block for the
