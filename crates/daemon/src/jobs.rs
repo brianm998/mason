@@ -173,6 +173,9 @@ pub struct Ctx {
     /// The step's resources, handed back the moment it reports its result
     /// (not when its thread winds down), so the next waiter starts at once.
     pub lease: StepLease,
+    /// Set when the agent CLI could not be started: nothing is concluded, and the step is
+    /// run again once the project's agent resolves (s1287).
+    pub(crate) agent_wait: std::sync::atomic::AtomicBool,
 }
 
 impl Ctx {
@@ -681,6 +684,7 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         step,
         res,
         lease: Arc::new(std::sync::Mutex::new(None)),
+        agent_wait: Default::default(),
     })
 }
 
@@ -693,22 +697,58 @@ pub fn run(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
 fn run_inner(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
     // A test hook (`MASON_PANIC_AT=job`): the job's thread panics, as a pipeline bug would.
     d.crash.panic_point("job");
-    let c = match ctx(d, task, run) {
-        Ok(c) => c,
-        Err(why) => {
-            d.emit_for_run(
-                task,
-                run,
-                EventKind::StepFailed {
+    loop {
+        let c = match ctx(d, task, run) {
+            Ok(c) => c,
+            Err(why) => {
+                d.emit_for_run(
                     task,
-                    reason: why,
-                    class: Some(FailClass::Code),
-                },
-            );
+                    run,
+                    EventKind::StepFailed {
+                        task,
+                        reason: why,
+                        class: Some(FailClass::Code),
+                    },
+                );
+                return;
+            }
+        };
+        execute(&c, step);
+        // Run again from a context of its own, so the registration the owner fixed is used.
+        if !c.agent_wait.load(Ordering::SeqCst) || wait_for_agent(&c).is_err() {
             return;
         }
-    };
-    execute(&c, step);
+    }
+}
+
+/// Wait, holding no lease, while the project's agent CLI cannot be started. Says why in the
+/// task's wait. `Err` when the task went away meanwhile.
+fn wait_for_agent(c: &Ctx) -> Result<(), ()> {
+    c.release_lease();
+    let mut announced = false;
+    let mut n = 0u32;
+    while crate::agentbin::check(&c.d, c.project_id) {
+        if !announced {
+            announced = true;
+            let why = crate::agentbin::why(&c.d, c.project_id).unwrap_or_default();
+            if !c.emit(EventKind::WaitStarted {
+                task: c.task,
+                on: crate::agentbin::wait_sentence(&why),
+                class: Some("environment".into()),
+            }) {
+                return Err(());
+            }
+        }
+        std::thread::sleep(HOLD_POLL);
+        n += 1;
+        if n.is_multiple_of(5) && !still_open(c) {
+            return Err(());
+        }
+    }
+    if announced {
+        c.emit(EventKind::WaitEnded { task: c.task });
+    }
+    Ok(())
 }
 
 /// Run the step `c` describes, from waiting out a pause to its verdict.
@@ -2197,6 +2237,10 @@ impl TestChecks {
         let mut failed = false;
         let mut built: Vec<(String, bool)> = vec![];
         let mut any = false;
+        // Set once the cargo suite has run in this check: the exit scripts after it leave out
+        // their own cargo-test parts (#1291). Not for a run of named tests only, nor a fast
+        // track: neither runs what those parts would.
+        let mut cargo_ran = false;
         for sel in &sels {
             if !sel.selected {
                 lines.push(format!("{}: not run, {}", sel.suite.name, sel.why));
@@ -2218,7 +2262,18 @@ impl TestChecks {
                 .map(|p| crate::suites::split_for_suite(&def, &sel.suite, p).0);
             let limit = suite.timeout.unwrap_or(self.timeout).min(self.timeout);
             // The one function that decides where runs go (#698) is asked for this suite.
+            let tests_ran = cargo_ran;
             let placed = |mut s: crate::hostedcheck::CheckSpec, suite: &mason_testing::Suite| {
+                // Under a skip the check is the only run of the added scripts: a script too
+                // slow for it stays a failure.
+                if !light && crate::suites::runs_changed_exit_scripts(suite) {
+                    s.env
+                        .push((crate::suites::EXIT_IN_CHECK_ENV.into(), "1".into()));
+                    if tests_ran {
+                        s.env
+                            .push((crate::suites::TESTS_ALREADY_RAN_ENV.into(), "1".into()));
+                    }
+                }
                 s.place = Some((Some(TaskId(self.task)), Box::new(suite.clone())));
                 // A skip while it waits or runs ends it (#873).
                 // Not for a call made under a skip: that one runs the build and the new tests
@@ -2423,6 +2478,7 @@ impl TestChecks {
             if suite.command != before && !split_kept {
                 suite.shards = 0;
             }
+            let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
             if let Some(b) = &suite.build {
                 let known = built.iter().find(|(c, _)| c == b).map(|(_, ok)| *ok);
                 let ok = match known {
@@ -2503,6 +2559,8 @@ impl TestChecks {
                 };
                 if !ok {
                     failed = true;
+                    // Its red is reported here.
+                    cargo_ran |= covers_scripts;
                     continue;
                 }
                 if light {
@@ -2599,6 +2657,16 @@ impl TestChecks {
                 ));
                 continue;
             }
+            cargo_ran |= covers_scripts && res.is_ok();
+            let too_slow = res
+                .as_ref()
+                .ok()
+                .filter(|_| crate::suites::runs_changed_exit_scripts(&suite))
+                .and_then(|o| {
+                    let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                        .unwrap_or_else(|| o.full.clone());
+                    crate::suites::too_slow_note(&name, &text)
+                });
             match &res {
                 Ok(o) if o.passed => {
                     self.reds.passed(&name);
@@ -2658,6 +2726,7 @@ impl TestChecks {
                     }
                 }
             }
+            lines.extend(too_slow);
         }
         self.slots.take_agent_slot_back();
         if !any {
@@ -4201,6 +4270,13 @@ fn agent_job(c: &Ctx) {
     let mut feedback = std::fs::read_to_string(dir.join("feedback.txt")).ok();
     let one_shot = take_retry_note(&dir);
     let note_shown = one_shot.is_some();
+    // A launch that never happens must not use the note up (s1287).
+    let unshown = one_shot.clone();
+    let keep_note = || {
+        if let Some(n) = &unshown {
+            let _ = std::fs::write(dir.join(RETRY_NOTE), n);
+        }
+    };
     // The default explore prompt has no place for feedback, so it takes the note by itself.
     let explore_note = with_retry_note(None, one_shot.clone());
     feedback = with_retry_note(feedback, one_shot);
@@ -4877,11 +4953,22 @@ fn agent_job(c: &Ctx) {
             runner.adopt(h, spec.clone(), &contract)
         }
         _ => {
+            // Looked at now, not when the task was claimed (s1287).
+            if crate::agentbin::check(&c.d, c.project_id) {
+                keep_note();
+                c.agent_wait.store(true, Ordering::SeqCst);
+                contract.shutdown();
+                return;
+            }
             rec.write(c, "launch", &spec);
             runner.run(spec.clone(), &contract)
         }
     };
     let Some(mut report) = settle_all(c, &runner, first, &spec, &contract, &rec) else {
+        if c.agent_wait.load(Ordering::SeqCst) {
+            keep_note();
+            contract.shutdown();
+        }
         return;
     };
     record_usage(c, &spec, &report);
@@ -4908,6 +4995,10 @@ fn agent_job(c: &Ctx) {
         rec.write(c, "retry", &spec);
         let again = runner.run(spec.clone(), &contract);
         let Some(r) = settle_all(c, &runner, again, &spec, &contract, &rec) else {
+            if c.agent_wait.load(Ordering::SeqCst) {
+                keep_note();
+                contract.shutdown();
+            }
             return;
         };
         record_usage(c, &spec, &r);
@@ -5158,6 +5249,13 @@ fn settle_all(
     let mut forgiven = 0usize;
     let mut lost_at = now_ms();
     loop {
+        // The CLI never ran (s1287): not an attempt, not a failure, nothing to retry. The
+        // project is held, and the step waits for it (`run_inner`).
+        if let Some(said) = crate::agentbin::could_not_start(&report.end) {
+            crate::agentbin::launch_failed(&c.d, c.project_id, said);
+            c.agent_wait.store(true, Ordering::SeqCst);
+            return None;
+        }
         let fresh = match &report.end {
             StepEnd::Failed(FailReason::HostLost { detail }) => {
                 let lost = mason_adapters::hosted::lost_invocations(&root, &base);
