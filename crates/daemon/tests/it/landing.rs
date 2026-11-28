@@ -829,18 +829,49 @@ fn land_now_waits_for_the_freeze_to_lift() {
 /// A fake GitHub that never assigns a runner: it accepts connections and says nothing. The
 /// count is how many requests reached it.
 pub(crate) fn silent_github() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let (url, n, _) = recording_github();
+    (url, n)
+}
+
+/// Like `silent_github`, and also keeps the text each connection sent (read for up to 2 s per
+/// connection on its own thread, so one slow client does not hide the next).
+pub(crate) fn recording_github() -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Read;
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = n.clone();
+    let reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = reqs.clone();
     std::thread::spawn(move || {
-        let mut held = vec![];
         for c in l.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut c = c;
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = vec![];
+                let mut chunk = [0u8; 4096];
+                while let Ok(k) = c.read(&mut chunk) {
+                    if k == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..k]);
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                // Hold the connection open, saying nothing, as a silent GitHub does.
+                std::thread::sleep(std::time::Duration::from_secs(600));
+                drop(c);
+            });
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            held.push(c);
         }
     });
-    (url, n)
+    (url, n, reqs)
 }
 
 fn github_world(
