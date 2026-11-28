@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s725 exit test: a fixture CI-watch state with landed and open tickets (the 2026-11-19 shape:
 # five exit-script shards whose ticket landed, one job whose ticket is open) goes through the
 # home view's banner builder: exactly one `ci_watch` banner, naming the open ticket, and one

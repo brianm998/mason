@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s667 exit test: a scripted base-branch run history where a shard fails once and then times
 # out three times (GitHub's `cancelled` inside a failed run, with the timeout annotation)
 # shows the timeout count, files exactly one "exceeds its time limit" task, ignores a

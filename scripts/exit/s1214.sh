@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1214 exit test: file edits are parsed, timelined and summarised (decision 1204).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

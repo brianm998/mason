@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s741 exit test: scripts/test-shard.py is mapped in [impact].
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

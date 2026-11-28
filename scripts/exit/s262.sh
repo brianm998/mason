@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s262 exit test: a develop check ranks behind a task already in test.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

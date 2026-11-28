@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s568 exit test: a scratch landing slot with stale .rcgu.o sets of two hashes and a reported
 # deps size over the limit is renamed aside before the build, which then sees an empty deps;
 # under the limit the stale set is pruned. Also: stalled compiles are named by their directory.

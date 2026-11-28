@@ -33,6 +33,12 @@
 # sent) and MASON_EXIT_PASSES (the keys it kept, space-separated), a script whose key is listed
 # prints `PASS sNNN (cached)`, and each script that passes here prints `MASON-EXIT-KEY <key>`, which
 # the coordinator reads and removes from the output. The keys are made as above, from the given tree.
+# Scripts marked `# mason: cargo-only` (#1281) hold nothing but `cargo test` lines. When the daemon
+# ran the cargo suite beside this run, that run also ran those lines (scripts/cargo-only.sh run) and
+# MASON_CARGO_ONLY_PASSED lists the scripts whose tests passed: each prints
+# `PASS sNNN (from cargo-workspace)` and does not run. One not listed (its tests failed or did not
+# run, the cargo suite was reused, or the run was elsewhere) runs whole, as before. The landing run
+# never gets the variable and runs every script whole.
 # Scripts that need a real service, person or device (`sNN-real.sh`, `sNN-manual.sh`) are skipped,
 # as scripts/run-exit-scripts.sh skips them.
 set -uo pipefail
@@ -139,6 +145,9 @@ cache_file() { # cache_file SCRIPT: the record that this script passed on this t
 # The cache settings are this run's own. A script that drives this runner itself (s759) must not
 # take them, or its inner run prints `MASON-EXIT-KEY` lines too (#1291).
 unset MASON_EXIT_CACHE MASON_EXIT_TREE_KEY MASON_EXIT_PASSES
+from_cargo=" ${MASON_CARGO_ONLY_PASSED:-} "
+unset MASON_CARGO_ONLY_PASSED MASON_CARGO_ONLY_EXTRAS
+answered=0
 passed=0; failed=0; notrun=0; out_of_time=0
 left=
 for s in $selected; do
@@ -148,6 +157,15 @@ for s in $selected; do
   [ -e "$s" ] || continue
   id=$(basename "$s" .sh)
   n=$((n + 1))
+  case "$from_cargo" in
+    *" $id "*)
+      # Checked again here: a mark that no longer holds is not trusted.
+      if bash "$here/cargo-only.sh" valid "$s"; then
+        echo "PASS $id (from cargo-workspace)"
+        passed=$((passed + 1)); answered=$((answered + 1))
+        continue
+      fi ;;
+  esac
   ckey=
   rkey=
   if [ -n "$remote_passes" ]; then
@@ -202,6 +220,9 @@ for s in $selected; do
 done
 if [ "$n" -eq 0 ]; then
   echo "PASS none"
+fi
+if [ "$answered" -gt 0 ]; then
+  echo "exit-scripts: $answered script(s) answered from the cargo-workspace run"
 fi
 if [ -n "$budget" ]; then
   echo "exit-scripts: $passed passed, $failed failed, $notrun not run (time budget $budget s)"

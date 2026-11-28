@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s416 exit test: a test red in three tasks is made known red only if it is red at the merge base too.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

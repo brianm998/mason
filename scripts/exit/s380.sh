@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s380 exit test: a suite already green for the tree takes no lease when its step runs again.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

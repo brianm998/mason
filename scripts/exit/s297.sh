@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s297 exit test: a fake agent asks a multi-select question, the owner answers
 # with two options ("1,3"), and the agent's resumed note holds both labels. The
 # card, the list parsing and the CLI's answer argument are checked too.

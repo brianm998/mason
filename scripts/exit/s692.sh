@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s692 exit test: a 4-task batch with one culprit runs the whole suite twice; the rerun and
 # every bisect run only the failing test.
 set -euo pipefail

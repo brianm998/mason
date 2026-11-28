@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s349 exit test: an aged request never passes work further along.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

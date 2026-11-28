@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s508 exit test: only the red tests are run on develop; a killed develop run is unknown, not the task's.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

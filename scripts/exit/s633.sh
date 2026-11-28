@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s633 exit test: after a lost host only the unfinished cargo test executables run again.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

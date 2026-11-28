@@ -83,6 +83,8 @@ impl Repo {
             "MASON_EXIT_IN_CHECK",
             "MASON_TESTS_ALREADY_RAN",
             "MASON_EXIT_ONLY",
+            "MASON_CARGO_ONLY_PASSED",
+            "MASON_CARGO_ONLY_EXTRAS",
         ] {
             c.env_remove(k);
         }
@@ -496,4 +498,185 @@ fn a_fast_track_list_runs_only_the_scripts_it_names() {
     let (out, code) = r.run(&[]);
     assert_ne!(code, 0, "{out}");
     assert_eq!(lines_with(&out, "FAIL s11").len(), 1, "{out}");
+}
+
+const MARK: &str = "# mason: cargo-only";
+
+fn cargo_only_helper() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cargo-only.sh")
+}
+
+/// A cargo-only script body: the mark, the usual preamble, one cargo test line and an echo.
+fn cargo_only(line: &str) -> String {
+    format!(
+        "# SPDX\n{MARK}\nset -euo pipefail\ncd \"$(dirname \"$0\")/../..\"\n{line}\necho \"done\""
+    )
+}
+
+#[test]
+fn a_cargo_only_script_the_cargo_run_passed_is_answered_from_it_and_not_run() {
+    // The script would fail if it ran: `cargo` is not a command here.
+    let ran = "cargo test -q -p nothing --test nothing";
+    let r = Repo::new(&[
+        ("s10", cargo_only(ran).as_str()),
+        ("s11", cargo_only(ran).as_str()),
+    ]);
+    let (out, code) = r.run(&[("MASON_CARGO_ONLY_PASSED", "s10 s99")]);
+    assert!(
+        out.lines().any(|l| l == "PASS s10 (from cargo-workspace)"),
+        "{out}"
+    );
+    // s11 is not in the list (its tests failed or did not run): it runs, whole, and fails.
+    assert!(out.lines().any(|l| l == "FAIL s11"), "{out}");
+    assert_ne!(code, 0, "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: 1 script(s) answered from the cargo-workspace run"),
+        "{out}"
+    );
+}
+
+#[test]
+fn without_the_cargo_results_a_cargo_only_script_runs_whole_as_the_landing_tier_does() {
+    // The landing run is never given MASON_CARGO_ONLY_PASSED.
+    let r = Repo::new(&[("s10", cargo_only("cargo test -q -p nothing").as_str())]);
+    let (out, code) = r.run(&[]);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.lines().any(|l| l == "FAIL s10"), "{out}");
+    assert!(!out.contains("from cargo-workspace"), "{out}");
+}
+
+#[test]
+fn a_script_with_other_lines_runs_even_when_listed_and_marked() {
+    let marks = tempfile::tempdir().unwrap();
+    let mark = marks.path().join("mark");
+    let body = format!("# SPDX\n{MARK}\necho s10 >> \"$MASON_TEST_MARK\"\ncargo test -p nothing");
+    let r = Repo::new(&[("s10", body.as_str())]);
+    let (out, _) = r.run(&[
+        ("MASON_CARGO_ONLY_PASSED", "s10"),
+        ("MASON_TEST_MARK", mark.to_str().unwrap()),
+    ]);
+    assert_eq!(runs_of(&mark, "s10"), 1, "{out}");
+    assert!(!out.contains("from cargo-workspace"), "{out}");
+}
+
+fn problems(body: &str) -> String {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(f.path(), body).unwrap();
+    let o = Command::new("bash")
+        .arg(cargo_only_helper())
+        .arg("problems")
+        .arg(f.path())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn the_guard_accepts_only_cargo_test_lines_under_the_mark() {
+    let good = cargo_only("cargo test -q -p mason-daemon --test holds");
+    assert_eq!(problems(&good), "");
+    let two = format!("{good}\ncargo test -q -p mason-daemon --test it crash::\n");
+    assert_eq!(problems(&two), "");
+    assert!(problems("cargo test -p x\n").contains("not marked"));
+    for extra in [
+        "cargo build -q -p x",
+        "cargo test -p x | tail -3",
+        "cargo test -p x > /dev/null",
+        "cargo test -p x; true",
+        "cargo test -p $PKG",
+        "if true; then cargo test -p x; fi",
+        "bash other.sh",
+    ] {
+        let why = problems(&format!("{good}\n{extra}\n"));
+        assert!(why.contains("more than cargo test"), "{extra}: {why}");
+    }
+    assert!(problems(&format!("# SPDX\n{MARK}\necho \"hi\"\n")).contains("no cargo test line"));
+}
+
+/// A repository with `scripts` and a fake `cargo` that prints `cargo_out` and exits `cargo_rc`.
+fn run_extras(scripts: &[(&str, &str)], cargo_out: &str, cargo_rc: i32) -> (String, i32) {
+    let r = Repo::new(scripts);
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bin.path().join("cargo"),
+        format!("#!/bin/sh\ncat <<'EOT'\n{cargo_out}\nEOT\nexit {cargo_rc}\n"),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(bin.path().join("cargo"))
+        .status()
+        .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let o = Command::new("bash")
+        .arg(cargo_only_helper())
+        .arg("run")
+        .current_dir(r.path())
+        .env("MASON_BASE", &r.base)
+        .env("MASON_CARGO_ONLY_EXTRAS", "1")
+        .env("PATH", path)
+        .env_remove("MASON_EXIT_ONLY")
+        .output()
+        .unwrap();
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        o.status.code().unwrap_or(-1),
+    )
+}
+
+const OK3: &str = "test a::b ... ok\ntest result: ok. 3 passed; 0 failed; 0 ignored";
+
+#[test]
+fn the_cargo_run_adds_a_marked_scripts_tests_and_reports_it_passed() {
+    let one = cargo_only("cargo test -q -p x --test y");
+    let other = "# SPDX\ncargo test -p x\necho more";
+    let (out, code) = run_extras(&[("s10", one.as_str()), ("s11", other)], OK3, 0);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.lines().any(|l| l == "test cargo-only/s10 ... ok"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("s11"),
+        "an unmarked script is left to its own run: {out}"
+    );
+}
+
+#[test]
+fn a_marked_script_whose_test_fails_or_does_not_run_is_failed() {
+    let one = cargo_only("cargo test -q -p x --test y");
+    let (out, code) = run_extras(&[("s10", one.as_str())], "test a::b ... FAILED", 101);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("MASON-CARGO-ONLY s10 FAILED (a cargo test line failed"),
+        "{out}"
+    );
+    assert!(!out.contains("cargo-only/s10"), "{out}");
+    let none = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out";
+    let (out, code) = run_extras(&[("s10", one.as_str())], none, 0);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("MASON-CARGO-ONLY s10 FAILED (ran no test"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_extras_do_nothing_unless_exit_scripts_run_beside_the_cargo_suite() {
+    let r = Repo::new(&[("s10", cargo_only("cargo test -q -p x").as_str())]);
+    let o = Command::new("bash")
+        .arg(cargo_only_helper())
+        .arg("run")
+        .current_dir(r.path())
+        .env("MASON_BASE", &r.base)
+        .env_remove("MASON_CARGO_ONLY_EXTRAS")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert!(o.stdout.is_empty());
 }

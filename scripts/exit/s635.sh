@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s635 exit test: Land now on a running batch lands it past slow testing and the skipped
 # tests run after the merge.
 #  1. The integration tests start a test daemon with a scratch project whose batch tier suite

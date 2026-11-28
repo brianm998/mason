@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s463 exit test: the load finding names its CPU source.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

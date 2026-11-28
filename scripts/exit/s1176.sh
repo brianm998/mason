@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1176 exit test: a cause outside the tasks' code is diagnosed once, with the facts MASON has,
 # and the card pairs a fix-now with a fix-later action. The daemon tests use the fake adapter and
 # a fake CI source:

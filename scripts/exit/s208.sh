@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # A self-update waiting for a landing batch says so, offers "Update now" and takes over when
 # the owner asks (s208): the banner and confirm text are pure tests; the drain test holds a
 # batch in verify, checks the waiting view and that update_now ends the wait and names the

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s260 exit test: waiting jobs share one scheduling pass and every one is still granted.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
