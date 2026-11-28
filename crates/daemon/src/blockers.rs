@@ -495,7 +495,7 @@ mod credit_tests {
             body: String::new(),
             priority: Priority::Normal,
             trust: TrustSource::Owner,
-            enqueued_at: Timestamp(started_min * MIN),
+            enqueued_at: Timestamp((100 + started_min) * MIN),
             state_entered_at: Timestamp(0),
             state,
             activity: Activity::Waiting(WaitReason::Slot),
