@@ -27,7 +27,6 @@ pub struct Ledger {
     /// When each resource last had a grant. Only observed, never consulted by `plan`.
     last_grant: BTreeMap<String, u64>,
     last_any_grant: Option<u64>,
-    max_wait_ms: Option<u64>,
     exclusive_max_wait_ms: Option<u64>,
 }
 
@@ -81,12 +80,6 @@ impl Ledger {
             gap_ms,
             last_start: self.last_compile_start,
         })
-    }
-
-    /// A request that has waited this long goes ahead of other pipeline work
-    /// (`None`: requests do not age).
-    pub fn set_max_wait(&mut self, ms: Option<u64>) {
-        self.max_wait_ms = ms;
     }
 
     /// A waiting exclusive request that has waited this long gives up its freeze (s552)
@@ -228,7 +221,6 @@ impl Ledger {
                 policy: self.policy,
                 thermal: self.thermal,
                 heat_ceiling: self.heat_ceiling,
-                max_wait: self.max_wait_ms,
                 exclusive_max_wait: self.exclusive_max_wait_ms,
             },
             &self.waiting,
@@ -396,7 +388,6 @@ impl Ledger {
                 policy: self.policy,
                 thermal: self.thermal,
                 heat_ceiling: self.heat_ceiling,
-                max_wait: self.max_wait_ms,
                 exclusive_max_wait: self.exclusive_max_wait_ms,
             },
             &self.waiting,
@@ -408,7 +399,7 @@ impl Ledger {
     }
 
     /// The snapshot with the waiting requests in the order `plan` would take
-    /// them at `now`, aged ones first.
+    /// them at `now`.
     pub fn snapshot_at(&self, now: u64) -> Snapshot {
         self.snapshot_ordered(Some(now))
     }
@@ -421,11 +412,8 @@ impl Ledger {
             }
         }
         let mut waiting = self.waiting.clone();
-        let rank_of = |r: &Request| match (now, self.max_wait_ms) {
-            (Some(n), Some(m)) if n.saturating_sub(r.since) >= m => r.rank.aged(r.since),
-            _ => r.rank,
-        };
-        waiting.sort_by_key(|r| (rank_of(r), r.id));
+        let _ = now;
+        waiting.sort_by_key(|r| (r.rank, r.id));
         Snapshot {
             capacity: self.capacity.clone(),
             used,
@@ -447,19 +435,19 @@ mod tests {
     fn grants_in_rank_order_and_explains_the_rest() {
         let mut l = Ledger::new();
         l.set_capacity("compile", 1, Kind::Machine);
-        let far = l.submit(rank(4, 1, 1), Needs::of(&[("compile", 1)]), "#1", 0);
-        let near = l.submit(rank(1, 2, 2), Needs::of(&[("compile", 1)]), "#2", 0);
+        let old = l.submit(rank(4, 1, 1), Needs::of(&[("compile", 1)]), "#1", 0);
+        let young = l.submit(rank(1, 2, 2), Needs::of(&[("compile", 1)]), "#2", 0);
         let p = l.schedule(0, None, None);
-        // Fewer steps remaining wins even though #1 queued first.
-        assert_eq!(p.grants, vec![near]);
-        assert!(l.holds(near) && l.is_waiting(far));
-        let w = &p.waits[&far];
+        // The task that started first wins although #2 is nearer landing (#1273).
+        assert_eq!(p.grants, vec![old]);
+        assert!(l.holds(old) && l.is_waiting(young));
+        let w = &p.waits[&young];
         assert_eq!(
             explain(w, 120_000),
-            "Waiting for compile slot: 1st in line, held by #2 for 2 min"
+            "Waiting for compile slot: 1st in line, held by #1 for 2 min"
         );
-        assert!(l.release(near));
-        assert_eq!(l.schedule(1, None, None).grants, vec![far]);
+        assert!(l.release(old));
+        assert_eq!(l.schedule(1, None, None).grants, vec![young]);
     }
 
     #[test]

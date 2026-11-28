@@ -580,8 +580,8 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             &uses,
             Some(crate::sched::Standing {
                 steps_remaining: 100,
-                span: 1,
                 priority: 3,
+                started_at: 1,
             }),
         );
         let granted = loop {

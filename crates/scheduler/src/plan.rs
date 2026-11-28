@@ -137,10 +137,6 @@ pub struct World<'a> {
     /// Measured by the caller: how far the CPU's speed is limited for heat or power.
     /// `None` means no thermal gate.
     pub thermal: Option<ThermalGate>,
-    /// A request that has waited this long (same unit as `now`) moves ahead of
-    /// all other pipeline work that is not a landing, oldest first
-    /// (`order.max_wait_s`). `None` means requests do not age.
-    pub max_wait: Option<u64>,
     /// A waiting exclusive request that has waited this long (same unit as `now`) gives up its
     /// freeze (s552): ordinary work may start again as long as it is done before the machine
     /// has drained. `None`: the freeze has no bound.
@@ -620,19 +616,8 @@ fn fit(capacity: &BTreeMap<String, Capacity>, usage: &Usage, n: &Needs) -> Fit {
 /// passes a waiting exclusive job". Whoever is not granted gets a [`Wait`].
 pub fn plan(world: &World, waiting: &[Request]) -> Plan {
     let capacity = world.capacity;
-    // A request that has waited long enough is ranked as aged. Everything
-    // else, capacity, gates and the passing rule, is as for a younger one.
-    // A request for runner units only is ordered by kind, urgency and wait (2026-11-21).
-    let rank_of = |r: &Request| {
-        let aged = matches!(world.max_wait, Some(m) if world.now.saturating_sub(r.since) >= m);
-        if is_runner_request(&r.needs) {
-            r.rank.for_runners(r.since, aged)
-        } else if aged {
-            r.rank.aged(r.since)
-        } else {
-            r.rank
-        }
-    };
+    // One rule for every queue (#1273): the rank alone orders requests.
+    let rank_of = |r: &Request| r.rank;
     let mut order: Vec<&Request> = waiting.iter().collect();
     order.sort_by_key(|r| (rank_of(r), r.id));
     let mut usage = Usage::new(capacity, world.holders);
@@ -813,9 +798,6 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     touched,
                     by_exclusive,
                 );
-                if rank_of(r).is_aged() && !matches!(fitted, Fit::Never(_)) {
-                    wait.aged_ms = Some(world.now.saturating_sub(r.since));
-                }
                 // An exclusive request past its bound gives up the freeze and says so.
                 let thaw = match world.exclusive_max_wait {
                     Some(m)
@@ -944,14 +926,29 @@ fn build_wait(
     {
         for (o, _) in &ahead_of_me {
             if is_runner_request(&o.needs) {
-                runs_ahead[o.rank.runner_kind() as usize] += 1;
+                let kind = if o.rank.is_landing() {
+                    0
+                } else if o.rank.is_debt() {
+                    3
+                } else {
+                    2
+                };
+                runs_ahead[kind] += 1;
             }
         }
     }
+    let next_ahead = ahead_of_me.first().and_then(|(o, _)| {
+        (!o.rank.interactive()).then(|| crate::explain::Place {
+            label: o.label.clone(),
+            priority: o.rank.priority(),
+            started: o.rank.started(),
+        })
+    });
     Wait {
         pool,
         runs_ahead,
         blocker,
+        next_ahead,
         kind: match &cause {
             WaitCause::Full { resource }
             | WaitCause::Behind { resource }
@@ -963,7 +960,6 @@ fn build_wait(
         position: ahead_of_me.len() + 1,
         behind: ahead_of_me.iter().map(to_ahead).collect(),
         held_by,
-        aged_ms: None,
         thawed_ms: None,
         thawed_compile: false,
     }

@@ -95,7 +95,7 @@ pub fn refused_note(tests: &[String], fold: &BaseFold) -> String {
         BaseFold::Failed(e) => {
             format!("{what} merging it failed ({e}): merge develop before anything else.")
         }
-        BaseFold::Merged(_) | BaseFold::Current => {
+        BaseFold::Merged(_) | BaseFold::Current | BaseFold::Skipped(_) => {
             format!("{what} merge develop before anything else.")
         }
     }

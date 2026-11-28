@@ -122,6 +122,47 @@ pub fn answer_with(
     who: &str,
     context: Option<&str>,
 ) -> Result<String, Refusal> {
+    answer_by(d, task, answer, hash, who, context, Actor::Owner)
+}
+
+/// Who is answering. Only the owner's identity answers as the owner; triage (task 1271) is an
+/// automated reader that answers where [`crate::triageguard`] allows, and says so in what it
+/// leaves behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Actor {
+    Owner,
+    Triage,
+}
+
+/// The name triage answers under.
+pub const TRIAGE: &str = "triage";
+
+/// What the next agent is told about a triage answer, after the answer.
+pub const TRIAGE_NOTE: &str =
+    "(Answered by triage, an automated reader of the task and the code. The owner has not seen this.)";
+
+/// Triage's answer to a task's open question or failure card. Everything an owner's answer must
+/// satisfy holds, except that the answerer is not the owner's identity; in its place
+/// [`crate::triageguard`] must allow the question and the answer, and a failure card is answered
+/// only by picking an option (never in free words).
+pub fn answer_as_triage(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    answer: &str,
+    hash: &str,
+) -> Result<String, Refusal> {
+    answer_by(d, task, answer, hash, TRIAGE, None, Actor::Triage)
+}
+
+fn answer_by(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    answer: &str,
+    hash: &str,
+    who: &str,
+    context: Option<&str>,
+    actor: Actor,
+) -> Result<String, Refusal> {
     // Held until a diagnosis' status is written: two answers cannot both act.
     let _gate = crate::diagnose::decide_gate();
     let w = d.world().map_err(|e| (500, e.to_string()))?;
@@ -139,7 +180,7 @@ pub fn answer_with(
     let Some((card, current)) = open else {
         return Err((409, format!("task #{} has no open question", task.0)));
     };
-    if !is_owner(d, who) {
+    if actor == Actor::Owner && !is_owner(d, who) {
         intervene(
             d,
             "refused_answer",
@@ -197,20 +238,38 @@ pub fn answer_with(
             None => format!("Other: {}", answer.trim()),
         },
     };
-    // The owner's answer as it is kept.
+    // The answer as it is kept.
     let stored = with_context(&text, context);
+    let picked = card
+        .pick(answer)
+        .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)));
+    if actor == Actor::Triage {
+        triage_may_answer(&card, &text, diagnosis.as_ref(), picked)?;
+    }
+    let stored = match actor {
+        Actor::Owner => stored,
+        Actor::Triage => format!("{stored}\n{TRIAGE_NOTE}"),
+    };
+    // Who is on record as having answered.
+    let record = |d: &Daemon, ask: &str| match actor {
+        Actor::Owner => remember(d, task, ask, &stored),
+        Actor::Triage => remember_by(d, task, ask, &stored, "Triage"),
+    };
+    let intervened = |d: &Daemon| {
+        // Triage's answers are counted by its own rows, not as the owner's interventions.
+        if actor == Actor::Owner {
+            intervene(d, "answer", Some(task), who, &stored, "");
+        }
+    };
     if let Some(row) = &diagnosis {
-        let picked = card
-            .pick(answer)
-            .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)));
         // Written first: the retried step reads it as it starts.
         let before = decisions_len(d, task);
-        remember(d, task, &card.ask, &stored);
+        record(d, &card.ask);
         if let Err(why) = crate::diagnose::answer_card(d, row, picked, answer.trim(), context) {
             forget_after(d, task, before);
             return Err((409, why));
         }
-        intervene(d, "answer", Some(task), who, &stored, "");
+        intervened(d);
         return Ok(stored);
     }
     let def = d
@@ -223,6 +282,12 @@ pub fn answer_with(
         .unwrap_or_default();
     // An explorer's close waiting for a veto (s254): "Close now" closes it; any other answer
     // reopens it, back in exploring with the owner's words.
+    if actor == Actor::Triage && matches!(d.store.explore_close(task.0), Ok(Some(_))) {
+        return Err((
+            403,
+            "an explorer's close is the owner's to confirm; triage may not answer it".into(),
+        ));
+    }
     if let Ok(Some(close)) = d.store.explore_close(task.0) {
         let _ = d.store.clear_explore_close(task.0);
         if text.starts_with(crate::closer::CLOSE_NOW) {
@@ -234,7 +299,7 @@ pub fn answer_with(
                 StoreError::Rejected(r) => (409, format!("not allowed: {r:?}")),
                 other => (500, other.to_string()),
             })?;
-            intervene(d, "answer", Some(task), who, &stored, "");
+            intervened(d);
             return Ok(stored);
         }
         step = def
@@ -243,7 +308,7 @@ pub fn answer_with(
             .unwrap_or(step);
     }
     let decision = t.decision.expect("checked by card_of");
-    remember(d, task, &card.ask, &stored);
+    record(d, &card.ask);
     d.emit(EventKind::Answered {
         task,
         decision,
@@ -254,12 +319,46 @@ pub fn answer_with(
         StoreError::Rejected(r) => (409, format!("not allowed: {r:?}")),
         other => (500, other.to_string()),
     })?;
-    intervene(d, "answer", Some(task), who, &stored, "");
+    intervened(d);
     Ok(stored)
+}
+
+/// The guard in front of every answer by triage: the question must be one it may answer, the
+/// answer must not carry out what it may not do, and a failure card is answered by an option
+/// whose actions it may take.
+fn triage_may_answer(
+    card: &Card,
+    text: &str,
+    diagnosis: Option<&mason_store::DiagnosisRow>,
+    picked: Option<usize>,
+) -> Result<(), Refusal> {
+    let refuse = |why: String| Err((403, format!("triage may not answer this: {why}")));
+    if let Some(why) = crate::triageguard::question_refusal(card, diagnosis.is_none()) {
+        return refuse(why);
+    }
+    if let Some(row) = diagnosis {
+        let Some(i) = picked else {
+            return refuse("a failure card is answered by choosing one of its options".into());
+        };
+        let stored: Value = serde_json::from_str(&row.card).unwrap_or(Value::Null);
+        let opt = &stored["options"][i];
+        let label = card.options.get(i).map_or("", |o| o.label.as_str());
+        if let Some(why) = crate::triageguard::option_refusal(label, &opt["action"]) {
+            return refuse(why);
+        }
+    } else if let Some(why) = crate::triageguard::answer_refusal(text) {
+        return refuse(why);
+    }
+    Ok(())
 }
 
 /// Keep what the owner decided where the resumed agent will read it.
 pub fn remember(d: &Daemon, task: TaskId, ask: &str, answer: &str) {
+    remember_by(d, task, ask, answer, "The owner");
+}
+
+/// [`remember`] for an answer by `by` ("Triage" is not the owner, and the next agent is told so).
+fn remember_by(d: &Daemon, task: TaskId, ask: &str, answer: &str, by: &str) {
     use std::io::Write;
     let dir = d.cfg.task_dir(task.0);
     let _ = std::fs::create_dir_all(&dir);
@@ -268,7 +367,7 @@ pub fn remember(d: &Daemon, task: TaskId, ask: &str, answer: &str) {
         .append(true)
         .open(dir.join("decisions.txt"))
     {
-        let _ = writeln!(f, "You asked: {ask}\nThe owner answered: {answer}\n");
+        let _ = writeln!(f, "You asked: {ask}\n{by} answered: {answer}\n");
     }
 }
 
@@ -1426,6 +1525,7 @@ mod tests {
             explore_returns: 0,
             approved: false,
             force_explore: false,
+            started_at: None,
         }
     }
 
