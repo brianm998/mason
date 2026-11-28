@@ -730,7 +730,9 @@ impl<'a> Ctx<'a> {
             {
                 continue;
             }
-            if let Some(n) = &pname {
+            // `agent-bin:<project name>`: the owner edits that project's registration.
+            let agent_bin = a.key.strip_prefix("agent-bin:");
+            if let Some(n) = pname.as_deref().or(agent_bin) {
                 if !project.is_empty() && n != project {
                     continue;
                 }
@@ -745,6 +747,9 @@ impl<'a> Ctx<'a> {
                 },
                 ..Default::default()
             };
+            if agent_bin.is_some() {
+                b.level = "action".into();
+            }
             if a.kind == "tracker" && a.text.contains(crate::tracker::STOPPED) {
                 // Stopped for good until the registration changes: the owner edits the file.
                 let name = pname.unwrap_or_default();

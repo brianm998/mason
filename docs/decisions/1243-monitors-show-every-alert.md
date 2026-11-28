@@ -10,6 +10,9 @@ on 2026-11-27 with nothing to open, because `header` never read the alert table.
   Needs you; proposed in Proposed; red-fix and diagnosis cards on the task page), `failed` (the
   Failed section), `blocked` (held-blocker) and the task `environment:` alerts (the task row's
   wait line and its page).
+- A new banner although its kind is `needs_you`: `agent-bin:<project>` (an agent CLI that
+  cannot start, landed on the base meanwhile). It names no task, so no attention entry holds it;
+  the banner is `action` level and its text names the registration file.
 - An existing banner, no second one: `paused`, `definition`, push-auth (`landing` kind,
   `push-auth:` key), the landing freeze (`frozen:`), `credentials` and every `provider_*` kind
   (the holds banners).

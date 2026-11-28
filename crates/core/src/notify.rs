@@ -570,6 +570,10 @@ const SHOWN_ELSEWHERE: &[(&str, Place)] = &[
 
 /// Where the open alert `key` of `kind` shows in the monitors.
 pub fn place_of(key: &str, kind: &str) -> Place {
+    // A project's agent CLI that cannot start asks for the owner but names no task.
+    if key.starts_with("agent-bin:") {
+        return Place::Header;
+    }
     if let Some((_, p)) = SHOWN_ELSEWHERE.iter().find(|(pre, _)| key.starts_with(pre)) {
         return *p;
     }
@@ -829,6 +833,7 @@ mod tests {
     #[test]
     fn alerts_shown_elsewhere_are_not_shown_twice() {
         assert_eq!(place_of("question:4", "needs_you"), Place::Attention);
+        assert_eq!(place_of("agent-bin:p", "needs_you"), Place::Header);
         assert_eq!(place_of("push-auth:p", "landing"), Place::Banner);
         assert_eq!(place_of("frozen:p", "landing"), Place::Banner);
         assert_eq!(place_of("landing:1:tracker", "tracker"), Place::Header);
