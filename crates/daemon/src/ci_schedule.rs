@@ -35,6 +35,10 @@ pub trait Host {
     /// The jobs of a run's latest attempt.
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String>;
     fn log_tail(&self, job: u64) -> Option<String>;
+    /// A longer end of the job's log, for finding which tests failed.
+    fn log_long(&self, job: u64) -> Option<String> {
+        self.log_tail(job)
+    }
     fn rerun_failed(&self, run: u64) -> Result<(), String>;
     /// Cancel a run that is still going.
     fn cancel_run(&self, run: u64) -> Result<(), String>;
@@ -59,6 +63,9 @@ impl Host for GitHub {
     }
     fn log_tail(&self, job: u64) -> Option<String> {
         self.job_log_tail(job, LOG_LINES)
+    }
+    fn log_long(&self, job: u64) -> Option<String> {
+        self.job_log_tail(job, 4000)
     }
     fn rerun_failed(&self, run: u64) -> Result<(), String> {
         GitHub::rerun_failed(self, run).map_err(|e| e.to_string())
@@ -230,8 +237,132 @@ pub(crate) fn tested(rows: &[FullTestRow]) -> Vec<full::Tested> {
             started_ms: r.started_ms,
             finished_ms: r.finished_ms,
             verdict: r.verdict.clone(),
+            red: decode_red(&r.red),
         })
         .collect()
+}
+
+// ---- the red jobs of a red full test (s1323) ----------------------------------------------------
+
+fn encode_red(jobs: &[full::RedJob]) -> String {
+    let v: Vec<Value> = jobs
+        .iter()
+        .map(|j| {
+            json!({"workflow": j.workflow, "job": j.job, "group": j.group,
+                   "signatures": j.signatures})
+        })
+        .collect();
+    json!(v).to_string()
+}
+
+/// A row that does not read back has no red jobs, which keeps batches whole.
+fn decode_red(text: &str) -> Vec<full::RedJob> {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let s = |x: &Value| x.as_str().unwrap_or_default().to_string();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|j| full::RedJob {
+            workflow: s(&j["workflow"]),
+            job: s(&j["job"]),
+            group: s(&j["group"]),
+            signatures: j["signatures"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(s)
+                .collect(),
+            ticket: None,
+        })
+        .collect()
+}
+
+/// Say what stands behind each red job, now: an open task the base-branch CI watch holds for
+/// it; an open task or issue naming the job or its group; or, when its log named what failed,
+/// every one of those being quarantined, in the known-red ledger with an open fix, or named by
+/// the title of an open task or issue. A job with none of these keeps `ticket` empty.
+pub(crate) fn ticket_reds(d: &Daemon, pid: ProjectId, jobs: &mut [full::RedJob]) {
+    use mason_core::ci_watch as watch;
+    let Some(p) = d.project(pid) else {
+        return;
+    };
+    // Open tasks: number and title.
+    let open: Vec<(u64, String)> = d
+        .world()
+        .map(|w| {
+            w.tasks
+                .values()
+                .filter(|t| t.project == pid && !t.state.is_terminal())
+                .map(|t| (t.id.0, t.title.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_open = |t: u64| open.iter().any(|o| o.0 == t);
+    let seen = crate::ci_watch::load(d, &p.id).state;
+    let issues: Vec<String> = d
+        .store
+        .tracker_items(&p.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| i.open)
+        .map(|i| i.title)
+        .collect();
+    let now = crate::daemon::now_ms();
+    let ledger = d.store.ledger().unwrap_or_default();
+    let behind_test = |sig: &str| -> Option<String> {
+        let entry = ledger.iter().find(|e| {
+            (e.test == sig || e.test == watch::short(sig))
+                && e.expires_at > now
+                && (matches!(e.source.as_str(), "owner" | "flaky")
+                    || e.fix_task.is_some_and(is_open))
+        });
+        if let Some(e) = entry {
+            return Some(match e.fix_task.filter(|t| is_open(*t)) {
+                Some(t) => format!("#{t}"),
+                None => format!("quarantine of {}", e.test),
+            });
+        }
+        if let Some((t, _)) = open.iter().find(|(_, title)| watch::mentions(title, sig)) {
+            return Some(format!("#{t}"));
+        }
+        issues
+            .iter()
+            .any(|title| watch::mentions(title, sig))
+            .then(|| "an open issue".to_string())
+    };
+    for j in jobs {
+        let held = seen
+            .workflows
+            .get(&j.workflow)
+            .and_then(|w| w.jobs.get(&j.job))
+            .and_then(|s| s.ticket)
+            .filter(|t| is_open(*t));
+        if let Some(t) = held {
+            j.ticket = Some(format!("#{t}"));
+            continue;
+        }
+        let keys = [
+            j.key(),
+            watch::key(&j.workflow, &j.group),
+            watch::group_key(&j.workflow, &j.job),
+        ];
+        if let Some(named) = named_keys(d, pid, &keys).into_values().next() {
+            j.ticket = Some(named.map_or("an open issue".into(), |t| format!("#{t}")));
+            continue;
+        }
+        // The cargo target of the rerun hint (`-p ...`) is not a failure of its own.
+        let tests: Vec<&String> = j
+            .signatures
+            .iter()
+            .filter(|s| !s.starts_with('-'))
+            .collect();
+        let behind: Option<Vec<String>> = tests.iter().map(|s| behind_test(s)).collect();
+        j.ticket = behind.filter(|b| !b.is_empty()).map(|mut b| {
+            b.sort();
+            b.dedup();
+            b.join(", ")
+        });
+    }
 }
 
 /// A time as the status writes it: `01:00` today, `2026-11-20 01:00` before.
@@ -269,6 +400,17 @@ fn finish_full(d: &Daemon, pid: ProjectId, schedule: &str, verdict: &str, link: 
         let _ = d
             .store
             .finish_full_test(r.id, crate::daemon::now_ms(), verdict, link);
+    }
+}
+
+/// Keep the red jobs of the running full test of a schedule.
+fn record_red(d: &Daemon, pid: ProjectId, schedule: &str, red: &[full::RedJob]) {
+    let project = project_name(d, pid);
+    let rows = d.store.full_tests(&project, schedule).unwrap_or_default();
+    if let Some(r) = rows.iter().find(|r| r.finished_ms == 0) {
+        if let Err(e) = d.store.set_full_test_red(r.id, &encode_red(red)) {
+            tracing::warn!(schedule, %e, "cannot keep the red jobs of a full test");
+        }
     }
 }
 
@@ -777,7 +919,9 @@ pub fn follow(
         }
         (Step::Classify, Some(r)) => {
             match classify_and_file(d, pid, ci, name, host, &f, r, &branch) {
-                Ok((say, verdict)) => {
+                Ok((say, verdict, red)) => {
+                    // Before the row ends, so a finished red is never seen without its jobs.
+                    record_red(d, pid, name, &red);
                     finish_full(d, pid, name, verdict, &r.url);
                     say
                 }
@@ -934,7 +1078,7 @@ fn classify_and_file(
     f: &Follow,
     run: &WorkflowRun,
     base: &str,
-) -> Result<(String, &'static str), String> {
+) -> Result<(String, &'static str, Vec<full::RedJob>), String> {
     let jobs = host.jobs(f.run_id)?;
     let second: Vec<Second> = f
         .failures
@@ -967,6 +1111,26 @@ fn classify_and_file(
     let judged = rules::classify(&f.failures, &second);
     let grouped = rules::group(&judged, &ci.group_by);
     let workflow = run.workflow.as_str();
+    let red_jobs: Vec<full::RedJob> = grouped
+        .groups
+        .iter()
+        .filter(|g| g.kind == Kind::Red)
+        .flat_map(|g| g.legs.iter().map(move |l| (g, l)))
+        .map(|(g, l)| {
+            let log = jobs
+                .iter()
+                .find(|j| j.name == l.job)
+                .and_then(|j| host.log_long(j.id))
+                .unwrap_or_default();
+            full::RedJob {
+                workflow: workflow.to_string(),
+                job: l.job.clone(),
+                group: g.group.clone(),
+                signatures: full::red_signatures(&log),
+                ticket: None,
+            }
+        })
+        .collect();
     let keys_of = |g: &Group| -> Vec<String> {
         let mut k: Vec<String> = g
             .legs
@@ -1055,7 +1219,7 @@ fn classify_and_file(
     } else {
         full::GREEN
     };
-    Ok((parts.join("; "), verdict))
+    Ok((parts.join("; "), verdict, red_jobs))
 }
 
 /// For a red ticket: the commits since the last green full test and the tasks landed in them

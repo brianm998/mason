@@ -29,6 +29,29 @@ pub struct Tested {
     pub finished_ms: u64,
     /// `green`, `red`, `cut off`, or empty while it runs.
     pub verdict: String,
+    /// The red jobs of a red run. Empty when none were recorded, which reads as "unknown".
+    pub red: Vec<RedJob>,
+}
+
+/// One job a red full test found red (s1323).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RedJob {
+    /// The workflow and job as the CI host names them, and the group a ticket may go by.
+    pub workflow: String,
+    pub job: String,
+    pub group: String,
+    /// What failed, from the job's log ([`red_signatures`]).
+    pub signatures: Vec<String>,
+    /// The open tickets or quarantine entries that stand behind it; `None`: nothing does.
+    /// Looked up when a batch asks, never recorded.
+    pub ticket: Option<String>,
+}
+
+impl RedJob {
+    /// `workflow/job`.
+    pub fn key(&self) -> String {
+        crate::ci_watch::key(&self.workflow, &self.job)
+    }
 }
 
 impl Tested {
@@ -126,15 +149,19 @@ pub const DEFAULT_MAX_AGE_MS: u64 = 36 * 3_600_000;
 pub enum Gate {
     /// The narrowed selection; the full test is the backstop.
     Narrow,
+    /// The narrowed selection plus the red tests ([`red_groups`]) of a red full test whose
+    /// every red job has an open ticket (s1323).
+    NarrowPlus(Vec<RedJob>),
     /// The whole suite, for this reason.
     Whole(String),
 }
 
-/// Is the backstop standing? `runs` is the record, newest first. `commits_since(sha)` counts the
-/// commits on the base after `sha` (`None`: cannot tell, taken as some). The last full test must
-/// be green, and a green one older than `max_age_ms` must have no untested commits since. With
-/// no full test on record the whole suite runs. A red stays in force until a green full test is
-/// recorded, because the newest finished test is the one that counts.
+/// Is the backstop standing? `runs` is the record, newest first; the newest finished test
+/// decides (a cut-off one says nothing). `commits_since(sha)` counts the commits on the base
+/// after `sha` (`None`: cannot tell, taken as some). A test older than `max_age_ms` with
+/// untested commits since backs nothing, and neither does no test at all. A green one narrows.
+/// A red one narrows only when its red jobs are on record and each has an open ticket, and
+/// the batch then runs those red tests too; otherwise the whole suite runs.
 pub fn narrow_gate(
     runs: &[Tested],
     now: u64,
@@ -145,22 +172,148 @@ pub fn narrow_gate(
     let Some(last) = runs.iter().find(|r| r.counts()) else {
         return Gate::Whole("no full test is on record, so nothing backs a narrowed batch".into());
     };
-    if last.verdict == RED {
-        return Gate::Whole(format!(
-            "the last full test ({} at {}) was red; batches run the whole suite until a full test is green",
-            short(&last.commit),
-            when(last.finished_ms)
-        ));
+    let red = last.verdict == RED;
+    if red {
+        let unticketed: Vec<String> = last
+            .red
+            .iter()
+            .filter(|j| j.ticket.is_none())
+            .map(RedJob::key)
+            .collect();
+        let why = if last.red.is_empty() {
+            Some("its red jobs are not on record".to_string())
+        } else if unticketed.is_empty() {
+            None
+        } else {
+            Some(format!("no open ticket for {}", unticketed.join(", ")))
+        };
+        if let Some(why) = why {
+            return Gate::Whole(format!(
+                "the last full test ({} at {}) was red and {why}; batches run the whole suite until a full test is green or every red has a ticket",
+                short(&last.commit),
+                when(last.finished_ms)
+            ));
+        }
     }
     if now.saturating_sub(last.finished_ms) > max_age_ms && commits_since(&last.commit) != Some(0) {
         return Gate::Whole(format!(
-            "the last green full test ({} at {}) is older than {} h and commits have landed since; batches run the whole suite until a full test is green",
+            "the last {} full test ({} at {}) is older than {} h and commits have landed since; batches run the whole suite until a newer full test finishes",
+            last.verdict,
             short(&last.commit),
             when(last.finished_ms),
             max_age_ms / 3_600_000
         ));
     }
-    Gate::Narrow
+    if red {
+        Gate::NarrowPlus(last.red.clone())
+    } else {
+        Gate::Narrow
+    }
+}
+
+// ---- the red tests of a red run (s1323) -------------------------------------------------------
+
+const RERUN_HINT: &str = "to rerun pass `";
+
+/// What failed in a job's log: [`crate::ci_watch::signatures`], plus the cargo rerun hint
+/// as current cargo quotes it (in backticks). Sorted, each once.
+pub fn red_signatures(log: &str) -> Vec<String> {
+    let mut v = crate::ci_watch::signatures(log);
+    for l in log.lines() {
+        if let Some(i) = l.find(RERUN_HINT) {
+            let rest = &l[i + RERUN_HINT.len()..];
+            if let Some(e) = rest.find('`') {
+                v.push(rest[..e].trim().to_string());
+            }
+        }
+    }
+    v.retain(|s| !s.is_empty());
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn word(s: &str, extra: char) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == extra)
+}
+
+/// `-p <package>` and target flags only. A signature is text from a CI log and goes into a
+/// shell command, so anything else is not a target.
+fn cargo_target(s: &str) -> bool {
+    let mut words = s.split_whitespace();
+    if words.next() != Some("-p") || !words.next().is_some_and(|p| word(p, '-')) {
+        return false;
+    }
+    while let Some(w) = words.next() {
+        match w {
+            "--lib" | "--bins" | "--doc" => {}
+            "--test" | "--bin" => {
+                if !words.next().is_some_and(|n| word(n, '-')) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A test name that is safe as a libtest filter. Exit scripts and doc test names are not.
+pub fn cargo_test_name(s: &str) -> bool {
+    word(s, ':')
+}
+
+/// The cargo target groups (the arguments of `cargo test`) that run the red tests of `jobs`:
+/// each job's failing target filtered to its failing tests, or whole when its log named none.
+/// Names with no target run over `packages`, the whole workspace. A job that named neither
+/// (a build error, a time limit, an exit script) adds nothing.
+pub fn red_groups(jobs: &[RedJob], packages: &[String]) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut loose = std::collections::BTreeSet::new();
+    for j in jobs {
+        let names: Vec<&str> = j
+            .signatures
+            .iter()
+            .map(String::as_str)
+            .filter(|s| cargo_test_name(s))
+            .collect();
+        let targets: Vec<&String> = j.signatures.iter().filter(|s| cargo_target(s)).collect();
+        if targets.is_empty() {
+            loose.extend(names);
+            continue;
+        }
+        for t in targets {
+            // Doc test names hold spaces, so the other names are not theirs.
+            if names.is_empty() || t.split_whitespace().any(|w| w == "--doc") {
+                out.insert(t.clone());
+            } else {
+                out.insert(format!("{t} -- {}", names.join(" ")));
+            }
+        }
+    }
+    if !loose.is_empty() && !packages.is_empty() {
+        let p: Vec<String> = packages.iter().map(|p| format!("-p {p}")).collect();
+        let n: Vec<&str> = loose.into_iter().collect();
+        out.insert(format!("{} -- {}", p.join(" "), n.join(" ")));
+    }
+    out.into_iter().collect()
+}
+
+/// What a batch note says of a [`Gate::NarrowPlus`]: each red job and what stands behind it.
+pub fn backing_text(jobs: &[RedJob]) -> String {
+    jobs.iter()
+        .map(|j| {
+            format!(
+                "{} ({})",
+                j.key(),
+                j.ticket.as_deref().unwrap_or("no ticket")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // ---- quiet ---------------------------------------------------------------------------------
@@ -324,6 +477,7 @@ mod tests {
             started_ms: 1,
             finished_ms: finished,
             verdict: verdict.into(),
+            red: vec![],
         }
     }
 
@@ -417,6 +571,7 @@ mod tests {
             started_ms: 1,
             finished_ms: finished,
             verdict: verdict.into(),
+            red: vec![],
         }
     }
 
@@ -454,5 +609,116 @@ mod tests {
             Gate::Whole(_)
         ));
         assert_eq!(gate(&[run(GREEN, 1000)], now, Some(0)), Gate::Narrow);
+    }
+
+    fn red_job(job: &str, sigs: &[&str], ticket: Option<&str>) -> RedJob {
+        RedJob {
+            workflow: "CI".into(),
+            job: job.into(),
+            group: job.into(),
+            signatures: sigs.iter().map(|s| s.to_string()).collect(),
+            ticket: ticket.map(String::from),
+        }
+    }
+
+    fn two_reds(second: Option<&str>) -> Tested {
+        Tested {
+            red: vec![
+                red_job(
+                    "test (ubuntu-latest, rest, 1)",
+                    &["-p mason-core --lib", "task::tests::a"],
+                    Some("#1199"),
+                ),
+                red_job(
+                    "test (macos-latest, daemon, 2)",
+                    &["-p mason-daemon --test it", "landing::b"],
+                    second,
+                ),
+            ],
+            ..run(RED, 1000)
+        }
+    }
+
+    #[test]
+    fn a_red_whose_every_job_is_ticketed_narrows_plus_those_jobs_tests() {
+        let Gate::NarrowPlus(jobs) = gate(&[two_reds(Some("#1200"))], 2000, Some(3)) else {
+            panic!("not NarrowPlus");
+        };
+        assert_eq!(
+            red_groups(&jobs, &[]),
+            [
+                "-p mason-core --lib -- task::tests::a",
+                "-p mason-daemon --test it -- landing::b",
+            ]
+        );
+        assert_eq!(
+            backing_text(&jobs),
+            "CI/test (ubuntu-latest, rest, 1) (#1199), CI/test (macos-latest, daemon, 2) (#1200)"
+        );
+    }
+
+    #[test]
+    fn one_red_job_without_a_ticket_keeps_the_batch_whole() {
+        let Gate::Whole(why) = gate(&[two_reds(None)], 2000, Some(0)) else {
+            panic!("not Whole");
+        };
+        assert!(
+            why.contains("was red") && why.contains("CI/test (macos-latest, daemon, 2)"),
+            "{why}"
+        );
+        assert!(!why.contains("rest, 1"), "{why}");
+    }
+
+    #[test]
+    fn a_cut_off_run_falls_through_to_the_older_ticketed_red() {
+        let runs = [run(CUT_OFF, 1500), two_reds(Some("#1200"))];
+        assert!(matches!(gate(&runs, 2000, Some(1)), Gate::NarrowPlus(_)));
+        assert!(matches!(
+            gate(&[run(CUT_OFF, 1500)], 2000, None),
+            Gate::Whole(_)
+        ));
+    }
+
+    #[test]
+    fn an_old_ticketed_red_with_untested_commits_goes_whole() {
+        let now = DEFAULT_MAX_AGE_MS + 5000;
+        let red = [two_reds(Some("#1200"))];
+        assert!(matches!(
+            gate(&red, now, Some(3)),
+            Gate::Whole(w) if w.contains("older than 36 h")
+        ));
+        assert!(matches!(gate(&red, now, None), Gate::Whole(_)));
+        assert!(matches!(gate(&red, now, Some(0)), Gate::NarrowPlus(_)));
+    }
+
+    #[test]
+    fn red_tests_are_read_from_a_log_and_only_cargo_words_reach_a_command() {
+        let log = "2026 test a::b ... FAILED\n\
+                   error: test failed, to rerun pass `-p mason-daemon --test it`\n\
+                   FAILED: scripts/exit/s486.sh (exit 1)";
+        assert_eq!(
+            red_signatures(log),
+            ["-p mason-daemon --test it", "a::b", "scripts/exit/s486.sh"]
+        );
+        let hostile = red_job(
+            "x",
+            &["-p a; rm -rf /", "-p a --config x", "$(boom)", "--list"],
+            None,
+        );
+        assert!(red_groups(&[hostile], &["a".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn a_name_without_a_target_runs_over_the_workspace_and_a_target_without_names_whole() {
+        let jobs = [
+            red_job("a", &["m::t"], None),
+            red_job("b", &["-p x --test it"], None),
+            red_job("c", &["-p x --doc", "m::u"], None),
+            red_job("windows", &[], None),
+        ];
+        assert_eq!(
+            red_groups(&jobs, &["x".to_string(), "y".to_string()]),
+            ["-p x --doc", "-p x --test it", "-p x -p y -- m::t"]
+        );
     }
 }

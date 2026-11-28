@@ -966,6 +966,9 @@ const STEPS: &[&str] = &[
          at_ms INTEGER NOT NULL,
          brief TEXT NOT NULL
      );",
+    // The red jobs of a red full test (s1323), as JSON: what the batch gate checks for open
+    // tickets before it narrows past a red. Empty: not recorded. Additive.
+    "ALTER TABLE full_tests ADD COLUMN red TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

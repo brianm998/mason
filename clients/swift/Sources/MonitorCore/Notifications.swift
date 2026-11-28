@@ -171,7 +171,9 @@ extension MonitorModel {
                         collapsed: row.collapsed, issue: nil, clientID: nil))
                 }
             default:
-                rows.append(NotificationRow(key: key, kind: .banner, uiID: "banner:\(i)", text: b.text, button: nil, icon: icon, daemonKind: b.kind,
+                // A banner that says where it leads (#1259) has an Open button that follows it.
+                rows.append(NotificationRow(key: key, kind: .banner, uiID: "banner:\(i)", text: b.text,
+                                            button: b.target.isEmpty ? nil : "Open", icon: icon, daemonKind: b.kind,
                                             bannerIndex: i, collapsed: [], issue: nil, clientID: nil))
             }
         }

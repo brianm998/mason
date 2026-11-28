@@ -282,6 +282,29 @@ pub fn narrow_noted(
     Ok((Narrow::Targets(runs), notes))
 }
 
+/// The names of the workspace's packages in `wt`; `None` when cargo cannot say.
+pub fn workspace_packages(wt: &Path) -> Option<Vec<String>> {
+    let out = std::process::Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
+        .current_dir(wt)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let meta: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let names: Vec<String> = meta["packages"]
+        .as_array()?
+        .iter()
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
 /// The owner-edited list of fast end-to-end targets every task's test step also runs.
 pub const SMOKE_FILE: &str = ".mason/smoke-tests.txt";
 
