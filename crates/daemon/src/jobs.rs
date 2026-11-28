@@ -3092,7 +3092,7 @@ impl TestChecks {
         *self.slots.check.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
         // Counts for a takeover once it has begun to run (`swap_for`), until it ends (#1329).
         self.slots.d.live.enter_check(
-            self.task.0,
+            self.task,
             self.run,
             &scope_text(scope),
             crate::daemon::now_ms(),
@@ -3105,7 +3105,7 @@ impl TestChecks {
                     .leave(crate::livework::Kind::Check, self.1, self.2);
             }
         }
-        let _live = Leave(&self.slots.d, self.task.0, self.run);
+        let _live = Leave(&self.slots.d, self.task, self.run);
         self.check_failing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
