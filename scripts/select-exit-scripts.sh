@@ -15,9 +15,11 @@
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 base=${1-}
+# MASON_EXIT_CHANGED_FILE names a file of changed paths to use instead (a check that runs only
+# what changed since its last green, #1283).
 # A remote run's checkout is shallow and has no base; MASON writes the change's files into the
 # snapshot (s759), and that list is used instead of a diff.
-list=.mason/changed-files.txt
+list=${MASON_EXIT_CHANGED_FILE:-.mason/changed-files.txt}
 [ -f "$list" ] || [ -n "$base" ] || { echo "usage: select-exit-scripts.sh BASE_COMMIT" >&2; exit 2; }
 all=$(ls scripts/exit/*.sh 2>/dev/null | grep -Ev -- '-(real|manual)\.sh$' || true)
 [ -n "$all" ] || exit 0
