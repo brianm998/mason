@@ -8,7 +8,7 @@ project. They are only a starting point: change anything, any time, in the monit
 | Directory | Steps | Landing | Good for |
 | --- | --- | --- | --- |
 | `solo-fast` | explore, develop, test, land | `direct` | side projects, low risk |
-| `reviewed-pr` | explore, develop, test, review, land | `pr-each` (needs a git host) | open source, or working with others |
+| `reviewed-pr` | explore, develop, review, test, land | `pr-each` (needs a git host) | open source, or working with others |
 | `batched-ci` | as reviewed-pr | `pr-batch`, one integration PR per batch | slow or costly CI |
 | `device-mobile` | adds simulator and emulator environments | `pr-batch` | iOS and Android apps |
 | `human-gated` | explore, approve, develop, test, approve, land | `direct` | getting comfortable, sensitive code |
