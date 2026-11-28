@@ -295,6 +295,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 explore_returns: 0,
                 approved: false,
                 force_explore: false,
+                started_at: None,
             };
             w.tasks.insert(id, task);
             fx.push(Effect::TaskCreated { task: id });
@@ -355,6 +356,9 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let tm = w.tasks.get_mut(task).expect("exists");
             tm.route = Some(route);
             tm.def = def;
+            if tm.started_at.is_none() {
+                tm.started_at = Some(w.now);
+            }
             w.enter(*task, to, &name, fx);
         }
         E::StepSucceeded { task, next } => {
@@ -656,6 +660,8 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             t.state = S::Queued;
             t.decision = None;
             t.failure = None;
+            // A revived task starts over in the queue order (#1273).
+            t.started_at = Some(w.now);
             fx.push(Effect::CatchUpWithBase { task: *task });
         }
         E::TrackerEdited {

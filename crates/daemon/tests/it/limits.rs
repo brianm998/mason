@@ -318,37 +318,37 @@ fn an_owners_compile_count_in_the_config_is_kept_and_not_paced() {
 }
 
 #[test]
-fn priority_first_orders_urgent_tasks_ahead_of_tasks_nearer_landing() {
+fn priority_orders_waiters_before_start_and_start_before_progress() {
     use mason_daemon::sched::Standing;
     let dir = scratch("order");
-    let text = "[cpu]\ncompile_settle_s = 0\ncompile_jobs = 1\n[order]\npriority_first = true\n";
-    let cfg = mason_daemon::sched::parse_resource_cfg(text).unwrap();
-    assert!(cfg.priority_first);
+    let cfg =
+        mason_daemon::sched::parse_resource_cfg("[cpu]\ncompile_settle_s = 0\ncompile_jobs = 1\n")
+            .unwrap();
     let b = broker(&dir, &cfg, &FakeCpu::replacing_compile_count(0));
     let held = b.lease_open("cc", &compile());
     assert!(matches!(b.lease_poll(held), LeaseState::Granted { .. }));
-    let as_task = |steps, priority| {
+    let as_task = |steps, priority, started_at| {
         Some(Standing {
             steps_remaining: steps,
-            span: 1,
             priority,
+            started_at,
         })
     };
-    b.lease_open_as("near, P2", &compile(), as_task(2, 2));
-    b.lease_open_as("far, P0", &compile(), as_task(4, 0));
+    b.lease_open_as("near, P2, young", &compile(), as_task(2, 2, 20));
+    b.lease_open_as("far, P2, old", &compile(), as_task(4, 2, 10));
+    b.lease_open_as("far, P0, young", &compile(), as_task(4, 0, 30));
     let c = b.compilation();
     let order: Vec<&str> = c.pending.iter().map(|w| w.label.as_str()).collect();
-    assert_eq!(order, ["far, P0", "near, P2"]);
+    assert_eq!(order, ["far, P0, young", "far, P2, old", "near, P2, young"]);
+    assert_eq!(c.pending.len(), 3);
+    assert!(c.pending.iter().all(|w| !w.landing && !w.interactive));
+    assert_eq!(c.pending[0].steps_remaining, 4);
+    assert_eq!(c.pending[2].steps_remaining, 2);
     assert!(c.rules.contains("the most urgent task"), "{}", c.rules);
-    assert!(
-        mason_daemon::sched::parse_resource_cfg("[order]\npriority_first = 1\n").is_err(),
-        "a bool, not a number"
-    );
 }
 
 #[test]
-fn by_default_progress_orders_waiters_and_notes_show_newest_first() {
-    use mason_daemon::sched::Standing;
+fn notes_show_newest_first() {
     let dir = scratch("progress");
     let cfg =
         mason_daemon::sched::parse_resource_cfg("[cpu]\ncompile_settle_s = 0\ncompile_jobs = 1\n")
@@ -356,18 +356,7 @@ fn by_default_progress_orders_waiters_and_notes_show_newest_first() {
     let b = broker(&dir, &cfg, &FakeCpu::replacing_compile_count(0));
     let held = b.lease_open("cc", &compile());
     assert!(matches!(b.lease_poll(held), LeaseState::Granted { .. }));
-    let as_task = |steps, priority| {
-        Some(Standing {
-            steps_remaining: steps,
-            span: 1,
-            priority,
-        })
-    };
-    b.lease_open_as("near, P2", &compile(), as_task(2, 2));
-    b.lease_open_as("far, P0", &compile(), as_task(4, 0));
     let c = b.compilation();
-    let order: Vec<&str> = c.pending.iter().map(|w| w.label.as_str()).collect();
-    assert_eq!(order, ["near, P2", "far, P0"]);
     assert!(c.pending.iter().all(|w| !w.landing));
     let holders = b.compile_holders();
     assert_eq!(holders.len(), 1);

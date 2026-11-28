@@ -2643,6 +2643,7 @@ mod section_order_tests {
             explore_returns: 0,
             approved: false,
             force_explore: false,
+            started_at: None,
         }
     }
 

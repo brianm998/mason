@@ -94,8 +94,8 @@ fn a_debts_fallback_run_goes_after_a_live_tasks_request() {
         &compile(),
         Some(Standing {
             steps_remaining: 40,
-            span: 1,
             priority: 9,
+            started_at: 1,
         }),
     );
     drop(held);
