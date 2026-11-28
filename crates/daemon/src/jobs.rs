@@ -2483,6 +2483,25 @@ impl TestChecks {
                 suite.shards = 0;
             }
             let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
+            let mut uses = if suite.build.is_some() {
+                tests_uses(&self.slots.test_uses)
+            } else {
+                self.slots.test_uses.clone()
+            };
+            for (k, v) in &suite.uses {
+                if !k.starts_with("device:") && !k.starts_with("llm:") {
+                    let have = uses.entry(k.clone()).or_insert(0);
+                    *have = (*have).max(*v);
+                }
+            }
+            // A run filtered to named tests is short: it takes the small lane when the definition
+            // declares one, so it does not queue behind a full run.
+            if small && suite.command != before {
+                uses = small_lane(&def, uses);
+            }
+            // On GitHub or a node the build is the first part of the suite's own run: a second
+            // runner shares no target directory and would compile everything again (#1276).
+            let mut folded: Option<String> = None;
             if let Some(b) = &suite.build {
                 let known = built.iter().find(|(c, _)| c == b).map(|(_, ok)| *ok);
                 let ok = match known {
@@ -2491,6 +2510,29 @@ impl TestChecks {
                             lines.push(format!("{name}: FAILED, the build it shares failed"));
                         }
                         ok
+                    }
+                    None if !build_only && {
+                        let probe = placed(
+                            spec(
+                                format!("{}-{name}", self.id_prefix),
+                                &suite.command,
+                                &uses,
+                                limit,
+                            ),
+                            &suite,
+                        );
+                        let b0 = spec(
+                            format!("{}-{name}-build", self.id_prefix),
+                            b,
+                            &build_uses(),
+                            limit,
+                        );
+                        !crate::hostedcheck::pending(&self.slots.d, &placed(b0, &suite))
+                            && crate::hostedcheck::goes_remote(&self.slots.d, &probe)
+                    } =>
+                    {
+                        folded = Some(b.clone());
+                        true
                     }
                     None => {
                         let bspec = placed(
@@ -2567,7 +2609,7 @@ impl TestChecks {
                     cargo_ran |= covers_scripts;
                     continue;
                 }
-                if light {
+                if light && folded.is_none() {
                     ran_builds.push(format!("build of {name}"));
                 }
             }
@@ -2577,23 +2619,11 @@ impl TestChecks {
                 ));
                 continue;
             }
-            let mut uses = if suite.build.is_some() {
-                tests_uses(&self.slots.test_uses)
-            } else {
-                self.slots.test_uses.clone()
+            let with_build = |mut s: crate::hostedcheck::CheckSpec| {
+                s.build = folded.clone();
+                s
             };
-            for (k, v) in &suite.uses {
-                if !k.starts_with("device:") && !k.starts_with("llm:") {
-                    let have = uses.entry(k.clone()).or_insert(0);
-                    *have = (*have).max(*v);
-                }
-            }
-            // A run filtered to named tests is short: it takes the small lane when the definition
-            // declares one, so it does not queue behind a full run.
-            if small && suite.command != before {
-                uses = small_lane(&def, uses);
-            }
-            let rspec = placed(
+            let rspec = with_build(placed(
                 spec(
                     format!("{}-{name}", self.id_prefix),
                     &suite.command,
@@ -2601,7 +2631,7 @@ impl TestChecks {
                     limit,
                 ),
                 &suite,
-            );
+            ));
             let want = want_of(&self.slots.d, &rspec);
             self.phase(mason_core::checks::CheckPhase::Waiting);
             let merges = self.merges();
@@ -2615,7 +2645,7 @@ impl TestChecks {
             let rspec = if self.merges() == merges {
                 rspec
             } else {
-                placed(
+                with_build(placed(
                     spec(
                         format!("{}-{name}", self.id_prefix),
                         &suite.command,
@@ -2623,7 +2653,7 @@ impl TestChecks {
                         limit,
                     ),
                     &suite,
-                )
+                ))
             };
             self.phase(mason_core::checks::CheckPhase::Running);
             let usual = self.estimate(&name, "run").unwrap_or(0);
@@ -2646,6 +2676,19 @@ impl TestChecks {
             // agent sees one result.
             if stopped_by_fold(&res) {
                 return self.run_suites(dev, scope, light);
+            }
+            // A red build inside the run reads as the separate build did.
+            if let (Some(_), Ok(o)) = (&folded, &res) {
+                if !o.passed && o.phase.as_deref() == Some("build") {
+                    failed = true;
+                    cargo_ran |= covers_scripts;
+                    lines.push(format!(
+                        "{name}: FAILED, its build {}. Last output:\n{}",
+                        if o.timed_out { "timed out" } else { "failed" },
+                        o.output
+                    ));
+                    continue;
+                }
             }
             // A scoped run in which the suite ran no test proves nothing (#1258).
             let ran_nothing = matches!(&res, Ok(o) if o.passed)
