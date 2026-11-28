@@ -734,6 +734,16 @@ pub fn full_start_deferred(
     None
 }
 
+/// The inputs a full run is dispatched with: the configured ones, plus `max_runners` (#1280)
+/// unless the schedule sets that input itself.
+fn dispatch_inputs(ci: &CiSpec) -> Vec<(String, String)> {
+    let mut v = ci.inputs.clone();
+    if !v.iter().any(|(k, _)| k == "max_runners") {
+        v.push(("max_runners".to_string(), ci.max_runners.to_string()));
+    }
+    v
+}
+
 /// [`dispatch`] with the trigger named. Both triggers and the manual one come through here, so
 /// one rule decides: the record of full tests first, then what the CI host knows.
 #[allow(clippy::too_many_arguments)]
@@ -783,7 +793,7 @@ pub fn dispatch_as(
                 return Ok(format!("{DEFERRED}{why}"));
             }
         }
-        host.dispatch(&ci.workflow, &branch, &ci.inputs)?;
+        host.dispatch(&ci.workflow, &branch, &dispatch_inputs(ci))?;
         let _ = d.store.add_full_test(&FullTestRow {
             project: project_name(d, pid),
             schedule: asked.schedule.to_string(),
@@ -1418,5 +1428,30 @@ mod share_tests {
     fn a_zero_limit_starts_only_when_nothing_is_used() {
         assert!(full_start_deferred(0, 0, 50, 0).is_none());
         assert!(full_start_deferred(1, 0, 50, 0).is_some());
+    }
+}
+
+#[cfg(test)]
+mod max_runners_tests {
+    use super::*;
+
+    #[test]
+    fn the_dispatch_carries_max_runners() {
+        let ci = CiSpec {
+            max_runners: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch_inputs(&ci),
+            vec![("max_runners".to_string(), "4".to_string())]
+        );
+        let own = CiSpec {
+            inputs: vec![("max_runners".into(), "9".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch_inputs(&own),
+            vec![("max_runners".to_string(), "9".to_string())]
+        );
     }
 }
