@@ -76,6 +76,9 @@ pub struct FullTestRow {
     pub verdict: String,
     /// The CI run, or MASON's own run.
     pub link: String,
+    /// The red jobs of a red run, as the daemon wrote them (s1323); empty when not recorded.
+    /// Written by [`Store::set_full_test_red`], not when the row is added.
+    pub red: String,
 }
 
 /// One suggestion of the triage agent, kept for the owner's review.
@@ -347,6 +350,18 @@ impl Store {
         })
     }
 
+    /// Record the red jobs of a full test.
+    pub fn set_full_test_red(&self, id: u64, red: &str) -> Result<(), StoreError> {
+        let r = red.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE full_tests SET red = ?2 WHERE id = ?1",
+                params![id as i64, r],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// A schedule's full tests, newest first.
     pub fn full_tests(
         &self,
@@ -356,7 +371,7 @@ impl Store {
         let (p, s) = (project.to_string(), schedule.to_string());
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT id, project, schedule, commit_sha, trigger, started_ms, finished_ms, verdict, link
+                "SELECT id, project, schedule, commit_sha, trigger, started_ms, finished_ms, verdict, link, red
                  FROM full_tests WHERE project = ?1 AND schedule = ?2 ORDER BY id DESC LIMIT 200",
             )?;
             let rows = st.query_map(params![p, s], |r| {
@@ -370,6 +385,7 @@ impl Store {
                     finished_ms: r.get::<_, i64>(6)? as u64,
                     verdict: r.get(7)?,
                     link: r.get(8)?,
+                    red: r.get(9)?,
                 })
             })?;
             rows.collect()

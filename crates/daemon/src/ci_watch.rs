@@ -324,7 +324,7 @@ pub fn decode(text: &str) -> Saved {
     s
 }
 
-fn load(d: &Daemon, project: &str) -> Saved {
+pub(crate) fn load(d: &Daemon, project: &str) -> Saved {
     d.store
         .ci_watch_state(project)
         .ok()

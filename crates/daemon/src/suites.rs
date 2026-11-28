@@ -3828,6 +3828,19 @@ pub fn narrow_for_batch(
     wt: &Path,
     base: &str,
 ) -> Result<(Suite, String), String> {
+    narrow_for_batch_plus(def, suite, wt, base, &[])
+}
+
+/// [`narrow_for_batch`], running the target groups `extra` too: the red tests of a ticketed
+/// red full test (s1323). A suite whose `dev_command` takes no target groups cannot run them,
+/// so it runs whole.
+pub fn narrow_for_batch_plus(
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    base: &str,
+    extra: &[String],
+) -> Result<(Suite, String), String> {
     let dc = suite
         .dev_command
         .as_ref()
@@ -3852,7 +3865,19 @@ pub fn narrow_for_batch(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n");
-    let n = crate::scope::narrow_for(wt, &paths, crate::scope::wants_tests(dc), true, &named)?;
+    let mut n = crate::scope::narrow_for(wt, &paths, crate::scope::wants_tests(dc), true, &named)?;
+    if !extra.is_empty() {
+        let crate::scope::Narrow::Targets(runs) = &mut n else {
+            return Err(
+                "the red tests of the last full test cannot be added to its dev_command".into(),
+            );
+        };
+        for g in extra {
+            if !runs.contains(g) {
+                runs.push(g.clone());
+            }
+        }
+    }
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     s.dev_shard_command = dev_shard_for(suite, &n);

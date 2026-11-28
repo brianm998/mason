@@ -346,8 +346,9 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
 }
 
 /// What the `batch` tier runs now (s804): `None` when it does not narrow; `Some(Narrow)` when the
-/// scheduled full test stands behind it; `Some(Whole(why))` when the last full test is red, too
-/// old with untested commits since, or missing, so batches run the whole suite.
+/// scheduled full test stands behind it; `Some(NarrowPlus(jobs))` when it is red and every red
+/// job has an open ticket (s1323); `Some(Whole(why))` when it is red for anything else, too old
+/// with untested commits since, or missing, so batches run the whole suite.
 pub fn batch_gate(
     d: &Daemon,
     p: &crate::config::ProjectCfg,
@@ -368,6 +369,11 @@ pub fn batch_gate(
             .max(b.started_ms)
             .cmp(&a.finished_ms.max(a.started_ms))
     });
+    if let Some(last) = rows.iter_mut().find(|r| r.counts()) {
+        if let Some(pid) = d.project_id_by_name(&p.id) {
+            crate::ci_schedule::ticket_reds(d, pid, &mut last.red);
+        }
+    }
     let now = now_ms();
     let max_age = cfg
         .full_test_max_age
@@ -3155,10 +3161,12 @@ impl Runner {
         }
     }
 
-    /// `narrow` or `whole`, for the keys that keep a red result: the two prove different things.
+    /// `narrow`, `narrow-plus` or `whole`, for the keys that keep a red result: they prove
+    /// different things.
     fn narrow_tag(&self) -> &'static str {
         match crate::landing::batch_gate(&self.d, self.project(), &self.cfg) {
             Some(mason_core::full_test::Gate::Narrow) => "narrow",
+            Some(mason_core::full_test::Gate::NarrowPlus(_)) => "narrow-plus",
             _ => "whole",
         }
     }
@@ -3177,8 +3185,37 @@ impl Runner {
         notes: &mut Vec<String>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
+        // The red tests of a ticketed red full test, run beside the narrowed selection.
+        let mut extra: Vec<String> = vec![];
         match crate::landing::batch_gate(&self.d, self.project(), &self.cfg)? {
             mason_core::full_test::Gate::Narrow => {}
+            mason_core::full_test::Gate::NarrowPlus(red) => {
+                use mason_core::full_test as full;
+                let packages = crate::scope::workspace_packages(wt);
+                let unplaced = packages.is_none()
+                    && red
+                        .iter()
+                        .any(|j| j.signatures.iter().any(|s| full::cargo_test_name(s)));
+                if local.iter().any(|s| tier.contains(s)) {
+                    if unplaced {
+                        notes.push(
+                            "the batch runs the whole suite: the last full test was red and the workspace's packages could not be read to add its red tests"
+                                .into(),
+                        );
+                        return None;
+                    }
+                    extra = full::red_groups(&red, &packages.unwrap_or_default());
+                    notes.push(format!(
+                        "the batch narrows past a red full test, as every red job has an open ticket: {}; red test groups added: {}",
+                        full::backing_text(&red),
+                        if extra.is_empty() {
+                            "none (no red job named a cargo test)".to_string()
+                        } else {
+                            extra.join(" | ")
+                        }
+                    ));
+                }
+            }
             mason_core::full_test::Gate::Whole(why) => {
                 if local.iter().any(|s| tier.contains(s)) {
                     notes.push(format!("the batch runs the whole suite: {why}"));
@@ -3192,7 +3229,7 @@ impl Runner {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
             };
-            match crate::suites::narrow_for_batch(def, suite, wt, base) {
+            match crate::suites::narrow_for_batch_plus(def, suite, wt, base, &extra) {
                 Ok((s, note)) => {
                     if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
                         *slot = s;
