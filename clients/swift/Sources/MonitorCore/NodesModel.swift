@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import MasonProtocol
 
 /// Running work on other Macs (`docs/nodes.md`). Two views of the same feature:
 /// on a Mac that serves as a node, the owner's switch ("Accept work from other Macs"), which is the
@@ -87,6 +88,24 @@ public struct NodeRow: Equatable, Sendable, Identifiable {
         paired && ["failed", "pending", "queued"].contains(updateState)
     }
 
+    /// The most jobs the node takes at once that the owner can change: 1 to 64, as `daemon.toml` allows.
+    public static let jobsRange = 1...64
+
+    /// Whether the row offers the jobs control: a paired node that has told its limit.
+    public var canSetJobs: Bool { paired && maxJobs > 0 }
+
+    /// The limit one step up or down from what the node uses now, `nil` at the ends of the range.
+    public func steppedJobs(by delta: Int) -> Int? {
+        let n = maxJobs + delta
+        return NodeRow.jobsRange.contains(n) && canSetJobs ? n : nil
+    }
+
+    /// Said under the row when the limit is under the jobs running: they carry on, new ones wait.
+    public var lowerThanRunning: String? {
+        guard canSetJobs, running > maxJobs else { return nil }
+        return "\(running) jobs are running, more than the \(maxJobs) it takes now: they carry on, and new jobs wait until fewer run."
+    }
+
     /// "CPU 23%, 61 °C, 1 of 4 jobs" for a node that answered.
     public var load: String {
         var parts: [String] = []
@@ -151,6 +170,35 @@ extension MonitorModel {
             body = "{\"all\":true}"
         }
         raw("POST", "/nodes/update", json: body, id: "node-update")
+    }
+
+    /// Change how many jobs the node called `name` takes at once (`POST /nodes/settings`). The answer
+    /// says what was saved ("saved; marmot takes up to 12 from its next poll") and reloads the list.
+    public func setNodeMaxJobs(_ name: String, _ n: Int) {
+        guard NodeRow.jobsRange.contains(n) else { return }
+        let data = try? JSONSerialization.data(withJSONObject: ["name": name, "max_jobs": n] as [String: Any], options: [.sortedKeys])
+        let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        raw("POST", "/nodes/settings", json: body, id: "node-max-jobs:\(name)")
+    }
+
+    /// One step of the control: `delta` jobs more or fewer than the node takes now.
+    public func stepNodeMaxJobs(_ name: String, by delta: Int) {
+        guard let row = nodes?.nodes.first(where: { $0.name == name }),
+              let next = row.steppedJobs(by: delta) else { return }
+        setNodeMaxJobs(name, next)
+    }
+
+    /// What the daemon said to a change of a node's limit: the note of the reply, or its refusal.
+    func nodeJobsAnswered(_ r: Mason_V1_CommandResult) {
+        let name = String(r.id.dropFirst("node-max-jobs:".count))
+        if r.ok {
+            let v = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any]
+            let note = v?["note"] as? String
+            nodeNotices[name] = note ?? "saved"
+            loadNodes()
+        } else {
+            nodeNotices[name] = r.error
+        }
     }
 
     /// Ask for both views; each answer lands in `nodeSelf` and `nodes`.

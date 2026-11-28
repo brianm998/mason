@@ -550,6 +550,12 @@ lease_s = 300
 max_jobs = 6
 ```
 
+`max_jobs` of a node can also be changed without editing the file: `mason node set NAME max_jobs N`,
+or the stepper on the node's row in the Swift monitor (owner only; 1 to 64). It writes `[nodes.NAME]`
+(a backup `daemon.toml.<ms>.bak` is left beside the file) and the node takes it from the next poll.
+Lowering it below the jobs running stops none of them; new jobs wait. A node uses the strictest value
+of its coordinators, and the answer says when another coordinator holds it lower.
+
 A node measures every volume its jobs write to, once per volume, and refuses new jobs below a
 limit, saying which path, how much is free and what is needed. The data folder and the build cache
 (followed through links) keep `min_disk_free_gb`, because they grow. The home, cargo home and

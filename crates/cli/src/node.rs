@@ -2,7 +2,7 @@
 
 //! `mason node ...`: the commands of running work on other Macs (`docs/nodes.md`). On the node:
 //! `pair-code`, `accept on|off`, `status`, `jobs`, `stop-jobs`, `coordinators [remove NAME]`.
-//! On the coordinator: `list`, `show`, `sync`, `add`, `remove`, `use on|off`. Each is one call to the daemon of
+//! On the coordinator: `list`, `show`, `sync`, `add`, `remove`, `use on|off`, `set NAME max_jobs N`. Each is one call to the daemon of
 //! the data directory in use, so on a node that runs as another macOS user, run them as that
 //! user (`sudo -u masonnode mason node ...`, see docs/nodes.md).
 
@@ -10,7 +10,7 @@ use crate::client::Daemon;
 use crate::{die, finish, or_die, Args};
 use serde_json::{json, Value};
 
-pub const COMMANDS: &str = "node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]  (on a node)\n       node list | show NAME | sync NAME --project P [--base BRANCH] | add [NAME | --host H:PORT --fp FINGERPRINT] [--code C] [--name N] | remove NAME | use on|off | update NAME|--all | export-runtime --arch ARCH --out DIR  (on the coordinator)";
+pub const COMMANDS: &str = "node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]  (on a node)\n       node list | show NAME | sync NAME --project P [--base BRANCH] | add [NAME | --host H:PORT --fp FINGERPRINT] [--code C] [--name N] | remove NAME | use on|off | set NAME max_jobs N | update NAME|--all | export-runtime --arch ARCH --out DIR  (on the coordinator)";
 
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("?")
@@ -396,6 +396,40 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
             println!(
                 "[nodes] enabled = {} (written to daemon.toml; the next run uses it, no restart)",
                 r["enabled"]
+            );
+        }
+        "set" => {
+            let name = a
+                .pos()
+                .unwrap_or_else(|| die("mason node set NAME max_jobs N"));
+            let key = a
+                .pos()
+                .unwrap_or_else(|| die("mason node set NAME max_jobs N"));
+            if key != "max_jobs" {
+                die(&format!(
+                    "mason node set: only `max_jobs` can be set here, not {key:?}"
+                ));
+            }
+            let n = a
+                .pos()
+                .unwrap_or_else(|| die("mason node set NAME max_jobs N"));
+            finish(a);
+            as_owner();
+            // A word that is not a number goes on as it is: the daemon rejects it with the file's text.
+            let v = n.parse::<i64>().map_or(json!(n), |n| json!(n));
+            let r = or_die(d.call(
+                "POST",
+                "/nodes/settings",
+                Some(&json!({"name": name, "max_jobs": v})),
+            ));
+            if json_out {
+                return println!("{r:#}");
+            }
+            println!(
+                "[nodes.{name}] max_jobs = {} (was {}); {}",
+                r["max_jobs"],
+                r["was"],
+                s(&r["note"])
             );
         }
         other => die(&format!(

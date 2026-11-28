@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import MasonProtocol
 import XCTest
 @testable import MonitorCore
 
@@ -100,5 +101,65 @@ final class NodesModelTests: XCTestCase {
         let old = NodesSnapshot(json: #"{"nodes": [{"name": "a", "paired": true}, {"name": "b", "paired": false}]}"#)
         XCTAssertNil(old.updateSummary)
         XCTAssertFalse(old.nodes[0].canUpdateNow)
+    }
+
+    // MARK: the job limit (#1353)
+
+    @MainActor
+    private func jobsModel(running: Int = 1, max: Int = 4) -> (MonitorModel, () -> [Mason_V1_Command]) {
+        let m = MonitorModel()
+        var sent: [Mason_V1_Command] = []
+        m.sender = { sent.append($0) }
+        m.nodes = NodesSnapshot(json: """
+        {"enabled": true, "nodes": [{"name": "marmot", "nid": "n1", "paired": true, "usable": true,
+          "jobs": {"running": \(running), "max": \(max)}}]}
+        """)
+        return (m, { sent })
+    }
+
+    @MainActor
+    func testTheStepperPostsTheNewLimitForTheNode() throws {
+        let (m, sent) = jobsModel()
+        m.stepNodeMaxJobs("marmot", by: 1)
+        m.stepNodeMaxJobs("marmot", by: -1)
+        let first = try XCTUnwrap(sent().first)
+        XCTAssertEqual(first.raw.method, "POST")
+        XCTAssertEqual(first.raw.path, "/nodes/settings")
+        XCTAssertEqual(first.raw.json, #"{"max_jobs":5,"name":"marmot"}"#)
+        XCTAssertEqual(first.id, "node-max-jobs:marmot")
+        XCTAssertEqual(sent()[1].raw.json, #"{"max_jobs":3,"name":"marmot"}"#)
+    }
+
+    @MainActor
+    func testTheLimitStopsAtOneAndSixtyFour() {
+        let (low, sentLow) = jobsModel(running: 0, max: 1)
+        low.stepNodeMaxJobs("marmot", by: -1)
+        XCTAssertTrue(sentLow().isEmpty)
+        let (high, sentHigh) = jobsModel(running: 0, max: 64)
+        high.stepNodeMaxJobs("marmot", by: 1)
+        XCTAssertTrue(sentHigh().isEmpty)
+    }
+
+    @MainActor
+    func testTheSavedLineShowsTheDaemonsNoteAndARefusalShowsItsError() {
+        let (m, sent) = jobsModel()
+        var ok = Mason_V1_CommandResult()
+        ok.id = "node-max-jobs:marmot"; ok.ok = true
+        ok.json = #"{"note": "saved; marmot takes up to 12 from its next poll"}"#
+        m.handle(result: ok)
+        XCTAssertEqual(m.nodeNotices["marmot"], "saved; marmot takes up to 12 from its next poll")
+        XCTAssertFalse(sent().isEmpty, "the list is read again")
+        var no = Mason_V1_CommandResult()
+        no.id = "node-max-jobs:marmot"; no.ok = false
+        no.error = "daemon.toml: nodes.marmot.max_jobs must be a whole number from 1 to 64"
+        m.handle(result: no)
+        XCTAssertEqual(m.nodeNotices["marmot"], no.error)
+    }
+
+    func testALimitUnderTheJobsRunningSaysTheyCarryOn() throws {
+        let busy = NodesSnapshot(json: #"{"nodes": [{"name": "m", "paired": true, "jobs": {"running": 5, "max": 3}}]}"#)
+        XCTAssertTrue(try XCTUnwrap(busy.nodes[0].lowerThanRunning).contains("they carry on, and new jobs wait"))
+        let fine = NodesSnapshot(json: #"{"nodes": [{"name": "m", "paired": true, "jobs": {"running": 3, "max": 3}}]}"#)
+        XCTAssertNil(fine.nodes[0].lowerThanRunning)
     }
 }

@@ -1286,6 +1286,135 @@ pub async fn use_nodes(
     ))
 }
 
+/// What a change of a node's `max_jobs` comes to, for the reply: `in_force` is what the node
+/// reported using at its last poll, `old` what this coordinator sent before, `new` what it
+/// sends now. Another coordinator holds the node lower when the node uses less than this one's
+/// old value did (it uses the strictest), and that still bounds it after the change.
+pub fn held_lower_by_another(new: u32, old: u32, in_force: Option<u32>) -> Option<u32> {
+    in_force.filter(|f| *f < old && *f < new)
+}
+
+/// `[nodes.<name>] max_jobs`, written into `daemon.toml` with its comments and other keys kept
+/// and a timestamped backup beside it, and noted in `nodes-changes.log`. The value is checked by
+/// the rule of the file (`SettingsPatch::set`). Owner only. The daemon reads the file on every
+/// status poll, so the node has it from the next one. What the node finally uses stays the
+/// strictest across coordinators: the reply says so when another holds it lower.
+pub fn set_max_jobs(
+    d: &Daemon,
+    name: &str,
+    value: &Value,
+    who: &str,
+) -> Result<Value, (u16, String)> {
+    static EDITING: Mutex<()> = Mutex::new(());
+    if !crate::attention::is_owner(d, who) {
+        return Err((
+            403,
+            format!("{who:?} is not the owner's identity; only the owner can change how many jobs a node takes"),
+        ));
+    }
+    let row = paired(d)
+        .into_iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| (404, format!("no paired node called {name:?}")))?;
+    let what = format!("nodes.{name}.max_jobs");
+    let item = match value.as_i64() {
+        Some(n) => toml_edit::value(n),
+        None => toml_edit::value(value.to_string()),
+    };
+    let mut patch = crate::config::SettingsPatch::default();
+    patch.set("max_jobs", &item, &what).map_err(|e| (400, e))?;
+    let new = patch.max_jobs.unwrap_or(0);
+
+    let _one = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = d.cfg.config_dir.join("daemon.toml");
+    let old_text = match std::fs::read_to_string(&path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err((500, format!("daemon.toml: {e}"))),
+    };
+    let text = old_text.clone().unwrap_or_default();
+    let cfg = crate::config::parse_nodes(&text).map_err(|e| (400, e))?;
+    let old = cfg.settings_for(name).max_jobs;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| (400, format!("daemon.toml: {e}")))?;
+    if doc.get("nodes").is_none() {
+        doc["nodes"] = toml_edit::table();
+    }
+    let nodes = doc["nodes"].as_table_like_mut().ok_or((
+        400,
+        "daemon.toml: `nodes` must be a table: [nodes]".to_string(),
+    ))?;
+    if nodes.get(name).is_none() {
+        nodes.insert(name, toml_edit::table());
+    }
+    let sect = nodes
+        .get_mut(name)
+        .and_then(|i| i.as_table_like_mut())
+        .ok_or((
+            400,
+            format!("daemon.toml: nodes.{name} must be a table: [nodes.{name}]"),
+        ))?;
+    sect.insert("max_jobs", toml_edit::value(new as i64));
+    if let Some(t) = &old_text {
+        let bak = d
+            .cfg
+            .config_dir
+            .join(format!("daemon.toml.{}.bak", now_ms()));
+        std::fs::write(&bak, t).map_err(|e| (500, format!("{}: {e}", bak.display())))?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, doc.to_string()).map_err(|e| (500, format!("{}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        (500, format!("{}: {e}", path.display()))
+    })?;
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(d.cfg.config_dir.join("nodes-changes.log"))
+    {
+        let _ = writeln!(f, "{} {who} {name} max_jobs {old} -> {new}", now_ms());
+    }
+    let in_force = d
+        .nodes
+        .view(&row.nid)
+        .and_then(|v| v.status)
+        .and_then(|s| s["settings"]["max_jobs"].as_u64())
+        .map(|n| n as u32);
+    let lower = held_lower_by_another(new, old, in_force);
+    let note = match lower {
+        Some(l) => format!(
+            "saved; another coordinator holds {name} at {l} jobs, and a node takes the strictest, so it keeps taking up to {l}"
+        ),
+        None => format!("saved; {name} takes up to {new} from its next poll"),
+    };
+    Ok(json!({
+        "name": name, "max_jobs": new, "was": old, "held_lower_by_another": lower,
+        "effective": lower.unwrap_or(new), "changed_by": who, "note": note,
+    }))
+}
+
+/// `POST /nodes/settings {name, max_jobs}`: `mason node set NAME max_jobs N`.
+pub async fn settings(
+    axum::extract::State(d): axum::extract::State<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(b): axum::Json<Value>,
+) -> Res {
+    let who = headers
+        .get("x-mason-as")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let name = b["name"].as_str().unwrap_or_default().to_string();
+    if name.is_empty() {
+        return Err(fail(400, "`name` is the node to change"));
+    }
+    let r = set_max_jobs(&d, &name, &b["max_jobs"], &who).map_err(|(c, m)| fail(c, m))?;
+    Ok(axum::Json(r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

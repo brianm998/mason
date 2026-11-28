@@ -405,6 +405,110 @@ fn the_owners_switch_is_a_file_that_keeps_its_comments_and_leaves_a_log() {
 }
 
 #[test]
+fn the_owner_sets_a_nodes_max_jobs_in_daemon_toml_and_the_next_poll_carries_it() {
+    let p = pair();
+    let (c, fp) = code(&p);
+    add(&p, &c, &fp, "b").unwrap();
+    set_switch(&p, true);
+    let owner = p.a.cfg.owner_names[0].clone();
+    let toml = p.sa.config_dir.join("daemon.toml");
+    std::fs::write(
+        &toml,
+        "# mine\n[nodes]\nenabled = true\n\n[nodes.default]\nmax_jobs = 3 # three\n",
+    )
+    .unwrap();
+
+    // The file's own rule, and its text, for a bad value; nothing is written.
+    for bad in [json!(0), json!(65), json!("many"), json!(2.5), json!(null)] {
+        let (code, msg) = nodes::set_max_jobs(&p.a, "b", &bad, &owner).unwrap_err();
+        assert_eq!(code, 400, "{bad}");
+        assert_eq!(
+            msg, "daemon.toml: nodes.b.max_jobs must be a whole number from 1 to 64",
+            "{bad}"
+        );
+    }
+    assert!(!std::fs::read_to_string(&toml)
+        .unwrap()
+        .contains("[nodes.b]"));
+    // Owner only, and only a paired node.
+    assert_eq!(
+        nodes::set_max_jobs(&p.a, "b", &json!(4), "nobody")
+            .unwrap_err()
+            .0,
+        403
+    );
+    assert_eq!(
+        nodes::set_max_jobs(&p.a, "zzz", &json!(4), &owner)
+            .unwrap_err()
+            .0,
+        404
+    );
+
+    // A node with no section gets one; the comments and other keys stay; a backup is left.
+    poll(&p);
+    let r = nodes::set_max_jobs(&p.a, "b", &json!(10), &owner).unwrap();
+    assert_eq!(
+        (r["max_jobs"].as_u64(), r["was"].as_u64()),
+        (Some(10), Some(3))
+    );
+    assert!(r["held_lower_by_another"].is_null(), "{r}");
+    assert!(r["note"]
+        .as_str()
+        .unwrap()
+        .contains("takes up to 10 from its next poll"));
+    let text = std::fs::read_to_string(&toml).unwrap();
+    assert!(
+        text.contains("# mine") && text.contains("# three") && text.contains("enabled = true"),
+        "{text}"
+    );
+    assert_eq!(
+        mason_daemon::config::load_nodes(&p.sa.config_dir)
+            .unwrap()
+            .per_node["b"]
+            .max_jobs,
+        Some(10)
+    );
+    let baks = std::fs::read_dir(&p.sa.config_dir)
+        .unwrap()
+        .filter(|e| {
+            let n = e
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .to_string();
+            n.starts_with("daemon.toml.") && n.ends_with(".bak")
+        })
+        .count();
+    assert_eq!(baks, 1);
+
+    // The next settings sent to the node carry it.
+    poll(&p);
+    assert_eq!(p.b.node.effective_settings().max_jobs, 10);
+    assert_eq!(listed(&p, "b")["jobs"]["max"], 10);
+
+    // Another coordinator holds it lower: the reply says so. (Its settings are the node's own
+    // record of what it last sent.)
+    nodes::set_max_jobs(&p.a, "b", &json!(6), &owner).unwrap();
+    poll(&p);
+    p.b.node
+        .add_coordinator("other-fp", "other", 1, None)
+        .unwrap();
+    p.b.node.remember(
+        "other-fp",
+        mason_daemon::config::NodeSettings {
+            max_jobs: 2,
+            ..Default::default()
+        },
+    );
+    poll(&p);
+    let r = nodes::set_max_jobs(&p.a, "b", &json!(12), &owner).unwrap();
+    assert_eq!(r["held_lower_by_another"], 2, "{r}");
+    assert_eq!(r["effective"], 2);
+    assert!(r["note"].as_str().unwrap().contains("another coordinator"));
+}
+
+#[test]
 fn use_on_and_off_edits_daemon_toml_live_and_keeps_the_rest() {
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = s.start();
