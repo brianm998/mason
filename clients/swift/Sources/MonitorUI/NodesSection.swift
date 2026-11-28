@@ -54,6 +54,23 @@ struct NodesSection: View {
                         if !n.load.isEmpty {
                             Text(n.load).font(theme.small()).foregroundStyle(theme.muted)
                         }
+                        if n.canSetJobs {
+                            Stepper(
+                                "Takes up to \(n.maxJobs) jobs at once",
+                                onIncrement: { model.stepNodeMaxJobs(n.name, by: 1) },
+                                onDecrement: { model.stepNodeMaxJobs(n.name, by: -1) }
+                            )
+                            .font(theme.small())
+                            .accessibilityIdentifier("nodes:\(n.id):max-jobs")
+                        }
+                        if let w = n.lowerThanRunning {
+                            Text(w).font(theme.small()).foregroundStyle(theme.muted)
+                                .accessibilityIdentifier("nodes:\(n.id):lower-note")
+                        }
+                        if let saved = model.nodeNotices[n.name] {
+                            Text(saved).font(theme.small()).foregroundStyle(theme.muted)
+                                .accessibilityIdentifier("nodes:\(n.id):saved")
+                        }
                     }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("nodes:\(n.id)")

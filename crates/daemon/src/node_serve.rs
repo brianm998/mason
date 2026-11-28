@@ -215,7 +215,7 @@ impl NodeState {
         Ok(true)
     }
 
-    fn remember(&self, fingerprint: &str, s: NodeSettings) {
+    pub fn remember(&self, fingerprint: &str, s: NodeSettings) {
         self.settings
             .lock()
             .unwrap_or_else(|e| e.into_inner())

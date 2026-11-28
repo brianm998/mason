@@ -77,6 +77,8 @@ public final class MonitorModel {
     /// Running work on other Macs: this Mac's own switch (a node), and the nodes (a coordinator).
     public var nodeSelf: NodeSelf?
     public var nodes: NodesSnapshot?
+    /// What the daemon said to the last change of each node's job limit, by node name.
+    public var nodeNotices: [String: String] = [:]
     /// The Devices section (s433): LAN state, paired devices, the code on show, and what the last action said.
     public var lanStatus: LanStatus?
     public var devices: DeviceList?
@@ -1462,6 +1464,7 @@ public final class MonitorModel {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error
             if r.ok { raw("GET", "/review", id: "review") }
         }
+        if r.id.hasPrefix("node-max-jobs:") { nodeJobsAnswered(r) }
         if r.id == "node-self", r.ok { nodeSelf = NodeSelf(json: r.json) }
         if r.id == "nodes", r.ok { nodes = NodesSnapshot(json: r.json) }
         if r.id == "node-accept" || r.id == "nodes-use" || r.id == "node-update" {
