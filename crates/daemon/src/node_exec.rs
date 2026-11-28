@@ -73,7 +73,13 @@ pub fn result_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.noderesult"))
 }
 
+/// Only a develop check's result is kept: its `<id>.check` record says which tree and command
+/// the id stands for, so a kept result is only ever reused for those. A test step or landing run
+/// reuses ids for runs that must happen again.
 fn save_result(dir: &Path, id: &str, nid: &str, f: &Finished) {
+    if crate::hostedcheck::check_owner(id).is_none() {
+        return;
+    }
     let v = json!({
         "nid": nid, "code": f.code, "signal": f.signal, "timed_out": f.timed_out,
         "ran_ms": f.ran_ms, "phase": f.phase, "ran_on": f.ran_on,
@@ -123,10 +129,90 @@ impl Drop for Following {
     }
 }
 
+/// Has the job `id` been sent to a node, or its result been kept?
+pub fn is_sent(dir: &Path, id: &str) -> bool {
+    record_path(dir, id).exists() || result_path(dir, id).exists()
+}
+
+/// Is `job` the check `id` itself, or one of the jobs it was split into (`<id>-j<n>`, #1252)?
+fn job_of(job: &str, id: &str) -> bool {
+    job == id
+        || job
+            .strip_prefix(id)
+            .and_then(|r| r.strip_prefix("-j"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The check a job belongs to: the id without a split job's `-j<n>`.
+fn check_of(job: &str) -> &str {
+    match job.rsplit_once("-j") {
+        Some((head, _)) if job_of(job, head) => head,
+        _ => job,
+    }
+}
+
+/// The jobs of check `id` that have a file with extension `ext` in `dir`, in order.
+fn jobs_with(dir: &Path, id: &str, ext: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| {
+            let name = f.file_name().into_string().ok()?;
+            let job = name.strip_suffix(ext)?.strip_suffix('.')?;
+            job_of(job, id).then(|| job.to_string())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The node a replayed call attaches to before any placement is asked: the one a finished job's
+/// kept result names, or the one an in-flight record names while that node is still paired.
+pub fn recorded_node(d: &Arc<Daemon>, dir: &Path, id: &str) -> Option<String> {
+    in_flight_node(d, dir, id).or_else(|| {
+        jobs_with(dir, id, "noderesult")
+            .iter()
+            .find_map(|j| load_result(dir, j).map(|(nid, _)| nid))
+    })
+}
+
+/// The paired node that has a job of check `id` that is not collected yet.
+pub fn in_flight_node(d: &Arc<Daemon>, dir: &Path, id: &str) -> Option<String> {
+    jobs_with(dir, id, "node").iter().find_map(|j| {
+        let r = load(&record_path(dir, j))?;
+        d.nodes.client_for(d, &r.nid).map(|_| r.nid)
+    })
+}
+
+/// Forget the kept results of check `id`: its number is being used for a new run.
+pub fn clear_results(dir: &Path, id: &str) {
+    for job in jobs_with(dir, id, "noderesult") {
+        let _ = std::fs::remove_file(result_path(dir, &job));
+        if job != id {
+            let _ = std::fs::remove_file(dir.join(format!("{job}.log")));
+        }
+    }
+}
+
+/// Cancel whatever jobs of check `id` are still recorded and forget their records: the check went
+/// elsewhere, or a newer one replaced it, and nobody will collect them.
+pub fn drop_jobs(d: &Arc<Daemon>, dir: &Path, id: &str) {
+    for job in jobs_with(dir, id, "node") {
+        let path = record_path(dir, &job);
+        if let Some((_, client, _)) = load(&path).and_then(|r| d.nodes.client_for(d, &r.nid)) {
+            let _ = block_on(client.request("DELETE", &format!("/node/jobs/{job}"), None));
+            let _ = block_on(client.request("POST", &format!("/node/jobs/{job}/ack"), None));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// After a restart: ask the node after every develop check's job that no call is following, so
-/// its lease is renewed while the replayed call is still on earlier checks. A job whose task run
-/// is over (nobody can collect it) is cancelled on the node and its record removed. Called often
-/// (well inside the lease); one pass at a time, off the caller's thread.
+/// its lease is renewed while the replayed call is still on earlier checks. A job nobody can
+/// collect (its task's run is over, or its check was superseded or answered) is cancelled on the
+/// node and its record removed. Called from the daemon's start on, well inside the lease; one
+/// pass at a time, off the caller's thread.
 pub fn keep_alive(d: &Arc<Daemon>) {
     static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -134,18 +220,24 @@ pub fn keep_alive(d: &Arc<Daemon>) {
     }
     let d = d.clone();
     std::thread::spawn(move || {
-        keep_alive_pass(&d);
+        if let Ok(w) = d.world() {
+            keep_alive_pass(&d, &|task, run| {
+                let task = mason_core::TaskId(task);
+                w.tasks.contains_key(&task) && w.open_run(task) != Some(mason_core::StepRunId(run))
+            });
+        }
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
-fn keep_alive_pass(d: &Arc<Daemon>) {
-    let Ok(w) = d.world() else { return };
+/// One pass of [`keep_alive`]; `over` says whether a task's run is over.
+pub fn keep_alive_pass(d: &Arc<Daemon>, over: &dyn Fn(u64, u64) -> bool) {
     let Ok(tasks) = std::fs::read_dir(d.cfg.data_dir.join("t")) else {
         return;
     };
     for t in tasks.flatten() {
-        let Ok(files) = std::fs::read_dir(t.path()) else {
+        let dir = t.path();
+        let Ok(files) = std::fs::read_dir(&dir) else {
             continue;
         };
         for f in files.flatten() {
@@ -172,28 +264,20 @@ fn keep_alive_pass(d: &Arc<Daemon>) {
             let Some((_, client, _)) = d.nodes.client_for(d, &rec.nid) else {
                 continue;
             };
-            let over = w.open_run(mason_core::TaskId(task)) != Some(mason_core::StepRunId(run));
-            if over {
+            let check = dir.join(format!("{}.check", check_of(&id)));
+            let ended = mason_step_host::registry::read_kv(&check)
+                .is_ok_and(|kv| kv.get("delivered").map(String::as_str) == Some("1"));
+            if ended || over(task, run) {
                 let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
                 let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
                 let _ = std::fs::remove_file(&path);
-                tracing::info!(run = %id, "cancelled a node job whose run is over: nobody can collect it");
+                tracing::info!(run = %id, "cancelled a node job nobody can collect");
             } else {
                 // The answer is not used: asking is what renews the lease.
                 let _ = block_on(client.request("GET", &format!("/node/jobs/{id}"), None));
             }
         }
     }
-}
-
-/// The node a replayed call attaches to before any placement is asked: the one a finished run's
-/// result names, or the one an in-flight record names while that node is still paired.
-pub fn recorded_node(d: &Arc<Daemon>, dir: &Path, id: &str) -> Option<String> {
-    if let Some((nid, _)) = load_result(dir, id) {
-        return Some(nid);
-    }
-    let r = load(&record_path(dir, id))?;
-    d.nodes.client_for(d, &r.nid).map(|_| r.nid)
 }
 
 /// The text a finished run carries: "ran on node studio (arm64), 3 min".
@@ -704,7 +788,7 @@ pub fn execute(
         }
         // A job already sent is attached to whatever room the nodes say they have: it is the
         // one taking it up.
-        let sent = load(&record_path(dir, &spec.id)).is_some();
+        let sent = is_sent(dir, &spec.id);
         if sent || (since.elapsed() >= rest && has_room(d, spec)) {
             match attempt(d, chosen.take(), spec, cwd, base_ref, dir, stop, live) {
                 Err(Fail::Environmental(why)) if is_base_failure(&why) => {
@@ -764,7 +848,26 @@ fn attempt(
     stop: &dyn Fn() -> Option<StopWhy>,
     live: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Outcome, Fail> {
+    attempt_noting(d, want, spec, cwd, base_ref, dir, stop, live, &|| {})
+}
+
+/// [`attempt`], telling `on_start` once a node has the job (or already had it): a run split into
+/// jobs (#1252) waits for room only while one of its own jobs is out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attempt_noting(
+    d: &Arc<Daemon>,
+    want: Option<&str>,
+    spec: &RunSpec,
+    cwd: &Path,
+    base_ref: &str,
+    dir: &Path,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    live: &mut dyn FnMut(u64, &[u8]),
+    on_start: &dyn Fn(),
+) -> Result<Outcome, Fail> {
+    // A finished run whose result nobody has been given yet (#1244): taken, nothing is sent.
     if let Some((_, f)) = load_result(dir, &spec.id) {
+        on_start();
         return Ok(Outcome::Done(f));
     }
     let rec = match load(&record_path(dir, &spec.id)) {
@@ -776,6 +879,7 @@ fn attempt(
         }
         None => start(d, want, spec, cwd, base_ref, dir)?,
     };
+    on_start();
     follow(d, &rec, spec, cwd, base_ref, dir, stop, live)
 }
 

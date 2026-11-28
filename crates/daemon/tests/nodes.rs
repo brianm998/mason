@@ -1224,49 +1224,247 @@ fn a_restarted_coordinator_picks_up_the_job_its_record_names() {
     assert_eq!(job_dirs_on_b(&p), 0);
 }
 
-/// A finished node run keeps its result on disk, so a replay of the same call after a takeover
-/// takes it and starts nothing; an in-flight record names the node before any placement (#1244).
-#[test]
-fn a_finished_node_run_is_taken_again_not_run_again() {
-    let p = working_pair(2);
-    let s = spec("run-replayed", None, "echo once");
+// ---- a takeover (#1244) ----------------------------------------------------------------------
+//
+// Every decision of a replayed `run_check` call comes from the files a coordinator leaves behind,
+// so these tests leave those files as a coordinator that died would (a finished check whose answer
+// was never given, a job sent and not collected) and then make the replayed call. A check id used
+// there has no thread following it in this process, as after a restart.
+
+/// The `<id>.check` record of a run of `spec` that nobody has been given.
+fn undelivered_record(spec: &mason_daemon::hostedcheck::CheckSpec, id: &str) {
+    std::fs::create_dir_all(&spec.log_dir).unwrap();
+    let key = mason_daemon::hostedcheck::key_of(&spec.tree, &spec.cmd);
+    mason_step_host::registry::write_kv(
+        &spec.log_dir.join(format!("{id}.check")),
+        &[("key", key), ("delivered", "0".to_string())],
+    )
+    .unwrap();
+}
+
+/// Send `check`'s run `id` to the node and leave it there, uncollected.
+fn left_on_the_node(p: &Pair, check: &mason_daemon::hostedcheck::CheckSpec, id: &str) {
+    undelivered_record(check, id);
+    let mut s = spec(id, None, &check.cmd);
+    s.env = check.env.clone();
     let base = remote::base_ref_of(&p.a, "scratch").unwrap();
-    let log = p.sa.root.path().join("logs");
-    // A job sent and not yet finished: its record names the node.
-    mason_daemon::node_exec::start(&p.a, None, &s, &p.sa.repo, &base, &log).unwrap();
-    let nid = mason_daemon::node_exec::recorded_node(&p.a, &log, "run-replayed");
-    assert!(nid.is_some());
-    let first = done(mason_daemon::node_exec::execute(
-        &p.a,
-        None,
-        &s,
-        &p.sa.repo,
-        &base,
-        &log,
-        &|| None,
-        &mut |_, _| {},
-    ));
-    assert_eq!(first.output, "once\n");
-    assert!(mason_daemon::node_exec::result_path(&log, "run-replayed").exists());
-    assert_eq!(job_dirs_on_b(&p), 0);
-    // The replay: the node has forgotten the job, yet nothing is sent and the result is the same.
-    assert_eq!(
-        mason_daemon::node_exec::recorded_node(&p.a, &log, "run-replayed"),
-        nid
+    mason_daemon::node_exec::start(&p.a, None, &s, &p.sa.repo, &base, &check.log_dir).unwrap();
+}
+
+fn node_job(p: &Pair, id: &str) -> Arc<mason_daemon::node_run::Handle> {
+    p.b.node
+        .jobs
+        .handle(&coord_of_a(p), id)
+        .expect("the node has the job")
+}
+
+/// A pair whose one node has one job slot, with the project also set up for GitHub, so that a
+/// check wrongly placed again would be bound there.
+fn takeover_pair() -> Pair {
+    let p = working_pair(1);
+    p.sa.write_project("scratch", "true", SPILL_REMOTE_RUNS);
+    p.a.reload_registration("scratch").unwrap();
+    mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
+    poll(&p);
+    p
+}
+
+fn pushed_refs(p: &Pair) -> String {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&p.sa.origin)
+        .args(["for-each-ref", "refs/heads/mason/run"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// The replay of a call of two checks: the first (finished, unanswered) starts nothing, and the
+/// second is attached to the job it has on a node whose slots that very job fills. The job's lease
+/// is renewed before the replay reaches it.
+fn replay_with_the_second_check_on_a_full_node(
+    p: &Pair,
+    first: &mason_daemon::hostedcheck::CheckSpec,
+    first_id: &str,
+) {
+    use mason_daemon::hostedcheck::{self, hold_results};
+    use mason_daemon::jobs::{want_of, Want};
+    use mason_daemon::remote::Grant;
+    let logs = first.log_dir.clone();
+    let flag = p.sa.root.path().join("go");
+    let cmd = flag_script(p, "wait.sh", &flag);
+    let second = check_spec(p, "t1r1-check-b", &cmd, &logs);
+    let id = "t1r1-check-b0";
+    left_on_the_node(p, &second, id);
+    poll(p);
+    assert!(
+        hostedcheck::node_units(&p.a, &second).is_none(),
+        "the node says it is full"
     );
-    let again = done(mason_daemon::node_exec::execute(
-        &p.a,
-        None,
-        &s,
-        &p.sa.repo,
-        &base,
-        &log,
-        &|| None,
-        &mut |_, _| {},
-    ));
-    assert_eq!((again.code, again.output.as_str()), (0, "once\n"));
-    assert_eq!(job_dirs_on_b(&p), 0);
+    for s in [first, &second] {
+        assert!(matches!(want_of(&p.a, s), Want::Nothing), "{}", s.id_prefix);
+    }
+    assert!(hostedcheck::goes_remote(&p.a, &second));
+    // Nobody has asked after the job for a long time; the restarted coordinator does.
+    let job = node_job(p, id);
+    job.job.lock().unwrap().last_poll_ms = 0;
+    mason_daemon::node_exec::keep_alive_pass(&p.a, &|_, _| false);
+    assert!(job.job.lock().unwrap().last_poll_ms > 0);
+    p.b.node.jobs.tick(mason_daemon::daemon::now_ms());
+    assert_eq!(p.b.node.jobs.running(), 1, "the job is not cancelled");
+
+    let _hold = hold_results(1, 1);
+    let r1 = hostedcheck::run(&p.a, first, &Grant::attached()).unwrap();
+    assert_eq!(r1.id, first_id);
+    assert!(r1.passed && r1.full.contains("first-done"), "{}", r1.output);
+    assert_eq!(p.b.node.jobs.list().len(), 1, "only the second check's job");
+    let r2 = std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            let _hold = hold_results(1, 1);
+            hostedcheck::run(&p.a, &second, &Grant::attached())
+        });
+        support::wait_for("the replay to follow the job", 60, || {
+            mason_daemon::remote_runs::view(&p.a, &|_| None, "")
+                .runs
+                .iter()
+                .any(|r| r.id == id && r.state == "running")
+        });
+        std::fs::write(&flag, "go").unwrap();
+        h.join().unwrap()
+    })
+    .unwrap();
+    assert_eq!(r2.id, id);
+    assert!(r2.passed && r2.full == "finished\n", "{}", r2.full);
+    assert!(r2.output.contains("ran on node b"), "{}", r2.output);
     assert_eq!(p.b.node.jobs.list().len(), 0);
+    assert_eq!(job_dirs_on_b(p), 0);
+    assert_eq!(pushed_refs(p), "", "nothing was pushed to GitHub");
+    assert!(!logs.join(format!("{id}.remote")).exists());
+}
+
+#[test]
+fn a_replay_takes_a_check_finished_on_a_node_and_attaches_to_the_one_still_there() {
+    use mason_daemon::hostedcheck::{self, hold_results};
+    use mason_daemon::remote::Grant;
+    let p = takeover_pair();
+    let logs = p.a.cfg.task_dir(1);
+    let mark = p.sa.root.path().join("mark");
+    let cmd = format!("echo x >> {}; echo first-done", mark.display());
+    let first = check_spec(&p, "t1r1-check-a", &cmd, &logs);
+    // The first coordinator finished it; the agent never got the answer.
+    let id = {
+        let _hold = hold_results(1, 1);
+        let r = hostedcheck::run(&p.a, &first, &Grant::attached()).unwrap();
+        assert!(r.output.contains("ran on node b"), "{}", r.output);
+        r.id
+    };
+    replay_with_the_second_check_on_a_full_node(&p, &first, &id);
+    assert_eq!(marks(&mark), ["x"], "the first check ran once");
+}
+
+#[test]
+fn a_replay_takes_a_check_finished_on_github_and_attaches_to_the_one_on_a_node() {
+    let p = takeover_pair();
+    let logs = p.a.cfg.task_dir(1);
+    let first = check_spec(&p, "t1r1-check-a", "echo must-not-run; exit 1", &logs);
+    // The record a collected GitHub run leaves, and its log.
+    undelivered_record(&first, "t1r1-check-a0");
+    mason_step_host::registry::write_kv(
+        &logs.join("t1r1-check-a0.remote"),
+        &[
+            ("ref", "mason/run/scratch/t1r1-check-a0".to_string()),
+            ("sha", "0".repeat(40)),
+            ("tree_key", first.tree.clone()),
+            ("collected", "1".to_string()),
+            ("ref_deleted", "1".to_string()),
+            ("code", "0".to_string()),
+        ],
+    )
+    .unwrap();
+    std::fs::write(logs.join("t1r1-check-a0.log"), "first-done\n").unwrap();
+    // The helper asserts that no `.remote` record exists for the second check only.
+    replay_with_the_second_check_on_a_full_node(&p, &first, "t1r1-check-a0");
+}
+
+/// A split run (#1252) that finished and was never answered is taken whole: no shard runs again.
+#[test]
+fn a_replay_takes_the_kept_results_of_a_split_run() {
+    use mason_daemon::hostedcheck::{self, hold_results};
+    use mason_daemon::remote::Grant;
+    let p = working_pair(2);
+    mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
+    let logs = p.a.cfg.task_dir(1);
+    let mark = p.sa.root.path().join("mark");
+    let env = vec![("MASON_TEST_MARK".to_string(), mark.display().to_string())];
+    let suite = sharded_suite(
+        3,
+        r#"echo "$MASON_SHARD" >> "$MASON_TEST_MARK"; echo "PASS s$MASON_SHARD""#,
+    );
+    let check = sharded_check(&p, &logs, "t1r1-check-s", &suite, env, "tree-s");
+    let call = || {
+        let _hold = hold_results(1, 1);
+        hostedcheck::run(&p.a, &check, &Grant::attached()).unwrap()
+    };
+    let first = call();
+    assert!(first.passed, "{}", first.full);
+    set_switch(&p, false);
+    poll(&p);
+    let again = call();
+    assert_eq!((again.id, again.full), (first.id, first.full));
+    assert!(again.passed);
+    assert_eq!(marks(&mark), ["1", "2", "3"]);
+}
+
+#[test]
+fn a_replay_whose_node_lost_the_job_sends_the_check_elsewhere() {
+    use mason_daemon::hostedcheck;
+    use mason_daemon::remote::Grant;
+    let p = working_pair(1);
+    mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
+    let logs = p.a.cfg.task_dir(1);
+    let cmd = "echo \"where=${MASON_NODE:+node}\"";
+    let check = check_spec(&p, "t1r1-check-c", cmd, &logs);
+    let id = "t1r1-check-c0";
+    left_on_the_node(&p, &check, id);
+    support::wait_for("the job to end", 60, || p.b.node.jobs.running() == 0);
+    assert!(
+        p.b.node.jobs.ack(&coord_of_a(&p), id),
+        "the node forgets it"
+    );
+    // The node takes no new work, so the check can only go elsewhere: here.
+    set_switch(&p, false);
+    poll(&p);
+    let r = hostedcheck::run(&p.a, &check, &Grant::attached()).unwrap();
+    assert!(r.passed && r.full.contains("where=\n"), "{}", r.full);
+    assert!(!mason_daemon::node_exec::record_path(&logs, id).exists());
+}
+
+/// A recorded job nobody can collect is cancelled on the node: its task's run is over, or its
+/// check was answered or superseded.
+#[test]
+fn a_node_job_nobody_can_collect_is_cancelled() {
+    let p = working_pair(2);
+    let logs = p.a.cfg.task_dir(1);
+    let flag = p.sa.root.path().join("never");
+    let cmd = flag_script(&p, "wait.sh", &flag);
+    let over = check_spec(&p, "t1r1-check-o", &cmd, &logs);
+    left_on_the_node(&p, &over, "t1r1-check-o0");
+    let ended = check_spec(&p, "t1r2-check-e", &cmd, &logs);
+    left_on_the_node(&p, &ended, "t1r2-check-e0");
+    mason_step_host::registry::write_kv(
+        &logs.join("t1r2-check-e0.check"),
+        &[("key", "k".to_string()), ("delivered", "1".to_string())],
+    )
+    .unwrap();
+    assert_eq!(p.b.node.jobs.running(), 2);
+    mason_daemon::node_exec::keep_alive_pass(&p.a, &|_, run| run == 1);
+    support::wait_for("both jobs to be cancelled", 60, || {
+        p.b.node.jobs.running() == 0
+    });
+    for id in ["t1r1-check-o0", "t1r2-check-e0"] {
+        assert!(!mason_daemon::node_exec::record_path(&logs, id).exists());
+    }
 }
 
 /// A node that restarts still has a finished job on disk, and gives the result from it.
@@ -3211,4 +3409,158 @@ fn a_node_job_whose_host_dies_leaves_no_grandchild_behind() {
     support::wait_for("the lost job's grandchild to be gone", 60, || {
         !mason_step_host::registry::pid_alive(pid)
     });
+}
+
+// ---- #1252: a sharded suite on a node, and passes kept between reruns ---------------------------
+
+/// A sharded `exit-scripts` suite whose shard command is `shard_cmd`.
+fn sharded_suite(shards: u32, shard_cmd: &str) -> Box<mason_testing::Suite> {
+    let mut s = mason_testing::Suite::new(
+        "exit-scripts",
+        "echo whole-suite-ran-on-one-job",
+        mason_testing::ParserKind::Tap,
+    );
+    s.shards = shards;
+    s.shard_command = Some(shard_cmd.to_string());
+    Box::new(s)
+}
+
+fn sharded_check(
+    p: &Pair,
+    logs: &Path,
+    id: &str,
+    suite: &mason_testing::Suite,
+    env: Vec<(String, String)>,
+    tree: &str,
+) -> mason_daemon::hostedcheck::CheckSpec {
+    mason_daemon::hostedcheck::CheckSpec {
+        id_prefix: id.into(),
+        log_dir: logs.to_path_buf(),
+        cmd: suite.command.clone(),
+        build: None,
+        cwd: p.sa.repo.clone(),
+        env,
+        limit: std::time::Duration::from_secs(120),
+        tree: tree.into(),
+        stop: None,
+        holds: Default::default(),
+        label: String::new(),
+        place: Some((None, Box::new(suite.clone()))),
+        global: true,
+    }
+}
+
+fn marks(path: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    v.sort();
+    v
+}
+
+/// Every shard runs once, with fewer free slots than shards too (the node has two job slots, so
+/// a check takes one at a time), and one red shard makes the check red.
+#[test]
+fn a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red() {
+    use mason_daemon::hostedcheck::run as run_check;
+    let p = working_pair(2);
+    mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let m = tempfile::tempdir().unwrap();
+    let mark = m.path().join("mark");
+    let env = vec![("MASON_TEST_MARK".to_string(), mark.display().to_string())];
+    let cmd =
+        r#"echo "$MASON_SHARD/$MASON_SHARDS" >> "$MASON_TEST_MARK"; echo "PASS s$MASON_SHARD""#;
+    let suite = sharded_suite(4, cmd);
+    let green = run_check(
+        &p.a,
+        &sharded_check(&p, logs.path(), "t1r1-green", &suite, env.clone(), "tree-g"),
+        &mason_daemon::remote::Grant::attached(),
+    )
+    .unwrap();
+    assert!(green.passed, "{}", green.full);
+    assert!(
+        green.output.contains("split 4 ways, 1 at a time"),
+        "{}",
+        green.output
+    );
+    for i in 1..=4 {
+        assert!(
+            green.full.contains(&format!("PASS s{i}\n")),
+            "{}",
+            green.full
+        );
+    }
+    assert!(!green.full.contains("whole-suite-ran"), "{}", green.full);
+    assert_eq!(marks(&mark), ["1/4", "2/4", "3/4", "4/4"]);
+
+    let red_cmd =
+        r#"echo "PASS s$MASON_SHARD"; if [ "$MASON_SHARD" = 3 ]; then echo "FAIL s3"; exit 1; fi"#;
+    let suite = sharded_suite(4, red_cmd);
+    let red = run_check(
+        &p.a,
+        &sharded_check(&p, logs.path(), "t1r1-red", &suite, env, "tree-r"),
+        &mason_daemon::remote::Grant::attached(),
+    )
+    .unwrap();
+    assert!(!red.passed, "{}", red.full);
+    assert!(red.full.contains("FAIL s3"), "{}", red.full);
+}
+
+/// A rerun of an agent's check on the same tree skips what the first one passed; a check without
+/// `MASON_EXIT_CACHE` (a test step, a landing run) keeps and sends nothing.
+#[test]
+fn a_rerun_off_this_mac_skips_the_passes_the_coordinator_kept() {
+    use mason_daemon::hostedcheck::run as run_check;
+    let p = working_pair(4);
+    mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let m = tempfile::tempdir().unwrap();
+    let mark = m.path().join("mark");
+    // A fake runner with the protocol of scripts/run-changed-exit-scripts.sh: a script (here a
+    // shard's one) whose key is in MASON_EXIT_PASSES is `(cached)`; else it runs and reports its key.
+    let cmd = r#"k=$(printf '%s%s' "$MASON_EXIT_TREE_KEY" "$MASON_SHARD" | shasum -a 256 | cut -d' ' -f1); case " $MASON_EXIT_PASSES " in *" $k "*) echo "PASS s$MASON_SHARD (cached)";; *) echo "$MASON_SHARD" >> "$MASON_TEST_MARK"; echo "PASS s$MASON_SHARD"; echo "MASON-EXIT-KEY $k";; esac"#;
+    let suite = sharded_suite(2, cmd);
+    let env = |cache_on: bool| {
+        let mut e = vec![
+            ("MASON_TEST_MARK".to_string(), mark.display().to_string()),
+            (
+                "MASON_TASK_CACHE".to_string(),
+                cache.path().display().to_string(),
+            ),
+        ];
+        if cache_on {
+            e.push(("MASON_EXIT_CACHE".to_string(), "1".to_string()));
+        }
+        e
+    };
+    let go = |id: &str, on: bool, tree: &str| {
+        run_check(
+            &p.a,
+            &sharded_check(&p, logs.path(), id, &suite, env(on), tree),
+            &mason_daemon::remote::Grant::attached(),
+        )
+        .unwrap()
+    };
+    let first = go("t2r1-a", true, "tree-1");
+    assert!(
+        first.passed && !first.full.contains("MASON-EXIT-KEY"),
+        "{}",
+        first.full
+    );
+    assert_eq!(marks(&mark), ["1", "2"], "{}", first.full);
+    // The same tree: nothing runs again.
+    let second = go("t2r1-b", true, "tree-1");
+    assert!(second.passed, "{}", second.full);
+    assert!(second.full.contains("PASS s1 (cached)") && second.full.contains("PASS s2 (cached)"));
+    assert_eq!(marks(&mark), ["1", "2"]);
+    // Another tree, or a run that counts only what it ran itself: everything runs.
+    go("t2r1-c", true, "tree-2");
+    assert_eq!(marks(&mark), ["1", "1", "2", "2"]);
+    let step = go("t2r1-d", false, "tree-1");
+    assert!(!step.full.contains("(cached)"), "{}", step.full);
+    assert_eq!(marks(&mark), ["1", "1", "1", "2", "2", "2"]);
 }

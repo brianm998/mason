@@ -421,23 +421,39 @@ fn mark_delivered(spec: &CheckSpec, id: &str, key: &str) {
 /// flight (in this process, or found again after a restart) or one that
 /// finished while the daemon was away? Such a call attaches or collects, and
 /// starts nothing, so it has nothing to queue for.
-pub fn pending(d: &Daemon, spec: &CheckSpec) -> bool {
+pub fn pending(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
+    undelivered(spec).any(|id| {
+        inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&d.cfg.hosts_dir().join(&id))
+            || matches!(
+                mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(&id)),
+                Ok(s) if s.state != mason_step_host::registry::HostState::Lost
+            )
+            || recorded_off_mac(d, spec, &id)
+    })
+}
+
+/// The ids of the runs of `spec` (same tree and command) whose result nobody has been given.
+fn undelivered(spec: &CheckSpec) -> impl Iterator<Item = String> + '_ {
     let key = run_key(spec);
     (0u32..)
         .map(|n| format!("{}{n}", spec.id_prefix))
         .map_while(|id| read_kv(&record_path(spec, &id)).ok().map(|kv| (id, kv)))
-        .any(|(id, kv)| {
-            kv.get("key") == Some(&key)
-                && kv.get("delivered").map(String::as_str) != Some("1")
-                && (inflight()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&d.cfg.hosts_dir().join(&id))
-                    || matches!(
-                        mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(&id)),
-                        Ok(s) if s.state != mason_step_host::registry::HostState::Lost
-                    ))
+        .filter(move |(_, kv)| {
+            kv.get("key") == Some(&key) && kv.get("delivered").map(String::as_str) != Some("1")
         })
+        .map(|(id, _)| id)
+}
+
+/// Does the develop check `id` of `spec` have a run off this Mac to attach to or take (#1244):
+/// a job on a paired node, a node's kept result, or a collected GitHub run of this tree? Such a
+/// call queues for nothing: a node's slots may all be taken by this very job.
+fn recorded_off_mac(d: &Arc<Daemon>, spec: &CheckSpec, id: &str) -> bool {
+    check_owner(id).is_some()
+        && (crate::node_exec::recorded_node(d, &spec.log_dir, id).is_some()
+            || crate::remote::collected(&spec.log_dir, id, &spec.tree).is_some())
 }
 
 /// Run `spec` (or attach to, or take the result of, the run that already is it).
@@ -470,9 +486,10 @@ pub fn run_with(
             match read_kv(&rec) {
                 Err(_) => {
                     // A free number: this run is new.
-                    for ext in ["log", "exit", "remote", "noderesult"] {
+                    for ext in ["log", "exit", "remote"] {
                         let _ = std::fs::remove_file(spec.log_dir.join(format!("{id}.{ext}")));
                     }
+                    crate::node_exec::clear_results(&spec.log_dir, &id);
                     let _ = write_kv(&rec, &[("key", key.clone()), ("delivered", "0".into())]);
                     let slot = Arc::new(Slot::default());
                     map.insert(mapkey, slot.clone());
@@ -502,6 +519,7 @@ pub fn run_with(
         if running(d, &old) && stop_host(d, &old) {
             tracing::info!(host = %old, now = %id, "stopped a check on an older tree that nobody will collect");
         }
+        crate::node_exec::drop_jobs(d, &spec.log_dir, &old);
         let _ = write_kv(
             &record_path(spec, &old),
             &[
@@ -782,7 +800,9 @@ pub fn node_hop(d: &Arc<Daemon>, spec: &CheckSpec) -> Option<NodeHop> {
 /// Does `spec` leave this machine, for GitHub or a node? Then it needs no local `compile` or
 /// `test-suite` slot and no CPU or heat gate: it uses nothing on this Mac (#759).
 pub fn goes_remote(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
-    runs_on_github(d, spec).is_some() || node_for(d, spec).is_some()
+    runs_on_github(d, spec).is_some()
+        || node_for(d, spec).is_some()
+        || undelivered(spec).any(|id| recorded_off_mac(d, spec, &id))
 }
 
 /// The check on GitHub Actions, when the one function that decides where runs go says so
@@ -853,10 +873,12 @@ fn remote_check(
         &spec.holds,
         false,
     )?;
-    let rs = rm::with_site_env(
+    let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, id, spec, &runs_on), build),
         &site,
     );
+    // The passes the coordinator kept of this tree go with the job (#1252).
+    let kept = with_kept_passes(spec, &mut rs);
     // The suite's own command (whole, or narrowed with a shard command of its own, #873) goes
     // out as one job per shard.
     let rs = match place.map(|(_, s)| s) {
@@ -947,15 +969,25 @@ fn remote_check(
             }),
             Ok((Some(rm::Outcome::Done(f)), notes)) => {
                 let retried: String = notes.iter().map(|n| format!("({n})\n")).collect();
+                let full = crate::node_split::keep_passes(&spec.env, &kept, &f.output);
+                let said = crate::node_split::out_of_time_note(
+                    &full,
+                    f.ran_ms.map_or(0, |ms| ms / 1000),
+                    rs.runners(),
+                    rs.shards_wanted.max(rs.runners()),
+                    !kept.is_empty(),
+                )
+                .map(|n| format!("({n})\n"))
+                .unwrap_or_default();
                 Ok(CheckOutcome {
                     passed: f.code == 0 && f.signal == 0 && !f.timed_out,
                     timed_out: f.timed_out,
                     output: format!(
-                        "{retried}({})\n{}",
+                        "{retried}({})\n{said}{}",
                         f.ran_on,
-                        crate::jobs::tail(&f.output, 40)
+                        crate::jobs::tail(&full, 40)
                     ),
-                    full: f.output.clone(),
+                    full,
                     id: id.to_string(),
                     stopped: None,
                     phase: f.phase.clone(),
@@ -969,6 +1001,22 @@ fn remote_check(
             }),
         },
     )
+}
+
+/// The result of a GitHub run that was collected before a restart.
+fn collected_outcome(spec: &CheckSpec, id: &str, f: crate::remote::Finished) -> CheckOutcome {
+    let suite = spec.place.as_ref().map_or("", |(_, s)| s.name.as_str());
+    let kept = crate::node_split::kept_env(&spec.env, suite, &spec.tree);
+    let full = crate::node_split::keep_passes(&spec.env, &kept, &f.output);
+    CheckOutcome {
+        passed: f.code == 0 && f.signal == 0 && !f.timed_out,
+        timed_out: f.timed_out,
+        output: format!("({})\n{}", f.ran_on, crate::jobs::tail(&full, 40)),
+        full,
+        id: id.to_string(),
+        stopped: None,
+        phase: f.phase,
+    }
 }
 
 /// What takes a check's output as it arrives.
@@ -990,7 +1038,8 @@ fn node_check(
     let nid = match spill {
         Some(n) => n,
         // A job already sent (or finished) for this id is attached to whatever room the node
-        // reports now: a fresh placement could name no node while the job's own slot is taken.
+        // reports now: a fresh placement could name no node while the job's own slot is taken
+        // (#1244).
         None => match crate::node_exec::recorded_node(d, &spec.log_dir, id) {
             Some(n) => n,
             None => node_for(d, spec)?.0,
@@ -1002,7 +1051,12 @@ fn node_check(
     // The suite's build is the first part of what runs there, as a separate process.
     let build = build_choice(place.map(|(_, s)| s), &spec.cmd);
     let build = spec.build.as_deref().or(build);
-    let rs = rm::with_build(check_run_spec(&project, id, spec, "node"), build);
+    let mut rs = rm::with_build(check_run_spec(&project, id, spec, "node"), build);
+    // The passes the coordinator kept of this tree go with the job (#1252).
+    let kept = with_kept_passes(spec, &mut rs);
+    // A suite with shards is one job per shard on the node, as it is one runner per shard on
+    // GitHub (#1252).
+    let split = node_split_plan(d, spec, &project, &rs, &nid);
     let note: Mutex<Option<String>> = Mutex::new(None);
     let stop = || {
         let asked = cancel_requests()
@@ -1027,8 +1081,20 @@ fn node_check(
     if grant.give_runners() {
         tracing::info!(check = %id, node = %nid, "the check runs on a node: its GitHub runner units go back");
     }
-    Some(
-        match crate::node_exec::execute(
+    let ways = split.as_ref().map_or(1, |(jobs, _)| jobs.len() as u32);
+    let outcome = match &split {
+        Some((jobs, width)) => crate::node_split::execute_split(
+            d,
+            &nid,
+            jobs,
+            *width,
+            &spec.cwd,
+            &base_ref,
+            &spec.log_dir,
+            &stop,
+            &mut |_, b| feed(b),
+        ),
+        None => crate::node_exec::execute(
             d,
             Some(&nid),
             &rs,
@@ -1037,44 +1103,108 @@ fn node_check(
             &spec.log_dir,
             &stop,
             &mut |_, b| feed(b),
-        ) {
-            Err(rm::Fail::Environmental(why)) => {
-                tracing::warn!(check = %id, "{why}; running it here instead");
-                // The result of wherever it runs next says why it left the node (#1197).
-                if crate::node_exec::is_base_failure(&why) {
-                    *node_failed = Some(why);
-                }
-                return None;
+        ),
+    };
+    Some(match outcome {
+        Err(rm::Fail::Environmental(why)) => {
+            // Jobs of it still out are cancelled: the check is run somewhere else.
+            crate::node_exec::drop_jobs(d, &spec.log_dir, id);
+            tracing::warn!(check = %id, "{why}; running it here instead");
+            // The result of wherever it runs next says why it left the node (#1197).
+            if crate::node_exec::is_base_failure(&why) {
+                *node_failed = Some(why);
             }
-            // A node without the job's base (#1197) is said as an outage: no verdict.
-            Err(rm::Fail::Error(e)) => Err(match rm::environmental(&e) {
-                Some(why) => format!("{OUTAGE_PREFIX}{why}"),
-                None => e,
-            }),
-            // A wait for a node ends with the daemon: that is no verdict on the check.
-            Ok(rm::Outcome::Stopped(rm::StopWhy::Gone)) if d.is_shutting_down() => {
-                Err("the daemon is stopping; run the check again".into())
-            }
-            Ok(rm::Outcome::Stopped(_)) => Ok(CheckOutcome {
-                passed: false,
-                timed_out: false,
-                output: String::new(),
-                full: String::new(),
-                id: id.to_string(),
-                stopped: note.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                phase: None,
-            }),
-            Ok(rm::Outcome::Done(f)) => Ok(CheckOutcome {
+            return None;
+        }
+        // A node without the job's base (#1197) is said as an outage: no verdict.
+        Err(rm::Fail::Error(e)) => Err(match rm::environmental(&e) {
+            Some(why) => format!("{OUTAGE_PREFIX}{why}"),
+            None => e,
+        }),
+        // A wait for a node ends with the daemon: that is no verdict on the check.
+        Ok(rm::Outcome::Stopped(rm::StopWhy::Gone)) if d.is_shutting_down() => {
+            Err("the daemon is stopping; run the check again".into())
+        }
+        Ok(rm::Outcome::Stopped(_)) => Ok(CheckOutcome {
+            passed: false,
+            timed_out: false,
+            output: String::new(),
+            full: String::new(),
+            id: id.to_string(),
+            stopped: note.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            phase: None,
+        }),
+        Ok(rm::Outcome::Done(f)) => {
+            let full = crate::node_split::keep_passes(&spec.env, &kept, &f.output);
+            let said = crate::node_split::out_of_time_note(
+                &full,
+                f.ran_ms.map_or(0, |ms| ms / 1000),
+                ways,
+                ways,
+                !kept.is_empty(),
+            )
+            .map(|n| format!("({n})\n"))
+            .unwrap_or_default();
+            Ok(CheckOutcome {
                 passed: f.code == 0 && f.signal == 0 && !f.timed_out,
                 timed_out: f.timed_out,
-                output: format!("({})\n{}", f.ran_on, crate::jobs::tail(&f.output, 40)),
-                full: f.output.clone(),
+                output: format!("({})\n{said}{}", f.ran_on, crate::jobs::tail(&full, 40)),
+                full,
                 id: id.to_string(),
                 stopped: None,
                 phase: f.phase.clone(),
-            }),
-        },
-    )
+            })
+        }
+    })
+}
+
+/// Put the passes kept of this check's tree into `rs`'s environment, when it is an agent's
+/// `exit-scripts` check (#1252). Returns what was added (empty: nothing is kept for this run).
+fn with_kept_passes(spec: &CheckSpec, rs: &mut crate::remote::RunSpec) -> Vec<(String, String)> {
+    let kept = crate::node_split::kept_env(&spec.env, &rs.suite, &spec.tree);
+    rs.env.retain(|(k, _)| !kept.iter().any(|(n, _)| n == k));
+    rs.env.extend(kept.iter().cloned());
+    kept
+}
+
+/// The jobs a suite with shards is split into on node `nid`, and how many run at once: `None`
+/// when the check is not the suite's own sharded command.
+fn node_split_plan(
+    d: &Arc<Daemon>,
+    spec: &CheckSpec,
+    project: &str,
+    rs: &crate::remote::RunSpec,
+    nid: &str,
+) -> Option<(Vec<crate::remote::RunSpec>, usize)> {
+    let (_, ps) = spec.place.as_ref()?;
+    if ps.shards <= 1 || spec.cmd != ps.command {
+        return None;
+    }
+    let sc = ps
+        .dev_shard_command
+        .as_deref()
+        .filter(|c| !c.contains('{'))
+        .or(ps.shard_command.as_deref())?;
+    let cfg = d.nodes.cfg(&d.cfg.config_dir);
+    let (max, running) = d
+        .nodes
+        .usable(&cfg, &rs.suite, &rs.command)
+        .iter()
+        .find(|r| r.0.nid == nid)
+        .map_or((1, 0), |r| {
+            (
+                r.3["jobs"]["max"].as_u64().unwrap_or(1),
+                r.3["jobs"]["running"].as_u64().unwrap_or(0),
+            )
+        });
+    let jobs = crate::node_split::split(
+        rs,
+        ps.shards,
+        sc,
+        crate::suites::shard_lists(d, project, ps, ps.shards),
+        crate::suites::lists_partial(ps),
+    );
+    Some((jobs, crate::node_split::width(ps.shards, max, running)))
 }
 
 /// What an error from [`run`] starts with when GitHub, not the code, kept the check from running.
@@ -1143,7 +1273,18 @@ fn collect_placed(
     grant: &crate::remote::Grant,
     node_failed: &mut Option<String>,
 ) -> Shared {
+    // A GitHub run of this tree that was collected and never answered is the answer: nothing is
+    // placed, pushed or dispatched (#1244).
+    if let Some(f) =
+        check_owner(id).and_then(|_| crate::remote::collected(&spec.log_dir, id, &spec.tree))
+    {
+        return Ok(collected_outcome(spec, id, f));
+    }
     let bound_remote = goes_remote(d, spec);
+    // Attached to a node job without queueing: if the node gives it back, what the next place
+    // needs is asked for then.
+    let attached = crate::node_exec::in_flight_node(d, &spec.log_dir, id).is_some();
+    let mut own: Option<crate::remote::Grant> = None;
     // The check left the runner queue for a node's free unit while it waited: that unit is held,
     // so it runs there, whatever placement would say now that its own unit is counted as used.
     let step = crate::node_exec::poll_interval();
@@ -1154,7 +1295,23 @@ fn collect_placed(
             if let Some(r) = node_check(d, spec, id, progress, grant.node(), grant, node_failed) {
                 return r;
             }
-            if let Some(r) = remote_check(d, spec, id, progress, grant) {
+            if attached && own.is_none() && grant.units().is_empty() && grant.giver().is_none() {
+                if let (Some(units), Some(project)) =
+                    (pool_units(d, spec), crate::remote::project_of(d, &spec.cwd))
+                {
+                    let lease = crate::remote::fallback_lease_under(
+                        d,
+                        &project,
+                        check_owner(id).map(|(t, _)| mason_core::TaskId(t)),
+                        &units,
+                        &format!("{} (its node gave it back)", spec.label),
+                        grant,
+                        &|| spec.stop.as_ref().is_some_and(|f| f().is_some()),
+                    )?;
+                    own = lease.map(crate::remote::Grant::of);
+                }
+            }
+            if let Some(r) = remote_check(d, spec, id, progress, own.as_ref().unwrap_or(grant)) {
                 return r;
             }
             // GitHub gave the check back (it waited too long for a runner): a node with room takes it
