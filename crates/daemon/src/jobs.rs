@@ -2748,8 +2748,9 @@ impl TestChecks {
         if tracks {
             failing.sort();
             failing.dedup();
-            *self.last_red.lock().unwrap_or_else(|e| e.into_inner()) =
-                (failed && !failing.is_empty()).then(|| failing.clone());
+            let red = (failed && !failing.is_empty()).then(|| failing.clone());
+            save_last_red(&self.log_dir, self.task, self.run, red.as_deref());
+            *self.last_red.lock().unwrap_or_else(|e| e.into_inner()) = red;
         }
         if auto_narrowed {
             let n = red.as_ref().map_or(0, |r| r.len());
@@ -2800,6 +2801,45 @@ impl TestChecks {
             passed: !failed,
             summary: lines.join("\n"),
         }
+    }
+}
+
+/// Where the tests a run's last unscoped check failed are kept. A restart must not forget them:
+/// they decide the command of the next unscoped check, so a replayed call would otherwise run a
+/// different one and start its suites again (#1244).
+fn last_red_file(log_dir: &Path, task: u64, run: u64) -> PathBuf {
+    log_dir.join(format!("t{task}r{run}.lastred"))
+}
+
+fn save_last_red(log_dir: &Path, task: u64, run: u64, red: Option<&[String]>) {
+    let path = last_red_file(log_dir, task, run);
+    match red {
+        Some(names) => {
+            let _ = std::fs::write(path, serde_json::json!(names).to_string());
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn load_last_red(log_dir: &Path, task: u64, run: u64) -> Option<Vec<String>> {
+    serde_json::from_str(&std::fs::read_to_string(last_red_file(log_dir, task, run)).ok()?).ok()
+}
+
+#[cfg(test)]
+mod last_red_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_red_tests_of_a_run_are_read_back_until_a_green_run() {
+        let d = tempfile::tempdir().unwrap();
+        let names = vec!["a::b".to_string(), "c d".to_string()];
+        save_last_red(d.path(), 1, 2, Some(&names));
+        assert_eq!(load_last_red(d.path(), 1, 2), Some(names));
+        assert_eq!(load_last_red(d.path(), 1, 3), None);
+        save_last_red(d.path(), 1, 2, None);
+        assert_eq!(load_last_red(d.path(), 1, 2), None);
     }
 }
 
@@ -4552,7 +4592,7 @@ fn agent_job(c: &Ctx) {
         base_fold: (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref())),
         project: c.project.id.clone(),
         reds: Default::default(),
-        last_red: std::sync::Mutex::new(None),
+        last_red: std::sync::Mutex::new(load_last_red(&c.task_dir(), c.task.0, c.run.0)),
         check_failing: Default::default(),
         replay: Default::default(),
     });

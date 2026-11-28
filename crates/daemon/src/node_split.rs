@@ -118,6 +118,11 @@ pub fn execute_split(
     stop: &(dyn Fn() -> Option<StopWhy> + Sync),
     live: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Outcome, Fail> {
+    // Jobs a node already has, or whose result is kept, go first (a replay after a takeover):
+    // a new one that finds the node full of them is then not taken for a node with no room.
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by_key(|i| !crate::node_exec::is_sent(dir, &jobs[*i].id));
+    let order = &order;
     let next = AtomicUsize::new(0);
     let out_now = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
@@ -162,6 +167,7 @@ pub fn execute_split(
                     if i >= jobs.len() || abort.load(Ordering::SeqCst) {
                         break;
                     }
+                    let i = order[i];
                     let mut waited = 0u32;
                     let r = loop {
                         let started = std::cell::Cell::new(false);

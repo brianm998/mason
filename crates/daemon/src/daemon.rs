@@ -1502,6 +1502,7 @@ impl Daemon {
                 read_at = Some(std::time::Instant::now());
                 crate::hung::check(&d, &mut tracker, now_ms());
                 crate::hostedcheck::stop_unwanted(&d);
+                crate::node_exec::keep_alive(&d);
                 crate::remote::reap_adopted(&d);
                 crate::remote::reap_untracked(&d);
             }

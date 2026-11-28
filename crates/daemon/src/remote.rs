@@ -1831,6 +1831,23 @@ fn finished_from(st: &State, log: &Path) -> Finished {
     }
 }
 
+/// The result of the run `<id>.remote` in `dir` records, when it was collected whole, ran on
+/// the tree `tree_key` and is a result about the code ([`no_result`]).
+pub fn collected(dir: &Path, id: &str, tree_key: &str) -> Option<Finished> {
+    let st = State::load(&record_path(dir, id))?;
+    if !st.collected || st.tree_key != tree_key {
+        return None;
+    }
+    let r = Ok(Outcome::Done(finished_from(
+        &st,
+        &dir.join(format!("{id}.log")),
+    )));
+    match (no_result(&r, Duration::ZERO), r) {
+        (None, Ok(Outcome::Done(f))) => Some(f),
+        _ => None,
+    }
+}
+
 /// The file a collected shard's output is kept in, beside the run's log.
 fn part_log(log: &Path, shard: u32) -> PathBuf {
     log.with_extension(format!("shard-{shard}.log"))
@@ -7151,6 +7168,27 @@ mod tests {
         assert!(f.timed_out);
         assert_eq!(gh.cancels.lock().unwrap().len(), 1);
         assert_eq!(refs(&r.bare), "");
+    }
+
+    /// A collected run is the answer for its tree and no other (#1244).
+    #[test]
+    fn a_collected_run_is_read_back_for_its_own_tree_only() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let logs = tempfile::tempdir().unwrap();
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let s = site(&r, gh, clock(), false);
+        let sp = spec("x11");
+        assert!(collected(logs.path(), "x11", &sp.tree_key).is_none());
+        let Outcome::Done(f) = execute(&s, &sp, logs.path(), &|| None, &Grant::test()).unwrap()
+        else {
+            panic!("not done")
+        };
+        let again = collected(logs.path(), "x11", &sp.tree_key).expect("kept");
+        assert_eq!((again.code, again.output), (f.code, f.output));
+        assert!(collected(logs.path(), "x11", "another-tree").is_none());
     }
 
     #[test]

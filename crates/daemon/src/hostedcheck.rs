@@ -421,23 +421,39 @@ fn mark_delivered(spec: &CheckSpec, id: &str, key: &str) {
 /// flight (in this process, or found again after a restart) or one that
 /// finished while the daemon was away? Such a call attaches or collects, and
 /// starts nothing, so it has nothing to queue for.
-pub fn pending(d: &Daemon, spec: &CheckSpec) -> bool {
+pub fn pending(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
+    undelivered(spec).any(|id| {
+        inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&d.cfg.hosts_dir().join(&id))
+            || matches!(
+                mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(&id)),
+                Ok(s) if s.state != mason_step_host::registry::HostState::Lost
+            )
+            || recorded_off_mac(d, spec, &id)
+    })
+}
+
+/// The ids of the runs of `spec` (same tree and command) whose result nobody has been given.
+fn undelivered(spec: &CheckSpec) -> impl Iterator<Item = String> + '_ {
     let key = run_key(spec);
     (0u32..)
         .map(|n| format!("{}{n}", spec.id_prefix))
         .map_while(|id| read_kv(&record_path(spec, &id)).ok().map(|kv| (id, kv)))
-        .any(|(id, kv)| {
-            kv.get("key") == Some(&key)
-                && kv.get("delivered").map(String::as_str) != Some("1")
-                && (inflight()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&d.cfg.hosts_dir().join(&id))
-                    || matches!(
-                        mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(&id)),
-                        Ok(s) if s.state != mason_step_host::registry::HostState::Lost
-                    ))
+        .filter(move |(_, kv)| {
+            kv.get("key") == Some(&key) && kv.get("delivered").map(String::as_str) != Some("1")
         })
+        .map(|(id, _)| id)
+}
+
+/// Does the develop check `id` of `spec` have a run off this Mac to attach to or take (#1244):
+/// a job on a paired node, a node's kept result, or a collected GitHub run of this tree? Such a
+/// call queues for nothing: a node's slots may all be taken by this very job.
+fn recorded_off_mac(d: &Arc<Daemon>, spec: &CheckSpec, id: &str) -> bool {
+    check_owner(id).is_some()
+        && (crate::node_exec::recorded_node(d, &spec.log_dir, id).is_some()
+            || crate::remote::collected(&spec.log_dir, id, &spec.tree).is_some())
 }
 
 /// Run `spec` (or attach to, or take the result of, the run that already is it).
@@ -473,6 +489,7 @@ pub fn run_with(
                     for ext in ["log", "exit", "remote"] {
                         let _ = std::fs::remove_file(spec.log_dir.join(format!("{id}.{ext}")));
                     }
+                    crate::node_exec::clear_results(&spec.log_dir, &id);
                     let _ = write_kv(&rec, &[("key", key.clone()), ("delivered", "0".into())]);
                     let slot = Arc::new(Slot::default());
                     map.insert(mapkey, slot.clone());
@@ -502,6 +519,7 @@ pub fn run_with(
         if running(d, &old) && stop_host(d, &old) {
             tracing::info!(host = %old, now = %id, "stopped a check on an older tree that nobody will collect");
         }
+        crate::node_exec::drop_jobs(d, &spec.log_dir, &old);
         let _ = write_kv(
             &record_path(spec, &old),
             &[
@@ -786,7 +804,9 @@ pub fn node_hop(d: &Arc<Daemon>, spec: &CheckSpec) -> Option<NodeHop> {
 /// Does `spec` leave this machine, for GitHub or a node? Then it needs no local `compile` or
 /// `test-suite` slot and no CPU or heat gate: it uses nothing on this Mac (#759).
 pub fn goes_remote(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
-    runs_on_github(d, spec).is_some() || node_for(d, spec).is_some()
+    runs_on_github(d, spec).is_some()
+        || node_for(d, spec).is_some()
+        || undelivered(spec).any(|id| recorded_off_mac(d, spec, &id))
 }
 
 /// The check on GitHub Actions, when the one function that decides where runs go says so
@@ -987,6 +1007,22 @@ fn remote_check(
     )
 }
 
+/// The result of a GitHub run that was collected before a restart.
+fn collected_outcome(spec: &CheckSpec, id: &str, f: crate::remote::Finished) -> CheckOutcome {
+    let suite = spec.place.as_ref().map_or("", |(_, s)| s.name.as_str());
+    let kept = crate::node_split::kept_env(&spec.env, suite, &spec.tree);
+    let full = crate::node_split::keep_passes(&spec.env, &kept, &f.output);
+    CheckOutcome {
+        passed: f.code == 0 && f.signal == 0 && !f.timed_out,
+        timed_out: f.timed_out,
+        output: format!("({})\n{}", f.ran_on, crate::jobs::tail(&full, 40)),
+        full,
+        id: id.to_string(),
+        stopped: None,
+        phase: f.phase,
+    }
+}
+
 /// What takes a check's output as it arrives.
 type Feed = Box<dyn FnMut(&[u8])>;
 
@@ -1005,7 +1041,13 @@ fn node_check(
     use crate::remote as rm;
     let nid = match spill {
         Some(n) => n,
-        None => node_for(d, spec)?.0,
+        // A job already sent (or finished) for this id is attached to whatever room the node
+        // reports now: a fresh placement could name no node while the job's own slot is taken
+        // (#1244).
+        None => match crate::node_exec::recorded_node(d, &spec.log_dir, id) {
+            Some(n) => n,
+            None => node_for(d, spec)?.0,
+        },
     };
     let project = rm::project_of(d, &spec.cwd)?;
     let base_ref = rm::base_ref_of(d, &project)?;
@@ -1069,6 +1111,8 @@ fn node_check(
     };
     Some(match outcome {
         Err(rm::Fail::Environmental(why)) => {
+            // Jobs of it still out are cancelled: the check is run somewhere else.
+            crate::node_exec::drop_jobs(d, &spec.log_dir, id);
             tracing::warn!(check = %id, "{why}; running it here instead");
             // The result of wherever it runs next says why it left the node (#1197).
             if crate::node_exec::is_base_failure(&why) {
@@ -1233,7 +1277,18 @@ fn collect_placed(
     grant: &crate::remote::Grant,
     node_failed: &mut Option<String>,
 ) -> Shared {
+    // A GitHub run of this tree that was collected and never answered is the answer: nothing is
+    // placed, pushed or dispatched (#1244).
+    if let Some(f) =
+        check_owner(id).and_then(|_| crate::remote::collected(&spec.log_dir, id, &spec.tree))
+    {
+        return Ok(collected_outcome(spec, id, f));
+    }
     let bound_remote = goes_remote(d, spec);
+    // Attached to a node job without queueing: if the node gives it back, what the next place
+    // needs is asked for then.
+    let attached = crate::node_exec::in_flight_node(d, &spec.log_dir, id).is_some();
+    let mut own: Option<crate::remote::Grant> = None;
     // The check left the runner queue for a node's free unit while it waited: that unit is held,
     // so it runs there, whatever placement would say now that its own unit is counted as used.
     let step = crate::node_exec::poll_interval();
@@ -1244,7 +1299,23 @@ fn collect_placed(
             if let Some(r) = node_check(d, spec, id, progress, grant.node(), grant, node_failed) {
                 return r;
             }
-            if let Some(r) = remote_check(d, spec, id, progress, grant) {
+            if attached && own.is_none() && grant.units().is_empty() && grant.giver().is_none() {
+                if let (Some(units), Some(project)) =
+                    (pool_units(d, spec), crate::remote::project_of(d, &spec.cwd))
+                {
+                    let lease = crate::remote::fallback_lease_under(
+                        d,
+                        &project,
+                        check_owner(id).map(|(t, _)| mason_core::TaskId(t)),
+                        &units,
+                        &format!("{} (its node gave it back)", spec.label),
+                        grant,
+                        &|| spec.stop.as_ref().is_some_and(|f| f().is_some()),
+                    )?;
+                    own = lease.map(crate::remote::Grant::of);
+                }
+            }
+            if let Some(r) = remote_check(d, spec, id, progress, own.as_ref().unwrap_or(grant)) {
                 return r;
             }
             // GitHub gave the check back (it waited too long for a runner): a node with room takes it
