@@ -61,6 +61,7 @@ pub mod jobs;
 pub mod knownred;
 pub mod lan;
 pub mod landing;
+pub mod livework;
 pub mod launchview;
 pub mod logfmt;
 pub mod markers;

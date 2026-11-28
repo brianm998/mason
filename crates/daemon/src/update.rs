@@ -995,6 +995,9 @@ pub struct Status {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Wait {
     pub batches: Vec<WaitBatch>,
+    /// The running checks and test-step suites waited for, one line each (#1329):
+    /// `#1291 check (exit-scripts, marmot, 12 min)`.
+    pub checks: Vec<String>,
     /// The latest time it will go ahead anyway, as a clock time (`20:53`).
     pub deadline: String,
     /// When the wait began, in ms since the epoch (0: unknown).
@@ -1678,6 +1681,20 @@ fn daemon_banner(c: &Check, running: &str, s: &Status) -> (String, bool) {
 /// Pure: "masond 47d6e3e6 is built and tested, and will take over when 1 landing batch
 /// finishes (star #142, verifying), or at 20:53 at the latest."
 fn waiting_sentence(target: &str, w: &Wait) -> String {
+    if !w.checks.is_empty() {
+        let batches: Vec<String> = w
+            .batches
+            .iter()
+            .map(|b| format!("{} #{}, {}", b.project, b.id, b.phase))
+            .collect();
+        let what = wait_text(&w.checks, &batches);
+        return format!(
+            "masond {} is built and tested, and will take over when these finish: {}, or at {} at the latest.",
+            short(target),
+            what.split_once(": ").map_or("", |(_, l)| l),
+            w.deadline
+        );
+    }
     let n = w.batches.len();
     let names: Vec<String> = w
         .batches
@@ -1702,9 +1719,14 @@ pub fn status_line(s: &Status, now_ms: u64) -> Option<String> {
         .as_ref()
         .filter(|_| s.phase == "waiting for landing")?;
     let names: Vec<String> = w
-        .batches
+        .checks
         .iter()
-        .map(|b| format!("{} #{} ({})", b.project, b.id, b.phase))
+        .cloned()
+        .chain(
+            w.batches
+                .iter()
+                .map(|b| format!("{} #{} ({})", b.project, b.id, b.phase)),
+        )
         .collect();
     let waited = if w.since_ms == 0 {
         String::new()
@@ -1715,8 +1737,10 @@ pub fn status_line(s: &Status, now_ms: u64) -> Option<String> {
         )
     };
     Some(format!(
-        "masond {} is built and waits for landing batch(es): {}{waited}; takes over after the current run, or at {}",
+        "masond {} is built and waits for {} check(s) and {} batch(es): {}{waited}; takes over when they finish, or at {}",
         short(s.target.as_deref().unwrap_or_default()),
+        w.checks.len(),
+        w.batches.len(),
         names.join("; "),
         w.deadline
     ))
@@ -1735,8 +1759,17 @@ pub fn status_line_of(d: &Daemon) -> Option<String> {
 /// Pure: what taking over now does to the batches it is waiting for. Empty when nothing
 /// would be lost.
 fn waiting_confirm(w: &Wait) -> String {
+    let checks = if w.checks.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Updating now drops {} running check(s)/suite(s): {}; their agents ask again and start over. ",
+            w.checks.len(),
+            w.checks.join(", ")
+        )
+    };
     if w.batches.is_empty() {
-        return String::new();
+        return checks.trim_end().to_string();
     }
     let n = w.batches.len();
     let list: Vec<String> = w
@@ -1759,7 +1792,7 @@ fn waiting_confirm(w: &Wait) -> String {
         })
         .collect();
     format!(
-        "Updating now restarts masond while {n} landing batch{} {} running ({}). {} abandoned: its tasks go back to the landing queue and must form a new batch and pass CI again ({}). The CI run already started for {} is stopped and its result is ignored; nothing is lost from tasks in other steps.",
+        "{checks}Updating now restarts masond while {n} landing batch{} {} running ({}). {} abandoned: its tasks go back to the landing queue and must form a new batch and pass CI again ({}). The CI run already started for {} is stopped and its result is ignored; nothing is lost from tasks in other steps.",
         if n == 1 { "" } else { "es" },
         if n == 1 { "is" } else { "are" },
         list.join("; "),
@@ -1971,8 +2004,37 @@ pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
         .collect()
 }
 
-/// Wait until no project has a landing batch running, so the takeover abandons none. While
-/// it waits no new batch starts and queued tasks keep their place. Gives up after
+/// The running checks and test-step suites, as `#1291 check (exit-scripts, marmot, 12 min)`.
+pub fn running_check_lines(d: &Daemon) -> Vec<String> {
+    let now = now_ms();
+    d.live.running().iter().map(|i| i.line(now)).collect()
+}
+
+/// `waiting for 2 checks and 1 batch: <lines>` (#1329); a part with none is left out.
+pub fn wait_text(checks: &[String], batches: &[String]) -> String {
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = vec![];
+    if !checks.is_empty() {
+        parts.push(plural(checks.len(), "check", "checks"));
+    }
+    if !batches.is_empty() || checks.is_empty() {
+        parts.push(plural(batches.len(), "batch", "batches"));
+    }
+    format!(
+        "waiting for {}: {}",
+        parts.join(" and "),
+        checks
+            .iter()
+            .chain(batches)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Wait until no project has a landing batch running and no check or test-step suite is
+/// running, so the takeover abandons none. While it waits no new batch, check or suite
+/// starts and queued tasks keep their place. Gives up after
 /// `takeover_wait_s` (update.toml) and says which batches will be abandoned. The flag is left
 /// set: [`drain_and_take_over`] clears it if the takeover fails.
 pub fn drain(d: &Arc<Daemon>) {
@@ -1996,15 +2058,19 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             .wait = None;
     };
     loop {
-        if d.landing.busy_projects().is_empty() || d.update_replace.load(Ordering::SeqCst) {
+        let checks = running_check_lines(d);
+        if (d.landing.busy_projects().is_empty() && checks.is_empty())
+            || d.update_replace.load(Ordering::SeqCst)
+        {
             done(d);
             return;
         }
         let lines = running_batch_lines(d);
-        let abandons = if lines.is_empty() {
+        let all: Vec<String> = checks.iter().chain(&lines).cloned().collect();
+        let abandons = if all.is_empty() {
             "a running batch".into()
         } else {
-            lines.join(", ")
+            all.join(", ")
         };
         if d.update_now.swap(false, Ordering::SeqCst) {
             done(d);
@@ -2023,17 +2089,13 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
                 d,
                 "taking over",
                 &format!(
-                    "the landing wait of {}s is over; taking over anyway, which abandons: {abandons}",
+                    "the wait of {}s is over; taking over anyway, which abandons: {abandons}",
                     cap.as_secs(),
                 ),
             );
             return;
         }
-        let text = format!(
-            "waiting for {} landing batch(es): {}",
-            lines.len(),
-            lines.join(", ")
-        );
+        let text = wait_text(&checks, &lines);
         if text != said {
             d.update_status
                 .lock()
@@ -2071,6 +2133,7 @@ fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
         .collect();
     Wait {
         batches,
+        checks: running_check_lines(d),
         deadline: deadline.into(),
         since_ms,
     }
@@ -2746,6 +2809,7 @@ mod tests {
                     tasks: vec![161, 194, 195],
                     window_min: 20,
                 }],
+                checks: vec![],
                 deadline: "20:53".into(),
                 since_ms: 0,
             }),

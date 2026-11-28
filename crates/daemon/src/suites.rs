@@ -3592,6 +3592,29 @@ fn lease_suite(
         Stop::Gone => return Leased::Gone,
         Stop::No => {}
     }
+    // The door of a takeover (#1329): a suite that has not begun waits while one drains.
+    let d = &c.d;
+    let open = crate::livework::Live::hold_new(&|| d.landing.draining(), &|| check() == Stop::No);
+    if !open {
+        return match check() {
+            Stop::Skipped => Leased::Skipped,
+            _ => Leased::Gone,
+        };
+    }
+    let place = if crate::place::place_of(d, &c.project.id, Some(c.task.0), suite, "suite")
+        .is_off_machine()
+    {
+        "remote"
+    } else {
+        "here"
+    };
+    d.live.begin_suite(
+        c.task.0,
+        c.run.0,
+        &suite.name,
+        place,
+        crate::daemon::now_ms(),
+    );
     if !needs.exclusive && needs.amounts.is_empty() {
         return Leased::Got;
     }
