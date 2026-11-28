@@ -391,18 +391,6 @@ impl W {
         files: &[(&str, &str)],
         before: impl FnOnce(&W, TaskId),
     ) -> TaskId {
-        self.task_at(title, files, before, "land", State::Landing)
-    }
-
-    /// Like `task_with`, admitted at the definition's step `step` (in `state`) instead of landing.
-    pub fn task_at(
-        &self,
-        title: &str,
-        files: &[(&str, &str)],
-        before: impl FnOnce(&W, TaskId),
-        step: &str,
-        state: State,
-    ) -> TaskId {
         let t = file_task_as(&self.d, title, "x", true, TrustSource::Owner, false);
         let pid = self.d.project_id_by_name("scratch").unwrap();
         let br = format!("mason/scratch/t{}", t.0);
@@ -439,8 +427,8 @@ impl W {
                 task: t,
                 entry: Some(Entry {
                     def: def.hash.clone(),
-                    step: step.into(),
-                    state,
+                    step: "land".into(),
+                    state: State::Landing,
                     route: Route::Explore,
                 }),
             })

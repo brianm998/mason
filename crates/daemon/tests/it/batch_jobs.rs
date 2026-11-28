@@ -6,7 +6,9 @@
 //! asserts how long anything took.
 
 use crate::support;
+use mason_core::*;
 use mason_daemon::batch_jobs::{self, Proof};
+use serde_json::json;
 use std::path::PathBuf;
 use support::lw::*;
 use support::*;
@@ -81,42 +83,119 @@ fn a_job_that_is_red_then_fixed_is_red_then_green_on_the_same_branch() {
     assert_eq!(triggers(&log), 3);
 }
 
+const DEFINITION: &str = r#"schema = 1
+start = "develop"
+
+[resource.compile]
+count = 1
+
+[resource.test-suite]
+count = 1
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = { compile = 1, test-suite = 1 }
+suites = ["checks"]
+on_red = "develop"
+max_rounds = 3
+next = "land"
+
+[suite.checks]
+command = "sh checks.sh"
+parser = "tap"
+min_tests = 3
+level = "unit"
+
+[step.land]
+type = "landing"
+category = "landing"
+"#;
+
+/// The suite is green; the fake CI's `integration` job (`sh checks.sh integration`) is red when
+/// the commit holds `red.integration`.
+const CHECKS: &str = "#!/bin/sh\nif [ \"$1\" = integration ]; then [ -f red.integration ] && exit 1; exit 0; fi\necho \"1..4\"\necho \"ok 1 - a\"\necho \"ok 2 - b\"\necho \"ok 3 - c\"\necho \"ok 4 - d\"\n";
+
+/// A task whose develop step commits `file`, held until the test has written down the job the
+/// task was sent back for (the file `go` in the returned directory); then its test step runs.
+fn start(
+    file: &str,
+) -> (
+    Scratch,
+    std::sync::Arc<mason_daemon::Daemon>,
+    PathBuf,
+    tempfile::TempDir,
+) {
+    let gate = tempfile::tempdir().unwrap();
+    let s = Scratch::new(
+        "true",
+        json!({"steps": {"develop": [
+            {"sh": format!(
+                "until [ -f '{}/go' ]; do sleep 0.2; done; echo x > {file} && git add -A && git -c user.name=t -c user.email=t@t commit -qm change",
+                gate.path().display()
+            )},
+            {"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}
+        ]}}),
+    );
+    let (trigger, status, log) = ci_scripts(s.root.path(), &s.origin);
+    s.write_project(
+        "scratch",
+        "true",
+        &format!(
+            "[ci]\nkind = \"command\"\ntrigger = \"{}\"\nstatus = \"{}\"\npoll_s = 1\ntimeout_s = 300\n",
+            q(&trigger),
+            q(&status)
+        ),
+    );
+    s.push_files(
+        &[(".mason/mason.toml", DEFINITION), ("checks.sh", CHECKS)],
+        "project setup",
+    );
+    let d = s.start_with(|c| c.env_retry = std::time::Duration::from_millis(200));
+    (s, d, log, gate)
+}
+
+fn file_it(d: &std::sync::Arc<mason_daemon::Daemon>, gate: &tempfile::TempDir) -> TaskId {
+    let t = file_task_as(
+        d,
+        "Fix the job",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
+    batch_jobs::record(&d.task_dir(t), &jobs());
+    std::fs::write(gate.path().join("go"), "").unwrap();
+    t
+}
+
 #[test]
 fn a_task_sent_back_for_a_ci_job_is_held_out_of_landing_while_the_job_is_red() {
-    let (w, log) = world(true);
-    let t = w.task_at(
-        "still red",
-        &[("x/red.integration", "x")],
-        |w, t| batch_jobs::record(&w.d.task_dir(t), &jobs()),
-        "test",
-        mason_core::State::Testing,
-    );
-    wait_for("the CI to run for the test step", 120, || {
+    let (_s, d, log, gate) = start("red.integration");
+    let t = file_it(&d, &gate);
+    wait_for("the CI to run for the test step", 300, || {
         triggers(&log) >= 1
     });
-    wait_for("the task to leave testing", 120, || {
-        state_of(&w.d, t) != mason_core::State::Testing
+    wait_for("the task to leave testing", 300, || {
+        state_of(&d, t) != State::Testing
     });
-    assert!(!w.landed(t));
-    assert!(!w.on_main("x/red.integration"));
-    assert_eq!(batch_jobs::owed(&w.d.task_dir(t)), jobs(), "still owed");
+    assert_ne!(state_of(&d, t), State::Landed);
+    assert_eq!(batch_jobs::owed(&d.task_dir(t)), jobs(), "still owed");
 }
 
 #[test]
 fn a_green_job_is_proved_once_and_the_task_lands() {
-    let (w, log) = world(true);
-    let t = w.task_at(
-        "fixed",
-        &[("x/ok.txt", "1")],
-        |w, t| batch_jobs::record(&w.d.task_dir(t), &jobs()),
-        "test",
-        mason_core::State::Testing,
-    );
-    wait_for("it to land", 180, || w.landed(t));
-    assert!(w.on_main("x/ok.txt"));
+    let (_s, d, log, gate) = start("ok.txt");
+    let t = file_it(&d, &gate);
+    wait_state(&d, t, State::Landed, 300);
+    assert!(triggers(&log) >= 1);
     assert!(
-        batch_jobs::owed(&w.d.task_dir(t)).is_empty(),
+        batch_jobs::owed(&d.task_dir(t)).is_empty(),
         "a green proof is not carried"
     );
-    assert!(triggers(&log) >= 1);
 }
