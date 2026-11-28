@@ -2998,7 +2998,15 @@ impl CheckHandler for TestChecks {
                 let fold = {
                     let lock = self.slots.d.repo_lock(*pid);
                     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    crate::basefold::fold(&self.wt, base)
+                    match crate::basefold::needs_fold(
+                        &self.wt,
+                        base,
+                        scope.merge_base,
+                        crate::basefold::FOLD_AFTER_COMMITS,
+                    ) {
+                        Ok(()) => crate::basefold::fold(&self.wt, base),
+                        Err(n) => crate::basefold::BaseFold::Skipped(n),
+                    }
                 };
                 if !matches!(fold, crate::basefold::BaseFold::Current) {
                     tracing::info!(

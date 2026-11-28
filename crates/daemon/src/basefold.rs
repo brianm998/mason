@@ -28,8 +28,57 @@ pub enum BaseFold {
     Uncommitted(u64),
     /// Not merged: the merge would conflict in these files (one per line). This many commits wait.
     Conflicts(u64, String),
+    /// Not merged on purpose: the base moved this many commits, but none of them touch a file the
+    /// branch changed, so a merge would not change the answer and would make a new tree (#1282).
+    Skipped(u64),
     /// Not merged: git failed (a lock held, say). The branch is as it was.
     Failed(String),
+}
+
+/// Base commits past the last fold after which a check folds the base in whatever they touch.
+pub const FOLD_AFTER_COMMITS: u64 = 100;
+
+/// Does a check need the base folded in? Yes when the agent asked (`merge_base`), when the base has
+/// moved more than `after` commits since the last fold (the merge base of the branch and the base),
+/// or when the base changed a file the branch also changed (committed or not). `Err` carries the
+/// number of base commits waiting. Any git failure answers yes: the fold then reports it.
+pub fn needs_fold(wt: &Path, base: &str, merge_base: bool, after: u64) -> Result<(), u64> {
+    if git::is_ancestor(wt, base, "HEAD") {
+        return Ok(());
+    }
+    let behind: u64 = git::run(wt, &["rev-list", "--count", &format!("HEAD..{base}")])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if merge_base || behind > after {
+        return Ok(());
+    }
+    let Ok(mb) = git::run(wt, &["merge-base", "HEAD", base]) else {
+        return Ok(());
+    };
+    let mb = mb.trim();
+    let names = |args: &[&str]| -> Option<std::collections::HashSet<String>> {
+        git::run(wt, args)
+            .ok()
+            .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
+    };
+    let theirs = names(&["diff", "--name-only", "--no-renames", mb, base]);
+    let committed = names(&["diff", "--name-only", "--no-renames", mb, "HEAD"]);
+    let status = git::run(wt, &["--no-optional-locks", "status", "--porcelain"]).ok();
+    let (Some(theirs), Some(committed), Some(status)) = (theirs, committed, status) else {
+        return Ok(());
+    };
+    let uncommitted = status.lines().any(|l| {
+        // `XY path` or `XY old -> new`; `git::run` may have trimmed the first line's indent.
+        l.trim_start().split_once(' ').is_some_and(|(_, p)| {
+            p.split(" -> ")
+                .any(|f| theirs.contains(f.trim().trim_matches('"')))
+        })
+    });
+    if uncommitted || theirs.iter().any(|f| committed.contains(f)) {
+        return Ok(());
+    }
+    Err(behind)
 }
 
 /// Bring `base` into the branch checked out in `wt` if that is safe (see the module notes).
@@ -130,6 +179,13 @@ pub fn note(base: &str, f: &BaseFold) -> Option<String> {
             commits(*n),
             crate::jobs::conflict_note(base, files)
         )),
+        BaseFold::Skipped(n) => Some(format!(
+            "`{base}` has {} your branch does not have. None changes a file you changed, so they \
+             were not merged and this check ran on your branch as it is; an unchanged tree lets \
+             earlier greens be reused. Pass `merge_base: true` to run_check to merge them first. \
+             The test step merges `{base}` and tests what would land.",
+            commits(*n)
+        )),
         BaseFold::Failed(why) => Some(format!(
             "Merging `{base}` before this check failed ({why}); the check ran on your branch as it is."
         )),
@@ -174,7 +230,7 @@ pub fn record_fold(dir: &Path, run: u64, fold: &BaseFold, base_tip: &str) -> u32
             }
             count(&path)
         }
-        BaseFold::Uncommitted(_) | BaseFold::Failed(_) => count(&path),
+        BaseFold::Uncommitted(_) | BaseFold::Skipped(_) | BaseFold::Failed(_) => count(&path),
     }
 }
 
@@ -245,6 +301,35 @@ mod tests {
             &["worktree", "add", "-q", "-b", "task", wt.to_str().unwrap()],
         );
         (tmp, repo, wt)
+    }
+
+    #[test]
+    fn an_unrelated_base_move_is_not_folded_but_a_shared_file_is() {
+        let (_t, repo, wt) = setup();
+        commit(&wt, "mine.txt", "x\n");
+        commit(&repo, "theirs.txt", "y\n");
+        assert_eq!(needs_fold(&wt, "base", false, 100), Err(1));
+        // The agent asks, or the base moved too far.
+        assert_eq!(needs_fold(&wt, "base", true, 100), Ok(()));
+        assert_eq!(needs_fold(&wt, "base", false, 0), Ok(()));
+        // A base change to a file the branch changed.
+        commit(&repo, "mine.txt", "z\n");
+        assert_eq!(needs_fold(&wt, "base", false, 100), Ok(()));
+    }
+
+    #[test]
+    fn an_uncommitted_edit_of_a_file_the_base_changed_needs_the_fold() {
+        let (_t, repo, wt) = setup();
+        commit(&repo, "a.txt", "one\ntwo\nthree\nfour\n");
+        assert_eq!(needs_fold(&wt, "base", false, 100), Err(1));
+        write(&wt, "a.txt", "edited\n");
+        assert_eq!(needs_fold(&wt, "base", false, 100), Ok(()));
+    }
+
+    #[test]
+    fn a_current_branch_needs_no_fold() {
+        let (_t, _repo, wt) = setup();
+        assert_eq!(needs_fold(&wt, "base", false, 100), Ok(()));
     }
 
     #[test]
