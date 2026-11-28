@@ -2406,7 +2406,20 @@ impl TestChecks {
                     match narrow(scope, crate::scope::wants_tests(&dc)) {
                         Ok(n) => {
                             suite.command = crate::scope::expand(&dc, &n, false);
-                            suite.dev_shard_command = crate::suites::dev_shard_for(&suite, &n);
+                            // A pick with name filters splits too when its recorded time is
+                            // long (#1278).
+                            let est = match &n {
+                                crate::scope::Narrow::Targets(g) => self
+                                    .slots
+                                    .d
+                                    .store
+                                    .target_medians(&self.project, &suite.name)
+                                    .ok()
+                                    .and_then(|m| crate::targettimes::upper_estimate_ms(g, &m)),
+                                _ => None,
+                            };
+                            suite.dev_shard_command =
+                                crate::suites::dev_shard_for_long(&suite, &n, est);
                             // Split across the suite's runners on GitHub (#880, #873).
                             if suite.dev_shard_command.is_some() && suite.shards > 1 {
                                 suite.narrowed = true;
