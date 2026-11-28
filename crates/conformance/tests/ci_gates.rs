@@ -136,6 +136,15 @@ fn push_runs_only_the_fast_jobs_and_the_full_matrix_is_dispatched() {
     let on = &t[t.find("\non:").expect("on:")..t.find("\nconcurrency:").unwrap()];
     assert!(on.contains("\n  workflow_dispatch:"), "{on}");
     assert!(on.contains("\n      macos:"), "an input for the macOS legs");
+    assert!(
+        on.contains("\n      max_runners:"),
+        "an input capping the full run's runners"
+    );
+    assert!(
+        t.matches("max-parallel: ${{ fromJSON(inputs.max_runners")
+            .count()
+            >= 3
+    );
     assert!(t.contains("run-name:") && t.contains("'CI: full'"));
     for name in ["lint", "windows", "dco"] {
         assert!(

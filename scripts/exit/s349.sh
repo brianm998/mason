@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# s349 exit test: an aged request never passes work further along.
+# s349 exit test, changed by #1273: aging is gone. An older task goes first however far along a
+# younger one is, and a landing goes before both.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-scheduler --lib -- an_aged_request_goes_ahead_of_pipeline_work_oldest_first_but_not_ahead_of_a_landing
-cargo test -q -p mason-scheduler --test properties -- aging an_exclusive_request_at_the_back
+cargo test -q -p mason-scheduler --lib -- rank::tests::an_older_normal_task_beats_a_newer_normal_task_further_along
+cargo test -q -p mason-scheduler --test properties -- an_older_task_goes_first_however_far_along
 echo "s349 OK"

@@ -21,7 +21,7 @@ pub use cpu_hold::{CpuHold, MAX_GAP_MS};
 pub use deadlock::{self_deadlocks, Deadlock};
 pub use explain::{
     cause_class, describe_command, explain, label_parts, ordinal, since, thermal_sentence,
-    thermal_short, Ahead, HeldBy, Wait, WaitCause, DESCRIPTION_LIMIT,
+    thermal_short, Ahead, HeldBy, Place, Wait, WaitCause, DESCRIPTION_LIMIT,
 };
 pub use ledger::{Ledger, Snapshot, Stall};
 pub use plan::{
@@ -29,4 +29,4 @@ pub use plan::{
     Holder, Kind, Needs, Plan, PolicyGate, Request, StallGate, ThermalGate, ThermalHold, World,
     COMPILE, GHA, GHA_DEBT, GHA_MACOS,
 };
-pub use rank::{Rank, RunnerKind};
+pub use rank::Rank;

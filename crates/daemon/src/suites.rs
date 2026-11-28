@@ -1189,6 +1189,29 @@ pub fn dev_shard_for(suite: &Suite, n: &crate::scope::Narrow) -> Option<String> 
     }
 }
 
+/// [`dev_shard_for`], also for a pick with name filters when `est_ms`, its expected time from
+/// recorded target times, is over [`crate::targettimes::LONG_RUN_MS`] (#1278). A shorter or
+/// unknown one stays on one runner.
+pub fn dev_shard_for_long(
+    suite: &Suite,
+    n: &crate::scope::Narrow,
+    est_ms: Option<u64>,
+) -> Option<String> {
+    use crate::scope::Narrow;
+    if let Some(c) = dev_shard_for(suite, n) {
+        return Some(c);
+    }
+    let t = suite.dev_shard_command.as_deref()?;
+    match n {
+        Narrow::Targets(g)
+            if !g.is_empty() && est_ms.is_some_and(|e| e > crate::targettimes::LONG_RUN_MS) =>
+        {
+            Some(crate::scope::expand(t, n, false))
+        }
+        _ => None,
+    }
+}
+
 /// A finished remote run as the `Ran` a step host would have given.
 fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) -> Ran {
     // The shards' outputs are one output, judged by the suite's own parser; a shard that ran none
@@ -7920,6 +7943,26 @@ mod narrowed_shard_tests {
         let mut s = suite();
         s.dev_shard_command = None;
         assert_eq!(dev_shard_for(&s, &targets(3)), None);
+    }
+
+    #[test]
+    fn a_filtered_pick_splits_only_when_its_recorded_time_is_over_the_threshold() {
+        let filtered = Narrow::Targets(vec![
+            "-p a --lib -- some::module".into(),
+            "-p b --lib".into(),
+            "-p c --lib".into(),
+        ]);
+        let long = Some(40 * 60 * 1000);
+        let cmd = dev_shard_for_long(&suite(), &filtered, long).expect("split");
+        assert_eq!(cmd.matches("test-shard.py").count(), 3, "{cmd}");
+        assert!(cmd.contains("some::module") && !cmd.contains('{'), "{cmd}");
+        assert_eq!(
+            dev_shard_for_long(&suite(), &filtered, Some(10 * 60 * 1000)),
+            None
+        );
+        assert_eq!(dev_shard_for_long(&suite(), &filtered, None), None);
+        // A pick that already splits does so whatever its time.
+        assert!(dev_shard_for_long(&suite(), &targets(2), None).is_some());
     }
 
     #[test]

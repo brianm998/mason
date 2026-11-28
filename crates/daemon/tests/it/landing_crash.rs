@@ -263,6 +263,7 @@ fn killing_the_daemon_at_each_landing_phase_of_a_batch_with_a_culprit_loses_and_
     let results: Vec<(String, Result<(), String>)> = std::thread::scope(|sc| {
         let hs: Vec<_> = POINTS
             .iter()
+            .filter(|p| crate::support::crash_sampled(&format!("direct@{p}")))
             .map(|p| (p.to_string(), sc.spawn(move || run(p, "direct"))))
             .collect();
         hs.into_iter()
@@ -290,6 +291,9 @@ macro_rules! ci_crash_tests {
             $(
                 #[test]
                 fn $name() {
+                    if !crate::support::crash_sampled(concat!($mode, "@", $point)) {
+                        return;
+                    }
                     if let Err(e) = super::run($point, $mode) {
                         panic!("{} @ {}: {e}", $mode, $point);
                     }

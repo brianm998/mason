@@ -54,6 +54,16 @@ pub struct Ahead {
     pub cause: Option<WaitCause>,
 }
 
+/// The request next ahead of a waiting one, for "ahead: #N high, started 3 h ago" (#1273).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub label: String,
+    /// Tracker priority, 0 = urgent.
+    pub priority: u8,
+    /// When the task first started, in ms.
+    pub started: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldBy {
     /// The holder's id in the ledger.
@@ -75,9 +85,8 @@ pub struct Wait {
     /// passing rule (an exclusive request, or the one that has set aside what this needs).
     /// `None` when what holds it back is a holder, a gate or its own size.
     pub blocker: Option<Ahead>,
-    /// How long this request has waited, when that is past `order.max_wait_s`
-    /// and it has therefore moved ahead of other pipeline work.
-    pub aged_ms: Option<u64>,
+    /// The pipeline request next ahead in line, when there is one.
+    pub next_ahead: Option<Place>,
     /// An exclusive request that has waited past `order.exclusive_max_wait_s`: how long it has
     /// waited. It gave up its freeze, so other work runs again until the machine drains (s552).
     pub thawed_ms: Option<u64>,
@@ -347,13 +356,20 @@ pub fn explain(w: &Wait, now_ms: u64) -> String {
             since(ms, 0)
         ));
     }
-    match w.aged_ms {
-        Some(ms) => format!(
-            "{text}; waited {}: ahead of work as far along",
-            since(ms, 0)
-        ),
-        None => text,
+    if let Some(p) = &w.next_ahead {
+        let who = p.label.split_whitespace().next().unwrap_or(&p.label);
+        let level = match p.priority {
+            0 => "urgent",
+            1 => "high",
+            2 => "normal",
+            _ => "low",
+        };
+        text.push_str(&format!(
+            "; ahead: {who} {level}, started {} ago",
+            since(now_ms, p.started)
+        ));
     }
+    text
 }
 
 fn explain_cause(w: &Wait, now_ms: u64) -> String {
@@ -639,7 +655,7 @@ mod tests {
             behind: blocker.clone().into_iter().collect(),
             held_by,
             blocker,
-            aged_ms: None,
+            next_ahead: None,
             thawed_ms: None,
             thawed_compile: false,
             pool: None,
@@ -803,12 +819,12 @@ mod tests {
             position: behind.len() + 1,
             behind,
             blocker: None,
+            next_ahead: None,
             held_by: vec![HeldBy {
                 id: 0,
                 label: holder.into(),
                 since: 0,
             }],
-            aged_ms: None,
             thawed_ms: None,
             thawed_compile: false,
             pool: None,
@@ -817,13 +833,24 @@ mod tests {
     }
 
     #[test]
-    fn an_aged_wait_says_how_long_and_that_it_goes_ahead_of_work_as_far_along() {
+    fn a_wait_says_who_is_next_ahead_with_priority_and_start() {
         let mut w = wait(vec![], "#91");
-        w.aged_ms = Some(30 * 60_000);
-        assert_eq!(
-            explain(&w, 0),
-            "Waiting for compile slot: 1st in line, held by #91 for 0 s; waited 30 min: ahead of work as far along"
+        w.next_ahead = Some(Place {
+            label: "#41 test".into(),
+            priority: 1,
+            started: 1_000,
+        });
+        let text = explain(&w, 1_000 + 3 * 3_600_000);
+        assert!(
+            text.ends_with("; ahead: #41 high, started 3 h ago"),
+            "{text}"
         );
+        w.next_ahead = Some(Place {
+            label: "#7".into(),
+            priority: 3,
+            started: 0,
+        });
+        assert!(explain(&w, 60_000).ends_with("; ahead: #7 low, started 1 min ago"));
     }
 
     #[test]
@@ -853,6 +880,7 @@ mod tests {
             kind: Some(Kind::Machine),
             position: 4,
             blocker: None,
+            next_ahead: None,
             behind: vec![Ahead {
                 id: 0,
                 exclusive: false,
@@ -861,7 +889,6 @@ mod tests {
                 cause: Some(WaitCause::Settling { until: 37_000 }),
             }],
             held_by: vec![],
-            aged_ms: None,
             thawed_ms: None,
             thawed_compile: false,
             pool: None,
