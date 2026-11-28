@@ -36,6 +36,57 @@ pub fn dead_blockers(w: &World, t: &Task) -> Vec<(TaskId, State)> {
         .collect()
 }
 
+/// The queued tasks that wait on `id`, directly or through other tasks that are themselves
+/// waiting (`--after` or tracker blockers), ascending. A canceled, failed or finished task
+/// does not count, nor does one reached only through it.
+pub fn queued_dependents(w: &World, id: TaskId) -> Vec<TaskId> {
+    let mut seen = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    let mut todo = vec![id];
+    while let Some(cur) = todo.pop() {
+        for (tid, t) in w.tasks.iter() {
+            if !t.blockers.contains(&cur) || !seen.insert(*tid) {
+                continue;
+            }
+            if matches!(t.state, State::Queued) {
+                out.insert(*tid);
+                todo.push(*tid);
+            } else if matches!(t.state, State::Proposed | State::Deferred) {
+                todo.push(*tid);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The start a task ranks by: when it started, less `credit_ms` if queued tasks wait on it
+/// (`[order] unblock_credit_s`). Flat: the number of dependents does not matter.
+pub fn ranked_start(w: &World, t: &Task, credit_ms: u64) -> u64 {
+    let start = t.started_at.unwrap_or(t.enqueued_at).0;
+    if credit_ms > 0 && !queued_dependents(w, t.id).is_empty() {
+        start.saturating_sub(credit_ms)
+    } else {
+        start
+    }
+}
+
+/// The wait line for a task that has the credit: "starts 30 min early: #A, #B wait on it".
+pub fn credit_line(w: &World, id: TaskId, credit_ms: u64) -> Option<String> {
+    let deps = queued_dependents(w, id);
+    if credit_ms == 0 || deps.is_empty() {
+        return None;
+    }
+    let list = deps
+        .iter()
+        .map(|d| format!("#{}", d.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "starts {} min early: {list} wait on it",
+        credit_ms / 60_000
+    ))
+}
+
 /// The commands that free a task from its dead blockers.
 pub fn fix_commands(t: TaskId, dead: &[(TaskId, State)]) -> String {
     let mut v = vec![format!(
@@ -427,4 +478,104 @@ pub fn overrides(
         m.entry(n).or_default().insert(TaskId(b));
     }
     (rel, add)
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::*;
+
+    const MIN: u64 = 60_000;
+    const CREDIT: u64 = 30 * MIN;
+
+    fn task(id: u64, state: State, started_min: u64, blockers: &[u64]) -> Task {
+        Task {
+            id: TaskId(id),
+            project: ProjectId(1),
+            title: String::new(),
+            body: String::new(),
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            enqueued_at: Timestamp(started_min * MIN),
+            state_entered_at: Timestamp(0),
+            state,
+            activity: Activity::Waiting(WaitReason::Slot),
+            landed: None,
+            explored: false,
+            blockers: blockers.iter().map(|b| TaskId(*b)).collect(),
+            not_before: None,
+            paused: false,
+            failures: 0,
+            attempts: BTreeMap::new(),
+            decision: None,
+            cancel_keeps_branch: false,
+            failure: None,
+            failure_class: None,
+            def: String::new(),
+            step: String::new(),
+            step_attempts: BTreeMap::new(),
+            route: None,
+            explore_returns: 0,
+            approved: false,
+            force_explore: false,
+            started_at: None,
+        }
+    }
+
+    /// Task 1 (the other) started at minute 0; task 2 (blocker) at `blocker_min`; 3 waits on 2.
+    fn world(blocker_min: u64, dependent: State) -> World {
+        let mut w = World::new();
+        for t in [
+            task(1, State::Testing, 0, &[]),
+            task(2, State::Testing, blocker_min, &[]),
+            task(3, dependent, 5, &[2]),
+        ] {
+            w.tasks.insert(t.id, t);
+        }
+        w
+    }
+
+    fn first(w: &World, credit: u64) -> u64 {
+        let rank = |id: u64| {
+            let t = &w.tasks[&TaskId(id)];
+            mason_scheduler::Rank::new(false, 1, 2, ranked_start(w, t, credit), id, false)
+        };
+        if rank(2) < rank(1) {
+            2
+        } else {
+            1
+        }
+    }
+
+    #[test]
+    fn a_blocker_within_the_credit_goes_first() {
+        assert_eq!(first(&world(20, State::Queued), CREDIT), 2);
+    }
+
+    #[test]
+    fn a_blocker_beyond_the_credit_does_not() {
+        assert_eq!(first(&world(40, State::Queued), CREDIT), 1);
+    }
+
+    #[test]
+    fn credit_zero_changes_nothing() {
+        assert_eq!(first(&world(20, State::Queued), 0), 1);
+    }
+
+    #[test]
+    fn a_canceled_dependent_loses_the_credit() {
+        assert_eq!(first(&world(20, State::Canceled), CREDIT), 1);
+    }
+
+    #[test]
+    fn dependents_count_through_other_tasks_and_the_line_names_them() {
+        let mut w = world(20, State::Queued);
+        let t4 = task(4, State::Queued, 6, &[3]);
+        w.tasks.insert(t4.id, t4);
+        assert_eq!(queued_dependents(&w, TaskId(2)), vec![TaskId(3), TaskId(4)]);
+        assert_eq!(
+            credit_line(&w, TaskId(2), CREDIT).unwrap(),
+            "starts 30 min early: #3, #4 wait on it"
+        );
+        assert_eq!(credit_line(&w, TaskId(1), CREDIT), None);
+    }
 }
