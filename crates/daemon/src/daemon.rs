@@ -1293,6 +1293,8 @@ impl Daemon {
             // A task that changes the same files as one in testing, review or landing waits
             // for it to land (s398).
             .filter(|t| self.file_hold(w, t).is_none())
+            // A project at its `max_in_flight` starts nothing, urgent included (#1275).
+            .filter(|t| self.in_flight_hold(w, t.project).is_none())
             .min_by_key(|t| self.queued_rank(t))
             .map(|t| t.id)
     }
