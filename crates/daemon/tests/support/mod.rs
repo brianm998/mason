@@ -1363,7 +1363,6 @@ pub fn crash_sampled(key: &str) -> bool {
 mod crash_sample_tests {
     use super::*;
 
-
     const KEYS: &[&str] = &[
         "batch_formed",
         "batch_merged",
