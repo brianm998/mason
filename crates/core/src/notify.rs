@@ -80,6 +80,7 @@ const fn rule(channel: Channel, after_min: u64) -> Rule {
 pub const CONDITIONS: &[&str] = &[
     "needs_you",
     "diagnosis",
+    "recovery_handoff",
     "failed",
     "landing",
     "daemon_down",
@@ -105,6 +106,7 @@ pub const CONDITIONS: &[&str] = &[
 pub const ALERT_KINDS: &[&str] = &[
     "needs_you",
     "diagnosis",
+    "recovery_handoff",
     "failed",
     "landing",
     "landed",
@@ -226,7 +228,10 @@ impl Routing {
         ];
         put("needs_you", decision.clone());
         // A diagnosis card of a cause outside the task (s1176): the owner decides it like any card.
-        put("diagnosis", decision);
+        put("diagnosis", decision.clone());
+        // The recovery agent could neither fix a task nor recommend an option, and hands it to the
+        // owner with a brief (task 1111): as urgent as a decision.
+        put("recovery_handoff", decision);
         let broke = vec![
             rule(Monitor, 0),
             rule(Sound, 0),
@@ -456,7 +461,7 @@ impl Sound {
 }
 
 /// The kinds that make the decision sound.
-pub const DECISION_KINDS: &[&str] = &["needs_you", "diagnosis"];
+pub const DECISION_KINDS: &[&str] = &["needs_you", "diagnosis", "recovery_handoff"];
 /// The kinds that make the "broke" sound.
 pub const BROKE_KINDS: &[&str] = &[
     "failed",
@@ -493,7 +498,8 @@ pub fn sound_for(kind: &str) -> Sound {
 /// Where the monitors show an open alert (#1259). Each alert is shown in exactly one place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// A task's alert: the task is in the attention list (and on its card) while it is open.
+    /// A task's alert: the monitors list the task while it is open (the Needs you, Proposed
+    /// or Failed section, or its row's wait line) and its page holds the text.
     Attention,
     /// A banner the header already builds from the same condition (pauses, SSH keys, the
     /// definition, a landing freeze, the provider holds): no second banner.
@@ -510,6 +516,7 @@ pub enum Place {
 pub const KIND_PLACES: &[(&str, Place)] = &[
     ("needs_you", Place::Attention),
     ("diagnosis", Place::Attention),
+    ("recovery_handoff", Place::Header),
     ("failed", Place::Attention),
     ("blocked", Place::Attention),
     ("environment", Place::ByKey),
@@ -704,7 +711,7 @@ pub fn summary_sentence(items: &[(String, String)]) -> String {
 /// follows the short subject, and nothing in the result is all capitals.
 pub fn sentence(kind: &str, subject: &str, detail: &str, reminder: bool) -> String {
     // A diagnosis' line is already the sentence: `#<task>: <cause>. Recommended: <label>.`
-    if kind == "diagnosis" && !detail.trim().is_empty() {
+    if matches!(kind, "diagnosis" | "recovery_handoff") && !detail.trim().is_empty() {
         let text = speakable(&one_line(detail, 400));
         let text = if reminder {
             format!("Reminder: {text}")
@@ -828,6 +835,10 @@ mod tests {
         assert_eq!(place_of("cpu-reading", "environment"), Place::Header);
         assert_eq!(place_of("environment:3", "environment"), Place::Attention);
         assert_eq!(place_of("whatever", "unlisted-kind"), Place::Header);
+        assert_eq!(
+            place_of("recovery-handoff:3:9", "recovery_handoff"),
+            Place::Header
+        );
     }
 
     fn items(v: &[(&str, &str, usize)]) -> Vec<(String, String)> {

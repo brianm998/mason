@@ -6,15 +6,18 @@ on 2026-11-27 with nothing to open, because `header` never read the alert table.
 
 ## Where each alert shows (`mason_core::notify::place_of`)
 
-- Attention list (the task's own entry): `needs_you` (question, proposed, approval, circling,
-  red-fix, diagnosis), `failed`, `blocked` (held-blocker), the task `environment:` alerts.
+- The task's own entry (`Place::Attention`): `needs_you` (question, approval and circling in
+  Needs you; proposed in Proposed; red-fix and diagnosis cards on the task page), `failed` (the
+  Failed section), `blocked` (held-blocker) and the task `environment:` alerts (the task row's
+  wait line and its page).
 - An existing banner, no second one: `paused`, `definition`, push-auth (`landing` kind,
   `push-auth:` key), the landing freeze (`frozen:`), `credentials` and every `provider_*` kind
   (the holds banners).
 - A new banner from the open alert (`Place::Header`): `tracker` (stopped: `action`; not
   answering, pending, deps: `warning`), `daemon_bug`, `daemon_down`, `stalled`, `runtime`, `disk`,
   `host_lost`, `git_stuck`, `numbers`, `review`, `debt`, `known_red`, `never_fits`, `long_wait`,
-  `node`, the project `landing` alerts, `cpu-reading`. A kind with no entry also lands here, so a
+  `node`, `recovery_handoff` (`action` level, opens `mason://task/<id>`; no monitor view showed
+  the hand-off's brief line), the project `landing` alerts, `cpu-reading`. A kind with no entry also lands here, so a
   new kind is never invisible; a test fails until it is declared.
 
 The banner's text is the alert's text (cut to one line, the whole text in `detail`), and it is
@@ -23,7 +26,8 @@ stays). `notify::prune` already drops an announcement for a cleared or acknowled
 cleared alert makes no further sound.
 
 `Banner.target` says where "open it to look" leads: `mason://landing` for a project's alert (it
-holds the tracker line), `mason://health` for the rest. Swift and Compose show an Open button.
+holds the tracker line), `mason://task/<id>` for a recovery hand-off, `mason://health` for
+the rest. Swift and Compose show an Open button.
 
 A reload that changes `[tracker]` calls `Hub::refresh`, so a stopped poll tries at once.
 
