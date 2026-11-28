@@ -122,6 +122,7 @@ mod taskcache;
 mod taskedit;
 mod testing;
 mod tracker;
+mod triage;
 mod update;
 mod update_release;
 mod usage;

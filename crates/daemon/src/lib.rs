@@ -132,6 +132,8 @@ pub mod taskedit;
 pub mod thermal;
 pub mod tiermap;
 pub mod tracker;
+pub mod triage;
+pub mod triageguard;
 pub mod tried;
 pub mod update;
 pub mod update_plan;

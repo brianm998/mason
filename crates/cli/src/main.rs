@@ -128,7 +128,7 @@ mason: command-line client for the MASON pipeline
   mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now (a full test follows the record unless --force)
   mason review [status | run]         the nightly pipeline review: its settings, last and next run; run one now
   mason review set [--enabled true|false] [--at HH:MM] [--every-days N] [--model M] [--effort E] [--max-proposals N]
-  mason triage list | review <id> (--agree | --disagree)   the triage agent's sampled suggestions; it never answers
+  mason triage list | review <id> (--agree | --disagree)   triage's audited answers and the command's suggestions
   mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
                                       skip a suite or step by force, even mid-run; records a debt;
                                       --all is a fast track: the task skips the suites, but run_check
@@ -2326,7 +2326,7 @@ fn main() {
                     }
                     for t in list {
                         println!(
-                            "#{:<4} task {:<4} {:<9} {:<9} {}\n      would {}: {}",
+                            "#{:<4} task {:<4} {:<9} {:<9} {}\n      triage {}: {}",
                             t["id"],
                             t["task"],
                             t["status"].as_str().unwrap_or("?"),
@@ -3703,6 +3703,21 @@ fn main() {
                     for l in t["review_rounds"].as_array().into_iter().flatten() {
                         println!("  rounds    {}", l.as_str().unwrap_or(""));
                     }
+                    for x in t["triage"].as_array().into_iter().flatten() {
+                        println!(
+                            "  triage    {}{}: {}",
+                            x["action"].as_str().unwrap_or("?"),
+                            if x["audited"].as_bool().unwrap_or(false) {
+                                " (audited)"
+                            } else {
+                                ""
+                            },
+                            x["answer"].as_str().unwrap_or("")
+                        );
+                        if let Some(w) = x["reasoning"].as_str().filter(|w| !w.is_empty()) {
+                            println!("            why: {w}");
+                        }
+                    }
                     for n in t["owner_notes"].as_array().into_iter().flatten() {
                         println!(
                             "  owner note ({}) {}",
@@ -4733,6 +4748,20 @@ fn print_digest(r: &serde_json::Value) {
             f["project"].as_str().unwrap_or("?"),
             f["kind"].as_str().unwrap_or("?"),
             f["reason"].as_str().unwrap_or("")
+        );
+    }
+    let tri = &r["triage"];
+    if tri["answered_by_triage"].as_u64().unwrap_or(0)
+        + tri["escalated_by_triage"].as_u64().unwrap_or(0)
+        > 0
+    {
+        println!(
+            "Triage: {} answered, {} escalated, {} audited (owner agreed {}, disagreed {})",
+            tri["answered_by_triage"],
+            tri["escalated_by_triage"],
+            tri["audited"],
+            tri["audited_agreed"],
+            tri["audited_disagreed"]
         );
     }
     println!("Flaky: {}", r["flaky"].as_object().map_or(0, |m| m.len()));

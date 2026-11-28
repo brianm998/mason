@@ -488,6 +488,7 @@ fn a_paired_owner_may_set_plain_keys_but_never_the_program_or_guard_keys() {
         "clarity_classifier",
         "card_rewriter",
         "triage.command",
+        "triage.answer",
         "ci.trigger",
         "ci.url",
         "ci.trigger_url",
