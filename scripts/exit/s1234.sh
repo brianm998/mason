@@ -5,7 +5,6 @@
 # sends the check elsewhere (decision 1224). The restart is the files a dead coordinator leaves.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --test nodes a_replay_
-cargo test -q -p mason-daemon --test nodes a_node_job_nobody_can_collect
-cargo test -q -p mason-daemon --lib a_collected_run_is_read_back
-cargo test -q -p mason-daemon --lib last_red_tests::
+# One build and one run: each script has a time limit. The unit tests of the same change run
+# with the cargo suite.
+cargo test -q -p mason-daemon --test nodes -- a_replay_ a_node_job_nobody_can_collect
