@@ -275,6 +275,8 @@ when = ["development", "test_step"]
 # The shard runner behind shard_command (s729/#722); cargo test runs through it.
 "scripts/test-shard.py" = ["cargo-workspace"]
 "scripts/spike/**" = []
+# An analysis script (s1347); nothing runs it.
+"scripts/replay_file_hold.py" = []
 
 [step.land]
 type = "landing"
