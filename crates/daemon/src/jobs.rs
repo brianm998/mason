@@ -2423,7 +2423,20 @@ impl TestChecks {
                     match narrow(scope, crate::scope::wants_tests(&dc)) {
                         Ok(n) => {
                             suite.command = crate::scope::expand(&dc, &n, false);
-                            suite.dev_shard_command = crate::suites::dev_shard_for(&suite, &n);
+                            // A pick with name filters splits too when its recorded time is
+                            // long (#1278).
+                            let est = match &n {
+                                crate::scope::Narrow::Targets(g) => self
+                                    .slots
+                                    .d
+                                    .store
+                                    .target_medians(&self.project, &suite.name)
+                                    .ok()
+                                    .and_then(|m| crate::targettimes::upper_estimate_ms(g, &m)),
+                                _ => None,
+                            };
+                            suite.dev_shard_command =
+                                crate::suites::dev_shard_for_long(&suite, &n, est);
                             // Split across the suite's runners on GitHub (#880, #873).
                             if suite.dev_shard_command.is_some() && suite.shards > 1 {
                                 suite.narrowed = true;
@@ -2504,6 +2517,25 @@ impl TestChecks {
             if feeds_scripts && !small {
                 suite.command = crate::suites::with_cargo_only(&suite.command);
             }
+            let mut uses = if suite.build.is_some() {
+                tests_uses(&self.slots.test_uses)
+            } else {
+                self.slots.test_uses.clone()
+            };
+            for (k, v) in &suite.uses {
+                if !k.starts_with("device:") && !k.starts_with("llm:") {
+                    let have = uses.entry(k.clone()).or_insert(0);
+                    *have = (*have).max(*v);
+                }
+            }
+            // A run filtered to named tests is short: it takes the small lane when the definition
+            // declares one, so it does not queue behind a full run.
+            if small && suite.command != before {
+                uses = small_lane(&def, uses);
+            }
+            // On GitHub or a node the build is the first part of the suite's own run: a second
+            // runner shares no target directory and would compile everything again (#1276).
+            let mut folded: Option<String> = None;
             if let Some(b) = &suite.build {
                 let known = built.iter().find(|(c, _)| c == b).map(|(_, ok)| *ok);
                 let ok = match known {
@@ -2512,6 +2544,29 @@ impl TestChecks {
                             lines.push(format!("{name}: FAILED, the build it shares failed"));
                         }
                         ok
+                    }
+                    None if !build_only && {
+                        let probe = placed(
+                            spec(
+                                format!("{}-{name}", self.id_prefix),
+                                &suite.command,
+                                &uses,
+                                limit,
+                            ),
+                            &suite,
+                        );
+                        let b0 = spec(
+                            format!("{}-{name}-build", self.id_prefix),
+                            b,
+                            &build_uses(),
+                            limit,
+                        );
+                        !crate::hostedcheck::pending(&self.slots.d, &placed(b0, &suite))
+                            && crate::hostedcheck::goes_remote(&self.slots.d, &probe)
+                    } =>
+                    {
+                        folded = Some(b.clone());
+                        true
                     }
                     None => {
                         let bspec = placed(
@@ -2588,7 +2643,7 @@ impl TestChecks {
                     cargo_ran |= covers_scripts;
                     continue;
                 }
-                if light {
+                if light && folded.is_none() {
                     ran_builds.push(format!("build of {name}"));
                 }
             }
@@ -2598,23 +2653,11 @@ impl TestChecks {
                 ));
                 continue;
             }
-            let mut uses = if suite.build.is_some() {
-                tests_uses(&self.slots.test_uses)
-            } else {
-                self.slots.test_uses.clone()
+            let with_build = |mut s: crate::hostedcheck::CheckSpec| {
+                s.build = folded.clone();
+                s
             };
-            for (k, v) in &suite.uses {
-                if !k.starts_with("device:") && !k.starts_with("llm:") {
-                    let have = uses.entry(k.clone()).or_insert(0);
-                    *have = (*have).max(*v);
-                }
-            }
-            // A run filtered to named tests is short: it takes the small lane when the definition
-            // declares one, so it does not queue behind a full run.
-            if small && suite.command != before {
-                uses = small_lane(&def, uses);
-            }
-            let rspec = placed(
+            let rspec = with_build(placed(
                 spec(
                     format!("{}-{name}", self.id_prefix),
                     &suite.command,
@@ -2622,7 +2665,7 @@ impl TestChecks {
                     limit,
                 ),
                 &suite,
-            );
+            ));
             let want = want_of(&self.slots.d, &rspec);
             self.phase(mason_core::checks::CheckPhase::Waiting);
             let merges = self.merges();
@@ -2636,7 +2679,7 @@ impl TestChecks {
             let rspec = if self.merges() == merges {
                 rspec
             } else {
-                placed(
+                with_build(placed(
                     spec(
                         format!("{}-{name}", self.id_prefix),
                         &suite.command,
@@ -2644,7 +2687,7 @@ impl TestChecks {
                         limit,
                     ),
                     &suite,
-                )
+                ))
             };
             self.phase(mason_core::checks::CheckPhase::Running);
             let usual = self.estimate(&name, "run").unwrap_or(0);
@@ -2667,6 +2710,19 @@ impl TestChecks {
             // agent sees one result.
             if stopped_by_fold(&res) {
                 return self.run_suites(dev, scope, light);
+            }
+            // A red build inside the run reads as the separate build did.
+            if let (Some(_), Ok(o)) = (&folded, &res) {
+                if !o.passed && o.phase.as_deref() == Some("build") {
+                    failed = true;
+                    cargo_ran |= covers_scripts;
+                    lines.push(format!(
+                        "{name}: FAILED, its build {}. Last output:\n{}",
+                        if o.timed_out { "timed out" } else { "failed" },
+                        o.output
+                    ));
+                    continue;
+                }
             }
             // A scoped run in which the suite ran no test proves nothing (#1258).
             let ran_nothing = matches!(&res, Ok(o) if o.passed)
@@ -2783,6 +2839,22 @@ impl TestChecks {
             let red = (failed && !failing.is_empty()).then(|| failing.clone());
             save_last_red(&self.log_dir, self.task, self.run, red.as_deref());
             *self.last_red.lock().unwrap_or_else(|e| e.into_inner()) = red;
+            // A develop step's full runs are recorded, so one that goes in circles is seen
+            // (s511), and gets a fresh-eyes diagnosis when it does (task 1269).
+            if self.base_fold.is_some() {
+                let d = &self.slots.d;
+                let _ = d
+                    .store
+                    .put_check_run(self.task, self.run, now_ms(), !failed, &failing);
+                if let Some(circle) = crate::circling::of_task(d, TaskId(self.task)) {
+                    crate::repeatred::on_circling(
+                        d,
+                        TaskId(self.task),
+                        StepRunId(self.run),
+                        circle.tests,
+                    );
+                }
+            }
         }
         if auto_narrowed {
             let n = red.as_ref().map_or(0, |r| r.len());
@@ -2958,7 +3030,15 @@ impl CheckHandler for TestChecks {
                 let fold = {
                     let lock = self.slots.d.repo_lock(*pid);
                     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    crate::basefold::fold(&self.wt, base)
+                    match crate::basefold::needs_fold(
+                        &self.wt,
+                        base,
+                        scope.merge_base,
+                        crate::basefold::FOLD_AFTER_COMMITS,
+                    ) {
+                        Ok(()) => crate::basefold::fold(&self.wt, base),
+                        Err(n) => crate::basefold::BaseFold::Skipped(n),
+                    }
                 };
                 if !matches!(fold, crate::basefold::BaseFold::Current) {
                     tracing::info!(
@@ -3761,12 +3841,9 @@ impl CheckSlots {
                 .broker
                 .declare(name, self.def.resources.get(name).copied().unwrap_or(1));
         }
-        // Ranked as the agent's own step, not the test step: a task that has reached
-        // its test step is further along and goes first (s262). The check used to
-        // rank as the test step so that a long wait could not run the agent out of
-        // time; the wait is now added back to the agent's deadline (`extra`), and on
-        // 2026-11-13 develop checks tied with test steps and took every compile
-        // slot ahead of four tasks already in test.
+        // A check shares its task's place in every queue (#1273): the rank orders by the task's
+        // priority and start, so the step it is ranked as does not matter. It is still ranked
+        // as the agent's own step; the wait is added back to the agent's deadline (`extra`).
         let needs = crate::sched::needs_of(uses, None);
         let needs = if flexible { needs.flexible() } else { needs };
         let rank_step = check_rank_step(&self.step, self.test_step.as_deref());
@@ -4049,6 +4126,30 @@ fn change_validator(
                 problems.push(crate::markers::refusal(&found));
             }
         }
+        // Landing's dropped-lines audit, now: a merge of the base that lost a landed line is
+        // refused with the lines, so the agent fixes it in this round (s1338). Lines the
+        // submission lists under `removes` are on purpose.
+        if !analyst {
+            let removes: Vec<mason_landing::audit::Removal> = args["removes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| {
+                            Some(mason_landing::audit::Removal {
+                                file: r["file"].as_str()?.to_string(),
+                                line: r["line"].as_str()?.to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Ok(dropped) = crate::landing::dropped_in_branch(&wt, &base_ref, "HEAD", &removes)
+            {
+                if !dropped.is_empty() {
+                    problems.push(mason_landing::audit::feedback(&dropped));
+                }
+            }
+        }
         // Nor is a secret or an owner-banned word.
         if let Ok(found) = crate::contentscan::added_since(&content.rules(), &wt, &base_ref, "HEAD")
         {
@@ -4293,6 +4394,19 @@ fn pack_candidates(step_prompt: Option<&str>, kind: &str, reason: Option<&str>) 
     v
 }
 
+/// Is a develop round only about a conflict (with the base, the batch, or dropped lines)? The
+/// merge conflicts now (`conflicts_now`) or the last send-back was a conflict; no other
+/// feedback came with it and the owner left no note.
+fn conflict_only_round(
+    conflicts_now: bool,
+    prior_reason: Option<&str>,
+    prior_blank: bool,
+    no_note: bool,
+) -> bool {
+    let prior_conflict = prior_reason.is_some_and(|r| r.trim() == "conflict");
+    no_note && (prior_conflict || (conflicts_now && prior_blank))
+}
+
 fn agent_job(c: &Ctx) {
     let Some(kind) = contract_kind(c.state) else {
         return c.fail(format!(
@@ -4310,7 +4424,19 @@ fn agent_job(c: &Ctx) {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok());
     let mut feedback = std::fs::read_to_string(dir.join("feedback.txt")).ok();
+    // Whether this round is only about a conflict: nothing but the conflict's own feedback (or
+    // none yet, when the merge conflicts now) and no owner note (s1338).
+    let prior_reason = feedback
+        .as_ref()
+        .and_then(|_| std::fs::read_to_string(dir.join(ROUND_REASON)).ok());
+    let prior_blank = feedback.as_deref().is_none_or(|f| f.trim().is_empty());
     let one_shot = take_retry_note(&dir);
+    let conflict_only = conflict_only_round(
+        conflicts.is_some(),
+        prior_reason.as_deref(),
+        prior_blank,
+        one_shot.is_none(),
+    );
     let note_shown = one_shot.is_some();
     // A launch that never happens must not use the note up (s1287).
     let unshown = one_shot.clone();
@@ -4355,6 +4481,16 @@ fn agent_job(c: &Ctx) {
             }
         }
     }
+    // Four send-backs in all, or two for one reason: the round starts with a diagnosis note
+    // (task 1288). Rounds are still allowed.
+    if kind == StepKind::Develop {
+        if let Some(note) = crate::roundbudget::note(&crate::roundbudget::of_task(&dir)) {
+            feedback = Some(match feedback {
+                Some(f) if !f.trim().is_empty() => format!("{note}\n{f}"),
+                _ => note,
+            });
+        }
+    }
     let decisions = std::fs::read_to_string(dir.join("decisions.txt")).ok();
     // The pipeline review's task: its facts go into the worktree now, it takes no numbers,
     // and its submission is the result file, with nothing committed.
@@ -4397,6 +4533,8 @@ fn agent_job(c: &Ctx) {
     } else {
         None
     };
+    // A conflict round mixed with another reason gets the normal prompt.
+    let round_reason = round_reason.filter(|r| r.trim() != "conflict" || conflict_only);
     let candidates = pack_candidates(c.step.prompt.as_deref(), pack_name, round_reason.as_deref());
     let mut found: Option<String> = None;
     for (i, name) in candidates.iter().enumerate() {
@@ -4428,10 +4566,17 @@ fn agent_job(c: &Ctx) {
                 plan: plan.as_ref(),
                 feedback: feedback.as_deref(),
                 tried: tried.as_deref(),
+                review: kind == StepKind::Review,
             },
         )
     } else {
         match kind {
+            StepKind::Develop if conflict_only && !review_task => crate::prompts::conflict_prompt(
+                c.task.0,
+                &c.title,
+                &c.project,
+                feedback.as_deref().unwrap_or_default(),
+            ),
             StepKind::Develop => crate::prompts::develop_prompt(
                 c.task.0,
                 &c.title,
@@ -6034,6 +6179,16 @@ fn command_job(c: &Ctx) {
                 if let Some(p) = persistent.as_ref().filter(|p| !p.is_empty()) {
                     record(false, p);
                 }
+                // The same red as the round before: a fresh-eyes note for the next develop round
+                // (task 1269). Not on the last round, which has none after it. A red whose tests
+                // were not read breaks the chain.
+                if is_test {
+                    if !rest_new.is_empty() && !crate::exhausted::is_last_round(c) {
+                        crate::repeatred::on_test_red(&c.d, c.task, c.run, &rest_new);
+                    } else {
+                        crate::repeatred::keep_last_red(&c.task_dir(), &rest_new);
+                    }
+                }
                 let (reason, feedback) = match &persistent {
                     Some(p) if k > 0 => {
                         record_flaky(c, &seen, p);
@@ -6715,7 +6870,12 @@ fn land_job(c: &Ctx) {
             let _ = c.d.reload_definition(c.project_id);
         }
         crate::landing::Verdict::SentBack { reason, feedback } => {
-            c.conclude(Outcome::Red, reason, Some(feedback))
+            if reason.starts_with(mason_landing::audit::REASON_PREFIX) {
+                let round = c.round();
+                c.conclude_round(Outcome::Red, reason, Some(feedback), round, "conflict")
+            } else {
+                c.conclude(Outcome::Red, reason, Some(feedback))
+            }
         }
         crate::landing::Verdict::Conflict { reason, feedback } => c.conflict(reason, feedback),
         crate::landing::Verdict::Failed(why) => c.fail(format!("landing failed: {why}")),
@@ -7240,10 +7400,9 @@ mod tests {
     }
 
     #[test]
-    fn a_develop_check_ranks_behind_a_task_already_in_test() {
-        // On 2026-11-13 develop checks ranked as the test step tied with real test
-        // steps, so priority and filing age decided, and four tasks in test waited
-        // behind every older or higher-priority develop agent.
+    fn a_check_ranks_by_its_tasks_start_not_by_how_far_along_the_task_is() {
+        // #1273: an older task's develop check goes ahead of a younger task's test step, and a
+        // higher-priority younger task goes ahead of both.
         let def = mason_definition::parse::parse(
             "schema = 1\nstart = \"develop\"\n\n[step.develop]\ntype = \"agent\"\n\
              category = \"developing\"\nnext = \"test\"\n\n[step.test]\ntype = \"test\"\n\
@@ -7254,13 +7413,14 @@ mod tests {
         let steps = |s: &str| mason_definition::graph::steps_remaining(&def, s);
         let check = check_rank_step("develop", Some("test"));
         assert_eq!(check, "develop");
-        // A high-priority develop check filed long ago, against a normal test step filed later.
-        let develop_check = mason_scheduler::Rank::new(false, steps(check), 1, 100, 1, false);
+        let develop_check = mason_scheduler::Rank::new(false, steps(check), 2, 100, 1, false);
         let test_step = mason_scheduler::Rank::new(false, steps("test"), 2, 900, 2, false);
         assert!(
-            test_step < develop_check,
-            "the task in test goes first: {test_step:?} vs {develop_check:?}"
+            develop_check < test_step,
+            "the older task goes first: {develop_check:?} vs {test_step:?}"
         );
+        let high = mason_scheduler::Rank::new(false, steps("test"), 1, 900, 3, false);
+        assert!(high < develop_check);
     }
 
     // ---- Task 180: the weakening scan at submit_change -----------------------------------
@@ -7440,6 +7600,84 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
         let text = std::fs::read_to_string(note).unwrap();
         assert!(text.contains("scripts/run.sh:2"), "{text}");
+    }
+
+    /// `main` adds `base_line` to `f.txt` after the branch point; the branch merges main and
+    /// resolves with `merged`. Returns the submit result (with `removes`).
+    fn submit_merge(merged: &str, removes: serde_json::Value) -> Result<(), Vec<String>> {
+        let dir = tempfile::tempdir().unwrap().keep();
+        sh(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("f.txt"), "one\ntwo\n").unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-qm", "init"]);
+        sh(&dir, &["checkout", "-q", "-b", "work"]);
+        std::fs::write(dir.join("f.txt"), "one\ntwo\nmine\n").unwrap();
+        sh(&dir, &["commit", "-qam", "work"]);
+        sh(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("f.txt"), "one\ntwo\nlanded line\n").unwrap();
+        sh(&dir, &["commit", "-qam", "landed"]);
+        sh(&dir, &["checkout", "-q", "work"]);
+        let o = mason_landing::git::command()
+            .arg("-C")
+            .arg(&dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["merge", "main", "-m", "merge"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "the merge must conflict");
+        std::fs::write(dir.join("f.txt"), merged).unwrap();
+        sh(&dir, &["commit", "-qam", "resolve"]);
+        let head = git::rev_parse(&dir, "HEAD").unwrap();
+        let v = change_validator(
+            dir.clone(),
+            "main".into(),
+            "work".into(),
+            mason_definition::Capabilities::now(),
+            None,
+            None,
+            Default::default(),
+            Box::new(|| false),
+        );
+        v(
+            "submit_change",
+            &serde_json::json!({"head": head, "removes": removes}),
+        )
+    }
+
+    #[test]
+    fn submit_refuses_a_merge_that_drops_a_landed_line_and_names_it() {
+        let r = submit_merge("one\ntwo\nmine\n", serde_json::json!([]));
+        let problems = r.unwrap_err();
+        assert!(
+            problems.iter().any(|p| p.contains("f.txt: landed line")),
+            "{problems:?}"
+        );
+        let r = submit_merge(
+            "one\ntwo\nmine\n",
+            serde_json::json!([{"file": "f.txt", "line": "landed line", "reason": "mine replaces it"}]),
+        );
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn submit_accepts_a_merge_that_keeps_both_sides() {
+        let r = submit_merge("one\ntwo\nlanded line\nmine\n", serde_json::json!([]));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn a_conflict_round_is_conflict_only_unless_mixed() {
+        // The merge conflicts now, nothing else came with it.
+        assert!(conflict_only_round(true, None, true, true));
+        // The last send-back was a conflict (or dropped lines).
+        assert!(conflict_only_round(false, Some("conflict"), false, true));
+        // A test failure's feedback is still there: mixed.
+        assert!(!conflict_only_round(true, Some("fix"), false, true));
+        // A plain fix round.
+        assert!(!conflict_only_round(false, Some("fix"), false, true));
+        assert!(!conflict_only_round(false, None, true, true));
+        // An owner's note makes it mixed.
+        assert!(!conflict_only_round(true, None, true, false));
     }
 
     #[test]

@@ -457,3 +457,80 @@ fn efforts_are_levels_or_the_running_providers_own_and_anything_else_is_refused(
     let w = mason_definition::validate::warnings(&parse(&m).unwrap(), &claude);
     assert!(w.iter().any(|x| x.path.ends_with(".model")), "{w:?}");
 }
+
+/// develop -> `a` -> `b` -> land, where a and b are the review and test steps in some order.
+fn review_test(review_first: bool) -> String {
+    let review = "[step.review]\ntype = \"agent\"\ncategory = \"review\"\nmax_rounds = 2\non_red = \"develop\"\n";
+    let test = "[step.test]\ntype = \"test\"\ncategory = \"testing\"\nmax_rounds = 2\non_red = \"develop\"\n";
+    let (first, second) = if review_first {
+        (
+            format!("{review}next = \"test\"\n"),
+            format!("{test}next = \"land\"\n"),
+        )
+    } else {
+        (
+            format!("{test}next = \"review\"\n"),
+            format!("{review}next = \"land\"\n"),
+        )
+    };
+    format!(
+        "schema = 1\nstart = \"explore\"\n[step.explore]\ntype = \"agent\"\ncategory = \"exploring\"\nnext = \"develop\"\n[step.develop]\ntype = \"agent\"\ncategory = \"developing\"\nnext = \"{}\"\n{first}{second}[step.land]\ntype = \"landing\"\ncategory = \"landing\"\n",
+        if review_first { "review" } else { "test" }
+    )
+}
+
+#[test]
+fn review_and_test_may_come_in_either_order() {
+    good(&review_test(true));
+    good(&review_test(false));
+}
+
+#[test]
+fn next_between_test_and_review_cannot_loop_or_go_back() {
+    let looped = review_test(true).replace(
+        "max_rounds = 2\non_red = \"develop\"\nnext = \"land\"",
+        "max_rounds = 2\non_red = \"develop\"\nnext = \"review\"",
+    );
+    let p = problems(&looped, &Capabilities::everything());
+    assert!(!p.is_empty(), "a next cycle must be refused");
+    let to_dev = review_test(true).replace("next = \"test\"", "next = \"develop\"");
+    assert!(!problems(&to_dev, &Capabilities::everything()).is_empty());
+}
+
+#[test]
+fn warns_only_when_review_follows_test() {
+    let caps = Capabilities::everything();
+    let w = |t: &str| mason_definition::validate::warnings(&parse(t).unwrap(), &caps);
+    let after = w(&review_test(false));
+    assert!(
+        after
+            .iter()
+            .any(|x| x.message == "a review red re-runs the test step; put review before test"),
+        "{after:?}"
+    );
+    assert!(w(&review_test(true)).is_empty());
+    assert!(w(&line("", "")).is_empty());
+}
+
+#[test]
+fn every_template_validates_without_warnings() {
+    let caps = Capabilities::everything();
+    for dir in [
+        "solo-fast",
+        "reviewed-pr",
+        "batched-ci",
+        "device-mobile",
+        "human-gated",
+    ] {
+        let path = format!(
+            "{}/../../templates/{dir}/mason.toml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let d = parse(&text).unwrap_or_else(|e| panic!("{dir}: {e:?}"));
+        let p = validate(&d, &caps);
+        assert!(p.is_empty(), "{dir}: {p:?}");
+        let w = mason_definition::validate::warnings(&d, &caps);
+        assert!(w.is_empty(), "{dir}: {w:?}");
+    }
+}

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# s236 exit test: a whole-machine request does not starve behind another project's work, and the
-# owner can change a task's priority while its request waits. A real masond with two scratch projects
-# and `[order] max_wait_s = 6`, `priority_first = true`:
+# s236 exit test: a whole-machine request waits behind higher-priority work of another project (no
+# aging since #1273), and the owner can change a task's priority while its request waits. A real
+# masond with two scratch projects:
 #  - alpha: a three-step route (develop, test, land); its test step asks for `exclusive`.
 #  - beta: a two-step route (develop, land); its three tasks each run a stream of
 #    `mason run --needs test-suite` holders (limit 1), ahead of alpha by priority.
-#  1. alpha's exclusive request waits behind beta's stream, then (after max_wait_s) is granted
-#     while beta still has requests waiting.
+#  1. alpha's exclusive request waits behind beta's stream and is still waiting while beta has
+#     requests waiting.
 #  2. `mason task priority <beta task> urgent` moves that task's waiting request ahead of the other
 #     beta requests in `mason resources --json`; a non-owner is refused.
 # Waits poll the state; no fixed sleeps decide a result.
@@ -39,7 +39,7 @@ wait_for() {  # SECONDS DESCRIPTION COMMAND...
 res() { m resources --json | python3 -c "import json,sys; r=json.load(sys.stdin); $1"; }
 
 mkdir -p "$root/c/projects" "$root/d"
-printf '[machine]\ntest-suite = 1\n[order]\nmax_wait_s = 6\npriority_first = true\n' > "$root/c/resources.toml"
+printf '[machine]\ntest-suite = 1\n' > "$root/c/resources.toml"
 
 repo() {  # NAME -> a bare origin and a clone on main with the definition from stdin
   git init -q --bare -b main "$root/$1.git"
@@ -134,27 +134,26 @@ alpha_waiting() { res "sys.exit(0 if any(w['exclusive'] and w['task'] == $a for 
 wait_for 120 "alpha's exclusive request to wait" alpha_waiting
 echo "   alpha #$a waits for the whole machine"
 
-echo "== after max_wait_s it is granted, while beta still has requests waiting"
+echo "== alpha is not granted ahead of beta's higher-priority requests"
 # One reading of the daemon, so both facts are of the same moment.
-granted_with_beta_waiting() {
+alpha_behind_beta() {
   res "
 h = any(x['exclusive'] for x in r['holders'])
 n = sum(1 for w in r['waiting'] if w['task'] in ($b1,$b2,$b3))
-sys.exit(0 if h and n >= 1 else 1)"
+a = any(w['task'] == $a for w in r['waiting'])
+sys.exit(0 if a and not h and n >= 1 else 1)"
 }
-wait_for 120 "alpha's exclusive request to be granted while beta waits" granted_with_beta_waiting
-echo "   granted"
+wait_for 120 "alpha to wait while beta's requests wait" alpha_behind_beta
+echo "   alpha still waits"
 
 echo "== a non-owner cannot change a priority; the owner can, and the request moves"
 if m task priority "$b3" urgent --as someone-else >/dev/null 2>&1; then fail "a non-owner changed a priority"; fi
-# b3's request waits with another beta request ahead of it. Places are counted among requests that
-# have not aged: an aged request goes first whatever its priority (part 1), so it is no part of what
-# a priority change moves. One that ages between the readings only moves b3 up.
-young="ws = [w for w in r['waiting'] if w['task'] in ($b1,$b2,$b3) and (not w['aged'] or w['task'] == $b3)]"
+# b3's request waits with another beta request ahead of it.
+young="ws = [w for w in r['waiting'] if w['task'] in ($b1,$b2,$b3)]"
 behind() { res "
 $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
-sys.exit(0 if i and i[0] >= 1 and ws[i[0]]['priority'] == 1 and not ws[i[0]]['aged'] else 1)"; }
+sys.exit(0 if i and i[0] >= 1 and ws[i[0]]['priority'] == 1 else 1)"; }
 wait_for 120 "b3's request to wait behind another beta request" behind
 before=$(res "
 $young

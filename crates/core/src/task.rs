@@ -193,6 +193,10 @@ pub struct Task {
     pub approved: bool,
     /// "Explore anyway" was asked before the task started.
     pub force_explore: bool,
+    /// When the task was first admitted (#1273). Every queue orders work of one priority by it,
+    /// earliest first. Send-backs, retries, takeovers and moves between states keep it; a
+    /// canceled task that is revived gets a new one. `None` until the first admission.
+    pub started_at: Option<Timestamp>,
 }
 
 impl Task {

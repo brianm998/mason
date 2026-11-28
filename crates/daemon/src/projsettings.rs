@@ -157,6 +157,8 @@ pub static KEYS: &[K] = &[
     k("diagnose", "models", Bool, "true", Plain, Live),
     k("diagnose_model", "models", Str, "null", Plain, Live),
     k("diagnose_effort", "models", Str, "null", Plain, Live),
+    k("diagnose_repeat_model", "models", Str, "null", Plain, Live),
+    k("diagnose_repeat_effort", "models", Str, "null", Plain, Live),
     k(
         "sandbox",
         "models",
@@ -251,6 +253,15 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    k(
+        "max_in_flight",
+        "limits",
+        Int(0, u32::MAX as i64),
+        "null",
+        Plain,
+        Live,
+    ),
+    k("stuck_after_h", "limits", Int(0, NOLIM), "6", Plain, Live),
     k("small_run_s", "limits", Int(0, NOLIM), "180", Plain, Live),
     // -- Testing and builds
     k(

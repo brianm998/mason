@@ -670,8 +670,8 @@ fn an_interactive_caller_goes_ahead_of_pipeline_work() {
     wait_state(&d, t, State::Landed, 60);
 }
 
-/// A `mason run` made on behalf of a task from `develop` (3 steps from landing
-/// in this definition's builtin shape is more than a task in `test`).
+/// A `mason run` made on behalf of a task that started after every real task in the test and has
+/// the lowest priority (a younger task from `develop`).
 fn linked(d: &Arc<Daemon>, label: &str, steps: u32) -> u64 {
     let map = [("compile".to_string(), 1)].into();
     d.broker.lease_open_as(
@@ -679,8 +679,8 @@ fn linked(d: &Arc<Daemon>, label: &str, steps: u32) -> u64 {
         &map,
         Some(mason_daemon::sched::Standing {
             steps_remaining: steps,
-            span: 1,
-            priority: 1,
+            priority: 3,
+            started_at: u64::MAX,
         }),
     )
 }
@@ -701,7 +701,7 @@ fn wait_until_task_holds(d: &Arc<Daemon>, t: TaskId) {
 }
 
 #[test]
-fn a_test_step_outranks_a_task_linked_run_from_a_task_with_more_steps_left() {
+fn a_test_step_outranks_a_task_linked_run_from_a_younger_task() {
     let (_s, d, a, held, t) = queue_test_step_behind_a_holder();
     let l = linked(&d, "task 99 `cargo test`", 9);
     let why = wait_explained(&d, t);
@@ -1028,7 +1028,7 @@ fn file_in(d: &Arc<Daemon>, project: &str, title: &str) -> TaskId {
 }
 
 #[test]
-fn two_projects_share_the_pool_and_admission_follows_progress_through_each_route() {
+fn two_projects_share_the_pool_and_admission_goes_to_the_task_filed_first() {
     let s = Scratch::new("test -f hello.txt", unique_script());
     s.push_files(&[(".mason/mason.toml", DEF_LONG)], "long definition");
     // A second project on its own base branch, with a shorter graph.

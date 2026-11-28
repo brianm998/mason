@@ -167,7 +167,7 @@ impl RunMark {
         v.push((scope.to_string(), task, now_ms(), String::new()));
         Some(RunMark(scope.to_string(), task))
     }
-    fn ran_on(&self, text: &str) {
+    pub(crate) fn ran_on(&self, text: &str) {
         let mut v = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = v.iter_mut().find(|r| r.0 == self.0 && r.1 == self.1) {
             r.3 = text.to_string();
@@ -403,6 +403,15 @@ pub fn row_text(r: &DiagnosisRow) -> String {
                 .join(", ")
         ),
     };
+    if r.verdict == "repeat" {
+        return format!(
+            "Task #{} repeated a red. Diagnosis #{} (a note for the next round, no card): {}. Note: {}",
+            r.task,
+            r.id,
+            a["summary"].as_str().unwrap_or("").trim(),
+            a["note"].as_str().unwrap_or("").trim()
+        );
+    }
     if r.verdict == "none" && card.is_none() {
         // A cause's row too: no task is said to have failed on anything.
         return format!("Diagnosis #{}: {NO_VERDICT}", r.id);
@@ -819,6 +828,33 @@ pub fn session_spec(
             project.diagnose_effort.clone(),
         ),
     );
+    spec_of(text, wt, entry, from)
+}
+
+/// [`session_spec`] for a repeated-red diagnosis (task 1269): the deep tier's model and effort
+/// unless `diagnose_repeat_model` / `diagnose_repeat_effort` name them.
+pub fn repeat_session_spec(
+    text: &str,
+    wt: &std::path::Path,
+    project: &crate::config::ProjectCfg,
+    eff: &crate::tiermap::Effective,
+) -> (SessionSpec, String) {
+    let (entry, from) = crate::tiermap::repeat_entry(
+        eff,
+        (
+            project.diagnose_repeat_model.clone(),
+            project.diagnose_repeat_effort.clone(),
+        ),
+    );
+    spec_of(text, wt, entry, from)
+}
+
+fn spec_of(
+    text: &str,
+    wt: &std::path::Path,
+    entry: mason_definition::tiers::Entry,
+    from: mason_definition::tiers::MapSource,
+) -> (SessionSpec, String) {
     let mut spec = SessionSpec::new(StepKind::Diagnose, text, wt);
     spec.model = entry.model.clone();
     spec.effort = entry.effort.clone();
@@ -1249,6 +1285,7 @@ mod tests {
             explore_returns: 0,
             approved: false,
             force_explore: false,
+            started_at: None,
         };
         assert!(still_needs_you(Some(&t), 2_000), "failed, diagnosed after");
         assert!(
