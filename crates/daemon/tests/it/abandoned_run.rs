@@ -21,8 +21,8 @@ fn lease_of_task(d: &std::sync::Arc<mason_daemon::Daemon>, label: &str, task: u6
         &compile(),
         Some(mason_daemon::sched::Standing {
             steps_remaining: 3,
-            span: 1,
             priority: 1,
+            started_at: 1,
         }),
         None,
         Some("task"),
