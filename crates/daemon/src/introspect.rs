@@ -1531,8 +1531,9 @@ fn evidence_ok_text(e: &str) -> Result<(), String> {
 /// session's answered, escalated and audited (shown to the owner), with how often the owner
 /// agreed on the audited ones they have reviewed.
 fn triage_counts(rows: &[&TriageRow]) -> Value {
-    let (answered, escalated): (Vec<_>, Vec<_>) = rows
+    let (answered, escalated): (Vec<&TriageRow>, Vec<&TriageRow>) = rows
         .iter()
+        .copied()
         .filter(|t| t.action == crate::triage::ANSWERED || t.action == crate::triage::ESCALATED)
         .partition(|t| t.action == crate::triage::ANSWERED);
     let audited: Vec<_> = answered
