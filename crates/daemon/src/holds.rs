@@ -629,6 +629,10 @@ pub fn hold(
 pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let mut out = vec![];
     let now = now_ms();
+    // The oldest in-flight task of a priority that stopped moving (#1275).
+    if let Ok(w) = d.world() {
+        out.extend(d.stuck_alerts(&w, now));
+    }
     for h in d.store.account_holds().unwrap_or_default() {
         if h.until_ms.is_some_and(|u| u <= now) {
             continue;
