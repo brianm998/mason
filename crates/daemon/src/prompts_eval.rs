@@ -200,6 +200,7 @@ pub fn render(case: &Case, p: &ProjectCfg, rev: &str) -> Result<String, String> 
                 plan: plan.as_ref(),
                 feedback: None,
                 tried: None,
+                review: case.step == "review",
             },
         ));
     }
