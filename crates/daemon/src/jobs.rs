@@ -2406,7 +2406,20 @@ impl TestChecks {
                     match narrow(scope, crate::scope::wants_tests(&dc)) {
                         Ok(n) => {
                             suite.command = crate::scope::expand(&dc, &n, false);
-                            suite.dev_shard_command = crate::suites::dev_shard_for(&suite, &n);
+                            // A pick with name filters splits too when its recorded time is
+                            // long (#1278).
+                            let est = match &n {
+                                crate::scope::Narrow::Targets(g) => self
+                                    .slots
+                                    .d
+                                    .store
+                                    .target_medians(&self.project, &suite.name)
+                                    .ok()
+                                    .and_then(|m| crate::targettimes::upper_estimate_ms(g, &m)),
+                                _ => None,
+                            };
+                            suite.dev_shard_command =
+                                crate::suites::dev_shard_for_long(&suite, &n, est);
                             // Split across the suite's runners on GitHub (#880, #873).
                             if suite.dev_shard_command.is_some() && suite.shards > 1 {
                                 suite.narrowed = true;
@@ -2483,6 +2496,25 @@ impl TestChecks {
                 suite.shards = 0;
             }
             let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
+            let mut uses = if suite.build.is_some() {
+                tests_uses(&self.slots.test_uses)
+            } else {
+                self.slots.test_uses.clone()
+            };
+            for (k, v) in &suite.uses {
+                if !k.starts_with("device:") && !k.starts_with("llm:") {
+                    let have = uses.entry(k.clone()).or_insert(0);
+                    *have = (*have).max(*v);
+                }
+            }
+            // A run filtered to named tests is short: it takes the small lane when the definition
+            // declares one, so it does not queue behind a full run.
+            if small && suite.command != before {
+                uses = small_lane(&def, uses);
+            }
+            // On GitHub or a node the build is the first part of the suite's own run: a second
+            // runner shares no target directory and would compile everything again (#1276).
+            let mut folded: Option<String> = None;
             if let Some(b) = &suite.build {
                 let known = built.iter().find(|(c, _)| c == b).map(|(_, ok)| *ok);
                 let ok = match known {
@@ -2491,6 +2523,29 @@ impl TestChecks {
                             lines.push(format!("{name}: FAILED, the build it shares failed"));
                         }
                         ok
+                    }
+                    None if !build_only && {
+                        let probe = placed(
+                            spec(
+                                format!("{}-{name}", self.id_prefix),
+                                &suite.command,
+                                &uses,
+                                limit,
+                            ),
+                            &suite,
+                        );
+                        let b0 = spec(
+                            format!("{}-{name}-build", self.id_prefix),
+                            b,
+                            &build_uses(),
+                            limit,
+                        );
+                        !crate::hostedcheck::pending(&self.slots.d, &placed(b0, &suite))
+                            && crate::hostedcheck::goes_remote(&self.slots.d, &probe)
+                    } =>
+                    {
+                        folded = Some(b.clone());
+                        true
                     }
                     None => {
                         let bspec = placed(
@@ -2567,7 +2622,7 @@ impl TestChecks {
                     cargo_ran |= covers_scripts;
                     continue;
                 }
-                if light {
+                if light && folded.is_none() {
                     ran_builds.push(format!("build of {name}"));
                 }
             }
@@ -2577,23 +2632,11 @@ impl TestChecks {
                 ));
                 continue;
             }
-            let mut uses = if suite.build.is_some() {
-                tests_uses(&self.slots.test_uses)
-            } else {
-                self.slots.test_uses.clone()
+            let with_build = |mut s: crate::hostedcheck::CheckSpec| {
+                s.build = folded.clone();
+                s
             };
-            for (k, v) in &suite.uses {
-                if !k.starts_with("device:") && !k.starts_with("llm:") {
-                    let have = uses.entry(k.clone()).or_insert(0);
-                    *have = (*have).max(*v);
-                }
-            }
-            // A run filtered to named tests is short: it takes the small lane when the definition
-            // declares one, so it does not queue behind a full run.
-            if small && suite.command != before {
-                uses = small_lane(&def, uses);
-            }
-            let rspec = placed(
+            let rspec = with_build(placed(
                 spec(
                     format!("{}-{name}", self.id_prefix),
                     &suite.command,
@@ -2601,7 +2644,7 @@ impl TestChecks {
                     limit,
                 ),
                 &suite,
-            );
+            ));
             let want = want_of(&self.slots.d, &rspec);
             self.phase(mason_core::checks::CheckPhase::Waiting);
             let merges = self.merges();
@@ -2615,7 +2658,7 @@ impl TestChecks {
             let rspec = if self.merges() == merges {
                 rspec
             } else {
-                placed(
+                with_build(placed(
                     spec(
                         format!("{}-{name}", self.id_prefix),
                         &suite.command,
@@ -2623,7 +2666,7 @@ impl TestChecks {
                         limit,
                     ),
                     &suite,
-                )
+                ))
             };
             self.phase(mason_core::checks::CheckPhase::Running);
             let usual = self.estimate(&name, "run").unwrap_or(0);
@@ -2646,6 +2689,19 @@ impl TestChecks {
             // agent sees one result.
             if stopped_by_fold(&res) {
                 return self.run_suites(dev, scope, light);
+            }
+            // A red build inside the run reads as the separate build did.
+            if let (Some(_), Ok(o)) = (&folded, &res) {
+                if !o.passed && o.phase.as_deref() == Some("build") {
+                    failed = true;
+                    cargo_ran |= covers_scripts;
+                    lines.push(format!(
+                        "{name}: FAILED, its build {}. Last output:\n{}",
+                        if o.timed_out { "timed out" } else { "failed" },
+                        o.output
+                    ));
+                    continue;
+                }
             }
             // A scoped run in which the suite ran no test proves nothing (#1258).
             let ran_nothing = matches!(&res, Ok(o) if o.passed)
@@ -2751,6 +2807,22 @@ impl TestChecks {
             let red = (failed && !failing.is_empty()).then(|| failing.clone());
             save_last_red(&self.log_dir, self.task, self.run, red.as_deref());
             *self.last_red.lock().unwrap_or_else(|e| e.into_inner()) = red;
+            // A develop step's full runs are recorded, so one that goes in circles is seen
+            // (s511), and gets a fresh-eyes diagnosis when it does (task 1269).
+            if self.base_fold.is_some() {
+                let d = &self.slots.d;
+                let _ = d
+                    .store
+                    .put_check_run(self.task, self.run, now_ms(), !failed, &failing);
+                if let Some(circle) = crate::circling::of_task(d, TaskId(self.task)) {
+                    crate::repeatred::on_circling(
+                        d,
+                        TaskId(self.task),
+                        StepRunId(self.run),
+                        circle.tests,
+                    );
+                }
+            }
         }
         if auto_narrowed {
             let n = red.as_ref().map_or(0, |r| r.len());
@@ -4331,6 +4403,16 @@ fn agent_job(c: &Ctx) {
             }
         }
     }
+    // Four send-backs in all, or two for one reason: the round starts with a diagnosis note
+    // (task 1288). Rounds are still allowed.
+    if kind == StepKind::Develop {
+        if let Some(note) = crate::roundbudget::note(&crate::roundbudget::of_task(&dir)) {
+            feedback = Some(match feedback {
+                Some(f) if !f.trim().is_empty() => format!("{note}\n{f}"),
+                _ => note,
+            });
+        }
+    }
     let decisions = std::fs::read_to_string(dir.join("decisions.txt")).ok();
     // The pipeline review's task: its facts go into the worktree now, it takes no numbers,
     // and its submission is the result file, with nothing committed.
@@ -4404,6 +4486,7 @@ fn agent_job(c: &Ctx) {
                 plan: plan.as_ref(),
                 feedback: feedback.as_deref(),
                 tried: tried.as_deref(),
+                review: kind == StepKind::Review,
             },
         )
     } else {
@@ -6009,6 +6092,16 @@ fn command_job(c: &Ctx) {
                 // known red. (A timeout, a signal or a red with no names read is never recorded.)
                 if let Some(p) = persistent.as_ref().filter(|p| !p.is_empty()) {
                     record(false, p);
+                }
+                // The same red as the round before: a fresh-eyes note for the next develop round
+                // (task 1269). Not on the last round, which has none after it. A red whose tests
+                // were not read breaks the chain.
+                if is_test {
+                    if !rest_new.is_empty() && !crate::exhausted::is_last_round(c) {
+                        crate::repeatred::on_test_red(&c.d, c.task, c.run, &rest_new);
+                    } else {
+                        crate::repeatred::keep_last_red(&c.task_dir(), &rest_new);
+                    }
                 }
                 let (reason, feedback) = match &persistent {
                     Some(p) if k > 0 => {

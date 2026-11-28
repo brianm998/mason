@@ -120,8 +120,9 @@ pub fn edits_block(task_dir: &std::path::Path) -> Option<String> {
     ))
 }
 
+/// The severity and quote rules of every review prompt, the built-in one and a pack's alike.
 /// What the default review prompt says is worth sending a task back for, and what is not.
-const REVIEW_SEVERITY: &str = "\
+pub const REVIEW_RULES: &str = "\
 Give every finding a severity, \"blocking\" or \"minor\". Only a blocking finding sends the task back; \
 a minor one is kept as advice and never causes a round by itself.\n\
 A finding is blocking when:\n\
@@ -135,7 +136,11 @@ These are not findings; leave them out:\n\
 - anything a linter or the test step catches;\n\
 - wording, style and naming;\n\
 - nits a senior engineer would not raise.\n\
-A wording error in docs is at most minor, unless the task is about that doc.";
+A wording error in docs is at most minor, unless the task is about that doc.\n\n\
+Call submit_review with verdict \"approve\" (with any minor findings), or \"changes\" with at least \
+one concrete blocking finding. Every finding carries a `quote`: one to five lines copied exactly \
+from the diff above or the file at the head (for a finding about something missing, from the task text \
+or the plan); a quote that is not found is refused.";
 
 /// One optional line in every default prompt: real counts, never guesses.
 pub const PROGRESS_LINE: &str = "Optionally call report_progress with real counts when you have them (\"3 of 7 files\", \"all 5 criteria\"); never guess a count.";
@@ -226,12 +231,8 @@ pub fn review_prompt(
          on; look at what it changes against the base branch (git diff {base}...HEAD) and read the code around \
          it. Do not change any files.\n\n{task_text}\n\nThe plan:\n{plan_text}\n\n\
          Check that it does what the task asks, that the acceptance criteria hold, and that it breaks nothing.\n\n\
-         {severity}\n\n\
-         Call submit_review with verdict \"approve\" (with any minor findings), or \"changes\" with at least \
-         one concrete blocking finding. Every finding carries a `quote`: one to five lines copied exactly \
-         from the diff above or the file at the head (for a finding about something missing, from the task text \
-         or the plan); a quote that is not found is refused. {progress}",
-        severity = REVIEW_SEVERITY,
+         {rules} {progress}",
+        rules = REVIEW_RULES,
         progress = PROGRESS_LINE,
         proj = p.id,
         base = p.base_ref(),
@@ -277,13 +278,17 @@ pub struct PackVars<'a> {
     pub feedback: Option<&'a str>,
     /// The "Earlier rounds tried" block, already fenced ([`tried_block`]).
     pub tried: Option<&'a str>,
+    /// True for a review: the pack gets [`REVIEW_RULES`] at `{review_rules}`, or at the end.
+    pub review: bool,
 }
 
 /// The prompt when a pack replaces the default text. Placeholders: `{task}` (the task,
 /// fenced as data: always present, appended if the pack forgets it), `{project}`,
 /// `{number}`, `{base}`, `{plan}`, `{feedback}` (a failed attempt's output; appended when
 /// the pack does not place it, so a retry still learns why it failed), and `{tried}` (what
-/// earlier rounds gave up, fenced as data; appended the same way).
+/// earlier rounds gave up, fenced as data; appended the same way), and `{review_rules}` (a
+/// review's severity and quote rules, [`REVIEW_RULES`]; appended when the pack does not place
+/// it, and empty in other kinds of prompt).
 pub fn from_pack(pack: &str, v: &PackVars) -> String {
     let fence = fenced(&format!("TASK #{}: {}", v.number, v.title), v.trust, v.body);
     let plan = v.plan.map_or_else(
@@ -295,6 +300,7 @@ pub fn from_pack(pack: &str, v: &PackVars) -> String {
         .map(|f| format!("Your previous attempt failed verification. The output was:\n---\n{f}\n---\nFix the cause."))
         .unwrap_or_default();
     let tried = v.tried.unwrap_or_default();
+    let rules = if v.review { REVIEW_RULES } else { "" };
     let (base, number) = (v.project.base_ref(), v.number.to_string());
     // Substituted values are never themselves read for placeholders: one pass.
     let mut out = String::new();
@@ -309,6 +315,7 @@ pub fn from_pack(pack: &str, v: &PackVars) -> String {
             ("{plan}", plan.as_str()),
             ("{feedback}", feedback.as_str()),
             ("{tried}", tried),
+            ("{review_rules}", rules),
             ("{number}", number.as_str()),
         ]
         .into_iter()
@@ -332,6 +339,10 @@ pub fn from_pack(pack: &str, v: &PackVars) -> String {
     if !pack.contains("{feedback}") && !feedback.is_empty() {
         out.push_str("\n\n");
         out.push_str(&feedback);
+    }
+    if !pack.contains("{review_rules}") && !rules.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(rules);
     }
     if !pack.contains("{tried}") && !tried.is_empty() {
         out.push_str("\n\n");
@@ -367,6 +378,8 @@ mod tests {
             diagnose: true,
             diagnose_model: None,
             diagnose_effort: None,
+            diagnose_repeat_model: None,
+            diagnose_repeat_effort: None,
             review_validate: true,
             validate_model: None,
             validate_effort: None,
@@ -407,6 +420,47 @@ mod tests {
             "the text sits inside the fence"
         );
         assert!(!p[..fence_start].contains("push --force"));
+    }
+
+    #[test]
+    fn a_review_pack_gets_the_rules_once_at_the_end_or_where_it_says() {
+        let pr = proj();
+        let vars = PackVars {
+            number: 9,
+            title: "T",
+            body: "B",
+            trust: TrustSource::Owner,
+            project: &pr,
+            plan: None,
+            feedback: None,
+            tried: None,
+            review: true,
+        };
+        let out = from_pack("Review it. {task}", &vars);
+        assert_eq!(out.matches(REVIEW_RULES).count(), 1);
+        assert!(out.ends_with(REVIEW_RULES));
+        let placed = from_pack("Start.\n{review_rules}\nThen: {task}\nEnd.", &vars);
+        assert_eq!(placed.matches(REVIEW_RULES).count(), 1);
+        let at = placed.find(REVIEW_RULES).unwrap();
+        assert!(placed[..at].ends_with("Start.\n"));
+        assert!(placed[at + REVIEW_RULES.len()..].starts_with("\nThen: "));
+        // Other kinds of prompt get none.
+        let other = PackVars {
+            review: false,
+            ..vars
+        };
+        assert!(!from_pack("{review_rules}\n{task}", &other).contains("blocking"));
+    }
+
+    #[test]
+    fn the_built_in_review_prompt_is_unchanged() {
+        let p = review_prompt(3, "T", "B", TrustSource::Owner, &proj(), None);
+        assert_eq!(p.matches(REVIEW_RULES).count(), 1);
+        assert!(
+            p.contains("is refused. Optionally call report_progress")
+                || p.contains("a quote that is not found is refused. Optionally")
+        );
+        assert!(p.contains("A wording error in docs is at most minor, unless the task is about that doc.\n\nCall submit_review with verdict \"approve\""));
     }
 
     #[test]
@@ -475,6 +529,7 @@ mod tests {
             plan: None,
             feedback,
             tried: None,
+            review: false,
         };
         let pack = "House rules for {project} (task {number}, base {base}): small commits.\n{task}\nThen stop.";
         let out = from_pack(pack, &vars(None));
@@ -646,6 +701,7 @@ mod tests {
             plan: None,
             feedback: None,
             tried: Some(&block),
+            review: false,
         };
         let appended = from_pack("Be brief. {task}", &vars);
         assert!(appended.ends_with(&block), "{appended}");
@@ -656,6 +712,7 @@ mod tests {
             "[{tried}] {task}",
             &PackVars {
                 tried: None,
+                review: false,
                 ..vars
             },
         );
