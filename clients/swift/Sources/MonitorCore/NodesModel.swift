@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import MasonProtocol
 
 /// Running work on other Macs (`docs/nodes.md`). Two views of the same feature:
 /// on a Mac that serves as a node, the owner's switch ("Accept work from other Macs"), which is the
@@ -192,7 +193,8 @@ extension MonitorModel {
         let name = String(r.id.dropFirst("node-max-jobs:".count))
         if r.ok {
             let v = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any]
-            nodeNotices[name] = v?["note"] as? String ?? "saved"
+            let note = v?["note"] as? String
+            nodeNotices[name] = note ?? "saved"
             loadNodes()
         } else {
             nodeNotices[name] = r.error
