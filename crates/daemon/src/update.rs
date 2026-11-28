@@ -2822,7 +2822,7 @@ mod tests {
     fn a_waiting_update_names_the_running_checks_and_what_update_now_drops() {
         let check = "#1291 check (exit-scripts, marmot, 12 min)".to_string();
         assert_eq!(
-            wait_text(&[check.clone()], &[]),
+            wait_text(std::slice::from_ref(&check), &[]),
             format!("waiting for 1 check: {check}")
         );
         assert_eq!(
