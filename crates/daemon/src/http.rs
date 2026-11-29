@@ -473,8 +473,7 @@ async fn add_task(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
                 ));
             };
             // Filed from the owner's own CLI.
-            let (task, seq) = file_request(&d2, pid, &b, TrustSource::Owner)
-                .map_err(|(code, why)| fail(code, why))?;
+            let (task, seq) = file_request(&d2, pid, &b, TrustSource::Owner)?;
             Ok(json!({"task": task, "seq": seq}))
         })
         .await
@@ -489,12 +488,7 @@ pub(crate) fn file_request(
     pid: ProjectId,
     b: &Value,
     trust: TrustSource,
-) -> Result<(Option<u64>, u64), (StatusCode, String)> {
-    let refused = |code: StatusCode, why: &str| (code, why.to_string());
-    let filing_store_err = |e: mason_store::StoreError| {
-        let why = e.to_string();
-        (store_err(e).0, why)
-    };
+) -> Result<(Option<u64>, u64), (StatusCode, Json<Value>)> {
     // A proposal spends nothing, so only the cooldown refuses it (decision 0046).
     let proposed = b["proposed"].as_bool().unwrap_or(false);
     if proposed {
@@ -502,27 +496,27 @@ pub(crate) fn file_request(
     } else {
         crate::selfguard::check_filing_as(d, pid, trust)
     }
-    .map_err(|e| refused(StatusCode::TOO_MANY_REQUESTS, e))?;
+    .map_err(|e| fail(StatusCode::TOO_MANY_REQUESTS, e))?;
     let title = b["title"].as_str().unwrap_or_default().trim().to_string();
     if title.is_empty() || title.chars().count() > 200 {
-        return Err(refused(
+        return Err(fail(
             StatusCode::BAD_REQUEST,
             "title must be 1 to 200 characters",
         ));
     }
     let filing = mason_definition::filing::parse(b["body"].as_str().unwrap_or_default());
     mason_definition::filing::refuse_run_on_claim(&filing)
-        .map_err(|e| refused(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     // Where its runs go (#699): the owner's choice, written with the filing.
     let run_on = match b["run_on"].as_str() {
         None => None,
         Some(v) => {
             mason_definition::layers::check_override(
-                d.current_def(pid),
+                &d.current_def(pid),
                 mason_definition::layers::RUN_ON,
                 v,
             )
-            .map_err(|e| refused(StatusCode::BAD_REQUEST, e))?;
+            .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
             Some(v.to_string())
         }
     };
@@ -531,7 +525,7 @@ pub(crate) fn file_request(
         || (trust == TrustSource::Owner && filing.explored);
     let body = filing.body;
     if body.len() > 100_000 {
-        return Err(refused(
+        return Err(fail(
             StatusCode::BAD_REQUEST,
             "body is limited to 100,000 bytes",
         ));
@@ -539,15 +533,15 @@ pub(crate) fn file_request(
     if crate::numbers::stage_of_task(&title, &body).is_none() {
         let room = d.project(pid).is_none_or(|p| d.adhoc_exit_room(p));
         if !room {
-            return Err(refused(
-                        StatusCode::CONFLICT,
-                        format!(
-                            "the range of stage and exit-script numbers for ad-hoc tasks (from {} to {}) is used up; \
-                             widening the `s[0-9][0-9][0-9][0-9].sh` glob is a gate change that waits for the owner",
-                            d.cfg.adhoc_exit_start,
-                            crate::numbers::EXIT_CEILING
-                        ),
-                    ));
+            return Err(fail(
+                StatusCode::CONFLICT,
+                format!(
+                    "the range of stage and exit-script numbers for ad-hoc tasks (from {} to {}) is used up; \
+                     widening the `s[0-9][0-9][0-9][0-9].sh` glob is a gate change that waits for the owner",
+                    d.cfg.adhoc_exit_start,
+                    crate::numbers::EXIT_CEILING
+                ),
+            ));
         }
     }
     let priority = match b["priority"].as_str().unwrap_or("normal") {
@@ -556,7 +550,7 @@ pub(crate) fn file_request(
         "normal" => Priority::Normal,
         "low" => Priority::Low,
         o => {
-            return Err(refused(
+            return Err(fail(
                 StatusCode::BAD_REQUEST,
                 format!("unknown priority {o:?}"),
             ))
@@ -564,8 +558,8 @@ pub(crate) fn file_request(
     };
     let after = parse_after(&b["after"])
         .and_then(|ids| check_after(d, &ids).map(|()| ids))
-        .map_err(|e| refused(StatusCode::BAD_REQUEST, e))?;
-    let appended = d2
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let appended = d
         .emit(EventKind::TaskFiled {
             project: pid,
             title,
@@ -577,7 +571,7 @@ pub(crate) fn file_request(
             blockers: after,
             not_before: None,
         })
-        .map_err(filing_store_err)?;
+        .map_err(store_err)?;
     let task = appended.effects.iter().find_map(|e| {
         if let Effect::TaskCreated { task } = e {
             Some(task.0)
@@ -588,7 +582,7 @@ pub(crate) fn file_request(
     if let (Some(t), Some(v)) = (task, run_on) {
         d.store
             .set_task_override(t, mason_definition::layers::RUN_ON, &v, "owner", now_ms())
-            .map_err(filing_store_err)?;
+            .map_err(store_err)?;
     }
     Ok((task, appended.seq))
 }

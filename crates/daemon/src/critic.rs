@@ -511,7 +511,7 @@ fn split(c: &Ctx, dir: &Path, mut begun: Value) -> bool {
             }
             other => {
                 let why = match other {
-                    Err((_, why)) => why,
+                    Err((_, body)) => body.0["error"].as_str().unwrap_or_default().to_string(),
                     Ok(_) => "the task was not created".into(),
                 };
                 abandon_split(d, dir, c.task, &filed, &why);

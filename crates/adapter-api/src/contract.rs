@@ -934,10 +934,9 @@ fn strings(a: &Value, key: &str, out: &mut Vec<String>) -> Vec<String> {
 }
 
 fn critique_problems(a: &Value, p: &mut Vec<String>) {
-    if !a
-        .get("estimated_minutes")
+    if a.get("estimated_minutes")
         .and_then(Value::as_u64)
-        .is_some_and(|n| n >= 1)
+        .is_none_or(|n| n < 1)
     {
         p.push("estimated_minutes: required, a whole number from 1".into());
     }
