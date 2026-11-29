@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s740 exit test: the thermal limits test has enough compile slots.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s171 exit test: the digest groups waits by what was waited for.
 # A daemon with a `compile` limit of 1 and two tasks whose test steps need it (the slot is held
 # from outside, so both queue); then the digest has one `compile` row with a count of at least 1

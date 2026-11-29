@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s354 exit test: a long interactive command is one short line with the whole command beside it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

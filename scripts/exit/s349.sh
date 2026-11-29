@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s349 exit test, changed by #1273: aging is gone. An older task goes first however far along a
 # younger one is, and a landing goes before both.
 set -euo pipefail

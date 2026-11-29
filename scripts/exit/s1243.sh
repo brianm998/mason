@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1243 exit test: with a scratch coordinator and node and fake exit scripts, a sharded suite on the
 # node runs each script once, and a rerun after an exhausted budget finishes the remainder
 # (decision 1233).

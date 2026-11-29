@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s81 exit test: every git and shell call has a deadline. Unit tests for the process
 # runner and git::run, the CPU reading's age, and a real masond against a remote that
 # is a local TCP listener that never answers.

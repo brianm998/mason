@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s477 exit test: the holds target and the crash and landing_crash modules of mason-daemon pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

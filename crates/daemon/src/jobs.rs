@@ -2419,6 +2419,11 @@ impl TestChecks {
         // their own cargo-test parts (#1291). Not for a run of named tests only, nor a fast
         // track: neither runs what those parts would.
         let mut cargo_ran = false;
+        // The cargo-only exit scripts whose cargo tests passed in that run (#1281).
+        let mut cargo_passed: Vec<String> = vec![];
+        let exit_runs = sels
+            .iter()
+            .any(|s| s.selected && crate::suites::runs_changed_exit_scripts(&s.suite));
         for sel in &sels {
             if !sel.selected {
                 lines.push(format!("{}: not run, {}", sel.suite.name, sel.why));
@@ -2520,6 +2525,8 @@ impl TestChecks {
             let limit = suite.timeout.unwrap_or(self.timeout).min(self.timeout);
             // The one function that decides where runs go (#698) is asked for this suite.
             let tests_ran = cargo_ran;
+            let passed_here = cargo_passed.join(" ");
+            let feeds_scripts = !light && exit_runs && name == crate::suites::CARGO_SUITE;
             let placed = |mut s: crate::hostedcheck::CheckSpec, suite: &mason_testing::Suite| {
                 // Under a skip the check is the only run of the added scripts: a script too
                 // slow for it stays a failure.
@@ -2529,7 +2536,17 @@ impl TestChecks {
                     if tests_ran {
                         s.env
                             .push((crate::suites::TESTS_ALREADY_RAN_ENV.into(), "1".into()));
+                        if !passed_here.is_empty() {
+                            s.env.push((
+                                crate::suites::CARGO_ONLY_PASSED_ENV.into(),
+                                passed_here.clone(),
+                            ));
+                        }
                     }
+                }
+                if feeds_scripts {
+                    s.env
+                        .push((crate::suites::CARGO_ONLY_EXTRAS_ENV.into(), "1".into()));
                 }
                 s.place = Some((Some(TaskId(self.task)), Box::new(suite.clone())));
                 // A skip while it waits or runs ends it (#873).
@@ -2778,6 +2795,10 @@ impl TestChecks {
                 suite.shards = 0;
             }
             let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
+            // The cargo-only exit scripts' cargo tests run with this suite's (#1281).
+            if feeds_scripts && !small {
+                suite.command = crate::suites::with_cargo_only(&suite.command);
+            }
             let mut uses = if suite.build.is_some() {
                 tests_uses(&self.slots.test_uses)
             } else {
@@ -3017,6 +3038,11 @@ impl TestChecks {
                 continue;
             }
             cargo_ran |= covers_scripts && res.is_ok();
+            if let (true, Ok(o)) = (covers_scripts, &res) {
+                let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                    .unwrap_or_else(|| o.full.clone());
+                cargo_passed = crate::suites::cargo_only_passed_in(&text);
+            }
             let too_slow = res
                 .as_ref()
                 .ok()
@@ -3026,6 +3052,12 @@ impl TestChecks {
                         .unwrap_or_else(|| o.full.clone());
                     crate::suites::too_slow_note(&name, &text)
                 });
+            if let (true, Ok(o)) = (crate::suites::runs_changed_exit_scripts(&suite), &res) {
+                let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                    .unwrap_or_else(|| o.full.clone());
+                let n = crate::suites::from_cargo_count(text.lines());
+                lines.extend(crate::suites::from_cargo_note(&name, n));
+            }
             match &res {
                 Ok(o) if o.passed => {
                     // A pass over what changed since the green (or over the branch's whole

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # A takeover waits for running landing batches (s184): the drain tests hold a batch in its
 # verify phase, assert the update waits and holds new batches, and that it ends when the batch does.
 set -euo pipefail

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s292 exit test: a project whose [tracker] is a plugin imports an issue through it, a suite's
 # results come from a parser plugin, and the adapter conformance kits pass against plugin
 # adapters. Plugins are built only from approved hashes.

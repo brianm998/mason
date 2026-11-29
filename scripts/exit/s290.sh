@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s290 exit test: the project file's settings are listed.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

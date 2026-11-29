@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # favor-local runs here until this machine is overloaded, then spills to GitHub (s818, decision 0811).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

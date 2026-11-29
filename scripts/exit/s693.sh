@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s693 exit test: a landing batch merges the head a task submitted, not its live branch.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

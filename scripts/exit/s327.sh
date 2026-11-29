@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s327 exit test: after fake CPU readings, a history query returns them in order with
 # per-share values, and task shares carry their project.
 set -euo pipefail

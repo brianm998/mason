@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s681 exit test: a converted all-compile request (an agent's --exclusive) has s552's bound and
 # backfill, scoped to compile: with one compile holder that never finishes, the waiters behind
 # it are granted after the bound, short work passes before it, and the request still goes first

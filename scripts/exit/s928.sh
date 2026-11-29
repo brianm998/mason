@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # CI-watch jobs are keyed by the workflow's name, and old title-keyed state is dropped (s928, 0921).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s243 exit test: with a command blocked and view-pool threads held, a session
 # still answers pings and delivers the TASK_DETAIL view.
 set -euo pipefail

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s743 exit test: a develop agent's run_check is placed by the switch and the task's choice.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
