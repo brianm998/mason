@@ -4570,6 +4570,23 @@ fn print_report(r: &serde_json::Value) {
         r["flaky"]["sightings"],
         r["open_debts"].as_array().map_or(0, Vec::len)
     );
+    let ledger = r["ledger_runs"].as_array().cloned().unwrap_or_default();
+    if !ledger.is_empty() {
+        println!("known-red re-runs after landings (wall time; floor is the test-wait floor they ran under):");
+        let secs = |v: &serde_json::Value| format!("{:.0}s", v.as_f64().unwrap_or(0.0) / 1000.0);
+        for l in &ledger {
+            println!(
+                "  {} {}: {} run(s), median {}, longest {}, total {}, floor {}s",
+                l["project"].as_str().unwrap_or(""),
+                l["suite"].as_str().unwrap_or(""),
+                l["runs"],
+                secs(&l["median_ms"]),
+                secs(&l["max_ms"]),
+                secs(&l["total_ms"]),
+                l["floor_s"]
+            );
+        }
+    }
     let slow = r["slowest_tests"].as_array().cloned().unwrap_or_default();
     if !slow.is_empty() {
         println!("slowest tests (median run time of the last runs, without the wait for a test world; share of the suite's tests):");

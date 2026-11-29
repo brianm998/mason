@@ -985,6 +985,18 @@ const STEPS: &[&str] = &[
          tests TEXT NOT NULL,
          PRIMARY KEY (task, suite)
      );",
+    // The wall time of each post-landing re-run of a suite's known-red tests (task 1380,
+    // decision 1398), with the test-wait floor it ran under: what `mason report` shows.
+    // Additive.
+    "CREATE TABLE ledger_runs (
+         id       INTEGER PRIMARY KEY AUTOINCREMENT,
+         project  TEXT NOT NULL,
+         task     INTEGER NOT NULL,
+         suite    TEXT NOT NULL,
+         ms       INTEGER NOT NULL,
+         floor_s  INTEGER NOT NULL,
+         at_ms    INTEGER NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
