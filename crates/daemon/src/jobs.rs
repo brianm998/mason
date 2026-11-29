@@ -140,6 +140,34 @@ fn save_feedback(
     append_history(dir, run.0, step, reason, feedback);
 }
 
+/// Send a landed task whose change was reverted back to developing (decision 1401), with the
+/// red as its feedback. The feedback is written first: the step starts with the event.
+pub(crate) fn reopen(d: &Arc<Daemon>, task: TaskId, reason: &str, feedback: &str) -> bool {
+    let run = d.world().ok().map_or(0, |w| {
+        w.step_runs
+            .values()
+            .filter(|r| r.task == task)
+            .map(|r| r.id.0)
+            .max()
+            .unwrap_or(0)
+    });
+    save_feedback(
+        &d.task_dir(task),
+        StepRunId(run),
+        "land",
+        reason,
+        feedback,
+        "fix",
+    );
+    d.emit(EventKind::Reopened {
+        task,
+        reason: reason.to_string(),
+        to_step: String::new(),
+    })
+    .map_err(|e| tracing::warn!(task = task.0, "cannot reopen the task: {e}"))
+    .is_ok()
+}
+
 /// Is the next test round the last one the test step will give (another red would fail the
 /// task), after at least one red round? `done`: test rounds that went red so far.
 pub(crate) fn last_round_ahead(done: u32, max_rounds: u32) -> bool {

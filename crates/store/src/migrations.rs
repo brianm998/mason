@@ -985,6 +985,18 @@ const STEPS: &[&str] = &[
          tests TEXT NOT NULL,
          PRIMARY KEY (task, suite)
      );",
+    // (#1384, decision 1401) the base a batch was promoted onto (empty: not recorded), and
+    // what the daemon did, or would do, about a batch that turned the base red. Additive.
+    "ALTER TABLE batches ADD COLUMN base_tip TEXT NOT NULL DEFAULT '';
+     CREATE TABLE revert_log (
+         batch   INTEGER PRIMARY KEY,
+         project TEXT NOT NULL,
+         at      INTEGER NOT NULL,
+         action  TEXT NOT NULL,
+         red_sha TEXT NOT NULL,
+         revert  TEXT NOT NULL,
+         detail  TEXT NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
