@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1116 exit test: a failed task holds its diagnosis card and the owner answers it like any other.
 # The daemon tests use the fake adapter:
 #   a_failed_task_holds_the_card_until_it_is_dismissed_or_retried  (card, actions, 409, 403, 400)

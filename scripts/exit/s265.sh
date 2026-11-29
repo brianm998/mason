@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s265 exit test: Unix keeps exec; the platform and daemon update tests pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s996 exit test: the local fallback counts the queue, settles the hold, takes its lease before
 # giving up GitHub, and a withdrawn broker request ends its wait. Fake GitHub, fake readings.
 set -euo pipefail

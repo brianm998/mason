@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s961 exit test: the transport tests and the gated daemon code still pass on unix.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

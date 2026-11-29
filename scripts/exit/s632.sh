@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s632 exit test: narrowing drops the paths the impact map sends to other suites (#616).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

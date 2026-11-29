@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s417 exit test: an agent's mason run wait is credited as it goes and survives a daemon restart.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

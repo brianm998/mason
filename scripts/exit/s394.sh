@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 394 exit test: a red batch that blame cannot pin is split to find who breaks it.
 #  1. Three tasks, one breaks a suite: the other two land, the one goes back with the red,
 #     and the batch's note shows the split (real masond, real git, real suites).

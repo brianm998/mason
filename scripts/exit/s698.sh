@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s698 exit test: a fixture history (no network) where `lint` and `test` are both red and a
 # ticket citing the run names only `CI/lint` files `test` once; two shards red on the same
 # script (s638) are filed once together; a failure an open task names is attached; a repeat

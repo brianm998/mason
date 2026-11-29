@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 174 exit test: a red landing batch is compared with the base branch's own CI.
 #  1. The pure rules (core): pytest and cargo failures are read; the same tests with the same
 #     text are "red on base"; other text is held for the owner; a test or job green on the base,

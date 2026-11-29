@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s181 exit test: the wait_share finding lists what was waited on.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

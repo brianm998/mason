@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s509 exit test: a skipped-test batch runs the fast unit tier; a merge that breaks a unit test is parked naming it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

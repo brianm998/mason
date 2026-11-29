@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s241 exit test: a fake release is downloaded, verified and self-tested by `mason update --check`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

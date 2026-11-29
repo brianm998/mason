@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1221 exit test: an under-granted run with no local fallback waits for runner units (decision 1211).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

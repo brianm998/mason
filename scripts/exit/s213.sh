@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 213 exit test: a CI red confined to jobs that map to local suites (`[ci.local]` in
 # landing.toml) is searched for with those suites, not with more CI runs.
 #  1. The config parses `[ci.local]` and rejects malformed ones.

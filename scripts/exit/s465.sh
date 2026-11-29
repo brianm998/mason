@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s465 exit test: one wait is one finding.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
