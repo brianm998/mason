@@ -403,7 +403,8 @@ mod tests {
     use mason_core::{FailClass, Next, Priority, ProjectId, Timestamp, TrustSource};
 
     fn script() -> Vec<Event> {
-        let (p, t) = (ProjectId(1), TaskId(1));
+        // The reducer gives the first task filed the id 0.
+        let (p, t) = (ProjectId(1), TaskId(0));
         let step = |step: &str, state| {
             Some(Next {
                 step: step.into(),
@@ -513,7 +514,7 @@ mod tests {
         let (tasks, steps, waits) = (of(&f, "task"), of(&f, "step"), of(&f, "wait"));
         assert_eq!((tasks.len(), steps.len(), waits.len()), (2, 3, 1));
         let ids = Ids::new("seed");
-        assert!(f.spans.iter().all(|s| s.trace == ids.trace(TaskId(1))));
+        assert!(f.spans.iter().all(|s| s.trace == ids.trace(TaskId(0))));
         // The first task span ends when the step fails; the retry opens another.
         assert_eq!((tasks[0].start_ms, tasks[0].end_ms), (5_000, 12_000));
         assert_eq!((tasks[1].start_ms, tasks[1].end_ms), (20_000, 25_000));
@@ -572,7 +573,7 @@ mod tests {
             panic!("a step span names its run");
         };
         assert_eq!(
-            Ids::new("seed").traceparent(TaskId(1), StepRunId(*run)),
+            Ids::new("seed").traceparent(TaskId(0), StepRunId(*run)),
             format!("00-{}-{}-01", first.trace.hex(), first.id.hex())
         );
     }

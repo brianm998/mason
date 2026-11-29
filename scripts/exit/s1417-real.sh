@@ -80,16 +80,18 @@ TOML
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 m task add "say hello" --project scratch --explored --body "x" >/dev/null
+task=$(m task list | sed -n 's/^#\([0-9]*\) .*say hello.*/\1/p')
+[ -n "$task" ]
 
 # The task's own span is the last to arrive: it ends when the task lands.
 end=$((SECONDS + ${LAND_WAIT:-300}))
-until grep -q '"task #1"' "$root/otlp.jsonl" 2>/dev/null; do
-  [ $SECONDS -lt $end ] || { echo "no task span arrived" >&2; m task show 1 >&2 || true; tail -30 "$root/masond.log" >&2; exit 1; }
+until grep -q "\"task #$task\"" "$root/otlp.jsonl" 2>/dev/null; do
+  [ $SECONDS -lt $end ] || { echo "no task span arrived" >&2; m task show "$task" >&2 || true; tail -30 "$root/masond.log" >&2; exit 1; }
   sleep 0.3
 done
 cat > "$root/sink/check.py" <<'PY'
 import json, sys
-log, env = sys.argv[1], sys.argv[2]
+log, env, number = sys.argv[1], sys.argv[2], sys.argv[3]
 spans, metrics = [], set()
 for line in open(log):
     r = json.loads(line)
@@ -101,7 +103,7 @@ def attr(s, k):
     for a in s["attributes"]:
         if a["key"] == k:
             return a["value"].get("stringValue", a["value"].get("intValue"))
-mine = [s for s in spans if attr(s, "mason.task") == "1"]
+mine = [s for s in spans if attr(s, "mason.task") == number]
 task = [s for s in mine if attr(s, "mason.kind") == "task"]
 steps = [s for s in mine if attr(s, "mason.kind") == "step"]
 assert len(task) == 1 and attr(task[0], "mason.outcome") == "landed", task
@@ -117,6 +119,6 @@ for s in sorted(mine, key=lambda s: int(s["startTimeUnixNano"])):
     print("   %-8s %-28s %6d ms" % (attr(s, "mason.kind"), s["name"], ms))
 print("   trace %s; metrics: %s" % (task[0]["traceId"], ", ".join(sorted(metrics))))
 PY
-python3 -I "$root/sink/check.py" "$root/otlp.jsonl" "$root/agent-env"
+python3 -I "$root/sink/check.py" "$root/otlp.jsonl" "$root/agent-env" "$task"
 m digest --days 1 | grep "Tokens per landed task: [0-9]"
 echo "OK s1417-real"
