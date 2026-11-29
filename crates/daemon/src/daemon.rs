@@ -66,6 +66,8 @@ pub struct Daemon {
     pub(crate) agent_holds: crate::agentbin::Holds,
     /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
+    /// The checks and test-step suites running now, which a takeover waits for (#1329).
+    pub live: crate::livework::Live,
     fetch_locks: Mutex<HashMap<PathBuf, Arc<Mutex<Option<std::time::Instant>>>>>,
     /// Per project: when its fetches began failing (ms) and the last error. A success removes it.
     fetch_failures: Mutex<HashMap<ProjectId, (u64, String)>>,
@@ -325,6 +327,7 @@ impl Daemon {
             file_held: Mutex::default(),
             agent_holds: Default::default(),
             parked: Mutex::default(),
+            live: Default::default(),
             repo_locks: Mutex::default(),
             fetch_locks: Mutex::default(),
             fetch_failures: Mutex::default(),
