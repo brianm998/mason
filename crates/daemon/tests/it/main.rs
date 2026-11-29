@@ -32,6 +32,7 @@ mod crash;
 mod credentials;
 mod deadline_extension;
 mod definitions;
+mod deps_schedule;
 mod diagnose_answer;
 mod diagnose_cause;
 mod diagnose_retry;

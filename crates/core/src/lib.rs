@@ -10,6 +10,7 @@ pub mod checks;
 pub mod ci_schedule;
 pub mod ci_stuck;
 pub mod ci_watch;
+pub mod deps;
 mod entities;
 mod event;
 pub mod full_test;

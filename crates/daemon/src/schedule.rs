@@ -17,9 +17,13 @@
 //! - `ci`: dispatches a slow CI workflow on the base branch when it matters, follows the run,
 //!   reruns its failed jobs once and files tasks for the reds and the flakes (`ci_schedule`).
 //!   Off unless configured.
+//! - `deps`: the project's `command` lists outdated dependencies; releases older than `min_age`
+//!   (7 days) are filed as one task per ecosystem and level, proposed unless `queue` names the
+//!   level (`deps_schedule`).
 
 use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
+use mason_core::deps::Level;
 use mason_core::introspect::{new_failures, parse_every};
 use mason_core::*;
 use mason_store::ScheduleRow;
@@ -42,6 +46,17 @@ pub struct Spec {
     pub timeout: Duration,
     /// The `ci` kind's settings.
     pub ci: Option<CiSpec>,
+    /// The `deps` kind's settings.
+    pub deps: Option<DepsSpec>,
+}
+
+/// What a `kind = "deps"` schedule says (s1419).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepsSpec {
+    /// How long a release must have been out before it is proposed.
+    pub min_age_s: u64,
+    /// The levels filed as queued; the others are filed as proposed.
+    pub queue: Vec<Level>,
 }
 
 /// What a `kind = "ci"` schedule says (s175).
@@ -93,7 +108,15 @@ impl Default for CiSpec {
     }
 }
 
-pub const KINDS: [&str; 6] = ["task", "base-health", "mutants", "live", "ci", "suites"];
+pub const KINDS: [&str; 7] = [
+    "task",
+    "base-health",
+    "mutants",
+    "live",
+    "ci",
+    "suites",
+    "deps",
+];
 
 pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
     let Some(t) = doc.get("schedule").and_then(|v| v.as_table_like()) else {
@@ -116,7 +139,13 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             results_file: None,
             timeout: Duration::from_secs(1800),
             ci: None,
+            deps: None,
         };
+        let mut deps = DepsSpec {
+            min_age_s: 7 * 86_400,
+            queue: vec![],
+        };
+        let mut deps_key = None;
         let mut ci = CiSpec::default();
         let mut ci_keys: Vec<&str> = vec![];
         for (k, v) in tbl.iter() {
@@ -246,6 +275,20 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                             format!("{at} `max_runners` must be a whole number from 1 to 256")
                         })? as u32;
                 }
+                "min_age" => {
+                    deps_key = Some(k);
+                    deps.min_age_s = parse_every(&s()?).ok_or_else(|| {
+                        format!("{at} `min_age` must be a duration like \"7d\" or \"12h\"")
+                    })? / 1000;
+                }
+                "queue" => {
+                    deps_key = Some(k);
+                    let bad = || format!("{at} `queue` must be a list of \"patch\" and \"minor\"");
+                    for l in v.as_array().ok_or_else(bad)?.iter() {
+                        deps.queue
+                            .push(l.as_str().and_then(Level::parse).ok_or_else(bad)?);
+                    }
+                }
                 other => return Err(format!("{at} has an unknown key `{other}`")),
             }
         }
@@ -319,6 +362,16 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
         if spec.kind == "live" && spec.command.is_none() {
             return Err(format!("{at} is a live run and needs a `command`"));
         }
+        if spec.kind == "deps" {
+            if spec.command.is_none() {
+                return Err(format!(
+                    "{at} is a deps schedule and needs a `command` that lists the releases"
+                ));
+            }
+            spec.deps = Some(deps);
+        } else if let Some(k) = deps_key {
+            return Err(format!("{at} `{k}` belongs to `kind = \"deps\"`"));
+        }
         out.push(spec);
     }
     Ok(out)
@@ -382,6 +435,8 @@ pub fn run(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec) -> String {
             row.runs = before.1;
         }
         say
+    } else if spec.kind == "deps" {
+        crate::deps_schedule::run(d, project, spec, &mut row)
     } else {
         run_check(d, project, spec, &mut row)
     };
@@ -400,7 +455,7 @@ fn is_live(d: &Daemon, task: u64) -> bool {
 }
 
 /// The open task of the project whose title is `title` (as `file_low` cuts it), if any.
-fn open_task_titled(d: &Daemon, project: &ProjectCfg, title: &str) -> Option<TaskId> {
+pub(crate) fn open_task_titled(d: &Daemon, project: &ProjectCfg, title: &str) -> Option<TaskId> {
     let pid = d.project_id_by_name(&project.id)?;
     let w = d.world().ok()?;
     same_open_title(
@@ -508,30 +563,10 @@ fn run_check(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, row: &mut Sched
         .command
         .clone()
         .unwrap_or_else(|| project.test_cmd.clone());
-    let wt = d
-        .cfg
-        .worktrees_dir()
-        .join("schedules")
-        .join(format!("{}-{}", project.id, spec.name));
-    mason_landing::git::remove_worktree(&project.path, &wt);
-    if let Err(e) = mason_landing::git::run(
-        &project.path,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            &wt.to_string_lossy(),
-            &project.base_ref(),
-        ],
-    ) {
-        return format!("could not check out {}: {e}", project.base_ref());
-    }
-    if let Some(pid) = d.project_id_by_name(&project.id) {
-        if let Err(e) = crate::jobs::setup_checkout(&d.current_def(pid), &wt) {
-            mason_landing::git::remove_worktree(&project.path, &wt);
-            return e;
-        }
-    }
+    let wt = match checkout_base(d, project, spec) {
+        Ok(wt) => wt,
+        Err(e) => return e,
+    };
     let ran = run_in(&wt, &cmd, spec.timeout);
     let results = spec
         .results_file
@@ -591,7 +626,41 @@ fn run_check(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, row: &mut Sched
     )
 }
 
-fn tail(s: &str, lines: usize) -> String {
+/// A clean checkout of the base branch for this schedule, set up as a task's would be. The
+/// caller removes it.
+pub(crate) fn checkout_base(
+    d: &Daemon,
+    project: &ProjectCfg,
+    spec: &Spec,
+) -> Result<std::path::PathBuf, String> {
+    let wt = d
+        .cfg
+        .worktrees_dir()
+        .join("schedules")
+        .join(format!("{}-{}", project.id, spec.name));
+    mason_landing::git::remove_worktree(&project.path, &wt);
+    if let Err(e) = mason_landing::git::run(
+        &project.path,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &wt.to_string_lossy(),
+            &project.base_ref(),
+        ],
+    ) {
+        return Err(format!("could not check out {}: {e}", project.base_ref()));
+    }
+    if let Some(pid) = d.project_id_by_name(&project.id) {
+        if let Err(e) = crate::jobs::setup_checkout(&d.current_def(pid), &wt) {
+            mason_landing::git::remove_worktree(&project.path, &wt);
+            return Err(e);
+        }
+    }
+    Ok(wt)
+}
+
+pub(crate) fn tail(s: &str, lines: usize) -> String {
     let all: Vec<&str> = s.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -600,7 +669,7 @@ fn tail(s: &str, lines: usize) -> String {
 fn run_in(dir: &std::path::Path, cmd: &str, limit: Duration) -> Result<(bool, String), String> {
     let out = dir.join(".mason-schedule-output.txt");
     let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-    let mut child = std::process::Command::new("sh")
+    let child = std::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .current_dir(dir)
@@ -609,24 +678,29 @@ fn run_in(dir: &std::path::Path, cmd: &str, limit: Duration) -> Result<(bool, St
         .stderr(file)
         .spawn()
         .map_err(|e| e.to_string())?;
+    let status = wait_limited(child, limit);
+    let text = crate::jobs::read_tail_lossy(&out).unwrap_or_default();
+    let _ = std::fs::remove_file(&out);
+    status.map(|s| (s.success(), text))
+}
+
+/// Wait for `child`, killing it after `limit`.
+pub(crate) fn wait_limited(
+    mut child: std::process::Child,
+    limit: Duration,
+) -> Result<std::process::ExitStatus, String> {
     let start = Instant::now();
-    let status = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(s)) => return Ok(s),
             Ok(None) if start.elapsed() > limit => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                return Err(format!("timed out after {}s", limit.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(e.to_string()),
         }
-    };
-    let text = crate::jobs::read_tail_lossy(&out).unwrap_or_default();
-    let _ = std::fs::remove_file(&out);
-    match status {
-        Some(s) => Ok((s.success(), text)),
-        None => Err(format!("timed out after {}s", limit.as_secs())),
     }
 }
 
@@ -674,6 +748,37 @@ every = "7d"
             "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nwhen_quiet = \"30m\"\n",
         ] {
             assert!(parse("web", &bad.parse().unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_deps_schedule_reads_its_age_and_queue_and_needs_a_command() {
+        let doc: DocumentMut = "[schedule.a]\nkind = \"deps\"\nevery = \"daily\"\ncommand = \"x\"\n[schedule.b]\nkind = \"deps\"\nevery = \"daily\"\ncommand = \"x\"\nmin_age = \"12h\"\nqueue = [\"patch\"]\n"
+            .parse()
+            .unwrap();
+        let s = parse("p", &doc).unwrap();
+        let get = |n: &str| {
+            s.iter()
+                .find(|x| x.name == n)
+                .unwrap()
+                .deps
+                .clone()
+                .unwrap()
+        };
+        assert_eq!((get("a").min_age_s, get("a").queue), (7 * 86_400, vec![]));
+        assert_eq!(
+            (get("b").min_age_s, get("b").queue),
+            (12 * 3_600, vec![Level::Patch])
+        );
+        for bad in [
+            "[schedule.x]\nkind = \"deps\"\nevery = \"daily\"\n",
+            "[schedule.x]\nkind = \"deps\"\ncommand = \"x\"\n",
+            "[schedule.x]\nkind = \"deps\"\nevery = \"daily\"\ncommand = \"x\"\nmin_age = \"old\"\n",
+            "[schedule.x]\nkind = \"deps\"\nevery = \"daily\"\ncommand = \"x\"\nqueue = [\"major\"]\n",
+            "[schedule.x]\nkind = \"deps\"\nevery = \"daily\"\ncommand = \"x\"\nqueue = \"patch\"\n",
+            "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nmin_age = \"7d\"\n",
+        ] {
+            assert!(parse("p", &bad.parse().unwrap()).is_err(), "{bad}");
         }
     }
 
