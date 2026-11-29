@@ -1367,6 +1367,37 @@ fn task_greens_are_kept_per_task_suite_and_definition_newest_first() {
 }
 
 #[test]
+fn a_task_step_green_is_kept_per_task_and_clears_the_reds_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path().join("s.db")).unwrap();
+    assert_eq!(s.last_task_step_green(1).unwrap(), None);
+    s.put_task_step_green(1, "t1", 10, 100).unwrap();
+    // A red round records its failing tests but leaves the last green where it was.
+    s.put_task_step_red(1, "a", &["x".to_string(), "y".to_string()])
+        .unwrap();
+    s.put_task_step_red(1, "b", &[]).unwrap();
+    assert_eq!(
+        s.last_task_step_green(1).unwrap(),
+        Some(("t1".to_string(), 10))
+    );
+    assert_eq!(
+        s.task_step_reds(1).unwrap(),
+        vec![
+            ("a".to_string(), vec!["x".to_string(), "y".to_string()]),
+            ("b".to_string(), vec![])
+        ]
+    );
+    assert!(s.task_step_reds(2).unwrap().is_empty());
+    s.put_task_step_green(1, "t2", 11, 200).unwrap();
+    assert_eq!(
+        s.last_task_step_green(1).unwrap(),
+        Some(("t2".to_string(), 11))
+    );
+    assert!(s.task_step_reds(1).unwrap().is_empty());
+    assert_eq!(s.last_task_step_green(2).unwrap(), None);
+}
+
+#[test]
 fn a_batch_run_is_found_again_only_for_the_same_base_and_task_heads() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();

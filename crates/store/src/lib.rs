@@ -1478,6 +1478,75 @@ impl Store {
         })
     }
 
+    /// The whole test step of `task` went green on `tree` in step run `step_run` (#1289). The
+    /// reds recorded since the earlier green are cleared: this green covers them.
+    pub fn put_task_step_green(
+        &self,
+        task: u64,
+        tree: &str,
+        step_run: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let t = tree.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO task_step_greens(task, tree, step_run, at) VALUES (?1,?2,?3,?4)",
+                params![task as i64, t, step_run as i64, now_ms as i64],
+            )?;
+            c.execute("DELETE FROM task_step_reds WHERE task = ?1", params![task as i64])
+                .map(|_| ())
+        })
+    }
+
+    /// The tree and step run of the task's last green test step.
+    pub fn last_task_step_green(&self, task: u64) -> Result<Option<(String, u64)>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT tree, step_run FROM task_step_greens WHERE task = ?1",
+                params![task as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+        })
+    }
+
+    /// `suite` was red in a round of `task`'s test step, with these failing tests (#1289).
+    pub fn put_task_step_red(
+        &self,
+        task: u64,
+        suite: &str,
+        tests: &[String],
+    ) -> Result<(), StoreError> {
+        let (s, t) = (suite.to_string(), tests.join("\n"));
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO task_step_reds(task, suite, tests) VALUES (?1,?2,?3)",
+                params![task as i64, s, t],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The suites that were red since the task's last green test step, with the failing tests.
+    pub fn task_step_reds(&self, task: u64) -> Result<Vec<(String, Vec<String>)>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT suite, tests FROM task_step_reds WHERE task = ?1 ORDER BY suite",
+            )?;
+            let rows = st.query_map(params![task as i64], |r| {
+                let t: String = r.get(1)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    t.lines()
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect(),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// `(executed, passed, task)` if this tree already passed this suite.
     /// How long one finished build or run of a suite took (s385). The last ten are kept per
     /// project, suite and phase (`build` or `run`).

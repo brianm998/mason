@@ -2228,6 +2228,46 @@ fn untouched_by(def: &Definition, suite: &Suite, paths: &[String]) -> bool {
     )
 }
 
+/// What changed since a task's last green test step (#1289): that step's tree and run, and the
+/// paths that differ from it now. The base commits folded in since then are part of the diff.
+pub(crate) struct Since {
+    pub tree: String,
+    pub run: u64,
+    pub paths: Vec<String>,
+}
+
+/// Whether a suite's green from the last green test step still stands: nothing red in it since,
+/// and the paths changed since that step are none the impact map sends to it. A path the map
+/// does not name, or one under `.mason/`, keeps the suite running.
+pub(crate) fn since_keeps_green(
+    def: &Definition,
+    suite: &Suite,
+    since_paths: &[String],
+    red_since: bool,
+) -> bool {
+    !red_since && (since_paths.is_empty() || untouched_by(def, suite, since_paths))
+}
+
+/// The last green test step of this task and the diff since it, or `None` for a task with no
+/// green test step yet (the first test step runs everything selected, as before).
+fn since_last_green(c: &Ctx, tree: &str) -> Option<Since> {
+    let (from, run) = c.d.store.last_task_step_green(c.task.0).ok()??;
+    if git::run(&c.wt, &["cat-file", "-e", &format!("{from}^{{tree}}")]).is_err() {
+        return None;
+    }
+    let paths = tree_diff(&c.wt, &from, tree)?;
+    Some(Since {
+        tree: from,
+        run,
+        paths,
+    })
+}
+
+/// Whether a failing test name belongs to a narrowing unit.
+fn red_in_unit(failed: &str, unit: &str) -> bool {
+    failed == unit || failed.contains(unit)
+}
+
 /// Split a change's `paths` for `suite`: those it may read, and those the impact map sends only
 /// to other suites (`clients/swift/**` goes only to `swift-clients`). A path the map does not
 /// name, or one under `.mason/`, stays with the suite. Narrowing then looks at the first list
@@ -3696,15 +3736,24 @@ fn whole_later_holds(c: &Ctx, suite: &Suite) -> Option<mason_testing::WholeLater
         .then_some(w)
 }
 
-fn narrow_step(c: &Ctx, suite: &Suite) -> StepNarrow {
+fn narrow_step(
+    c: &Ctx,
+    suite: &Suite,
+    since: Option<&Since>,
+    reds: Option<&Vec<String>>,
+) -> StepNarrow {
     if suite.narrow_packages {
-        return match narrow_packages_for_step(c, suite) {
+        // Tests that failed since are not tracked by package: such a suite runs whole.
+        if since.is_some() && reds.is_some() {
+            return StepNarrow::Whole;
+        }
+        return match narrow_packages_for_step(c, suite, since) {
             Some((s, n, g)) => StepNarrow::Run(Box::new(s), n, g),
             None => StepNarrow::Whole,
         };
     }
     let later = whole_later_holds(c, suite);
-    narrow_units_for_step(c, suite, later).unwrap_or(StepNarrow::Whole)
+    narrow_units_for_step(c, suite, later, since, reds).unwrap_or(StepNarrow::Whole)
 }
 
 /// The narrowed copy of `suite` for this task's test step (s386), with a note naming what it
@@ -3715,11 +3764,23 @@ fn narrow_units_for_step(
     c: &Ctx,
     suite: &Suite,
     later: Option<mason_testing::WholeLater>,
+    since: Option<&Since>,
+    reds: Option<&Vec<String>>,
 ) -> Option<StepNarrow> {
     let n = suite.narrow.as_ref()?;
-    let base = git::run(&c.wt, &["merge-base", &c.project.base_ref(), "HEAD"]).ok()?;
-    let base = base.trim();
-    let paths = worktree_paths(&c.wt, &c.project.base_ref())?;
+    // From a task's second test step on, the change is what differs from the last green step.
+    let base = match since {
+        Some(s) => s.tree.clone(),
+        None => git::run(&c.wt, &["merge-base", &c.project.base_ref(), "HEAD"])
+            .ok()?
+            .trim()
+            .to_string(),
+    };
+    let base = base.as_str();
+    let paths = match since {
+        Some(s) => s.paths.clone(),
+        None => worktree_paths(&c.wt, &c.project.base_ref())?,
+    };
     let listed = git::run(&c.wt, &["ls-files"]).ok()?;
     let files: std::collections::BTreeMap<String, String> = listed
         .lines()
@@ -3736,11 +3797,25 @@ fn narrow_units_for_step(
         added: &added,
     };
     let total = mason_testing::narrow::units(n, &files).len();
+    let carried = |mut picked: Vec<mason_testing::narrow::Unit>| {
+        // The tests that failed since the last green step run again whatever the change was.
+        if let Some(r) = reds {
+            for u in mason_testing::narrow::units(n, &files) {
+                if r.iter().any(|f| red_in_unit(f, &u.name)) && !picked.contains(&u) {
+                    picked.push(u);
+                }
+            }
+        }
+        picked
+    };
     let (picked, case) = match later {
-        None => (mason_testing::narrow::select(n, &files, &change)?, None),
+        None => (
+            carried(mason_testing::narrow::select(n, &files, &change)?),
+            None,
+        ),
         Some(w) => match mason_testing::narrow::select_later(n, &files, &change) {
             mason_testing::narrow::Later::Whole => return None,
-            mason_testing::narrow::Later::Run(u, case) => (u, Some((w, case))),
+            mason_testing::narrow::Later::Run(u, case) => (carried(u), Some((w, case))),
             mason_testing::narrow::Later::NotRun => {
                 let why = whole_later_why(n, &change);
                 return Some(StepNarrow::NotRun(format!(
@@ -3808,9 +3883,13 @@ fn whole_later_why(
 fn narrow_packages_for_step(
     c: &Ctx,
     suite: &Suite,
+    since: Option<&Since>,
 ) -> Option<(Suite, String, Option<Vec<String>>)> {
     let dc = suite.dev_command.as_ref()?;
-    let all = worktree_paths(&c.wt, &c.project.base_ref())?;
+    let all = match since {
+        Some(s) => s.paths.clone(),
+        None => worktree_paths(&c.wt, &c.project.base_ref())?,
+    };
     let (paths, dropped) = split_for_suite(&c.def, suite, &all);
     // A `{tests_for_change}` command narrows to test targets and adds the smoke set (decision
     // 0539); a `{packages}` one to whole packages.
@@ -4398,6 +4477,15 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             side = run_side_by_side(c, &who, &lock, &builds_only, &tree);
         }
     }
+    // From the second test step on: what changed since the last green one, and the suites that
+    // were red since (#1289). The first test step has neither and runs as before.
+    let since = since_last_green(c, &tree.tree);
+    let reds: std::collections::BTreeMap<String, Vec<String>> = d
+        .store
+        .task_step_reds(c.task.0)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     for sel in &sels {
         let name = sel.suite.name.clone();
         if !sel.selected {
@@ -4409,9 +4497,26 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Ok(s) => s,
             Err(why) => return c.fail(why),
         };
+        if let Some(s) = &since {
+            // An identical tree is left to the exact-tree reuse below (#677).
+            if !s.paths.is_empty()
+                && since_keeps_green(&c.def, &sel.suite, &s.paths, reds.contains_key(&name))
+            {
+                let note = format!(
+                    "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths)",
+                    s.run,
+                    s.paths.len()
+                );
+                details.push(note.clone());
+                notes.push(note);
+                d.progress_sub(c.run, &name, None, forget_whole_total);
+                outcomes.push((name, SuiteOutcome::Reused));
+                continue;
+            }
+        }
         // Only the tests this change needs, when the suite says how (s386). The landing batch
         // runs it whole.
-        let (suite, groups) = match narrow_step(c, &suite) {
+        let (suite, groups) = match narrow_step(c, &suite, since.as_ref(), reds.get(&name)) {
             StepNarrow::Run(narrowed, note, groups) => {
                 // Said in the closing note too: a narrowed green is not the whole suite's.
                 details.push(note.clone());
@@ -4493,6 +4598,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                     }
                                     base_red::Gate::NotBase => {}
                                 }
+                                let _ = d.store.put_task_step_red(c.task.0, &name, &[]);
                                 outcomes.push((name.clone(), SuiteOutcome::Failed));
                                 let (v, note) = closing(&outcomes);
                                 let _ = d.store.set_closing(c.task.0, v.name(), &note, now_ms());
@@ -4742,6 +4848,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         }
                     }
                 }
+                let _ = d.store.put_task_step_red(c.task.0, &name, &failing);
                 outcomes.push((name.clone(), SuiteOutcome::Failed));
                 let (v, note) = closing(&outcomes);
                 let _ = d.store.set_closing(c.task.0, v.name(), &note, now_ms());
@@ -4788,6 +4895,10 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     let _ = std::fs::write(c.task_dir().join("test-notes.txt"), notes.join("\n"));
     let _ = std::fs::remove_file(c.task_dir().join("feedback.txt"));
     let _ = Closing::Verified; // (the verdict is recorded; it never blocks a green step)
+                               // The next test step of this task starts from this tree (#1289).
+    let _ = d
+        .store
+        .put_task_step_green(c.task.0, &tree.tree, c.run.0, now_ms());
     c.green();
 }
 
@@ -7509,6 +7620,46 @@ mod reuse_tests {
         commit(dir.path(), "other/z");
         let t3 = tree_of(dir.path());
         assert_eq!(got(&b, &def, 7, &t3), None);
+    }
+
+    #[test]
+    fn since_the_last_green_step_only_touched_suites_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "-q"]);
+        commit(dir.path(), "a/x");
+        commit(dir.path(), "b/x");
+        let t1 = tree_of(dir.path());
+        let (def, a, b) = two_suite_def();
+        // Round 2 changes one file mapped to suite A.
+        commit(dir.path(), "a/y");
+        let t2 = tree_of(dir.path());
+        let paths = tree_diff(dir.path(), &t1, &t2).unwrap();
+        assert_eq!(paths, vec!["a/y".to_string()]);
+        assert!(!since_keeps_green(&def, &a, &paths, false));
+        assert!(since_keeps_green(&def, &b, &paths, false));
+        // A suite that was red since runs again whatever the change.
+        assert!(!since_keeps_green(&def, &b, &paths, true));
+        // Nothing changed: everything is carried (but not a red suite).
+        assert!(since_keeps_green(&def, &a, &[], false));
+        assert!(!since_keeps_green(&def, &a, &[], true));
+        // A base commit folded in that touches suite B's files is in the diff.
+        commit(dir.path(), "b/z");
+        let t3 = tree_of(dir.path());
+        let paths = tree_diff(dir.path(), &t1, &t3).unwrap();
+        assert!(!since_keeps_green(&def, &b, &paths, false));
+        // An unmapped path, or one under .mason/, runs every suite whole.
+        for odd in ["other/z", ".mason/testing.toml"] {
+            let p = vec![odd.to_string()];
+            assert!(!since_keeps_green(&def, &a, &p, false), "{odd}");
+            assert!(!since_keeps_green(&def, &b, &p, false), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_failed_test_name_belongs_to_its_unit() {
+        assert!(red_in_unit("tests::foo::bar", "foo"));
+        assert!(red_in_unit("foo", "foo"));
+        assert!(!red_in_unit("tests::baz", "foo"));
     }
 
     #[test]
