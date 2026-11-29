@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What a landing batch's runs are doing now, for the batch header and `mason landing` (s1444):
+//! each suite in flight with where it runs, what it is doing and how far it is, and when the run
+//! last reported anything.
+//!
+//! Everything is read from what the runs already leave: the members' progress records, the
+//! in-flight list ([`crate::running`]), the GitHub and node registry ([`crate::remote_runs`]),
+//! node and slot waits. The one thing written is [`github_beat`]: a GitHub-placed batch suite
+//! has no output on this machine, so each answered poll of its run names the step on the members'
+//! progress and restarts their quiet clock. Display only: nothing here decides a verdict.
+
+use crate::daemon::Daemon;
+use crate::remote_runs::{Job, Seen};
+use crate::running::{Host, Run};
+use mason_core::progress::{Change, Progress, Source};
+use mason_core::TaskId;
+use mason_protocol::BatchSuiteProgress;
+use std::sync::Arc;
+
+/// A run that has reported nothing for this long (or for the record's own usual quiet time, if
+/// that is longer) counts as stuck.
+pub const QUIET_LIMIT_MS: u64 = 10 * 60_000;
+
+/// What a batch's runs say now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Live {
+    pub suites: Vec<BatchSuiteProgress>,
+    /// When anything was last reported (a sub-count, a message, output or a heartbeat); never
+    /// before the phase began.
+    pub last_progress_ms: u64,
+    /// How long the runs may be quiet before the batch counts as stuck.
+    pub limit_ms: u64,
+    /// The batch waits for a slot or a node: it is not running, and not stuck.
+    pub waiting: Option<String>,
+    /// The latest thing seen, for the stuck reason.
+    pub last_seen: String,
+}
+
+/// What [`assemble`] reads.
+pub struct Inputs<'a> {
+    /// When the batch entered its phase.
+    pub entered_ms: u64,
+    /// The progress records of the members still in the batch, in member order.
+    pub records: &'a [Progress],
+    /// The batch's runs in flight.
+    pub runs: &'a [Run],
+    /// The batch's runs in the GitHub and node registry.
+    pub remote: &'a [Seen],
+    /// Suites waiting for a node: `(suite, why)`.
+    pub node_waits: &'a [(String, String)],
+    /// Why a member's request for a slot waits, if one does.
+    pub slot_wait: Option<String>,
+    /// A suite's usual whole size, when the batch runs it whole and one is known.
+    pub expected: &'a dyn Fn(&str) -> Option<u64>,
+}
+
+/// `1212` -> `1,212`.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "1,212 of ~3,635 tests", "1,212 tests", or nothing before the first test is counted.
+pub fn count_text(s: &BatchSuiteProgress) -> String {
+    if s.done == 0 {
+        return String::new();
+    }
+    if s.total == 0 {
+        return format!("{} tests", grouped(s.done));
+    }
+    let about = if s.total_expected { "~" } else { "" };
+    format!("{} of {about}{} tests", grouped(s.done), grouped(s.total))
+}
+
+/// "cargo-workspace on GitHub, step 4 of 7 (cargo test)".
+pub fn line(s: &BatchSuiteProgress) -> String {
+    let mut out = format!("{} on {}", s.name, s.place);
+    for part in [s.activity.clone(), count_text(s)] {
+        if !part.is_empty() {
+            out.push_str(", ");
+            out.push_str(&part);
+        }
+    }
+    out
+}
+
+/// What a GitHub run is doing, from its jobs.
+pub fn github_activity(jobs: &[Job], waiting_for_unit: bool) -> String {
+    if waiting_for_unit {
+        return "waiting for a runner unit".into();
+    }
+    let runs: Vec<&Job> = jobs
+        .iter()
+        .filter(|j| crate::remote::is_run_job(&j.name))
+        .collect();
+    if jobs.is_empty() {
+        return "waiting for a runner".into();
+    }
+    if runs.is_empty() {
+        return "starting".into();
+    }
+    if runs.iter().all(|j| j.state == "queued") {
+        return "waiting for a runner".into();
+    }
+    if runs.iter().all(|j| j.state == "done") {
+        return "collecting the result".into();
+    }
+    if runs.len() > 1 {
+        let done = runs.iter().filter(|j| j.state == "done").count();
+        return format!("{done} of {} shards done", runs.len());
+    }
+    let j = runs[0];
+    if j.step.is_empty() {
+        "running".into()
+    } else if j.step_index > 0 {
+        format!("step {} of {} ({})", j.step_index, j.steps_total, j.step)
+    } else {
+        format!("step {}", j.step)
+    }
+}
+
+/// The suite or check a batch's run id names: what follows the `u`, `lint`, `fast`, `new` or
+/// build segment. The id itself when it has none.
+pub fn suite_of(id: &str) -> String {
+    let stem = id.strip_suffix("-host1").unwrap_or(id);
+    let parts: Vec<&str> = stem.split('-').collect();
+    let marker = |s: &str| {
+        matches!(s, "lint" | "fast" | "new")
+            || s == "u"
+            || is_build(s)
+            || s.strip_prefix('u')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match (1..parts.len()).find(|i| marker(parts[*i])) {
+        Some(i) if i + 1 < parts.len() => parts[i + 1..].join("-"),
+        _ => id.to_string(),
+    }
+}
+
+/// `b3` or `b3n1`: the segment of a build's id (the batch's own `b12` is segment 0).
+fn is_build(s: &str) -> bool {
+    s.strip_prefix('b').is_some_and(|r| {
+        let (n, k) = r.split_once('n').unwrap_or((r, "0"));
+        [n, k]
+            .iter()
+            .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn building(id: &str) -> bool {
+    id.split('-').skip(1).any(is_build)
+}
+
+/// Put together what a batch's runs say. Pure.
+pub fn assemble(i: &Inputs) -> Live {
+    let mut suites: Vec<BatchSuiteProgress> = vec![];
+    for run in i.runs {
+        let name = if run.name == run.id {
+            suite_of(&run.id)
+        } else {
+            run.name.clone()
+        };
+        let place = match &run.host {
+            Host::Local => "this Mac".to_string(),
+            Host::Node(n) => n.clone(),
+            Host::GitHub(_) => "GitHub".into(),
+        };
+        if suites.iter().any(|s| s.name == name && s.place == place) {
+            continue;
+        }
+        let mut s = BatchSuiteProgress {
+            name,
+            place,
+            ..Default::default()
+        };
+        if matches!(run.host, Host::GitHub(_)) {
+            // No output reaches this machine while the run is going, so no test count: one
+            // left on the record is an earlier run's.
+            let seen = i.remote.iter().find(|r| r.id == run.id);
+            s.activity = seen.map_or_else(
+                || "waiting for a runner".into(),
+                |r| github_activity(&r.jobs, r.waiting),
+            );
+        } else {
+            let sub = i
+                .records
+                .iter()
+                .flat_map(|p| p.subs.iter())
+                .find(|x| x.name == s.name);
+            if building(&run.id) {
+                s.activity = "building".into();
+            } else {
+                s.done = sub.map_or(0, |x| x.done.value);
+                if s.done == 0 {
+                    s.activity = "running".into();
+                } else {
+                    let own = sub
+                        .map(|x| x.total)
+                        .filter(|t| t.is_real() && t.value >= s.done);
+                    match own {
+                        Some(t) => {
+                            s.total = t.value;
+                            s.total_expected = t.source != Source::Reported;
+                        }
+                        None => {
+                            if let Some(n) = (i.expected)(&s.name).filter(|n| *n >= s.done) {
+                                s.total = n;
+                                s.total_expected = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        suites.push(s);
+    }
+    for (name, why) in i.node_waits {
+        if !suites.iter().any(|s| &s.name == name) {
+            suites.push(BatchSuiteProgress {
+                name: name.clone(),
+                place: "a node".into(),
+                activity: format!("waiting: {why}"),
+                ..Default::default()
+            });
+        }
+    }
+    let waiting = match i.node_waits.first() {
+        Some((_, why)) => Some(why.clone()),
+        None if suites.is_empty() => i.slot_wait.clone(),
+        None => None,
+    };
+    let reported = i
+        .records
+        .iter()
+        .map(|p| p.updated_at_ms.max(p.output.last_output_ms))
+        .chain(i.remote.iter().filter_map(|r| r.polled_ms))
+        .max()
+        .unwrap_or(0);
+    let usual = i.records.iter().map(|p| p.stale_after_ms).max();
+    let last_seen = suites
+        .iter()
+        .find(|s| s.done > 0)
+        .map(|s| format!("{} {} tests", s.name, grouped(s.done)))
+        .or_else(|| {
+            suites
+                .iter()
+                .find(|s| !s.activity.is_empty())
+                .map(|s| format!("{} {}", s.name, s.activity))
+        })
+        .or_else(|| {
+            i.records
+                .iter()
+                .find(|p| !p.message.is_empty())
+                .map(|p| p.message.clone())
+        })
+        .unwrap_or_default();
+    Live {
+        suites,
+        last_progress_ms: reported.max(i.entered_ms),
+        limit_ms: usual.unwrap_or(0).max(QUIET_LIMIT_MS),
+        waiting,
+        last_seen,
+    }
+}
+
+/// Read what batch `batch`'s runs say. `members` are the tasks still in it, in batch order;
+/// `runs` is [`crate::running::runs`].
+pub fn collect(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    members: &[u64],
+    entered_ms: u64,
+    runs: &[Run],
+) -> Live {
+    let prefix = format!("b{batch}-");
+    let records: Vec<Progress> = members
+        .iter()
+        .flat_map(|t| d.progress_of_task(TaskId(*t)))
+        .collect();
+    let mine: Vec<Run> = runs
+        .iter()
+        .filter(|r| r.id.starts_with(&prefix))
+        .cloned()
+        .collect();
+    let remote = crate::remote_runs::seen(&d.cfg.hosts_dir(), &prefix);
+    let node_waits = crate::nodewait::waits_with_prefix(&prefix);
+    let waits = d.broker.waits_snapshot();
+    let slot_wait = members.iter().find_map(|t| waits.get(&TaskId(*t)).cloned());
+    // The whole suite's size says nothing about a narrowed run. Asked only when needed.
+    let narrowed = std::cell::OnceCell::new();
+    let expected = |suite: &str| -> Option<u64> {
+        let narrowed = *narrowed.get_or_init(|| {
+            let Some(pid) = d.project_id_by_name(project) else {
+                return true;
+            };
+            let (Some(p), Ok(cfg)) = (d.project(pid), crate::landing::load_config(d, pid)) else {
+                return true;
+            };
+            matches!(
+                crate::landing::batch_gate(d, p, &cfg),
+                Some(
+                    mason_core::full_test::Gate::Narrow
+                        | mason_core::full_test::Gate::NarrowPlus(_)
+                )
+            )
+        });
+        if narrowed {
+            return None;
+        }
+        d.store
+            .suite_size(project, suite, "")
+            .ok()
+            .flatten()
+            .map(|n| n as u64)
+    };
+    assemble(&Inputs {
+        entered_ms,
+        records: &records,
+        runs: &mine,
+        remote: &remote,
+        node_waits: &node_waits,
+        slot_wait,
+        expected: &expected,
+    })
+}
+
+/// An answered poll of a GitHub run, written on one member's record: what the run is doing, and
+/// that it is alive. The next poll is `every_ms` away.
+pub fn beat(p: &mut Progress, message: &str, now_ms: u64, every_ms: u64) -> Change {
+    let said = p.set_message(message, now_ms);
+    let alive = p.heartbeat(now_ms, every_ms);
+    if said == Change::None {
+        alive
+    } else {
+        said
+    }
+}
+
+/// The message [`github_beat`] writes.
+pub fn beat_message(suite: &str, jobs: &[Job]) -> String {
+    format!("batch: {suite} on GitHub: {}", github_activity(jobs, false))
+}
+
+/// A poll of the GitHub run `run_id` got an answer. When it is a landing batch's, each member's
+/// landing record says what the run is doing and is heartbeated.
+pub fn github_beat(d: &Arc<Daemon>, run_id: &str, suite: &str, jobs: &[Job], every_ms: u64) {
+    let Some(batch) = crate::sweep::parse_batch_host_id(run_id) else {
+        return;
+    };
+    let Some(row) = d
+        .store
+        .batches(None, 200)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|b| b.id == batch && b.finished_at.is_none())
+    else {
+        return;
+    };
+    let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+    let out: Vec<u64> = ids(&row.landed)
+        .into_iter()
+        .chain(ids(&row.parked))
+        .collect();
+    let suite = if suite.is_empty() {
+        suite_of(run_id)
+    } else {
+        suite.to_string()
+    };
+    let message = beat_message(&suite, jobs);
+    for task in ids(&row.tasks).into_iter().filter(|t| !out.contains(t)) {
+        for p in d.progress_of_task(TaskId(task)) {
+            d.progress_report(mason_core::StepRunId(p.run), |p, now| {
+                beat(p, &message, now, every_ms)
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mason_core::progress::{Figure, SubProgress};
+
+    const MIN: u64 = 60_000;
+
+    fn job(state: &str, step: &str, index: u32) -> Job {
+        Job {
+            name: "run".into(),
+            state: state.into(),
+            step: step.into(),
+            step_index: index,
+            steps_total: 7,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_github_jobs_step_is_named_with_its_place_among_the_steps() {
+        assert_eq!(
+            github_activity(&[job("running", "cargo test", 4)], false),
+            "step 4 of 7 (cargo test)"
+        );
+        assert_eq!(github_activity(&[], false), "waiting for a runner");
+        assert_eq!(
+            github_activity(&[job("queued", "", 0)], false),
+            "waiting for a runner"
+        );
+        assert_eq!(
+            github_activity(&[job("done", "", 0)], false),
+            "collecting the result"
+        );
+    }
+
+    #[test]
+    fn a_github_poll_names_the_step_and_every_answered_poll_moves_the_heartbeat() {
+        let jobs = [job("running", "cargo test", 4)];
+        let msg = beat_message("cargo-workspace", &jobs);
+        let mut members = [Progress::new(1, "land", 0), Progress::new(2, "land", 0)];
+        for p in &mut members {
+            beat(p, &msg, 10 * MIN, 90_000);
+        }
+        for p in &mut members {
+            assert_eq!(
+                p.message,
+                "batch: cargo-workspace on GitHub: step 4 of 7 (cargo test)"
+            );
+            assert_eq!(p.updated_at_ms, 10 * MIN);
+            // The same answer again still says the run is alive.
+            assert_ne!(beat(p, &msg, 12 * MIN, 90_000), Change::None);
+            assert_eq!(p.updated_at_ms, 12 * MIN);
+            assert!(p.stale_after_ms >= 270_000);
+        }
+    }
+
+    #[test]
+    fn run_ids_name_their_suite() {
+        for (id, want) in [
+            ("b12-r1-0-u-cargo-workspace", "cargo-workspace"),
+            ("b12-r2x-3-u1732-swift", "swift"),
+            ("b12-r1-0-b0-cargo-workspace", "cargo-workspace"),
+            ("b12-r1-lint-clippy", "clippy"),
+            ("b12-r1-0-u-unit-host1", "unit"),
+            ("b12-rebuild", "b12-rebuild"),
+        ] {
+            assert_eq!(suite_of(id), want, "{id}");
+        }
+        assert!(building("b12-r1-0-b0-unit"));
+        assert!(!building("b12-r1-0-u-unit"));
+    }
+
+    #[test]
+    fn a_node_run_shows_its_count_against_the_expected_total() {
+        let mut p = Progress::new(1, "land", 0);
+        p.subs.push(SubProgress {
+            name: "cargo-workspace".into(),
+            done: Figure::counted(640),
+            ..Default::default()
+        });
+        let runs = [Run {
+            id: "b9-r2-0-u-cargo-workspace".into(),
+            project: "mason".into(),
+            task: None,
+            kind: crate::running::Kind::Batch,
+            name: "cargo-workspace".into(),
+            host: Host::Node("marmot".into()),
+            since_ms: 0,
+            url: String::new(),
+        }];
+        let live = assemble(&Inputs {
+            entered_ms: 0,
+            records: &[p],
+            runs: &runs,
+            remote: &[],
+            node_waits: &[],
+            slot_wait: Some("compile".into()),
+            expected: &|_| Some(1100),
+        });
+        assert_eq!(
+            line(&live.suites[0]),
+            "cargo-workspace on marmot, 640 of ~1,100 tests"
+        );
+        assert_eq!(live.waiting, None, "a suite runs: no slot wait to report");
+    }
+}

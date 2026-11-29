@@ -3016,6 +3016,10 @@ fn main() {
                     b["parked"].as_str().unwrap_or(""),
                     b["note"].as_str().unwrap_or("")
                 );
+                // What its suites are doing now (s1444).
+                for line in b["suites"].as_array().into_iter().flatten() {
+                    println!("    {}", line.as_str().unwrap_or(""));
+                }
                 // Where each of the batch's runs went, with its link when it went to GitHub (#702).
                 let prefix = format!("b{}-", b["id"]);
                 for run in r["runs"].as_array().into_iter().flatten() {

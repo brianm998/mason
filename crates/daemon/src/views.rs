@@ -1588,6 +1588,7 @@ impl<'a> Ctx<'a> {
             .collect();
         let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
         let mut histories = std::collections::HashMap::new();
+        let in_flight = crate::running::runs(self.d, self.w);
         LandingView {
             project: project.to_string(),
             debts: self
@@ -1627,7 +1628,7 @@ impl<'a> Ctx<'a> {
                 .filter(|b| in_scope(&b.project))
                 .take(12)
                 .map(|b| {
-                    let info = self.batch_info(b, &mut histories);
+                    let info = self.batch_info(b, &mut histories, &in_flight);
                     BatchLine {
                         id: b.id,
                         project: b.project.clone(),
@@ -1652,6 +1653,9 @@ impl<'a> Ctx<'a> {
                         split_round: b.round as u32,
                         remaining: info.state.remaining as u32,
                         members: info.members,
+                        phase_words: info.state.phase_words,
+                        suites: info.suites,
+                        last_progress_ms: info.last_progress_ms,
                     }
                 })
                 .collect(),
@@ -1661,14 +1665,15 @@ impl<'a> Ctx<'a> {
     }
 
     /// The batch as one thing (s788): its state in words, severity, time in the phase and the
-    /// phase's usual time, and each member's standing. `histories` caches a project's recorded
-    /// phase entries across the batches of one view.
+    /// phase's usual time, what its runs are doing (s1444) and each member's standing.
+    /// `histories` caches a project's recorded phase entries across the batches of one view;
+    /// `in_flight` is [`crate::running::runs`].
     fn batch_info(
         &self,
         b: &mason_store::BatchRow,
         histories: &mut std::collections::HashMap<String, PhaseHistory>,
+        in_flight: &[crate::running::Run],
     ) -> BatchInfo {
-        let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
         let h = histories.entry(b.project.clone()).or_insert_with(|| {
             let rows = self
                 .d
@@ -1685,14 +1690,6 @@ impl<'a> Ctx<'a> {
                 .collect();
             PhaseHistory { rows, finished }
         });
-        let entered = h
-            .rows
-            .iter()
-            .rev()
-            .find(|r| r.batch == b.id)
-            .map_or(b.at, |r| r.at);
-        let phase_ms = self.now.saturating_sub(entered);
-        let typical_ms = typical_from(&phase_durations(&h.rows, &h.finished, b.id, &b.phase));
         let frozen = self
             .d
             .store
@@ -1700,32 +1697,24 @@ impl<'a> Ctx<'a> {
             .unwrap_or_default()
             .iter()
             .any(|f| f.project == b.project);
-        let (landed, parked) = (ids(&b.landed), ids(&b.parked));
-        let all = ids(&b.tasks);
-        let state = batch_state(&BatchFacts {
-            phase: &b.phase,
-            note: &b.note,
-            round: b.round,
-            total: all.len(),
-            landed: &landed,
-            parked: &parked,
-            phase_ms,
-            typical_ms,
-            frozen,
+        let live = (b.finished_at.is_none() && has_run_to_watch(&b.phase)).then(|| {
+            let ids =
+                |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+            let out: Vec<u64> = ids(&b.landed).into_iter().chain(ids(&b.parked)).collect();
+            let members: Vec<u64> = ids(&b.tasks)
+                .into_iter()
+                .filter(|t| !out.contains(t))
+                .collect();
+            crate::batch_progress::collect(
+                self.d,
+                &b.project,
+                b.id,
+                &members,
+                entered_phase(b, h),
+                in_flight,
+            )
         });
-        let members = all
-            .iter()
-            .map(|t| BatchMember {
-                task: *t,
-                standing: member_standing(&b.phase, *t, &landed, &parked),
-            })
-            .collect();
-        BatchInfo {
-            state,
-            phase_ms,
-            typical_ms,
-            members,
-        }
+        describe_batch(b, h, live.as_ref(), frozen, self.now)
     }
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
@@ -2235,6 +2224,71 @@ struct BatchInfo {
     phase_ms: u64,
     typical_ms: Option<u64>,
     members: Vec<BatchMember>,
+    suites: Vec<mason_protocol::BatchSuiteProgress>,
+    /// Milliseconds since the runs last reported; 0 when there is none to watch.
+    last_progress_ms: u64,
+}
+
+/// Phases in which the batch's runs report progress, so their liveness says whether it is
+/// stuck, and whose length depends on what is run (whole suite, narrowed or cached), so a
+/// usual time would not match.
+fn has_run_to_watch(phase: &str) -> bool {
+    matches!(phase, "verifying" | "red")
+}
+
+/// When the batch entered the phase it is in.
+fn entered_phase(b: &mason_store::BatchRow, h: &PhaseHistory) -> u64 {
+    h.rows
+        .iter()
+        .rev()
+        .find(|r| r.batch == b.id)
+        .map_or(b.at, |r| r.at)
+}
+
+/// [`BatchInfo`] of a batch from its row, its project's phase history and what its runs say.
+/// Pure but for the clock text of a stuck reason.
+fn describe_batch(
+    b: &mason_store::BatchRow,
+    h: &PhaseHistory,
+    live: Option<&crate::batch_progress::Live>,
+    frozen: bool,
+    now: u64,
+) -> BatchInfo {
+    let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+    let phase_ms = now.saturating_sub(entered_phase(b, h));
+    let typical_ms = (!has_run_to_watch(&b.phase))
+        .then(|| typical_from(&phase_durations(&h.rows, &h.finished, b.id, &b.phase)))
+        .flatten();
+    let (landed, parked) = (ids(&b.landed), ids(&b.parked));
+    let all = ids(&b.tasks);
+    let state = batch_state(&BatchFacts {
+        phase: &b.phase,
+        note: &b.note,
+        round: b.round,
+        total: all.len(),
+        landed: &landed,
+        parked: &parked,
+        phase_ms,
+        typical_ms,
+        frozen,
+        run: live,
+        now,
+    });
+    let members = all
+        .iter()
+        .map(|t| BatchMember {
+            task: *t,
+            standing: member_standing(&b.phase, *t, &landed, &parked),
+        })
+        .collect();
+    BatchInfo {
+        state,
+        phase_ms,
+        typical_ms,
+        members,
+        suites: live.map(|l| l.suites.clone()).unwrap_or_default(),
+        last_progress_ms: live.map_or(0, |l| now.saturating_sub(l.last_progress_ms)),
+    }
 }
 
 /// What `batch_state` reads.
@@ -2248,11 +2302,16 @@ struct BatchFacts<'a> {
     phase_ms: u64,
     typical_ms: Option<u64>,
     frozen: bool,
+    /// What the batch's runs say, in a phase that has runs to watch.
+    run: Option<&'a crate::batch_progress::Live>,
+    now: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct BatchState {
     text: String,
+    /// `text` without the per-suite detail.
+    phase_words: String,
     severity: &'static str,
     reason: String,
     remaining: usize,
@@ -2261,9 +2320,9 @@ struct BatchState {
 /// With no history, a batch is stuck after this long in one phase.
 const STUCK_NO_HISTORY_MS: u64 = 30 * 60_000;
 
-/// When a batch counts as stuck in its phase: three times the usual time there, or 30 minutes
-/// without history. (The store keeps no output times, so time in the phase stands for "no
-/// progress".)
+/// When a batch with no run to watch counts as stuck in its phase: three times the usual time
+/// there, or 30 minutes without history. A batch running suites is judged by its runs' own
+/// progress instead ([`crate::batch_progress`]).
 fn stuck_after(typical_ms: Option<u64>) -> u64 {
     typical_ms.map_or(STUCK_NO_HISTORY_MS, |t| t.saturating_mul(3))
 }
@@ -2383,13 +2442,32 @@ fn batch_state(f: &BatchFacts) -> BatchState {
         stuck.push("the project is frozen".into());
     }
     let live = !matches!(f.phase, "landed" | "parked" | "failed" | "abandoned");
-    let limit = stuck_after(f.typical_ms);
-    if live && f.phase_ms > limit {
-        stuck.push(format!(
-            "no progress for {} min in this phase (limit {} min)",
-            f.phase_ms / 60_000,
-            limit / 60_000
-        ));
+    match f.run.filter(|_| has_run_to_watch(f.phase)) {
+        Some(run) => {
+            let quiet = f.now.saturating_sub(run.last_progress_ms);
+            if run.waiting.is_none() && quiet > run.limit_ms {
+                let seen = if run.last_seen.is_empty() {
+                    "nothing since the phase began".to_string()
+                } else {
+                    run.last_seen.clone()
+                };
+                stuck.push(format!(
+                    "no progress for {} min (last: {seen} at {})",
+                    quiet / 60_000,
+                    crate::update::clock_at(run.last_progress_ms)
+                ));
+            }
+        }
+        None => {
+            let limit = stuck_after(f.typical_ms);
+            if live && f.phase_ms > limit {
+                stuck.push(format!(
+                    "no progress for {} min in this phase (limit {} min)",
+                    f.phase_ms / 60_000,
+                    limit / 60_000
+                ));
+            }
+        }
     }
     let (severity, reason) = if !stuck.is_empty() {
         ("stuck", stuck.join("; "))
@@ -2398,8 +2476,25 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     } else {
         ("ok", String::new())
     };
+    let phase_words = text.clone();
+    let text = match f.run {
+        Some(run) if !run.suites.is_empty() => {
+            let lines: Vec<String> = run.suites.iter().map(crate::batch_progress::line).collect();
+            format!("{text}: {}", lines.join("; "))
+        }
+        Some(crate::batch_progress::Live {
+            waiting: Some(why), ..
+        }) => format!("{text}: waiting: {why}"),
+        _ => text,
+    };
+    // A wait with no suite to show is part of the words a client starts from.
+    let phase_words = match f.run {
+        Some(run) if run.suites.is_empty() => text.clone(),
+        _ => phase_words,
+    };
     BatchState {
         text,
+        phase_words,
         severity,
         reason,
         remaining,
@@ -2816,6 +2911,8 @@ mod batch_state_tests {
             phase_ms,
             typical_ms,
             frozen: false,
+            run: None,
+            now: 0,
         }
     }
 
@@ -2871,6 +2968,234 @@ mod batch_state_tests {
         let d = phase_durations(&rows, &finished, 4, "verifying");
         assert_eq!(typical_from(&d), Some(200));
         assert_eq!(typical_from(&d[..2]), None);
+    }
+
+    // ---- s1444: the run's own progress ----
+
+    use crate::batch_progress::{assemble, Inputs, Live};
+    use crate::remote_runs::{Job, Seen};
+    use crate::running::{Host, Kind, Run};
+    use mason_core::progress::{Figure, Progress, SubProgress};
+
+    const MIN: u64 = 60_000;
+    /// When the fixture batch entered `verifying`.
+    const ENTERED: u64 = 1_000 * MIN;
+
+    fn run_on(host: Host) -> Run {
+        Run {
+            id: "b1010-r1-0-u-cargo-workspace".into(),
+            project: "mason".into(),
+            task: None,
+            kind: Kind::Batch,
+            name: "cargo-workspace".into(),
+            host,
+            since_ms: ENTERED,
+            url: String::new(),
+        }
+    }
+
+    /// The members' records: the first holds the suite's count, left from an earlier run.
+    fn records(updated: u64, done: u64) -> Vec<Progress> {
+        (1..=6)
+            .map(|run| {
+                let mut p = Progress::new(run, "land", ENTERED);
+                p.message = "batch: running suites".into();
+                p.updated_at_ms = updated;
+                if run <= 2 {
+                    p.subs.push(SubProgress {
+                        name: "cargo-workspace".into(),
+                        unit: "tests".into(),
+                        done: Figure::counted(done),
+                        total: Figure::expected(3635),
+                        ..Default::default()
+                    });
+                }
+                p
+            })
+            .collect()
+    }
+
+    /// Batch #1010's shape: six members, and a history of 20 two-minute narrowed stays and 10
+    /// sixty-minute whole-suite stays in `verifying`.
+    fn batch_1010() -> (mason_store::BatchRow, PhaseHistory) {
+        let b = mason_store::BatchRow {
+            id: 1010,
+            project: "mason".into(),
+            at: ENTERED - MIN,
+            finished_at: None,
+            phase: "verifying".into(),
+            tasks: "1445,1380,1381,1395,1446,1387".into(),
+            landed: String::new(),
+            parked: String::new(),
+            note: String::new(),
+            head: String::new(),
+            round: 1,
+        };
+        let mut rows = vec![];
+        let mut finished = std::collections::HashMap::new();
+        for n in 0..30u64 {
+            let (batch, at) = (900 + n, n * 100 * MIN);
+            rows.push(row(batch, "verifying", at));
+            let length = if n < 20 { 2 * MIN } else { 60 * MIN };
+            finished.insert(batch, at + length);
+        }
+        rows.push(row(1010, "verifying", ENTERED));
+        (b, PhaseHistory { rows, finished })
+    }
+
+    fn live(run: Run, records: &[Progress], remote: &[Seen]) -> Live {
+        assemble(&Inputs {
+            entered_ms: ENTERED,
+            records,
+            runs: &[run],
+            remote,
+            node_waits: &[],
+            slot_wait: None,
+            expected: &|_| Some(3635),
+        })
+    }
+
+    #[test]
+    fn a_whole_suite_run_that_reports_progress_is_not_stuck_whatever_the_median() {
+        let (b, h) = batch_1010();
+        let now = ENTERED + 40 * MIN;
+        let live = live(
+            run_on(Host::Node("marmot".into())),
+            &records(now - 2 * MIN, 1212),
+            &[],
+        );
+        // Even a short usual time says nothing about a phase with a run to watch.
+        let s = batch_state(&BatchFacts {
+            run: Some(&live),
+            now,
+            ..facts("verifying", "", 1, 40 * MIN, Some(2 * MIN))
+        });
+        assert_eq!(s.severity, "ok", "{}", s.reason);
+        assert_eq!(
+            s.text,
+            "running suites: cargo-workspace on marmot, 1,212 of ~3,635 tests"
+        );
+        assert_eq!(s.phase_words, "running suites");
+        let info = describe_batch(&b, &h, Some(&live), false, now);
+        assert_eq!(info.typical_ms, None);
+        assert_eq!(info.last_progress_ms, 2 * MIN);
+    }
+
+    #[test]
+    fn a_run_that_stopped_reporting_is_stuck_and_says_what_it_last_saw() {
+        let (b, h) = batch_1010();
+        let now = ENTERED + 40 * MIN;
+        let live = live(
+            run_on(Host::Node("marmot".into())),
+            &records(now - 30 * MIN, 1212),
+            &[],
+        );
+        let info = describe_batch(&b, &h, Some(&live), false, now);
+        assert_eq!(info.state.severity, "stuck");
+        assert!(
+            info.state
+                .reason
+                .starts_with("no progress for 30 min (last: cargo-workspace 1,212 tests at "),
+            "{}",
+            info.state.reason
+        );
+    }
+
+    #[test]
+    fn a_split_round_names_the_subset_run() {
+        let now = ENTERED + 5 * MIN;
+        let live = live(run_on(Host::Node("marmot".into())), &records(now, 640), &[]);
+        let s = batch_state(&BatchFacts {
+            run: Some(&live),
+            now,
+            ..facts("red", "x is red in unit (1 test)", 2, 5 * MIN, None)
+        });
+        assert_eq!(
+            s.text,
+            "red in unit, splitting (round 2, 5 tasks left): cargo-workspace on marmot, 640 of ~3,635 tests"
+        );
+        assert_eq!(
+            s.phase_words,
+            "red in unit, splitting (round 2, 5 tasks left)"
+        );
+    }
+
+    #[test]
+    fn batch_1010_on_github_names_its_run_and_is_stuck_only_when_the_run_goes_quiet() {
+        let (b, h) = batch_1010();
+        let now = ENTERED + 19 * MIN;
+        let github = |polled: Option<u64>| Seen {
+            id: "b1010-r1-0-u-cargo-workspace".into(),
+            waiting: false,
+            jobs: vec![Job {
+                name: "run".into(),
+                state: "running".into(),
+                step: "cargo test".into(),
+                step_index: 4,
+                steps_total: 7,
+                ..Default::default()
+            }],
+            polled_ms: polled,
+        };
+        let on_github = || run_on(Host::GitHub("ubuntu-latest".into()));
+        // The members' records have not moved since the phase began; the polls have.
+        let healthy = live(
+            on_github(),
+            &records(ENTERED, 3635),
+            &[github(Some(now - MIN))],
+        );
+        let info = describe_batch(&b, &h, Some(&healthy), false, now);
+        assert_eq!(info.members.len(), 6);
+        assert_eq!(info.state.severity, "ok", "{}", info.state.reason);
+        assert_eq!(
+            info.state.text,
+            "running suites: cargo-workspace on GitHub, step 4 of 7 (cargo test)"
+        );
+        assert_eq!(info.typical_ms, None, "never `usually ~2 min`");
+        assert_eq!(info.phase_ms, 19 * MIN);
+        assert_eq!(info.suites.len(), 1);
+        assert_eq!(
+            info.suites[0].done, 0,
+            "the record's old count is not shown"
+        );
+
+        let now = ENTERED + 45 * MIN;
+        let quiet = live(on_github(), &records(ENTERED, 3635), &[github(None)]);
+        let info = describe_batch(&b, &h, Some(&quiet), false, now);
+        assert_eq!(info.state.severity, "stuck");
+        assert!(
+            info.state.reason.starts_with(
+                "no progress for 45 min (last: cargo-workspace step 4 of 7 (cargo test) at "
+            ),
+            "{}",
+            info.state.reason
+        );
+    }
+
+    #[test]
+    fn a_batch_waiting_for_a_slot_is_not_stuck() {
+        let now = ENTERED + 45 * MIN;
+        let live = assemble(&Inputs {
+            entered_ms: ENTERED,
+            records: &records(ENTERED, 0),
+            runs: &[],
+            remote: &[],
+            node_waits: &[],
+            slot_wait: Some("waiting for a compile slot".into()),
+            expected: &|_| None,
+        });
+        let s = batch_state(&BatchFacts {
+            run: Some(&live),
+            now,
+            ..facts("verifying", "", 1, 45 * MIN, None)
+        });
+        assert_eq!(s.severity, "ok");
+        assert_eq!(s.phase_words, s.text);
+        assert!(
+            s.text.ends_with("waiting: waiting for a compile slot"),
+            "{}",
+            s.text
+        );
     }
 }
 
