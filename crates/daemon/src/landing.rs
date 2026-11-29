@@ -3064,7 +3064,8 @@ impl Runner {
             }
             d.landing.wake();
         }
-        if was_ok && !commit.is_empty() {
+        // What landed early is on the base however the rest of the batch ended (#1396).
+        if (was_ok || !early_note.is_empty()) && !commit.is_empty() {
             self.post_land(batch_id, &commit, &def, &log_dir);
         }
     }
@@ -6088,6 +6089,8 @@ impl Runner {
         if suites.is_empty() && !outside {
             return None;
         }
+        // The same boundary a whole batch passes: verified, nothing promoted yet.
+        self.point("batch_verified");
         // Put the worktree on the verified commit, not on a fresh merge of the same tasks.
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
