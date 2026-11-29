@@ -64,6 +64,13 @@ fn send_back(why: &str) -> Value {
     critique(json!({"estimated_minutes": 600, "verdict": "explore", "reasons": [why]}))
 }
 
+/// `develop_turn`, reporting on the plan's one criterion.
+fn develop() -> Value {
+    let mut turn = develop_turn();
+    turn[1]["call"]["args"]["criteria"] = json!([{"status": "met", "evidence": "hello.txt"}]);
+    turn
+}
+
 struct World {
     s: Scratch,
     d: Arc<mason_daemon::Daemon>,
@@ -77,7 +84,7 @@ impl World {
     fn new(mode: Option<&str>, critiques: Vec<Value>) -> World {
         let rec = tempfile::tempdir().unwrap();
         let explores = vec![big_plan(rec.path(), 1), big_plan(rec.path(), 2)];
-        let mut steps = json!({"explore": explores, "develop": [develop_turn()]});
+        let mut steps = json!({"explore": explores, "develop": [develop()]});
         if !critiques.is_empty() {
             steps["critique"] = json!(critiques);
         }
