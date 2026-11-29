@@ -94,4 +94,17 @@ fn a_draining_update_stops_a_red_batch_between_runs_and_the_next_batch_reuses_it
                         .contains("reused 1 run result(s) from an earlier batch")
             })
     });
+    let notes: Vec<String> =
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.note)
+            .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("reused 1 run result(s) from an earlier batch")),
+        "{notes:?}"
+    );
 }
