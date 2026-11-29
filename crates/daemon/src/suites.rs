@@ -4770,6 +4770,12 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         return c.conclude(Outcome::Red, "a gate failed".into(), Some(feedback));
     }
 
+    // The CI jobs the landing batch sent this task back for (decision 1329): the suites above
+    // do not include them, so run them on GitHub now.
+    if !crate::batch_jobs::gate(c, &mut notes) {
+        return;
+    }
+
     let (verdict, note) = closing(&outcomes);
     let note = if details.is_empty() {
         note

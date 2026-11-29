@@ -17,6 +17,7 @@ pub mod basecheck;
 pub mod basefold;
 pub mod baselift;
 pub mod batch_ci;
+pub mod batch_jobs;
 pub mod bg;
 pub mod blockers;
 pub mod ci_schedule;
