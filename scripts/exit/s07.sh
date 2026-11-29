@@ -26,7 +26,9 @@ wait_state() {  # TASK STATE SECONDS
   done
 }
 # The step names a task ran, in order, space separated.
-steps_of() { m task show "$1" --json | grep '"name":' | sed 's/.*"name": "\(.*\)".*/\1/' | tr '\n' ' ' | sed 's/ $//'; }
+steps_of() {  # only the names inside the "steps" array, not other "name" keys
+  m task show "$1" --json | python3 -I -c 'import json,sys; print(" ".join(s["name"] for s in json.load(sys.stdin)["steps"]))'
+}
 push() {  # commit a file to origin's main as someone else would
   [ -d "$root/pusher" ] || git clone -q "$root/origin.git" "$root/pusher" 2>/dev/null
   git -C "$root/pusher" pull -q origin main
