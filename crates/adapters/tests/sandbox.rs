@@ -13,6 +13,7 @@ fn policy(kind: SandboxKind) -> SandboxPolicy {
         worktree: "/work/wt".into(),
         state_dir: "/work/state".into(),
         extra: vec![],
+        network: NetworkPolicy::Open,
     }
 }
 
@@ -85,6 +86,60 @@ fn a_missing_sandbox_binary_is_an_error_not_an_unsandboxed_run() {
     assert!(apply(cmd(), None).is_ok());
 }
 
+fn allowlist(kind: SandboxKind) -> SandboxPolicy {
+    SandboxPolicy {
+        network: NetworkPolicy::Proxy {
+            port: 4128,
+            sockets: vec!["/work/s".into()],
+        },
+        ..policy(kind)
+    }
+}
+
+#[test]
+fn under_an_allowlist_only_the_proxy_and_the_contract_socket_are_reachable() {
+    let p = sandbox_exec_profile(&allowlist(SandboxKind::SandboxExec)).unwrap();
+    let deny = p.find("(deny network*)").expect("the network is denied");
+    let proxy = p
+        .find("(allow network-outbound (remote ip \"localhost:4128\"))")
+        .expect("the proxy is allowed");
+    assert!(deny < proxy, "the later rule wins: {p}");
+    assert!(
+        p.contains("(allow network-outbound (remote unix-socket (subpath \"/work/s\")))"),
+        "{p}"
+    );
+    assert_eq!(p.matches("(allow network").count(), 2, "{p}");
+
+    let mut c = cmd();
+    c.env.push(("NO_PROXY".into(), "*".into()));
+    c.env.push(("HTTPS_PROXY".into(), "http://other:1".into()));
+    let w = wrap(c, &allowlist(SandboxKind::SandboxExec)).unwrap();
+    let values = |k: &str| -> Vec<&str> {
+        let of_k = w.env.iter().filter(|(n, _)| n == k);
+        of_k.map(|(_, v)| v.as_str()).collect()
+    };
+    for k in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+        assert_eq!(values(k), ["http://127.0.0.1:4128"], "{k}");
+    }
+    assert_eq!((values("NO_PROXY"), values("no_proxy")), (vec![""], vec![""]));
+    assert_eq!(values("A"), ["b"]);
+}
+
+#[test]
+fn an_allowlist_that_cannot_be_enforced_runs_nothing() {
+    for kind in [SandboxKind::Bubblewrap, SandboxKind::None] {
+        let e = wrap(cmd(), &allowlist(kind)).unwrap_err();
+        assert!(e.contains("only by sandbox-exec"), "{e}");
+        assert!(apply(cmd(), Some(&allowlist(kind))).is_err());
+    }
+    for kind in [SandboxKind::SandboxExec, SandboxKind::Bubblewrap] {
+        let mut p = policy(kind);
+        p.network = NetworkPolicy::Unavailable("no proxy".into());
+        assert_eq!(wrap(cmd(), &p).unwrap_err(), "no proxy");
+        assert!(apply(cmd(), Some(&p)).is_err());
+    }
+}
+
 /// Run `sh` under a real sandbox: a write inside the worktree works, one outside fails.
 fn live(kind: SandboxKind) {
     let wt = tempfile::tempdir_in("/tmp").unwrap();
@@ -132,4 +187,51 @@ fn bubblewrap_really_confines_writes_when_it_is_installed() {
     }
     eprintln!("bwrap: live run");
     live(SandboxKind::Bubblewrap);
+}
+
+/// Under the real sandbox the proxy answers and another loopback port does not.
+#[test]
+fn sandbox_exec_really_confines_the_network_when_it_is_installed() {
+    if !available(SandboxKind::SandboxExec) {
+        eprintln!("sandbox-exec not installed: live network run skipped");
+        return;
+    }
+    eprintln!("sandbox-exec: live network run");
+    let wt = tempfile::tempdir_in("/tmp").unwrap();
+    let st = tempfile::tempdir_in("/tmp").unwrap();
+    let log = st.path().join("egress.jsonl");
+    let proxy = mason_adapters::egress::Proxy::start(vec![], &log, "develop", None).unwrap();
+    // Listening, so only the sandbox keeps it from being reached.
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = other.local_addr().map(|a| (a.port(), other)).unwrap();
+    let mut pol = SandboxPolicy::new(SandboxKind::SandboxExec, wt.path(), st.path());
+    pol.network = NetworkPolicy::Proxy {
+        port: proxy.port(),
+        sockets: vec![],
+    };
+    // `curl` fails on the proxy's 403; the refusal in the log shows it got there.
+    let script = format!(
+        "! curl -s -m 20 https://blocked.example/ && ! curl -s -m 20 --noproxy '*' http://127.0.0.1:{}/",
+        other.0
+    );
+    let c = AgentCommand {
+        program: "sh".into(),
+        args: vec!["-c".into(), script],
+        env: vec![],
+        cwd: wt.path().into(),
+        stdin: String::new(),
+    };
+    let w = apply(c, Some(&pol)).unwrap();
+    let s = std::process::Command::new(&w.program)
+        .args(&w.args)
+        .envs(w.env.iter().cloned())
+        .current_dir(Path::new(&w.cwd))
+        .status();
+    assert!(s.is_ok_and(|s| s.success()), "the sandboxed script failed");
+    assert_eq!(
+        mason_adapters::egress::blocked(&log),
+        ["blocked: blocked.example:443 (develop)"]
+    );
+    other.1.set_nonblocking(true).unwrap();
+    assert!(other.1.accept().is_err(), "the other port was reached");
 }

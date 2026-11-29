@@ -1315,12 +1315,65 @@ pub struct AgentCfg {
     /// Retries up the ladder per step.
     pub max_retries: u32,
     pub sandbox: mason_adapters::sandbox::SandboxKind,
+    /// `network = "allowlist"`: the hosts the sandboxed agent may connect to
+    /// (`network_hosts`, else [`default_network_hosts`]). `None`: the network is open.
+    pub network_allow: Option<Vec<String>>,
     /// The model the last round a task may get runs on (`escalate_model`; default `opus` for
     /// the Claude provider, none for the others; empty turns it off).
     pub escalate_model: Option<String>,
     /// `[agent] user_skills = false`: the owner's user-level skills do not load in this
     /// project's sessions (they do by default; s1153).
     pub user_skills_off: bool,
+}
+
+/// The allowlist of a project that names no `network_hosts`: the model API and GitHub.
+pub fn default_network_hosts(provider: Provider) -> Vec<String> {
+    let api = match provider {
+        Provider::Claude => "api.anthropic.com",
+        Provider::Codex => "api.openai.com",
+    };
+    vec![api.into(), "github.com".into()]
+}
+
+/// `network` and `network_hosts` of the project file.
+fn parse_network(
+    id: &str,
+    doc: &DocumentMut,
+    provider: Provider,
+    sandbox: mason_adapters::sandbox::SandboxKind,
+) -> Result<Option<Vec<String>>, String> {
+    let hosts: Option<Vec<String>> = match doc.get("network_hosts") {
+        None => None,
+        Some(v) => {
+            let list = v
+                .as_array()
+                .ok_or_else(|| format!("{id}: `network_hosts` must be a list of host names"))?;
+            let mut out = vec![];
+            for x in list {
+                let h = x
+                    .as_str()
+                    .ok_or_else(|| format!("{id}: `network_hosts` holds host names (strings)"))?;
+                mason_adapters::egress::parse_entry(h)
+                    .map_err(|e| format!("{id}: `network_hosts`: {e}"))?;
+                out.push(h.to_string());
+            }
+            Some(out)
+        }
+    };
+    match doc.get("network").map(|v| v.as_str()) {
+        None | Some(Some("none")) => Ok(None),
+        Some(Some("allowlist")) => {
+            if sandbox != mason_adapters::sandbox::SandboxKind::SandboxExec {
+                return Err(format!(
+                    "{id}: `network = \"allowlist\"` needs `sandbox = \"sandbox-exec\"` (nothing else enforces it yet)"
+                ));
+            }
+            Ok(Some(
+                hosts.unwrap_or_else(|| default_network_hosts(provider)),
+            ))
+        }
+        Some(_) => Err(format!("{id}: `network` is `none` or `allowlist`")),
+    }
 }
 
 /// `[agent]` of the project file.
@@ -1398,7 +1451,14 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         )
         .filter(|m| !m.is_empty()),
     };
+    let sandbox = match s("sandbox") {
+        None => Default::default(),
+        Some(v) => {
+            mason_adapters::sandbox::SandboxKind::parse(&v).map_err(|e| format!("{id}: {e}"))?
+        }
+    };
     Ok(AgentCfg {
+        network_allow: parse_network(id, doc, provider, sandbox)?,
         user_skills_off: parse_user_skills_off(id, doc)?,
         provider,
         escalate_model,
@@ -1409,12 +1469,7 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
             .get("max_retries")
             .and_then(|v| v.as_integer())
             .map_or(1, |n| n.clamp(0, 5) as u32),
-        sandbox: match s("sandbox") {
-            None => Default::default(),
-            Some(v) => {
-                mason_adapters::sandbox::SandboxKind::parse(&v).map_err(|e| format!("{id}: {e}"))?
-            }
-        },
+        sandbox,
     })
 }
 
@@ -2505,6 +2560,56 @@ mod tests {
         assert!(a.ladder.is_empty() && a.codex_bin.is_none());
         assert_eq!(a.max_retries, 1);
         assert_eq!(a.sandbox, mason_adapters::sandbox::SandboxKind::None);
+        assert_eq!(a.network_allow, None);
+    }
+
+    #[test]
+    fn the_network_allowlist_is_off_unless_asked_for_and_needs_sandbox_exec() {
+        let base = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n";
+        let of =
+            |extra: &str| parse_project("p", &format!("{base}{extra}\n")).map(|p| p.agent());
+        let allow = |extra: &str| of(extra).unwrap().network_allow;
+        let list = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let sx = "sandbox=\"sandbox-exec\"\n";
+        assert_eq!(allow(sx), None);
+        assert_eq!(allow("network=\"none\""), None);
+        assert_eq!(allow("network_hosts=[\"crates.io\"]"), None);
+        assert_eq!(
+            allow(&format!("{sx}network=\"allowlist\"")),
+            list(&["api.anthropic.com", "github.com"])
+        );
+        assert_eq!(
+            allow(&format!("{sx}network=\"allowlist\"\nprovider=\"codex\"")),
+            list(&["api.openai.com", "github.com"])
+        );
+        assert_eq!(
+            allow(&format!(
+                "{sx}network=\"allowlist\"\nnetwork_hosts=[\"api.anthropic.com\",\"crates.io\"]"
+            )),
+            list(&["api.anthropic.com", "crates.io"])
+        );
+        for (extra, want) in [
+            ("network=\"allowlist\"".to_string(), "needs `sandbox"),
+            (
+                "network=\"allowlist\"\nsandbox=\"none\"".to_string(),
+                "needs `sandbox",
+            ),
+            (
+                "network=\"allowlist\"\nsandbox=\"bubblewrap\"".to_string(),
+                "needs `sandbox",
+            ),
+            (format!("{sx}network=\"off\""), "`none` or `allowlist`"),
+            (format!("{sx}network=true"), "`none` or `allowlist`"),
+            ("network_hosts=\"crates.io\"".to_string(), "must be a list"),
+            ("network_hosts=[1]".to_string(), "holds host names"),
+            (
+                "network_hosts=[\"https://crates.io\"]".to_string(),
+                "is not a host name",
+            ),
+        ] {
+            let e = of(&extra).unwrap_err();
+            assert!(e.contains(want), "{extra}: {e}");
+        }
     }
 
     #[test]
