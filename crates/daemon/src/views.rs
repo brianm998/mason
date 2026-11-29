@@ -2187,6 +2187,8 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         | EventKind::ExploreAnyway { task, .. }
         | EventKind::QuestionAsked { task, .. }
         | EventKind::Answered { task, .. }
+        | EventKind::ReviewCapped { task, .. }
+        | EventKind::ReviewCapAccepted { task, .. }
         | EventKind::StepFailed { task, .. }
         | EventKind::Retried { task, .. }
         | EventKind::Repinned { task, .. }

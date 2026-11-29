@@ -110,6 +110,7 @@ pub mod rerun;
 pub mod resume;
 pub mod reuse;
 pub mod review;
+pub mod reviewcap;
 pub mod reviewfindings;
 pub mod reviewrounds;
 pub mod roundbudget;

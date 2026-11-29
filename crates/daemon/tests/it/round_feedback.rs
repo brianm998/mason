@@ -172,8 +172,9 @@ fn retry(d: &Arc<mason_daemon::Daemon>, t: TaskId, to: &str, message: Option<&st
 }
 
 /// Task #1112's shape: two send-backs with different findings, and the second uses up the rounds.
+/// The task waits on the review-cap card (task 1381); a retry from there still carries them.
 #[test]
-fn the_last_reviews_findings_reach_the_history_the_diagnosis_and_the_retried_develop_round() {
+fn the_last_reviews_findings_reach_the_history_and_the_retried_develop_round() {
     let rec = tempfile::tempdir().unwrap();
     let r = rec.path();
     let gate = r.join("go");
@@ -190,12 +191,11 @@ fn the_last_reviews_findings_reach_the_history_the_diagnosis_and_the_retried_dev
                     approve(2)
                 ],
             ],
-            "diagnose": [diagnosis(r, "not yet")],
         }),
         "",
     );
     let t = file_task(&d, "Two reviews say no");
-    wait_state(&d, t, State::Failed, 600);
+    wait_state(&d, t, State::NeedsAttention, 600);
 
     let h = history(&d, t);
     assert_eq!(entries(&h), 2, "{h}");
@@ -211,9 +211,6 @@ fn the_last_reviews_findings_reach_the_history_the_diagnosis_and_the_retried_dev
         "{last}"
     );
     assert_eq!(read(&d, t, "round-reason.txt").as_deref(), Some("fix"));
-
-    let p = diagnosis_prompt(&d, t, r);
-    assert!(p.contains("FINDING-TWO"), "{p}");
 
     retry(&d, t, "develop", Some(NOTE));
     wait_for("the review after the retry", 600, || {

@@ -111,6 +111,20 @@ pub enum EventKind {
         /// The developing step to resume in (empty: the first one).
         step: String,
     },
+    /// A review at its last allowed round still asks for changes: the owner decides what
+    /// happens, so the task waits on a decision card instead of failing (task 1381).
+    ReviewCapped {
+        task: TaskId,
+        question: String,
+    },
+    /// The owner answered that card with "land": the review counts as passed and the task
+    /// goes on to `next`.
+    ReviewCapAccepted {
+        task: TaskId,
+        decision: DecisionId,
+        answer: String,
+        next: Next,
+    },
     StepFailed {
         task: TaskId,
         reason: String,

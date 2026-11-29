@@ -313,6 +313,23 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0).n(decision.0).s(answer).s(step);
             "answered"
         }
+        ReviewCapped { task, question } => {
+            w.n(task.0).s(question);
+            "review_capped"
+        }
+        ReviewCapAccepted {
+            task,
+            decision,
+            answer,
+            next,
+        } => {
+            w.n(task.0)
+                .n(decision.0)
+                .s(answer)
+                .s(&next.step)
+                .word(state_name(next.state));
+            "review_cap_accepted"
+        }
         StepFailed {
             task,
             reason,
@@ -490,6 +507,19 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             answer: r.s()?,
             step: r.opt_s()?,
         },
+        "review_capped" => ReviewCapped {
+            task: t(&mut r)?,
+            question: r.s()?,
+        },
+        "review_cap_accepted" => ReviewCapAccepted {
+            task: t(&mut r)?,
+            decision: DecisionId(r.n()?),
+            answer: r.s()?,
+            next: Next {
+                step: r.s()?,
+                state: state_from(r.raw()?)?,
+            },
+        },
         "step_failed" => StepFailed {
             task: t(&mut r)?,
             reason: r.s()?,
@@ -659,6 +689,19 @@ mod tests {
                 task: t,
                 reason: nasty.into(),
                 class: None,
+            },
+            ReviewCapped {
+                task: t,
+                question: nasty.into(),
+            },
+            ReviewCapAccepted {
+                task: t,
+                decision: DecisionId(3),
+                answer: nasty.into(),
+                next: Next {
+                    step: "land".into(),
+                    state: State::Landing,
+                },
             },
             Retried {
                 task: t,

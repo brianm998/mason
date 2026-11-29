@@ -62,6 +62,25 @@ fn events(t: TaskId, other: TaskId, decision: DecisionId) -> Vec<(&'static str, 
             },
         ),
         (
+            "ReviewCapped",
+            E::ReviewCapped {
+                task: t,
+                question: "q".into(),
+            },
+        ),
+        (
+            "ReviewCapAccepted",
+            E::ReviewCapAccepted {
+                task: t,
+                decision,
+                answer: "a".into(),
+                next: Next {
+                    step: String::new(),
+                    state: S::Landing,
+                },
+            },
+        ),
+        (
             "StepFailed",
             E::StepFailed {
                 task: t,
@@ -182,6 +201,8 @@ fn expected(from: State, ev: &str) -> Option<State> {
             Some(S::NeedsAttention)
         }
         "Answered" if from == S::NeedsAttention => Some(S::Developing),
+        "ReviewCapped" if from == S::Review => Some(S::NeedsAttention),
+        "ReviewCapAccepted" if from == S::NeedsAttention => Some(S::Landing),
         "StepFailed" if step => Some(S::Failed),
         "Retried" if step || matches!(from, S::NeedsAttention | S::Failed) => Some(S::Testing),
         "Canceled" if live || matches!(from, S::Proposed | S::Deferred | S::Failed) => {
