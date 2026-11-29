@@ -113,7 +113,7 @@ fn silent() -> Value {
 fn replay_card() -> Value {
     json!({
         "summary": "The trd windows job hangs in tests/scan.rs on the base too since task 1000 landed.",
-        "cause": "outside",
+        "cause": "base_red",
         "quote": "SCAN-HANG-LINE",
         "evidence_lines": ["tests/scan.rs:41 SCAN-HANG-LINE"],
         "options": [
@@ -381,7 +381,8 @@ fn a_recommended_retry_releases_the_retry_and_waits_for_the_loop() {
     let card = json!({
         "summary": "The hook refused the push once; trying again may work.",
         "quote": "Rejected",
-        "cause": "outside",
+        "cause": "environment",
+        "evidence_lines": ["rejected by the hook"],
         "options": [
             {"label": "Retry now", "recommended": true, "actions": [
                 {"action": "retry", "note": "again"},

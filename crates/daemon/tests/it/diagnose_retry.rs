@@ -93,6 +93,7 @@ fn card_turn() -> Value {
     json!([{"call": {"tool": "submit_diagnosis", "args": {
         "summary": "the push was refused by a hook; retrying will not help until it is lifted",
         "quote": "Push is rejected",
+        "cause": "code_defect",
         "evidence_lines": ["rejected by the hook"],
         "options": [
             {"label": "Cancel the task", "recommended": true, "action": "cancel"},
