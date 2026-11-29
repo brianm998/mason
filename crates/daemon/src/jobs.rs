@@ -6321,7 +6321,7 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                             dir,
                             c.run.0,
                             &c.step.name,
-                            "runner time of this round's checks",
+                            crate::roundbudget::RUNNER_TIME,
                             &runner_line(0, &used).replace("this check 0.0 min; ", ""),
                         );
                     }
@@ -6372,7 +6372,7 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 // Approved, with advice: kept in the history and for a later develop round.
                 if let Some(advice) = crate::reviewfindings::advice(&submission["findings"]) {
                     crate::reviewfindings::keep_advice(dir, &advice);
-                    append_history(dir, c.run.0, &c.step.name, "approved with minor findings", &advice);
+                    append_history(dir, c.run.0, &c.step.name, crate::roundbudget::ADVICE, &advice);
                 }
             }
             c.green();

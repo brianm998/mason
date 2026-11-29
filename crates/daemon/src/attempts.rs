@@ -203,6 +203,18 @@ mod tests {
             (2, "test", "red"),
             (3, "review", "the reviewer asked for changes")
         ])));
+        // Two rounds that only recorded their checks' runner time are no repeated red.
+        let time = crate::roundbudget::RUNNER_TIME;
+        assert!(!trigger(&rounds(&[
+            (1, "develop", time),
+            (2, "develop", time)
+        ])));
+        // Nor does that record hide the repeat it follows.
+        assert!(trigger(&rounds(&[
+            (1, "test", "red"),
+            (2, "test", "red"),
+            (3, "develop", time)
+        ])));
     }
 
     fn c(green: bool, finished_ms: u64, patch: &str) -> Candidate {
