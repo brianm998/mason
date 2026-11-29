@@ -268,5 +268,5 @@ fn every_state_and_event_pair() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 12 * 26);
+    assert_eq!(checked, 12 * 28);
 }

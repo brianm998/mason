@@ -104,7 +104,8 @@ fn card_hash(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> String {
 /// The owner picks option `n`, counted from 1.
 fn answer(d: &Arc<mason_daemon::Daemon>, t: TaskId, n: &str) {
     let hash = card_hash(d, t);
-    attention::answer(d, t, n, &hash, "owner").expect("answered");
+    let owner = d.cfg.owner_names[0].clone();
+    attention::answer(d, t, n, &hash, &owner).expect("answered");
 }
 
 fn proposals(d: &Arc<mason_daemon::Daemon>, from: TaskId) -> Vec<ProposalRow> {
