@@ -164,21 +164,40 @@ pub enum Pin {
 /// 2026-11-18 one task failed `cargo fmt` and the other clippy), and calling that the base's
 /// blamed nobody and held both forever.
 pub fn pin(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool) -> Pin {
-    pin_with(ids, red, None)
+    pin_with(ids, red, None, &mut |_| {})
 }
 
 /// [`pin`] where the two halves of each split are asked together: `pair(a, b)` runs both at once
 /// and answers `(red(a), red(b))`. It finds what [`pin`] finds for the same answers (`pair` is
 /// asked the very questions `pin` asks one after the other); only when the answers come differs.
 pub fn pin_paired(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool, pair: PairFn) -> Pin {
-    pin_with(ids, red, Some(pair))
+    pin_with(ids, red, Some(pair), &mut |_| {})
+}
+
+/// [`pin`] / [`pin_paired`] that also says, as soon as a split shows it, which half passed while
+/// its sibling is red: `passed(half)` is called with the green half before the red one is
+/// searched further. Only a split with exactly one red half calls it: when neither half is red
+/// the red needs tasks from both and no half is offered, and when both are red there is no
+/// passing half to offer. The tasks found are the same as [`pin`] finds for the same answers.
+pub fn pin_early(
+    ids: &[u64],
+    red: &mut dyn FnMut(&[u64]) -> bool,
+    pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+) -> Pin {
+    pin_with(ids, red, pair, passed)
 }
 
 type PairFn<'a> = &'a mut dyn FnMut(&[u64], &[u64]) -> (bool, bool);
 
-fn pin_with(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool, mut pair: Option<PairFn>) -> Pin {
+fn pin_with(
+    ids: &[u64],
+    red: &mut dyn FnMut(&[u64]) -> bool,
+    mut pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+) -> Pin {
     let mut groups: Vec<Vec<u64>> = vec![];
-    pin_into(ids, red, &mut pair, &mut groups);
+    pin_into(ids, red, &mut pair, passed, &mut groups);
     if ids.len() > 1 && groups.len() == ids.len() && groups.iter().all(|g| g.len() == 1) && red(&[])
     {
         return Pin::Base;
@@ -190,6 +209,7 @@ fn pin_into(
     ids: &[u64],
     red: &mut dyn FnMut(&[u64]) -> bool,
     pair: &mut Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
     out: &mut Vec<Vec<u64>>,
 ) {
     match ids {
@@ -215,11 +235,18 @@ fn pin_into(
                 out.push(cur);
                 return;
             }
+            // One half green, the other red: the green half is offered before the search of
+            // the red one goes on.
+            if ra && !rb {
+                passed(b);
+            } else if rb && !ra {
+                passed(a);
+            }
             if ra {
-                pin_into(a, red, pair, out);
+                pin_into(a, red, pair, passed, out);
             }
             if rb {
-                pin_into(b, red, pair, out);
+                pin_into(b, red, pair, passed, out);
             }
         }
     }
@@ -394,6 +421,46 @@ mod tests {
     fn pin_names_two_independent_culprits() {
         let r = pin(&[1, 2, 3, 4], &mut |s| s.contains(&1) || s.contains(&4));
         assert_eq!(r, Pin::Groups(vec![vec![1], vec![4]]));
+    }
+
+    /// Run `pin_early` and return what it found and the halves it offered, in order.
+    fn early(ids: &[u64], red: impl Fn(&[u64]) -> bool) -> (Pin, Vec<Vec<u64>>) {
+        let mut offered = vec![];
+        let r = pin_early(ids, &mut |s| red(s), None, &mut |h| {
+            offered.push(h.to_vec())
+        });
+        (r, offered)
+    }
+
+    #[test]
+    fn the_half_that_passed_is_offered_while_the_red_half_is_searched() {
+        let (r, offered) = early(&[1, 2, 3, 4], |s| s.contains(&3));
+        assert_eq!(r, Pin::Groups(vec![vec![3]]));
+        // {1,2} passed beside the red {3,4}; then 4 passed beside the red 3.
+        assert_eq!(offered, vec![vec![1, 2], vec![4]]);
+    }
+
+    #[test]
+    fn a_red_that_needs_both_halves_offers_nothing() {
+        let (r, offered) = early(&[1, 2], |s| s.contains(&1) && s.contains(&2));
+        assert_eq!(r, Pin::Groups(vec![vec![1, 2]]));
+        assert!(offered.is_empty());
+        let (_, offered) = early(&[1, 2, 3, 4], |s| s.contains(&1) && s.contains(&4));
+        assert!(offered.is_empty());
+    }
+
+    #[test]
+    fn a_base_red_offers_nothing() {
+        let (r, offered) = early(&[1, 2, 3], |_| true);
+        assert_eq!(r, Pin::Base);
+        assert!(offered.is_empty());
+    }
+
+    #[test]
+    fn offering_halves_does_not_change_what_is_found() {
+        let red = |s: &[u64]| s.contains(&1) || s.contains(&4);
+        let (r, _) = early(&[1, 2, 3, 4], red);
+        assert_eq!(r, pin(&[1, 2, 3, 4], &mut |s| red(s)));
     }
 
     #[test]

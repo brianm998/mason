@@ -147,3 +147,49 @@ fn a_red_batch_reruns_and_bisects_on_the_failing_tests_and_runs_the_whole_suite_
             .any(|b| b.note.contains("bisected on 1 failing test"))
     });
 }
+
+fn batch_notes(w: &W) -> Vec<String> {
+    w.d.store
+        .batches(Some("scratch"), 10)
+        .unwrap()
+        .iter()
+        .map(|b| b.note.clone())
+        .collect()
+}
+
+#[test]
+fn the_half_that_passed_lands_early_and_the_last_task_lands_after_its_own_verification() {
+    // #1396: of four, one is red. The half {one, two} passes the full checks beside the red
+    // half {three, four}: it lands while that half is still searched; the culprit goes back and
+    // four lands after being verified on the new base.
+    let w = world(TOML, &[]);
+    let t1 = w.task("one", &[("x/one.txt", "1")]);
+    let t2 = w.task("two", &[("x/two.txt", "2")]);
+    let t3 = w.task("three", &[("x/red.integration", "boom")]);
+    let t4 = w.task("four", &[("x/four.txt", "4")]);
+    wait_for("all three innocent tasks to land", 180, || {
+        w.landed(t1) && w.landed(t2) && w.landed(t4)
+    });
+    wait_for("the culprit to go back", 60, || w.sent_back(t3).is_some());
+    assert!(w.on_main("x/one.txt") && w.on_main("x/two.txt") && w.on_main("x/four.txt"));
+    assert!(!w.on_main("x/red.integration"));
+    wait_for("the batch to say it landed part early", 30, || {
+        batch_notes(&w).iter().any(|n| {
+            n.contains("landed early")
+                && n.contains(&format!("#{}", t1.0))
+                && n.contains(&format!("#{}", t2.0))
+        })
+    });
+}
+
+#[test]
+fn a_red_that_needs_tasks_from_both_halves_lands_nothing_early() {
+    let w = world(TOML, &[]);
+    let a = w.task("left", &[("x/joint.a", "1")]);
+    let b = w.task("right", &[("x/joint.b", "1")]);
+    wait_for("both to go back", 120, || {
+        w.sent_back(a).is_some() && w.sent_back(b).is_some()
+    });
+    assert!(!batch_notes(&w).iter().any(|n| n.contains("landed early")));
+    assert!(!w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
+}
