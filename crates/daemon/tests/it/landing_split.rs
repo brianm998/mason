@@ -155,6 +155,14 @@ fn a_red_batch_reruns_and_bisects_on_the_failing_tests_and_runs_the_whole_suite_
     });
 }
 
+/// A batch that forms when it holds exactly `size` tasks: these tests depend on who is in
+/// which half, so a slow machine must not cut the batch short at the window.
+fn full_batch(size: usize) -> String {
+    format!(
+        "window = \"60s\"\nmax_size = {size}\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n"
+    )
+}
+
 fn batch_notes(w: &W) -> Vec<String> {
     w.d.store
         .batches(Some("scratch"), 10)
@@ -169,7 +177,7 @@ fn the_half_that_passed_lands_early_and_the_last_task_lands_after_its_own_verifi
     // #1396: of four, one is red. The half {one, two} passes the full checks beside the red
     // half {three, four}: it lands while that half is still searched; the culprit goes back and
     // four lands after being verified on the new base.
-    let w = world(TOML, &[]);
+    let w = world(&full_batch(4), &[]);
     let t1 = w.task("one", &[("x/one.txt", "1")]);
     let t2 = w.task("two", &[("x/two.txt", "2")]);
     let t3 = w.task("three", &[("x/red.integration", "boom")]);
@@ -191,7 +199,7 @@ fn the_half_that_passed_lands_early_and_the_last_task_lands_after_its_own_verifi
 
 #[test]
 fn a_red_that_needs_tasks_from_both_halves_lands_nothing_early() {
-    let w = world(TOML, &[]);
+    let w = world(&full_batch(2), &[]);
     let a = w.task("left", &[("x/joint.a", "1")]);
     let b = w.task("right", &[("x/joint.b", "1")]);
     wait_for("both to go back", 120, || {
