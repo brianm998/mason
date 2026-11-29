@@ -47,6 +47,15 @@ pub struct ScheduleRow {
     pub runs: u64,
     /// The CI run a `ci` schedule is following (encoded by the daemon); empty when none.
     pub follow: String,
+    /// `command` kind: the base commit of the last successful run; empty before one.
+    pub success_sha: String,
+    /// `command` kind: the last run's exit code; -1 when it was killed or did not run.
+    pub exit: i64,
+    pub duration_ms: u64,
+    /// The last 50 lines of the last run's output.
+    pub tail: String,
+    /// Consecutive failed runs.
+    pub failures: u64,
 }
 
 /// One successful step run, as `step_history` records it.
@@ -264,12 +273,13 @@ impl Store {
         let s = s.clone();
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO schedules(name, project, kind, every_ms, last_run, last_task, last_status, baseline, runs, follow)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT OR REPLACE INTO schedules(name, project, kind, every_ms, last_run, last_task, last_status, baseline, runs, follow, success_sha, exit, duration_ms, tail, failures)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 params![
                     s.name, s.project, s.kind, s.every_ms as i64, s.last_run as i64,
                     s.last_task.map(|t| t as i64), s.last_status,
-                    s.baseline.as_ref().map(|b| b.join("\n")), s.runs as i64, s.follow
+                    s.baseline.as_ref().map(|b| b.join("\n")), s.runs as i64, s.follow,
+                    s.success_sha, s.exit, s.duration_ms as i64, s.tail, s.failures as i64
                 ],
             )
             .map(|_| ())
@@ -520,7 +530,7 @@ impl Store {
 }
 
 const SCHEDULE_SELECT: &str =
-    "SELECT name, project, kind, every_ms, last_run, last_task, last_status, baseline, runs, follow FROM schedules";
+    "SELECT name, project, kind, every_ms, last_run, last_task, last_status, baseline, runs, follow, success_sha, exit, duration_ms, tail, failures FROM schedules";
 
 fn schedule_of(r: &rusqlite::Row) -> rusqlite::Result<ScheduleRow> {
     Ok(ScheduleRow {
@@ -536,5 +546,10 @@ fn schedule_of(r: &rusqlite::Row) -> rusqlite::Result<ScheduleRow> {
             .map(|b| b.lines().map(String::from).collect()),
         runs: r.get::<_, i64>(8)? as u64,
         follow: r.get(9)?,
+        success_sha: r.get(10)?,
+        exit: r.get(11)?,
+        duration_ms: r.get::<_, i64>(12)? as u64,
+        tail: r.get(13)?,
+        failures: r.get::<_, i64>(14)? as u64,
     })
 }
