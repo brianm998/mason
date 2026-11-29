@@ -27,6 +27,7 @@ mod ci_infra;
 mod ci_schedule;
 mod ci_stuck;
 mod ci_watch;
+mod command_schedule;
 mod covmap_job;
 mod crash;
 mod crash_intake;

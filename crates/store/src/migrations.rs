@@ -985,6 +985,13 @@ const STEPS: &[&str] = &[
          tests TEXT NOT NULL,
          PRIMARY KEY (task, suite)
      );",
+    // The last run of a `command` schedule (#1403, decision 1380): the base commit it last
+    // succeeded on, how the last run ended, and how many runs in a row have failed.
+    "ALTER TABLE schedules ADD COLUMN success_sha TEXT NOT NULL DEFAULT '';
+     ALTER TABLE schedules ADD COLUMN exit INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE schedules ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE schedules ADD COLUMN tail TEXT NOT NULL DEFAULT '';
+     ALTER TABLE schedules ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;",
     // (s1418) the crash-service issues that got a task: which task, and the regression it was
     // for (empty: filed while new), so an issue gets one task and each later regression one
     // more. Additive.
