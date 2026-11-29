@@ -1,22 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The Xcode compilation cache (`xcode_cache` in the project file, decision 1406). Off unless
-//! the project names a store: then every command of a task's step and of its `run_check` gets,
-//! in its environment, the build settings that turn Xcode's cache on, point it at one store the
-//! whole project shares, and replace the task's own paths with fixed names, so that two
-//! worktrees at different paths ask for the same cache keys. `xcodebuild` reads build settings
-//! from its environment, below what the project itself sets.
+//! the project names a store: then every command of a task's step and of its `run_check` gets
+//! `XCODE_XCCONFIG_FILE`, a file of build settings that `xcodebuild` puts above the project's
+//! own. It turns Xcode's cache on, points it at one store the whole project shares, and
+//! replaces the paths that differ from task to task with fixed names, so that two worktrees ask
+//! for the same cache keys. The settings cannot go in the environment themselves: Xcode ignores
+//! an environment variable for any setting that has a default, the cache switch among them.
 
 use crate::config::ProjectCfg;
 use crate::daemon::Daemon;
 use crate::taskcache::{check_path, expand_name};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-/// The variable that names the store.
+/// The variable `xcodebuild` reads a file of overriding build settings from.
+pub const CONFIG_ENV: &str = "XCODE_XCCONFIG_FILE";
+
+/// The variable that names the store, for [`prepare`] (Xcode reads the setting from the file).
 pub const STORE_ENV: &str = "COMPILATION_CACHE_CAS_PATH";
+
+/// The file of settings, in the task's own directory.
+const CONFIG_NAME: &str = "xcode-cache.xcconfig";
 
 /// The file MASON puts in a store it made. A directory without it is never pruned.
 const MARKER: &str = ".mason-xcode-cache";
+
+/// Xcode's own build directories, mapped by their settings: they are not always under the
+/// worktree (a derived data directory elsewhere).
+const BUILD_DIR_MAPS: &str = "\"$(OBJROOT)=/^mason-obj\" \"$(SYMROOT)=/^mason-sym\" \
+     \"$(MODULE_CACHE_DIR)=/^mason-modules\"";
 
 /// Check an `xcode_cache` template when the project file is read: one store for all tasks.
 pub fn check_template(t: &str) -> Result<(), String> {
@@ -42,9 +55,8 @@ fn store_path(
     keep: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let expanded = expand_name(template, "", home);
-    // The settings quote paths with `"`.
-    if expanded.contains(['"', '\n']) {
-        return Err("the path contains a quote or a newline".into());
+    if !fits(&expanded) {
+        return Err("the path contains `\"`, `$`, `//` or a newline".into());
     }
     let mut all = keep.to_vec();
     all.push(data_dir.to_path_buf());
@@ -55,54 +67,90 @@ fn store_path(
     Ok(p)
 }
 
+/// Whether a path can be written in an xcconfig file: `$` would be expanded, `//` starts a
+/// comment and `"` ends a quoted entry.
+fn fits(path: &str) -> bool {
+    !path.contains(['"', '$', '\n']) && !path.contains("//")
+}
+
 /// One quoted list entry per directory and name, for `*_OTHER_PREFIX_MAPPINGS`. A directory
-/// reached through a symlink is listed under both its names. Paths that cannot be quoted are
-/// left out (their compiles miss).
+/// reached through a symlink is listed under both its names: the compiler may see either. Paths
+/// that cannot be written are left out (their compiles miss).
 fn prefix_mappings(dirs: &[(PathBuf, &str)]) -> String {
     let mut out: Vec<String> = vec![];
     for (dir, name) in dirs {
         let real = std::fs::canonicalize(dir).ok();
         for d in std::iter::once(dir).chain(real.iter().filter(|r| *r != dir)) {
             let d = d.to_string_lossy();
-            if !d.is_empty() && !d.contains(['"', '\n', '=']) {
+            if !d.is_empty() && fits(&d) && !d.contains('=') {
                 out.push(format!("\"{d}={name}\""));
             }
         }
     }
+    out.push(BUILD_DIR_MAPS.to_string());
     out.join(" ")
 }
 
-/// The environment for a store and the directories whose paths differ from task to task.
-fn vars(store: &Path, dirs: &[(PathBuf, &str)]) -> Vec<(String, String)> {
-    let maps = prefix_mappings(dirs);
-    [
-        ("COMPILATION_CACHE_ENABLE_CACHING", "YES".to_string()),
-        (STORE_ENV, store.to_string_lossy().into_owned()),
-        // One `remark:` line per cacheable compile, which [`summary`] counts.
-        ("COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS", "YES".into()),
-        ("SWIFT_ENABLE_PREFIX_MAPPING", "YES".into()),
-        ("CLANG_ENABLE_PREFIX_MAPPING", "YES".into()),
-        ("SWIFT_OTHER_PREFIX_MAPPINGS", maps.clone()),
-        ("CLANG_OTHER_PREFIX_MAPPINGS", maps),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v))
-    .collect()
+/// What a project's store adds to one task's builds.
+#[derive(Debug)]
+struct Cache {
+    store: PathBuf,
+    /// The text of the settings file.
+    config: String,
 }
 
-/// What a project's `xcode_cache` adds to a command's environment: nothing without the setting
-/// or with a path the rules refuse (the refusal is returned, to be logged).
-fn env_for(
+/// The settings for a store and the directories whose paths differ from task to task.
+/// `inherited` is a settings file the daemon's own environment names: it is read first.
+fn config_text(store: &Path, dirs: &[(PathBuf, &str)], inherited: Option<&str>) -> String {
+    let maps = prefix_mappings(dirs);
+    let include = inherited
+        .filter(|f| fits(f))
+        .map(|f| format!("#include? \"{f}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "// Written by MASON (`xcode_cache`).\n\
+         {include}\
+         COMPILATION_CACHE_ENABLE_CACHING = YES\n\
+         COMPILATION_CACHE_CAS_PATH = {store}\n\
+         SWIFT_ENABLE_PREFIX_MAPPING = YES\n\
+         CLANG_ENABLE_PREFIX_MAPPING = YES\n\
+         SWIFT_OTHER_PREFIX_MAPPINGS = $(inherited) {maps}\n\
+         CLANG_OTHER_PREFIX_MAPPINGS = $(inherited) {maps}\n",
+        store = store.display()
+    )
+}
+
+/// `None` without the setting; an error (to be logged) for a path the rules refuse.
+fn cache_for(
     template: Option<&str>,
     home: &Path,
     data_dir: &Path,
     keep: &[PathBuf],
     dirs: &[(PathBuf, &str)],
-) -> Result<Vec<(String, String)>, String> {
-    match template {
-        None => Ok(vec![]),
-        Some(t) => Ok(vars(&store_path(t, home, data_dir, keep)?, dirs)),
+    inherited: Option<&str>,
+) -> Result<Option<Cache>, String> {
+    let Some(t) = template else {
+        return Ok(None);
+    };
+    let store = store_path(t, home, data_dir, keep)?;
+    let config = config_text(&store, dirs, inherited);
+    Ok(Some(Cache { store, config }))
+}
+
+/// Write the settings to `dir` and return the variables that make a command use them.
+fn write_env(cache: &Cache, dir: &Path) -> std::io::Result<Vec<(String, String)>> {
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join(CONFIG_NAME);
+    // Only when it differs, and by rename: a running build may be reading it.
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(cache.config.as_str()) {
+        let new = dir.join(format!("{CONFIG_NAME}.new"));
+        std::fs::write(&new, &cache.config)?;
+        std::fs::rename(new, &file)?;
     }
+    Ok(vec![
+        (CONFIG_ENV.into(), file.to_string_lossy().into_owned()),
+        (STORE_ENV.into(), cache.store.to_string_lossy().into_owned()),
+    ])
 }
 
 /// The variables for a command of `task` running in the worktree `wt`. Empty unless the project
@@ -115,14 +163,29 @@ pub fn env(d: &Daemon, p: &ProjectCfg, task: u64, wt: &Path) -> Vec<(String, Str
         .map(PathBuf::from)
         .unwrap_or_default();
     let keep = [p.path.clone(), d.cfg.worktrees_dir(), d.cfg.landing_dir()];
-    let mut dirs: Vec<(PathBuf, &str)> = vec![(wt.to_path_buf(), "/^mason-worktree")];
-    let own = crate::taskcache::own_dir(d, task);
-    dirs.push((PathBuf::from(own), "/^mason-task-cache"));
+    let own = PathBuf::from(crate::taskcache::own_dir(d, task));
+    let mut dirs: Vec<(PathBuf, &str)> = vec![
+        (wt.to_path_buf(), "/^mason-worktree"),
+        (own.clone(), "/^mason-task-cache"),
+    ];
     if let Some(t) = &p.task_cache {
         let build = crate::taskcache::expand(t, task, &home);
         dirs.push((PathBuf::from(build), "/^mason-build"));
     }
-    env_for(Some(template), &home, &d.cfg.data_dir, &keep, &dirs).unwrap_or_else(|why| {
+    let inherited = std::env::var(CONFIG_ENV).ok();
+    cache_for(
+        Some(template),
+        &home,
+        &d.cfg.data_dir,
+        &keep,
+        &dirs,
+        inherited.as_deref(),
+    )
+    .and_then(|c| match c {
+        Some(c) => write_env(&c, &own).map_err(|e| format!("cannot write its settings: {e}")),
+        None => Ok(vec![]),
+    })
+    .unwrap_or_else(|why| {
         tracing::warn!(
             task,
             project = %p.id,
@@ -217,6 +280,53 @@ pub fn prune(store: &Path, reading: &dyn Fn() -> Option<(u64, u64)>) -> usize {
     n
 }
 
+/// The hits and the cacheable tasks of one of Xcode's summary lines,
+/// `note: 9 hits / 39 cacheable tasks (23%)`.
+fn stats(line: &str) -> Option<(u64, u64)> {
+    let rest = line.trim().strip_prefix("note: ")?;
+    let (hits, rest) = rest.split_once(" hits / ")?;
+    let (total, _) = rest.split_once(" cacheable task")?;
+    let (hits, total) = (hits.parse().ok()?, total.parse().ok()?);
+    (hits <= total).then_some((hits, total))
+}
+
+/// One line for all the builds a log holds, or `None` when it reports no cache.
+pub fn summary(lines: impl IntoIterator<Item = impl AsRef<str>>) -> Option<String> {
+    let (mut hits, mut total) = (0u64, 0u64);
+    for (h, t) in lines.into_iter().filter_map(|l| stats(l.as_ref())) {
+        hits = hits.saturating_add(h);
+        total = total.saturating_add(t);
+    }
+    (total > 0).then(|| {
+        format!(
+            "xcode cache: {hits} hits, {} misses ({}% of {total})",
+            total - hits,
+            hits.saturating_mul(100) / total
+        )
+    })
+}
+
+/// Append [`summary`] to a command's finished log, if the log reports a cache.
+pub fn note_hit_rate(log: &Path) {
+    let Ok(f) = std::fs::File::open(log) else {
+        return;
+    };
+    let lines = std::io::BufReader::new(f)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|l| String::from_utf8_lossy(&l).into_owned());
+    let Some(line) = summary(lines) else {
+        return;
+    };
+    let written = std::fs::OpenOptions::new()
+        .append(true)
+        .open(log)
+        .and_then(|mut f| writeln!(f, "\n{line}"));
+    if let Err(e) = written {
+        tracing::warn!("cannot add the cache's line to {}: {e}", log.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,7 +341,7 @@ mod tests {
         ]
     }
 
-    fn for_task(template: Option<&str>, task: u64) -> Result<Vec<(String, String)>, String> {
+    fn for_task(template: Option<&str>, task: u64) -> Result<Option<Cache>, String> {
         let dirs = [
             (
                 PathBuf::from(format!("/Users/me/Library/mason/w/p/{task}")),
@@ -242,47 +352,90 @@ mod tests {
                 "/^mason-task-cache",
             ),
         ];
-        env_for(
+        cache_for(
             template,
             Path::new(HOME),
             Path::new("/Users/me/Library/mason"),
             &keep(),
             &dirs,
+            None,
         )
     }
 
-    fn get<'a>(env: &'a [(String, String)], k: &str) -> &'a str {
-        env.iter()
-            .find(|(n, _)| n == k)
-            .map(|(_, v)| v.as_str())
-            .unwrap_or_else(|| panic!("no {k}"))
+    fn line<'a>(config: &'a str, setting: &str) -> &'a str {
+        config
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{setting} = ")))
+            .unwrap_or_else(|| panic!("no {setting} in {config}"))
     }
 
     #[test]
-    fn without_the_setting_nothing_is_added() {
-        assert_eq!(for_task(None, 1), Ok(vec![]));
+    fn without_the_setting_nothing_is_made() {
+        assert!(matches!(for_task(None, 1), Ok(None)));
     }
 
     #[test]
     fn two_tasks_share_one_store_and_map_their_own_paths_to_the_same_names() {
-        let a = for_task(Some("~/.cache/xcode-cas"), 1).unwrap();
-        let b = for_task(Some("$HOME/.cache/xcode-cas"), 2).unwrap();
-        for env in [&a, &b] {
-            assert_eq!(get(env, "COMPILATION_CACHE_ENABLE_CACHING"), "YES");
-            assert_eq!(get(env, STORE_ENV), "/Users/me/.cache/xcode-cas");
-            assert_eq!(get(env, "SWIFT_ENABLE_PREFIX_MAPPING"), "YES");
-            assert_eq!(get(env, "CLANG_ENABLE_PREFIX_MAPPING"), "YES");
+        let a = for_task(Some("~/.cache/xcode-cas"), 1).unwrap().unwrap();
+        let b = for_task(Some("$HOME/.cache/xcode-cas"), 2)
+            .unwrap()
+            .unwrap();
+        for c in [&a, &b] {
+            assert_eq!(c.store, Path::new("/Users/me/.cache/xcode-cas"));
+            assert_eq!(line(&c.config, "COMPILATION_CACHE_ENABLE_CACHING"), "YES");
+            assert_eq!(
+                line(&c.config, "COMPILATION_CACHE_CAS_PATH"),
+                "/Users/me/.cache/xcode-cas"
+            );
+            assert_eq!(line(&c.config, "SWIFT_ENABLE_PREFIX_MAPPING"), "YES");
+            assert_eq!(line(&c.config, "CLANG_ENABLE_PREFIX_MAPPING"), "YES");
         }
+        let maps = line(&a.config, "SWIFT_OTHER_PREFIX_MAPPINGS");
         assert_eq!(
-            get(&a, "SWIFT_OTHER_PREFIX_MAPPINGS"),
-            "\"/Users/me/Library/mason/w/p/1=/^mason-worktree\" \
-             \"/Users/me/Library/mason/c/1=/^mason-task-cache\""
+            maps,
+            format!(
+                "$(inherited) \"/Users/me/Library/mason/w/p/1=/^mason-worktree\" \
+                 \"/Users/me/Library/mason/c/1=/^mason-task-cache\" {BUILD_DIR_MAPS}"
+            )
         );
+        assert_eq!(line(&a.config, "CLANG_OTHER_PREFIX_MAPPINGS"), maps);
+        assert!(b.config.contains("w/p/2=/^mason-worktree"));
+    }
+
+    #[test]
+    fn a_symlinked_directory_is_mapped_under_both_names() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let maps = prefix_mappings(&[(link.clone(), "/^w")]);
+        for p in [&link, &real] {
+            assert!(maps.contains(&format!("\"{}=/^w\"", p.display())), "{maps}");
+        }
+    }
+
+    #[test]
+    fn the_environment_names_the_written_file_and_the_store() {
+        let t = tempfile::tempdir().unwrap();
+        let c = for_task(Some("~/.cache/xcode-cas"), 1).unwrap().unwrap();
+        let env = write_env(&c, t.path()).unwrap();
+        let file = t.path().join(CONFIG_NAME);
         assert_eq!(
-            get(&a, "CLANG_OTHER_PREFIX_MAPPINGS"),
-            get(&a, "SWIFT_OTHER_PREFIX_MAPPINGS")
+            env,
+            [
+                (CONFIG_ENV.to_string(), file.display().to_string()),
+                (STORE_ENV.to_string(), "/Users/me/.cache/xcode-cas".into()),
+            ]
         );
-        assert!(get(&b, "SWIFT_OTHER_PREFIX_MAPPINGS").contains("w/p/2=/^mason-worktree"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), c.config);
+    }
+
+    #[test]
+    fn a_settings_file_already_named_is_read_first() {
+        let text = config_text(Path::new("/s"), &[], Some("/etc/mine.xcconfig"));
+        let include = text.find("#include? \"/etc/mine.xcconfig\"").unwrap();
+        assert!(include < text.find("COMPILATION_CACHE_ENABLE_CACHING").unwrap());
     }
 
     #[test]
@@ -299,6 +452,7 @@ mod tests {
             "~/a/../b",
             "$NOT_A_VARIABLE_1406",
             "/tmp/has\"quote",
+            "/tmp//comment",
         ] {
             assert!(for_task(Some(bad), 1).is_err(), "{bad}");
         }
@@ -310,6 +464,41 @@ mod tests {
         assert!(check_template("~/.cache/cas").is_ok());
         assert!(check_template("~/.cache/cas/{task}").is_err());
         assert!(check_template("  ").is_err());
+    }
+
+    /// As Xcode 26.1.1 printed them for the fixture (the s1416 spike).
+    const STATS: &str = "note: replay cache hit\nCache hit\n\
+        note: 9 hits / 39 cacheable tasks (23%)\n\n** BUILD SUCCEEDED **\n";
+
+    #[test]
+    fn the_summary_adds_up_every_build_of_a_log() {
+        assert_eq!(
+            summary(STATS.lines()).as_deref(),
+            Some("xcode cache: 9 hits, 30 misses (23% of 39)")
+        );
+        assert_eq!(
+            summary(STATS.repeat(2).lines()).as_deref(),
+            Some("xcode cache: 18 hits, 60 misses (23% of 78)")
+        );
+        assert_eq!(
+            summary(["** BUILD SUCCEEDED **", "note: Building targets"]),
+            None
+        );
+        assert_eq!(summary(["note: 0 hits / 0 cacheable tasks (0%)"]), None);
+    }
+
+    #[test]
+    fn a_log_gets_the_line_only_when_it_reports_a_cache() {
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("suite.log");
+        std::fs::write(&log, "test result: ok\n").unwrap();
+        note_hit_rate(&log);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "test result: ok\n");
+        std::fs::write(&log, STATS).unwrap();
+        note_hit_rate(&log);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.starts_with(STATS), "{text}");
+        assert!(text.ends_with("\nxcode cache: 9 hits, 30 misses (23% of 39)\n"));
     }
 
     /// A marked store with an older and a newer entry.

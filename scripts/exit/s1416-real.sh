@@ -2,45 +2,62 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s1416 exit test, real Xcode (a Mac with Xcode 26 or later; `build` only, never `test`):
 # two worktrees at different paths build the fixture with one compilation cache store. The
-# first build misses, the second reports cache hits. A third, with the cache off, is the
-# baseline. The settings are the ones masond puts in a step's environment
-# (crates/daemon/src/taskcache.rs, `xcode_cache_vars`).
+# first build fills it, the second must report cache hits. A third, with the cache off, is the
+# baseline. The settings and the way they are passed (XCODE_XCCONFIG_FILE) are the ones
+# masond uses (crates/daemon/src/xcodecache.rs).
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd -P)"
-# Spaces in the paths on purpose: MASON's worktrees are under "Application Support".
-root="$(mktemp -d "${TMPDIR:-/tmp}/s1416 real.XXXXXX")"
-root="$(cd "$root" && pwd -P)"
+# A space in the paths on purpose: MASON's worktrees are under "Application Support".
+tmp="${TMPDIR:-/tmp}"
+root="$(mktemp -d "${tmp%/}/s1416 real.XXXXXX")"
 store="$root/store"
+mkdir -p "$store"
 
-# build <name> <on|off>: a worktree at "$root/w/<name>", derived data outside it, as a
-# suite with its own build directory has.
+# maps <dir> <name>: the mapping entries for a directory under both its names.
+maps() {
+  local real
+  real="$(cd "$1" && pwd -P)"
+  printf '"%s=%s"' "$1" "$2"
+  [ "$real" = "$1" ] || printf ' "%s=%s"' "$real" "$2"
+}
+
+# build <name> <on|off>: a worktree at "$root/w/<name>"; its derived data is outside it.
 build() {
-  local wt="$root/w/$1" dd="$root/c/$1" log="$root/$1.log"
-  mkdir -p "$wt" "$dd" "$store"
+  local wt="$root/w/$1" dd="$root/dd/$1" log="$root/$1.log" m
+  mkdir -p "$wt" "$dd"
   cp -R "$repo/scripts/fixtures/xcode-cache/." "$wt/"
   (
     cd "$wt"
     if [ "$2" = on ]; then
-      export COMPILATION_CACHE_ENABLE_CACHING=YES
-      export COMPILATION_CACHE_CAS_PATH="$store"
-      export COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
-      export SWIFT_ENABLE_PREFIX_MAPPING=YES CLANG_ENABLE_PREFIX_MAPPING=YES
-      maps="\"$wt=/^mason-worktree\" \"$dd=/^mason-task-cache\""
-      export SWIFT_OTHER_PREFIX_MAPPINGS="$maps" CLANG_OTHER_PREFIX_MAPPINGS="$maps"
+      m="$(maps "$wt" /^mason-worktree) \"\$(OBJROOT)=/^mason-obj\" \"\$(SYMROOT)=/^mason-sym\""
+      m="$m \"\$(MODULE_CACHE_DIR)=/^mason-modules\""
+      cat >"$root/$1.xcconfig" <<EOF
+COMPILATION_CACHE_ENABLE_CACHING = YES
+COMPILATION_CACHE_CAS_PATH = $store
+SWIFT_ENABLE_PREFIX_MAPPING = YES
+CLANG_ENABLE_PREFIX_MAPPING = YES
+SWIFT_OTHER_PREFIX_MAPPINGS = \$(inherited) $m
+CLANG_OTHER_PREFIX_MAPPINGS = \$(inherited) $m
+EOF
+      export XCODE_XCCONFIG_FILE="$root/$1.xcconfig"
     fi
-    xcodebuild -scheme Fix -destination 'platform=macOS' -derivedDataPath "$dd/dd" \
-      -showBuildTimingSummary build >"$log" 2>&1
+    xcodebuild -scheme Fix -destination 'platform=macOS' -derivedDataPath "$dd" build \
+      >"$log" 2>&1
   ) || { tail -n 40 "$log" >&2; echo "build $1 failed; log: $log" >&2; exit 1; }
   echo "== $1 (cache $2): log $log"
-  grep -iE 'cache (hit|miss)|cacheable|hits /|CompilationCache|SwiftCompile|CompileC ' "$log" |
-    cut -c1-200 | head -n 60 || true
+  # Compile tasks the build system ran or replayed, by kind.
+  grep -E '^(SwiftCompile|CompileC|SwiftEmitModule|SwiftExplicitDependency[A-Za-z]*|ScanDependencies) ' \
+    "$log" | awk '{print $1}' | sort | uniq -c || true
+  grep -E 'cacheable tasks' "$log" || echo "(no cache summary line)"
 }
 
 build a on
 build b on
 build c off
 
-hits="$(grep -ciE 'cache hit' "$root/b.log" || true)"
-[ "$hits" -gt 0 ] || { echo "the second worktree reported no cache hits; see $root" >&2; exit 1; }
-echo "s1416-real: the second worktree reported $hits cache-hit lines; store $(du -sh "$store" | cut -f1); kept in $root"
-find "$store" -maxdepth 3 | sed "s|$store|<store>|" | head -n 30
+line="$(grep -E '[0-9]+ hits / [0-9]+ cacheable tasks' "$root/b.log" | tail -n 1 || true)"
+hits="$(printf '%s' "$line" | sed -nE 's/.*[^0-9]([0-9]+) hits \/.*/\1/p')"
+[ "${hits:-0}" -gt 0 ] ||
+  { echo "the second worktree reported no cache hits; see $root" >&2; exit 1; }
+echo "s1416-real: second worktree: $line; store $(du -sh "$store" | cut -f1); kept in $root"
+ls "$store"
