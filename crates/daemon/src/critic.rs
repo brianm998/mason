@@ -19,6 +19,7 @@ use mason_core::proposal::{Disposition, Severity, Source};
 use mason_core::*;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use toml_edit::DocumentMut;
 
@@ -554,7 +555,7 @@ fn split(c: &Ctx, dir: &Path, mut begun: Value) -> bool {
     true
 }
 
-fn abandon_split(d: &Daemon, dir: &Path, task: TaskId, filed: &[u64], why: &str) {
+fn abandon_split(d: &Arc<Daemon>, dir: &Path, task: TaskId, filed: &[u64], why: &str) {
     tracing::warn!(
         task = task.0,
         "the plan could not be split, so it is developed whole: {why}"
