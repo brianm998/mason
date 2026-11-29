@@ -81,17 +81,17 @@ fn a_draining_update_stops_a_red_batch_between_runs_and_the_next_batch_reuses_it
         w.landed(t1) && w.landed(t3)
     });
     wait_for("the culprit to go back", 60, || w.sent_back(t2).is_some());
-    let notes: Vec<String> =
+    // Tasks that passed a half of the split land while the batch is still going (#1396), so
+    // their verdicts come before the batch's closing note: wait for the note.
+    wait_for("the closing note to say what it reused", 60, || {
         w.d.store
             .batches(Some("scratch"), 10)
             .unwrap()
-            .into_iter()
-            .map(|b| b.note)
-            .collect();
-    assert!(
-        notes
             .iter()
-            .any(|n| n.contains("reused 1 run result(s) from an earlier batch")),
-        "{notes:?}"
-    );
+            .any(|b| {
+                b.finished_at.is_some()
+                    && b.note
+                        .contains("reused 1 run result(s) from an earlier batch")
+            })
+    });
 }
