@@ -293,6 +293,7 @@ pub static KEYS: &[K] = &[
         Live,
     ),
     k("task_cache_seed", "testing", Bool, "false", Plain, Live),
+    k("xcode_cache", "testing", Str, "null", Plain, Step),
     k("clarity_classifier", "testing", Str, "null", Program, Live),
     k("card_rewriter", "testing", Str, "null", Program, Live),
     // -- Where runs go
