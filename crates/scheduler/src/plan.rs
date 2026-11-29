@@ -937,7 +937,11 @@ fn build_wait(
             }
         }
     }
+    // The sentence already names the blocker, so it is not named again as the next one ahead.
     let next_ahead = ahead_of_me.first().and_then(|(o, _)| {
+        if blocker.as_ref().is_some_and(|b| b.id == o.id) {
+            return None;
+        }
         (!o.rank.interactive()).then(|| crate::explain::Place {
             label: o.label.clone(),
             priority: o.rank.priority(),

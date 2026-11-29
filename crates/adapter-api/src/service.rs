@@ -454,6 +454,17 @@ pub enum CiState {
     },
 }
 
+/// What a CI run says about some named jobs of it (decision 1329).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobVerdict {
+    /// At least one of the jobs has not finished (or the run has not started).
+    Pending,
+    /// Every one of the jobs passed (or was skipped), or the run is over and none failed.
+    Green,
+    /// These of the jobs failed.
+    Red(Vec<String>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem(pub String);
 
@@ -487,6 +498,33 @@ pub trait BuildSystemAdapter: Send + Sync {
     /// Reporting only: the state is what `status` gives. A system that cannot say gives none.
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
         Ok((self.status(run)?, vec![]))
+    }
+    /// How the named `jobs` of a run are doing, for a re-run of the jobs a landing batch's CI
+    /// found red (decision 1329). `git_ref` is the branch the run was started on. The default
+    /// reads the whole run's verdict: a system that cannot tell jobs apart is red for the jobs
+    /// when it lists one of them as failed, and green when it is red for others only.
+    fn job_verdict(
+        &self,
+        run: &str,
+        _git_ref: &str,
+        jobs: &[String],
+    ) -> Result<JobVerdict, ApiError> {
+        Ok(match self.status(run)? {
+            CiState::Pending => JobVerdict::Pending,
+            CiState::Green => JobVerdict::Green,
+            CiState::Red { failed, .. } => {
+                let hit: Vec<String> = jobs
+                    .iter()
+                    .filter(|j| failed.contains(j))
+                    .cloned()
+                    .collect();
+                if hit.is_empty() {
+                    JobVerdict::Green
+                } else {
+                    JobVerdict::Red(hit)
+                }
+            }
+        })
     }
     /// Job counts per workflow, for display. Systems that cannot say answer empty.
     fn progress(&self, _run: &str) -> Result<CiProgress, ApiError> {

@@ -219,6 +219,7 @@ impl Ctx {
     /// Hand the step's resources back and let a waiting task have them.
     pub(crate) fn release_lease(&self) {
         let l = self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.d.live.leave_suites(self.task.0);
         if l.is_some() {
             drop(l);
             self.d.admit();
@@ -714,6 +715,7 @@ fn run_inner(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
             }
         };
         execute(&c, step);
+        d.live.leave_suites(task.0);
         // Run again from a context of its own, so the registration the owner fixed is used.
         if !c.agent_wait.load(Ordering::SeqCst) || wait_for_agent(&c).is_err() {
             return;
@@ -794,7 +796,15 @@ fn execute(c: &Ctx, step: State) {
         StepType::Gate if !c.step.suites.is_empty() => {
             c.fail("a gate step runs its `command`; suites are for test steps".to_string())
         }
-        StepType::Command | StepType::Test | StepType::Gate => command_job(c),
+        // A test step with no suites runs the project's one command. The CI jobs a landing
+        // batch sent the task back for are run first (decision 1329); the suites path runs
+        // them last.
+        StepType::Test => {
+            if crate::batch_jobs::gate(c, &mut vec![]) {
+                command_job(c)
+            }
+        }
+        StepType::Command | StepType::Gate => command_job(c),
         StepType::Approval => approval_job(c),
         StepType::Landing => land_job(c),
         StepType::Plugin => crate::plugins::plugin_job(c),
@@ -3580,6 +3590,22 @@ impl TestChecks {
             .d
             .check_begin(StepRunId(self.run), &scope_text(scope));
         *self.slots.check.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+        // Counts for a takeover once it has begun to run (`swap_for`), until it ends (#1329).
+        self.slots.d.live.enter_check(
+            self.task,
+            self.run,
+            &scope_text(scope),
+            crate::daemon::now_ms(),
+        );
+        struct Leave<'a>(&'a Daemon, u64, u64);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .live
+                    .leave(crate::livework::Kind::Check, self.1, self.2);
+            }
+        }
+        let _live = Leave(&self.slots.d, self.task, self.run);
         self.check_failing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3645,7 +3671,55 @@ impl TestChecks {
         }
     }
 
+    /// `run_check` named for a CI job the landing batch sent this task back for (decision
+    /// 1329): the project's CI runs on the task's commit, and the check passes when that job
+    /// does. `None` for any other name.
+    fn ci_job_check(&self, name: &str) -> Option<CheckRun> {
+        let d = &self.slots.d;
+        let owed = crate::batch_jobs::owed(&d.task_dir(TaskId(self.task)));
+        if !owed.iter().any(|j| j == name) {
+            return None;
+        }
+        let Some(p) = self
+            .base_fold
+            .as_ref()
+            .and_then(|(pid, _)| d.project(*pid).cloned())
+        else {
+            return Some(CheckRun::Done {
+                passed: false,
+                summary: "the project is not known here".into(),
+            });
+        };
+        self.edit_check(|c, _| c.github = true);
+        let proof = credit_remote_wait(&self.extra, CHECK_CREDIT_EVERY, || {
+            crate::batch_jobs::prove(
+                d,
+                &p,
+                &self.wt,
+                TaskId(self.task),
+                &[name.to_string()],
+                &|t| d.progress_message(StepRunId(self.run), t),
+            )
+        });
+        use crate::batch_jobs::Proof;
+        Some(match proof {
+            Proof::Green(summary) => CheckRun::Done {
+                passed: true,
+                summary,
+            },
+            Proof::Red(summary) | Proof::Unknown(summary) => CheckRun::Done {
+                passed: false,
+                summary,
+            },
+        })
+    }
+
     fn check_unskipped(&self, name: &str, scope: &CheckScope, light: bool) -> CheckRun {
+        if name != "tests" {
+            if let Some(r) = self.ci_job_check(name) {
+                return r;
+            }
+        }
         if name == "tests" {
             if let Some(dev) = &self.suites {
                 // Under a skip the agent's own narrowing is not used: the run is fixed.
@@ -4186,6 +4260,11 @@ impl CheckSlots {
         uses: &std::collections::BTreeMap<String, u32>,
         expected_ms: Option<u64>,
     ) -> Result<Option<crate::sched::Lease>, crate::sched::Cancelled> {
+        let want_place = match &want {
+            Want::Nothing | Want::Pool(_) | Want::PoolOrNode(..) => Some("GitHub".to_string()),
+            Want::Node(u) => u.keys().next().cloned(),
+            Want::Slots => None,
+        };
         let (queue, pool, node, hop) = match want {
             Want::Nothing => (false, None, None, None),
             Want::Slots => (true, None, None, None),
@@ -4199,6 +4278,30 @@ impl CheckSlots {
             self.d.set_parked(self.task, true);
             drop(held);
             self.d.admit();
+        }
+        // The door of a takeover (#1329): a check that has not begun waits while one drains,
+        // before it queues; a later phase of one that has begun goes on.
+        let (task, run) = (self.task.0, self.run.0);
+        if !self
+            .d
+            .live
+            .has_begun(crate::livework::Kind::Check, task, run)
+        {
+            let d = &self.d;
+            let ok = crate::livework::Live::hold_new(&|| d.landing.draining(), &|| {
+                d.world()
+                    .map(|w| w.open_run(self.task) == Some(self.run))
+                    .unwrap_or(true)
+            });
+            if !ok {
+                return Err(crate::sched::Cancelled);
+            }
+            let place = match &want_place {
+                Some(p) => p.clone(),
+                None => "here".to_string(),
+            };
+            d.live
+                .begin_check(task, run, &place, crate::daemon::now_ms());
         }
         if !queue || (pool.is_none() && uses.is_empty()) {
             return Ok(None);

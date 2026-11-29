@@ -258,6 +258,8 @@ when = ["development", "test_step"]
 "templates/**" = ["cargo-workspace", "guards"]
 ".mason/landing.toml" = []
 ".mason/smoke-tests.txt" = ["cargo-workspace"]
+# The seed rules (s1152) are read by the daemon's rules tests (include_str!).
+".mason/rules/**" = ["cargo-workspace"]
 ".mason/serial-tests.txt" = ["cargo-workspace"]
 # The conformance crate reads the mascot art list.
 "clients/mascot.toml" = ["cargo-workspace", "swift-clients", "compose-clients"]
@@ -273,6 +275,8 @@ when = ["development", "test_step"]
 # The shard runner behind shard_command (s729/#722); cargo test runs through it.
 "scripts/test-shard.py" = ["cargo-workspace"]
 "scripts/spike/**" = []
+# An analysis script (s1347); nothing runs it.
+"scripts/replay_file_hold.py" = []
 
 [step.land]
 type = "landing"

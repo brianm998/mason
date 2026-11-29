@@ -174,6 +174,9 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .map_or(Value::Null, |m| crate::launchview::json_of(&m));
         v["blocked_by"] = json!(t.blockers.iter().map(|b| b.0).collect::<Vec<_>>());
         v["held_by"] = crate::blockers::links_json(d, w, t);
+        v["unblock_credit"] = d
+            .unblock_credit_line(t.id)
+            .map_or(Value::Null, |s| json!(s));
         v["held_line"] = crate::blockers::held_line(w, t).map_or(Value::Null, |s| json!(s));
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         let now = crate::daemon::now_ms();

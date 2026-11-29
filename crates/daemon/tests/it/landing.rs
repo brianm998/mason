@@ -829,26 +829,61 @@ fn land_now_waits_for_the_freeze_to_lift() {
 /// A fake GitHub that never assigns a runner: it accepts connections and says nothing. The
 /// count is how many requests reached it.
 pub(crate) fn silent_github() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let (url, n, _) = recording_github();
+    (url, n)
+}
+
+/// Like `silent_github`, and also keeps the text each connection sent (read for up to 2 s per
+/// connection on its own thread, so one slow client does not hide the next).
+pub(crate) fn recording_github() -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Read;
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = n.clone();
+    let reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = reqs.clone();
     std::thread::spawn(move || {
-        let mut held = vec![];
         for c in l.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut c = c;
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = vec![];
+                let mut chunk = [0u8; 4096];
+                while let Ok(k) = c.read(&mut chunk) {
+                    if k == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..k]);
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                // Hold the connection open, saying nothing, as a silent GitHub does.
+                std::thread::sleep(std::time::Duration::from_secs(600));
+                drop(c);
+            });
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            held.push(c);
         }
     });
-    (url, n)
+    (url, n, reqs)
 }
 
 fn github_world(
     tier: &str,
     files: &[(&str, &str)],
     script: Option<&str>,
-) -> (W, Arc<std::sync::atomic::AtomicUsize>) {
-    let (url, n) = silent_github();
+) -> (
+    W,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let (url, n, reqs) = recording_github();
     let extra = move |_: &Scratch| {
         format!(
             "[remote_runs]\nkind = \"github-actions\"\napi = \"{url}\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T806_TOKEN\"\nruns_on = \"macos-14\"\n"
@@ -861,27 +896,45 @@ fn github_world(
     }
     let w = world_with(tier, &extra, &all);
     mason_daemon::place::set_global(&w.d, mason_daemon::place::Mode::Remote, "test").unwrap();
-    (w, n)
+    (w, n, reqs)
 }
+
+/// No recorded request to the fake GitHub is the lint's run (its ref has `-lint-`). The task's
+/// own suites follow the global switch and may reach it, so a bare count is not the lint's.
+fn lint_never_reached(w: &W, github: &Arc<std::sync::atomic::AtomicUsize>, reqs: &Reqs) {
+    let _ = w;
+    wait_for("every request to be recorded", 30, || {
+        reqs.lock().unwrap().len() >= github.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let hit = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.contains("-lint-"))
+        .cloned();
+    assert!(hit.is_none(), "the lint reached the fake GitHub: {hit:?}");
+    assert!(
+        reqs.lock().unwrap().len() <= github.load(std::sync::atomic::Ordering::SeqCst),
+        "the recorder saw more requests than connections"
+    );
+}
+
+type Reqs = Arc<std::sync::Mutex<Vec<String>>>;
 
 #[test]
 fn the_lint_tier_runs_here_while_the_switch_says_github() {
     // #806: lint is 1.5 min of work; GitHub's runner queue made it wait up to 20.
-    let (w, github) = github_world(LINT_TIER, &[], None);
+    let (w, github, reqs) = github_world(LINT_TIER, &[], None);
     let t = w.task("clean", &[("x/c.txt", "1")]);
     wait_for("the batch to land", 90, || w.landed(t));
     assert!(w.on_main("x/c.txt"));
-    assert_eq!(
-        github.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "the lint reached the fake GitHub"
-    );
+    lint_never_reached(&w, &github, &reqs);
 }
 
 #[test]
 fn a_lint_tier_set_to_github_goes_there_and_holds_no_local_compile_slot_while_queued() {
     let tier = format!("{LINT_TIER}where = \"github\"\n");
-    let (w, github) = github_world(&tier, &[], None);
+    let (w, github, _reqs) = github_world(&tier, &[], None);
     let _t = w.task("clean", &[("x/c.txt", "1")]);
     wait_for("the lint to reach GitHub", 90, || {
         github.load(std::sync::atomic::Ordering::SeqCst) > 0
@@ -898,10 +951,10 @@ fn a_lint_tier_set_to_github_goes_there_and_holds_no_local_compile_slot_while_qu
 fn a_red_lint_run_here_parks_the_task_with_file_and_line() {
     let probe = tempfile::tempdir().unwrap();
     let script = lint_checks_script(&probe.path().join("calls"));
-    let (w, github) = github_world(LINT_TIER, &[], Some(&script));
+    let (w, github, reqs) = github_world(LINT_TIER, &[], Some(&script));
     let t = w.task("unformatted", &[("x/bad.rs", "fn  main(){}")]);
     wait_for("the task to be sent back", 90, || w.sent_back(t).is_some());
     let why = w.sent_back(t).unwrap();
     assert!(why.contains("x/bad.rs:1"), "{why}");
-    assert_eq!(github.load(std::sync::atomic::Ordering::SeqCst), 0);
+    lint_never_reached(&w, &github, &reqs);
 }
