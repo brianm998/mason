@@ -251,6 +251,8 @@ pub fn tick(d: &Arc<Daemon>) {
             let row = ensure_row(d, &name, &p.id, &spec.kind, spec.every_ms, now);
             let is_due = if spec.kind == "ci" || spec.kind == "suites" {
                 crate::ci_schedule::is_due(&row, &spec, now)
+            } else if spec.kind == "command" {
+                crate::command_schedule::due(&row, &spec, now)
             } else {
                 due(Some(row.last_run), now, row.every_ms)
             };
@@ -258,6 +260,7 @@ pub fn tick(d: &Arc<Daemon>) {
                 .ci
                 .as_ref()
                 .and_then(|c| c.when_quiet)
+                .or_else(|| spec.cmd.as_ref().and_then(|c| c.when_quiet))
                 .is_some_and(|dur| look_quiet(d, &p.id, &name, dur, now));
             if quiet_fires && !is_due {
                 d.intro
@@ -1809,6 +1812,7 @@ pub fn health(d: &Daemon) -> Value {
                 "baseline": r.baseline.as_ref().map(|b| b.len()),
                 "follow": crate::ci_schedule::follow_view(r),
                 "full": crate::ci_schedule::full_view_of_row(d, r),
+                "command": crate::command_schedule::view(d, r),
             })
         })
         .collect();
