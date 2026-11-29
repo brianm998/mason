@@ -169,19 +169,31 @@ fn suspects(
         .collect())
 }
 
+/// What was read about an issue that gets a task.
+struct Found<'a> {
+    source: &'a str,
+    issue: &'a Issue,
+    verdict: Verdict,
+    detail: &'a Detail,
+    releases: &'a [Release],
+}
+
 /// File the task of one issue and remember it. The issue is remembered only once its task
 /// exists, so a pass that fails is repeated.
 fn file(
     d: &Arc<Daemon>,
     pid: ProjectId,
     p: &ProjectCfg,
-    source: &str,
-    issue: &Issue,
-    verdict: Verdict,
-    detail: &Detail,
-    releases: &[Release],
+    found: &Found,
     now: u64,
 ) -> Result<u64, String> {
+    let Found {
+        source,
+        issue,
+        verdict,
+        detail,
+        releases,
+    } = *found;
     let release = detail.release.as_deref().or(issue.last_release.as_deref());
     let previous = release.and_then(|r| rules::previous_release(releases, r));
     let commits = suspects(p, releases, release, previous);
@@ -299,17 +311,14 @@ pub fn pass(
         if releases.is_none() {
             releases = Some(src.releases()?);
         }
-        let task = file(
-            d,
-            pid,
-            p,
+        let found = Found {
             source,
-            &issue,
+            issue: &issue,
             verdict,
-            &detail,
-            releases.as_deref().unwrap_or_default(),
-            now,
-        )?;
+            detail: &detail,
+            releases: releases.as_deref().unwrap_or_default(),
+        };
+        let task = file(d, pid, p, &found, now)?;
         tracing::info!(project = %p.id, task, "crash intake: proposed a task");
         filed.push(task);
     }

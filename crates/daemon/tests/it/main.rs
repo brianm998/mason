@@ -29,6 +29,7 @@ mod ci_stuck;
 mod ci_watch;
 mod covmap_job;
 mod crash;
+mod crash_intake;
 mod credentials;
 mod deadline_extension;
 mod definitions;
