@@ -46,7 +46,7 @@ impl State {
         )
     }
 
-    /// No further transitions except none at all.
+    /// Over. The one way back is `Reopened`: a merged landing the daemon reverted.
     pub fn is_terminal(self) -> bool {
         matches!(self, State::Landed | State::Canceled)
     }

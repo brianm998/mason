@@ -143,6 +143,14 @@ fn events(t: TaskId, other: TaskId, decision: DecisionId) -> Vec<(&'static str, 
         ),
         ("Revived", E::Revived { task: t }),
         (
+            "Reopened",
+            E::Reopened {
+                task: t,
+                reason: "reverted".into(),
+                to_step: String::new(),
+            },
+        ),
+        (
             "TrackerEdited",
             E::TrackerEdited {
                 task: t,
@@ -198,6 +206,7 @@ fn expected(from: State, ev: &str) -> Option<State> {
         "BlockersChanged" if matches!(from, S::Proposed | S::Queued) => Some(from),
         "Repinned" if step || matches!(from, S::NeedsAttention | S::Failed) => Some(from),
         "Revived" if from == S::Canceled => Some(S::Queued),
+        "Reopened" if from == S::Landed => Some(S::Developing),
         "TrackerEdited" if live || matches!(from, S::Proposed | S::Deferred | S::Failed) => {
             Some(from)
         }
@@ -249,5 +258,5 @@ fn every_state_and_event_pair() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 12 * 26);
+    assert_eq!(checked, 12 * 27);
 }
