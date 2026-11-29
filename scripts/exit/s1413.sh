@@ -114,13 +114,13 @@ TOML
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 
-m task add "add a file" --project p >/dev/null
-wait_state 1 landed 600
+m task add "add a file" --project p --body x >/dev/null
+wait_state 0 landed 600
 
 [ "$(git -C "$origin" show main:f.txt)" = refused ] || die "the command reached the blocked host"
-shown=$(m task show 1 --json | pyget blocked)
+shown=$(m task show 0 --json | pyget blocked)
 [ "$shown" = '["blocked: blocked.example:443 (develop)"]' ] || die "the task shows: $shown"
-m task show 1 | grep -qF 'network   blocked: blocked.example:443 (develop)' || die "task show does not list the refusal"
+m task show 0 | grep -qF 'network   blocked: blocked.example:443 (develop)' || die "task show does not list the refusal"
 if [ "${MASON_S1413_REAL:-0}" != 1 ]; then
   grep -qF '(deny network*)' "$root/profile" || die "the profile does not deny the network"
   grep -qF '(allow network-outbound (remote ip "localhost:' "$root/profile" || die "the profile does not allow the proxy"
