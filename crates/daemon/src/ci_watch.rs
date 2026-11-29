@@ -567,7 +567,7 @@ pub fn pass(
     // The freeze: held while a gate job is red on the base, whatever else lands, unless the
     // batch that broke it was reverted and no run of the revert has been red.
     let frozen = if r.freeze_on_gate {
-        crate::revert_blame::still_frozen(d, &p, &saved.state, rules::freezing(&saved.state))
+        crate::revert_blame::still_frozen(d, p, &saved.state, rules::freezing(&saved.state))
     } else {
         vec![]
     };

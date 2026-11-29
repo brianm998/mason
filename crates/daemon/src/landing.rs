@@ -6198,6 +6198,7 @@ fn same_red(run: &crate::suites::OverRun, signatures: &[String]) -> bool {
 }
 
 /// Run `suites` over `commit` in a checkout of its own. An error proves nothing either way.
+#[allow(clippy::too_many_arguments)]
 fn run_for_revert(
     d: &Arc<Daemon>,
     p: &crate::config::ProjectCfg,
