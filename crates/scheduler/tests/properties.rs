@@ -989,6 +989,7 @@ fn a_request_behind_a_paused_one_names_it_and_the_reason_not_a_holder() {
     let p = l.schedule_gated(0, Some(100), Some(2000), None);
     assert!(p.grants.is_empty());
     // The first ahead is the blocker, so there is no "; ahead:" clause (decision 1358).
+    assert!(p.waits[&c].next_ahead.is_none(), "{:?}", p.waits[&c]);
     assert_eq!(
         explain(&p.waits[&c], 0),
         "Waiting for compile slot: 2nd in line, behind #2 (memory is low)"
