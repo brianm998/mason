@@ -5,6 +5,7 @@
 //! not silently turn a setting off.
 
 use crate::model::*;
+use mason_adapter_api::editcheck::EditCheck;
 use std::collections::BTreeMap;
 use toml_edit::{DocumentMut, Item};
 
@@ -22,6 +23,7 @@ const TOP_KEYS: &[&str] = &[
     "impact",
     "signature",
     "watch",
+    "edit_check",
 ];
 pub const STEP_KEYS: &[&str] = &[
     "type",
@@ -351,6 +353,39 @@ fn mson_cat() -> mason_core::State {
     mason_core::State::Exploring
 }
 
+/// The `[edit_check.<language>]` tables (s1427). Their values are judged in `validate`.
+fn parse_edit_check(item: &Item, out: &mut Vec<Problem>) -> Vec<EditCheck> {
+    let Some(t) = item.as_table_like() else {
+        out.push(Problem::new(
+            "edit_check",
+            "must be a table of languages, like [edit_check.rust]",
+        ));
+        return vec![];
+    };
+    let mut checks = vec![];
+    for (language, item) in t.iter() {
+        let base = format!("edit_check.{language}");
+        let Some(t) = item.as_table_like() else {
+            out.push(Problem::new(&base, "must be a table"));
+            continue;
+        };
+        let mut check = EditCheck {
+            language: language.to_string(),
+            ..EditCheck::default()
+        };
+        for (k, v) in t.iter() {
+            let path = format!("{base}.{k}");
+            match k {
+                "globs" => check.globs = strings(v, &path, out).unwrap_or_default(),
+                "command" => check.command = strings(v, &path, out).unwrap_or_default(),
+                other => out.push(unknown_key(&base, other, &["globs", "command"])),
+            }
+        }
+        checks.push(check);
+    }
+    checks
+}
+
 /// A step that `extends` another takes every key the other has (and what that one
 /// extends) that it does not set itself. One level of inheritance at a time, followed
 /// to the end; a missing step or a loop is a problem on the `extends` key.
@@ -413,6 +448,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
     let mut resources = BTreeMap::new();
     let mut watch_ci = None;
     let mut max_check_queue = None;
+    let mut edit_check = vec![];
 
     for (k, v) in doc.iter() {
         match k {
@@ -522,6 +558,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
                 None => out.push(Problem::new("admission", "must be a table, [admission]")),
             },
             "watch" => watch_ci = crate::watch::parse(v, &mut out),
+            "edit_check" => edit_check = parse_edit_check(v, &mut out),
             // Read together below.
             "suite" | "environment" | "binding" | "impact" | "signature" => {}
             other => out.push(unknown_key("", other, TOP_KEYS)),
@@ -553,6 +590,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
         max_check_queue,
         testing,
         watch_ci,
+        edit_check,
         hash: hash(text),
     })
 }

@@ -4853,6 +4853,12 @@ pub(crate) fn adapter_for(
                 project: crate::skills::load(project),
                 user: !agent.user_skills_off,
             };
+            // The definition is the base commit's too, so a task cannot change what
+            // its own edits are checked with (s1427).
+            a.edit_checks = d
+                .project_id_by_name(&project.id)
+                .map(|p| d.current_def(p).edit_check.clone())
+                .unwrap_or_default();
             Box::new(a)
         }
         Provider::Codex => {

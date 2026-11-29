@@ -16,6 +16,7 @@ use crate::builtin::builtin_profile_names;
 use crate::model::*;
 use crate::tiers::{Tier, ABSTRACT_LEVELS};
 use mason_adapter_api::contract::StepKind;
+use mason_adapter_api::editcheck::{LANGUAGES, PLACEHOLDER};
 use mason_core::State;
 use mason_plugins::PluginType;
 use std::collections::{BTreeMap, BTreeSet};
@@ -779,12 +780,52 @@ pub fn validate(def: &Definition, caps: &Capabilities) -> Vec<Problem> {
         }
     }
 
+    edit_check_rules(def, &mut p);
+
     // Graph-wide rules need every reference to be sound first.
     let refs_sound = !p.iter().any(|x| x.message.contains("is not a step"));
     if refs_sound && !def.steps.is_empty() && def.step(&def.start).is_some() {
         graph_rules(def, caps, &names, &mut p, max_rounds_ok);
     }
     p
+}
+
+/// `[edit_check.<language>]` (s1427): a check that could never run, or whose errors
+/// nobody can read, is a mistake rather than silently off.
+fn edit_check_rules(def: &Definition, p: &mut Vec<Problem>) {
+    for c in &def.edit_check {
+        let base = format!("edit_check.{}", c.language);
+        if !LANGUAGES.contains(&c.language.as_str()) {
+            p.push(Problem::new(
+                &base,
+                format!(
+                    "unknown language `{}`; the languages are {}",
+                    c.language,
+                    LANGUAGES.join(", ")
+                ),
+            ));
+        }
+        if c.globs.is_empty() || c.globs.iter().any(|g| g.trim().is_empty()) {
+            p.push(Problem::new(
+                format!("{base}.globs"),
+                "needs at least one path pattern, none of them empty",
+            ));
+        }
+        if c.command
+            .first()
+            .is_none_or(|program| program.trim().is_empty())
+        {
+            p.push(Problem::new(
+                format!("{base}.command"),
+                "needs the program to run and its arguments",
+            ));
+        } else if !c.command.iter().skip(1).any(|a| a.contains(PLACEHOLDER)) {
+            p.push(Problem::new(
+                format!("{base}.command"),
+                format!("an argument must hold `{PLACEHOLDER}`, where the file to check goes"),
+            ));
+        }
+    }
 }
 
 fn graph_rules(
@@ -956,6 +997,99 @@ fn fan_out_rules(def: &Definition, p: &mut Vec<Problem>) {
                 format!("step.{}.join", s.name),
                 "this step is marked as a join but no fan-out leads to it",
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod edit_check_tests {
+    use super::*;
+
+    const BASE: &str =
+        "schema = 1\nstart = \"s\"\n[step.s]\ntype = \"landing\"\ncategory = \"landing\"\n";
+
+    fn problems(table: &str) -> Vec<Problem> {
+        let def = crate::parse::parse(&format!("{BASE}{table}")).expect("it parses");
+        validate(&def, &Capabilities::now())
+            .into_iter()
+            .filter(|p| p.path.starts_with("edit_check"))
+            .collect()
+    }
+
+    #[test]
+    fn a_valid_block_parses_and_passes() {
+        let table = "[edit_check.rust]\nglobs = [\"**/*.rs\"]\ncommand = [\"rustfmt\", \"--check\", \"{file}\"]\n\
+                     [edit_check.swift]\nglobs = [\"**/*.swift\"]\ncommand = [\"swiftc\", \"-parse\", \"{file}\"]\n";
+        assert_eq!(problems(table), []);
+        let def = crate::parse::parse(&format!("{BASE}{table}")).unwrap();
+        let names: Vec<&str> = def.edit_check.iter().map(|c| c.language.as_str()).collect();
+        assert_eq!(names, ["rust", "swift"]);
+        assert_eq!(def.edit_check[1].command, ["swiftc", "-parse", "{file}"]);
+    }
+
+    #[test]
+    fn each_mistake_is_rejected_with_a_message() {
+        let table = |lang: &str, globs: &str, command: &str| {
+            format!("[edit_check.{lang}]\nglobs = {globs}\ncommand = {command}\n")
+        };
+        let ok_globs = "[\"**/*.rs\"]";
+        let ok_command = "[\"rustfmt\", \"{file}\"]";
+        for (text, path, says) in [
+            (
+                table("rust", "[]", ok_command),
+                "edit_check.rust.globs",
+                "at least one",
+            ),
+            (
+                table("rust", "[\"\"]", ok_command),
+                "edit_check.rust.globs",
+                "empty",
+            ),
+            (
+                table("rust", ok_globs, "[]"),
+                "edit_check.rust.command",
+                "program",
+            ),
+            (
+                table("rust", ok_globs, "[\"\", \"{file}\"]"),
+                "edit_check.rust.command",
+                "program",
+            ),
+            (
+                table("rust", ok_globs, "[\"rustfmt\"]"),
+                "edit_check.rust.command",
+                "{file}",
+            ),
+            (
+                table("rust", ok_globs, "[\"{file}\"]"),
+                "edit_check.rust.command",
+                "{file}",
+            ),
+            (
+                table("kotlin", ok_globs, ok_command),
+                "edit_check.kotlin",
+                "unknown language",
+            ),
+        ] {
+            let found = problems(&text);
+            assert!(
+                found
+                    .iter()
+                    .any(|p| p.path == path && p.message.contains(says)),
+                "{text}: {found:?}"
+            );
+        }
+        let missing = problems("[edit_check.rust]\n");
+        assert_eq!(missing.len(), 2, "{missing:?}");
+        for bad in [
+            "[edit_check.rust]\nglob = []\n",
+            "[edit_check]\nrust = 1\n",
+            "[edit_check.rust]\ncommand = \"rustfmt {file}\"\n",
+        ] {
+            assert!(
+                crate::parse::parse(&format!("{BASE}{bad}")).is_err(),
+                "{bad}"
+            );
         }
     }
 }

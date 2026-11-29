@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use mason_adapter_api::editcheck::EditCheck;
 use mason_core::State;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -211,6 +212,9 @@ pub struct Definition {
     pub testing: mason_testing::Testing,
     /// `[watch.ci]` when it is switched on (decision 0149); `None` is off.
     pub watch_ci: Option<mason_core::ci_watch::Rules>,
+    /// `[edit_check.<language>]` (s1427): the parse-only check run on a file after an
+    /// agent edits it. In file order; empty: no check.
+    pub edit_check: Vec<EditCheck>,
     /// Identity of the definition text it was parsed from.
     pub hash: String,
 }
@@ -228,6 +232,7 @@ impl Definition {
             max_check_queue: None,
             testing: mason_testing::Testing::default(),
             watch_ci: None,
+            edit_check: vec![],
             hash: String::new(),
         }
     }

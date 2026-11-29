@@ -45,6 +45,7 @@ mod client;
 mod definition;
 mod disk;
 mod doctor;
+mod editcheck;
 mod guard;
 mod hosts;
 mod init;
@@ -579,11 +580,23 @@ fn main() {
         let needs = a.opt("--needs").unwrap_or_else(|| "compile".into());
         let policy = a.opt("--policy");
         finish(&a);
-        if !["bash", "guard", "edit", "skill"].contains(&sub.as_str()) {
-            die("the hooks are `mason hook bash`, `mason hook guard`, `mason hook edit` and `mason hook skill`");
+        let edit_check = ["edit-snapshot", "edit-check"].contains(&sub.as_str());
+        if !edit_check && !["bash", "guard", "edit", "skill"].contains(&sub.as_str()) {
+            die("the hooks are `mason hook bash`, `mason hook guard`, `mason hook edit`, `mason hook edit-snapshot`, `mason hook edit-check` and `mason hook skill`");
         }
         let mut input = String::new();
         let _ = std::io::stdin().read_to_string(&mut input);
+        if edit_check {
+            // Fails open: without a readable policy there is nothing to check.
+            let Some(policy) = policy else { return };
+            let policy = std::path::Path::new(&policy);
+            if sub == "edit-snapshot" {
+                editcheck::hook_snapshot(&input, policy);
+            } else if let Some(out) = editcheck::hook_check(&input, policy) {
+                println!("{out}");
+            }
+            return;
+        }
         if sub == "skill" {
             // An error exits non-zero, and the hook's command then refuses the call.
             let policy = policy.unwrap_or_else(|| die("`mason hook skill` needs --policy <file>"));
