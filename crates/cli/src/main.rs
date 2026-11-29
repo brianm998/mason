@@ -2252,6 +2252,7 @@ fn main() {
                         if let Some(line) = s["full"]["line"].as_str() {
                             println!("    {line}");
                         }
+                        print_command_run(&s["command"]);
                     }
                 }
                 "run" => {
@@ -4449,6 +4450,7 @@ fn print_health(r: &serde_json::Value) {
             s["runs"],
             s["last_status"].as_str().unwrap_or("")
         );
+        print_command_run(&s["command"]);
     }
     println!(
         "Stall watch: {} SIGCONT(s) sent to stopped processes, {} silent tree(s) killed",
@@ -4471,6 +4473,28 @@ fn print_health(r: &serde_json::Value) {
         q,
         r["triage"]["reviewed"]
     );
+}
+
+/// A `command` schedule's last run under its row: exit, duration, the end of the output, the log.
+fn print_command_run(c: &serde_json::Value) {
+    if !c.is_object() {
+        return;
+    }
+    println!(
+        "    last run: exit {}, {:.1}s{}; log {}",
+        c["exit"],
+        c["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+        match c["failures"].as_u64().unwrap_or(0) {
+            0 => String::new(),
+            n => format!(", {n} failed in a row"),
+        },
+        c["log"].as_str().unwrap_or("?")
+    );
+    let tail = c["tail"].as_str().unwrap_or("");
+    let lines: Vec<&str> = tail.lines().collect();
+    for l in &lines[lines.len().saturating_sub(5)..] {
+        println!("      {l}");
+    }
 }
 
 /// `mason report context`: the daemon's `context` section, one line per step and bucket.
