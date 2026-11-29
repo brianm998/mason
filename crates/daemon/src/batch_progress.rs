@@ -55,6 +55,31 @@ pub struct Inputs<'a> {
     pub expected: &'a dyn Fn(&str) -> Option<u64>,
 }
 
+/// The batches whose latest local suite run was whole (`true`) or narrowed (`false`), newest
+/// last, as landing noted them ([`note_whole`]). Kept short: only live batches are asked.
+static WHOLE: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Landing is about to run the suites of the run `run_id` (`b<batch>-…`) whole or narrowed.
+pub fn note_whole(run_id: &str, whole: bool) {
+    let Some(batch) = crate::sweep::parse_batch_host_id(run_id) else {
+        return;
+    };
+    let mut w = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|(b, _)| *b != batch);
+    w.push((batch, whole));
+    let over = w.len().saturating_sub(64);
+    w.drain(..over);
+}
+
+/// Did landing say `batch`'s suites run whole? Not known: no.
+pub fn runs_whole(batch: u64) -> bool {
+    WHOLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(b, whole)| *b == batch && *whole)
+}
+
 /// `1212` -> `1,212`.
 pub fn grouped(n: u64) -> String {
     let digits = n.to_string();
@@ -295,25 +320,11 @@ pub fn collect(
     let node_waits = crate::nodewait::waits_with_prefix(&prefix);
     let waits = d.broker.waits_snapshot();
     let slot_wait = members.iter().find_map(|t| waits.get(&TaskId(*t)).cloned());
-    // The whole suite's size says nothing about a narrowed run. Asked only when needed.
-    let narrowed = std::cell::OnceCell::new();
+    // The whole suite's size says nothing about a narrowed run: it is asked only when landing
+    // said this batch runs its suites whole. Building a view runs no git and no gate.
+    let whole = runs_whole(batch);
     let expected = |suite: &str| -> Option<u64> {
-        let narrowed = *narrowed.get_or_init(|| {
-            let Some(pid) = d.project_id_by_name(project) else {
-                return true;
-            };
-            let (Some(p), Ok(cfg)) = (d.project(pid), crate::landing::load_config(d, pid)) else {
-                return true;
-            };
-            matches!(
-                crate::landing::batch_gate(d, p, &cfg),
-                Some(
-                    mason_core::full_test::Gate::Narrow
-                        | mason_core::full_test::Gate::NarrowPlus(_)
-                )
-            )
-        });
-        if narrowed {
+        if !whole {
             return None;
         }
         d.store
@@ -439,6 +450,17 @@ mod tests {
             assert_eq!(p.updated_at_ms, 12 * MIN);
             assert!(p.stale_after_ms >= 270_000);
         }
+    }
+
+    #[test]
+    fn only_a_batch_landing_said_runs_whole_gets_an_expected_total() {
+        assert!(!runs_whole(990_001));
+        note_whole("b990001-r1-0", false);
+        assert!(!runs_whole(990_001));
+        note_whole("b990001-r2-1", true);
+        assert!(runs_whole(990_001));
+        note_whole("not-a-batch", true);
+        assert!(!runs_whole(990_002));
     }
 
     #[test]
