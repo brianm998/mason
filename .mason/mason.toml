@@ -52,12 +52,6 @@ suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts",
 max_rounds = 3
 on_red = "develop"
 next = "land"
-# After a green run the tests the change adds run again, up to 10 times (decision 1400). `report`
-# notes a flaky new test and records the flake without failing the step; "enforce" makes it red.
-# Only suites with a `rerun` template are repeated. A daemon older than s1410 refuses these two
-# keys and keeps the last definition it accepted, until `mason update`.
-gates = ["repeat_new"]
-repeat_new = "report"
 
 # The workspace's tests: cargo's own lines, one test each (doc tests included). The commands run
 # the executables one after another. scripts/test-parallel.py (s248) can run them side by side:

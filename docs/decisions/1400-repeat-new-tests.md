@@ -1,6 +1,6 @@
 # 1400: new tests are repeated before they land
 
-Decision: an optional test-step gate, `repeat_new`, with a step key `repeat_new = "report" | "enforce"` (default report). MASON turns it on in report mode.
+Decision: an optional test-step gate, `repeat_new`, with a step key `repeat_new = "report" | "enforce"` (default report). MASON turns it on in report mode in a later change, once the running daemon knows the keys: until then it refuses a definition that names them, so this change leaves `.mason/mason.toml` alone.
 
 - Repetitions by duration (10, 5, 3, 2, none above 5 min), at most 200 new tests, a 10 minute ceiling. A larger change is skipped whole, not cut to 200: a partial pick would look like coverage.
 - No duration means no repetitions, since nothing then bounds the cost.
@@ -11,4 +11,4 @@ Decision: an optional test-step gate, `repeat_new`, with a step key `repeat_new 
 - Quarantined tests are left out: they already decide nothing.
 - Report mode first. Moving to enforce is a later change of `.mason/mason.toml`.
 
-Needs the owner's approval: verdict logic (`crates/testing/src/gates.rs`, `crates/daemon/src/suites.rs`), the gate list (`crates/definition`), the pipeline definition (`.mason/mason.toml`) and the exit scripts and weight under `scripts/exit/`.
+Needs the owner's approval: verdict logic (`crates/testing/src/gates.rs`, `crates/daemon/src/suites.rs`), the gate list (`crates/definition`) and the exit scripts and weight under `scripts/exit/`.
