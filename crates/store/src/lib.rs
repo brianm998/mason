@@ -1510,6 +1510,23 @@ impl Store {
         })
     }
 
+    /// Take back `suite`'s green on `tree`: something found after the run says it proves
+    /// nothing (a flaky new test), so no later round or task may reuse it.
+    pub fn forget_suite_green(&self, task: u64, tree: &str, suite: &str) -> Result<(), StoreError> {
+        let (t, s) = (tree.to_string(), suite.to_string());
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM evidence WHERE tree = ?1 AND suite = ?2",
+                params![t, s],
+            )?;
+            c.execute(
+                "DELETE FROM task_greens WHERE task = ?1 AND suite = ?2 AND tree = ?3",
+                params![task as i64, s, t],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// `suite` was red in a round of `task`'s test step, with these failing tests (#1289).
     pub fn put_task_step_red(
         &self,
