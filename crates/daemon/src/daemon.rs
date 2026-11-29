@@ -38,6 +38,8 @@ pub struct Daemon {
     pub store: Store,
     /// Millisecond time of the last store write refused for want of disk; 0 if none since.
     store_full: AtomicU64,
+    /// `[order] unblock_credit_s` in ms (0: off), read at start.
+    unblock_credit_ms: u64,
     pub disk_sizes: Arc<crate::disk::Sizes>,
     /// The measured sizes of the pipeline's worktrees (s1145).
     pub worktree_sizes: crate::worktrees::Sizes,
@@ -66,6 +68,8 @@ pub struct Daemon {
     pub(crate) agent_holds: crate::agentbin::Holds,
     /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
+    /// The checks and test-step suites running now, which a takeover waits for (#1329).
+    pub live: crate::livework::Live,
     fetch_locks: Mutex<HashMap<PathBuf, Arc<Mutex<Option<std::time::Instant>>>>>,
     /// Per project: when its fetches began failing (ms) and the last error. A success removes it.
     fetch_failures: Mutex<HashMap<ProjectId, (u64, String)>>,
@@ -325,6 +329,7 @@ impl Daemon {
             file_held: Mutex::default(),
             agent_holds: Default::default(),
             parked: Mutex::default(),
+            live: Default::default(),
             repo_locks: Mutex::default(),
             fetch_locks: Mutex::default(),
             fetch_failures: Mutex::default(),
@@ -334,6 +339,7 @@ impl Daemon {
             stalls: AtomicU64::new(0),
             silent: Mutex::default(),
             store_full: AtomicU64::new(0),
+            unblock_credit_ms: rcfg.unblock_credit_s.saturating_mul(1000),
             disk_sizes: Default::default(),
             worktree_sizes: Default::default(),
             worst_stall_ms: AtomicU64::new(0),
@@ -1329,6 +1335,12 @@ impl Daemon {
         self.project(t.project).map(|p| p.id.clone())
     }
 
+    /// The wait line "starts 30 min early: #A, #B wait on it" for a task with the credit.
+    pub fn unblock_credit_line(&self, task: TaskId) -> Option<String> {
+        let w = self.world().ok()?;
+        crate::blockers::credit_line(&w, task, self.unblock_credit_ms)
+    }
+
     pub fn lease_standing(&self, task: TaskId) -> Option<crate::sched::Standing> {
         let w = self.world().ok()?;
         let t = w.tasks.get(&task)?;
@@ -1339,7 +1351,7 @@ impl Daemon {
         Some(crate::sched::Standing {
             steps_remaining: mason_definition::graph::steps_remaining(&def, &t.step),
             priority: t.priority as u8,
-            started_at: t.started_at.unwrap_or(t.enqueued_at).0,
+            started_at: crate::blockers::ranked_start(&w, t, self.unblock_credit_ms),
         })
     }
 
@@ -1357,7 +1369,10 @@ impl Daemon {
             false,
             mason_definition::graph::steps_remaining(def, step),
             t.priority as u8,
-            t.started_at.unwrap_or(t.enqueued_at).0,
+            self.world()
+                .map_or(t.started_at.unwrap_or(t.enqueued_at).0, |w| {
+                    crate::blockers::ranked_start(&w, t, self.unblock_credit_ms)
+                }),
             t.id.0,
             jump,
         );
