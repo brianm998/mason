@@ -175,7 +175,9 @@ fn expected(from: State, ev: &str) -> Option<State> {
             _ => None,
         },
         "SentBack" if matches!(from, S::Testing | S::Review | S::Landing) => Some(S::Developing),
-        "ExplorationRequested" if from == S::Developing => Some(S::Exploring),
+        "ExplorationRequested" if matches!(from, S::Exploring | S::Developing) => {
+            Some(S::Exploring)
+        }
         "QuestionAsked"
             if matches!(from, S::Exploring | S::Developing | S::Testing | S::Landing) =>
         {

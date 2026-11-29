@@ -34,6 +34,7 @@ pub mod cpuhistory;
 pub mod cputasks;
 pub mod crash;
 pub mod criteria;
+pub mod critic;
 pub mod daemon;
 pub mod deadline;
 pub mod defs;

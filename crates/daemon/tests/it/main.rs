@@ -30,6 +30,7 @@ mod ci_watch;
 mod covmap_job;
 mod crash;
 mod credentials;
+mod critic;
 mod deadline_extension;
 mod definitions;
 mod diagnose_answer;

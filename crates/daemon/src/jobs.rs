@@ -613,6 +613,37 @@ fn repin_for_send_back(
     }
 }
 
+/// A step's settings for a task after the five layers (Part 5).
+pub(crate) fn resolved_step(
+    d: &Daemon,
+    project: &str,
+    pid: ProjectId,
+    task: TaskId,
+    def: &Definition,
+    step: &Step,
+) -> Result<Resolved, String> {
+    let now = now_ms();
+    let runtime: Vec<RuntimeOverride> = d
+        .store
+        .overrides(project, now)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|o| RuntimeOverride {
+            key: o.key,
+            value: o.value,
+            owner: o.owner,
+            expires_at: o.expires_at,
+        })
+        .collect();
+    let task_overrides = d.store.task_overrides(task.0).map_err(|e| e.to_string())?;
+    resolve(def, step, &d.overlay(pid), &runtime, &task_overrides, now).map_err(|p| {
+        p.iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
 pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String> {
     let w = d.world().map_err(|e| e.to_string())?;
     let t = w.tasks.get(&task).ok_or("the task is gone")?;
@@ -639,34 +670,7 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         )
     })?
     .clone();
-    let now = now_ms();
-    let runtime: Vec<RuntimeOverride> = d
-        .store
-        .overrides(&project.id, now)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|o| RuntimeOverride {
-            key: o.key,
-            value: o.value,
-            owner: o.owner,
-            expires_at: o.expires_at,
-        })
-        .collect();
-    let task_overrides = d.store.task_overrides(task.0).map_err(|e| e.to_string())?;
-    let res = resolve(
-        &def,
-        &step,
-        &d.overlay(t.project),
-        &runtime,
-        &task_overrides,
-        now,
-    )
-    .map_err(|p| {
-        p.iter()
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
+    let res = resolved_step(d, &project.id, t.project, task, &def, &step)?;
     Ok(Ctx {
         d: d.clone(),
         task,
@@ -5016,6 +5020,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Chat => "chat",
         StepKind::Health => "health",
         StepKind::Triage => "triage",
+        StepKind::Critique => "critique",
     };
     // Only while the feedback it was written with is still there.
     let round_reason = if conflicts.is_some() {
@@ -5108,8 +5113,15 @@ fn agent_job(c: &Ctx) {
             | StepKind::Validate
             | StepKind::Chat
             | StepKind::Health
-            | StepKind::Triage => String::new(),
+            | StepKind::Triage
+            | StepKind::Critique => String::new(),
         }
+    };
+
+    // Why the plan critic sent the last plan back (task 1382).
+    let prompt = match crate::critic::explore_block(&dir) {
+        Some(b) if kind == StepKind::Explore => format!("{prompt}\n\n{b}"),
+        _ => prompt,
     };
 
     // The owner's notes on this task's retries override the task text (task 988). The develop
@@ -5715,6 +5727,9 @@ fn agent_job(c: &Ctx) {
             commits,
         );
         tracing::warn!(task = c.task.0, run = c.run.0, "{note}");
+        if kind == StepKind::Develop {
+            crate::critic::measure(c, "timeout");
+        }
         return c.fail(note);
     }
     finish_agent(c, report, &dir);
@@ -6158,6 +6173,16 @@ fn add_removals(dir: &Path, extra: &serde_json::Value) {
 
 fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
     let task = c.task;
+    // The critic's prediction against what the develop run took (task 1382).
+    if c.state == State::Developing {
+        match &report.end {
+            StepEnd::Accepted { tool, .. } if tool == "submit_change" => {
+                crate::critic::measure(c, "submitted")
+            }
+            StepEnd::Failed(_) => crate::critic::measure(c, "failed"),
+            _ => {}
+        }
+    }
     match report.end {
         // An explorer found nothing to build: the owner gets a window to veto the close (s254).
         StepEnd::Accepted { tool, submission } if tool == "submit_close" => {
@@ -6233,6 +6258,11 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     crate::reviewfindings::keep_advice(dir, &advice);
                     append_history(dir, c.run.0, &c.step.name, "approved with minor findings", &advice);
                 }
+            }
+            // A plan's size is checked before develop starts (task 1382): it may be split, or
+            // sent back to exploring.
+            if c.state == State::Exploring && crate::critic::after_explore(c, &submission) {
+                return;
             }
             c.green();
         }
