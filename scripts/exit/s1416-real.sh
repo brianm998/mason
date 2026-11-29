@@ -25,7 +25,7 @@ maps() {
 build() {
   local wt="$root/w/$1" dd="$root/dd/$1" log="$root/$1.log" m
   mkdir -p "$wt" "$dd"
-  cp -R "$repo/scripts/fixtures/xcode-cache/." "$wt/"
+  cp -R "$repo/scripts/tests/xcode-cache/." "$wt/"
   (
     cd "$wt"
     if [ "$2" = on ]; then
