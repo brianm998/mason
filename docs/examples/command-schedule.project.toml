@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Recurring project commands (`kind = "command"`, decision 1380). Add these to a project's overlay,
+# `<config dir>/projects/<project>.toml`, and run `mason project reload --project <P>`.
+#
+# MASON runs `command` with `sh -c` in a clean checkout of the base branch's tip, as work below
+# every task, once it is due. It sets MASON_PROJECT, MASON_SCHEDULE, MASON_BASE_SHA and
+# MASON_LAST_SUCCESS_SHA (empty before the first success). A non-zero exit or a timeout raises one
+# alert (`mason alerts`) until a run succeeds; no task is filed for it. The command may file tasks
+# itself with the `mason` CLI, for example `mason task add ... --proposed`; nothing else is needed.
+# `mason schedule list` shows the last exit, duration and output; the full log is in the data
+# directory under schedules/<project>-<name>.log. `mason schedule run <project>/<name> --force`
+# runs one now and ignores `if_changed` and `when_quiet`.
+
+# Every hour, from the clock.
+[schedule.drain]
+kind = "command"
+every = "1h"
+command = "python3 horizon_corpus/drain.py"
+timeout = "20m"          # default 1h
+env = { CORPUS_ROOT = "/Volumes/nas/horizon" }
+
+# Once a night at 02:30 local time, only when something it reads changed on the base branch since
+# its last successful run. `needs` holds resource classes (as the project's steps declare them)
+# while it runs; "name=N" holds N units.
+[schedule.nightly]
+kind = "command"
+at = "02:30"
+command = "python3 horizon_corpus/nightly.py --proposed"
+if_changed = ["horizon_corpus/**", "src/detect/**"]
+timeout = "3h"
+needs = ["compile"]

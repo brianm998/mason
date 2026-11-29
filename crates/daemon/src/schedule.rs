@@ -14,6 +14,9 @@
 //!   adapters' live runs; both need what they run, so they are only ever scheduled by the owner.
 //! - `suites`: runs every listed suite whole on the base tip, here or on GitHub, as work below
 //!   every task, and records the verdict like a `ci` full test (`ci_schedule::run_suites`).
+//! - `command`: runs the project's own command (`sh -c`) on a clean checkout of the base tip on a
+//!   timer, as work below every task, and records how it ended. A failure is an alert, not a
+//!   task (`command_schedule`, decision 1380).
 //! - `ci`: dispatches a slow CI workflow on the base branch when it matters, follows the run,
 //!   reruns its failed jobs once and files tasks for the reds and the flakes (`ci_schedule`).
 //!   Off unless configured.
@@ -42,6 +45,23 @@ pub struct Spec {
     pub timeout: Duration,
     /// The `ci` kind's settings.
     pub ci: Option<CiSpec>,
+    /// The `command` kind's settings.
+    pub cmd: Option<CommandSpec>,
+}
+
+/// What a `kind = "command"` schedule says (#1403).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// Minutes after midnight, local time: once a day at this time (instead of `every`).
+    pub at: Option<u32>,
+    /// Run once the project has been quiet this long; milliseconds.
+    pub when_quiet: Option<u64>,
+    /// Run only when a file matching one of these globs changed on the base branch since the
+    /// last successful run; empty means always.
+    pub if_changed: Vec<String>,
+    /// Resource classes to hold while it runs, as `(name, amount)`.
+    pub needs: Vec<(String, u32)>,
+    pub env: Vec<(String, String)>,
 }
 
 /// What a `kind = "ci"` schedule says (s175).
@@ -93,7 +113,44 @@ impl Default for CiSpec {
     }
 }
 
-pub const KINDS: [&str; 6] = ["task", "base-health", "mutants", "live", "ci", "suites"];
+pub const KINDS: [&str; 7] = [
+    "task",
+    "base-health",
+    "mutants",
+    "live",
+    "ci",
+    "suites",
+    "command",
+];
+
+/// The keys a `kind = "command"` schedule takes.
+const COMMAND_KEYS: [&str; 9] = [
+    "kind",
+    "every",
+    "command",
+    "at",
+    "when_quiet",
+    "if_changed",
+    "timeout",
+    "needs",
+    "env",
+];
+
+/// A duration like `30m`, `1h`, `90s`, `2d` of at least a second.
+fn parse_timeout(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let n = s.len().checked_sub(1)?;
+    let (num, unit) = s.split_at(n);
+    let mult = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return None,
+    };
+    let v: u64 = num.parse().ok().filter(|v| *v >= 1)?;
+    Some(Duration::from_secs(v.checked_mul(mult)?))
+}
 
 pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
     let Some(t) = doc.get("schedule").and_then(|v| v.as_table_like()) else {
@@ -116,15 +173,21 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             results_file: None,
             timeout: Duration::from_secs(1800),
             ci: None,
+            cmd: None,
         };
         let mut ci = CiSpec::default();
         let mut ci_keys: Vec<&str> = vec![];
+        let mut seen: Vec<&str> = vec![];
+        let mut cmd = CommandSpec::default();
+        let mut cmd_keys: Vec<&str> = vec![];
+        let mut timeout_set = false;
         for (k, v) in tbl.iter() {
             let s = || {
                 v.as_str()
                     .map(String::from)
                     .ok_or_else(|| format!("{at} `{k}` must be a string"))
             };
+            seen.push(k);
             match k {
                 "kind" => {
                     spec.kind = s()?;
@@ -153,6 +216,61 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                     }
                 }
                 "results_file" => spec.results_file = Some(s()?).filter(|c| !c.is_empty()),
+                "timeout" => {
+                    cmd_keys.push(k);
+                    timeout_set = true;
+                    spec.timeout = parse_timeout(&s()?).ok_or_else(|| {
+                        format!("{at} `timeout` must be a duration like \"30m\" or \"2h\"")
+                    })?;
+                }
+                "if_changed" => {
+                    cmd_keys.push(k);
+                    let arr = v
+                        .as_array()
+                        .ok_or_else(|| format!("{at} `if_changed` must be a list of globs"))?;
+                    for g in arr.iter() {
+                        cmd.if_changed.push(
+                            g.as_str()
+                                .filter(|g| !g.is_empty())
+                                .ok_or_else(|| format!("{at} `if_changed` holds only globs"))?
+                                .to_string(),
+                        );
+                    }
+                }
+                "needs" => {
+                    cmd_keys.push(k);
+                    let arr = v.as_array().ok_or_else(|| {
+                        format!("{at} `needs` must be a list of resource classes, like [\"gpu\"]")
+                    })?;
+                    for g in arr.iter() {
+                        let t = g
+                            .as_str()
+                            .filter(|g| !g.is_empty())
+                            .ok_or_else(|| format!("{at} `needs` holds only resource names"))?;
+                        let (name, n) = match t.split_once('=') {
+                            Some((n, amt)) => (
+                                n,
+                                amt.parse::<u32>().ok().filter(|a| *a >= 1).ok_or_else(|| {
+                                    format!("{at} `needs` amount in {t:?} must be a whole number from 1")
+                                })?,
+                            ),
+                            None => (t, 1),
+                        };
+                        cmd.needs.push((name.to_string(), n));
+                    }
+                }
+                "env" => {
+                    cmd_keys.push(k);
+                    let tb = v
+                        .as_table_like()
+                        .ok_or_else(|| format!("{at} `env` must be a table of strings"))?;
+                    for (ek, ev) in tb.iter() {
+                        let val = ev
+                            .as_str()
+                            .ok_or_else(|| format!("{at} `env.{ek}` must be a string"))?;
+                        cmd.env.push((ek.to_string(), val.to_string()));
+                    }
+                }
                 "timeout_s" => {
                     spec.timeout =
                         Duration::from_secs(v.as_integer().filter(|n| *n >= 1).ok_or_else(|| {
@@ -249,7 +367,33 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                 other => return Err(format!("{at} has an unknown key `{other}`")),
             }
         }
-        if spec.kind == "suites" {
+        if spec.kind == "command" {
+            if let Some(k) = seen.iter().find(|k| !COMMAND_KEYS.contains(k)) {
+                return Err(format!("{at} `{k}` is not a key of kind = \"command\""));
+            }
+            if spec.command.is_none() {
+                return Err(format!("{at} is a command schedule and needs a `command`"));
+            }
+            if ci.at.is_some() && spec.every_ms != 0 {
+                return Err(format!("{at} takes `at` or `every`, not both"));
+            }
+            if ci.at.is_none() && spec.every_ms == 0 {
+                return Err(format!(
+                    "{at} needs `at = \"01:00\"` or an `every` (a `when_quiet` is an addition)"
+                ));
+            }
+            if !timeout_set {
+                spec.timeout = Duration::from_secs(3600);
+            }
+            cmd.at = ci.at;
+            cmd.when_quiet = ci.when_quiet;
+            if cmd.at.is_some() {
+                spec.every_ms = 24 * 3_600_000;
+            }
+            spec.cmd = Some(cmd);
+        } else if let Some(k) = cmd_keys.first() {
+            return Err(format!("{at} `{k}` belongs to `kind = \"command\"`"));
+        } else if spec.kind == "suites" {
             // Runs MASON's own suites: no workflow and no CI host, so only the timing keys.
             if let Some(k) = ci_keys
                 .iter()
@@ -351,8 +495,12 @@ pub fn row_name(project: &str, name: &str) -> String {
 
 /// Run one schedule now. Returns what happened, in a sentence, and records it.
 pub fn run(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec) -> String {
+    run_at(d, project, spec, now_ms())
+}
+
+/// As [`run`], at the time `now` (a fake clock for tests).
+pub fn run_at(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, now: u64) -> String {
     let key = row_name(&project.id, &spec.name);
-    let now = now_ms();
     let mut row = d
         .store
         .schedule(&key)
@@ -374,6 +522,8 @@ pub fn run(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec) -> String {
         run_task(d, project, spec, &mut row)
     } else if spec.kind == "suites" {
         crate::ci_schedule::run_suites(d, project, spec, now)
+    } else if spec.kind == "command" {
+        crate::command_schedule::run(d, project, spec, &mut row, now)
     } else if spec.kind == "ci" {
         let (say, decided) = crate::ci_schedule::run(d, project, spec, &mut row, now);
         if !decided {
@@ -674,6 +824,56 @@ every = "7d"
             "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nwhen_quiet = \"30m\"\n",
         ] {
             assert!(parse("web", &bad.parse().unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_command_schedule_reads_its_keys_and_refuses_the_rest() {
+        let doc: DocumentMut = r#"
+[schedule.drain]
+kind = "command"
+every = "1h"
+command = "python3 horizon_corpus/drain.py"
+[schedule.nightly]
+kind = "command"
+at = "02:30"
+when_quiet = "30m"
+command = "python3 horizon_corpus/nightly.py"
+if_changed = ["horizon_corpus/**", "*.toml"]
+timeout = "3h"
+needs = ["gpu", "compile=2"]
+env = { CORPUS = "/mnt/nas" }
+"#
+        .parse()
+        .unwrap();
+        let s = parse("star", &doc).unwrap();
+        let d = s.iter().find(|s| s.name == "drain").unwrap();
+        assert_eq!((d.every_ms, d.timeout.as_secs()), (3_600_000, 3600));
+        let n = s.iter().find(|s| s.name == "nightly").unwrap();
+        let c = n.cmd.as_ref().unwrap();
+        assert_eq!((c.at, c.when_quiet), (Some(150), Some(30 * 60_000)));
+        assert_eq!(c.if_changed.len(), 2);
+        assert_eq!(c.needs, vec![("gpu".into(), 1), ("compile".into(), 2)]);
+        assert_eq!(c.env, vec![("CORPUS".to_string(), "/mnt/nas".to_string())]);
+        assert_eq!(n.timeout.as_secs(), 3 * 3600);
+        for bad in [
+            "[schedule.x]\nkind = \"command\"\nevery = \"1h\"\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\nfast = true\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nat = \"01:00\"\nevery = \"1h\"\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\nworkflow = \"a.yml\"\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\nsuites = [\"a\"]\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\ntitle = \"t\"\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\ntimeout_s = 5\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\ntimeout = \"soon\"\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\nenv = { A = 1 }\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\nif_changed = \"a\"\n",
+            "[schedule.x]\nkind = \"command\"\ncommand = \"true\"\nwhen_quiet = \"30m\"\n",
+            "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nif_changed = [\"a\"]\n",
+            "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nneeds = [\"a\"]\n",
+            "[schedule.x]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nenv = { A = \"b\" }\n",
+        ] {
+            assert!(parse("star", &bad.parse().unwrap()).is_err(), "{bad}");
         }
     }
 
