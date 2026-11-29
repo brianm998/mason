@@ -988,10 +988,13 @@ fn a_request_behind_a_paused_one_names_it_and_the_reason_not_a_holder() {
     let c = submit_compile(&mut l, 3, 0);
     let p = l.schedule_gated(0, Some(100), Some(2000), None);
     assert!(p.grants.is_empty());
-    assert_eq!(
-        explain(&p.waits[&c], 0),
-        "Waiting for compile slot: 2nd in line, behind #2 (memory is low)"
+    // s1333: every wait after the first also names who is ahead.
+    let text = explain(&p.waits[&c], 0);
+    assert!(
+        text.starts_with("Waiting for compile slot: 2nd in line, behind #2 (memory is low)"),
+        "{text}"
     );
+    assert!(text.contains("; ahead: #2"), "{text}");
 }
 
 // ---- backfill while the machine drains (s385) --------------------------------------------

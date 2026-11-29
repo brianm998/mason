@@ -272,6 +272,8 @@ pub fn tree_key(wt: &Path) -> String {
 struct LiveCheck {
     task: u64,
     suite: String,
+    /// The run's key (tree and command): a call that would attach to it is not its replacement.
+    key: String,
 }
 
 fn live_checks() -> &'static Mutex<HashMap<String, LiveCheck>> {
@@ -321,6 +323,31 @@ fn cancel_check(d: &Daemon, id: &str, why: &str) {
     if running(d, id) {
         stop_host(d, id);
     }
+}
+
+/// A new check of `suite` by `task` is about to queue as `spec`: cancel this task's runs of the
+/// suite that are out (running, or waiting on GitHub) and are not the same run (tree and command),
+/// so their units are freed now and not when the new run registers. Returns the ids cancelled.
+/// A run with the same key is left alone: the new call attaches to it.
+pub fn cancel_superseded(d: &Daemon, task: u64, suite: &str, spec: &CheckSpec) -> Vec<String> {
+    let key = run_key(spec);
+    let ids: Vec<String> = live_checks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, l)| l.task == task && l.suite == suite && l.key != key)
+        .map(|(i, _)| i.clone())
+        .collect();
+    for id in &ids {
+        cancel_check(
+            d,
+            id,
+            &format!(
+                "cancelled an older {suite} run ({id}) for #{task}: a newer check replaces it"
+            ),
+        );
+    }
+    ids
 }
 
 /// The agent step of `task` ended: cancel every check it still has running (#826).
@@ -546,6 +573,7 @@ pub fn run_with(
                     LiveCheck {
                         task: *task,
                         suite: suite.clone(),
+                        key: key.clone(),
                     },
                 );
                 older
@@ -1541,6 +1569,7 @@ mod build_choice_tests {
                     LiveCheck {
                         task: *t,
                         suite: s.to_string(),
+                        key: String::new(),
                     },
                 )
             })

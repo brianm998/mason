@@ -64,7 +64,7 @@ fn a_takeover_waits_for_running_landing_batches_and_holds_new_ones() {
         phase(&w) == "waiting for landing"
     });
     assert!(
-        log(&w).contains("waiting for 1 landing batch(es): scratch #"),
+        log(&w).contains("waiting for 1 batch: scratch #"),
         "{}",
         log(&w)
     );
@@ -159,5 +159,134 @@ fn update_now_stops_the_wait_and_names_the_batches_it_abandons() {
     );
     assert_eq!(phase(&w), "taking over");
     release(&rel);
+    w.d.landing().set_draining(false);
+}
+
+// ---- #1329: running checks and test-step suites hold the takeover too ------------------------
+//
+// The checks are fakes registered the way `run_check` and the test step register theirs
+// (`Daemon::live`); each wait ends by hand (the check leaving), never by time.
+
+use mason_daemon::livework::{Kind, Live};
+
+fn plain_world() -> W {
+    world(LANDING, &[])
+}
+
+fn waits(w: &W) {
+    wait_for("the update to say it waits", 60, || {
+        phase(w) == "waiting for landing"
+    });
+}
+
+fn fake_check(w: &W, place: &str) {
+    w.d.live.enter_check(1291, 7, "exit-scripts", 0);
+    w.d.live.begin_check(1291, 7, place, 0);
+}
+
+#[test]
+fn a_takeover_waits_for_a_running_check_and_status_names_it() {
+    let w = plain_world();
+    fake_check(&w, "marmot");
+    let d = w.d.clone();
+    let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
+    waits(&w);
+    assert!(
+        log(&w).contains("waiting for 1 check: #1291 check (exit-scripts, marmot,"),
+        "{}",
+        log(&w)
+    );
+    assert!(!waiter.is_finished());
+    let s = w.d.update_status.lock().unwrap().clone();
+    assert_eq!(s.wait.unwrap().checks.len(), 1);
+    // The check finishes and reports; only then does the takeover go.
+    w.d.live.leave(Kind::Check, 1291, 7);
+    waiter.join().unwrap();
+    assert!(w.d.update_status.lock().unwrap().wait.is_none());
+    w.d.landing().set_draining(false);
+}
+
+#[test]
+fn a_check_that_has_not_begun_does_not_hold_the_takeover() {
+    let w = plain_world();
+    w.d.live.enter_check(1291, 7, "full", 0);
+    update::drain_within(&w.d, Duration::ZERO);
+    assert!(!log(&w).contains("abandons"), "{}", log(&w));
+    w.d.landing().set_draining(false);
+}
+
+#[test]
+fn a_new_check_waits_at_the_door_while_draining_and_goes_when_it_ends() {
+    let w = plain_world();
+    w.d.landing().set_draining(true);
+    let d = w.d.clone();
+    let door = std::thread::spawn(move || Live::hold_new(&|| d.landing().draining(), &|| true));
+    assert!(!door.is_finished());
+    assert!(w.d.live.running().is_empty());
+    w.d.landing().set_draining(false);
+    assert!(door.join().unwrap());
+}
+
+#[test]
+fn update_now_goes_at_once_and_names_the_dropped_check() {
+    let w = plain_world();
+    fake_check(&w, "GitHub");
+    let d = w.d.clone();
+    let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
+    waits(&w);
+    let (_, button, confirm) = update::wait_view(&w.d.update_status.lock().unwrap(), true);
+    assert_eq!(button, "Update now");
+    assert!(
+        confirm.contains("#1291 check (exit-scripts, GitHub,"),
+        "{confirm}"
+    );
+    update::update_now(&w.d).unwrap();
+    waiter.join().unwrap();
+    let l = log(&w);
+    assert!(
+        l.contains("chose Update now") && l.contains("#1291 check (exit-scripts, GitHub,"),
+        "{l}"
+    );
+    assert_eq!(phase(&w), "taking over");
+    w.d.landing().set_draining(false);
+}
+
+#[test]
+fn a_takeover_past_its_cap_names_the_running_check() {
+    let w = plain_world();
+    fake_check(&w, "here");
+    update::drain_within(&w.d, Duration::ZERO);
+    let l = log(&w);
+    assert!(
+        l.contains("taking over anyway") && l.contains("#1291 check (exit-scripts, here,"),
+        "{l}"
+    );
+    w.d.landing().set_draining(false);
+}
+
+#[test]
+fn a_test_step_suite_in_flight_holds_the_takeover() {
+    let w = plain_world();
+    w.d.live.begin_suite(55, 9, "unit", "here", 0);
+    let d = w.d.clone();
+    let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
+    waits(&w);
+    assert!(log(&w).contains("#55 suite (unit, here,"), "{}", log(&w));
+    assert!(!waiter.is_finished());
+    w.d.live.leave_suites(55);
+    waiter.join().unwrap();
+    w.d.landing().set_draining(false);
+}
+
+#[test]
+fn a_check_on_a_node_holds_the_takeover() {
+    let w = plain_world();
+    fake_check(&w, "node:marmot");
+    let d = w.d.clone();
+    let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
+    waits(&w);
+    assert!(log(&w).contains("node:marmot"), "{}", log(&w));
+    w.d.live.leave(Kind::Check, 1291, 7);
+    waiter.join().unwrap();
     w.d.landing().set_draining(false);
 }

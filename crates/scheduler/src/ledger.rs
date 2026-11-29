@@ -509,7 +509,8 @@ mod tests {
         let mut stream = vec![];
         let mut now = 2;
         for n in 0..5 {
-            let r = Rank::new(false, 3, 2, now, 100 + n, false);
+            // Same priority as the test step, so start order decides.
+            let r = rank(3, now, 100 + n);
             stream.push(l.submit(r, Needs::of(&[("compile", 1)]), "task 9 `cargo test`", now));
             now += 1;
         }
@@ -550,13 +551,11 @@ mod tests {
             p.grants.is_empty(),
             "nothing runs below the floor, idle or not"
         );
-        for id in [c, a] {
-            assert!(
-                explain(&p.waits[&id], 2).starts_with("Waiting: disk has 12 GB free, floor 20 GB"),
-                "{}",
-                explain(&p.waits[&id], 2)
-            );
-        }
+        let disk = "Waiting: disk has 12 GB free, floor 20 GB";
+        assert_eq!(explain(&p.waits[&c], 2), disk);
+        let second = explain(&p.waits[&a], 2);
+        assert!(second.starts_with(disk), "{second}");
+        assert!(second.contains("; ahead: #1"), "{second}");
     }
 
     #[test]
@@ -713,12 +712,11 @@ mod tests {
         let low_ids = ids(&mut low);
         let p = low.schedule(10, None, None);
         assert!(p.grants.is_empty());
-        for id in &low_ids {
-            assert!(
-                explain(&p.waits[id], 10).starts_with("Waiting: disk has 12 GB free, floor 20 GB"),
-                "{}",
-                explain(&p.waits[id], 10)
-            );
+        let disk = "Waiting: disk has 12 GB free, floor 20 GB";
+        assert_eq!(explain(&p.waits[&low_ids[0]], 10), disk);
+        for id in &low_ids[1..] {
+            let text = explain(&p.waits[id], 10);
+            assert!(text.starts_with(disk), "{text}");
         }
         // The line order is what it was: the position counts those ahead.
         let positions: Vec<_> = low_ids.iter().map(|i| p.waits[i].position).collect();

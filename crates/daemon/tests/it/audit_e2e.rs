@@ -5,7 +5,8 @@
 //!
 //! The base lands a line in a function while the task is being developed (as another task
 //! would). The task's resolution of the merge takes its own side and loses that line;
-//! landing sends it back naming the line; the agent restores it; it lands.
+//! the submission is refused naming the line (s1338, decision 1328), so landing has nothing
+//! to send back; the agent restores the line; it lands.
 
 use crate::support;
 use mason_core::*;
@@ -30,18 +31,15 @@ fn a_resolution_that_took_its_own_side_is_sent_back_naming_the_line_and_then_lan
                 git -c user.name=t -c user.email=t@t merge -q origin/main; \
                 printf 'fn run() {\\n    setup_mine();\\n    finish_mine();\\n}\\n' > lib.rs && echo ok > fixed.txt && \
                 git add -A && git -c user.name=t -c user.email=t@t commit -qm 'merge the base, keep mine'"},
-        {"call": {"tool": "submit_change", "args": {"summary": "merged", "head": "$HEAD"}}}
-    ]);
-    // Told which line was dropped, it restores it.
-    let develop3 = json!([
-        {"sh": "printf '%s' \"$FAKE_PROMPT\" > seen-prompt.txt; \
-                grep -q 'landed_call(1, 2);' seen-prompt.txt && grep -q 'lib.rs' seen-prompt.txt || exit 1; rm seen-prompt.txt; \
-                printf 'fn run() {\\n    setup_mine();\\n    landed_call(1, 2);\\n    finish_mine();\\n}\\n' > lib.rs && \
+        {"call": {"tool": "submit_change", "args": {"summary": "merged", "head": "$HEAD"}}},
+        // The submission is refused naming lib.rs and the line (the scripted agent cannot read a
+        // tool result, so the daemon unit test covers the wording). It restores the line in the
+        // same session and submits again.
+        {"sh": "printf 'fn run() {\\n    setup_mine();\\n    landed_call(1, 2);\\n    finish_mine();\\n}\\n' > lib.rs && \
                 git add -A && git -c user.name=t -c user.email=t@t commit -qm 'restore the landed call'"},
         {"call": {"tool": "submit_change", "args": {"summary": "restored", "head": "$HEAD"}}}
     ]);
-    let script =
-        json!({"steps": {"explore": [explore_turn()], "develop": [develop1, develop2, develop3]}});
+    let script = json!({"steps": {"explore": [explore_turn()], "develop": [develop1, develop2]}});
     let s = Scratch::new("test -f hello.txt && test -f fixed.txt", script);
     s.push_files(
         &[("lib.rs", "fn run() {\n    setup();\n    finish();\n}\n")],
@@ -53,8 +51,10 @@ fn a_resolution_that_took_its_own_side_is_sent_back_naming_the_line_and_then_lan
 
     let w = d.world().unwrap();
     assert_eq!(w.tasks[&t].failures, 0, "a dropped line is not a failure");
-    assert_eq!(w.tasks[&t].attempts[&State::Developing], 3);
-    // Sent back once for the dropped line, naming the file; the feedback is checked by the script.
+    assert_eq!(w.tasks[&t].attempts[&State::Developing], 2);
+    // The one landing send-back is the first conflict (the base moved). The submission refusal
+    // (s1338), not landing, caught the dropped line: one that reached landing would be sent
+    // back as "dropped", and none was.
     let reasons: Vec<String> = d
         .store
         .read_since(0, 100_000)
@@ -66,10 +66,8 @@ fn a_resolution_that_took_its_own_side_is_sent_back_naming_the_line_and_then_lan
         })
         .collect();
     assert!(
-        reasons
-            .iter()
-            .any(|r| r == "conflict resolution dropped 1 landed line(s) in: lib.rs"),
-        "{reasons:?}"
+        reasons.iter().all(|r| !r.contains("dropped")),
+        "the submission refusal, not landing, sent it back: {reasons:?}"
     );
     // What reached the remote has the base's line and the task's.
     let lib = sh(&s.origin, &["show", "main:lib.rs"]);
