@@ -174,3 +174,11 @@ fn post(d: &Arc<mason_daemon::Daemon>, who: &str, path: String, body: Value) -> 
             )
         })
 }
+
+#[test]
+fn unblock_credit_defaults_to_half_an_hour_and_can_be_turned_off() {
+    assert_eq!(parse_resource_cfg("").unwrap().unblock_credit_s, 1800);
+    let c = parse_resource_cfg("[order]\nunblock_credit_s = 0\n").unwrap();
+    assert_eq!(c.unblock_credit_s, 0);
+    assert!(parse_resource_cfg("[order]\nunblock_credit_s = \"x\"\n").is_err());
+}

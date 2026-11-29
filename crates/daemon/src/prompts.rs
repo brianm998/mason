@@ -207,7 +207,10 @@ pub fn develop_prompt(
          are waiting for. By default run_check runs only the tests your change affects; narrow it \
          further with `tests` (name filters) or `packages`. A green here is only for you; the test \
          step also runs what your change affects and the landing batch runs the whole workspace, \
-         so `full: true` (everything, with a `why`) is rarely worth its wait.",
+         so `full: true` (everything, with a `why`) is rarely worth its wait. While you iterate, \
+         scope each check (`changed`, `tests`); make one unscoped check before you submit. A new \
+         check cancels your earlier one of the same suite, and each reply says how many runner \
+         minutes this round's checks used.",
         progress = PROGRESS_LINE,
         proj = p.id,
         task_text = fenced(&format!("TASK #{task}: {title}"), trust, body),

@@ -54,6 +54,8 @@ pub const EXCLUSIVE: &str = "exclusive";
 /// [order]    # who goes first when work waits for a resource
 /// # Line order is fixed (#1273): priority, then when the task first started. `priority_first`
 /// # and `max_wait_s` are still read and ignored, so an older file loads.
+/// unblock_credit_s = 1800  # a task that queued tasks wait on ranks as if it started this much
+///                          # earlier (flat, whatever the number of dependents; 0: off)
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceCfg {
@@ -96,7 +98,13 @@ pub struct ResourceCfg {
     /// when they are not a person. Any other non-person request is bounded to all `compile`
     /// units instead.
     pub exclusive_origins: Vec<String>,
+    /// Seconds a task that queued tasks are blocked on counts as started earlier
+    /// (`[order] unblock_credit_s`, 0: off).
+    pub unblock_credit_s: u64,
 }
+
+/// The default `order.unblock_credit_s`: half an hour.
+pub const DEFAULT_UNBLOCK_CREDIT_S: u64 = 1800;
 
 /// The default `order.exclusive_max_wait_s`: ten minutes.
 pub const DEFAULT_EXCLUSIVE_MAX_WAIT_S: u64 = 600;
@@ -212,6 +220,7 @@ impl Default for ResourceCfg {
             from_file: Default::default(),
             exclusive_max_wait_s: DEFAULT_EXCLUSIVE_MAX_WAIT_S,
             exclusive_origins: vec![],
+            unblock_credit_s: DEFAULT_UNBLOCK_CREDIT_S,
         }
     }
 }
@@ -231,6 +240,12 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
             if key == "order" && name == "exclusive_max_wait_s" {
                 c.exclusive_max_wait_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.exclusive_max_wait_s must be a whole number".to_string()
+                })? as u64;
+                continue;
+            }
+            if key == "order" && name == "unblock_credit_s" {
+                c.unblock_credit_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                    "resources.toml: order.unblock_credit_s must be a whole number".to_string()
                 })? as u64;
                 continue;
             }
