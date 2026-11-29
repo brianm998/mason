@@ -20,6 +20,7 @@ pub mod batch_ci;
 pub mod batch_jobs;
 pub mod bg;
 pub mod blockers;
+mod cargo_targets;
 pub mod ci_schedule;
 pub mod ci_watch;
 pub mod circling;

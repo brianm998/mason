@@ -3568,7 +3568,8 @@ pub fn can_run_alone(
 /// Run only the failing tests of each suite in `wt` (#682), one at a time when `serial`;
 /// with `build`, after the suite's own `build` (a bisect subset is a fresh tree). A suite that
 /// goes to GitHub or a node is not built here: its build is sent with the run. Green when
-/// none of them still fails. A build that fails, or a run that cannot tell, is red for the
+/// none of them still fails. Where the batch's logs name each test's cargo target, only those
+/// are built (`cargo_targets`). A build that fails, or a run that cannot tell, is red for the
 /// suite, with no names. This proves less than a whole run: nothing lands on it alone.
 #[allow(clippy::too_many_arguments)]
 pub fn run_alone(
@@ -3642,6 +3643,14 @@ pub fn run_alone(
                 red(&mut out, format!("{name}: {why}"));
                 continue;
             }
+        };
+        // Only the targets the failing tests are in, where the batch's earlier runs name them.
+        let suite = match crate::cargo_targets::narrowed(&suite, log_dir, tests) {
+            Some((narrow, flags)) => {
+                tracing::info!(suite = %name, %flags, "rerunning the failing tests in their own targets");
+                narrow
+            }
+            None => suite,
         };
         if build {
             // On GitHub or a node the build is the first part of the suite's own run, as in a
