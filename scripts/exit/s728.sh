@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s728 exit test: the coverage map picks modules inside a directory test target. In a scratch
 # workspace with a two-module integration target that spawns a binary, the coverage job maps
 # each module to the source files it ran, and a change to a file only one module exercises

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Readable plan (s46) exit test: the daemon parses plan.json into PlanView, the clients only draw it.
 #  1. The pure parser's unit tests pass (full plan, numbering from 0 and 1, 1) and bullets, multi-line
 #     steps, non-list approach, missing field, extra string/object keys, invalid JSON, JSON array).

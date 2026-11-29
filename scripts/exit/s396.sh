@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s396 exit test: a suite with narrow_packages runs only the changed crates in a task's test step.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s340 exit test: a test step holds `exclusive` only while an exclusive suite runs.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

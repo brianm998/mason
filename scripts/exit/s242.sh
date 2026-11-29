@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s242 exit test: 30 waiters share one pass per tick, and readers and release
 # complete while a lock-file probe is blocked.
 set -euo pipefail

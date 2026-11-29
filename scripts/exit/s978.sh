@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s978 exit test: a guard's `<path>: <message>` lint line parks the task that added the path,
 # with no bisect (the landing integration test runs the batch against a scripted lint).
 set -euo pipefail

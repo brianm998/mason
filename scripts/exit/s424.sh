@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s424 exit test: a command host that did not come up is started again.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

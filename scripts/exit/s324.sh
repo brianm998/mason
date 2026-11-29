@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s324 exit test: spoken alerts are short, in the new order, with no all-capitals words.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

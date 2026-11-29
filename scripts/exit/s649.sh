@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s649 exit test: per-executable times parsed from a build log and kept in the store, and the
 # lane rule (two short recorded targets are small; a long, unrecorded or whole selection is not).
 set -euo pipefail

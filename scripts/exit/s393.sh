@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s393 exit test: a skipped suite's debt closes by itself when a later task's run is green.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

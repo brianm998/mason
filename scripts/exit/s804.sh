@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s804 exit test: a batch narrows to its union, runs whole for Cargo.lock, needs a full-test
 # schedule, and goes back to the whole suite when the last full test is red or too old.
 set -euo pipefail

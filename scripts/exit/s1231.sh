@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1231 exit test: a full-CI check holder gives no run-length bound to stuck:wait (decision 1221).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

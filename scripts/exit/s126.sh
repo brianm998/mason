@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s126 exit test: a frozen landing reaches the banner list with kind landing_frozen. The daemon's
 # own landing test freezes a real landing and asserts the header carries that banner.
 set -euo pipefail

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1048 exit test: a diagnosis ends in a decision card of 2 to 4 options with one recommended;
 # the card is stored on the row; one diagnosis per failure and six per task; the owner can ask for
 # one on a failed task. The daemon test uses the fake adapter: it fails a task, asks for a

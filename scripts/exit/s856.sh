@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # A GitHub run starts by dispatch with its shard list and runner as inputs, no plan job (s856, decision 0849).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

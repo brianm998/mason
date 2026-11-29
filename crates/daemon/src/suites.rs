@@ -1960,6 +1960,72 @@ pub(crate) fn too_slow_note(suite: &str, output: &str) -> Option<String> {
     })
 }
 
+/// Set on the cargo suite's run when an exit-scripts suite runs beside it (#1281): the run then
+/// also runs the cargo-test lines of the selected `# mason: cargo-only` scripts
+/// (scripts/cargo-only.sh) and prints `test cargo-only/sNNN ... ok` for each that passed.
+pub(crate) const CARGO_ONLY_EXTRAS_ENV: &str = "MASON_CARGO_ONLY_EXTRAS";
+
+/// Read by scripts/run-changed-exit-scripts.sh: the scripts (`s477 s12`) whose cargo-test lines
+/// passed in the cargo suite's run. A marked script in the list reports PASS without running.
+pub(crate) const CARGO_ONLY_PASSED_ENV: &str = "MASON_CARGO_ONLY_PASSED";
+
+/// `cmd`, the cargo suite's run, followed by the cargo-only scripts' cargo tests (#1281). The status
+/// is the first red of the two. Done to the final command, after any narrowing: a narrowed run's
+/// filters go to the end of the template, so the addition cannot live in the template.
+pub(crate) fn with_cargo_only(cmd: &str) -> String {
+    format!(
+        "mason_co=0; {{ {cmd}\n}} || mason_co=$?; bash scripts/cargo-only.sh run || mason_co=$?; \
+         exit $mason_co"
+    )
+}
+
+/// The name a cargo-only script's result has in the cargo suite's output.
+const CARGO_ONLY_PREFIX: &str = "cargo-only/";
+
+/// What the exit runner adds to a script's PASS when the cargo run answered for it.
+pub(crate) const FROM_CARGO_SUFFIX: &str = "(from cargo-workspace)";
+
+/// The cargo-only scripts that passed, from the names of the cargo suite's passing tests.
+pub(crate) fn cargo_only_passed<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut v: Vec<String> = names
+        .filter_map(|n| n.strip_prefix(CARGO_ONLY_PREFIX))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_string)
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The same, read from a whole log of the cargo suite's run (`test cargo-only/sNNN ... ok`).
+pub(crate) fn cargo_only_passed_in(log: &str) -> Vec<String> {
+    cargo_only_passed(log.lines().filter_map(|l| {
+        let rest = l.strip_prefix("test ")?;
+        rest.split(" ... ")
+            .next()
+            .filter(|_| rest.contains(" ... ok"))
+    }))
+}
+
+/// How many scripts the exit runner answered from the cargo run, from its output's `PASS` lines
+/// (or the names of its cases).
+pub(crate) fn from_cargo_count<'a>(names: impl Iterator<Item = &'a str>) -> usize {
+    names
+        .map(|n| n.strip_prefix("PASS ").unwrap_or(n))
+        .filter(|n| n.ends_with(FROM_CARGO_SUFFIX))
+        .count()
+}
+
+/// The line a check's answer or a test step's note carries for those scripts.
+pub(crate) fn from_cargo_note(suite: &str, n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        format!(
+            "{suite}: {n} script(s) answered from the {CARGO_SUITE} run: their cargo tests ran \
+             once, there, and each PASS is marked `{FROM_CARGO_SUFFIX}`"
+        )
+    })
+}
+
 /// The debt scope of a task made immune to testing: every suite and every step that tests
 /// is skipped for it, from develop's checks to landing, and the full run is owed.
 pub const ALL_TESTS: &str = "tests:all";
@@ -4686,14 +4752,44 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             who.cover.runners = held.as_ref().and_then(|l| l.granted_runners());
         }
         // The exit scripts leave out the cargo parts that this step's cargo suite ran (#1291).
+        // The cargo suite itself also runs the cargo-only scripts' lines when exit scripts run
+        // beside it, and the exit scripts are told which of them passed (#1281).
         let covered;
-        let runner = if runs_changed_exit_scripts(&suite) && cargo_suite_ran(&outcomes) {
+        let after_cargo = runs_changed_exit_scripts(&suite) && cargo_suite_ran(&outcomes);
+        let feeds_scripts =
+            suite.name == CARGO_SUITE && chosen.iter().any(runs_changed_exit_scripts);
+        let runner = if after_cargo || feeds_scripts {
             let mut w = who.clone();
-            w.env.push((TESTS_ALREADY_RAN_ENV.into(), "1".into()));
+            if after_cargo {
+                w.env.push((TESTS_ALREADY_RAN_ENV.into(), "1".into()));
+                let passed = cargo_only_passed(
+                    head_results
+                        .iter()
+                        .filter(|(s, _)| s.name == CARGO_SUITE)
+                        .flat_map(|(_, r)| r.cases.iter())
+                        .filter(|c| c.status == mason_testing::Status::Pass)
+                        .map(|c| c.name.as_str()),
+                );
+                if !passed.is_empty() {
+                    w.env.push((CARGO_ONLY_PASSED_ENV.into(), passed.join(" ")));
+                }
+            }
+            if feeds_scripts {
+                w.env.push((CARGO_ONLY_EXTRAS_ENV.into(), "1".into()));
+            }
             covered = w;
             &covered
         } else {
             &who
+        };
+        let with_scripts;
+        let run_suite_def = if feeds_scripts {
+            let mut s2 = suite.clone();
+            s2.command = with_cargo_only(&suite.command);
+            with_scripts = s2;
+            &with_scripts
+        } else {
+            &suite
         };
         let ran = match ran_beside {
             Some(r) => r,
@@ -4707,7 +4803,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 &c.project.path,
                 &lock,
                 &c.def,
-                &suite,
+                run_suite_def,
                 &c.wt,
                 &tree,
                 &mut on_wait,
@@ -4744,6 +4840,10 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 }
                 notes.extend(n);
                 if let Some(r) = results {
+                    if runs_changed_exit_scripts(&suite) {
+                        let n = from_cargo_count(r.cases.iter().map(|c| c.name.as_str()));
+                        notes.extend(from_cargo_note(&name, n));
+                    }
                     head_results.push((sel.suite.clone(), r));
                 }
                 outcomes.push((name, outcome));
@@ -8346,5 +8446,47 @@ mod debt_units_tests {
         small[0].shards = 2;
         cap_debt_shards(&mut small, 4);
         assert_eq!(small[0].shards, 2, "a smaller suite is not raised");
+    }
+
+    #[test]
+    fn cargo_only_results_are_read_from_names_and_logs() {
+        let names = [
+            "cargo-only/s477",
+            "a::b",
+            "cargo-only/s12",
+            "cargo-only/",
+            "cargo-only/x y",
+        ];
+        assert_eq!(cargo_only_passed(names.into_iter()), vec!["s12", "s477"]);
+        let log = "test a::b ... ok\ntest cargo-only/s477 ... ok\ntest cargo-only/s9 ... FAILED\n";
+        assert_eq!(cargo_only_passed_in(log), vec!["s477"]);
+        assert!(cargo_only_passed_in("MASON-CARGO-ONLY s9 FAILED\n").is_empty());
+    }
+
+    #[test]
+    fn scripts_answered_from_cargo_are_counted_and_said() {
+        let names = [
+            "s477 (from cargo-workspace)",
+            "s1",
+            "PASS s2 (from cargo-workspace)",
+        ];
+        assert_eq!(from_cargo_count(names.into_iter()), 2);
+        assert!(from_cargo_note("exit-scripts", 0).is_none());
+        let n = from_cargo_note("exit-scripts", 2).unwrap();
+        assert!(
+            n.contains("2 script(s) answered from the cargo-workspace run"),
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn the_cargo_run_is_followed_by_the_cargo_only_scripts_and_keeps_both_statuses() {
+        let c = with_cargo_only("cargo test -p x -- --report-time mod::");
+        assert!(
+            c.contains("{ cargo test -p x -- --report-time mod::\n}"),
+            "{c}"
+        );
+        assert!(c.contains("bash scripts/cargo-only.sh run"), "{c}");
+        assert!(c.ends_with("exit $mason_co"), "{c}");
     }
 }

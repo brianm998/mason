@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 526 exit test: a running step reads test_timeout_s (and the other mid-step-safe limits)
 # from the live registry, so a registration reload reaches it.
 set -euo pipefail

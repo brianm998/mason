@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s589 exit test: a command that runs under a step host keeps its slots across a daemon
 # restart. With test-suite at 1, a new daemon's broker counts the running host's slot, a
 # second request waits, and is granted only once the host's command has ended.

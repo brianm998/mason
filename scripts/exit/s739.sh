@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s739 exit test: the landing_yield test passes at the base.
 set -uo pipefail
 cd "$(dirname "$0")/../.."

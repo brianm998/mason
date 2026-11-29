@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1152 exit test: write-time rules on every Edit/Write (decision 1141).
 #  1. A scripted develop session writes a test with a timing assertion: the Write is denied, the
 #     agent receives the rule's message, writes a hang guard instead, and that Write is allowed.

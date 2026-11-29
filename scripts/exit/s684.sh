@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s684 exit test: an impact entry `{ suites = [], override = true }` replaces a broader list, so
 # scripts/exit/s1.sh selects nothing while scripts/x.sh still selects the suite.
 set -euo pipefail

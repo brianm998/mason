@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s830 exit test (#873): a narrowed remote check is sharded (exit-scripts sharding is s843's), a check that ended without a result
 # is retried inside MASON, and a skip ends a check that waits.
 #

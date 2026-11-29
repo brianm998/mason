@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s294 exit test: a scratch project with a custom `security-review` agent step (its own prompt
 # file) and a `fix` pack; a task goes through one red round and the fake agent's recorded
 # prompts are checked. Also the definition parser and `definition check` cases.

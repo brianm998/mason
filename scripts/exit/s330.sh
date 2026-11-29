@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s330 exit test: reminders queued while muted do not replay on unmute.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
