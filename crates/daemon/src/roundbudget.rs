@@ -107,6 +107,8 @@ pub fn lines(dir: &Path) -> Vec<String> {
         .map(|(sig, n)| format!("{n} x {sig}"))
         .collect();
     v.push(format!("{} send-backs in all", rounds.len()));
+    // What two develop attempts saved and cost (task 1392).
+    v.extend(crate::attempts::lines(dir));
     v
 }
 

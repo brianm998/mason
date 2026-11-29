@@ -40,6 +40,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod forked;
+
 /// The resources a step holds, shared with its `run_check`, which gives them
 /// back while the tests run.
 pub type StepLease = Arc<std::sync::Mutex<Option<crate::sched::Lease>>>;
@@ -176,6 +178,11 @@ pub struct Ctx {
     /// Set when the agent CLI could not be started: nothing is concluded, and the step is
     /// run again once the project's agent resolves (s1287).
     pub(crate) agent_wait: std::sync::atomic::AtomicBool,
+    /// The second of two develop attempts (task 1392): its leases are held beside the step's
+    /// own, and it reports no live progress.
+    pub(crate) alt: bool,
+    /// Tokens its sessions have reported.
+    pub(crate) spent: AtomicU64,
 }
 
 impl Ctx {
@@ -686,6 +693,8 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         res,
         lease: Arc::new(std::sync::Mutex::new(None)),
         agent_wait: Default::default(),
+        alt: false,
+        spent: Default::default(),
     })
 }
 
@@ -1151,6 +1160,8 @@ fn acquire_needs_as(
     suite: Option<&mason_testing::Suite>,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
     let d = &c.d;
+    // Never in the step's own place: the first attempt holds that.
+    let beside = beside || c.alt;
     // A project whose runs go to GitHub holds runner pool units for them, not this machine's
     // slots (#700). A daemon that restarted counted the units of its run still out: they are
     // this step's, and its lease takes them over.
@@ -2954,8 +2965,15 @@ impl TestChecks {
             // Older runs of this suite that are not this run are cancelled before this one
             // queues, so their units are free for it (#1284).
             {
+                // The second attempt's runs are listed apart (`alt-<suite>`, from their ids),
+                // so neither attempt cancels the other's.
+                let live = if self.slots.beside {
+                    format!("alt-{name}")
+                } else {
+                    name.clone()
+                };
                 let ids =
-                    crate::hostedcheck::cancel_superseded(&self.slots.d, self.task, &name, &rspec);
+                    crate::hostedcheck::cancel_superseded(&self.slots.d, self.task, &live, &rspec);
                 self.calls
                     .cancelled
                     .lock()
@@ -4104,6 +4122,10 @@ struct CheckSlots {
     check: std::sync::Mutex<Option<usize>>,
     /// A fast-track check is going (the testing is skipped, #812): the skip does not end its wait.
     light: std::sync::atomic::AtomicBool,
+    /// The second develop attempt's (task 1392): its leases never take the step's place.
+    beside: bool,
+    /// No agent waits for the check (an attempt's verdict): no session slot is taken back.
+    no_agent: bool,
 }
 
 impl CheckSlots {
@@ -4149,6 +4171,8 @@ impl CheckSlots {
             lease: c.lease.clone(),
             check: Default::default(),
             light: Default::default(),
+            beside: c.alt,
+            no_agent: false,
         }
     }
 
@@ -4209,9 +4233,12 @@ impl CheckSlots {
             format!("#{}", self.task)
         };
         if once {
-            return d
-                .broker
-                .try_acquire_expecting(self.task, &label, rank, needs, expected_ms);
+            return if self.beside {
+                d.broker.try_acquire_beside(self.task, &label, rank, needs)
+            } else {
+                d.broker
+                    .try_acquire_expecting(self.task, &label, rank, needs, expected_ms)
+            };
         }
         let lease = d.broker.acquire_expecting(
             self.task,
@@ -4240,7 +4267,7 @@ impl CheckSlots {
                     },
                 );
             },
-            false,
+            self.beside,
             expected_ms,
         );
         if waited {
@@ -4274,8 +4301,11 @@ impl CheckSlots {
         };
         let held = self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
         if held.is_some() {
-            // Parked on a check: the session is free for others while it waits (#765).
-            self.d.set_parked(self.task, true);
+            // Parked on a check: the session is free for others while it waits (#765). The
+            // task is not parked while its first attempt may still hold a session.
+            if !self.beside {
+                self.d.set_parked(self.task, true);
+            }
             drop(held);
             self.d.admit();
         }
@@ -4379,6 +4409,9 @@ impl CheckSlots {
 
     /// Queue for the agent's slot again, before the agent is told the result.
     fn take_agent_slot_back(&self) {
+        if self.no_agent {
+            return;
+        }
         // No longer parked: from here the task counts as waiting for its session, which
         // keeps a new admission from taking it.
         self.d.set_parked(self.task, false);
@@ -4909,7 +4942,6 @@ fn agent_job(c: &Ctx) {
         Ok(conflicts) => conflicts,
         Err(why) => return c.fail(why),
     };
-    let key = format!("t{}r{}", c.task.0, c.run.0);
     let dir = c.task_dir();
     let plan: Option<Value> = std::fs::read_to_string(dir.join("plan.json"))
         .ok()
@@ -5225,19 +5257,7 @@ fn agent_job(c: &Ctx) {
         prompt
     };
 
-    // `run_check` runs the project's tests: the command of its test step, layered exactly
-    // as the test step itself resolves it (runtime and task overrides included).
-    let tests_cmd = test_commands(&c.d, &c.def, c.project_id, Some(c.task));
-    let reuse_key = tests_cmd
-        .as_ref()
-        .map(|t| crate::cmdreuse::command_key(t.build.as_deref(), &t.test));
-    // Kept in the task's folder per run, so a re-attach after a daemon restart keeps what
-    // was credited before it (s417).
-    let deadline_extra =
-        mason_adapter_api::DeadlineExtra::kept_in(c.task_dir().join(credit_file_name(c.run.0)));
-    // The agent's own `mason run` commands that wait in the queue add to it too (s363),
-    // until this step ends.
-    c.d.broker.credit_waits_to(c.task, deadline_extra.clone());
+    // Ends what the step's sessions and their checks left, whichever way the step ends.
     struct StopCrediting<'a>(&'a Ctx);
     impl Drop for StopCrediting<'_> {
         fn drop(&mut self) {
@@ -5249,25 +5269,121 @@ fn agent_job(c: &Ctx) {
         }
     }
     let _credit = StopCrediting(c);
-    let checks = Box::new(TestChecks {
-        cmd: tests_cmd,
+    let input = SessionInput {
+        kind,
+        prompt: &prompt,
+        escalate_to: escalate_to.as_deref(),
+        review_task,
+        plan: plan.as_ref(),
+        remote_shims,
+        keep_note: &keep_note,
+    };
+    // After a repeated red, two attempts beside each other (task 1392; off by default). Not
+    // for a round about a conflict.
+    if kind == StepKind::Develop
+        && c.state == State::Developing
+        && !review_task
+        && conflicts.is_none()
+        && forked::wanted(c, &dir)
+    {
+        if let Some(alt) = forked::open(c) {
+            return forked::run(c, alt, &input);
+        }
+    }
+    let Some(done) = run_session(c, &input, &dir) else {
+        return;
+    };
+    match done.timeout {
+        Some(note) => c.fail(note),
+        None => finish_agent(c, done.report, &dir),
+    }
+}
+
+/// What one agent session of a step is started with.
+#[derive(Clone, Copy)]
+struct SessionInput<'a> {
+    kind: StepKind,
+    prompt: &'a str,
+    escalate_to: Option<&'a str>,
+    review_task: bool,
+    plan: Option<&'a Value>,
+    remote_shims: bool,
+    /// Puts the one-shot retry note back when no session was launched.
+    keep_note: &'a (dyn Fn() + Sync),
+}
+
+/// How a session ended: its report, and the step's failure when it ran out of time.
+struct Session {
+    report: StepReport,
+    timeout: Option<String>,
+}
+
+/// The name of a session's socket and hosts: one per step run, and one more for a second
+/// attempt.
+fn session_key(c: &Ctx) -> String {
+    let alt = if c.alt { "-alt" } else { "" };
+    format!("t{}r{}{alt}", c.task.0, c.run.0)
+}
+
+/// What a session's `run_check` runs, with its records kept in `dir`.
+fn test_checks(c: &Ctx, dir: &Path, extra: mason_adapter_api::DeadlineExtra) -> TestChecks {
+    let alt = if c.alt { "-alt" } else { "" };
+    TestChecks {
+        // The command of the test step, layered exactly as the test step itself resolves it
+        // (runtime and task overrides included).
+        cmd: test_commands(&c.d, &c.def, c.project_id, Some(c.task)),
         wt: c.wt.clone(),
         timeout: c.live().test_timeout,
         slots: CheckSlots::new(c),
-        extra: deadline_extra.clone(),
-        id_prefix: format!("t{}r{}-check", c.task.0, c.run.0),
-        log_dir: c.task_dir(),
+        extra,
+        id_prefix: format!("t{}r{}-check{alt}", c.task.0, c.run.0),
+        log_dir: dir.to_path_buf(),
         suites: DevSuites::of(&c.def, c.project.base_ref()),
         task: c.task.0,
         run: c.run.0,
-        base_fold: (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref())),
+        base_fold: None,
         project: c.project.id.clone(),
         reds: Default::default(),
-        last_red: std::sync::Mutex::new(load_last_red(&c.task_dir(), c.task.0, c.run.0)),
+        last_red: std::sync::Mutex::new(load_last_red(dir, c.task.0, c.run.0)),
         check_failing: Default::default(),
         replay: Default::default(),
-        calls: Arc::new(Calls::at(&c.task_dir(), c.run.0)),
-    });
+        calls: Arc::new(Calls::at(dir, c.run.0)),
+    }
+}
+
+/// Run one agent session to its end: the contract, the launch (or the session found again),
+/// holds, lost hosts and the retry ladder. `dir` holds its records: the task's folder, or a
+/// second attempt's own. `None` when there is nothing to conclude.
+fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
+    let SessionInput {
+        kind,
+        prompt,
+        escalate_to,
+        review_task,
+        plan,
+        remote_shims,
+        keep_note,
+    } = *input;
+    let plan: Option<Value> = plan.cloned();
+    let dir = dir.to_path_buf();
+    let key = session_key(c);
+    // `run_check` runs the project's tests.
+    let tests_cmd = test_commands(&c.d, &c.def, c.project_id, Some(c.task));
+    let reuse_key = tests_cmd
+        .as_ref()
+        .map(|t| crate::cmdreuse::command_key(t.build.as_deref(), &t.test));
+    // Kept in the task's folder per run, so a re-attach after a daemon restart keeps what
+    // was credited before it (s417).
+    let deadline_extra =
+        mason_adapter_api::DeadlineExtra::kept_in(dir.join(credit_file_name(c.run.0)));
+    // The agent's own `mason run` commands that wait in the queue add to it too (s363),
+    // until this step ends.
+    if !c.alt {
+        c.d.broker.credit_waits_to(c.task, deadline_extra.clone());
+    }
+    let mut checks = test_checks(c, &dir, deadline_extra.clone());
+    checks.base_fold = (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref()));
+    let checks = Box::new(checks);
     let validator = (kind == StepKind::Develop && !review_task).then(|| {
         let (d, task, project) = (c.d.clone(), c.task, c.project.id.clone());
         change_validator(
@@ -5278,9 +5394,7 @@ fn agent_job(c: &Ctx) {
             c.project.self_cfg.as_ref().map(|s| WeakeningCheck {
                 base: c.project.base.clone(),
                 holds: s.holds,
-                note_file: c
-                    .task_dir()
-                    .join(format!("weakening-note-r{}.txt", c.run.0)),
+                note_file: dir.join(format!("weakening-note-r{}.txt", c.run.0)),
             }),
             Some(PlannedChange {
                 plan: {
@@ -5291,9 +5405,7 @@ fn agent_job(c: &Ctx) {
                     }
                     text
                 },
-                note_file: c
-                    .task_dir()
-                    .join(format!("source-free-note-r{}.txt", c.run.0)),
+                note_file: dir.join(format!("source-free-note-r{}.txt", c.run.0)),
             }),
             crate::contentscan::Source::new(&c.d.cfg.config_dir, &c.project.id),
             Box::new(move || crate::introspect::is_analyst_task(&d, task, &project)),
@@ -5413,11 +5525,17 @@ fn agent_job(c: &Ctx) {
         }));
     }
     if let Err(e) = contract.serve(&c.d.cfg.sockets_dir().join(format!("{key}.sock"))) {
-        return c.fail(format!("cannot serve the step contract: {e}"));
+        let why = format!("cannot serve the step contract: {e}");
+        if c.alt {
+            tracing::warn!(task = c.task.0, "second attempt: {why}");
+        } else {
+            c.fail(why);
+        }
+        return None;
     }
 
     let adapter = adapter(c);
-    let mut spec = SessionSpec::new(kind, &prompt, &c.wt);
+    let mut spec = SessionSpec::new(kind, prompt, &c.wt);
     spec.deadline_extra = deadline_extra;
     let agent = c.project.agent();
     // Both providers go through the mapping: the requested tier and level
@@ -5440,13 +5558,13 @@ fn agent_job(c: &Ctx) {
         escalated: std::cell::Cell::new(false),
     };
     spec.model = launched.model.clone();
-    if let Some(m) = escalate_to.filter(|m| spec.model.as_deref() != Some(m.as_str())) {
+    if let Some(m) = escalate_to.filter(|m| spec.model.as_deref() != Some(*m)) {
         *rec.moved_from.borrow_mut() = spec.model.clone().unwrap_or_default();
         rec.escalated.set(true);
-        spec.model = Some(m);
+        spec.model = Some(m.to_string());
     }
     spec.effort = launched.effort.clone();
-    {
+    if !c.alt {
         let (d, run) = (c.d.clone(), c.run.0);
         spec.on_model = Some(Arc::new(move |m| {
             let _ = d.store.set_reported_model(run, m);
@@ -5541,12 +5659,17 @@ fn agent_job(c: &Ctx) {
     }
     spec.run_key = Some(key.clone());
     spec.tools = c.step.tools.clone();
+    // The run's live record and its silence note are the first attempt's.
     spec.idle = Some(mason_adapter_api::IdlePolicy {
         alert_after: c.project.agent_idle_alert,
         stop_after: c.project.agent_idle_stop,
         report: {
             let (d, run, task, step) = (c.d.clone(), c.run.0, c.task.0, c.step.name.clone());
+            let alt = c.alt;
             Arc::new(move |ms| {
+                if alt {
+                    return;
+                }
                 let mut m = d.silent.lock().unwrap_or_else(|e| e.into_inner());
                 match ms {
                     Some(silent_ms) => {
@@ -5569,12 +5692,15 @@ fn agent_job(c: &Ctx) {
     {
         let (d, run) = (c.d.clone(), c.run);
         let seen = seen.clone();
+        let alt = c.alt;
         spec.progress = Some(Arc::new(move |stream, off, bytes| {
             seen.touch();
-            d.progress_observe(run, stream, off, bytes)
+            if !alt {
+                d.progress_observe(run, stream, off, bytes)
+            }
         }));
     }
-    {
+    if !c.alt {
         let (d, run) = (c.d.clone(), c.run);
         let api = c.d.accounts.iter().any(|a| {
             a.name == c.project.account && matches!(a.billing, crate::providers::Billing::Api)
@@ -5598,20 +5724,25 @@ fn agent_job(c: &Ctx) {
         }));
     }
     // The agent's counts, todo list and tool calls reach the live record as they happen.
-    c.d.progress_agent(c.run);
-    {
+    if !c.alt {
+        c.d.progress_agent(c.run);
         let (d, run) = (c.d.clone(), c.run);
         contract.set_on_progress(Arc::new(move |r| d.progress_agent_report(run, r)));
+    }
+    {
         let (d, run) = (c.d.clone(), c.run);
         let seen = seen.clone();
         let task_dir = dir.clone();
+        let alt = c.alt;
         spec.on_agent_event = Some(Arc::new(move |ev| {
             seen.touch();
             if let mason_adapter_api::AgentEvent::Skill { name } = ev {
                 crate::skills::record(&task_dir, run.0, name);
             }
             crate::edits::record(&task_dir, run.0, ev);
-            d.progress_agent_event(run, ev)
+            if !alt {
+                d.progress_agent_event(run, ev)
+            }
         }));
     }
     // Wired before any reattach, so a session found again sees what was already accepted.
@@ -5640,7 +5771,7 @@ fn agent_job(c: &Ctx) {
                 keep_note();
                 c.agent_wait.store(true, Ordering::SeqCst);
                 contract.shutdown();
-                return;
+                return None;
             }
             rec.write(c, "launch", &spec);
             runner.run(spec.clone(), &contract)
@@ -5651,7 +5782,7 @@ fn agent_job(c: &Ctx) {
             keep_note();
             contract.shutdown();
         }
-        return;
+        return None;
     };
     record_usage(c, &spec, &report);
 
@@ -5672,7 +5803,7 @@ fn agent_job(c: &Ctx) {
         rec.tries.set(tries);
         // Held meanwhile: wait for the account before another session starts.
         if get_lease(c).is_err() {
-            return;
+            return None;
         }
         rec.write(c, "retry", &spec);
         let again = runner.run(spec.clone(), &contract);
@@ -5681,7 +5812,7 @@ fn agent_job(c: &Ctx) {
                 keep_note();
                 contract.shutdown();
             }
-            return;
+            return None;
         };
         record_usage(c, &spec, &r);
         report = r;
@@ -5715,9 +5846,15 @@ fn agent_job(c: &Ctx) {
             commits,
         );
         tracing::warn!(task = c.task.0, run = c.run.0, "{note}");
-        return c.fail(note);
+        return Some(Session {
+            report,
+            timeout: Some(note),
+        });
     }
-    finish_agent(c, report, &dir);
+    Some(Session {
+        report,
+        timeout: None,
+    })
 }
 
 /// The time since the step's launch (`launched_ms`, from its recorded start), and whether the
@@ -5816,6 +5953,10 @@ impl LaunchRec<'_> {
 /// Keep what the attempt reported: the provider's limits as the latest for the
 /// account, and the tokens and cost against project, task, step and model.
 pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
+    let t = &report.tokens;
+    let used = [t.input, t.output, t.cache_read, t.cache_create];
+    c.spent
+        .fetch_add(used.iter().flatten().sum(), Ordering::SeqCst);
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(&c.d, &c.project.account, u);
     }
@@ -5907,7 +6048,7 @@ fn settle_all(
 ) -> Option<StepReport> {
     use crate::hostloss as hl;
     let root = c.d.cfg.hosts_dir();
-    let base = format!("t{}r{}", c.task.0, c.run.0);
+    let base = session_key(c);
     let describe = |id: &str| -> (String, u64) {
         if let Some(note) = mason_adapters::hosted::silent_stop(&root.join(id)) {
             return (note, now_ms());
