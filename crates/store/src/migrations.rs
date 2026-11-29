@@ -969,6 +969,22 @@ const STEPS: &[&str] = &[
     // The red jobs of a red full test (s1323), as JSON: what the batch gate checks for open
     // tickets before it narrows past a red. Empty: not recorded. Additive.
     "ALTER TABLE full_tests ADD COLUMN red TEXT NOT NULL DEFAULT '';",
+    // (#1289) the tree at which a task's whole test step last went green, and the tests that
+    // failed in the rounds since (one row per suite; `tests` is one name per line, empty when
+    // the suite was red without names). A later test step runs what changed since that tree
+    // plus those reds. Additive.
+    "CREATE TABLE task_step_greens (
+         task     INTEGER NOT NULL PRIMARY KEY,
+         tree     TEXT NOT NULL,
+         step_run INTEGER NOT NULL,
+         at       INTEGER NOT NULL
+     );
+     CREATE TABLE task_step_reds (
+         task  INTEGER NOT NULL,
+         suite TEXT NOT NULL,
+         tests TEXT NOT NULL,
+         PRIMARY KEY (task, suite)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
