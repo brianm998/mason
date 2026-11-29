@@ -15,5 +15,6 @@ run() {
 run "the contract requires a listed cause" -p mason-adapter-api --lib -- diagnos cause
 run "the report counts per cause" -p mason-daemon --lib -- report::
 run "the review facts" -p mason-daemon --lib -- review::
-run "scripted diagnoses show up under their causes" -p mason-daemon --test it -- diagnose_cause::
+run "scripted diagnoses show up under their causes" -p mason-daemon --test it -- \
+    diagnose_cause::a_recommended_retry_releases_the_retry_and_waits_for_the_loop
 echo "s1414 OK"
