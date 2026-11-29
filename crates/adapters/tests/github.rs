@@ -1121,3 +1121,63 @@ fn a_run_that_cannot_be_cancelled_is_reported_after_the_others_are() {
     assert!(e.detail.starts_with("1 run(s) cancelled; run 1 "), "{e:?}");
     assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
 }
+
+// ---- the named jobs of a run (decision 1329) ----------------------------------------------------
+
+#[test]
+fn named_jobs_are_judged_alone_and_only_on_the_branch_they_ran_on() {
+    use serde_json::json;
+    let jobs = vec!["trd media".to_string()];
+    let runs = |status: &str| {
+        json!({"workflow_runs": [
+            {"id": 5, "name": "ci", "status": status, "conclusion": null, "head_branch": "mason/ci/t-1"},
+            {"id": 9, "name": "ci", "status": "completed", "conclusion": "failure", "head_branch": "develop"}]})
+    };
+    let read = |media: (&str, Option<&str>)| {
+        json!({"jobs": [
+            {"id": 1, "name": "lint", "status": "completed", "conclusion": "failure"},
+            {"id": 2, "name": "trd media", "status": media.0, "conclusion": media.1}]})
+    };
+    let one = |status: &str, media: (&str, Option<&str>)| {
+        let g = judged_gh(
+            json!([
+                {"method": "GET", "url": "/actions/runs?head_sha=sha1", "response": ok(runs(status))},
+                {"method": "GET", "url": "/actions/runs/5/jobs?filter=latest&per_page=100", "response": ok(read(media))},
+            ]),
+            false,
+        );
+        let v = g.gh.job_verdict("sha1", "mason/ci/t-1", &jobs).unwrap();
+        assert!(g.http.unused().is_empty());
+        v
+    };
+    // Another job's red, and the other branch's run, are not this job's.
+    assert_eq!(
+        one("in_progress", ("in_progress", None)),
+        JobVerdict::Pending
+    );
+    assert_eq!(
+        one("in_progress", ("completed", Some("failure"))),
+        JobVerdict::Red(vec!["trd media".into()])
+    );
+    assert_eq!(
+        one("in_progress", ("completed", Some("success"))),
+        JobVerdict::Green
+    );
+    assert_eq!(
+        one("completed", ("completed", Some("skipped"))),
+        JobVerdict::Green
+    );
+}
+
+#[test]
+fn a_run_not_started_has_no_verdict_for_its_jobs() {
+    use serde_json::json;
+    let g = judged_gh(
+        json!([{"method": "GET", "url": "/actions/runs?head_sha=sha1", "response": ok(json!({"workflow_runs": []}))}]),
+        false,
+    );
+    let v =
+        g.gh.job_verdict("sha1", "mason/ci/t-1", &["a".to_string()])
+            .unwrap();
+    assert_eq!(v, JobVerdict::Pending);
+}

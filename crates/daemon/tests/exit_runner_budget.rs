@@ -98,19 +98,19 @@ impl Repo {
     }
 }
 
-fn lines_with(out: &str, prefix: &str) -> Vec<String> {
-    out.lines()
-        .filter(|l| l.starts_with(prefix))
-        .map(String::from)
-        .collect()
-}
-
 /// The output without the `MASON-EXIT-TIME` lines the runner has printed for every script that
 /// ran since #1277. The timing lines are asserted separately, once per script.
 fn verdicts(out: &str) -> String {
     out.lines()
         .filter(|l| !l.starts_with("MASON-EXIT-TIME "))
         .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+fn lines_with(out: &str, prefix: &str) -> Vec<String> {
+    out.lines()
+        .filter(|l| l.starts_with(prefix))
+        .map(String::from)
         .collect()
 }
 
