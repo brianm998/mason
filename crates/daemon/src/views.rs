@@ -1441,6 +1441,11 @@ impl<'a> Ctx<'a> {
             }
         }
         let removes = crate::landing::removals_view(&self.d.cfg.task_dir(id));
+        // What the network allowlist refused (s1413), shown with the task's start.
+        let blocked: String = crate::jobs::blocked_connections(&self.d.cfg.task_dir(id))
+            .iter()
+            .map(|l| format!("\n{l}"))
+            .collect();
         Some(TaskDetailView {
             running_on: self.running_on(id),
             diagnosis_running: (t.state == State::Failed)
@@ -1508,7 +1513,8 @@ impl<'a> Ctx<'a> {
                     "skipped exploring: the project's classifier said it was clear".into()
                 }
                 Some(Route::ExploreAnyway) => "explored, at the owner's request".into(),
-            } + &removes,
+            } + &removes
+                + &blocked,
             started_at: self
                 .runs
                 .of_task(t.id)

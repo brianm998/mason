@@ -3744,6 +3744,9 @@ fn main() {
                             println!("            why: {w}");
                         }
                     }
+                    for l in t["blocked"].as_array().into_iter().flatten() {
+                        println!("  network   {}", l.as_str().unwrap_or(""));
+                    }
                     for l in t["send_backs"].as_array().into_iter().flatten() {
                         println!("  send-backs {}", l.as_str().unwrap_or(""));
                     }

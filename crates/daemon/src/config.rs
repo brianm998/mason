@@ -2566,8 +2566,7 @@ mod tests {
     #[test]
     fn the_network_allowlist_is_off_unless_asked_for_and_needs_sandbox_exec() {
         let base = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n";
-        let of =
-            |extra: &str| parse_project("p", &format!("{base}{extra}\n")).map(|p| p.agent());
+        let of = |extra: &str| parse_project("p", &format!("{base}{extra}\n")).map(|p| p.agent());
         let allow = |extra: &str| of(extra).unwrap().network_allow;
         let list = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let sx = "sandbox=\"sandbox-exec\"\n";

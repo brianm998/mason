@@ -43,10 +43,7 @@ fn normal(host: &str) -> String {
 pub fn parse_entry(entry: &str) -> Result<(String, u16), String> {
     let bad = || format!("{entry:?} is not a host name or `host:port`");
     let (host, port) = match entry.split_once(':') {
-        Some((h, p)) => (
-            h,
-            p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(bad)?,
-        ),
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(bad)?),
         None => (entry, DEFAULT_PORT),
     };
     let host = normal(host);

@@ -121,7 +121,10 @@ fn under_an_allowlist_only_the_proxy_and_the_contract_socket_are_reachable() {
     for k in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
         assert_eq!(values(k), ["http://127.0.0.1:4128"], "{k}");
     }
-    assert_eq!((values("NO_PROXY"), values("no_proxy")), (vec![""], vec![""]));
+    assert_eq!(
+        (values("NO_PROXY"), values("no_proxy")),
+        (vec![""], vec![""])
+    );
     assert_eq!(values("A"), ["b"]);
 }
 
