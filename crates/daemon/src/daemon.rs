@@ -403,7 +403,8 @@ impl Daemon {
             crate::targets::spawn(&d);
             crate::update::spawn_checker(&d);
             d.progress_cleanup();
-            // Before anything is claimed or launched.
+            // Before anything is claimed or launched, so every event of this run is exported.
+            crate::telemetry::spawn(&d);
             crate::agentbin::check_all(&d);
             d.recover();
             d.spawn_progress_ticker();

@@ -312,14 +312,15 @@ echo "$out" | grep -q "Exploring skipped for"
 echo "$out" | grep -q "flag  *[0-9]* task(s), 0 came back"
 echo "$out" | grep -q "Forced landings:"
 echo "$out" | grep -q "release freeze, owner accepted the risk"
-echo "$out" | grep -q "Tokens per landed task: not recorded"
+# The scripted agents report their tokens, so the digest shows them (s1417).
+echo "$out" | grep -q "Tokens per landed task: [0-9][0-9]* (input + output"
 m digest --days 1 --json | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 assert d['landed']>=2, d['landed']
 assert d['exploring']['skipped']>=2 and d['exploring']['came_back']==0
 assert d['median_claim_to_land_ms'] is not None
-assert d['tokens_per_landed'] is None
+assert d['tokens_per_landed'] > 0 and d['tokens_tasks'] >= 2, (d['tokens_per_landed'], d['tokens_tasks'])
 t=d['trace']; assert t['events_replayed']>0 and t['step_attempts_rows']>0
 assert d['triage']['answered_by_triage']==0 and d['triage']['suggested']==1
 "

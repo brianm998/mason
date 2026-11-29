@@ -1660,6 +1660,7 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
         .map(finding_json)
         .collect();
     let per_project = per_project_numbers(rep, &in_p, from, to);
+    let tokens = tokens_per_landed(d, rep, &in_p, from, to);
     json!({
         "from": from, "to": to, "project": project,
         "per_project": per_project,
@@ -1670,8 +1671,9 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
         "interventions_per_landed": per(stats.interventions, stats.landed),
         "time_by_state_ms": merged(&rep.state_ms),
         "wait_by_class": wait_rows(rep, &in_p, stats.active_ms),
-        "tokens_per_landed": Value::Null,
-        "tokens_note": "token counts are not recorded per task, so none is shown",
+        "tokens_per_landed": tokens.per_landed,
+        "tokens_tasks": tokens.tasks,
+        "tokens_note": tokens.note(),
         "exploring": {
             "by_route": by_route,
             "skipped": skipped,
@@ -1692,6 +1694,54 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
             "note": "each number above is a count or sum of these rows and events; nothing is estimated",
         },
     })
+}
+
+/// The tokens of the tasks that landed in the window.
+struct LandedTokens {
+    /// Input plus output of every recorded attempt of those tasks, over the number landed.
+    /// `None` when none of them has a recorded count.
+    per_landed: Option<u64>,
+    /// How many of them have a recorded count.
+    tasks: u64,
+}
+
+impl LandedTokens {
+    fn note(&self) -> &'static str {
+        match self.per_landed {
+            Some(_) => "input plus output tokens of every attempt of the landed tasks (cache reads and writes not counted), divided by the tasks landed",
+            None => "no token count is recorded for a task landed in the window",
+        }
+    }
+}
+
+fn tokens_per_landed(
+    d: &Daemon,
+    rep: &Replay,
+    in_p: &dyn Fn(&str) -> bool,
+    from: u64,
+    to: u64,
+) -> LandedTokens {
+    let landed: BTreeSet<u64> = rep
+        .lands
+        .iter()
+        .filter(|(_, (at, p))| *at >= from && *at < to && in_p(p))
+        .map(|(t, _)| *t)
+        .collect();
+    let mut with: BTreeSet<u64> = BTreeSet::new();
+    let mut sum = 0u64;
+    // Every attempt, not only the window's: a task landed now may have started before it.
+    for r in d.store.usage_runs_since(0).unwrap_or_default() {
+        if !landed.contains(&r.task) || (r.input.is_none() && r.output.is_none()) {
+            continue;
+        }
+        with.insert(r.task);
+        sum = sum.saturating_add(r.input.unwrap_or(0) + r.output.unwrap_or(0));
+    }
+    let n = landed.len() as u64;
+    LandedTokens {
+        per_landed: (!with.is_empty()).then(|| (sum + n / 2) / n),
+        tasks: with.len() as u64,
+    }
 }
 
 /// The numbers the reviews counted by hand, per project (s255): the claim-to-land median and

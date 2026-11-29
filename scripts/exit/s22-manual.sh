@@ -9,7 +9,7 @@
 #   1. "Findings" lists the retry loop with its metric (retry_loop_rate) and the verdict "open".
 #   2. "Recurring jobs" lists introspect and the review rows with when they last ran.
 #   3. "Digest" shows landed, interventions, exploring skips by route (with how many came
-#      back), forced landings with reasons, and "Tokens per landed task: not recorded".
+#      back), forced landings with reasons, and the "Tokens per landed task" line.
 #   4. "Triage" says it is off.
 #   5. Both monitors show the same numbers.
 # Press Return to stop.

@@ -5460,6 +5460,17 @@ fn agent_job(c: &Ctx) {
     if remote_shims {
         crate::agentshim::apply(&mut spec.env, &c.d.cfg.data_dir);
     }
+    // Only when the owner set a collector: the session exports its own spans and token counts
+    // into this task's trace (s1417).
+    if agent.provider == Provider::Claude {
+        let who = crate::telemetry::Session {
+            task: c.task,
+            run: c.run,
+            project: &c.project.id,
+            step: &c.step.name,
+        };
+        crate::telemetry::agent_env(&c.d, &mut spec.env, &who);
+    }
     // Whoever the agent runs `mason run` for: it ranks the request as this
     // task's pipeline work. Set last so a project's agent_env cannot name
     // another task.

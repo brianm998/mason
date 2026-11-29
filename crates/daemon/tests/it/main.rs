@@ -121,6 +121,7 @@ mod targets;
 mod task_priority;
 mod taskcache;
 mod taskedit;
+mod telemetry;
 mod testing;
 mod tracker;
 mod triage;
