@@ -409,7 +409,8 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
         }
         E::ExplorationRequested { task, to_step, .. } => {
             let from = get(w, *task)?.state;
-            if from != S::Developing {
+            // From exploring: the plan critic sends a plan back before develop starts.
+            if !matches!(from, S::Exploring | S::Developing) {
                 return Err(illegal(from, k));
             }
             w.leave(*task, StepOutcome::ExplorationRequested);
