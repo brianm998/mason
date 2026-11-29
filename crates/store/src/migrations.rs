@@ -985,6 +985,18 @@ const STEPS: &[&str] = &[
          tests TEXT NOT NULL,
          PRIMARY KEY (task, suite)
      );",
+    // (s1418) the crash-service issues that got a task: which task, and the regression it was
+    // for (empty: filed while new), so an issue gets one task and each later regression one
+    // more. Additive.
+    "CREATE TABLE crash_intake (
+         project  TEXT NOT NULL,
+         source   TEXT NOT NULL,
+         issue_id TEXT NOT NULL,
+         task     INTEGER NOT NULL,
+         marker   TEXT NOT NULL,
+         filed_at INTEGER NOT NULL,
+         PRIMARY KEY (project, source, issue_id)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

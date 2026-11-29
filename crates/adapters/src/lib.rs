@@ -16,4 +16,5 @@ pub mod plain;
 pub mod runner;
 pub mod runref;
 pub mod sandbox;
+pub mod sentry;
 pub mod skills;

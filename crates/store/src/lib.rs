@@ -355,6 +355,31 @@ pub struct HoldRow {
     pub approved_at: Option<u64>,
 }
 
+/// A crash-service issue that got a task (s1418).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrashIntakeRow {
+    pub project: String,
+    /// The service, such as `sentry`.
+    pub source: String,
+    pub issue_id: String,
+    /// The task last filed for the issue.
+    pub task: u64,
+    /// The regression it was filed for; `None` if the issue was new.
+    pub marker: Option<String>,
+    pub filed_at: u64,
+}
+
+fn crash_intake_row(r: &rusqlite::Row) -> rusqlite::Result<CrashIntakeRow> {
+    Ok(CrashIntakeRow {
+        project: r.get(0)?,
+        source: r.get(1)?,
+        issue_id: r.get(2)?,
+        task: r.get::<_, i64>(3)? as u64,
+        marker: Some(r.get::<_, String>(4)?).filter(|m| !m.is_empty()),
+        filed_at: r.get::<_, i64>(5)? as u64,
+    })
+}
+
 /// A proposal: a task plus what the agent saw and where it was routed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProposalRow {
@@ -4890,6 +4915,61 @@ impl Store {
                 params![p, s, now_ms as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// The task a crash-service issue last got, if it ever got one.
+    pub fn crash_intake(
+        &self,
+        project: &str,
+        source: &str,
+        issue_id: &str,
+    ) -> Result<Option<CrashIntakeRow>, StoreError> {
+        let (p, s, i) = (
+            project.to_string(),
+            source.to_string(),
+            issue_id.to_string(),
+        );
+        self.read(move |c| {
+            c.query_row(
+                "SELECT project, source, issue_id, task, marker, filed_at FROM crash_intake
+                 WHERE project = ?1 AND source = ?2 AND issue_id = ?3",
+                params![p, s, i],
+                crash_intake_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn put_crash_intake(&self, row: &CrashIntakeRow) -> Result<(), StoreError> {
+        let r = row.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO crash_intake(project, source, issue_id, task, marker, filed_at)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    r.project,
+                    r.source,
+                    r.issue_id,
+                    r.task as i64,
+                    r.marker.unwrap_or_default(),
+                    r.filed_at as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Every issue of a project that got a task, oldest filing first.
+    pub fn crash_intake_in(&self, project: &str) -> Result<Vec<CrashIntakeRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT project, source, issue_id, task, marker, filed_at FROM crash_intake
+                 WHERE project = ?1 ORDER BY filed_at, task",
+            )?;
+            let rows = st.query_map(params![p], crash_intake_row)?;
+            rows.collect()
         })
     }
 
