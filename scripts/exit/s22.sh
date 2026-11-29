@@ -284,12 +284,12 @@ m health --json | grep -q '"rule": "review"'
 echo "   one review finding became a proposal; the one without evidence and the one with an unknown metric filed nothing"
 
 echo "== 4. triage never answers: it records what it would do, for review"
-[ -z "$(m triage list | grep 'would')" ]    # off by default: nothing recorded yet
+[ -z "$(m triage list | grep '^#')" ]    # off by default: nothing recorded yet
 m resume >/dev/null
 m task add "choose the token lifetime" --project askshop --explored --body "x" >/dev/null
 asked=$(m task list | sed -n 's/^#\([0-9]*\) .*choose the token lifetime.*/\1/p')
 wait_state "$asked" needs_attention 60
-wait_for 30 "the triage sample" sh -c "$bin/mason --data-dir $root/d --config-dir $root/c triage list | grep -q 'would answer'"
+wait_for 30 "the triage sample" sh -c "$bin/mason --data-dir $root/d --config-dir $root/c triage list | grep -q 'triage answer'"
 m pause --mode claims --for 2h >/dev/null
 m triage list | sed 's/^/   /'
 m triage list | grep -q 'queued'
