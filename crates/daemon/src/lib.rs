@@ -156,5 +156,6 @@ pub mod watch;
 pub mod watchdog;
 pub mod worktrees;
 pub mod ws;
+pub mod xcodecache;
 
 pub use daemon::Daemon;
