@@ -5,6 +5,7 @@
 //! the long-red rule needs no waiting.
 
 use crate::support;
+use crate::support::lw;
 use mason_adapter_api::http::Recorded;
 use mason_adapters::github::{ActionsJob, ActionsRun, GitHub, TokenRef};
 use mason_core::ci_watch::Rules;
@@ -26,6 +27,12 @@ struct Base {
 }
 
 impl Base {
+    /// A run of the `CI` workflow's gate at a real commit.
+    fn gate_at(&self, id: u64, sha: &str, conclusion: &str) {
+        self.run(id, "CI", conclusion, &[("pr-gate", conclusion)]);
+        self.runs.lock().unwrap()[0].sha = sha.to_string();
+    }
+
     fn run(&self, id: u64, workflow: &str, conclusion: &str, jobs: &[(&str, &str)]) {
         self.runs.lock().unwrap().insert(
             0,
@@ -87,6 +94,9 @@ fn rules() -> Rules {
         freeze_on_gate: true,
         auto_approve: false,
         auto_approve_max: 5,
+        auto_revert: false,
+        dry_run: true,
+        max_reverts_per_day: 1,
     }
 }
 
@@ -541,4 +551,203 @@ fn saved_state_keyed_by_a_commit_message_is_dropped_and_rebuilt_under_the_workfl
     let dropped = migrate_keys(&mut saved, &[run(7, "CI"), run(5, "CI")]);
     assert_eq!(dropped.len(), 2);
     assert_eq!(saved.state.workflows.keys().collect::<Vec<_>>(), vec!["CI"]);
+}
+
+// ---- the batch that turned the base red (decision 1401) ------------------------------------
+
+/// The batch tier does not run `integration`, so a change that breaks it lands.
+const REVERT_LANDING: &str =
+    "window = \"2s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"smoke\"]\n";
+
+struct Broken {
+    w: lw::W,
+    pid: ProjectId,
+    base: Base,
+    tasks: Vec<TaskId>,
+}
+
+fn tip(w: &lw::W) -> String {
+    sh(&w.s.origin, &["rev-parse", "main"]).trim().to_string()
+}
+
+/// The base is seen green, `before` runs, then one batch of two tasks lands, one of which
+/// breaks `integration`.
+fn broken(before: impl FnOnce(&lw::W)) -> Broken {
+    let w = lw::world_ci_job(REVERT_LANDING);
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let base = Base::default();
+    base.gate_at(1, &tip(&w), "success");
+    pass(&w.d, pid, &reverting(true), &base, 10_000).unwrap();
+    before(&w);
+    let tasks = vec![
+        w.task("innocent", &[("x/one.txt", "1")]),
+        w.task("breaks it", &[("x/red.integration", "boom")]),
+    ];
+    wait_for("the batch to land and be cleaned up", 180, || {
+        tasks.iter().all(|t| {
+            w.landed(*t)
+                && !mason_landing::git::branch_exists(&w.s.repo, &format!("mason/scratch/t{}", t.0))
+        }) && w
+            .d
+            .store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .iter()
+            .any(|b| b.phase == "landed" && !b.base_tip.is_empty())
+    });
+    assert_eq!(w.d.store.batches(Some("scratch"), 10).unwrap().len(), 1);
+    Broken {
+        w,
+        pid,
+        base,
+        tasks,
+    }
+}
+
+fn reverting(dry_run: bool) -> Rules {
+    Rules {
+        auto_revert: true,
+        dry_run,
+        ..rules()
+    }
+}
+
+impl Broken {
+    /// The base's CI goes red at the tip; one pass, and the check it starts runs to its end.
+    fn red(&self, r: &Rules) {
+        self.base.gate_at(2, &tip(&self.w), "failure");
+        pass(&self.w.d, self.pid, r, &self.base, 20_000).unwrap();
+        wait_for("the revert check", 180, || {
+            !self.w.d.landing().reverting(self.pid)
+        });
+    }
+
+    fn untouched(&self, tip_before: &str) {
+        assert_eq!(tip(&self.w), tip_before);
+        assert!(self.tasks.iter().all(|t| self.w.landed(*t)));
+    }
+}
+
+#[test]
+fn a_dry_run_logs_the_revert_it_would_make_and_changes_nothing() {
+    let b = broken(|_| {});
+    let before = tip(&b.w);
+    b.red(&reverting(true));
+    let rows = b.w.d.store.reverts("scratch").unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let batch = b.w.d.store.batches(Some("scratch"), 10).unwrap()[0].id;
+    assert_eq!(
+        (rows[0].batch, rows[0].action.as_str()),
+        (batch, "dry-run"),
+        "{rows:?}"
+    );
+    assert!(rows[0].revert.is_empty());
+    assert!(
+        rows[0]
+            .detail
+            .contains(&format!("would revert batch #{batch}"))
+            && rows[0].detail.contains("integration"),
+        "{}",
+        rows[0].detail
+    );
+    b.untouched(&before);
+    // Logged once.
+    pass(&b.w.d, b.pid, &reverting(true), &b.base, 30_000).unwrap();
+    assert!(!b.w.d.landing().reverting(b.pid));
+    assert_eq!(b.w.d.store.reverts("scratch").unwrap(), rows);
+}
+
+#[test]
+fn the_batch_that_turned_the_base_red_is_reverted_and_its_tasks_go_back() {
+    let b = broken(|_| {});
+    let batch = b.w.d.store.batches(Some("scratch"), 10).unwrap()[0].clone();
+    let red = tip(&b.w);
+    assert!(b.w.on_main("x/red.integration"));
+    b.red(&reverting(false));
+    let rows = b.w.d.store.reverts("scratch").unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].action, "reverted", "{rows:?}");
+    // The revert is on the base, a fast-forward of the red tip, with the tree from before.
+    assert_eq!(tip(&b.w), rows[0].revert);
+    sh(
+        &b.w.s.origin,
+        &["merge-base", "--is-ancestor", &red, &rows[0].revert],
+    );
+    assert!(!b.w.on_main("x/red.integration") && !b.w.on_main("x/one.txt"));
+    assert_eq!(
+        sh(&b.w.s.origin, &["rev-parse", "main^{tree}"]),
+        sh(
+            &b.w.s.origin,
+            &["rev-parse", &format!("{}^{{tree}}", batch.base_tip)]
+        )
+    );
+    // Both tasks left landed, each with the red, and each branch carries its own change again.
+    let events = b.w.d.store.read_since(0, 100_000).unwrap();
+    for t in &b.tasks {
+        assert!(
+            events.iter().any(|e| matches!(&e.event.kind,
+                EventKind::Reopened { task, reason, .. }
+                    if task == t && reason.contains("CI/pr-gate") && reason.contains("integration"))),
+            "#{} was not reopened",
+            t.0
+        );
+        assert!(!b.w.landed(*t));
+        // The history stays when the developing step has taken the feedback up.
+        let fb = std::fs::read_to_string(b.w.d.task_dir(*t).join("feedback-history.txt")).unwrap();
+        assert!(
+            fb.contains("reverted") && fb.contains(&rows[0].revert),
+            "{fb}"
+        );
+    }
+    let has = |t: TaskId, file: &str| {
+        mason_landing::git::ok(
+            &b.w.s.repo,
+            &["cat-file", "-e", &format!("mason/scratch/t{}:{file}", t.0)],
+        )
+    };
+    assert!(has(b.tasks[0], "x/one.txt") && !has(b.tasks[0], "x/red.integration"));
+    assert!(has(b.tasks[1], "x/red.integration") && !has(b.tasks[1], "x/one.txt"));
+    // The freeze is lifted and the next look, with the base still red, does not set it again.
+    assert!(freezes(&b.w.d).is_empty());
+    pass(&b.w.d, b.pid, &reverting(false), &b.base, 30_000).unwrap();
+    assert!(freezes(&b.w.d).is_empty());
+    assert!(!b.w.d.landing().reverting(b.pid));
+}
+
+#[test]
+fn a_base_that_was_red_before_the_batch_leaves_it_alone() {
+    // A commit from outside the pipeline broke the suite before the batch landed.
+    let b = broken(|w| {
+        w.s.push_files(&[("y/red.integration", "boom")], "pushed by hand");
+    });
+    let before = tip(&b.w);
+    b.red(&reverting(false));
+    let batch = b.w.d.store.batches(Some("scratch"), 10).unwrap()[0].id;
+    let data = b.w.d.cfg.task_dir(0);
+    let logs = data
+        .parent()
+        .unwrap()
+        .join("batches")
+        .join(batch.to_string());
+    assert!(
+        std::fs::read_dir(&logs)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("-parent")),
+        "the parent was run"
+    );
+    assert!(b.w.d.store.reverts("scratch").unwrap().is_empty());
+    b.untouched(&before);
+}
+
+#[test]
+fn a_change_the_owner_was_asked_about_is_not_reverted() {
+    let b = broken(|_| {});
+    let t = b.tasks[1].0;
+    b.w.d.store.put_hold(t, "hash", "a trust file", 1).unwrap();
+    b.w.d.store.approve_hold(t, "owner", 2).unwrap();
+    let before = tip(&b.w);
+    b.red(&reverting(false));
+    assert!(b.w.d.store.reverts("scratch").unwrap().is_empty());
+    b.untouched(&before);
 }

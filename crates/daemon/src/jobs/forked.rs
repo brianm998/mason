@@ -292,8 +292,5 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput) {
             );
         }
     }
-    match kept.session.timeout {
-        Some(note) => c.fail(note),
-        None => finish_agent(c, kept.session.report, &dir),
-    }
+    conclude_session(c, input.kind, kept.session, &dir);
 }

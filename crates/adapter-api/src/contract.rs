@@ -39,6 +39,9 @@ pub enum StepKind {
     /// step of the graph. It ends with `submit_triage`; the daemon's guard decides what an
     /// answer may be.
     Triage,
+    /// A read-only session that scores a plan against the develop budget before develop starts
+    /// (task 1382). Not a step of the graph. It ends with `submit_critique`.
+    Critique,
 }
 
 /// The operational actions a health session may take, each one the owner can already take.
@@ -50,7 +53,8 @@ pub const HEALTH_ACTIONS: [&str; 5] = [
     "restart_round",
 ];
 
-pub const ALL_TOOLS: [&str; 13] = [
+pub const ALL_TOOLS: [&str; 14] = [
+    "submit_critique",
     "submit_triage",
     "submit_validation",
     "submit_health",
@@ -77,6 +81,7 @@ impl StepKind {
             StepKind::Chat => "chat",
             StepKind::Health => "health",
             StepKind::Triage => "triage",
+            StepKind::Critique => "critique",
         }
     }
 
@@ -90,6 +95,7 @@ impl StepKind {
             StepKind::Chat,
             StepKind::Health,
             StepKind::Triage,
+            StepKind::Critique,
         ]
         .into_iter()
         .find(|k| k.name() == s)
@@ -120,6 +126,7 @@ impl StepKind {
             StepKind::Chat => &[],
             StepKind::Health => &["submit_health", "report_progress"],
             StepKind::Triage => &["submit_triage", "report_progress"],
+            StepKind::Critique => &["submit_critique", "report_progress"],
         }
     }
 
@@ -134,6 +141,7 @@ impl StepKind {
             StepKind::Chat => &[],
             StepKind::Health => &["submit_health"],
             StepKind::Triage => &["submit_triage"],
+            StepKind::Critique => &["submit_critique"],
         }
     }
 
@@ -190,6 +198,9 @@ pub fn preamble(step: StepKind) -> String {
 /// The most `tried` entries one call may carry, and the most characters in each of their texts.
 pub const TRIED_MAX: usize = 10;
 pub const TRIED_TEXT_MAX: usize = 300;
+
+/// The most parts a critique may split a plan into.
+pub const CRITIQUE_PARTS_MAX: usize = 8;
 
 /// The most acceptance criteria a plan may have.
 pub const CRITERIA_MAX: usize = 8;
@@ -392,6 +403,23 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "required": ["index", "verdict", "reason"]}}
             }),
             &["verdicts"],
+        ),
+        "submit_critique" => s(
+            "End your check of the plan's size. 'fits': one develop session can carry it out within \
+             the budget. 'split': it is too big; give the parts in the order they must land. \
+             'explore': the plan is incomplete or rests on unknowns; say what exploring must settle. \
+             You may not change files.",
+            json!({
+                "estimated_minutes": {"type": "integer", "minimum": 1, "description": "The developer's working time you expect, in minutes"},
+                "verdict": {"type": "string", "enum": ["fits", "split", "explore"]},
+                "reasons": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "Why; required for explore"},
+                "subtasks": {"type": "array", "maxItems": CRITIQUE_PARTS_MAX, "items": {"type": "object", "properties": {
+                    "title": {"type": "string", "description": "Up to 120 characters"},
+                    "body": {"type": "string", "description": "The whole task text; it must stand alone"}},
+                    "required": ["title", "body"]},
+                    "description": "split: 2 or more parts, in the order they must land"}
+            }),
+            &["estimated_minutes", "verdict"],
         ),
         "submit_review" => s(
             "Submit your review. verdict is 'approve' or 'changes'. Every finding has a severity: only \
@@ -905,6 +933,48 @@ fn strings(a: &Value, key: &str, out: &mut Vec<String>) -> Vec<String> {
     vec![]
 }
 
+fn critique_problems(a: &Value, p: &mut Vec<String>) {
+    if a.get("estimated_minutes")
+        .and_then(Value::as_u64)
+        .is_none_or(|n| n < 1)
+    {
+        p.push("estimated_minutes: required, a whole number from 1".into());
+    }
+    let list = |k: &str| {
+        a.get(k)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    for (i, r) in list("reasons").iter().enumerate() {
+        if r.as_str().is_none_or(|s| s.trim().is_empty()) {
+            p.push(format!("reasons[{i}]: must be a non-empty string"));
+        }
+    }
+    match a.get("verdict").and_then(Value::as_str) {
+        Some("fits") => {}
+        Some("explore") => {
+            if list("reasons").is_empty() {
+                p.push("reasons: explore needs at least one reason".into());
+            }
+        }
+        Some("split") => {
+            let parts = list("subtasks");
+            if !(2..=CRITIQUE_PARTS_MAX).contains(&parts.len()) {
+                p.push(format!(
+                    "subtasks: split needs 2 to {CRITIQUE_PARTS_MAX} of them"
+                ));
+            }
+            for (i, s) in parts.iter().enumerate() {
+                let mut q = vec![];
+                text(s, "title", 120, &mut q);
+                text(s, "body", 20_000, &mut q);
+                p.extend(q.into_iter().map(|m| format!("subtasks[{i}].{m}")));
+            }
+        }
+        _ => p.push("verdict: required, 'fits', 'split' or 'explore'".into()),
+    }
+}
+
 fn health_problems(a: &Value, p: &mut Vec<String>) {
     text(a, "summary", 2000, p);
     let chosen = [
@@ -1205,6 +1275,7 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             }
             _ => p.push("verdicts: required, one entry per finding".into()),
         },
+        "submit_critique" => critique_problems(a, &mut p),
         "submit_review" => {
             text(a, "summary", 4000, &mut p);
             let findings: &[Value] = a
@@ -2236,7 +2307,8 @@ mod tests {
                     StepKind::Validate,
                     StepKind::Chat,
                     StepKind::Health,
-                    StepKind::Triage
+                    StepKind::Triage,
+                    StepKind::Critique
                 ]
                 .iter()
                 .any(|s| s.tools().contains(&t)),
@@ -2279,6 +2351,30 @@ mod tests {
         ));
         assert!(!ok(json!({"verdict": "maybe", "reasoning": "r"})));
         assert!(!ok(json!({"verdict": "escalate"})));
+    }
+
+    #[test]
+    fn a_critique_needs_two_parts_to_split_and_a_reason_to_explore() {
+        let ok = |v: Value| validate("submit_critique", &v).is_ok();
+        assert!(StepKind::Critique.read_only());
+        assert_eq!(StepKind::Critique.terminal_tools(), &["submit_critique"]);
+        assert_eq!(StepKind::from_name("critique"), Some(StepKind::Critique));
+        let part = json!({"title": "t", "body": "b"});
+        let split =
+            |parts: Value| json!({"estimated_minutes": 300, "verdict": "split", "subtasks": parts});
+        assert!(ok(json!({"estimated_minutes": 30, "verdict": "fits"})));
+        assert!(ok(split(json!([part, part]))));
+        assert!(!ok(split(json!([part]))));
+        assert!(!ok(split(json!([part, {"title": "t", "body": " "}]))));
+        assert!(!ok(json!({"estimated_minutes": 30, "verdict": "explore"})));
+        assert!(!ok(
+            json!({"estimated_minutes": 30, "verdict": "explore", "reasons": []})
+        ));
+        assert!(ok(
+            json!({"estimated_minutes": 30, "verdict": "explore", "reasons": ["r"]})
+        ));
+        assert!(!ok(json!({"verdict": "fits"})));
+        assert!(!ok(json!({"estimated_minutes": 30, "verdict": "maybe"})));
     }
 
     #[test]
