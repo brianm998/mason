@@ -191,6 +191,14 @@ pub enum EventKind {
         released: Vec<TaskId>,
         added: Vec<TaskId>,
     },
+    /// The base went red because of a landed change, and the daemon reverted it (decision 1401):
+    /// the task goes from landed back to the developing step named `to_step` (empty: the first
+    /// one), with `reason` naming the red.
+    Reopened {
+        task: TaskId,
+        reason: String,
+        to_step: String,
+    },
     /// The owner put a cancelled task (whose branch was kept) back in the queue.
     Revived {
         task: TaskId,

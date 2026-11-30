@@ -405,6 +405,14 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0).s(from).s(to).s(changed);
             "repinned"
         }
+        Reopened {
+            task,
+            reason,
+            to_step,
+        } => {
+            w.n(task.0).s(reason).s(to_step);
+            "reopened"
+        }
         Revived { task } => {
             w.n(task.0);
             "revived"
@@ -567,6 +575,11 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             changed: r.s()?,
         },
         "revived" => Revived { task: t(&mut r)? },
+        "reopened" => Reopened {
+            task: t(&mut r)?,
+            reason: r.s()?,
+            to_step: r.s()?,
+        },
         "tracker_edited" => TrackerEdited {
             task: t(&mut r)?,
             title: r.s()?,
@@ -751,6 +764,11 @@ mod tests {
                 changed: "steps: x\nsuites: y".into(),
             },
             Revived { task: t },
+            Reopened {
+                task: t,
+                reason: "red\ton the base\n".into(),
+                to_step: "develop".into(),
+            },
             TrackerEdited {
                 task: t,
                 title: nasty.into(),
@@ -767,7 +785,7 @@ mod tests {
         let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 31, "one sample per EventKind variant");
+        assert_eq!(kinds.len(), 32, "one sample per EventKind variant");
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");
