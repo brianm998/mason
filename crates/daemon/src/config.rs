@@ -2308,6 +2308,7 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         }
     };
     crate::proposals::parse_cfg(id, &doc)?;
+    crate::critic::parse_cfg(id, &doc)?;
     crate::introspect::parse_cfg(id, &doc)?;
     crate::schedule::parse(id, &doc)?;
     Ok(ProjectCfg {
