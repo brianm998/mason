@@ -3032,6 +3032,7 @@ mod batch_state_tests {
             note: String::new(),
             head: String::new(),
             round: 1,
+            ..Default::default()
         };
         let mut rows = vec![];
         let mut finished = std::collections::HashMap::new();
