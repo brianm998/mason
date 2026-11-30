@@ -744,6 +744,17 @@ struct ActionButtons: View {
             Button("Open anyway") { model.answerSessionPrompt(true) }
             Button("Cancel", role: .cancel) {}
         }
+        .background(
+            Color.clear.alert(RestartAsk.title, isPresented: Binding(
+                get: { model.restartAsk?.task == row.id },
+                set: { if !$0 { model.cancelRestart() } }
+            )) {
+                Button("Restart", role: .destructive) { model.confirmRestart() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(model.restartAsk?.confirmText ?? "")
+            }
+        )
     }
 
     /// Approve and Reject have their own view (ApprovalView) wherever there is one; a
@@ -792,6 +803,7 @@ struct ActionButtons: View {
         case "land_now": return "Land now"
         case "explore_anyway": return "Explore anyway"
         case "open_session": return "Open session"
+        case "retry" where RestartAsk.needed(state: row.state): return "Restart…"
         default: return a.prefix(1).uppercased() + a.dropFirst()
         }
     }
@@ -799,7 +811,7 @@ struct ActionButtons: View {
     func run(_ a: String) {
         switch a {
         case "cancel": model.cancel(row.id)
-        case "retry": model.retry(row.id, seen: row.lastRun)
+        case "retry": model.pressRetry(row.id, state: row.state, seen: row.lastRun)
         case "approve": model.approve(row.id, priority: MonitorModel.defaultApprovalPriority)
         case "revive": model.revive(row.id)
         case "reject": model.reject(row.id)

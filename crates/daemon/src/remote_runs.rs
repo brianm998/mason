@@ -224,6 +224,23 @@ pub fn pool_waiting(scope: &Path, task: u64) -> bool {
         .any(|e| e.scope == scope && e.task == task && e.waiting)
 }
 
+/// The run of `task` under `scope` that is open on a node or GitHub (not a request still waiting
+/// for a runner), as words.
+pub fn running_of(scope: &Path, task: u64) -> Option<String> {
+    let scope = scope.display().to_string();
+    reg()
+        .iter()
+        .find(|e| e.scope == scope && e.task == task && e.finished_ms.is_none() && !e.waiting)
+        .map(|e| {
+            let on = if e.runs_on.is_empty() {
+                "GitHub"
+            } else {
+                e.runs_on.as_str()
+            };
+            format!("an open {} on {on}", e.kind)
+        })
+}
+
 /// One short line for each unfinished run of `task` under `scope`: kind, where it runs, whether it
 /// waits for a runner, and the age of its last successful poll. Evidence for `stuck:long`.
 pub fn open_of(scope: &Path, task: u64, now: u64) -> Vec<String> {

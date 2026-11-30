@@ -109,6 +109,7 @@ pub mod rename;
 pub mod repeatred;
 pub mod report;
 pub mod rerun;
+pub mod restartguard;
 pub mod resume;
 pub mod reuse;
 pub mod revert_blame;

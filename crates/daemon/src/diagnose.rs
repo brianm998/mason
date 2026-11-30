@@ -1033,6 +1033,7 @@ pub fn apply_args(
                 .or_else(|| s("summary"))
                 .as_deref()
                 .unwrap_or(""),
+            !auto,
         ),
         "file_task" => crate::diagcause::file_task(d, task, a),
         "land_now" => crate::diagcause::land_now(d, task, a),

@@ -16,7 +16,9 @@
 //! note: why the last attempt did not fix the red, the root cause with file:line, what to change.
 //!
 //! The note is shown once, as `mason task retry --message` is. For (a) the develop round is
-//! restarted as a fresh session with it; for (b) it is in place before the next develop round.
+//! restarted as a fresh session with it, unless the round is still making progress (decision
+//! 1447), when the note waits for the next round; for (b) it is in place before the next develop
+//! round.
 //!
 //! Budget: one session per distinct failing set per task, counted against
 //! [`crate::diagnose::MAX_PER_TASK`]. A session that gives no note changes nothing. The owner is
@@ -214,7 +216,8 @@ pub fn on_circling(d: &Arc<Daemon>, task: TaskId, run: StepRunId, set: Vec<Strin
 }
 
 /// Stop the develop round that circled and start it again, fresh, with the note. Only if the
-/// round is still the one that circled: a task that moved on, or whose red changed, is left.
+/// round is still the one that circled: a task that moved on, or whose red changed, is left. A
+/// round that is still making progress is refused the restart and gets the note next time.
 fn restart(d: &Arc<Daemon>, task: TaskId, run: StepRunId, set: &[String], f: &Found) {
     let (latest, step) = {
         let Ok(w) = d.world() else { return };
@@ -249,11 +252,16 @@ fn restart(d: &Arc<Daemon>, task: TaskId, run: StepRunId, set: &[String], f: &Fo
             task = task.0,
             "the circling round was restarted from `{step}` with a diagnosis note"
         ),
-        Err((_, e)) => tracing::warn!(
-            task = task.0,
-            "the circling round could not be restarted: {}",
-            e.0["error"]
-        ),
+        Err((_, e)) => {
+            // A round that is still working is not restarted (decision 1447): the note waits
+            // for the next one.
+            deliver(&d.task_dir(task), &note_text(f));
+            tracing::info!(
+                task = task.0,
+                "the circling round was not restarted, and the note waits for the next one: {}",
+                e.0["error"]
+            );
+        }
     }
 }
 
