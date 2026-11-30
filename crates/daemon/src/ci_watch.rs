@@ -880,7 +880,7 @@ fn file_task(
     } else {
         format!(": {}", shorts.join(", "))
     };
-    emit_task(
+    let task = emit_task(
         d,
         pid,
         format!("{key} red on {base}{what}"),
@@ -891,7 +891,43 @@ fn file_task(
             Priority::Normal
         },
         f.proposed,
-    )
+    )?;
+    let mut red = vec![(key, f.at.run, f.at.job)];
+    if !f.also.is_empty() {
+        for j in src.jobs(f.at.run).unwrap_or_default() {
+            if f.also.contains(&j.name) {
+                red.push((format!("{}/{}", f.workflow, j.name), f.at.run, j.id));
+            }
+        }
+    }
+    save_logs(d, pid, task, &red);
+    Ok(task)
+}
+
+/// Save the whole logs of a red's jobs into the new task's folder (task 1466): the prompt of
+/// its steps names them. Best effort: a log that cannot be read stops no filing.
+pub(crate) fn save_logs(
+    d: &Daemon,
+    pid: ProjectId,
+    task: Option<u64>,
+    jobs: &[(String, u64, u64)],
+) {
+    let (Some(task), Some(p)) = (task, d.project(pid)) else {
+        return;
+    };
+    let jobs: Vec<crate::cifiles::RedJob> = jobs
+        .iter()
+        .map(|(label, run, job)| crate::cifiles::RedJob {
+            label: label.clone(),
+            run: *run,
+            job: *job,
+        })
+        .collect();
+    let dir = d.task_dir(TaskId(task));
+    let note = crate::cifiles::save_red(&p, &dir, &jobs);
+    if !note.is_empty() {
+        tracing::debug!(task, "{note}");
+    }
 }
 
 /// What a red job's task quotes: the error lines of the whole log, or, if only the end of the
@@ -954,14 +990,16 @@ fn file_timeout(
          Found by the base-branch CI watch.",
         f.at.url, f.at.sha
     );
-    emit_task(
+    let task = emit_task(
         d,
         pid,
         format!("{key} exceeds its time limit on {base}"),
         body,
         Priority::Normal,
         f.proposed,
-    )
+    )?;
+    save_logs(d, pid, task, &[(key, f.at.run, f.at.job)]);
+    Ok(task)
 }
 
 /// File one owner-trust task for a red job. Shared with the scheduled CI runs.

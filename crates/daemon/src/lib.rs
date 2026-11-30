@@ -22,6 +22,7 @@ pub mod bg;
 pub mod blockers;
 pub mod ci_schedule;
 pub mod ci_watch;
+pub mod cifiles;
 pub mod circling;
 pub mod closer;
 pub mod cmdreuse;

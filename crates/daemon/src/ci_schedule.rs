@@ -6,7 +6,7 @@
 //! The rules are in `mason_core::ci_schedule`; this is the reading, the filing and the keeping.
 //! The followed run is kept in the schedule's row (`schedules.follow`), so a restart loses nothing.
 
-use crate::ci_watch::{emit_task, named_keys};
+use crate::ci_watch::{emit_task, named_keys, save_logs};
 use crate::config::ProjectCfg;
 use crate::daemon::Daemon;
 use crate::schedule::{CiSpec, Spec};
@@ -1171,11 +1171,25 @@ fn classify_and_file(
             priority,
             false,
         ) {
-            Ok(Some(t)) => filed.push(format!(
-                "#{t} ({} {})",
-                if g.kind == Kind::Red { "red" } else { "flaky" },
-                g.group
-            )),
+            Ok(Some(t)) => {
+                // A red's task starts with the failed jobs' whole logs (task 1466).
+                if g.kind == Kind::Red {
+                    let red: Vec<(String, u64, u64)> = g
+                        .legs
+                        .iter()
+                        .filter_map(|l| {
+                            let j = jobs.iter().find(|j| j.name == l.job)?;
+                            Some((format!("{workflow}/{}", l.job), run.id, j.id))
+                        })
+                        .collect();
+                    save_logs(d, pid, Some(t), &red);
+                }
+                filed.push(format!(
+                    "#{t} ({} {})",
+                    if g.kind == Kind::Red { "red" } else { "flaky" },
+                    g.group
+                ))
+            }
             Ok(None) => failed.push(g.group.clone()),
             Err(e) => {
                 tracing::warn!(schedule = name, %e, "could not file a task for a scheduled CI run");
