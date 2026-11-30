@@ -326,6 +326,32 @@ pub fn world_rerun(landing_toml: &str, files: &[(&str, &str)]) -> W {
     W { s, d }
 }
 
+/// `world`, with `integration` saying it covers the base's CI job `pr-gate`.
+pub fn world_ci_job(landing_toml: &str) -> W {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let header = "[suite.integration]\ncommand = \"sh checks.sh integration\"\n";
+    let mut definition = def();
+    assert!(definition.contains(header));
+    definition = definition.replacen(header, &format!("{header}ci_jobs = [\"pr-gate\"]\n"), 1);
+    s.push_files(
+        &[
+            (".mason/mason.toml", &definition),
+            (".mason/landing.toml", landing_toml),
+            ("checks.sh", CHECKS),
+            ("shared.txt", "base\n"),
+        ],
+        "project setup",
+    );
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let d = s.start_with(|c| {
+        c.env_retry = Duration::from_millis(200);
+        c.landing_window_always = true;
+    });
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    W { s, d }
+}
+
 /// What `alpha`'s `rerun` runs in [`world_new_tests`] (#812): one line per test name asked for,
 /// red for a name with `bad` in it.
 const NEWTESTS: &str = r#"#!/bin/sh
