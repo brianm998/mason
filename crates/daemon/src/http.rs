@@ -131,6 +131,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         v["review_findings"] = json!(crate::reviewfindings::lines(&d.task_dir(t.id)));
         v["review_rounds"] = json!(crate::reviewrounds::lines(&d.task_dir(t.id)));
         v["review_cap"] = crate::reviewcap::view(d, t);
+        v["blocked"] = json!(crate::jobs::blocked_connections(&d.task_dir(t.id)));
         v["send_backs"] = json!(crate::roundbudget::lines(&d.task_dir(t.id)));
         v["priority"] = json!(format!("{:?}", t.priority).to_lowercase());
         v["attempts"] = json!(t
@@ -2330,6 +2331,21 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     })
                 })
                 .collect();
+            // What each live batch's suites are doing, as the monitor's header says it.
+            let mut suites: std::collections::HashMap<u64, Vec<String>> = d2
+                .world()
+                .map(|w| {
+                    crate::views::Ctx::new(&d2, &w)
+                        .landing("")
+                        .batches
+                        .iter()
+                        .map(|b| {
+                            let lines = b.suites.iter().map(crate::batch_progress::line);
+                            (b.id, lines.collect())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let batches: Vec<Value> = d2
                 .store
                 .batches(None, 50)
@@ -2340,6 +2356,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
+                        "suites": suites.remove(&b.id).unwrap_or_default(),
                     })
                 })
                 .collect();

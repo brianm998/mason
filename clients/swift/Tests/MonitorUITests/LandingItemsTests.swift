@@ -58,6 +58,27 @@ final class LandingItemsTests: XCTestCase {
         XCTAssertEqual(landNowBatches([h]).map(\.id), [7])
     }
 
+    func testBatchHeaderNamesTheSuitesInFlight() {
+        var gh = Mason_V1_BatchSuiteProgress()
+        gh.name = "cargo-workspace"; gh.place = "GitHub"; gh.activity = "step 4 of 7 (cargo test)"
+        var h = Mason_V1_BatchLine()
+        h.id = 1010; h.running = true; h.phase = "verifying"; h.phaseMs = 19 * 60_000
+        h.stateText = "running suites: cargo-workspace on GitHub, step 4 of 7 (cargo test)"
+        h.phaseWords = "running suites"; h.suites = [gh]
+        h.members = (1...6).map { var m = Mason_V1_BatchMember(); m.task = UInt64($0); return m }
+        XCTAssertEqual(batchHeaderText(LandingBatchGroup(batch: 1010, header: h, members: [])),
+                       "Batch #1010 · 6 tasks · running suites · cargo-workspace on GitHub · step 4 of 7 (cargo test) · 19 min")
+        var node = Mason_V1_BatchSuiteProgress()
+        node.name = "cargo-workspace"; node.place = "marmot"
+        node.done = 1212; node.total = 3635; node.totalExpected = true
+        h.suites = [node]
+        XCTAssertEqual(batchHeaderText(LandingBatchGroup(batch: 1010, header: h, members: [])),
+                       "Batch #1010 · 6 tasks · running suites · cargo-workspace on marmot · 1,212 of ~3,635 tests · 19 min")
+        node.total = 0
+        XCTAssertEqual(batchSuiteCount(node), "1,212 tests")
+        XCTAssertEqual(batchSuiteCount(gh), "")
+    }
+
     private final class Sent { var commands: [Mason_V1_Command] = [] }
 
     // ---- Land now (pure model: nothing rendered) ----
