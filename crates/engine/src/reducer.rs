@@ -58,6 +58,7 @@ fn name(k: &EventKind) -> &'static str {
         BlockerRemoved { .. } => "BlockerRemoved",
         BlockersChanged { .. } => "BlockersChanged",
         Revived { .. } => "Revived",
+        Reopened { .. } => "Reopened",
         TrackerEdited { .. } => "TrackerEdited",
         Tick => "Tick",
     }
@@ -155,6 +156,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | BlockerRemoved { task, .. }
         | BlockersChanged { task, .. }
         | Revived { task }
+        | Reopened { task, .. }
         | TrackerEdited { task, .. } => Some(*task),
     }
 }
@@ -409,7 +411,8 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
         }
         E::ExplorationRequested { task, to_step, .. } => {
             let from = get(w, *task)?.state;
-            if from != S::Developing {
+            // From exploring: the plan critic sends a plan back before develop starts.
+            if !matches!(from, S::Exploring | S::Developing) {
                 return Err(illegal(from, k));
             }
             w.leave(*task, StepOutcome::ExplorationRequested);
@@ -650,6 +653,15 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 }
                 w.tasks.get_mut(task).expect("exists").blockers.insert(*a);
             }
+        }
+        E::Reopened { task, to_step, .. } => {
+            let t = get(w, *task)?;
+            // Only a change that was merged can have been reverted.
+            if t.state != S::Landed || t.landed != Some(LandedOutcome::Merged) {
+                return Err(illegal(t.state, k));
+            }
+            w.tasks.get_mut(task).expect("exists").landed = None;
+            w.enter(*task, S::Developing, to_step, fx);
         }
         E::Revived { task } => {
             let t = get(w, *task)?;

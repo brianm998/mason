@@ -2206,6 +2206,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         | EventKind::BlockerRemoved { task, .. }
         | EventKind::BlockersChanged { task, .. }
         | EventKind::Revived { task }
+        | EventKind::Reopened { task, .. }
         | EventKind::BlockerAdded { task, .. } => task.0,
         _ => 0,
     };
@@ -2213,6 +2214,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         EventKind::TaskFiled { title, .. } => format!("filed: {title}"),
         EventKind::StepFailed { reason, .. } => format!("failed: {reason}"),
         EventKind::SentBack { reason, .. } => format!("sent back: {reason}"),
+        EventKind::Reopened { reason, .. } => format!("reopened: {reason}"),
         EventKind::Repinned {
             from, to, changed, ..
         } => format!("repinned {from} -> {to}: {changed}"),

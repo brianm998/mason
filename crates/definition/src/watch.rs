@@ -19,6 +19,9 @@ pub const WATCH_CI_KEYS: &[&str] = &[
     "freeze_on_gate",
     "auto_approve",
     "auto_approve_max",
+    "auto_revert",
+    "dry_run",
+    "max_reverts_per_day",
 ];
 
 fn strings(item: &Item, path: &str, out: &mut Vec<Problem>) -> Vec<String> {
@@ -64,6 +67,9 @@ pub fn parse(item: &Item, out: &mut Vec<Problem>) -> Option<Rules> {
         freeze_on_gate: true,
         auto_approve: false,
         auto_approve_max: 5,
+        auto_revert: false,
+        dry_run: true,
+        max_reverts_per_day: 1,
     };
     let mut enabled = false;
     let int = |v: &Item, path: &str, out: &mut Vec<Problem>, min: i64| -> Option<u32> {
@@ -120,6 +126,19 @@ pub fn parse(item: &Item, out: &mut Vec<Problem>) -> Option<Rules> {
             "auto_approve_max" => {
                 if let Some(n) = int(v, &path, out, 0) {
                     r.auto_approve_max = n;
+                }
+            }
+            "auto_revert" => match v.as_bool() {
+                Some(b) => r.auto_revert = b,
+                None => out.push(Problem::new(&path, "must be true or false")),
+            },
+            "dry_run" => match v.as_bool() {
+                Some(b) => r.dry_run = b,
+                None => out.push(Problem::new(&path, "must be true or false")),
+            },
+            "max_reverts_per_day" => {
+                if let Some(n) = int(v, &path, out, 0) {
+                    r.max_reverts_per_day = n;
                 }
             }
             other => out.push(unknown_key("watch.ci", other, WATCH_CI_KEYS)),
