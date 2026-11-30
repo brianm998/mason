@@ -992,6 +992,18 @@ const STEPS: &[&str] = &[
      ALTER TABLE schedules ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE schedules ADD COLUMN tail TEXT NOT NULL DEFAULT '';
      ALTER TABLE schedules ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;",
+    // (#1384, decision 1401) the base a batch was promoted onto (empty: not recorded), and
+    // what the daemon did, or would do, about a batch that turned the base red. Additive.
+    "ALTER TABLE batches ADD COLUMN base_tip TEXT NOT NULL DEFAULT '';
+     CREATE TABLE revert_log (
+         batch   INTEGER PRIMARY KEY,
+         project TEXT NOT NULL,
+         at      INTEGER NOT NULL,
+         action  TEXT NOT NULL,
+         red_sha TEXT NOT NULL,
+         revert  TEXT NOT NULL,
+         detail  TEXT NOT NULL
+     );",
     // The wall time of each post-landing re-run of a suite's known-red tests (task 1380,
     // decision 1398), with the test-wait floor it ran under: what `mason report` shows.
     // Additive.
