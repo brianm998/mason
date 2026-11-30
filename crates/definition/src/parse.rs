@@ -44,6 +44,7 @@ pub const STEP_KEYS: &[&str] = &[
     "join",
     "policy",
     "gates",
+    "repeat_new",
     "extends",
     "pty",
 ];
@@ -269,6 +270,11 @@ fn parse_step(
             "when" => step.when = string(v, &path, out),
             "policy" => step.policy = string(v, &path, out),
             "gates" => step.gates = strings(v, &path, out).unwrap_or_default(),
+            "repeat_new" => match v.as_str() {
+                Some("report") => step.repeat_new = Some(RepeatMode::Report),
+                Some("enforce") => step.repeat_new = Some(RepeatMode::Enforce),
+                _ => out.push(Problem::new(&path, "must be \"report\" or \"enforce\"")),
+            },
             "join" => {
                 if let Some(s) = string(v, &path, out) {
                     match s.as_str() {
