@@ -7,6 +7,7 @@
 use crate::glob;
 use crate::results::{Results, Status};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 // ---- negative control ------------------------------------------------------
 
@@ -33,6 +34,110 @@ pub fn negative_control(new: &[String], at_base: &Results) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+// ---- repeating new tests ---------------------------------------------------
+
+/// A change that adds more new tests than this is a bulk change: none of them is repeated.
+pub const REPEAT_MAX_TESTS: usize = 200;
+
+/// How long the repetitions of one test step may run in all.
+pub const REPEAT_CEILING: Duration = Duration::from_secs(600);
+
+/// How many times a new test that took `ms` in the suite's own run is run again: the longer it
+/// takes, the fewer times. `None` for a test slower than five minutes, and for one whose time
+/// is not known, since nothing bounds what repeating it would cost.
+pub fn repeat_count(ms: Option<u64>) -> Option<u32> {
+    match ms? {
+        0..=5_000 => Some(10),
+        5_001..=10_000 => Some(5),
+        10_001..=30_000 => Some(3),
+        30_001..=300_000 => Some(2),
+        _ => None,
+    }
+}
+
+/// Which new tests are repeated, and how many times.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepeatPlan<K> {
+    /// `(test, repetitions)`.
+    pub runs: Vec<(K, u32)>,
+    /// Tests with no repetitions: too slow, or with no recorded duration.
+    pub excluded: Vec<K>,
+    /// More than [`REPEAT_MAX_TESTS`] new tests: nothing is repeated.
+    pub bulk: bool,
+}
+
+/// Plan the repetitions of `new`, each with the duration the suite's run recorded for it.
+pub fn plan_repeats<K: Clone>(new: &[(K, Option<u64>)]) -> RepeatPlan<K> {
+    let mut plan = RepeatPlan {
+        runs: vec![],
+        excluded: vec![],
+        bulk: new.len() > REPEAT_MAX_TESTS,
+    };
+    if plan.bulk {
+        return plan;
+    }
+    for (test, ms) in new {
+        match repeat_count(*ms) {
+            Some(n) => plan.runs.push((test.clone(), n)),
+            None => plan.excluded.push(test.clone()),
+        }
+    }
+    plan
+}
+
+/// What the repetitions of one suite's new tests say so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Repeated {
+    /// Tests that failed a repetition, with the first one (counted from 1) they failed.
+    pub flaky: Vec<(String, u32)>,
+    /// Tests that failed none but did not run every repetition owed them: no evidence either way.
+    pub unfinished: Vec<String>,
+}
+
+/// The tests still owed repetition `rep` (counted from 0): those planned for more than `rep`
+/// that have not failed one yet.
+pub fn owed(runs: &[(String, u32)], reps: &[Results], rep: u32) -> Vec<String> {
+    runs.iter()
+        .filter(|(t, n)| *n > rep && first_failed(reps, t).is_none())
+        .map(|(t, _)| t.clone())
+        .collect()
+}
+
+fn first_failed(reps: &[Results], test: &str) -> Option<u32> {
+    reps.iter()
+        .position(|r| {
+            r.cases
+                .iter()
+                .any(|c| c.name == test && matches!(c.status, Status::Fail(_)))
+        })
+        .map(|i| i as u32 + 1)
+}
+
+/// Judge the repetitions. The suite's own run passed every test in `runs`, so one that fails
+/// any repetition is flaky. A test missing from a repetition's results, or skipped in it, did
+/// not run: that is never a failure and never a pass.
+pub fn repeated(runs: &[(String, u32)], reps: &[Results]) -> Repeated {
+    let mut out = Repeated::default();
+    for (test, n) in runs {
+        if let Some(at) = first_failed(reps, test) {
+            out.flaky.push((test.clone(), at));
+            continue;
+        }
+        let passed = reps
+            .iter()
+            .filter(|r| {
+                r.cases
+                    .iter()
+                    .any(|c| &c.name == test && c.status == Status::Pass)
+            })
+            .count();
+        if passed < *n as usize {
+            out.unfinished.push(test.clone());
+        }
+    }
+    out
 }
 
 // ---- assertion-weakening scan ----------------------------------------------
@@ -317,6 +422,65 @@ mod tests {
         // Missing at base did not run: also not proof.
         assert_eq!(negative_control(&s(&["ghost"]), &at_base), s(&["ghost"]));
         assert!(negative_control(&s(&["new_a"]), &at_base).is_empty());
+    }
+
+    #[test]
+    fn repetitions_follow_the_duration_table() {
+        for (ms, n) in [
+            (0, Some(10)),
+            (5_000, Some(10)),
+            (5_001, Some(5)),
+            (10_000, Some(5)),
+            (10_001, Some(3)),
+            (30_000, Some(3)),
+            (30_001, Some(2)),
+            (300_000, Some(2)),
+            (300_001, None),
+        ] {
+            assert_eq!(repeat_count(Some(ms)), n, "{ms} ms");
+        }
+        assert_eq!(repeat_count(None), None);
+    }
+
+    #[test]
+    fn a_bulk_change_is_not_repeated_and_slow_or_untimed_tests_are_excluded() {
+        let many: Vec<(usize, Option<u64>)> = (0..200).map(|i| (i, Some(1))).collect();
+        let p = plan_repeats(&many);
+        assert!(!p.bulk);
+        assert_eq!(p.runs.len(), 200);
+        let more: Vec<(usize, Option<u64>)> = (0..201).map(|i| (i, Some(1))).collect();
+        let p = plan_repeats(&more);
+        assert!(p.bulk);
+        assert!(p.runs.is_empty() && p.excluded.is_empty());
+        let p = plan_repeats(&[("a", Some(7_000)), ("b", Some(400_000)), ("c", None)]);
+        assert_eq!(p.runs, vec![("a", 5)]);
+        assert_eq!(p.excluded, vec!["b", "c"]);
+    }
+
+    #[test]
+    fn a_failed_repetition_is_flaky_and_an_unfinished_one_is_no_evidence() {
+        let runs = vec![("flaky".to_string(), 3), ("stable".to_string(), 3)];
+        let ok = || Results::new(vec![Case::pass("flaky"), Case::pass("stable")]);
+        let red = Results::new(vec![Case::fail("flaky", "x"), Case::pass("stable")]);
+        assert_eq!(owed(&runs, &[], 0), s(&["flaky", "stable"]));
+        let reps = vec![ok(), ok(), red];
+        let r = repeated(&runs, &reps);
+        assert_eq!(r.flaky, vec![("flaky".to_string(), 3)]);
+        assert!(r.unfinished.is_empty(), "{r:?}");
+        // One failed: it is owed nothing more.
+        assert_eq!(owed(&runs, &reps[2..], 1), s(&["stable"]));
+        assert!(owed(&runs, &[], 3).is_empty());
+        // A stable test run every time it was owed passes.
+        let r = repeated(&runs, &[ok(), ok(), ok()]);
+        assert_eq!(r, Repeated::default());
+        // Stopped after one repetition, or a test the filter did not run or skipped: never red.
+        let r = repeated(&runs, &[ok()]);
+        assert!(r.flaky.is_empty(), "{r:?}");
+        assert_eq!(r.unfinished, s(&["flaky", "stable"]));
+        let partial = Results::new(vec![Case::skip("flaky")]);
+        let r = repeated(&runs, &[partial.clone(), partial.clone(), partial]);
+        assert!(r.flaky.is_empty(), "{r:?}");
+        assert_eq!(r.unfinished, s(&["flaky", "stable"]));
     }
 
     const DIFF: &str = "\

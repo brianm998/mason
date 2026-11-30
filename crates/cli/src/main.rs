@@ -469,6 +469,15 @@ fn ago(ms: u64) -> String {
     }
 }
 
+/// What a row of `triage list` says triage did: the answering session acted (decision 1333),
+/// the suggestion command only says what it would do (decision 0048).
+fn triage_did(action: &str) -> String {
+    match action {
+        "answered" | "escalated" => format!("triage {action}"),
+        _ => format!("would {action}"),
+    }
+}
+
 fn main() {
     // `mason ... | head` closes our stdout: leave quietly, as a command-line tool should,
     // instead of panicking on the failed print.
@@ -2353,13 +2362,13 @@ fn main() {
                     }
                     for t in list {
                         println!(
-                            "#{:<4} task {:<4} {:<9} {:<9} {}\n      triage {}: {}",
+                            "#{:<4} task {:<4} {:<9} {:<9} {}\n      {}: {}",
                             t["id"],
                             t["task"],
                             t["status"].as_str().unwrap_or("?"),
                             t["verdict"].as_str().unwrap_or(""),
                             t["question"].as_str().unwrap_or(""),
-                            t["action"].as_str().unwrap_or("?"),
+                            triage_did(t["action"].as_str().unwrap_or("?")),
                             t["answer"].as_str().unwrap_or("")
                         );
                     }
@@ -5325,5 +5334,19 @@ mod ago_until_tests {
         assert_eq!(after(47 * 3600 + 59 * 60), "in 47h 59m");
         assert_eq!(after(48 * 3600), "in 2d");
         assert_eq!(after(48 * 3600 + 1), "in 3d");
+    }
+}
+
+#[cfg(test)]
+mod triage_did_tests {
+    use super::triage_did;
+
+    #[test]
+    fn a_suggestion_says_would_and_the_session_says_triage() {
+        assert_eq!(triage_did("answer"), "would answer");
+        assert_eq!(triage_did("close"), "would close");
+        assert_eq!(triage_did("escalate"), "would escalate");
+        assert_eq!(triage_did("answered"), "triage answered");
+        assert_eq!(triage_did("escalated"), "triage escalated");
     }
 }

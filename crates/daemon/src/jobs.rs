@@ -896,7 +896,7 @@ pub(crate) fn test_step_budget(
 }
 
 fn step_env_facts(c: &Ctx) -> Vec<(String, String)> {
-    vec![
+    let mut env: Vec<(String, String)> = vec![
         ("MASON_TASK".into(), c.task.0.to_string()),
         (
             "MASON_TASK_CACHE".into(),
@@ -922,7 +922,10 @@ fn step_env_facts(c: &Ctx) -> Vec<(String, String)> {
             "MASON_PROGRESS_FILE".into(),
             progress_file(c).to_string_lossy().into_owned(),
         ),
-    ]
+    ];
+    // Nothing unless the project names an `xcode_cache` (decision 1406).
+    env.extend(crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt));
+    env
 }
 
 pub(crate) fn step_env(c: &Ctx) -> Value {
@@ -1455,6 +1458,7 @@ fn say_resumed(c: &Ctx, text: &str) {
 /// test step keeps it only while the worktree still has the recorded tree. `resumable` is
 /// false for a later pass of a step in the same job, which merges as a fresh run does.
 pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, String> {
+    prepare_xcode_cache(c);
     if resumable {
         if let Some((_, tree)) = read_prepared(c) {
             let now = git::run(&c.wt, &["rev-parse", "HEAD^{tree}"])
@@ -1524,6 +1528,13 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
         crate::worktrees::run_due_setup(c)?;
     }
     Ok(conflicts)
+}
+
+/// Before a step's commands build: the project's Xcode cache is there, and pruned if the disk
+/// is under its floor. Nothing without `xcode_cache`.
+fn prepare_xcode_cache(c: &Ctx) {
+    let env = crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt);
+    crate::xcodecache::prepare(&c.d, &env);
 }
 
 fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
@@ -1691,6 +1702,7 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         run: c.run.0,
         base_fold: None,
         project: c.project.id.clone(),
+        xcode: crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt),
         reds: Default::default(),
         last_red: std::sync::Mutex::new(None),
         check_failing: Default::default(),
@@ -1752,6 +1764,7 @@ pub(crate) fn conflict_note(base: &str, files: &str) -> String {
 }
 
 pub(crate) fn prepare_worktree_only(c: &Ctx) -> Result<(), String> {
+    prepare_xcode_cache(c);
     wait_out_environment(c, "preparing the worktree", || {
         let lock = c.d.repo_lock(c.project_id);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2173,6 +2186,9 @@ struct TestChecks {
     base_fold: Option<(ProjectId, String)>,
     /// The project's name, for the suites' recorded run times.
     project: String,
+    /// What the project's `xcode_cache` adds to a check's environment (decision 1406); empty
+    /// without the setting.
+    xcode: Vec<(String, String)>,
     /// The known-red tests the last checks failed, and the base merges made for them while a
     /// check was queued (s525).
     reds: crate::fixsync::Reds,
@@ -2430,14 +2446,17 @@ impl TestChecks {
                 // tree (the exit-scripts runner) finds them here; a landing check has no task
                 // and gets none. MASON_EXIT_CACHE=1 lets the exit-scripts runner use it: only an
                 // agent's check sets it, so a test step's verdict never counts cached passes.
-                env: vec![
+                env: [
                     ("MASON_HELD".to_string(), held_text(uses)),
                     (
                         "MASON_TASK_CACHE".to_string(),
                         crate::taskcache::own_dir(&self.slots.d, self.task),
                     ),
                     ("MASON_EXIT_CACHE".to_string(), "1".to_string()),
-                ],
+                ]
+                .into_iter()
+                .chain(self.xcode.clone())
+                .collect(),
                 limit,
                 tree: crate::hostedcheck::tree_key(&self.wt),
                 holds: uses.clone(),
@@ -3561,6 +3580,7 @@ impl TestChecks {
             older
         };
         let used_before = self.calls.used_total();
+        crate::xcodecache::prepare(&self.slots.d, &self.xcode);
         let mut out = self.check_one(name, scope);
         if let Some(why) = superseded_now() {
             out = CheckRun::Done {
@@ -3801,7 +3821,10 @@ impl TestChecks {
                 cmd: cmd.to_string(),
                 build: None,
                 cwd: self.wt.clone(),
-                env: vec![("MASON_HELD".to_string(), held_text(uses))],
+                env: [("MASON_HELD".to_string(), held_text(uses))]
+                    .into_iter()
+                    .chain(self.xcode.clone())
+                    .collect(),
                 limit: self.timeout,
                 tree: crate::hostedcheck::tree_key(&self.wt),
                 holds: uses.clone(),
@@ -5311,6 +5334,7 @@ fn agent_job(c: &Ctx) {
         run: c.run.0,
         base_fold: (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref())),
         project: c.project.id.clone(),
+        xcode: crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt),
         reds: Default::default(),
         last_red: std::sync::Mutex::new(load_last_red(&c.task_dir(), c.task.0, c.run.0)),
         check_failing: Default::default(),
