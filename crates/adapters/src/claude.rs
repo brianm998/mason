@@ -2114,6 +2114,7 @@ mod tests {
             StepKind::Chat,
             StepKind::Health,
             StepKind::Triage,
+            StepKind::Critique,
         ] {
             let c = a.build_command(&spec(kind), None).unwrap();
             let at = |flag: &str| c.args.iter().position(|x| x == flag).unwrap();
