@@ -4603,6 +4603,22 @@ fn print_report(r: &serde_json::Value) {
         r["flaky"]["sightings"],
         r["open_debts"].as_array().map_or(0, Vec::len)
     );
+    let phases = r["fail_first"].as_array().cloned().unwrap_or_default();
+    if !phases.is_empty() {
+        println!("fail-first (test step rounds that ran a first phase or ended red):");
+        for p in &phases {
+            println!(
+                "  {}: {} round(s), {} red, {} red in the first phase; mean time to first red {}; slot time saved {} ({} round(s) with no estimate)",
+                p["suite"].as_str().unwrap_or("?"),
+                p["rounds"],
+                p["red_rounds"],
+                p["red_in_first_phase"],
+                ms(&p["mean_first_red_ms"]),
+                ms(&p["saved_ms"]),
+                p["saved_unknown"]
+            );
+        }
+    }
     let slow = r["slowest_tests"].as_array().cloned().unwrap_or_default();
     if !slow.is_empty() {
         println!("slowest tests (median run time of the last runs, without the wait for a test world; share of the suite's tests):");

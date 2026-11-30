@@ -26,6 +26,8 @@ pub struct Rows {
     pub host_losses: Vec<(u64, u64)>,
     /// (suite::test) of each flaky sighting in the window.
     pub flaky: Vec<String>,
+    /// The test steps' suite rounds in the window (s1462).
+    pub rounds: Vec<mason_store::RoundPhase>,
     /// (project, scope) of each open debt.
     pub open_debts: Vec<(String, String)>,
     /// The slowest tests by median time, longest first (s634).
@@ -265,6 +267,7 @@ impl Collector {
             "interventions": {"total": iv.values().sum::<u64>(), "by_kind": iv},
             "host_losses": losses,
             "flaky": {"sightings": rows.flaky.len(), "by_test": flaky},
+            "fail_first": fail_first(rows.rounds.iter().filter(|r| in_p(&r.project))),
             "open_debts": debts,
             "batches": batch_counts(&rows.batches),
             "context": crate::context::by_fill(
@@ -349,6 +352,31 @@ fn batch_counts(batches: &[(String, String)]) -> Value {
     })
 }
 
+/// Per suite (s1462): the rounds recorded, the mean time to a round's first red, and the slot
+/// time not spent because a fail-first phase ended the round. `saved_unknown` counts the
+/// rounds so ended whose rest had no recorded time.
+fn fail_first<'a>(rounds: impl Iterator<Item = &'a mason_store::RoundPhase>) -> Value {
+    let mut by: BTreeMap<&str, Vec<&mason_store::RoundPhase>> = BTreeMap::new();
+    for r in rounds {
+        by.entry(&r.suite).or_default().push(r);
+    }
+    by.into_iter()
+        .map(|(suite, v)| {
+            let reds: Vec<u64> = v.iter().filter_map(|r| r.first_red_ms).collect();
+            let mean = (!reds.is_empty()).then(|| reds.iter().sum::<u64>() / reds.len() as u64);
+            json!({
+                "suite": suite,
+                "rounds": v.len(),
+                "red_rounds": reds.len(),
+                "red_in_first_phase": v.iter().filter(|r| r.red_first).count(),
+                "mean_first_red_ms": mean,
+                "saved_ms": v.iter().filter_map(|r| r.saved_ms).sum::<u64>(),
+                "saved_unknown": v.iter().filter(|r| r.red_first && r.saved_ms.is_none()).count(),
+            })
+        })
+        .collect()
+}
+
 /// The report for the last `days` days, read once.
 pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
     let to = now_ms();
@@ -388,6 +416,13 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
             .into_iter()
             .filter(|(_, _, at)| *at < to)
             .map(|(s, t, _)| format!("{s}::{t}"))
+            .collect(),
+        rounds: d
+            .store
+            .round_phases_since(from)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.at_ms < to)
             .collect(),
         open_debts: d
             .store

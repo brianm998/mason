@@ -264,6 +264,25 @@ pub struct AlertRow {
     pub reminded_at: Option<u64>,
 }
 
+/// One suite round of a test step, for `mason report` (s1462).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoundPhase {
+    pub project: String,
+    pub task: u64,
+    pub suite: String,
+    /// The test step's run id.
+    pub round: u64,
+    /// The fail-first phase's time; `None` when the round had none.
+    pub phase1_ms: Option<u64>,
+    /// The round ended red in that phase.
+    pub red_first: bool,
+    /// The expected time of what was then not run; `None` when not known.
+    pub saved_ms: Option<u64>,
+    /// From the suite's start to its red report; `None` for a round that was not red.
+    pub first_red_ms: Option<u64>,
+    pub at_ms: u64,
+}
+
 /// A debt: something skipped by force and not yet paid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebtRow {
@@ -1552,6 +1571,55 @@ impl Store {
                 params![task as i64, s, t],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Record one suite round of a test step (s1462). A retried round replaces its row.
+    pub fn put_round_phase(&self, r: &RoundPhase) -> Result<(), StoreError> {
+        let r = r.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO round_phases(project, task, suite, round, phase1_ms, \
+                 red_first, saved_ms, first_red_ms, at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    r.project,
+                    r.task as i64,
+                    r.suite,
+                    r.round as i64,
+                    r.phase1_ms.map(|v| v as i64),
+                    r.red_first,
+                    r.saved_ms.map(|v| v as i64),
+                    r.first_red_ms.map(|v| v as i64),
+                    r.at_ms as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The suite rounds recorded since `since_ms`, oldest first.
+    pub fn round_phases_since(&self, since_ms: u64) -> Result<Vec<RoundPhase>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT project, task, suite, round, phase1_ms, red_first, saved_ms, \
+                 first_red_ms, at_ms FROM round_phases WHERE at_ms >= ?1 \
+                 ORDER BY at_ms, task, suite, round",
+            )?;
+            let ms = |v: Option<i64>| v.map(|v| v.max(0) as u64);
+            let rows = st.query_map(params![since_ms as i64], |r| {
+                Ok(RoundPhase {
+                    project: r.get(0)?,
+                    task: r.get::<_, i64>(1)? as u64,
+                    suite: r.get(2)?,
+                    round: r.get::<_, i64>(3)? as u64,
+                    phase1_ms: ms(r.get(4)?),
+                    red_first: r.get(5)?,
+                    saved_ms: ms(r.get(6)?),
+                    first_red_ms: ms(r.get(7)?),
+                    at_ms: r.get::<_, i64>(8)? as u64,
+                })
+            })?;
+            rows.collect()
         })
     }
 
