@@ -218,6 +218,7 @@ pub fn encode(s: &Saved) -> String {
                             "ticket": opt(js.ticket), "checked": opt(js.checked),
                             "freeze": js.freeze,
                             "covered": js.covered, "landed_ms": opt(js.landed_ms),
+                            "green_sha": js.green_sha, "first_red_sha": js.first_red_sha,
                             "at_ms": js.last_red.at_ms,
                             "timeouts": js.timeouts, "timeout_filed": js.timeout_filed,
                             "signatures": js.signatures,
@@ -265,6 +266,8 @@ pub fn decode(text: &str) -> Saved {
                     red: jv["red"].as_bool().unwrap_or(false),
                     known: jv["known"].as_bool().unwrap_or(false),
                     red_since: u(&jv["red_since"]),
+                    green_sha: jv["green_sha"].as_str().unwrap_or_default().to_string(),
+                    first_red_sha: jv["first_red_sha"].as_str().unwrap_or_default().to_string(),
                     pending: jv["pending"]
                         .as_array()
                         .into_iter()
@@ -559,9 +562,12 @@ pub fn pass(
         let task = file_task(d, pid, &p.base, f, src)?;
         rules::filed(&mut saved.state, f, task, now, &f.at.url);
     }
-    // The freeze: held while a gate job is red on the base, whatever else lands.
+    // A red that one landed batch may have caused (decision 1401).
+    crate::revert_blame::consider(d, pid, r, &saved.state);
+    // The freeze: held while a gate job is red on the base, whatever else lands, unless the
+    // batch that broke it was reverted and no run of the revert has been red.
     let frozen = if r.freeze_on_gate {
-        rules::freezing(&saved.state)
+        crate::revert_blame::still_frozen(d, p, &saved.state, rules::freezing(&saved.state))
     } else {
         vec![]
     };
