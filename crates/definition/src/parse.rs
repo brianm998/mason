@@ -597,6 +597,23 @@ mod tests {
     }
 
     #[test]
+    fn watch_ci_auto_revert_is_off_and_dry_run_by_default() {
+        let on = format!("{OK}\n[watch.ci]\nenabled = true\n");
+        let r = parse(&on).unwrap().watch_ci.unwrap();
+        assert_eq!(
+            (r.auto_revert, r.dry_run, r.max_reverts_per_day),
+            (false, true, 1)
+        );
+        let set = format!("{on}auto_revert = true\ndry_run = false\nmax_reverts_per_day = 3\n");
+        let r = parse(&set).unwrap().watch_ci.unwrap();
+        assert_eq!(
+            (r.auto_revert, r.dry_run, r.max_reverts_per_day),
+            (true, false, 3)
+        );
+        assert!(parse(&format!("{on}dry_run = \"no\"\n")).is_err());
+    }
+
+    #[test]
     fn watch_ci_auto_approve_is_off_by_default_and_takes_only_confirmed() {
         let r = parse(&format!("{OK}\n[watch.ci]\nenabled = true\n"))
             .unwrap()
