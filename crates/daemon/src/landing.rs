@@ -23,6 +23,7 @@ pub const TIMED_OUT_TWICE: &str = "timed out twice";
 use crate::daemon::{now_ms, Daemon};
 use crate::jobs::Ctx;
 use crate::newtests::Added;
+use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapter_api::service::{
     BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, GitHostAdapter,
     Observed, PollEvent, Poller, PrState, Review,
@@ -105,6 +106,14 @@ struct State {
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
+    /// Batches checked as the cause of a red base (decision 1401): `None` while the check runs
+    /// and once it is settled; the time to look again after one that proved nothing.
+    /// Keyed by whether it was a dry run, so that switching it off checks the batch again.
+    revert_checks: HashMap<(ProjectId, u64, bool), Option<Instant>>,
+    /// Projects with such a check running: one at a time.
+    reverting: HashSet<ProjectId>,
+    /// Suspect batches whose hold was already said.
+    revert_holds: HashSet<(ProjectId, u64)>,
 }
 
 impl State {
@@ -129,6 +138,41 @@ pub struct Landing {
 }
 
 impl Landing {
+    /// Whether a suspect batch of the project is being checked or reverted now.
+    pub fn reverting(&self, p: ProjectId) -> bool {
+        self.lock().reverting.contains(&p)
+    }
+
+    /// True the first time a suspect batch is reported as held back from a revert.
+    pub(crate) fn note_revert_hold(&self, p: ProjectId, batch: u64) -> bool {
+        self.lock().revert_holds.insert((p, batch))
+    }
+
+    fn claim_revert_check(&self, p: ProjectId, batch: u64, dry_run: bool) -> bool {
+        let mut g = self.lock();
+        if g.reverting.contains(&p) {
+            return false;
+        }
+        match g.revert_checks.get(&(p, batch, dry_run)) {
+            Some(None) => false,
+            Some(Some(again)) if Instant::now() < *again => false,
+            _ => {
+                g.revert_checks.insert((p, batch, dry_run), None);
+                g.reverting.insert(p);
+                true
+            }
+        }
+    }
+
+    fn end_revert_check(&self, p: ProjectId, batch: u64, dry_run: bool, retry: bool) {
+        let mut g = self.lock();
+        g.reverting.remove(&p);
+        if retry {
+            g.revert_checks
+                .insert((p, batch, dry_run), Some(Instant::now() + REVERT_RETRY));
+        }
+    }
+
     /// Something changed (a task flagged, a freeze lifted): look at the queue again.
     pub fn wake(&self) {
         self.lock().gen += 1;
@@ -1802,7 +1846,16 @@ impl Runner {
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
             .join("batches")
             .join(batch_id.to_string());
-        let point = |s: &str| self.point(s);
+        // The base the batch is pushed onto, read just before the push (decision 1401).
+        let onto = Mutex::new(String::new());
+        let point = |s: &str| {
+            if s == "batch_before_promote" {
+                if let Ok(tip) = git::rev_parse(&p.path, &batch.base_ref()) {
+                    *onto.lock().unwrap_or_else(|e| e.into_inner()) = tip;
+                }
+            }
+            self.point(s)
+        };
         crate::contentscan::note_allowed(
             &crate::contentscan::Source::new(&d.cfg.config_dir, &p.id).rules(),
             &p.path,
@@ -2863,6 +2916,10 @@ impl Runner {
                 }
                 Ok(Ok(Finish::Promoted { commit: c, .. })) => {
                     commit = c;
+                    let tip = onto.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if !tip.is_empty() {
+                        let _ = d.store.set_batch_base(batch_id, &tip);
+                    }
                     for t in &active {
                         landed.push(t.id);
                     }
@@ -6072,6 +6129,455 @@ impl Runner {
         d.landing.wake();
         d.poke();
     }
+}
+
+/// How long after a revert check that proved nothing (no network, a run cut off, a base that
+/// moved) the batch is looked at again.
+const REVERT_RETRY: Duration = Duration::from_secs(600);
+
+/// Prove that a suspect batch turned the base red, and revert it or log that it would be
+/// (decision 1401). Runs on a thread of its own: the suites take as long as a batch's.
+pub(crate) fn check_revert(d: &Arc<Daemon>, pid: ProjectId, c: Suspect, facts: Facts) {
+    let (batch, dry_run) = (c.batch, facts.dry_run);
+    if !d.landing.claim_revert_check(pid, batch, dry_run) {
+        return;
+    }
+    let d2 = d.clone();
+    let spawned = std::thread::Builder::new()
+        .name(format!("revert-b{batch}"))
+        .spawn(move || {
+            let _caller = mason_adapter_api::github_budget::as_caller("landing");
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                revert_check(&d2, pid, &c, facts)
+            }));
+            let retry = match r {
+                Ok(Ok(())) => false,
+                Ok(Err(why)) => {
+                    tracing::warn!(batch, "the revert check proved nothing yet: {why}");
+                    true
+                }
+                Err(p) => {
+                    crate::bg::report(&d2, &format!("revert check of batch {batch}"), p.as_ref());
+                    true
+                }
+            };
+            d2.landing.end_revert_check(pid, batch, dry_run, retry);
+            d2.poke();
+        });
+    if spawned.is_err() {
+        d.landing.end_revert_check(pid, batch, dry_run, true);
+    }
+}
+
+/// The suites that say they cover one of the red jobs (`ci_jobs`).
+fn covering_suites(def: &mason_definition::Definition, jobs: &[String]) -> Vec<String> {
+    def.testing
+        .suites
+        .iter()
+        .filter(|s| {
+            jobs.iter().any(|key| {
+                let job = key.split_once('/').map_or(key.as_str(), |x| x.1);
+                s.ci_jobs.iter().any(|pat| crate::protect::glob(pat, job))
+            })
+        })
+        .map(|s| s.name.clone())
+        .collect()
+}
+
+/// Whether a run shows the red of the base: it failed, and where both it and the base's CI
+/// named what failed, they share a name.
+fn same_red(run: &crate::suites::OverRun, signatures: &[String]) -> bool {
+    let failing: Vec<&String> = run.failing.values().flatten().collect();
+    !run.green
+        && (signatures.is_empty()
+            || failing.is_empty()
+            || signatures.iter().any(|s| {
+                let s = mason_core::ci_watch::short(s);
+                failing
+                    .iter()
+                    .any(|f| f.ends_with(s) || s.ends_with(f.as_str()))
+            }))
+}
+
+/// Run `suites` over `commit` in a checkout of its own. An error proves nothing either way.
+#[allow(clippy::too_many_arguments)]
+fn run_for_revert(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    pid: ProjectId,
+    def: &mason_definition::Definition,
+    suites: &[String],
+    commit: &str,
+    batch: u64,
+    what: &str,
+) -> Result<crate::suites::OverRun, String> {
+    let wt = d.cfg.landing_dir().join(format!("{}-revert", p.id));
+    let log_dir = d
+        .cfg
+        .task_dir(0)
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("batches")
+        .join(batch.to_string());
+    let lock = d.repo_lock(pid);
+    {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(&p.path, &wt);
+        git::run(
+            &p.path,
+            &["worktree", "add", "--detach", &wt.to_string_lossy(), commit],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let result = crate::jobs::setup_checkout(def, &wt).and_then(|()| {
+        // The slots of the suites that run here, ranked as a landing: the base is red.
+        let here: Vec<String> = suites
+            .iter()
+            .filter(|n| {
+                !def.testing
+                    .suite(n)
+                    .is_some_and(|s| crate::remote::suite_goes_remote(d, &p.id, None, s))
+            })
+            .cloned()
+            .collect();
+        let needs = suites_needs(def, &here);
+        let lease = if !needs.exclusive && needs.amounts.is_empty() {
+            None
+        } else {
+            if needs.amounts.keys().any(|n| n.starts_with("device:")) {
+                d.targets.declare_all(d);
+            }
+            for name in needs.amounts.keys() {
+                if !name.starts_with("llm:") && !name.starts_with("device:") {
+                    d.broker
+                        .declare(name, def.resources.get(name).copied().unwrap_or(1));
+                }
+            }
+            let rank = mason_scheduler::Rank::new(false, 0, 0, now_ms(), 0, false).landing();
+            let label = format!("revert check of batch #{batch}");
+            let alive = || !d.landing.draining();
+            let lease = d
+                .broker
+                .acquire_beside(TaskId(0), &label, rank, needs.clone(), &alive, &mut |_| {})
+                .map_err(|_| "an update is waiting to take over".to_string())?;
+            Some(lease)
+        };
+        let cover = crate::suites::BatchCover {
+            held: lease.as_ref().map(|_| needs),
+            ..Default::default()
+        };
+        let r = crate::suites::run_over(
+            d,
+            p,
+            def,
+            suites,
+            &wt,
+            commit,
+            &log_dir,
+            &format!("b{batch}-{what}"),
+            None,
+            // `commit` is the tree under test: only a known-red test may excuse a red.
+            false,
+            &crate::suites::Members::default(),
+            false,
+            &cover,
+        );
+        drop(lease);
+        match (&r.network, r.unfinished.keys().next()) {
+            (Some(why), _) => Err(why.clone()),
+            (None, Some(suite)) => Err(format!("{suite} was cut off at its time limit")),
+            (None, None) => Ok(r),
+        }
+    });
+    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    git::remove_worktree(&p.path, &wt);
+    result
+}
+
+fn revert_check(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    c: &Suspect,
+    mut facts: Facts,
+) -> Result<(), String> {
+    let p = d.project(pid).ok_or("no such project")?.clone();
+    let cfg = load_config(d, pid)?;
+    if cfg.mode.uses_pr() {
+        tracing::info!(
+            batch = c.batch,
+            "not reverted: the project lands by pull request"
+        );
+        return Ok(());
+    }
+    let def = d.current_def(pid);
+    let suites = covering_suites(&def, &c.jobs);
+    if suites.is_empty() {
+        tracing::info!(
+            batch = c.batch,
+            "not reverted: no suite lists {} in `ci_jobs`",
+            c.jobs.join(", ")
+        );
+        return Ok(());
+    }
+    let merge = run_for_revert(d, &p, pid, &def, &suites, &c.head, c.batch, "merge")?;
+    facts.merge_red = Some(same_red(&merge, &c.signatures));
+    if facts.merge_red == Some(true) {
+        let parent = run_for_revert(d, &p, pid, &def, &suites, &c.parent, c.batch, "parent")?;
+        facts.parent_green = Some(parent.green);
+    }
+    let red = format!(
+        "{} red on {}; {} red at the merge of batch #{} ({}) and green at its parent {}",
+        c.jobs.join(", "),
+        p.base,
+        merge.failed.iter().cloned().collect::<Vec<_>>().join(", "),
+        c.batch,
+        c.head,
+        c.parent
+    );
+    let row = |action: &str, revert: &str, detail: String| mason_store::RevertRow {
+        batch: c.batch,
+        project: p.id.clone(),
+        at: now_ms(),
+        action: action.to_string(),
+        red_sha: c.red_sha.clone(),
+        revert: revert.to_string(),
+        detail,
+    };
+    match revert_blame::decide(&facts) {
+        Action::DryRun => {
+            let tasks: Vec<String> = c.tasks.iter().map(|t| format!("#{t}")).collect();
+            let detail = format!(
+                "dry run: would revert batch #{} and reopen {}: {red}",
+                c.batch,
+                tasks.join(", ")
+            );
+            tracing::info!(project = %p.id, "{detail}");
+            d.store
+                .put_revert(&row("dry-run", "", detail))
+                .map_err(|e| e.to_string())
+        }
+        Action::Revert => revert_batch(d, pid, &p, &cfg, &def, &suites, c, &facts, &red, &row),
+        Action::Nothing(why) => {
+            tracing::info!(batch = c.batch, "not reverted: {why}");
+            Ok(())
+        }
+        Action::Hold(why) => {
+            tracing::info!(batch = c.batch, "not reverted: {why}");
+            Ok(())
+        }
+        Action::Verify => Err("a run gave no answer".into()),
+    }
+}
+
+/// Put the base back to what it was without the batch, push it as a landing is pushed, and send
+/// the batch's tasks back to developing.
+#[allow(clippy::too_many_arguments)]
+fn revert_batch(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    p: &crate::config::ProjectCfg,
+    cfg: &LandingConfig,
+    def: &mason_definition::Definition,
+    suites: &[String],
+    c: &Suspect,
+    facts: &Facts,
+    red: &str,
+    row: &dyn Fn(&str, &str, String) -> mason_store::RevertRow,
+) -> Result<(), String> {
+    let remote = if cfg.mode.local_only() {
+        None
+    } else {
+        p.remote.as_deref()
+    };
+    let base_ref = remote.map_or_else(|| p.base.clone(), |r| format!("{r}/{}", p.base));
+    let held = |why: String| {
+        tracing::warn!(project = %p.id, batch = c.batch, "not reverted: {why}");
+        d.store
+            .put_revert(&row("held", "", why))
+            .map_err(|e| e.to_string())
+    };
+    let wt = d.cfg.landing_dir().join(format!("{}-revert", p.id));
+    let lock = d.repo_lock(pid);
+    let tasks: Vec<String> = c.tasks.iter().map(|t| format!("#{t}")).collect();
+    // The revert commit, on the base as it is now.
+    let made: Result<String, String> = {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = remote {
+            git::run(&p.path, &["fetch", "--prune", r]).map_err(|e| e.to_string())?;
+        }
+        let tip = git::rev_parse(&p.path, &base_ref).map_err(|e| e.to_string())?;
+        if !git::is_ancestor(&p.path, &c.head, &tip) {
+            Err(format!("{} no longer holds the batch", p.base))
+        } else {
+            // A commit on the batch's merge whose tree is the parent's: picked onto the tip,
+            // it takes out what the batch added and nothing that came after.
+            let message = format!(
+                "Revert batch #{} (tasks {})\n\n{red}.",
+                c.batch,
+                tasks.join(", ")
+            );
+            let tree = format!("{}^{{tree}}", c.parent);
+            let undo = git::run(
+                &p.path,
+                &["commit-tree", &tree, "-p", &c.head, "-m", &message],
+            )
+            .map_err(|e| e.to_string())?;
+            git::remove_worktree(&p.path, &wt);
+            git::run(
+                &p.path,
+                &["worktree", "add", "--detach", &wt.to_string_lossy(), &tip],
+            )
+            .map_err(|e| e.to_string())?;
+            match git::run(&wt, &["cherry-pick", undo.trim()]) {
+                Ok(_) => git::rev_parse(&wt, "HEAD").map_err(|e| e.to_string()),
+                Err(e) => Err(format!("the revert does not apply to {}: {e}", p.base)),
+            }
+        }
+    };
+    let drop_wt = || {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(&p.path, &wt);
+    };
+    let commit = match made {
+        Ok(c) => c,
+        Err(why) => {
+            drop_wt();
+            return held(why);
+        }
+    };
+    let tree_of = |c: &str| git::rev_parse(&p.path, &format!("{c}^{{tree}}")).ok();
+    if tree_of(&commit) != tree_of(&c.parent) {
+        // Something came after the batch: this tree was not tested yet. The run takes the
+        // checkout over, and the commit stays in the repository.
+        drop_wt();
+        let r = run_for_revert(d, p, pid, def, suites, &commit, c.batch, "revert")?;
+        if !r.green {
+            return held(format!("the base without the batch is red too ({commit})"));
+        }
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::run(
+            &p.path,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &wt.to_string_lossy(),
+                &commit,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let pushed: Result<(), String> = {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // The runs took a while: ask again who may be reverted.
+        let rows = d.store.reverts(&p.id).map_err(|e| e.to_string())?;
+        let again = Facts {
+            held: revert_blame::held(d, p, c.batch, &c.head, &c.tasks),
+            reverts_today: revert_blame::reverts_today(&rows, now_ms()),
+            ..facts.clone()
+        };
+        match revert_blame::decide(&again) {
+            Action::Revert => {
+                // Recorded before the push, so a revert counts against the cap from here.
+                d.store
+                    .put_revert(&row("reverting", &commit, red.to_string()))
+                    .map_err(|e| e.to_string())?;
+                let r = mason_landing::promote::promote(
+                    &p.path,
+                    &wt,
+                    remote,
+                    &p.base,
+                    &base_ref,
+                    &commit,
+                    &d.cfg.network_backoff,
+                );
+                if r.is_err() {
+                    let _ = d.store.clear_revert(c.batch);
+                }
+                r.map_err(|e| format!("could not push the revert: {e:?}"))
+            }
+            other => Err(format!("no longer to be reverted: {other:?}")),
+        }
+    };
+    drop_wt();
+    pushed?;
+    d.store
+        .put_revert(&row("reverted", &commit, red.to_string()))
+        .map_err(|e| e.to_string())?;
+    tracing::warn!(project = %p.id, batch = c.batch, revert = %commit, "reverted: {red}");
+    for task in &c.tasks {
+        let applied = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            reapply_branch(d, p, *task, c, &commit, &wt)
+        };
+        let _ = d.store.clear_task_step_green(*task);
+        let _ = d.store.clear_landing_flag(*task);
+        let reason = format!("reverted from {}: {red}", p.base);
+        let branch_text = match applied {
+            Ok(m) => format!("Your branch starts at the revert, with your change applied again (from {m}). Fix it there."),
+            Err(why) => format!(
+                "Your branch starts at the revert, without your change ({why}). Bring it back from {} and fix it.",
+                c.head
+            ),
+        };
+        let feedback = format!(
+            "Your change landed in batch #{} and turned the base red, so it was reverted in {commit}.\n\n\
+             {red}.\n\n{branch_text}",
+            c.batch
+        );
+        crate::jobs::reopen(d, TaskId(*task), &reason, &feedback);
+    }
+    let _ = d.store.clear_ci_freeze(&p.id);
+    let _ = d.reload_definition(pid);
+    d.landing.wake();
+    Ok(())
+}
+
+/// Start the task's branch again at the revert and apply its own merge on top, so that its next
+/// landing carries the change (the old head is already in the base, and would count as landed).
+/// Returns the merge applied.
+fn reapply_branch(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    task: u64,
+    c: &Suspect,
+    revert: &str,
+    wt: &Path,
+) -> Result<String, String> {
+    let branch = p.branch(task);
+    git::remove_worktree(&p.path, &p.worktree(&d.cfg, task));
+    git::run(&p.path, &["branch", "-f", &branch, revert]).map_err(|e| e.to_string())?;
+    let merges = git::run(
+        &p.path,
+        &[
+            "log",
+            "--first-parent",
+            "--merges",
+            "--format=%H %s",
+            &format!("{}..{}", c.parent, c.head),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let subject = format!("Merge branch '{branch}'");
+    let merge = merges
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .find(|(_, s)| *s == subject)
+        .map(|(h, _)| h.to_string())
+        .ok_or("its merge is not in the batch")?;
+    git::remove_worktree(&p.path, wt);
+    git::run(
+        &p.path,
+        &["worktree", "add", &wt.to_string_lossy(), &branch],
+    )
+    .map_err(|e| e.to_string())?;
+    let picked = git::run(wt, &["cherry-pick", "-m", "1", &merge]);
+    if picked.is_err() {
+        let _ = git::run(wt, &["cherry-pick", "--abort"]);
+    }
+    git::remove_worktree(&p.path, wt);
+    picked.map_err(|e| format!("it does not apply: {e}"))?;
+    Ok(merge)
 }
 
 /// A hold for suites that run here (`local`) and on GitHub (`units`): the local slots plus the
