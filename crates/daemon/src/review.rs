@@ -688,14 +688,16 @@ fn note(
                 }));
             }
         }
-        EventKind::QuestionAsked { task, question } => {
+        EventKind::QuestionAsked { task, question }
+        | EventKind::ReviewCapped { task, question } => {
             if let Some((_, project)) = of(task) {
                 out.questions.push(
                     json!({"task": task.0, "project": project, "at": at, "question": question}),
                 );
             }
         }
-        EventKind::Answered { task, answer, .. } => {
+        EventKind::Answered { task, answer, .. }
+        | EventKind::ReviewCapAccepted { task, answer, .. } => {
             if let Some((_, project)) = of(task) {
                 out.answers
                     .push(json!({"task": task.0, "project": project, "at": at, "answer": answer}));
