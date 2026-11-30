@@ -18,7 +18,7 @@ use crate::watch::Thresholds;
 use mason_core::progress::{Change, Figure, Report, Source, SubProgress};
 use mason_core::*;
 use mason_definition::graph::Outcome;
-use mason_definition::{Definition, Step};
+use mason_definition::{Definition, RepeatMode, Step};
 use mason_landing::git;
 use mason_scheduler::Needs;
 use mason_step_host::client::{collect_to_file, collect_to_file_observed, ClientError, HostClient};
@@ -3576,7 +3576,8 @@ pub fn can_run_alone(
 /// Run only the failing tests of each suite in `wt` (#682), one at a time when `serial`;
 /// with `build`, after the suite's own `build` (a bisect subset is a fresh tree). A suite that
 /// goes to GitHub or a node is not built here: its build is sent with the run. Green when
-/// none of them still fails. A build that fails, or a run that cannot tell, is red for the
+/// none of them still fails. Where the batch's logs name each test's cargo target, only those
+/// are built (`cargo_targets`). A build that fails, or a run that cannot tell, is red for the
 /// suite, with no names. This proves less than a whole run: nothing lands on it alone.
 #[allow(clippy::too_many_arguments)]
 pub fn run_alone(
@@ -3650,6 +3651,14 @@ pub fn run_alone(
                 red(&mut out, format!("{name}: {why}"));
                 continue;
             }
+        };
+        // Only the targets the failing tests are in, where the batch's earlier runs name them.
+        let suite = match crate::cargo_targets::narrowed(&suite, log_dir, tests) {
+            Some((narrow, flags)) => {
+                tracing::info!(suite = %name, %flags, "rerunning the failing tests in their own targets");
+                narrow
+            }
+            None => suite,
         };
         if build {
             // On GitHub or a node the build is the first part of the suite's own run, as in a
@@ -4476,6 +4485,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // Why, for every suite that did not simply pass: the closing note says it.
     let mut details: Vec<String> = vec![];
     let mut head_results: Vec<(Suite, Results)> = vec![];
+    // The reuse plans of the suites that ran: a flaky new test marks its targets red (s707).
+    let mut reuse_plans: ReusePlans = Default::default();
     let mut waited = false;
     let mut on_wait = |why: Option<String>| match why {
         Some(w) if !waited => {
@@ -4817,7 +4828,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 &mut on_wait,
             ),
         };
-        who.reuse = None;
+        if let Some(plan) = who.reuse.take() {
+            reuse_plans.insert(name.clone(), plan);
+        }
         if per_suite {
             c.release_lease();
         }
@@ -4976,7 +4989,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     }
 
     // The optional gates run suites of their own: hold what the whole step needs for them.
-    if per_suite && !c.step.gates.is_empty() {
+    // `repeat_new` takes its own leases, and only when it has something to run.
+    if per_suite && c.step.gates.iter().any(|g| g != REPEAT_NEW) {
         let all = needs_for(&c.project, &c.def, &c.step, &c.branch);
         who.env = held_env(c, &all);
         if !lease(c, all) {
@@ -4993,6 +5007,28 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             now_ms(),
         );
         return c.conclude(Outcome::Red, "a gate failed".into(), Some(feedback));
+    }
+    if c.step.gates.iter().any(|g| g == REPEAT_NEW) {
+        let step = RepeatStep {
+            c,
+            who: &who,
+            lock: &lock,
+            tree: &tree,
+            per_suite,
+            project_test: project_test.as_deref(),
+            reuse_plans: &reuse_plans,
+        };
+        match repeat_new(&step, &head_results, &mut notes, &mut details) {
+            Repeat::Pass => {}
+            Repeat::Gone => return,
+            Repeat::Red { reason, feedback } => {
+                let (v, note) = closing(&outcomes);
+                let _ =
+                    d.store
+                        .set_closing(c.task.0, v.name(), &format!("{note}; {reason}"), now_ms());
+                return c.conclude(Outcome::Red, reason, Some(feedback));
+            }
+        }
     }
 
     // The CI jobs the landing batch sent this task back for (decision 1329): the suites above
@@ -5219,6 +5255,455 @@ fn run_new_tests_at_base(
         git::remove_worktree(&c.project.path, &wt);
     }
     result
+}
+
+// ---- repeating new tests ---------------------------------------------------
+
+/// The gate that runs a change's new tests again.
+const REPEAT_NEW: &str = "repeat_new";
+
+type ReusePlans = std::collections::HashMap<String, Arc<crate::reuse::Plan>>;
+
+/// What the `repeat_new` gate needs of the test step it runs in.
+struct RepeatStep<'a> {
+    c: &'a Ctx,
+    who: &'a Who,
+    lock: &'a crate::daemon::RepoLock,
+    tree: &'a Tree,
+    per_suite: bool,
+    project_test: Option<&'a str>,
+    reuse_plans: &'a ReusePlans,
+}
+
+enum Repeat {
+    Pass,
+    /// The task or its step run is gone.
+    Gone,
+    Red {
+        reason: String,
+        feedback: String,
+    },
+}
+
+impl RepeatStep<'_> {
+    /// Hold what `suite`'s own run holds, when the step queues suite by suite (otherwise it
+    /// holds its lease already). Returns the identity the runs under that lease use.
+    fn hold(&self, suite: &Suite) -> Result<Who, Leased> {
+        let mut who = self.who.clone();
+        who.reuse = None;
+        if self.per_suite {
+            self.c.release_lease();
+            let needs = run_needs(&self.c.def, &self.c.step, suite);
+            who.env = held_env(self.c, &needs);
+            match lease_suite(self.c, needs, &who.check(&suite.name), None, None, suite) {
+                Leased::Got => {}
+                other => return Err(other),
+            }
+        }
+        let held = self.c.lease.lock().unwrap_or_else(|e| e.into_inner());
+        who.cover.giver = held.as_ref().map(|l| l.giver());
+        who.cover.runners = held.as_ref().and_then(|l| l.granted_runners());
+        drop(held);
+        Ok(who)
+    }
+
+    fn release(&self) {
+        if self.per_suite {
+            self.c.release_lease();
+        }
+    }
+
+    /// The tests of `head` that the base does not have. The base's names come from a stored
+    /// baseline when there is one. Without one, a suite the step narrows is not run whole at the
+    /// base for this: its new tests are the `#[test]` fns the diff adds. Any other suite is run
+    /// at the base, as `negative_control` does.
+    fn new_in(
+        &self,
+        suite: &Suite,
+        head: &Results,
+        notes: &mut Vec<String>,
+    ) -> Result<Vec<String>, Leased> {
+        let d = &self.c.d;
+        let base = &self.tree.base;
+        let hash = suite_def_hash(&self.c.def, suite);
+        let stored = d
+            .store
+            .baseline(base, &suite.name)
+            .ok()
+            .flatten()
+            .map(|(_, names)| names)
+            .or_else(|| {
+                reusable_baseline(
+                    &d.store,
+                    &self.c.project.path,
+                    &self.c.def,
+                    suite,
+                    &hash,
+                    base,
+                )
+                .map(|b| b.2)
+            })
+            .filter(|n| !n.is_empty());
+        let names = match stored {
+            Some(n) => n,
+            None if suite.narrow_packages || suite.narrow.is_some() => {
+                let added = match crate::newtests::in_range(&self.c.wt, base, "HEAD") {
+                    Ok(a) => a.names(),
+                    Err(e) => {
+                        notes.push(format!(
+                            "{REPEAT_NEW}: `{}` skipped, the change's diff cannot be read: {e}",
+                            suite.name
+                        ));
+                        return Ok(vec![]);
+                    }
+                };
+                return Ok(head
+                    .names()
+                    .into_iter()
+                    .filter(|n| {
+                        n.rsplit("::")
+                            .next()
+                            .is_some_and(|last| added.iter().any(|a| a == last))
+                    })
+                    .collect());
+            }
+            None => {
+                let who = self.hold(suite)?;
+                let found = lease_dev(&who, &self.c.def, suite).ok().and_then(|dev| {
+                    baseline(
+                        &who,
+                        &self.c.project.path,
+                        &self.c.def,
+                        suite,
+                        base,
+                        self.lock,
+                        dev.as_ref(),
+                    )
+                });
+                self.release();
+                match found {
+                    Some((_, n)) if !n.is_empty() => n,
+                    _ => {
+                        notes.push(format!(
+                            "{REPEAT_NEW}: `{}` skipped, the base's test names could not be read",
+                            suite.name
+                        ));
+                        return Ok(vec![]);
+                    }
+                }
+            }
+        };
+        Ok(gates::new_tests(head, &names))
+    }
+}
+
+/// After a green run, run the tests the change added again through each suite's `rerun`
+/// template, as many times as [`gates::repeat_count`] gives their duration. A test that fails a
+/// repetition is flaky: recorded as a flake, then noted (report) or red (enforce). What did not
+/// finish is logged and never red.
+fn repeat_new(
+    step: &RepeatStep,
+    results: &[(Suite, Results)],
+    notes: &mut Vec<String>,
+    details: &mut Vec<String>,
+) -> Repeat {
+    let c = step.c;
+    let mode = c.step.repeat_new.unwrap_or_default();
+    // The new tests that passed, per suite, with what each took.
+    let mut suites: Vec<Suite> = vec![];
+    let mut new: Vec<((usize, String), Option<u64>)> = vec![];
+    for (suite, head) in results {
+        let suite = match with_project_test(suite, step.project_test) {
+            Ok(s) => s,
+            Err(why) => {
+                notes.push(format!("{REPEAT_NEW}: `{}` skipped, {why}", suite.name));
+                continue;
+            }
+        };
+        if suite.rerun.is_none() {
+            notes.push(format!(
+                "{REPEAT_NEW}: `{}` skipped, it has no `rerun` template",
+                suite.name
+            ));
+            continue;
+        }
+        let found = match step.new_in(&suite, head, notes) {
+            Ok(f) => f,
+            Err(Leased::Gone) => return Repeat::Gone,
+            Err(_) => {
+                notes.push(format!("{REPEAT_NEW}: `{}` skipped by force", suite.name));
+                continue;
+            }
+        };
+        // A quarantined test is already known to flake and decides nothing.
+        let quarantined: Vec<String> = crate::knownred::known_for(&c.d.store, &suite.name)
+            .into_iter()
+            .map(|k| k.test)
+            .collect();
+        let at = suites.len();
+        let mut seen = std::collections::BTreeSet::new();
+        for name in found {
+            if quarantined.contains(&name) {
+                continue;
+            }
+            let cases: Vec<_> = head.cases.iter().filter(|x| x.name == name).collect();
+            // Only a test the suite's run passed can pass and then fail.
+            let passed = cases
+                .iter()
+                .any(|x| x.status == mason_testing::Status::Pass)
+                && !cases
+                    .iter()
+                    .any(|x| matches!(x.status, mason_testing::Status::Fail(_)));
+            if passed && seen.insert(name.clone()) {
+                new.push(((at, name), cases.iter().filter_map(|x| x.ms).max()));
+            }
+        }
+        suites.push(suite);
+    }
+    if new.is_empty() {
+        return Repeat::Pass;
+    }
+    let plan = gates::plan_repeats(&new);
+    if plan.bulk {
+        let note = format!(
+            "{REPEAT_NEW}: skipped, a bulk change adds {} new tests (more than {})",
+            new.len(),
+            gates::REPEAT_MAX_TESTS
+        );
+        details.push(note.clone());
+        notes.push(note);
+        return Repeat::Pass;
+    }
+    if !plan.excluded.is_empty() {
+        let list: Vec<&str> = plan.excluded.iter().map(|(_, n)| n.as_str()).collect();
+        notes.push(format!(
+            "{REPEAT_NEW}: not repeated, slower than 5 minutes or with no recorded duration: {}",
+            list.join(", ")
+        ));
+    }
+    // The ceiling counts the time repetitions run, not the time spent queueing for a slot.
+    let mut left = gates::REPEAT_CEILING;
+    let mut reds: Vec<String> = vec![];
+    let mut logs = String::new();
+    for (at, suite) in suites.iter().enumerate() {
+        let runs: Vec<(String, u32)> = plan
+            .runs
+            .iter()
+            .filter(|((s, _), _)| *s == at)
+            .map(|((_, n), times)| (n.clone(), *times))
+            .collect();
+        if runs.is_empty() {
+            continue;
+        }
+        if left.is_zero() {
+            notes.push(format!(
+                "{REPEAT_NEW}: `{}` not repeated, the {} s ceiling was reached; inconclusive",
+                suite.name,
+                gates::REPEAT_CEILING.as_secs()
+            ));
+            continue;
+        }
+        let who = match step.hold(suite) {
+            Ok(w) => w,
+            Err(Leased::Gone) => return Repeat::Gone,
+            Err(_) => {
+                notes.push(format!("{REPEAT_NEW}: `{}` skipped by force", suite.name));
+                continue;
+            }
+        };
+        let ran = run_repetitions(step, &who, suite, &runs, &mut left);
+        step.release();
+        let Some(ran) = ran else {
+            return Repeat::Gone;
+        };
+        let verdict = gates::repeated(&runs, &ran.results);
+        if !verdict.unfinished.is_empty() {
+            notes.push(format!(
+                "{REPEAT_NEW}: `{}` inconclusive, {}: not every repetition ran of {}",
+                suite.name,
+                ran.stopped
+                    .as_deref()
+                    .unwrap_or("a repetition did not report them"),
+                verdict.unfinished.join(", ")
+            ));
+        }
+        let finished = runs.len() - verdict.unfinished.len() - verdict.flaky.len();
+        if finished > 0 {
+            notes.push(format!(
+                "{REPEAT_NEW}: `{}`: {finished} new test(s) passed every repetition",
+                suite.name
+            ));
+        }
+        if verdict.flaky.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = verdict.flaky.iter().map(|(t, _)| t.clone()).collect();
+        for t in &names {
+            let _ = c.d.store.record_flaky(&suite.name, t, c.task.0, now_ms());
+        }
+        crate::autoquarantine::consider(&c.d, c.project_id, &suite.name, &names);
+        match mode {
+            RepeatMode::Report => {
+                for t in &names {
+                    let note = format!("{REPEAT_NEW}: flaky new test: {t} (report only)");
+                    details.push(note.clone());
+                    notes.push(note);
+                }
+            }
+            RepeatMode::Enforce => {
+                // The suite's green proves nothing now: no later round may stand on it.
+                let _ =
+                    c.d.store
+                        .forget_suite_green(c.task.0, &step.tree.tree, &suite.name);
+                let _ = c.d.store.put_task_step_red(c.task.0, &suite.name, &names);
+                let mut quoted = std::collections::BTreeSet::new();
+                for (test, rep) in &verdict.flaky {
+                    reds.push(format!("flaky new test: {test}"));
+                    logs.push_str(&format!(
+                        "`{test}` of suite `{}` passed in the suite's run and failed repetition {rep}.\n",
+                        suite.name
+                    ));
+                    let i = *rep as usize - 1;
+                    if let (true, Some((path, output))) = (quoted.insert(i), ran.logs.get(i)) {
+                        if let Some(p) = step.reuse_plans.get(&suite.name) {
+                            p.record_red(&c.d.store, output, &step.tree.tree, c.task.0, now_ms());
+                        }
+                        logs.push_str(&format!(
+                            "Log of repetition {rep} ({}):\n{}\n",
+                            path.display(),
+                            tail(output, 40)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if reds.is_empty() {
+        return Repeat::Pass;
+    }
+    Repeat::Red {
+        reason: reds.join("; "),
+        feedback: format!(
+            "{}\nThese tests are new in this change and do not pass every time. Make them deterministic.\n{logs}",
+            reds.join("\n")
+        ),
+    }
+}
+
+/// The repetitions that ran of one suite's new tests.
+struct Repetitions {
+    results: Vec<Results>,
+    /// Each repetition's log file and output, as `results`.
+    logs: Vec<(PathBuf, String)>,
+    /// Why they stopped before every one had run.
+    stopped: Option<String>,
+}
+
+/// Run the repetitions of `runs`, one `rerun` command each holding the tests still owed one,
+/// until all have run or `left` is spent. `None` when the task went away.
+fn run_repetitions(
+    step: &RepeatStep,
+    who: &Who,
+    suite: &Suite,
+    runs: &[(String, u32)],
+    left: &mut Duration,
+) -> Option<Repetitions> {
+    let c = step.c;
+    let mut out = Repetitions {
+        results: vec![],
+        logs: vec![],
+        stopped: None,
+    };
+    let Ok(dev) = lease_dev(who, &c.def, suite) else {
+        out.stopped = Some("no device was free".into());
+        return Some(out);
+    };
+    if let Err(why) = env_up(who, &c.def, suite, &c.wt, dev.as_ref()) {
+        env_down(who, &c.def, suite, &c.wt, dev.as_ref());
+        out.stopped = Some(why);
+        return Some(out);
+    }
+    let most = runs.iter().map(|(_, n)| *n).max().unwrap_or(0);
+    let mut gone = false;
+    for rep in 0..most {
+        let tests = gates::owed(runs, &out.results, rep);
+        if tests.is_empty() {
+            continue;
+        }
+        if left.is_zero() {
+            out.stopped = Some(format!(
+                "the {} s ceiling was reached",
+                gates::REPEAT_CEILING.as_secs()
+            ));
+            break;
+        }
+        let cmd = crate::jobs::pty_wrap(
+            suite.pty,
+            &lifecycle::with_device(&rerun_command(suite, &tests, false), dev_id(dev.as_ref())),
+        );
+        if let Some(f) = &suite.results_file {
+            remove_results(&c.wt, f);
+        }
+        let id = format!("{}-rep{}-{}", who.id_prefix, rep + 1, suite.name);
+        let limit = suite.timeout.unwrap_or(Duration::from_secs(1800));
+        let started = Instant::now();
+        let ran = run_hosted(
+            &who.d,
+            &who.project,
+            &id,
+            &cmd,
+            &c.wt,
+            limit.min(*left),
+            &who.log_dir,
+            who.check(&suite.name),
+            who.run(),
+            None,
+            who.thresholds(),
+            who.env.clone(),
+            who.place(suite),
+            &who.cover,
+        );
+        *left = left.saturating_sub(started.elapsed());
+        let ran = match ran {
+            Ok(r) => r,
+            Err(e) => {
+                out.stopped = Some(format!("a repetition could not run: {e}"));
+                break;
+            }
+        };
+        match ran.stop {
+            Stop::No => {}
+            Stop::Skipped => {
+                out.stopped = Some("skipped by force".into());
+                break;
+            }
+            Stop::Gone => {
+                gone = true;
+                break;
+            }
+        }
+        let timed_out = ran.timed_out;
+        let j = judge_ran_with(suite, &ran, &c.wt, who.plugin_parser(suite).as_deref());
+        // A command that ran none of them will do no better the next time.
+        let none = !j
+            .results
+            .cases
+            .iter()
+            .any(|x| tests.contains(&x.name) && x.status != mason_testing::Status::Skip);
+        out.logs
+            .push((who.log_dir.join(format!("{id}.log")), j.output));
+        out.results.push(j.results);
+        if timed_out {
+            out.stopped = Some("a repetition ran out of time".into());
+            break;
+        }
+        if none {
+            out.stopped = Some("a repetition ran none of them".into());
+            break;
+        }
+    }
+    env_down(who, &c.def, suite, &c.wt, dev.as_ref());
+    (!gone).then_some(out)
 }
 
 // ---- debts -----------------------------------------------------------------

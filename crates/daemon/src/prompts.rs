@@ -417,6 +417,7 @@ mod tests {
             task_cache_keep_days: None,
             keep: Default::default(),
             task_cache_seed: false,
+            xcode_cache: None,
             clarity_classifier: None,
             priority_jump: false,
             hold_back_secs: 7200,

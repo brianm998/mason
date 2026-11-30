@@ -29,6 +29,6 @@ pub mod tiers;
 pub mod validate;
 mod watch;
 
-pub use model::{AgentProfile, Definition, Join, Problem, Step, StepType};
+pub use model::{AgentProfile, Definition, Join, Problem, RepeatMode, Step, StepType};
 pub use parse::{parse, parse_with, Plugins};
 pub use validate::{validate, Capabilities};

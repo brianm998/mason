@@ -181,26 +181,25 @@ fn run_command(
     limit: Duration,
     alive: &dyn Fn() -> bool,
 ) -> Result<i64, String> {
-    use std::os::unix::process::CommandExt;
     if let Some(parent) = log.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let file = std::fs::File::create(log).map_err(|e| format!("could not write the log: {e}"))?;
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(dir)
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .process_group(0)
         .stdin(std::process::Stdio::null())
         .stdout(file.try_clone().map_err(|e| e.to_string())?)
-        .stderr(file)
-        .spawn()
+        .stderr(file);
+    let mut child = mason_platform::process::spawn_group(&mut cmd)
         .map_err(|e| format!("could not start: {e}"))?;
     let kill = |child: &mut std::process::Child| {
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-KILL", &format!("-{}", child.id())])
-            .status();
+        let _ = mason_platform::process::signal_group(
+            child.id(),
+            mason_platform::process::Signal::Kill,
+        );
         let _ = child.kill();
         let _ = child.wait();
     };
