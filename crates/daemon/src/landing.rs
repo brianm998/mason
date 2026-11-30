@@ -2000,6 +2000,7 @@ impl Runner {
     /// landed nothing are passed over for the one ahead of them.
     fn stack_target(&self) -> Option<Arc<Stack>> {
         let mut at = self.link.ahead();
+        let mut beat = Instant::now();
         let found = loop {
             let Some(l) = at.clone() else { break None };
             match l.tip() {
@@ -2015,6 +2016,10 @@ impl Runner {
                 Tip::Assembling if !l.failed() => {
                     if self.d.landing.draining() {
                         break None;
+                    }
+                    if beat.elapsed() >= Duration::from_secs(5) {
+                        self.alive(5);
+                        beat = Instant::now();
                     }
                     std::thread::sleep(STACK_POLL);
                 }
