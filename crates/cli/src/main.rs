@@ -469,6 +469,15 @@ fn ago(ms: u64) -> String {
     }
 }
 
+/// What a row of `triage list` says triage did: the answering session acted (decision 1333),
+/// the suggestion command only says what it would do (decision 0048).
+fn triage_did(action: &str) -> String {
+    match action {
+        "answered" | "escalated" => format!("triage {action}"),
+        _ => format!("would {action}"),
+    }
+}
+
 fn main() {
     // `mason ... | head` closes our stdout: leave quietly, as a command-line tool should,
     // instead of panicking on the failed print.
@@ -2353,13 +2362,13 @@ fn main() {
                     }
                     for t in list {
                         println!(
-                            "#{:<4} task {:<4} {:<9} {:<9} {}\n      triage {}: {}",
+                            "#{:<4} task {:<4} {:<9} {:<9} {}\n      {}: {}",
                             t["id"],
                             t["task"],
                             t["status"].as_str().unwrap_or("?"),
                             t["verdict"].as_str().unwrap_or(""),
                             t["question"].as_str().unwrap_or(""),
-                            t["action"].as_str().unwrap_or("?"),
+                            triage_did(t["action"].as_str().unwrap_or("?")),
                             t["answer"].as_str().unwrap_or("")
                         );
                     }
@@ -3016,6 +3025,10 @@ fn main() {
                     b["parked"].as_str().unwrap_or(""),
                     b["note"].as_str().unwrap_or("")
                 );
+                // What its suites are doing now (s1444).
+                for line in b["suites"].as_array().into_iter().flatten() {
+                    println!("    {}", line.as_str().unwrap_or(""));
+                }
                 // Where each of the batch's runs went, with its link when it went to GitHub (#702).
                 let prefix = format!("b{}-", b["id"]);
                 for run in r["runs"].as_array().into_iter().flatten() {
@@ -3744,6 +3757,9 @@ fn main() {
                         if let Some(w) = x["reasoning"].as_str().filter(|w| !w.is_empty()) {
                             println!("            why: {w}");
                         }
+                    }
+                    for l in t["blocked"].as_array().into_iter().flatten() {
+                        println!("  network   {}", l.as_str().unwrap_or(""));
                     }
                     for l in t["send_backs"].as_array().into_iter().flatten() {
                         println!("  send-backs {}", l.as_str().unwrap_or(""));
@@ -4609,6 +4625,23 @@ fn print_report(r: &serde_json::Value) {
         r["flaky"]["sightings"],
         r["open_debts"].as_array().map_or(0, Vec::len)
     );
+    let ledger = r["ledger_runs"].as_array().cloned().unwrap_or_default();
+    if !ledger.is_empty() {
+        println!("known-red re-runs after landings (wall time; floor is the test-wait floor they ran under):");
+        let secs = |v: &serde_json::Value| format!("{:.0}s", v.as_f64().unwrap_or(0.0) / 1000.0);
+        for l in &ledger {
+            println!(
+                "  {} {}: {} run(s), median {}, longest {}, total {}, floor {}s",
+                l["project"].as_str().unwrap_or(""),
+                l["suite"].as_str().unwrap_or(""),
+                l["runs"],
+                secs(&l["median_ms"]),
+                secs(&l["max_ms"]),
+                secs(&l["total_ms"]),
+                l["floor_s"]
+            );
+        }
+    }
     let slow = r["slowest_tests"].as_array().cloned().unwrap_or_default();
     if !slow.is_empty() {
         println!("slowest tests (median run time of the last runs, without the wait for a test world; share of the suite's tests):");
@@ -5340,5 +5373,19 @@ mod ago_until_tests {
         assert_eq!(after(47 * 3600 + 59 * 60), "in 47h 59m");
         assert_eq!(after(48 * 3600), "in 2d");
         assert_eq!(after(48 * 3600 + 1), "in 3d");
+    }
+}
+
+#[cfg(test)]
+mod triage_did_tests {
+    use super::triage_did;
+
+    #[test]
+    fn a_suggestion_says_would_and_the_session_says_triage() {
+        assert_eq!(triage_did("answer"), "would answer");
+        assert_eq!(triage_did("close"), "would close");
+        assert_eq!(triage_did("escalate"), "would escalate");
+        assert_eq!(triage_did("answered"), "triage answered");
+        assert_eq!(triage_did("escalated"), "triage escalated");
     }
 }
