@@ -50,6 +50,12 @@ pub struct Rules {
     pub auto_approve: bool,
     /// With `auto_approve`, how many such tickets are open at once; beyond it they stay proposed.
     pub auto_approve_max: u32,
+    /// Look for the one landed batch behind a red gate job and revert it (decision 1401).
+    pub auto_revert: bool,
+    /// With `auto_revert`: prove the batch and log the revert, but change nothing.
+    pub dry_run: bool,
+    /// Reverts allowed in any 24 hours.
+    pub max_reverts_per_day: u32,
 }
 
 impl Rules {
@@ -198,6 +204,10 @@ pub struct JobState {
     /// Already red when first seen: the known-red ledger. Never agreed into a ticket.
     pub known: bool,
     pub red_since: u64,
+    /// The commit of the last run it succeeded in (empty: none seen).
+    pub green_sha: String,
+    /// The commit of the first run of the present red (empty: not red, or red when first seen).
+    pub first_red_sha: String,
     /// Distinct runs it was red in, since the last green.
     pub pending: Vec<u64>,
     /// The latest run it was red in.
@@ -651,6 +661,7 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                             j.name.clone(),
                             JobState {
                                 full: r.full,
+                                green_sha: r.sha.clone(),
                                 ..JobState::default()
                             },
                         );
@@ -684,10 +695,17 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                 ws.jobs.entry(j.name.clone()).or_default().full = r.full;
                 match j.conclusion.as_deref() {
                     // A job that now skips (a workflow change, an `if:`) is no longer red.
-                    Some("success" | "skipped" | "neutral") => {
+                    Some(c @ ("success" | "skipped" | "neutral")) => {
                         let js = ws.jobs.entry(j.name.clone()).or_default();
+                        // A skipped run proves nothing: the last proven green stays.
+                        let green_sha = if c == "success" {
+                            r.sha.clone()
+                        } else {
+                            std::mem::take(&mut js.green_sha)
+                        };
                         *js = JobState {
                             full: r.full,
+                            green_sha,
                             ..JobState::default()
                         };
                     }
@@ -728,6 +746,7 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                         if !js.red {
                             js.red = true;
                             js.known = false;
+                            js.first_red_sha = r.sha.clone();
                             js.red_since = r.created_ms.min(ctx.now_ms).max(1);
                             js.pending = vec![r.id];
                             if gate && !excluded {
@@ -1130,6 +1149,9 @@ mod tests {
             freeze_on_gate: true,
             auto_approve: false,
             auto_approve_max: 5,
+            auto_revert: false,
+            dry_run: true,
+            max_reverts_per_day: 1,
         }
     }
 

@@ -32,6 +32,7 @@ mod covmap_job;
 mod crash;
 mod crash_intake;
 mod credentials;
+mod critic;
 mod deadline_extension;
 mod definitions;
 mod diagnose_answer;
