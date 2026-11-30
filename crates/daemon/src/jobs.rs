@@ -20,11 +20,12 @@ use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope, ContractHa
 use mason_adapter_api::{AgentAdapter, SessionSpec, StepKind};
 use mason_adapters::claude::ClaudeAdapter;
 use mason_adapters::codex::CodexAdapter;
+use mason_adapters::egress::Proxy;
 use mason_adapters::hosted::HostLaunch;
 use mason_adapters::runner::{
     hold_note, worth_a_stronger_model, FailReason, RunnerConfig, StepEnd, StepReport, StepRunner,
 };
-use mason_adapters::sandbox::{SandboxKind, SandboxPolicy};
+use mason_adapters::sandbox::{NetworkPolicy, SandboxKind, SandboxPolicy};
 use mason_core::*;
 use mason_definition::graph::{after, Outcome, Transition};
 use mason_definition::layers::{resolve, Resolved, RuntimeOverride};
@@ -4865,7 +4866,71 @@ struct WeakeningCheck {
 /// The agent CLI for this project's provider, under the step host and, if the
 /// project asks for one, an OS sandbox.
 pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
-    adapter_for(&c.d, &c.project, &c.wt)
+    let dir = c.task_dir();
+    let log = EgressLog {
+        log: dir.join(EGRESS_LOG),
+        step: &c.step.name,
+        port_file: Some(dir.join(EGRESS_PORT)),
+    };
+    adapter_logged(&c.d, &c.project, &c.wt, log)
+}
+
+/// The connections the network allowlist refused (s1413): in a task's directory for its
+/// steps, in the data directory for every other session.
+const EGRESS_LOG: &str = "egress.jsonl";
+/// The port a task's allowlist proxy last listened on.
+const EGRESS_PORT: &str = "egress.port";
+
+/// The refused connections of a task's steps, as the task page lists them.
+pub(crate) fn blocked_connections(task_dir: &std::path::Path) -> Vec<String> {
+    mason_adapters::egress::blocked(&task_dir.join(EGRESS_LOG))
+}
+
+/// Where a session's refused connections go.
+struct EgressLog<'a> {
+    log: PathBuf,
+    step: &'a str,
+    /// Remembers the port, so a session found again after a daemon restart, whose sandbox
+    /// still allows only the old one, gets its proxy back.
+    port_file: Option<PathBuf>,
+}
+
+/// Start the allowlist proxy and point the sandbox at it. If it cannot start, the policy
+/// says so and the sandbox refuses to run anything: never an open network.
+fn open_egress(
+    hosts: Vec<String>,
+    at: EgressLog,
+    sockets: PathBuf,
+    policy: &mut SandboxPolicy,
+) -> Option<Arc<Proxy>> {
+    let preferred = at
+        .port_file
+        .as_ref()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| t.trim().parse().ok());
+    // The profile names real paths, so the directory has to exist first.
+    let _ = std::fs::create_dir_all(&sockets);
+    match Proxy::start(hosts, &at.log, at.step, preferred) {
+        Ok(proxy) => {
+            if let Some(f) = &at.port_file {
+                let _ = f.parent().map(std::fs::create_dir_all);
+                if let Err(e) = std::fs::write(f, proxy.port().to_string()) {
+                    tracing::warn!("the network proxy's port could not be kept: {e}");
+                }
+            }
+            policy.network = NetworkPolicy::Proxy {
+                port: proxy.port(),
+                sockets: vec![mason_adapters::sandbox::canon(&sockets)],
+            };
+            Some(Arc::new(proxy))
+        }
+        Err(e) => {
+            policy.network = NetworkPolicy::Unavailable(format!(
+                "the network allowlist's proxy could not start: {e}"
+            ));
+            None
+        }
+    }
 }
 
 /// The same for a session that is not a step of the graph (an owner session, s364).
@@ -4874,6 +4939,20 @@ pub(crate) fn adapter_for(
     project: &ProjectCfg,
     wt: &std::path::Path,
 ) -> Box<dyn AgentAdapter> {
+    let log = EgressLog {
+        log: d.cfg.data_dir.join(EGRESS_LOG),
+        step: "session",
+        port_file: None,
+    };
+    adapter_logged(d, project, wt, log)
+}
+
+fn adapter_logged(
+    d: &Daemon,
+    project: &ProjectCfg,
+    wt: &std::path::Path,
+    log: EgressLog,
+) -> Box<dyn AgentAdapter> {
     let agent = project.agent();
     let host = HostLaunch {
         host_bin: d.cfg.host_bin.clone(),
@@ -4881,7 +4960,7 @@ pub(crate) fn adapter_for(
         heartbeat: d.cfg.heartbeat,
         linger: Duration::from_secs(600),
     };
-    let sandbox = (agent.sandbox != SandboxKind::None).then(|| {
+    let mut sandbox = (agent.sandbox != SandboxKind::None).then(|| {
         let mut p = SandboxPolicy::new(agent.sandbox, wt, &d.cfg.agent_state_dir());
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             p.extra = [".claude", ".claude.json", ".codex"]
@@ -4893,6 +4972,10 @@ pub(crate) fn adapter_for(
         p.extra.push(project.path.join(".git"));
         p
     });
+    let egress = agent
+        .network_allow
+        .zip(sandbox.as_mut())
+        .and_then(|(hosts, p)| open_egress(hosts, log, d.cfg.sockets_dir(), p));
     match agent.provider {
         Provider::Claude => {
             let bin = project
@@ -4903,6 +4986,7 @@ pub(crate) fn adapter_for(
                 .with_host(host);
             a.env_file = Some(d.cfg.config_dir.join("claude.env"));
             a.sandbox = sandbox;
+            a.egress = egress;
             // From the base commit, never the worktree (s1153).
             a.skills = mason_adapters::skills::Skills {
                 project: crate::skills::load(project),
@@ -4915,6 +4999,7 @@ pub(crate) fn adapter_for(
             let mut a = CodexAdapter::new(bin, d.cfg.mcp_bin.clone(), d.cfg.agent_state_dir())
                 .with_host(host);
             a.sandbox = sandbox;
+            a.egress = egress;
             Box::new(a)
         }
     }
