@@ -288,7 +288,7 @@ pub struct DebtRow {
 }
 
 /// A batch the landing engine formed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchRow {
     pub id: u64,
     pub project: String,
