@@ -958,3 +958,209 @@ fn a_red_lint_run_here_parks_the_task_with_file_and_line() {
     assert!(why.contains("x/bad.rs:1"), "{why}");
     lint_never_reached(&w, &github, &reqs);
 }
+
+// ---- stacked batches (task 1385) ----------------------------------------------------
+
+/// `checks.sh` whose `integration` suite logs `start <head> <first parent> <files>` and
+/// `end <head>` to `log`, and in between runs `hold`.
+fn logged_checks(log: &std::path::Path, hold: &str) -> String {
+    CHECKS.replacen(
+        "echo \"1..1\"\n",
+        &format!(
+            "if [ \"$n\" = integration ]; then\n  files=\"$(git diff --name-only HEAD^1 HEAD | tr '\\n' ' ')\"\n  echo \"start $(git rev-parse HEAD) $(git rev-parse HEAD^1) $files\" >> '{log}'\n  {hold}\n  echo \"end $(git rev-parse HEAD)\" >> '{log}'\nfi\necho \"1..1\"\n",
+            log = log.display()
+        ),
+        1,
+    )
+}
+
+/// Waits while any file `*/hold` that the tree's last merge added names a file that exists.
+const HOLD_OWN: &str = "for f in $(git diff --name-only HEAD^1 HEAD | grep '/hold$'); do while [ -f \"$(cat \"$f\")\" ]; do sleep 0.2; done; done";
+
+struct Stacked {
+    w: W,
+    dir: std::path::PathBuf,
+}
+
+/// One run of the `integration` suite over a batch's tree.
+struct Run {
+    head: String,
+    parent: String,
+    files: String,
+}
+
+impl Stacked {
+    fn new(landing: &str, hold: &str) -> Stacked {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let checks = logged_checks(&dir.join("log"), hold);
+        let toml = format!(
+            "{landing}speculate = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n"
+        );
+        let w = world(&toml, &[("checks.sh", &checks)]);
+        Stacked { w, dir }
+    }
+
+    /// A task whose suite run waits while its gate is closed; `closed` closes it now.
+    fn task(&self, name: &str, closed: bool, more: &[(&str, &str)]) -> TaskId {
+        let gate = self.dir.join(name);
+        if closed {
+            std::fs::write(&gate, "").unwrap();
+        }
+        let (hold, body) = (format!("{name}/hold"), gate.display().to_string());
+        let mut files: Vec<(&str, &str)> = vec![(&hold, &body)];
+        files.extend_from_slice(more);
+        self.w.task(name, &files)
+    }
+
+    fn open(&self, name: &str) {
+        std::fs::remove_file(self.dir.join(name)).unwrap();
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+    }
+
+    /// The runs over a tree whose last merge added `name`'s files, oldest first.
+    fn runs(&self, name: &str) -> Vec<Run> {
+        let mine = format!("{name}/hold");
+        self.log()
+            .lines()
+            .filter_map(|l| {
+                let mut p = l.strip_prefix("start ")?.splitn(3, ' ');
+                Some(Run {
+                    head: p.next()?.into(),
+                    parent: p.next()?.into(),
+                    files: p.next().unwrap_or_default().into(),
+                })
+            })
+            .filter(|r| r.files.split_whitespace().any(|f| f == mine))
+            .collect()
+    }
+
+    fn ended(&self, head: &str) -> bool {
+        self.log().lines().any(|l| l == format!("end {head}"))
+    }
+
+    fn main(&self, rev: &str) -> String {
+        sh(&self.w.s.origin, &["rev-parse", rev])
+    }
+}
+
+#[test]
+fn second_batch_stacks_on_running_batch() {
+    let s = Stacked::new("window = \"0s\"\nmax_size = 1\n", HOLD_OWN);
+    let start = s.main("main");
+    let a = s.task("first", true, &[]);
+    wait_for("the first batch's suite", 60, || {
+        !s.runs("first").is_empty()
+    });
+    let b = s.task("second", false, &[]);
+    wait_for("the second batch's suite to finish", 60, || {
+        s.runs("second").first().is_some_and(|r| s.ended(&r.head))
+    });
+    let (ra, rb) = (&s.runs("first")[0], &s.runs("second")[0]);
+    assert_eq!(ra.parent, start);
+    assert_eq!(rb.parent, ra.head, "built on the first batch's merge");
+    // Green, and still not landed: the batch ahead has not.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!s.w.landed(b) && !s.w.on_main("second/hold"));
+    assert_eq!(s.main("main"), start);
+    s.open("first");
+    wait_for("both to land", 90, || s.w.landed(a) && s.w.landed(b));
+    // What was verified is what landed, and the second was not verified again.
+    let (ra, rb) = (s.runs("first"), s.runs("second"));
+    assert_eq!((ra.len(), rb.len()), (1, 1), "{}", s.log());
+    assert_eq!(s.main("main"), rb[0].head);
+    assert_eq!(s.main("main^1"), ra[0].head);
+    s.w.d.store.verify().unwrap();
+}
+
+#[test]
+fn red_first_batch_cancels_and_rebuilds_the_second() {
+    let s = Stacked::new("window = \"0s\"\nmax_size = 1\n", HOLD_OWN);
+    let start = s.main("main");
+    let a = s.task("first", true, &[("red.integration", "boom")]);
+    wait_for("the first batch's suite", 60, || {
+        !s.runs("first").is_empty()
+    });
+    let b = s.task("second", true, &[]);
+    wait_for("the second batch's suite", 60, || {
+        !s.runs("second").is_empty()
+    });
+    let stacked = &s.runs("second")[0];
+    assert_eq!(stacked.parent, s.runs("first")[0].head);
+    let cancelled = stacked.head.clone();
+    // The first goes red while the second's gate stays closed: the second's run is stopped
+    // (or no second run could begin) and it starts again on the base.
+    s.open("first");
+    wait_for("the second batch to be rebuilt", 90, || {
+        s.runs("second").len() == 2
+    });
+    assert_eq!(s.runs("second")[1].parent, start, "{}", s.log());
+    assert!(!s.ended(&cancelled), "the stacked run was cancelled");
+    wait_for("the culprit to be sent back", 60, || {
+        s.w.sent_back(a).is_some()
+    });
+    s.open("second");
+    wait_for("the second to land", 90, || s.w.landed(b));
+    assert!(s.w.sent_back(b).is_none());
+    assert!(s.w.on_main("second/hold") && !s.w.on_main("red.integration"));
+    assert_eq!(s.main("main^1"), start);
+}
+
+#[test]
+fn result_for_another_base_is_not_used() {
+    let s = Stacked::new("window = \"0s\"\nmax_size = 1\n", HOLD_OWN);
+    let a = s.task("first", true, &[]);
+    wait_for("the first batch's suite", 60, || {
+        !s.runs("first").is_empty()
+    });
+    let b = s.task("second", false, &[]);
+    wait_for("the second batch's suite to finish", 60, || {
+        s.runs("second").first().is_some_and(|r| s.ended(&r.head))
+    });
+    // The base moves: the first batch folds it in and lands another commit than the one the
+    // second was built and tested on.
+    s.w.s.push_files(&[("elsewhere.txt", "x")], "someone else");
+    s.open("first");
+    wait_for("both to land", 90, || s.w.landed(a) && s.w.landed(b));
+    let rb = s.runs("second");
+    assert_eq!(rb.len(), 2, "tested again: {}", s.log());
+    assert_ne!(rb[0].parent, rb[1].parent);
+    assert_eq!(rb[1].parent, s.main("main^1"));
+    assert_eq!(rb[1].head, s.main("main"));
+}
+
+#[test]
+fn three_tasks_in_two_batches_are_verified_in_one_cycle() {
+    // Each batch's suite ends only once two suite runs have begun: one batch after another
+    // would never finish.
+    let dir = tempfile::tempdir().unwrap().keep();
+    let log = dir.join("log");
+    let barrier = format!(
+        "while [ \"$(grep -c '^start' '{}')\" -lt 2 ]; do sleep 0.2; done",
+        log.display()
+    );
+    let checks = logged_checks(&log, &barrier);
+    let w = world(
+        "window = \"10s\"\nmax_size = 2\nspeculate = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        &[("checks.sh", &checks)],
+    );
+    let t1 = w.task("one", &[("x/one.txt", "1")]);
+    let t2 = w.task("two", &[("x/two.txt", "2")]);
+    let t3 = w.task("three", &[("x/three.txt", "3")]);
+    wait_for("all three to land", 120, || {
+        [t1, t2, t3].iter().all(|t| w.landed(*t))
+    });
+    let text = std::fs::read_to_string(&log).unwrap();
+    // Two runs, both begun before either ended.
+    let kinds: Vec<&str> = text.lines().filter_map(|l| l.split(' ').next()).collect();
+    assert_eq!(kinds, ["start", "start", "end", "end"], "{text}");
+    wait_for("both batch rows to be final", 30, || {
+        let rows = w.d.store.batches(Some("scratch"), 10).unwrap();
+        rows.len() == 2 && rows.iter().all(|r| r.finished_at.is_some())
+    });
+    for f in ["x/one.txt", "x/two.txt", "x/three.txt"] {
+        assert!(w.on_main(f), "{f}");
+    }
+}
