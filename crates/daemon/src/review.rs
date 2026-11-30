@@ -871,6 +871,8 @@ const FACTS_README: &str = "Facts for the pipeline review, computed from recorde
 - digest-window.json: the same since the last completed review.
 - failed-tasks.json: step failures with their reasons and classes.
 - diagnoses.json: diagnosis sessions, their verdicts and what became of them.
+- diagnosis-causes.json: the window's diagnoses counted by cause, each with one example task;
+  `unlabelled` are those that name no listed cause.
 - retries.json: every retry (auto or the owner's) and the hours with a burst of them.
 - interventions.json: what a person did (overrides, skips), and the debts.
 - health.json: the health log (findings, health sessions), alerts and the stall watch.
@@ -957,6 +959,18 @@ pub fn write_facts(d: &Daemon, task: TaskId, wt: &Path) -> Result<(), String> {
         })
         .collect();
     write("diagnoses.json", &json!(diagnoses))?;
+    let causes: Vec<_> = d
+        .store
+        .diagnoses(None)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.at_ms >= since && about(&project_of(r.task)))
+        .filter_map(|r| crate::report::CauseRow::of(r, project_of(r.task)))
+        .collect();
+    write(
+        "diagnosis-causes.json",
+        &crate::report::causes_json(&causes, None),
+    )?;
 
     let mut hours: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     for r in &log.retries {

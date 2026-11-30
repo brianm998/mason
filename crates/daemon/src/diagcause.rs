@@ -500,8 +500,7 @@ pub fn prompt(
          the cause `{key}`: you may not change any file, you have no network and no `gh`; \
          everything MASON knows is below. Put the owner's choice to them as a decision card. End \
          with exactly one call of `submit_diagnosis`: a `summary`, 2 to 4 `options`, exactly one \
-         `recommended`, and `cause` (`code`: the tasks' own work; `outside`: something around \
-         them; `base`: the base branch is already broken; `pipeline`: MASON itself).\n\n\
+         `recommended`, a `cause` and `evidence_lines`. {causes}\n\n\
          An option has an `action`, or `actions` (several, applied in order, so \"file the fix, \
          then land now\" is one choice): `retry` (from one of the steps {steps}, with a `note`), \
          `explore`, `close`, `cancel`, `file_task` (`project`, `title`, `body`, optional `after`: \
@@ -510,9 +509,7 @@ pub fn prompt(
          debt; allowed only when every one of the task's own suites is green or the same on the \
          base), `wait_for` (`task`: an open task that covers the cause) or `open_session` \
          (`where`: `task` or `base`, and a `brief`).\n\n\
-         When the cause is not the code (`outside`, `base` or `pipeline`) the recommended option \
-         must hold a fix-later action (`file_task`, or `wait_for` on an existing open task) and a \
-         fix-now action (`land_now`, `retry`, `wait_for` or `open_session`). In the summary:\n\
+         In the summary:\n\
          1. name the cause, saying what changed and where, with the evidence lines;\n\
          2. say whether the same failure is on the base (a job marked `[same on the base]` is);\n\
          3. name the suspect task from the suspects list, if there is one;\n\
@@ -521,11 +518,12 @@ pub fn prompt(
             **Coordinate**, **Trust**, **Tests**, **Exit test**);\n\
          5. say why the recommended option beats the others;\n\
          6. if an open ticket below covers it, use `wait_for` on it instead of filing a duplicate.\n\
-         Put the decisive lines in `evidence_lines`. Set `no_code_change` only if the code is right \
-         and running it again is expected to pass.\n\n\
+         Put the decisive lines that back the cause in `evidence_lines`. Set `no_code_change` \
+         only if the code is right and running it again is expected to pass.\n\n\
          # Why this diagnosis started\n{why}\n\n{facts}",
         why = trigger.text(),
         steps = steps.join(", "),
+        causes = crate::diagnose::CAUSE_ASK,
     )
 }
 

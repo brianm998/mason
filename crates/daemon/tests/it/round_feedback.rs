@@ -114,6 +114,8 @@ fn diagnosis(rec: &Path, quote: &str) -> Value {
         record(rec, "diagnosis"),
         {"call": {"tool": "submit_diagnosis", "args": {
             "summary": "the last round was red",
+            "cause": "code_defect",
+            "evidence_lines": ["the last round was red"],
             "quote": quote,
             "options": [
                 {"label": "Cancel the task", "recommended": true, "action": "cancel"},

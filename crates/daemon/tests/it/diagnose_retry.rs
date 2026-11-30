@@ -93,6 +93,7 @@ fn card_turn() -> Value {
     json!([{"call": {"tool": "submit_diagnosis", "args": {
         "summary": "the push was refused by a hook; retrying will not help until it is lifted",
         "quote": "Push is rejected",
+        "cause": "code_defect",
         "evidence_lines": ["rejected by the hook"],
         "options": [
             {"label": "Cancel the task", "recommended": true, "action": "cancel"},
@@ -125,9 +126,19 @@ fn the_owner_can_ask_for_a_diagnosis_and_it_ends_in_a_card_once_per_failure() {
     let path = format!("/tasks/{}/diagnose", t.0);
     assert_eq!(post(&d, "stranger", path.clone()).0, 403, "not the owner");
     assert_eq!(post(&d, &owner, path.clone()).0, 200);
-    wait_for("the first diagnosis", 120, || {
-        d.store.diagnoses(Some(t.0)).unwrap().len() == 1
-    });
+    // The row is stored before its card, in a second write: wait for both.
+    wait_for_reporting(
+        "the first diagnosis and its card",
+        120,
+        || {
+            let rows = d.store.diagnoses(Some(t.0)).unwrap();
+            rows.len() == 1 && !rows[0].card.is_empty()
+        },
+        || {
+            let rows = d.store.diagnoses(Some(t.0)).unwrap();
+            format!("{rows:?}\n{}", describe_task(&d, t))
+        },
+    );
     let rows = d.store.diagnoses(Some(t.0)).unwrap();
     let card: Value = serde_json::from_str(&rows[0].card).unwrap();
     let opts = card["options"].as_array().unwrap();
