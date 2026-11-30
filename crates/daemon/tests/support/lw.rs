@@ -19,6 +19,14 @@ n="$1"
 f="$(find . -name "hang.$n" -not -path "./.git/*" | head -1)"
 if [ -n "$f" ]; then echo $$ > "$(cat "$f")"; sleep 600; fi
 [ -n "$(find . -name "slow.$n" -not -path "./.git/*")" ] && sleep 3
+# `gate.NAME` holds a path P: a tree without `one.txt` waits while P is there, a tree with it
+# while `P.after` is (each at most five minutes), saying so in `<that file>.entered`.
+g="$(find . -name "gate.$n" -not -path "./.git/*" | head -1)"
+if [ -n "$g" ]; then
+  f="$(cat "$g")"; i=0
+  [ -n "$(find . -name one.txt -not -path "./.git/*")" ] && f="$f.after"
+  while [ -f "$f" ] && [ "$i" -lt 1500 ]; do touch "$f.entered"; sleep 0.2; i=$((i + 1)); done
+fi
 echo "1..1"
 if [ -n "$(find . -name "red.$n" -not -path "./.git/*")" ]; then echo "not ok 1 - $n"; exit 1; fi
 if [ "$n" = integration ] && [ -n "$(find . -name joint.a -not -path "./.git/*")" ] && [ -n "$(find . -name joint.b -not -path "./.git/*")" ]; then echo "not ok 1 - $n (joint)"; exit 1; fi

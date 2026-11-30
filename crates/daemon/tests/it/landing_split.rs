@@ -4,6 +4,7 @@
 //! task (or the tasks together) that reproduce the red go back; the rest land.
 
 use crate::support;
+use mason_core::*;
 use support::lw::*;
 use support::*;
 
@@ -153,6 +154,8 @@ fn a_red_batch_reruns_and_bisects_on_the_failing_tests_and_runs_the_whole_suite_
             .iter()
             .any(|b| b.note.contains("bisected on 1 failing test"))
     });
+    // A split that ran only the failing tests lands nothing early (#1396).
+    assert!(!batch_notes(&w).iter().any(|n| n.contains("landed early")));
 }
 
 /// A batch that forms when it holds exactly `size` tasks: these tests depend on who is in
@@ -177,24 +180,84 @@ fn the_half_that_passed_lands_early_and_the_last_task_lands_after_its_own_verifi
     // #1396: of four, one is red. The half {one, two} passes the full checks beside the red
     // half {three, four}: it lands while that half is still searched; the culprit goes back and
     // four lands after being verified on the new base.
+    let (w, [t1, t2, t3, t4]) = while_the_red_half_runs(|w, _| {
+        // Hold the search again at its first run over the base with the passing half in it.
+        std::fs::write(w.s.root.path().join("gate.after"), "").unwrap();
+    });
+    let after = w.s.root.path().join("gate.after");
+    wait_for("the passing half to land during the search", 180, || {
+        w.landed(t1) && w.landed(t2) && w.s.root.path().join("gate.after.entered").exists()
+    });
+    assert!(w.on_main("x/one.txt") && w.on_main("x/two.txt"));
+    assert!(w.sent_back(t3).is_none() && !w.landed(t4));
+    assert!(batch_notes(&w).iter().any(|n| {
+        n.contains("landed early")
+            && n.contains(&format!("#{}", t1.0))
+            && n.contains(&format!("#{}", t2.0))
+    }));
+    std::fs::remove_file(after).unwrap();
+    wait_for("the fourth task to land", 180, || w.landed(t4));
+    wait_for("the culprit to go back", 60, || w.sent_back(t3).is_some());
+    assert!(w.on_main("x/four.txt") && !w.on_main("x/red.integration"));
+}
+
+/// A red batch of four held while the red half {three, four} is running, the half {one, two}
+/// not yet landed: `act` runs there, then the red half goes on.
+fn while_the_red_half_runs(act: impl FnOnce(&W, [TaskId; 4])) -> (W, [TaskId; 4]) {
     let w = world(&full_batch(4), &[]);
+    let gate = w.s.root.path().join("gate");
+    std::fs::write(&gate, "").unwrap();
+    let entered = w.s.root.path().join("gate.entered");
     let t1 = w.task("one", &[("x/one.txt", "1")]);
     let t2 = w.task("two", &[("x/two.txt", "2")]);
-    let t3 = w.task("three", &[("x/red.integration", "boom")]);
+    let t3 = w.task(
+        "three",
+        &[
+            ("x/red.integration", "boom"),
+            ("x/gate.integration", gate.to_str().unwrap()),
+        ],
+    );
     let t4 = w.task("four", &[("x/four.txt", "4")]);
+    let ids = [t1, t2, t3, t4];
+    wait_for("the red half to be running", 180, || entered.exists());
+    act(&w, ids);
+    std::fs::remove_file(&gate).unwrap();
+    (w, ids)
+}
+
+#[test]
+fn a_member_canceled_during_the_search_is_not_landed() {
+    let (w, [t1, t2, t3, t4]) = while_the_red_half_runs(|w, [t1, ..]| {
+        w.d.emit(EventKind::Canceled {
+            task: t1,
+            delete_branch: false,
+        })
+        .unwrap();
+    });
+    wait_for("the other two innocent tasks to land", 180, || {
+        w.landed(t2) && w.landed(t4)
+    });
+    wait_for("the culprit to go back", 60, || w.sent_back(t3).is_some());
+    assert!(!w.landed(t1) && !w.on_main("x/one.txt"));
+}
+
+#[test]
+fn a_half_whose_base_moved_is_verified_again_before_it_lands_early() {
+    let (w, [t1, t2, t3, t4]) = while_the_red_half_runs(|w, _| {
+        w.s.push_files(&[("moved.txt", "moved\n")], "someone else lands");
+    });
     wait_for("all three innocent tasks to land", 180, || {
         w.landed(t1) && w.landed(t2) && w.landed(t4)
     });
     wait_for("the culprit to go back", 60, || w.sent_back(t3).is_some());
-    assert!(w.on_main("x/one.txt") && w.on_main("x/two.txt") && w.on_main("x/four.txt"));
+    assert!(w.on_main("moved.txt") && w.on_main("x/one.txt") && w.on_main("x/two.txt"));
     assert!(!w.on_main("x/red.integration"));
-    wait_for("the batch to say it landed part early", 30, || {
-        batch_notes(&w).iter().any(|n| {
-            n.contains("landed early")
-                && n.contains(&format!("#{}", t1.0))
-                && n.contains(&format!("#{}", t2.0))
-        })
-    });
+    let logs = batch_logs(&w);
+    assert!(
+        logs.iter().any(|(n, _)| n.contains("-early-fold")),
+        "{:?}",
+        logs.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
 }
 
 #[test]
