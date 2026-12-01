@@ -3907,6 +3907,13 @@ fn main() {
                     let restart = a.flag("--restart");
                     let message = a.opt("--message");
                     finish(&a);
+                    // Restarting a running step is the owner's act: say who. An agent inside
+                    // a step is not the owner.
+                    if std::env::var_os("MASON_TASK").is_none()
+                        && std::env::var("MASON_AS").is_err()
+                    {
+                        std::env::set_var("MASON_AS", owner_identity());
+                    }
                     // Without --from the daemon picks: the failed step when the
                     // failure was not about the code, otherwise developing. Say
                     // which before sending.
@@ -3920,7 +3927,7 @@ fn main() {
                     }
                     if t["step"].as_str().is_some_and(|s| s.contains("land")) {
                         println!(
-                            "Task #{id} is in landing: if its batch is running it leaves the batch, and its new commits will not join it"
+                            "Task #{id} is in landing: while a batch holds it the retry is refused; from the queue, --restart takes it out"
                         );
                     }
                     let mut body = from.as_ref().map_or(json!({}), |f| json!({"to": f}));
@@ -4625,6 +4632,22 @@ fn print_report(r: &serde_json::Value) {
         r["flaky"]["sightings"],
         r["open_debts"].as_array().map_or(0, Vec::len)
     );
+    let phases = r["fail_first"].as_array().cloned().unwrap_or_default();
+    if !phases.is_empty() {
+        println!("fail-first (test step rounds that ran a first phase or ended red):");
+        for p in &phases {
+            println!(
+                "  {}: {} round(s), {} red, {} red in the first phase; mean time to first red {}; slot time saved {} ({} round(s) with no estimate)",
+                p["suite"].as_str().unwrap_or("?"),
+                p["rounds"],
+                p["red_rounds"],
+                p["red_in_first_phase"],
+                ms(&p["mean_first_red_ms"]),
+                ms(&p["saved_ms"]),
+                p["saved_unknown"]
+            );
+        }
+    }
     let ledger = r["ledger_runs"].as_array().cloned().unwrap_or_default();
     if !ledger.is_empty() {
         println!("known-red re-runs after landings (wall time; floor is the test-wait floor they ran under):");
