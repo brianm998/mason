@@ -6,6 +6,7 @@
 #     one cancel and one new trigger, and its note says why; a second such stall gets no third
 #     dispatch; running jobs are not cancelled.
 #  3. The GitHub adapter leaves the cancelled run of the same commit out of the verdict.
+#  4. A cargo-only exit script past the extras' budget is left to the exit scripts.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -16,4 +17,6 @@ echo "== 2. the re-dispatch"
 cargo test -q -p mason-daemon --test it -- ci_stuck::
 echo "== 3. the disowned run"
 cargo test -q -p mason-adapters --test github -- disowned
+echo "== 4. the cargo-only extras stay within their time"
+cargo test -q -p mason-daemon --test exit_runner_budget -- a_script_past_the_extras_budget
 echo "OK s1470"
