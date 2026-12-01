@@ -282,6 +282,16 @@ fn validate_testing(def: &Definition, p: &mut Vec<Problem>) {
         if s.build.as_deref().is_some_and(|b| b.trim().is_empty()) {
             p.push(Problem::new(format!("{base}.build"), "must not be empty"));
         }
+        for (i, n) in s.needs.iter().enumerate() {
+            if !mason_testing::valid_need(n) {
+                p.push(Problem::new(
+                    format!("{base}.needs[{i}]"),
+                    format!(
+                        "`{n}` is not a need MASON knows: name a command a job finds on its PATH, like \"xcodegen\", or a variable that must be set, like \"env:ANDROID_HOME\""
+                    ),
+                ));
+            }
+        }
         for r in s.uses.keys() {
             if !def.resources.contains_key(r) {
                 p.push(Problem::new(
