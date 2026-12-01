@@ -1220,7 +1220,7 @@ fn node_split_plan(
     let cfg = d.nodes.cfg(&d.cfg.config_dir);
     let (max, running) = d
         .nodes
-        .usable(&cfg, &rs.suite, &rs.command)
+        .usable(&cfg, project, &rs.suite, &rs.command, &ps.needs)
         .iter()
         .find(|r| r.0.nid == nid)
         .map_or((1, 0), |r| {
