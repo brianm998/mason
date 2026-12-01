@@ -795,7 +795,7 @@ fn three_jobs_of_two_workflows_on_one_compile_error_are_one_task_and_a_fourth_ad
     pass(&d, pid, &r, &b, 20_000).unwrap();
     let all = tasks(&d);
     assert_eq!(all.len(), 1, "{all:#?}");
-    for k in ["CLI Build/build", "CLI Build/lint", "Gherkin/desktop"] {
+    for k in ["CLI Build/build", "same run: lint", "Gherkin/desktop"] {
         assert!(
             all[0].title.contains(k) || all[0].body.contains(k),
             "{k} not named in {}",
