@@ -150,6 +150,7 @@ pub struct Watch {
     stalled: Arc<Mutex<Option<String>>>,
     d: Arc<Daemon>,
     host: String,
+    log: PathBuf,
 }
 
 impl Watch {
@@ -180,6 +181,7 @@ impl Watch {
             stalled.clone(),
             host_id.to_string(),
         );
+        let watched_log = log.clone();
         std::thread::spawn(move || {
             let dir = d2.cfg.hosts_dir().join(&id);
             let mut st = State::new(now_ms());
@@ -234,6 +236,7 @@ impl Watch {
             stalled,
             d: d.clone(),
             host: host_id.to_string(),
+            log: watched_log,
         })
     }
 
@@ -254,6 +257,11 @@ impl Drop for Watch {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.host);
+        // The run is over and its output read: one line on what the Xcode cache did, where a
+        // project uses one (decision 1406). A log that reports no cache is left alone.
+        if self.d.projects().values().any(|p| p.xcode_cache.is_some()) {
+            crate::xcodecache::note_hit_rate(&self.log);
+        }
     }
 }
 

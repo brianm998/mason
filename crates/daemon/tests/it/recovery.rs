@@ -75,6 +75,8 @@ fn card(recommended_repair: bool, quote: &str) -> Value {
         json!({"label": "Cancel the task", "recommended": !recommended_repair, "action": "cancel"});
     json!([{"call": {"tool": "submit_diagnosis", "args": {
         "summary": "fixed.txt is missing from the branch",
+        "cause": "code_defect",
+        "evidence_lines": ["fixed.txt is missing"],
         "quote": quote,
         "options": [cancel, repair]}}}])
 }
@@ -268,6 +270,8 @@ fn a_spent_budget_goes_straight_to_a_handoff() {
 fn an_owner_rejection_is_a_card_and_nothing_is_applied() {
     let card = json!([{"call": {"tool": "submit_diagnosis", "args": {
         "summary": "the owner said no",
+        "cause": "misread_task",
+        "evidence_lines": ["Please do: Rejected"],
         "quote": "Please do: Rejected",
         "no_code_change": true,
         "options": [

@@ -114,6 +114,8 @@ fn diagnosis(rec: &Path, quote: &str) -> Value {
         record(rec, "diagnosis"),
         {"call": {"tool": "submit_diagnosis", "args": {
             "summary": "the last round was red",
+            "cause": "code_defect",
+            "evidence_lines": ["the last round was red"],
             "quote": quote,
             "options": [
                 {"label": "Cancel the task", "recommended": true, "action": "cancel"},
@@ -172,6 +174,9 @@ fn retry(d: &Arc<mason_daemon::Daemon>, t: TaskId, to: &str, message: Option<&st
 }
 
 /// Task #1112's shape: two send-backs with different findings, and the second uses up the rounds.
+/// The task now waits on the review-cap card (task 1381) instead of failing; a retry from there
+/// still carries the findings. Nothing failed, so no diagnosis runs here: the test below shows a
+/// review's findings reaching one. The name is the one scripts/exit/s1114.sh runs.
 #[test]
 fn the_last_reviews_findings_reach_the_history_the_diagnosis_and_the_retried_develop_round() {
     let rec = tempfile::tempdir().unwrap();
@@ -190,12 +195,11 @@ fn the_last_reviews_findings_reach_the_history_the_diagnosis_and_the_retried_dev
                     approve(2)
                 ],
             ],
-            "diagnose": [diagnosis(r, "not yet")],
         }),
         "",
     );
     let t = file_task(&d, "Two reviews say no");
-    wait_state(&d, t, State::Failed, 600);
+    wait_state(&d, t, State::NeedsAttention, 600);
 
     let h = history(&d, t);
     assert_eq!(entries(&h), 2, "{h}");
@@ -211,9 +215,6 @@ fn the_last_reviews_findings_reach_the_history_the_diagnosis_and_the_retried_dev
         "{last}"
     );
     assert_eq!(read(&d, t, "round-reason.txt").as_deref(), Some("fix"));
-
-    let p = diagnosis_prompt(&d, t, r);
-    assert!(p.contains("FINDING-TWO"), "{p}");
 
     retry(&d, t, "develop", Some(NOTE));
     wait_for("the review after the retry", 600, || {
@@ -275,13 +276,16 @@ fn a_retry_from_review_that_approves_removes_the_old_findings() {
         json!({
             "develop": [develop(r, "dev1", "one")],
             "review": [changes("FINDING-ONLY"), [approve(1)]],
+            "diagnose": [diagnosis(r, "not yet")],
         }),
-        "diagnose = false",
+        "",
     );
     let t = file_task(&d, "Reviewed twice");
     wait_state(&d, t, State::Failed, 600);
     let f = read(&d, t, "feedback.txt").expect("kept with no way back");
     assert!(f.contains("FINDING-ONLY"), "{f}");
+    let p = diagnosis_prompt(&d, t, r);
+    assert!(p.contains("FINDING-ONLY"), "{p}");
     retry(&d, t, "review", None);
     wait_state(&d, t, State::Landed, 600);
     assert_eq!(read(&d, t, "feedback.txt"), None);

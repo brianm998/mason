@@ -37,6 +37,9 @@ pub struct CodexAdapter {
     pub parent_env: Option<Vec<(String, String)>>,
     pub host: Option<crate::hosted::HostLaunch>,
     pub sandbox: Option<crate::sandbox::SandboxPolicy>,
+    /// The allowlist proxy the sandbox points at (s1413), kept running as long as
+    /// the adapter is.
+    pub egress: Option<std::sync::Arc<crate::egress::Proxy>>,
 }
 
 /// A string as a TOML basic string, for `-c key=value`.
@@ -69,6 +72,7 @@ impl CodexAdapter {
             parent_env: None,
             host: None,
             sandbox: None,
+            egress: None,
         }
     }
 

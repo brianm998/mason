@@ -46,7 +46,7 @@ fn findings(round: &Value) -> &[Value] {
 }
 
 /// The latest answer to finding `index` of `round`, given by a round after it.
-fn status_of(all: &[Value], round: u64, index: u64) -> Option<String> {
+pub(crate) fn status_of(all: &[Value], round: u64, index: u64) -> Option<String> {
     all.iter()
         .filter(|r| r["round"].as_u64() > Some(round))
         .flat_map(|r| r["earlier"].as_array().into_iter().flatten())

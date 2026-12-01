@@ -64,6 +64,30 @@ class LandingItemsTest {
         assertEquals(listOf(7L), landNowBatches(listOf(h)).map { it.id })
     }
 
+    @Test
+    fun batchHeaderNamesTheSuitesInFlight() {
+        val gh = mason.v1.BatchSuiteProgress(name = "cargo-workspace", place = "GitHub", activity = "step 4 of 7 (cargo test)")
+        val h = BatchLine(
+            id = 1010, running = true, phase = "verifying", phase_ms = 19 * 60_000,
+            state_text = "running suites: cargo-workspace on GitHub, step 4 of 7 (cargo test)",
+            phase_words = "running suites", suites = listOf(gh),
+            members = (1L..6L).map { mason.v1.BatchMember(task = it) },
+        )
+        assertEquals(
+            "Batch #1010 · 6 tasks · running suites · cargo-workspace on GitHub · step 4 of 7 (cargo test) · 19 min",
+            batchHeaderText(LandingBatchGroup(1010, h, emptyList())),
+        )
+        val node = mason.v1.BatchSuiteProgress(
+            name = "cargo-workspace", place = "marmot", done = 1212, total = 3635, total_expected = true,
+        )
+        assertEquals(
+            "Batch #1010 · 6 tasks · running suites · cargo-workspace on marmot · 1,212 of ~3,635 tests · 19 min",
+            batchHeaderText(LandingBatchGroup(1010, h.copy(suites = listOf(node)), emptyList())),
+        )
+        assertEquals("1,212 tests", batchSuiteCount(node.copy(total = 0)))
+        assertEquals("", batchSuiteCount(gh))
+    }
+
     private fun owner(): MonitorModel {
         val m = MonitorModel()
         m.connected = true

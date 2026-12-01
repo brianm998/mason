@@ -346,6 +346,29 @@ pub fn set_waiting(id: &str, why: Option<(Why, u64)>) {
     }
 }
 
+/// The runs whose id begins with `prefix` that wait without a unit: `(suite, why)`.
+pub fn waits_with_prefix(prefix: &str) -> Vec<(String, String)> {
+    let waits: Vec<(String, String)> = WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(id, _)| id.starts_with(prefix))
+        .map(|(id, (why, _))| (id.clone(), why.text()))
+        .collect();
+    let runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    waits
+        .into_iter()
+        .map(|(id, why)| {
+            let suite = runs
+                .get(&id)
+                .map(|e| e.suite.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::batch_progress::suite_of(&id));
+            (suite, why)
+        })
+        .collect()
+}
+
 /// The sentences of the runs of `task` waiting without a unit.
 pub fn waiting_of(d: &crate::daemon::Daemon, task: u64, now: u64) -> Vec<String> {
     let mine: Vec<(Why, u64)> = WAITS
