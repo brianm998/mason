@@ -531,6 +531,20 @@ pub fn wait_for(nid: &str) -> Option<&str> {
     nid.strip_prefix(WAIT)
 }
 
+/// What marks the node id of a run that must go to that node and no other (s1468).
+const ONLY: &str = "only:";
+
+/// The node id of a run that waits for node `nid` and is never sent to another: the base check
+/// of a red found there.
+pub fn only_nid(nid: &str) -> String {
+    wait_nid(&format!("{ONLY}{nid}"))
+}
+
+/// The node of a run marked by [`only_nid`], given the id inside its wait mark.
+pub fn only_for(chosen: &str) -> Option<&str> {
+    chosen.strip_prefix(ONLY)
+}
+
 /// What every reason of a nodes-only run that found no node ends in.
 const NO_GITHUB: &str = "this project has no GitHub setup";
 

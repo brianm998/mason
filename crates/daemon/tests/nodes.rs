@@ -812,6 +812,30 @@ fn a_node_with_no_room_is_not_a_failure_of_the_code() {
     });
 }
 
+/// s1468: a run that finds a tool missing on the node is not a result: the node is not sent that
+/// command again for a while, so the run goes elsewhere.
+#[test]
+fn a_run_that_finds_no_tool_on_the_node_is_environmental_and_placed_elsewhere() {
+    let p = working_pair(2);
+    let s = spec("run-127", None, "mason-no-such-tool-s1468");
+    match run_on_b(&p, &s, &|| None) {
+        Err(Fail::Environmental(why)) => {
+            assert!(why.contains("cannot run") && why.contains("127"), "{why}");
+        }
+        other => panic!("expected an environmental failure, got {other:?}"),
+    }
+    // The node is passed over for it now, and still takes other work.
+    let again = spec("run-127-again", None, "mason-no-such-tool-s1468");
+    assert!(matches!(
+        run_on_b(&p, &again, &|| None),
+        Err(Fail::Environmental(why)) if why.contains("no node is taking work")
+    ));
+    let (_, _, cands) = nodes::candidates_for(&p.a, "scratch", "", "mason-no-such-tool-s1468");
+    assert!(cands.iter().all(|c| !c.covers), "{cands:?}");
+    let f = done(run_on_b(&p, &spec("run-other", None, "echo hi"), &|| None));
+    assert_eq!(f.code, 0);
+}
+
 #[test]
 fn a_node_that_is_off_takes_nothing() {
     let p = working_pair(2);
@@ -2417,6 +2441,7 @@ fn a_node_with_the_documented_length_of_data_dir_runs_jobs_with_long_ids() {
                 mdns: node_doctor::Mdns::Off,
                 tools: vec![],
                 xctest: None,
+                needs: vec![],
             },
             1,
         );

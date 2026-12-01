@@ -655,6 +655,7 @@ fn run_hosted_resuming(
                     &env,
                     nid,
                     &mut refused,
+                    place.map(|(_, s)| s),
                 )?
             }
             crate::remote::Executor::Local => None,
@@ -685,6 +686,7 @@ fn run_hosted_resuming(
                     &env,
                     &room.nid,
                     &mut refused,
+                    place.map(|(_, s)| s),
                 )? {
                     return Ok(ran);
                 }
@@ -874,8 +876,21 @@ fn off_machine_until_placed(
                 cover.units_held(),
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
-                d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env, nid,
+                d,
+                project,
+                id,
+                build,
+                cmd,
+                cwd,
+                limit,
+                log_dir,
+                check,
+                run,
+                watch,
+                env,
+                nid,
                 refused,
+                Some(suite),
             )?,
             rm::Executor::Local => None,
         };
@@ -883,8 +898,21 @@ fn off_machine_until_placed(
         if ran.is_none() && refused.is_none() {
             if let Some(room) = crate::nodes::best_room(d, project, Some(suite)) {
                 ran = run_on_node(
-                    d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env,
-                    &room.nid, refused,
+                    d,
+                    project,
+                    id,
+                    build,
+                    cmd,
+                    cwd,
+                    limit,
+                    log_dir,
+                    check,
+                    run,
+                    watch,
+                    env,
+                    &room.nid,
+                    refused,
+                    Some(suite),
                 )?;
             }
         }
@@ -1080,16 +1108,21 @@ fn run_on_node(
     env: &[(String, String)],
     nid: &str,
     refused: &mut Option<String>,
+    placed: Option<&Suite>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let Some(base_ref) = rm::base_ref_of(d, project) else {
         *refused = Some("the project's base ref is unknown, so no node can be sent the run".into());
         return Ok(None);
     };
-    let spec = rm::with_build(
+    let mut spec = rm::with_build(
         rm::spec_for(project, id, watch, cmd, limit, env, "node", ""),
         build,
     );
+    // A rerun watches no suite: it is still that suite's, for what a node needs to run it.
+    if spec.suite.is_empty() {
+        spec.suite = placed.map(|s| s.name.clone()).unwrap_or_default();
+    }
     let stop = || match check() {
         Stop::No => None,
         Stop::Skipped => Some(rm::StopWhy::Skipped),
