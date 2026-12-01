@@ -290,7 +290,8 @@ impl OwnWait {
 
 impl Daemon {
     fn own_wait(&self, task: TaskId) -> Option<Arc<OwnWait>> {
-        self.own_waits
+        self.live
+            .own_waits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&task)
@@ -298,7 +299,8 @@ impl Daemon {
     }
 
     pub(crate) fn set_own_wait(&self, task: TaskId, w: Arc<OwnWait>) {
-        self.own_waits
+        self.live
+            .own_waits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(task, w);
@@ -307,6 +309,7 @@ impl Daemon {
     /// The agent step of `task` ended.
     pub(crate) fn end_own_wait(&self, task: TaskId) {
         let w = self
+            .live
             .own_waits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
