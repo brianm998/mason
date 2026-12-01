@@ -1661,6 +1661,11 @@ pub struct CiCfg {
     pub infra_judge: bool,
     /// Log phrases that also mean infrastructure, added to the built-in list.
     pub infra_patterns: Vec<String>,
+    /// The largest file MASON fetches from CI for a task, in MB (`fetch_file_mb`, 50): an
+    /// artifact's zip, one file in it, or a job's log.
+    pub fetch_file_mb: u64,
+    /// The most CI files one task keeps, in MB (`fetch_task_mb`, 200).
+    pub fetch_task_mb: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1876,6 +1881,8 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             infra_judge,
             infra_patterns,
             kind,
+            fetch_file_mb: int(t, "fetch_file_mb", crate::cifiles::FILE_MB),
+            fetch_task_mb: int(t, "fetch_task_mb", crate::cifiles::TASK_MB),
             poll_s: int(t, "poll_s", 20),
             timeout_s: int(t, "timeout_s", 7200),
             stuck_after_s: match t.get("stuck_after") {
