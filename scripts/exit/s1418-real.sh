@@ -130,3 +130,4 @@ until [ "$(looks)" -ge $((seen + 2)) ]; do
 done
 [ "$(tasks)" = 1 ] || fail "a second task was filed: $(tasks)"
 echo "ok: one proposed task for one new issue, and no more"
+echo "RESULT s1418-real: one crash issue became one proposed task and no more"
