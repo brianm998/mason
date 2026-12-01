@@ -6,6 +6,7 @@
 //! time so a test can drive it without a daemon; `build` joins it with the store rows.
 
 use crate::daemon::{now_ms, Daemon};
+use mason_adapter_api::contract::DIAGNOSIS_CAUSES;
 use mason_core::introspect::{median, p90};
 use mason_core::{EventKind, FailClass, Next, State, TaskId};
 use mason_engine::{reduce, World};
@@ -34,6 +35,64 @@ pub struct Rows {
     pub batches: Vec<(String, String)>,
     /// The context rows written in the window (s1108).
     pub context: Vec<mason_store::ContextRun>,
+    /// The diagnoses made in the window (task 1395).
+    pub diagnoses: Vec<CauseRow>,
+    /// The post-landing re-runs of known-red tests in the window (task 1380).
+    pub ledger_runs: Vec<mason_store::LedgerRun>,
+}
+
+/// One diagnosis as the per-cause counts read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CauseRow {
+    /// The listed cause it names; `None` is unlabelled.
+    pub cause: Option<String>,
+    pub task: u64,
+    pub project: String,
+    pub at_ms: u64,
+}
+
+impl CauseRow {
+    /// `None` for a session that ended without a verdict: it diagnosed nothing.
+    pub fn of(r: &mason_store::DiagnosisRow, project: String) -> Option<CauseRow> {
+        (r.verdict != "none").then(|| CauseRow {
+            cause: cause_of(&r.args),
+            task: r.task,
+            project,
+            at_ms: r.at_ms,
+        })
+    }
+}
+
+/// The cause a stored diagnosis names, if it is one of the list. A row written before the list
+/// (no cause, or `code`, `outside`, `base`, `pipeline`) has none.
+pub fn cause_of(args: &str) -> Option<String> {
+    let a: Value = serde_json::from_str(args).ok()?;
+    a["cause"]
+        .as_str()
+        .filter(|c| DIAGNOSIS_CAUSES.contains(c))
+        .map(String::from)
+}
+
+/// Diagnoses by cause: a count and one example task (the newest row's) for every listed cause,
+/// and for the unlabelled rows.
+pub fn causes_json(rows: &[CauseRow], project: Option<&str>) -> Value {
+    let rows: Vec<&CauseRow> = rows
+        .iter()
+        .filter(|r| project.is_none_or(|p| p == r.project))
+        .collect();
+    let tally = |cause: Option<&str>| {
+        let of: Vec<_> = rows
+            .iter()
+            .filter(|r| r.cause.as_deref() == cause)
+            .collect();
+        let example = of.iter().max_by_key(|r| r.at_ms).map(|r| r.task);
+        json!({"count": of.len(), "example_task": example})
+    };
+    let by_cause: serde_json::Map<String, Value> = DIAGNOSIS_CAUSES
+        .iter()
+        .map(|c| (c.to_string(), tally(Some(c))))
+        .collect();
+    json!({"total": rows.len(), "by_cause": by_cause, "unlabelled": tally(None)})
 }
 
 #[derive(Default)]
@@ -266,7 +325,9 @@ impl Collector {
             "host_losses": losses,
             "flaky": {"sightings": rows.flaky.len(), "by_test": flaky},
             "open_debts": debts,
+            "diagnoses": causes_json(&rows.diagnoses, project),
             "batches": batch_counts(&rows.batches),
+            "ledger_runs": ledger_times(&rows.ledger_runs, project),
             "context": crate::context::by_fill(
                 rows.context.iter().filter(|r| in_p(&r.project)),
                 &self.sent_back_runs,
@@ -349,6 +410,30 @@ fn batch_counts(batches: &[(String, String)]) -> Value {
     })
 }
 
+/// The wall time of the `~ledger` re-runs, one entry per project, suite and the floor they ran
+/// under (task 1380), the longest total first.
+fn ledger_times(runs: &[mason_store::LedgerRun], project: Option<&str>) -> Value {
+    let mut by: BTreeMap<(&str, &str, u64), Vec<u64>> = BTreeMap::new();
+    for r in runs
+        .iter()
+        .filter(|r| project.is_none_or(|p| p == r.project))
+    {
+        by.entry((&r.project, &r.suite, r.floor_s))
+            .or_default()
+            .push(r.ms);
+    }
+    let mut out: Vec<Value> = by
+        .into_iter()
+        .map(|((p, s, floor), ms)| {
+            json!({"project": p, "suite": s, "floor_s": floor, "runs": ms.len(),
+                   "median_ms": median(ms.clone()), "max_ms": ms.iter().max(),
+                   "total_ms": ms.iter().sum::<u64>()})
+        })
+        .collect();
+    out.sort_by_key(|v| std::cmp::Reverse(v["total_ms"].as_u64()));
+    json!(out)
+}
+
 /// The report for the last `days` days, read once.
 pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
     let to = now_ms();
@@ -364,7 +449,16 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
             c.feed(&se.event);
         }
     }
+    let diagnoses = d
+        .store
+        .diagnoses(None)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.at_ms >= from && r.at_ms < to)
+        .filter_map(|r| CauseRow::of(r, c.project_of(&TaskId(r.task))))
+        .collect();
     let rows = Rows {
+        diagnoses,
         interventions: d
             .store
             .interventions(from)
@@ -401,6 +495,13 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
             .slowest_tests(project, SLOWEST_TESTS)
             .unwrap_or_default(),
         context: d.store.context_runs_since(from).unwrap_or_default(),
+        ledger_runs: d
+            .store
+            .ledger_runs_since(from)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.at_ms < to)
+            .collect(),
         batches: d
             .store
             .batches(project, 2000)
@@ -484,6 +585,63 @@ mod tests {
             "suite `_` is red: N tests failed"
         );
         assert_eq!(suites_in("suite `x` and `y z` and `w`"), vec!["x", "w"]);
+    }
+
+    #[test]
+    fn diagnoses_are_counted_by_cause_with_the_newest_task_as_the_example() {
+        let row = |task, at_ms, project: &str, verdict: &str, args: &str| {
+            let r = mason_store::DiagnosisRow {
+                id: at_ms,
+                task,
+                at_ms,
+                verdict: verdict.into(),
+                args: args.into(),
+                status: "pending".into(),
+                decided_ms: 0,
+                card: String::new(),
+                failed_at: 0,
+            };
+            CauseRow::of(&r, project.into())
+        };
+        assert_eq!(row(9, 1, "p", "none", r#"{"ran_on":"x"}"#), None);
+        let rows: Vec<CauseRow> = [
+            row(1, 10, "p", "retry", r#"{"cause":"flaky_test"}"#),
+            row(2, 30, "p", "retry", r#"{"cause":"flaky_test"}"#),
+            row(3, 20, "p", "retry", r#"{"cause":"flaky_test"}"#),
+            row(4, 40, "p", "explore", r#"{"cause":"plan_gap"}"#),
+            row(5, 50, "q", "repeat", r#"{"cause":"code_defect"}"#),
+            row(6, 60, "p", "retry", r#"{"cause":"outside"}"#),
+            row(7, 70, "p", "handoff", r#"{"summary":"before the cause"}"#),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let v = causes_json(&rows, None);
+        assert_eq!(v["total"], 7, "{v:#}");
+        assert_eq!(v["by_cause"].as_object().unwrap().len(), 9);
+        assert_eq!(
+            v["by_cause"]["flaky_test"],
+            json!({"count": 3, "example_task": 2})
+        );
+        assert_eq!(v["by_cause"]["plan_gap"]["count"], 1);
+        assert_eq!(v["by_cause"]["code_defect"]["example_task"], 5);
+        assert_eq!(
+            v["by_cause"]["base_red"],
+            json!({"count": 0, "example_task": null})
+        );
+        assert_eq!(v["unlabelled"], json!({"count": 2, "example_task": 7}));
+        let p = causes_json(&rows, Some("p"));
+        assert_eq!(p["total"], 6);
+        assert_eq!(p["by_cause"]["code_defect"]["count"], 0);
+        // The report carries the same block.
+        let report = Collector::new(0, DAY_MS).finish(
+            &Rows {
+                diagnoses: rows,
+                ..Default::default()
+            },
+            Some("p"),
+        );
+        assert_eq!(report["diagnoses"], p);
     }
 
     #[test]
@@ -664,6 +822,18 @@ mod tests {
             open_debts: vec![("p".into(), "suite:x".into())],
             batches: vec![],
             context: vec![],
+            diagnoses: vec![],
+            ledger_runs: [("p", 5_000), ("p", 1_000), ("p", 3_000), ("q", 20_000)]
+                .iter()
+                .map(|(p, ms)| mason_store::LedgerRun {
+                    project: p.to_string(),
+                    task: 1,
+                    suite: "cargo~ledger".into(),
+                    ms: *ms,
+                    floor_s: 120,
+                    at_ms: day1,
+                })
+                .collect(),
             slowest: ["a", "b", "c"]
                 .iter()
                 .zip([4_000, 3_000, 1_000])
@@ -715,5 +885,14 @@ mod tests {
         assert_eq!(names, ["a", "b", "c"]);
         assert_eq!(slow[0]["median_ms"], 4_000);
         assert_eq!(slow[0]["share_percent"], 40.0);
+        assert_eq!(
+            v["ledger_runs"],
+            json!([
+                {"project": "q", "suite": "cargo~ledger", "floor_s": 120, "runs": 1,
+                 "median_ms": 20_000, "max_ms": 20_000, "total_ms": 20_000},
+                {"project": "p", "suite": "cargo~ledger", "floor_s": 120, "runs": 3,
+                 "median_ms": 3_000, "max_ms": 5_000, "total_ms": 9_000},
+            ])
+        );
     }
 }

@@ -3576,6 +3576,8 @@ impl Runner {
                 }
             };
             let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // For the batch header's expected totals only (s1444).
+            crate::batch_progress::note_whole(&format!("{prefix}-{n}"), reuse);
             let stop = std::sync::atomic::AtomicBool::new(false);
             let mut r = std::thread::scope(|sc| {
                 sc.spawn(|| self.mirror(&stop));

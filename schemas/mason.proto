@@ -1425,6 +1425,29 @@ message BatchLine {
   uint32 remaining = 17;
   // Every task of the batch with its own standing in it.
   repeated BatchMember members = 18;
+  // s1444: `state_text` without the per-suite detail it ends with; a client that draws
+  // `suites` starts from this. Empty from an older daemon.
+  string phase_words = 19;
+  // The suites in flight now, while the batch runs suites.
+  repeated BatchSuiteProgress suites = 20;
+  // Milliseconds since the batch's runs last reported anything (a count, a message, output or
+  // an answered poll); 0 when the phase has no run to watch.
+  uint64 last_progress_ms = 21;
+}
+
+// One suite of a landing batch in flight.
+message BatchSuiteProgress {
+  string name = 1;
+  // "this Mac", a node's name, "GitHub" or "a node" (while it waits for one).
+  string place = 2;
+  // "waiting for a runner", "building", "step 4 of 7 (cargo test)", ...; empty while tests
+  // are being counted.
+  string activity = 3;
+  // Tests done, 0 before the first is counted (and always for a GitHub run).
+  uint64 done = 4;
+  // Tests in all, 0 when unknown; `total_expected` when it is an expectation, not a report.
+  uint64 total = 5;
+  bool total_expected = 6;
 }
 
 // A task's standing within its batch: "verifying", "parked by blame", "landed", ...
