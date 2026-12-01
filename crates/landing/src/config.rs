@@ -522,6 +522,33 @@ pub fn whole_later_problems(
 mod tests {
     use super::*;
 
+    /// s213 stage 1: its exit script runs the tests named `ci_local`.
+    #[test]
+    fn ci_local_reads_job_suites_and_rejects_malformed_tables() {
+        let c = parse("[ci.local]\n\"unit (linux)\" = [\"alpha\", \"beta\"]\n").unwrap();
+        assert_eq!(c.ci_local["unit (linux)"], ["alpha", "beta"]);
+        for (text, want) in [
+            (
+                "[ci.local]\njob = []\n",
+                "ci.local.job: must be a non-empty list",
+            ),
+            (
+                "[ci.local]\njob = \"alpha\"\n",
+                "ci.local.job: must be a non-empty list",
+            ),
+            (
+                "[ci.local]\njob = [1]\n",
+                "ci.local.job: must be a non-empty list",
+            ),
+            ("[ci]\nlocal = 1\n", "ci.local: write job"),
+            ("[ci.remote]\n", "ci: only `local` is known"),
+            ("ci = 1\n", "ci: write the table [ci.local]"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
+        }
+    }
+
     #[test]
     fn narrow_reads_only_on_the_batch_tier_and_needs_a_full_test_trigger() {
         let c = parse(
