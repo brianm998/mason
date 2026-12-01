@@ -401,7 +401,7 @@ impl Daemon {
             let Some(d) = weak.upgrade() else {
                 return false;
             };
-            crate::attention::sync_alerts(&d);
+            crate::attention::alert_pass(&d);
             crate::notify::tick(&d);
             true
         });
