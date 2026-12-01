@@ -115,6 +115,14 @@ These earlier checks also use something real. They are on this page so that the 
   scratch repository and a token. `S26_REPO=owner/scratch bash scripts/exit/s26-real.sh`
 - **s40-real.sh:** approve and reject through both monitors against a real daemon; no model.
   Needs macOS and Swift. `bash scripts/exit/s40-real.sh`
+- **s1410-real.sh:** a real daemon with the scripted agent reports a flaky new test in its test
+  step; nothing real. `bash scripts/exit/s1410-real.sh`
+- **s1411-real.sh:** real git and a real daemon revert a landed batch that turned the base red; the
+  base's CI is scripted; no real service. `bash scripts/exit/s1411-real.sh`
+- **s1413-real.sh:** the network confinement under the machine's own `sandbox-exec` (macOS); skips
+  where it is not installed. `bash scripts/exit/s1413-real.sh`
+- **s1416-real.sh:** two Xcode builds share a compilation cache store. Needs a Mac with Xcode 26 or
+  later; builds only, runs no tests. `bash scripts/exit/s1416-real.sh`
 
 Record each RESULT line under Results.
 

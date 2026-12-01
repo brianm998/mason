@@ -178,6 +178,25 @@ pub struct Nodes {
     io: Mutex<Option<Arc<dyn crate::node_fleet::FleetIo>>>,
 }
 
+/// How long a node is not sent a suite after a run of it found a tool missing there.
+const REFUSED_MS: u64 = 30 * 60_000;
+
+/// What a node said it cannot run, and which runs found that out.
+#[derive(Default)]
+struct Refusal {
+    until_ms: u64,
+    runs: Vec<String>,
+}
+
+/// What a refusal is kept under: the suite's name, or the command of a run with no suite.
+pub fn refusal_key<'a>(suite_name: &'a str, command: &'a str) -> &'a str {
+    if suite_name.is_empty() {
+        command
+    } else {
+        suite_name
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     discovered: BTreeMap<String, Discovered>,
@@ -186,6 +205,8 @@ struct Inner {
     /// The paired nodes as of the last poll (or add or remove), so a placement decision reads no
     /// store.
     paired: Vec<mason_store::NodeRow>,
+    /// The runs a node could not run for want of a tool (s1468), by `(nid, project, key)`.
+    refused: BTreeMap<(String, String, String), Refusal>,
     /// `[nodes]` as last read, by configuration directory, with the file's stamp.
     cfg: BTreeMap<std::path::PathBuf, (Option<(std::time::SystemTime, u64)>, NodesCfg)>,
 }
@@ -202,6 +223,34 @@ impl Nodes {
             inner: Mutex::new(Inner::default()),
             io: Mutex::new(None),
         }
+    }
+
+    /// Run `run` found that node `nid` cannot run `key` of `project`: the node is not sent it
+    /// for [`REFUSED_MS`]. `false`: this run found the same on this node before, so it is not
+    /// the node's fault alone and its result stands.
+    pub fn refuse(&self, nid: &str, project: &str, key: &str, run: &str, now_ms: u64) -> bool {
+        let mut g = self.lock();
+        let r = g
+            .refused
+            .entry((nid.to_string(), project.to_string(), key.to_string()))
+            .or_default();
+        if r.runs.iter().any(|x| x == run) {
+            return false;
+        }
+        r.runs.push(run.to_string());
+        if r.runs.len() > 50 {
+            r.runs.remove(0);
+        }
+        r.until_ms = now_ms + REFUSED_MS;
+        true
+    }
+
+    /// Is node `nid` held back from runs of `key` of `project` now?
+    pub fn refused(&self, nid: &str, project: &str, key: &str, now_ms: u64) -> bool {
+        self.lock()
+            .refused
+            .get(&(nid.to_string(), project.to_string(), key.to_string()))
+            .is_some_and(|r| now_ms < r.until_ms)
     }
 
     /// The paired nodes and what the last poll of each left.
@@ -245,9 +294,13 @@ impl Nodes {
     pub fn usable(
         &self,
         cfg: &NodesCfg,
+        project: &str,
         suite_name: &str,
         command: &str,
+        needs: &[String],
     ) -> Vec<(mason_store::NodeRow, String, u16, Value)> {
+        let key = refusal_key(suite_name, command);
+        let now = now_ms();
         let g = self.lock();
         let mut out: Vec<(mason_store::NodeRow, String, u16, Value)> = g
             .paired
@@ -258,7 +311,13 @@ impl Nodes {
                     return None;
                 }
                 let s = v.status.clone()?;
-                if !covers_run(&s, suite_name, command) {
+                if !covers_run(&s, suite_name, command, needs) {
+                    return None;
+                }
+                if g.refused
+                    .get(&(r.nid.clone(), project.to_string(), key.to_string()))
+                    .is_some_and(|x| now < x.until_ms)
+                {
                     return None;
                 }
                 let (host, port) = endpoint(r, g.discovered.get(&r.nid));
@@ -367,6 +426,7 @@ async fn poll_one(
     cfg: &NodesCfg,
     row: &mason_store::NodeRow,
     identity: (Vec<u8>, Vec<u8>),
+    needs: &[String],
 ) -> View {
     let before = d.nodes.view(&row.nid).unwrap_or_default();
     let seen = d.nodes.lock().discovered.get(&row.nid).cloned();
@@ -384,10 +444,15 @@ async fn poll_one(
         }
     };
     let settings = cfg.settings_for(&row.name).to_json();
-    match client
-        .request("POST", "/node/status", Some(&settings))
-        .await
-    {
+    // The needs go in the query: an older node ignores it, where a new key in the settings
+    // would be refused.
+    let query: Vec<String> = needs.iter().map(|n| format!("need={n}")).collect();
+    let path = if query.is_empty() {
+        "/node/status".to_string()
+    } else {
+        format!("/node/status?{}", query.join("&"))
+    };
+    match client.request("POST", &path, Some(&settings)).await {
         Ok(r) if r.status == 200 => {
             let s = r.json();
             v.failures = 0;
@@ -441,11 +506,13 @@ pub async fn poll_once(d: &Arc<Daemon>) {
     let Ok(identity) = d.nodes.identity(d) else {
         return;
     };
+    let needs = wanted_needs(d, &cfg);
     let mut set = tokio::task::JoinSet::new();
     for row in rows {
         let (d, cfg, id) = (d.clone(), cfg.clone(), identity.clone());
+        let needs = needs.clone();
         set.spawn(async move {
-            let v = poll_one(&d, &cfg, &row, id).await;
+            let v = poll_one(&d, &cfg, &row, id, &needs).await;
             (row.nid, v)
         });
     }
@@ -718,18 +785,59 @@ pub fn capacity_units(free: u32, held: u32, max: u32, usable: bool) -> u32 {
     }
 }
 
+/// The `needs` of the suite `suite_name` in `project`'s definition as it is now.
+pub fn needs_of(d: &Daemon, project: &str, suite_name: &str) -> Vec<String> {
+    d.project_id_by_name(project)
+        .map(|p| d.current_def(p))
+        .and_then(|def| {
+            def.testing
+                .suites
+                .iter()
+                .find(|s| s.name == suite_name)
+                .map(|s| s.needs.clone())
+        })
+        .unwrap_or_default()
+}
+
+/// Every need that a suite of a project that may use nodes names, in order: what each node is
+/// asked whether it has.
+pub fn wanted_needs(d: &Daemon, cfg: &NodesCfg) -> Vec<String> {
+    let all: std::collections::BTreeSet<String> = d
+        .projects()
+        .iter()
+        .filter(|(_, p)| cfg.allows(&p.id))
+        .flat_map(|(pid, _)| {
+            d.current_def(*pid)
+                .testing
+                .suites
+                .iter()
+                .flat_map(|s| s.needs.clone())
+                .collect::<Vec<_>>()
+        })
+        .filter(|n| mason_testing::valid_need(n))
+        .collect();
+    all.into_iter().collect()
+}
+
 /// Does a node with this status have what a run of `suite` needs? The toolchain names the suite
 /// is known by (`remote::toolchains`) must be installed, and so must the Xcode version its
-/// command names.
+/// command names and each of its `needs`.
 pub fn covers(status: &Value, suite: Option<&mason_testing::Suite>) -> bool {
     match suite {
-        Some(s) => covers_run(status, &s.name, &s.command),
+        Some(s) => covers_run(status, &s.name, &s.command, &s.needs),
         None => true,
     }
 }
 
-/// [`covers`] for a run known by its suite's name and its command.
-pub fn covers_run(status: &Value, suite_name: &str, command: &str) -> bool {
+/// [`covers`] for a run known by its suite's name, its command and what it needs.
+pub fn covers_run(status: &Value, suite_name: &str, command: &str, needs: &[String]) -> bool {
+    // A node that does not say it has a need (an older one says nothing) is not taken to.
+    if needs
+        .iter()
+        .any(|n| status["needs"][n] != Value::Bool(true))
+    {
+        return false;
+    }
     let tc = &status["toolchains"];
     let has = |k: &str| tc[k].as_array().is_some_and(|a| !a.is_empty());
     for t in crate::remote::toolchains(suite_name) {
@@ -862,6 +970,12 @@ pub fn rooms_for(
             if !covers(s, suite) {
                 return None;
             }
+            if suite.is_some_and(|x| {
+                let key = refusal_key(&x.name, &x.command);
+                d.nodes.refused(&r.nid, project, key, now_ms())
+            }) {
+                return None;
+            }
             let name = resource(&r.nid);
             let free = match d.broker.limit(&name) {
                 Some(l) => l.saturating_sub(d.broker.used(&name)),
@@ -894,13 +1008,16 @@ pub fn candidates_for(
         let g = d.nodes.lock();
         (g.paired.clone(), g.views.clone())
     };
+    let needs = needs_of(d, project, suite_name);
+    let key = refusal_key(suite_name, command);
     let cands = rows
         .iter()
         .map(|r| {
             let v = views.get(&r.nid);
             let usable = v.is_some_and(|v| state_of(v, cfg.lost_after_polls).usable());
             let status = v.and_then(|v| v.status.as_ref());
-            let covers = status.is_some_and(|s| covers_run(s, suite_name, command));
+            let covers = status.is_some_and(|s| covers_run(s, suite_name, command, &needs))
+                && !d.nodes.refused(&r.nid, project, key, now_ms());
             let free = status.map_or(0, |s| {
                 let max = s["jobs"]["max"].as_u64().unwrap_or(0);
                 let running = s["jobs"]["running"].as_u64().unwrap_or(0);
@@ -1030,6 +1147,7 @@ fn row_json(row: &mason_store::NodeRow, v: &View, cfg: &NodesCfg, goal: Option<&
         "thermal": s["thermal"], "slots": s["slots"], "jobs": s["jobs"],
         "disk_free_gb": s["disk_free_gb"], "disks": s["disks"],
         "disks_unreadable": s["disks_unreadable"], "toolchains": s["toolchains"],
+        "needs": s["needs"],
         "settings": cfg.settings_for(&row.name).to_json(),
         "polled_ms": v.polled_ms, "last_error": v.last_error,
     })
@@ -1440,6 +1558,40 @@ mod tests {
     }
 
     #[test]
+    fn a_node_is_sent_only_a_suite_whose_needs_it_reports() {
+        let needs = vec!["xcodegen".to_string()];
+        let with = json!({"toolchains": {"rust": ["1.96.0"]}, "needs": {"xcodegen": true}});
+        let without = json!({"toolchains": {"rust": ["1.96.0"]}, "needs": {"xcodegen": false}});
+        // An older node says nothing of needs: it is not taken to have one.
+        let old = json!({"toolchains": {"rust": ["1.96.0"]}});
+        assert!(covers_run(&with, "ios-build", "make", &needs));
+        assert!(!covers_run(&without, "ios-build", "make", &needs));
+        assert!(!covers_run(&old, "ios-build", "make", &needs));
+        assert!(covers_run(&without, "ios-build", "make", &[]));
+        let mut suite =
+            mason_testing::Suite::new("ios-build", "make", mason_testing::ParserKind::Tap);
+        suite.needs = needs;
+        assert!(covers(&with, Some(&suite)));
+        assert!(!covers(&without, Some(&suite)));
+    }
+
+    #[test]
+    fn a_refused_node_is_held_back_for_a_while_and_a_run_is_refused_once() {
+        let n = Nodes::new();
+        assert!(n.refuse("n1", "p", "kotlin-build", "t1r1-a", 1_000));
+        assert!(n.refused("n1", "p", "kotlin-build", 1_000));
+        // Only that node, project and suite.
+        assert!(!n.refused("n2", "p", "kotlin-build", 1_000));
+        assert!(!n.refused("n1", "q", "kotlin-build", 1_000));
+        assert!(!n.refused("n1", "p", "unit", 1_000));
+        // It ends, and the same run finding the same again is judged.
+        assert!(!n.refused("n1", "p", "kotlin-build", 1_000 + REFUSED_MS));
+        assert!(!n.refuse("n1", "p", "kotlin-build", "t1r1-a", 2_000 + REFUSED_MS));
+        assert!(n.refuse("n1", "p", "kotlin-build", "t1r2-a", 2_000 + REFUSED_MS));
+        assert_eq!(refusal_key("", "make"), "make");
+    }
+
+    #[test]
     fn a_node_record_is_read_from_its_txt_keys() {
         let addrs: Vec<std::net::IpAddr> =
             vec!["fe80::1".parse().unwrap(), "10.0.0.7".parse().unwrap()];
@@ -1664,16 +1816,18 @@ mod tests {
     #[test]
     fn a_swift_suite_is_covered_by_a_node_reporting_a_plain_xcode() {
         let node = json!({"toolchains": {"xcode": ["27.0"]}});
-        assert!(covers_run(&node, "swift", "swift test"));
+        assert!(covers_run(&node, "swift", "swift test", &[]));
         assert!(!covers_run(
             &node,
             "swift",
-            "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer swift test"
+            "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer swift test",
+            &[]
         ));
         assert!(!covers_run(
             &json!({"toolchains": {"xcode": []}}),
             "swift",
-            "swift test"
+            "swift test",
+            &[]
         ));
     }
 
@@ -1683,12 +1837,12 @@ mod tests {
         let no = json!({"toolchains": {"xcode": ["27.0"], "xctest": []}});
         let yes = json!({"toolchains": {"xcode": ["27.0"], "xctest": ["testmanagerd"]}});
         let old = json!({"toolchains": {"xcode": ["27.0"]}});
-        assert!(!covers_run(&no, "swift", cmd));
-        assert!(covers_run(&yes, "swift", cmd));
-        assert!(covers_run(&old, "swift", cmd));
+        assert!(!covers_run(&no, "swift", cmd, &[]));
+        assert!(covers_run(&yes, "swift", cmd, &[]));
+        assert!(covers_run(&old, "swift", cmd, &[]));
         // A build, or a swift package's test, does not use it.
-        assert!(covers_run(&no, "swift", "xcodebuild build -scheme X"));
-        assert!(covers_run(&no, "swift", "swift test"));
+        assert!(covers_run(&no, "swift", "xcodebuild build -scheme X", &[]));
+        assert!(covers_run(&no, "swift", "swift test", &[]));
         assert!(runs_xcode_tests(
             "/usr/bin/xcodebuild -scheme X test-without-building"
         ));
