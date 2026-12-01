@@ -300,9 +300,11 @@ pub fn prompt(
          attempt did not fix the red, `repeat` (`note`: the root cause with file:line and what to \
          change, written for the next agent, who sees only this note and the task; \
          `check_at_fault`: true only when the check itself is at fault, red on the base branch \
-         too or caused by the environment, with `check_why` saying what shows it) and `quote` \
-         (1 to 10 lines copied exactly from the logs or code you blame). Give no `options`. You \
-         may not change any file.\n\n{base}"
+         too or caused by the environment, with `check_why` saying what shows it), `cause` (what \
+         went wrong: one of the causes listed below, with `cause_note` for `other`), \
+         `evidence_lines` (1 to 10 lines that back the cause) and `quote` (1 to 10 lines copied \
+         exactly from the logs or code you blame). Give no `options`. You may not change any \
+         file.\n\n{base}"
     )
 }
 
@@ -457,6 +459,8 @@ fn session(
         &args(json!({
             "summary": f.summary, "note": f.note, "check_at_fault": f.check_at_fault,
             "check_why": f.check_why, "quote": submission["quote"],
+            "cause": submission["cause"], "cause_note": submission["cause_note"],
+            "evidence_lines": submission["evidence_lines"],
         })),
         STATUS,
         now_ms(),

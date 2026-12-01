@@ -123,7 +123,7 @@ mason: command-line client for the MASON pipeline
   mason health                        the detectors' findings, verdicts on fixes, recurring jobs, triage review queue
   mason report context [--days N] [--project P]
                                       send-back rate per step by how full the agent's context got
-  mason report [--days N] [--project P]   throughput, send-backs, waits, interventions, host losses, flakes, debts
+  mason report [--days N] [--project P]   throughput, send-backs, waits, interventions, diagnosis causes, host losses, flakes, debts
   mason digest [--days N] [--project P]   landed, interventions, time by state, skips, forced landings (recorded data only)
   mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now (a full test follows the record unless --force)
   mason review [status | run]         the nightly pipeline review: its settings, last and next run; run one now
@@ -4596,6 +4596,21 @@ fn print_report(r: &serde_json::Value) {
         .flatten()
     {
         println!("  {v:>4}  {k}");
+    }
+    let diagnoses = &r["diagnoses"];
+    println!("diagnoses by cause: {}", diagnoses["total"]);
+    let causes = mason_adapter_api::contract::DIAGNOSIS_CAUSES
+        .iter()
+        .map(|c| (*c, &diagnoses["by_cause"][*c]))
+        .chain([("unlabelled", &diagnoses["unlabelled"])]);
+    for (cause, c) in causes {
+        let example = c["example_task"]
+            .as_u64()
+            .map_or(String::new(), |t| format!("  e.g. #{t}"));
+        println!(
+            "  {:>4}  {cause}{example}",
+            c["count"].as_u64().unwrap_or(0)
+        );
     }
     let b = &r["batches"];
     if b["total"].as_u64().is_some_and(|n| n > 0) {
