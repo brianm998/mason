@@ -1729,3 +1729,60 @@ fn a_bulk_change_is_not_repeated_and_says_why() {
     // Each ran once, in the suite's own run.
     assert_eq!(runs_of(&runs), 201);
 }
+
+/// s1462: a test with red history runs first, and its red ends the round before the rest.
+#[test]
+fn a_historically_fragile_test_goes_red_in_the_first_phase() {
+    let log = s_counter().with_extension("phases");
+    // Logs what each run was asked for; with names it runs only `mine`.
+    let checks = CHECKS.replace(
+        "[ -f skip.flag ]",
+        &format!(
+            "echo \"run:$*\" >> {log}\nif [ $# -gt 0 ]; then echo \"1..1\"; if [ -f mine.broken ]; then echo \"not ok 1 - mine\"; exit 1; fi; echo \"ok 1 - mine\"; exit 0; fi\n[ -f skip.flag ]",
+            log = log.display()
+        ),
+    );
+    let s = Scratch::new(
+        "false",
+        json!({"steps": {"develop": [
+            commit(&format!("{HELLO} && echo x > mine.broken"), "break mine"),
+            commit("git rm -q mine.broken && echo y > u2-$(basename \"$PWD\").txt", "fix mine"),
+        ]}}),
+    );
+    s.push_files(
+        &[(".mason/mason.toml", &rerun_def()), ("checks.sh", &checks)],
+        "setup",
+    );
+    let d = start(&s);
+    // Another task's check saw `mine` red lately.
+    d.store
+        .put_red_sightings(9999, "checks", &["mine".to_string()], now_wall_ms())
+        .unwrap();
+    let t = file_it(&d, "Fragile");
+    wait_state(&d, t, State::Landed, 90);
+    assert_eq!(
+        steps_run(&d, t),
+        vec!["develop", "test", "develop", "test", "land"]
+    );
+    let rows: Vec<_> = d
+        .store
+        .round_phases_since(0)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.task == t.0)
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    // The first round ended red in its first phase; the second passed it and ran the rest.
+    assert!(rows[0].red_first, "{rows:?}");
+    assert!(rows[0].first_red_ms.is_some(), "{rows:?}");
+    assert!(!rows[1].red_first, "{rows:?}");
+    assert!(rows[1].first_red_ms.is_none(), "{rows:?}");
+    assert!(rows[1].phase1_ms.is_some(), "{rows:?}");
+    let runs = std::fs::read_to_string(&log).unwrap();
+    let runs: Vec<&str> = runs.lines().collect();
+    let whole = runs.iter().position(|r| *r == "run:").expect("a whole run");
+    // Before any whole run: the red first phase (and its reruns), then the second round's
+    // green first phase. Each asked for `mine` alone.
+    assert!(whole >= 2, "{runs:?}");
+    assert!(runs[..whole].iter().all(|r| *r == "run:mine"), "{runs:?}");
+}
