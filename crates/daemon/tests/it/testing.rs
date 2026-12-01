@@ -273,6 +273,70 @@ fn a_baseline_failure_is_excused_but_a_new_failure_is_the_tasks() {
 }
 
 #[test]
+fn the_ledger_rerun_has_the_short_floor_and_a_wait_that_cannot_succeed_stays_ledgered() {
+    // The suite's `rerun` command is what the ledger run executes. It stands for a test that
+    // waits for something that never comes: it says the floor it was given and fails at once,
+    // so nothing here depends on how long anything takes.
+    const LEDGER: &str = r##"#!/bin/sh
+echo "1..1"
+echo "# MASON_TEST_MIN_WAIT_S=${MASON_TEST_MIN_WAIT_S:-unset}"
+echo "not ok 1 - stuck"
+exit 1
+"##;
+    let s = world(
+        vec![commit(HELLO, "add hello")],
+        &[("ledger.sh", LEDGER)],
+        &def(r#"rerun = "sh ledger.sh {tests}""#, "", ""),
+    );
+    let d = start(&s);
+    let t = file_it(&d, "Fix stuck");
+    d.store
+        .ledger_seen_red("checks", "stuck", "base", "", 1)
+        .unwrap();
+    d.store.ledger_set_fix("checks", "stuck", t.0).unwrap();
+    wait_state(&d, t, State::Landed, 90);
+    let entry = || {
+        d.store
+            .ledger()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.suite == "checks" && r.test == "stuck")
+    };
+    // The run's time is recorded before the entry is reopened.
+    wait_for("the ledger run to reopen the entry", 90, || {
+        entry().is_some_and(|r| r.note.contains("still red"))
+    });
+    // Still there after the reopen. Its fix link may already name the follow-up task.
+    assert!(entry().is_some(), "reopened, not lifted");
+    let logs: Vec<String> = std::fs::read_dir(d.cfg.task_dir(t.0).join("ledger"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    let floors: Vec<&str> = logs
+        .iter()
+        .flat_map(|l| l.lines())
+        .filter(|l| l.contains("MASON_TEST_MIN_WAIT_S="))
+        .map(str::trim)
+        .collect();
+    for f in &floors {
+        println!("ledger run log: {f}");
+    }
+    assert!(!floors.is_empty(), "{logs:?}");
+    assert!(
+        floors.iter().all(|f| *f == "# MASON_TEST_MIN_WAIT_S=120"),
+        "{floors:?}"
+    );
+    let runs = d.store.ledger_runs_since(0).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (runs[0].suite.as_str(), runs[0].task, runs[0].floor_s),
+        ("checks~ledger", t.0, 120)
+    );
+}
+
+#[test]
 fn only_what_the_impact_map_selects_runs_and_nothing_selected_is_untested() {
     let more = "[impact]\n\"docs/**\" = []\n\"src/**\" = [\"checks\"]\n";
     let s = world(

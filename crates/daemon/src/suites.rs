@@ -7230,6 +7230,25 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
         });
 }
 
+/// The test-wait floor, in seconds, of a `~ledger` re-run (#1380): its tests are expected to
+/// fail, and one that waits for something that never comes would sit out the whole floor of an
+/// ordinary run. `MASON_LEDGER_MIN_WAIT_S` in the daemon's environment overrides it.
+const LEDGER_MIN_WAIT_S: u64 = 120;
+
+/// The floor [`LEDGER_MIN_WAIT_S`] stands for, given the override's value: anything but a
+/// whole number of seconds above zero leaves the default, as the tests' `floor_from` does.
+fn ledger_floor(over: Option<&str>) -> u64 {
+    over.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(LEDGER_MIN_WAIT_S)
+}
+
+/// What a `~ledger` re-run adds to its commands' environment. It replaces an inherited value
+/// and the project's `[remote_runs] test_env` one; no other run is given it.
+fn ledger_env(floor_s: u64) -> Vec<(String, String)> {
+    vec![("MASON_TEST_MIN_WAIT_S".to_string(), floor_s.to_string())]
+}
+
 /// Run the ledger's tests for fix `task` once on the base branch's tip. A test that passes
 /// is lifted. One still red reopens its entry with a note beside the fix task and gets a
 /// follow-up task that links it. A test the run did not execute stays as it is.
@@ -7277,6 +7296,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         git::remove_worktree(&p.path, &wt);
         return Err(e);
     }
+    let floor_s = ledger_floor(std::env::var("MASON_LEDGER_MIN_WAIT_S").ok().as_deref());
     let who = Who {
         d: d.clone(),
         task: None,
@@ -7285,7 +7305,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         log_dir: dir.clone(),
         id_prefix: format!("ledger{}", task.0),
         sink: None,
-        env: vec![],
+        env: ledger_env(floor_s),
         trust_base: true,
         members: Members::default(),
         reuse: None,
@@ -7323,7 +7343,31 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 &tests.iter().map(|f| quote(f)).collect::<Vec<_>>().join(" "),
             );
         }
+        tracing::info!(
+            task = task.0,
+            suite = %s.name,
+            "ledger run with MASON_TEST_MIN_WAIT_S={floor_s}"
+        );
+        let began = std::time::Instant::now();
         let r = run_suite(&who, &p.path, &lock, &def, &s, &wt, &tree, &mut |_| {});
+        // Only a run that ran and finished has a wall time to report: not one stopped, cut off
+        // by the network, or answered from the evidence of an earlier run.
+        let ran = match &r {
+            SuiteRun::Done { outcome, .. } => {
+                !matches!(outcome, SuiteOutcome::Reused | SuiteOutcome::Skipped)
+            }
+            SuiteRun::Product { .. } => true,
+            SuiteRun::Gone | SuiteRun::Network { .. } => false,
+        };
+        if ran {
+            let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Err(e) = d
+                .store
+                .record_ledger_run(&p.id, task.0, &s.name, ms, floor_s, now_ms())
+            {
+                tracing::warn!(task = task.0, "ledger run time not recorded: {e}");
+            }
+        }
         let red = match r {
             SuiteRun::Done {
                 outcome: SuiteOutcome::Proven,
@@ -8973,5 +9017,38 @@ mod debt_units_tests {
         );
         assert!(c.contains("bash scripts/cargo-only.sh run"), "{c}");
         assert!(c.ends_with("exit $mason_co"), "{c}");
+    }
+}
+
+#[cfg(test)]
+mod ledger_floor_tests {
+    use super::*;
+
+    #[test]
+    fn the_ledger_floor_is_120_unless_the_one_setting_names_another() {
+        assert_eq!(ledger_floor(None), 120);
+        assert_eq!(ledger_floor(Some(" 300 ")), 300);
+        for bad in ["", "0", "-1", "2m"] {
+            assert_eq!(ledger_floor(Some(bad)), 120, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_ledger_run_adds_one_floor_that_replaces_an_inherited_one() {
+        let env = ledger_env(LEDGER_MIN_WAIT_S);
+        assert_eq!(
+            env,
+            vec![("MASON_TEST_MIN_WAIT_S".to_string(), "120".to_string())]
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "env | grep '^MASON_TEST_MIN_WAIT_S='"])
+            .env("MASON_TEST_MIN_WAIT_S", "900")
+            .envs(env)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "MASON_TEST_MIN_WAIT_S=120\n"
+        );
     }
 }

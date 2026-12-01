@@ -316,7 +316,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
              recommended, each complete enough to carry out without further questions. An option's \
              action is 'retry' (run again from a step, with a note for the next agent), 'explore' \
              (the plan does not hold: back to exploring, with the reason), 'close' (the work is \
-             already done or a duplicate, with evidence) or 'cancel'. When the cause is outside the code \
+             already done or a duplicate, with evidence) or 'cancel'. When the cause is not the task's own work \
              an option may also 'file_task' (a ticket for the cause), 'land_now' (the owner's Land \
              now, with its debt), 'wait_for' (hold behind an open task) or 'open_session' (an owner \
              session seeded with your findings), and carries several as `actions`, applied in order. \
@@ -365,11 +365,12 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "check_why": {"type": "string", "description": "When check_at_fault: what shows it"}},
                     "required": ["note"]},
                 "quote": {"type": "string", "description": "The decisive lines, copied exactly from the failure output, the test log or the code you blame (1 to 10 lines). The contract checks that they are there."},
-                "cause": {"type": "string", "enum": ["code", "outside", "base", "pipeline"], "description": "Whose fault it is: the task's own code, or something outside it (outside), the base branch (base) or MASON (pipeline). When it is not the code, the recommended option must contain a fix-later action (file_task, or wait_for on an open task) and a fix-now action (land_now, retry, wait_for or open_session). land_now is allowed only when every one of the task's own suites is green, or red the same way on the base"},
+                "cause": {"type": "string", "enum": DIAGNOSIS_CAUSES, "description": "What went wrong. The task's own work: plan_gap (the plan missed or got something wrong), misread_task (the task was misunderstood), missing_test (a test is missing or too weak to catch the problem), code_defect (the code is wrong). Anything else: flaky_test, base_red (the base branch is already red), environment (the machine, the network or an outside service), pipeline_defect (MASON itself), other (say what in `cause_note`). Back it with `evidence_lines`. For a cause that is not the task's own work, the recommended option must contain a fix-later action (file_task, or wait_for on an open task) and a fix-now action (land_now, retry, wait_for or open_session). land_now is allowed only when every one of the task's own suites is green, or red the same way on the base"},
+                "cause_note": {"type": "string", "description": "cause other: what the cause is, up to 300 characters"},
                 "no_code_change": {"type": "boolean", "description": "true only if the task's code needs no change and running it again is expected to pass (a flaky or environment failure); a recommended retry is then applied by itself"},
-                "evidence_lines": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "The decisive lines, at most 10"}
+                "evidence_lines": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string"}, "description": "The decisive lines that back the cause, 1 to 10"}
             }),
-            &["summary"],
+            &["summary", "cause", "evidence_lines"],
         ),
         "submit_triage" => s(
             "End your triage with a verdict. 'answer': the question can be settled from the task, \
@@ -650,20 +651,33 @@ pub fn check_quote(quote: &str, materials: &[(String, String)]) -> Result<(), St
 }
 
 /// The problems of a `submit_diagnosis`: a card of 2 to 4 options, exactly one recommended,
-/// each with an action that carries what it needs.
+/// each with an action that carries what it needs. Every shape names a cause and its evidence.
 fn diagnosis_problems(a: &Value, p: &mut Vec<String>) {
     text(a, "summary", 2000, p);
     if a.get("no_code_change").is_some_and(|c| !c.is_boolean()) {
         p.push("no_code_change: must be true or false".into());
     }
     match a.get("evidence_lines") {
-        None => {}
         Some(Value::Array(l))
-            if l.len() <= crate::card::EVIDENCE_LINES && l.iter().all(Value::is_string) => {}
-        Some(_) => p.push(format!(
-            "evidence_lines: at most {} strings",
+            if (1..=crate::card::EVIDENCE_LINES).contains(&l.len())
+                && l.iter()
+                    .all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty())) => {}
+        _ => p.push(format!(
+            "evidence_lines: required, 1 to {} non-empty strings that back the cause",
             crate::card::EVIDENCE_LINES
         )),
+    }
+    // Every shape names what went wrong (task 1395).
+    let cause = a.get("cause").and_then(Value::as_str);
+    let cause = cause.filter(|c| DIAGNOSIS_CAUSES.contains(c));
+    if cause.is_none() {
+        p.push(format!(
+            "cause: required, one of {}",
+            DIAGNOSIS_CAUSES.join(", ")
+        ));
+    }
+    if cause == Some("other") {
+        text(a, "cause_note", CAUSE_NOTE_MAX, p);
     }
     // A repeated red (task 1269): a note for the next round stands in for the card.
     if let Some(r) = a.get("repeat") {
@@ -746,32 +760,23 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>) {
         }
         p.extend(q.into_iter().map(|m| format!("options[{i}].{m}")));
     }
-    match a.get("cause") {
-        None => {}
-        Some(c) => match c.as_str() {
-            Some(c) if DIAGNOSIS_CAUSES.contains(&c) => {
-                // A cause that is not the task's own code is put right later, and the task is
-                // moved now: the recommended option does both.
-                if c != "code" && p.is_empty() {
-                    let names = option_names.first().cloned().unwrap_or_default();
-                    let has = |set: &[&str]| names.iter().any(|n| set.contains(&n.as_str()));
-                    if !has(&FIX_LATER) {
-                        p.push(format!(
-                            "cause {c:?} is not the task's code: the recommended option must put the cause right later (a `file_task`, or a `wait_for` on an open task that covers it)"
-                        ));
-                    }
-                    if !has(&FIX_NOW) {
-                        p.push(format!(
-                            "cause {c:?} is not the task's code: the recommended option must also move the task now (`land_now`, `retry`, `wait_for` or `open_session`)"
-                        ));
-                    }
-                }
+    // A cause that is not the task's own work is put right later, and the task is moved now:
+    // the recommended option does both.
+    if let Some(c) = cause.filter(|c| is_outside(c)) {
+        if p.is_empty() {
+            let names = option_names.first().cloned().unwrap_or_default();
+            let has = |set: &[&str]| names.iter().any(|n| set.contains(&n.as_str()));
+            if !has(&FIX_LATER) {
+                p.push(format!(
+                    "cause {c:?} is not the task's own work: the recommended option must put the cause right later (a `file_task`, or a `wait_for` on an open task that covers it)"
+                ));
             }
-            _ => p.push(format!(
-                "cause: must be one of {}",
-                DIAGNOSIS_CAUSES.join(", ")
-            )),
-        },
+            if !has(&FIX_NOW) {
+                p.push(format!(
+                    "cause {c:?} is not the task's own work: the recommended option must also move the task now (`land_now`, `retry`, `wait_for` or `open_session`)"
+                ));
+            }
+        }
     }
 }
 
@@ -784,8 +789,29 @@ pub const HANDOFF_BRIEF_MAX: usize = 4000;
 /// Most actions one option may carry out, in order.
 pub const MAX_ACTIONS: usize = 4;
 
-/// What a diagnosis may say the cause was. `code` is the task's own work; the others are not.
-pub const DIAGNOSIS_CAUSES: [&str; 4] = ["code", "outside", "base", "pipeline"];
+/// What a diagnosis may say went wrong (task 1395).
+pub const DIAGNOSIS_CAUSES: [&str; 9] = [
+    "plan_gap",
+    "misread_task",
+    "missing_test",
+    "code_defect",
+    "flaky_test",
+    "base_red",
+    "environment",
+    "pipeline_defect",
+    "other",
+];
+
+/// The causes that are the task's own work.
+pub const TASK_OWN_CAUSES: [&str; 4] = ["plan_gap", "misread_task", "missing_test", "code_defect"];
+
+/// The longest note that says what an `other` cause is.
+pub const CAUSE_NOTE_MAX: usize = 300;
+
+/// Whether `cause` is a listed cause that is not the task's own work.
+pub fn is_outside(cause: &str) -> bool {
+    DIAGNOSIS_CAUSES.contains(&cause) && !TASK_OWN_CAUSES.contains(&cause)
+}
 
 /// Actions that put the cause right later: a ticket, or waiting on one that exists.
 pub const FIX_LATER: [&str; 2] = ["file_task", "wait_for"];
@@ -2077,34 +2103,37 @@ mod tests {
         let open = json!({"action": "open_session", "where": "base", "brief": "look"});
         let cancel = json!({"label": "Cancel", "recommended": false, "action": "cancel"});
         let card = |cause: &str, acts: Vec<Value>| {
-            json!({"summary": "s", "quote": "q", "cause": cause, "options": [
+            json!({"summary": "s", "quote": "q", "cause": cause, "cause_note": "n",
+                "evidence_lines": ["e"], "options": [
                 {"label": "Both", "recommended": true, "actions": acts}, cancel.clone()]})
         };
         // Both halves: accepted, in either order.
-        assert!(ok(card("outside", vec![file.clone(), land.clone()])).is_ok());
-        assert!(ok(card("base", vec![land.clone(), file.clone()])).is_ok());
-        assert!(ok(card("pipeline", vec![file.clone(), retry.clone()])).is_ok());
-        assert!(ok(card("outside", vec![file.clone(), open.clone()])).is_ok());
+        assert!(ok(card("flaky_test", vec![file.clone(), land.clone()])).is_ok());
+        assert!(ok(card("base_red", vec![land.clone(), file.clone()])).is_ok());
+        assert!(ok(card("pipeline_defect", vec![file.clone(), retry.clone()])).is_ok());
+        assert!(ok(card("environment", vec![file.clone(), open.clone()])).is_ok());
         // A wait on an existing open task is both: it holds the task and the cause is covered.
-        assert!(ok(card("outside", vec![wait.clone()])).is_ok());
+        assert!(ok(card("environment", vec![wait.clone()])).is_ok());
         // Only Land now, or only the ticket: refused, and the words say which half is missing.
-        let e = ok(card("outside", vec![land.clone()])).unwrap_err();
-        assert!(format!("{e:?}").contains("later"), "{e:?}");
-        let e = ok(card("outside", vec![file.clone()])).unwrap_err();
-        assert!(format!("{e:?}").contains("now"), "{e:?}");
-        // The task's own code needs neither.
-        assert!(ok(card("code", vec![retry.clone()])).is_ok());
-        assert!(
-            ok(json!({"summary": "s", "quote": "q", "options": [
-            {"label": "Land", "recommended": true, "action": "land_now", "reason": "r"},
-            cancel.clone()]}))
-            .is_ok(),
-            "no cause given: #1044's card"
-        );
-        assert!(
-            ok(card("weather", vec![retry.clone()])).is_err(),
-            "an unknown cause"
-        );
+        for cause in [
+            "flaky_test",
+            "base_red",
+            "environment",
+            "pipeline_defect",
+            "other",
+        ] {
+            let e = ok(card(cause, vec![land.clone()])).unwrap_err();
+            assert!(format!("{e:?}").contains("later"), "{cause}: {e:?}");
+            let e = ok(card(cause, vec![file.clone()])).unwrap_err();
+            assert!(format!("{e:?}").contains("now"), "{cause}: {e:?}");
+        }
+        // The task's own work needs neither.
+        for cause in TASK_OWN_CAUSES {
+            assert!(ok(card(cause, vec![retry.clone()])).is_ok(), "{cause}");
+        }
+        for old in ["weather", "code", "outside", "base", "pipeline"] {
+            assert!(ok(card(old, vec![retry.clone()])).is_err(), "{old}");
+        }
         // Each action carries what it needs.
         for bad in [
             json!({"action": "file_task", "project": "mason", "title": "t"}),
@@ -2114,17 +2143,65 @@ mod tests {
             json!({"action": "file_task", "project": "m", "title": "t", "body": "b", "priority": "urgent"}),
             json!({"action": "rm_rf"}),
         ] {
-            assert!(ok(card("code", vec![bad.clone()])).is_err(), "{bad}");
+            assert!(ok(card("code_defect", vec![bad.clone()])).is_err(), "{bad}");
         }
         // At most four actions, at least one.
-        assert!(ok(card("code", vec![retry.clone(); 5])).is_err());
-        assert!(ok(card("code", vec![])).is_err());
+        assert!(ok(card("code_defect", vec![retry.clone(); 5])).is_err());
+        assert!(ok(card("code_defect", vec![])).is_err());
+    }
+
+    #[test]
+    fn every_diagnosis_names_a_listed_cause_with_evidence() {
+        let check = |v: &Value| validate("submit_diagnosis", v);
+        let options = json!({"summary": "s", "quote": "q", "options": [
+            {"label": "a", "recommended": true, "action": "cancel"},
+            {"label": "b", "recommended": false, "action": "cancel"}]});
+        let repeat = json!({"summary": "s", "quote": "q", "repeat": {"note": "n"}});
+        let handoff = json!({"summary": "s", "handoff": {"brief": "b"}});
+        for shape in [options, repeat, handoff] {
+            let mut ok = shape.clone();
+            ok["cause"] = json!("code_defect");
+            ok["evidence_lines"] = json!(["x.rs:1 the line"]);
+            assert!(check(&ok).is_ok(), "{ok}");
+            for (key, bad) in [
+                ("cause", None),
+                ("cause", Some(json!("weather"))),
+                ("cause", Some(json!(3))),
+                ("evidence_lines", None),
+                ("evidence_lines", Some(json!([]))),
+                ("evidence_lines", Some(json!([" "]))),
+            ] {
+                let mut v = ok.clone();
+                match &bad {
+                    Some(b) => v[key] = b.clone(),
+                    None => {
+                        v.as_object_mut().unwrap().remove(key);
+                    }
+                }
+                let why = check(&v).unwrap_err().join("\n");
+                assert!(why.contains(&format!("{key}: required")), "{v}: {why}");
+            }
+            let mut other = ok.clone();
+            other["cause"] = json!("other");
+            let why = check(&other).unwrap_err().join("\n");
+            assert!(why.contains("cause_note: required"), "{why}");
+        }
+        // Each of the nine is accepted in the shape it needs, `other` with its note.
+        for cause in DIAGNOSIS_CAUSES {
+            let card = json!({"summary": "s", "quote": "q", "cause": cause, "cause_note": "what",
+                "evidence_lines": ["e"], "options": [
+                {"label": "a", "recommended": true, "actions": [
+                    {"action": "wait_for", "task": 1}]},
+                {"label": "b", "recommended": false, "action": "cancel"}]});
+            assert!(check(&card).is_ok(), "{cause}");
+        }
     }
 
     #[test]
     fn a_repeated_red_diagnosis_is_a_note_with_a_quote() {
         let ok = |v: Value| validate("submit_diagnosis", &v).is_ok();
         let base = json!({"summary": "s", "quote": "left == right",
+            "cause": "code_defect", "evidence_lines": ["e"],
             "repeat": {"note": "change foo.rs:12"}});
         assert!(ok(base.clone()));
         let mut at_fault = base.clone();
@@ -2155,7 +2232,10 @@ mod tests {
             }
             o
         };
-        let card = |o: Vec<Value>| json!({"summary": "s", "quote": "q", "options": o});
+        let card = |o: Vec<Value>| {
+            json!({"summary": "s", "quote": "q", "cause": "code_defect",
+            "evidence_lines": ["e"], "options": o})
+        };
         assert!(ok(card(vec![repair(true, json!({})), cancel.clone()])));
         assert!(ok(card(vec![
             repair(true, json!({"to_step": "test"})),
@@ -2174,14 +2254,22 @@ mod tests {
         assert!(ok(card(vec![unblock, release])));
         // A hand-off stands in for the options, and not beside them.
         assert!(ok(
-            json!({"summary": "s", "handoff": {"brief": "what failed, how to resume"}})
+            json!({"summary": "s", "cause": "code_defect", "evidence_lines": ["e"], "handoff": {"brief": "what failed, how to resume"}})
         ));
-        assert!(!ok(json!({"summary": "s", "handoff": {"brief": " "}})));
-        assert!(!ok(json!({"summary": "s", "handoff": {}})));
-        assert!(!ok(json!({"summary": "s", "handoff": {"brief": "b"},
-            "quote": "q", "options": [repair(true, json!({})), cancel.clone()]})));
+        assert!(!ok(
+            json!({"summary": "s", "cause": "code_defect", "evidence_lines": ["e"], "handoff": {"brief": " "}})
+        ));
+        assert!(!ok(
+            json!({"summary": "s", "cause": "code_defect", "evidence_lines": ["e"], "handoff": {}})
+        ));
+        assert!(!ok(
+            json!({"summary": "s", "cause": "code_defect", "evidence_lines": ["e"], "handoff": {"brief": "b"},
+            "quote": "q", "options": [repair(true, json!({})), cancel.clone()]})
+        ));
         let long = "x".repeat(HANDOFF_BRIEF_MAX + 1);
-        assert!(!ok(json!({"summary": "s", "handoff": {"brief": long}})));
+        assert!(!ok(
+            json!({"summary": "s", "cause": "code_defect", "evidence_lines": ["e"], "handoff": {"brief": long}})
+        ));
     }
 
     #[test]
@@ -2198,7 +2286,10 @@ mod tests {
         let close = json!({"label": "Close it", "recommended": false, "action": "close",
                            "kind": "already_done", "evidence": "commit abc"});
         let cancel = json!({"label": "Cancel it", "recommended": false, "action": "cancel"});
-        let card = |o: Vec<Value>| json!({"summary": "s", "quote": "q", "options": o});
+        let card = |o: Vec<Value>| {
+            json!({"summary": "s", "quote": "q", "cause": "code_defect",
+            "evidence_lines": ["e"], "options": o})
+        };
         assert!(ok(card(vec![retry(true), explore(false)])));
         assert!(ok(card(vec![
             retry(true),

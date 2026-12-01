@@ -560,6 +560,7 @@ fn the_facts_are_written_into_the_worktree_and_the_submission_needs_the_result()
         "digest-window.json",
         "failed-tasks.json",
         "diagnoses.json",
+        "diagnosis-causes.json",
         "retries.json",
         "interventions.json",
         "health.json",
