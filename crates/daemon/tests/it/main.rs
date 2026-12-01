@@ -23,6 +23,7 @@ mod batch_jobs;
 mod batch_remote_hold;
 mod blockers;
 mod bug_alerts;
+mod cancel_no_relaunch;
 mod ci_cancel;
 mod ci_fetch;
 mod ci_infra;
