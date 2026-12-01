@@ -461,6 +461,31 @@ pub fn own_tests(store: &mason_store::Store, suite: &str, task: u64) -> Vec<Stri
         .collect()
 }
 
+/// The name a fix is filed and found under. A bare `build` stands for one suite's build, and
+/// every suite has one, so it carries the suite's name.
+pub fn fix_name(suite: &str, test: &str) -> String {
+    if test == "build" {
+        format!("{suite} build")
+    } else {
+        test.to_string()
+    }
+}
+
+/// File (or find) the fix of a ledger entry that has none, and point the entry at it (s1469).
+/// `None` if there is no task to point at.
+pub fn fix_entry(
+    d: &std::sync::Arc<crate::daemon::Daemon>,
+    ledger_suite: &str,
+    s: &Seen,
+    test: &str,
+) -> Option<u64> {
+    if let Fix::Task(n) = file_fix(d, s, &fix_name(ledger_suite, test))? {
+        let _ = d.store.ledger_set_fix(ledger_suite, test, n);
+        return Some(n);
+    }
+    None
+}
+
 /// Put the tests seen red at the base into the ledger and give each a fix: the first
 /// sighting adds the entry and files (or finds) one task, later sightings only refresh it.
 /// Names that are not test names are never added. Returns `(test, fix)` for every test.
@@ -521,16 +546,19 @@ pub fn record_red(
     out
 }
 
-/// Run `cmd` (after `build`, if any) in a throwaway worktree at `base`; the failing names.
+/// Run `cmd` (after `build`, if any) in a throwaway worktree at `base`; the failing names,
+/// relative to the repository, each once. With `suite`, its parser reads the output too.
 /// `None` if the worktree, the run or its time limit did not give a result.
 /// The third part says whether the output shows every test of `expect` ran (true when
-/// `expect` is empty): a run that ran none of them proves nothing about them.
+/// `expect` is empty): a run that ran none of them proves nothing about them. A build that
+/// passed prints none of the locations it was asked about, and counts as having run them.
 pub(crate) fn run_at_base(
     c: &Ctx,
     base: &str,
     build: Option<&str>,
     cmd: &str,
     expect: &[String],
+    suite: Option<&mason_testing::Suite>,
 ) -> Option<(Vec<String>, String, bool)> {
     let repo = &c.project.path;
     let wt = c.task_dir().join(format!("base-r{}", c.run.0));
@@ -581,9 +609,9 @@ pub(crate) fn run_at_base(
             .as_ref()
             .map_or(c.project.test_timeout, |a| a.value);
         let end = Instant::now() + limit;
-        loop {
+        let passed = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => break status.success(),
                 Ok(None) if Instant::now() >= end => {
                     let _ = Command::new("kill")
                         .args(["-KILL", &format!("-{}", child.id())])
@@ -595,14 +623,31 @@ pub(crate) fn run_at_base(
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
                 Err(_) => return None,
             }
-        }
+        };
         let text = std::fs::read(&log)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
+        let mut failing = crate::rerun::failing_names(&text);
+        let read = suite.and_then(|s| {
+            let results = match &s.results_file {
+                Some(f) => std::fs::read_to_string(wt.join(f)).ok()?,
+                None => text.clone(),
+            };
+            mason_testing::parse::parse(s.parser, &results, s).ok()
+        });
+        let mut built = false;
+        if let Some(r) = read {
+            let names = r.failed_names();
+            built = passed
+                && names.is_empty()
+                && !r.cases.is_empty()
+                && expect.iter().all(|t| crate::baselift::is_pseudo(t));
+            failing.extend(names);
+        }
         Some((
-            crate::rerun::failing_names(&text),
+            crate::exhausted::in_checkout(&wt, &failing),
             crate::jobs::tail(&text, 30),
-            crate::rerun::ran_them(&text, expect),
+            built || crate::rerun::ran_them(&text, expect),
         ))
     })();
     {
@@ -660,7 +705,7 @@ pub fn excuse(
             &format!("{} at {}", command_label(base_cmd), short(&base)),
         );
         cached_failures(&c.d.store, &base, &key, &mut || {
-            let (names, t, _) = run_at_base(c, &base, build, base_cmd, &[])?;
+            let (names, t, _) = run_at_base(c, &base, build, base_cmd, &[], None)?;
             tail = t;
             Some(names)
         })?

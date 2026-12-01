@@ -1729,3 +1729,154 @@ fn a_bulk_change_is_not_repeated_and_says_why() {
     // Each ran once, in the suite's own run.
     assert_eq!(runs_of(&runs), 201);
 }
+
+/// A build that reports its errors as a compiler does, by the absolute path of the checkout it
+/// runs in (s1469): broken at `a/b.swift:6` wherever `base.broken` is, and said three times.
+const BUILD: &str = r#"#!/bin/sh
+if [ -f base.broken ]; then
+  for i in 1 2 3; do
+    echo "$(pwd -P)/a/b.swift:6:8: error: no such module 'Trees'"
+  done
+  exit 1
+fi
+echo BUILD-OK
+"#;
+
+/// One test round, so the first red is the last.
+fn build_def() -> String {
+    def("", "", "")
+        .replace("max_rounds = 4", "max_rounds = 1")
+        .replace("sh checks.sh", "sh build.sh")
+        .replace(
+            "parser = \"tap\"\nmin_tests = 3",
+            "parser = \"regex\"\npass_regex = \"^BUILD-OK$\"\n\
+             fail_regex = \"(^|: )error: \"\nmin_tests = 1",
+        )
+}
+
+/// A world whose build is already broken at the base.
+fn broken_build_world() -> Scratch {
+    let s = world(
+        vec![commit(HELLO, "add hello")],
+        &[("build.sh", BUILD)],
+        &build_def(),
+    );
+    s.push_files(&[("base.broken", "x\n")], "break the base");
+    s
+}
+
+/// The closing note of `t`'s test step, once it has excused the suite on the last round.
+fn excused_note(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> String {
+    let mut note = String::new();
+    wait_for_reporting(
+        "the build to be excused on the last round",
+        90,
+        || {
+            let closed = d.store.closing(t.0).unwrap();
+            note = closed.map_or(String::new(), |c| c.1);
+            note.contains("excused on the last round")
+        },
+        || describe_task(d, t),
+    );
+    note
+}
+
+#[test]
+fn a_build_red_at_the_base_under_another_checkout_root_is_excused_and_named_once() {
+    let s = broken_build_world();
+    let d = start(&s);
+    let t = file_it(&d, "Broken build");
+    let note = excused_note(&d, t);
+    assert!(!note.contains("could not check"), "{note}");
+    assert!(
+        note.contains("a/b.swift:6: red at the merge base"),
+        "{note}"
+    );
+    assert_eq!(note.matches("a/b.swift:6").count(), 1, "{note}");
+    assert!(!note.contains("/a/b.swift"), "not relative: {note}");
+    let ledger = d.store.ledger().unwrap();
+    assert!(ledger.iter().any(|e| e.test == "a/b.swift:6"), "{ledger:?}");
+}
+
+#[test]
+fn a_build_red_at_the_base_matches_the_suites_build_entry() {
+    let s = broken_build_world();
+    let d = start(&s);
+    d.store
+        .ledger_seen_red("checks", "build", "base", "", 1)
+        .unwrap();
+    let t = file_it(&d, "Known broken build");
+    let note = excused_note(&d, t);
+    assert!(note.contains("has the suite's `build`"), "{note}");
+    let ledger = d.store.ledger().unwrap();
+    let entries: Vec<&str> = ledger.iter().map(|e| e.test.as_str()).collect();
+    assert_eq!(entries, ["build"], "no entry of its own: {ledger:?}");
+    let fix = ledger[0].fix_task.expect("the entry was given its fix");
+    let title = d.world().unwrap().tasks[&TaskId(fix)].title.clone();
+    assert!(title.starts_with("checks build fails on "), "{title}");
+}
+
+#[test]
+fn a_location_that_builds_at_the_base_is_the_changes() {
+    let s = world(
+        vec![commit(
+            &format!("{HELLO} && echo x > base.broken"),
+            "break the build",
+        )],
+        &[("build.sh", BUILD)],
+        &build_def(),
+    );
+    let d = start(&s);
+    let t = file_it(&d, "My broken build");
+    let mut why = String::new();
+    wait_for_reporting(
+        "the task to fail",
+        90,
+        || {
+            why = d.world().unwrap().tasks[&t]
+                .failure
+                .clone()
+                .unwrap_or_default();
+            !why.is_empty()
+        },
+        || describe_task(&d, t),
+    );
+    assert!(why.contains("your change breaks `a/b.swift:6`"), "{why}");
+    assert!(d.store.ledger().unwrap().is_empty());
+}
+
+#[test]
+fn a_stale_known_red_entry_without_a_fix_gets_one_task_over_two_alert_passes() {
+    let s = world(vec![], &[], &def("", "", ""));
+    let d = start(&s);
+    let base = sh(&s.repo, &["rev-parse", "HEAD"]).trim().to_string();
+    // Seen long ago: at the project's commit, and at one no repository has.
+    d.store
+        .ledger_seen_red("checks", "build", "base", &base, 1)
+        .unwrap();
+    d.store
+        .ledger_seen_red("checks", "lost", "base", &"0".repeat(40), 1)
+        .unwrap();
+    mason_daemon::attention::alert_pass(&d);
+    mason_daemon::attention::alert_pass(&d);
+    let w = d.world().unwrap();
+    let fixes: Vec<u64> = w
+        .tasks
+        .values()
+        .filter(|t| t.title.contains(" fails on "))
+        .map(|t| t.id.0)
+        .collect();
+    assert_eq!(fixes.len(), 1, "{fixes:?}");
+    let ledger = d.store.ledger().unwrap();
+    let fix_of = |test: &str| {
+        let e = ledger.iter().find(|e| e.test == test).unwrap();
+        e.fix_task
+    };
+    assert_eq!(fix_of("build"), Some(fixes[0]));
+    assert_eq!(fix_of("lost"), None);
+    let alerts = d.store.alerts(true).unwrap();
+    assert!(
+        alerts.iter().any(|a| a.key == "known-red:checks:lost"),
+        "an entry with no task keeps its alert: {alerts:?}"
+    );
+}
