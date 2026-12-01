@@ -2345,7 +2345,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                             None => json!("whole suite"),
                             Some(mason_core::full_test::Gate::Narrow) => json!("narrowed to the batch's tests; the scheduled full test is the backstop"),
                             Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the ticketed reds of the last full test: {}", mason_core::full_test::backing_text(&red))),
-                            Some(mason_core::full_test::Gate::Whole(why)) => json!(format!("whole suite: {why}")),
+                            Some(mason_core::full_test::Gate::Whole(why) | mason_core::full_test::Gate::WholeUntilNewer(why)) => json!(format!("whole suite: {why}")),
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
                         "running_batches": d2.landing().running_batches(*pid),
@@ -4306,10 +4306,14 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
     })))
 }
 
-/// The processes of lease requests still waiting, for a `mason run` watching its own tree.
+/// The processes of lease requests still waiting, for a `mason run` watching its own tree, and
+/// (`held`, also among `pids`) the processes the heat shed holds stopped: the watcher spares
+/// those and does not continue them.
 async fn stall_waiting(Shared(d): Shared<Arc<Daemon>>) -> Res {
-    let pids: Vec<u32> = d.broker.waiting_pids().into_iter().collect();
-    Ok(Json(json!({"pids": pids})))
+    let held: Vec<u32> = d.shed.held_pids().into_iter().collect();
+    let mut pids: Vec<u32> = d.broker.waiting_pids().into_iter().collect();
+    pids.extend(&held);
+    Ok(Json(json!({"pids": pids, "held": held})))
 }
 
 /// A `mason run` child's watcher says what it did, so `mason health` counts it.

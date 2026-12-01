@@ -321,7 +321,7 @@ The first release ships **Claude Code** and **Codex CLI**, because a second adap
 
 ### A step ends by passing validation
 
-Pipeline tools reach the agent over MCP through its step host: `submit_plan`, `submit_change`, `submit_review`, `ask`, `file_proposal`, `run_check`, `report_progress`, `request_exploration`. A submit tool validates the work and replies either "accepted" or precisely what's wrong, and the agent fixes it in the same session. If the agent's turn ends with no accepted submission, it's nudged a set number of times before the step fails.
+Pipeline tools reach the agent over MCP through its step host: `submit_plan`, `submit_change`, `submit_review`, `ask`, `file_proposal`, `run_check`, `report_progress`, `request_exploration`, and `fetch_ci` (CI logs and artifacts, downloaded by MASON into the task's folder; decision 1450). A submit tool validates the work and replies either "accepted" or precisely what's wrong, and the agent fixes it in the same session. If the agent's turn ends with no accepted submission, it's nudged a set number of times before the step fails.
 
 ### Suspend during long checks
 

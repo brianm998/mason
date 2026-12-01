@@ -566,8 +566,9 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
 
 /// What the `batch` tier runs now (s804): `None` when it does not narrow; `Some(Narrow)` when the
 /// scheduled full test stands behind it; `Some(NarrowPlus(jobs))` when it is red and every red
-/// job has an open ticket (s1323); `Some(Whole(why))` when it is red for anything else, too old
-/// with untested commits since, or missing, so batches run the whole suite.
+/// job has an open ticket (s1323); `Some(Whole(why))` when it is red for an unticketed job or
+/// missing, and `Some(WholeUntilNewer(why))` when its red jobs are not on record or it is too old
+/// with untested commits since (s1471): both run the whole suite.
 pub fn batch_gate(
     d: &Daemon,
     p: &crate::config::ProjectCfg,
@@ -1624,6 +1625,7 @@ fn run_batch(
                     ci,
                     real_ci_red: std::sync::atomic::AtomicBool::new(false),
                     ci_red_jobs: Default::default(),
+                    ci_red_pages: Default::default(),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
                     floor_red: std::sync::atomic::AtomicBool::new(false),
                     reused: std::sync::atomic::AtomicUsize::new(0),
@@ -1780,6 +1782,9 @@ struct Runner {
     /// The jobs the last CI or PR verdict named as failed: what a send-back for them leaves for
     /// the task's next test step to run (decision 1329).
     ci_red_jobs: Mutex<Vec<String>>,
+    /// The last CI red's failed jobs that have a page, for the logs saved with a send-back
+    /// (task 1466).
+    ci_red_pages: Mutex<Vec<crate::cifiles::RedJob>>,
     /// The batch being verified had every task's testing skipped: `verify` runs the suites' fast
     /// unit tier after the build floor (s509).
     fast_tier: std::sync::atomic::AtomicBool,
@@ -2981,7 +2986,8 @@ impl Runner {
                         parked.push(Parked {
                             task: *t,
                             reason: why.clone(),
-                            feedback: format!("{why}.\n{}", vr.notes.join("\n")),
+                            feedback: self
+                                .with_ci_logs(*t, format!("{why}.\n{}", vr.notes.join("\n"))),
                             conflict: false,
                         });
                     }
@@ -3668,6 +3674,13 @@ impl Runner {
                 }
                 return None;
             }
+            mason_core::full_test::Gate::WholeUntilNewer(why) => {
+                if local.iter().any(|s| tier.contains(s)) {
+                    notes.push(format!("the batch runs the whole suite: {why}"));
+                    notes.extend(crate::ci_schedule::request_full(&self.d, self.project()));
+                }
+                return None;
+            }
         }
         let mut out = def.clone();
         let mut any = false;
@@ -3836,6 +3849,10 @@ impl Runner {
             ..Default::default()
         };
         self.ci_red_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.ci_red_pages
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -5654,6 +5671,17 @@ impl Runner {
     /// the batch waits ("red on <base> too"); with different text it waits and the owner
     /// is alerted; a test or job that is green on the base is still the batch's.
     fn red_notes(&self, jobs: &[mason_adapter_api::service::JobFailure]) -> Vec<String> {
+        *self.ci_red_pages.lock().unwrap_or_else(|e| e.into_inner()) = jobs
+            .iter()
+            .filter_map(|j| {
+                let (run, job) = mason_adapters::github::run_and_job_of(j.url.as_deref()?)?;
+                Some(crate::cifiles::RedJob {
+                    label: format!("{}/{}", j.workflow, j.job),
+                    run,
+                    job,
+                })
+            })
+            .collect();
         let mut notes = vec![];
         let logged: Vec<_> = jobs.iter().filter(|j| j.log.is_some()).collect();
         let each = (60 / logged.len().max(1)).max(10);
@@ -6008,10 +6036,13 @@ impl Runner {
                     vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
                     self.lint_reason_places(vr)
                 ),
-                feedback: format!(
-                    "Your change made {} red when it landed with the others (batch #{batch_id}).\n{}",
-                    vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
-                    vr.notes.join("\n")
+                feedback: self.with_ci_logs(
+                    *id,
+                    format!(
+                        "Your change made {} red when it landed with the others (batch #{batch_id}).\n{}",
+                        vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
+                        vr.notes.join("\n")
+                    ),
                 ),
                 conflict: false,
             });
@@ -6041,6 +6072,23 @@ impl Runner {
     /// with none, forget the ones an earlier send-back left.
     fn leave_jobs(&self, task: u64, jobs: &[String]) {
         crate::batch_jobs::record(&self.d.task_dir(TaskId(task)), jobs);
+    }
+
+    /// `feedback` for a task sent back, with the failed CI jobs' whole logs saved into its
+    /// folder and named, when the batch's red was CI's (task 1466).
+    fn with_ci_logs(&self, task: u64, feedback: String) -> String {
+        let jobs = self
+            .ci_red_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dir = self.d.task_dir(TaskId(task));
+        let note = crate::cifiles::save_red(self.project(), &dir, &jobs);
+        if note.is_empty() {
+            feedback
+        } else {
+            format!("{feedback}\n\n{note}")
+        }
     }
 
     /// Where the lint pointed, for a parked task's reason, when every failed suite is in the
@@ -6393,7 +6441,7 @@ impl Runner {
                 parked.push(Parked {
                     task: *t,
                     reason: reason.clone(),
-                    feedback: feedback.clone(),
+                    feedback: self.with_ci_logs(*t, feedback.clone()),
                     conflict: false,
                 });
             }
