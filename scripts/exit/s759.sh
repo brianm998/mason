@@ -26,6 +26,8 @@ set +e; out=$(MASON_BASE=nope bash scripts/run-changed-exit-scripts.sh 2>&1); rc
 echo "== list: the named script runs"
 printf 'scripts/exit/s001.sh\n' > .mason/changed-files.txt
 out=$(MASON_BASE=nope bash scripts/run-changed-exit-scripts.sh 2>&1) || { echo "$out" >&2; echo "FAILED" >&2; exit 1; }
+# The runner prints one MASON-EXIT-TIME line per script it runs (#1277); its time varies.
+out=$(printf '%s\n' "$out" | sed '/^MASON-EXIT-TIME /d')
 [ "$out" = "PASS s001" ] || { echo "$out" >&2; echo "FAILED: wanted PASS s001" >&2; exit 1; }
 printf 'scripts/exit/s002.sh\n' > .mason/changed-files.txt
 set +e; out=$(bash scripts/run-changed-exit-scripts.sh 2>&1); rc=$?; set -e
