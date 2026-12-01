@@ -1566,6 +1566,22 @@ pub struct ServicesCfg {
     /// `[placement] mode`: the placement mode of a project that need not have a
     /// `[remote_runs]` (#1150). `[remote_runs] mode` wins over it.
     pub placement: Option<String>,
+    /// `[services.crash]`: the crash service whose new and regressed issues become
+    /// proposed tasks (s1418).
+    pub crash: Option<CrashCfg>,
+}
+
+/// `[services.crash]` of the project file. Sentry is the only kind so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrashCfg {
+    pub api: String,
+    /// The organization's and the project's slugs.
+    pub org: String,
+    pub project: String,
+    /// `env:NAME` or `file:/path`.
+    pub token: String,
+    /// Seconds between two looks.
+    pub poll_s: u64,
 }
 
 /// `[remote_runs]` of the project file: runs of suites and checks on GitHub Actions.
@@ -2037,6 +2053,23 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             webhook_secret: secret,
             import_as,
             require_label,
+        });
+    }
+    if let Some(v) = table("services").and_then(|s| s.get("crash")) {
+        let sec = "services.crash";
+        let t = v
+            .as_table_like()
+            .ok_or_else(|| format!("{id}: `[{sec}]` must be a table"))?;
+        match need(t, sec, "kind")?.as_str() {
+            "sentry" => {}
+            o => return Err(format!("{id}: `[{sec}] kind` is `sentry`, not {o:?}")),
+        }
+        out.crash = Some(CrashCfg {
+            api: get(t, "api").unwrap_or_else(|| "https://sentry.io".into()),
+            org: need(t, sec, "org")?,
+            project: need(t, sec, "project")?,
+            token: token(t, sec)?,
+            poll_s: int(t, "poll_s", 900),
         });
     }
     Ok(out)
@@ -2720,6 +2753,25 @@ mod tests {
                 assert!(e.contains(want), "{section} {kind}: {e}");
             }
         }
+    }
+
+    #[test]
+    fn a_crash_service_is_read_from_services_crash() {
+        let base = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n";
+        assert_eq!(parse_project("p", base).unwrap().services.crash, None);
+        let sec = "[services.crash]\nkind=\"sentry\"\norg=\"o\"\nproject=\"app\"\n";
+        let ok = format!("{base}{sec}token=\"env:SENTRY_TOKEN\"\n");
+        let c = parse_project("p", &ok).unwrap().services.crash.unwrap();
+        assert_eq!(
+            (c.api.as_str(), c.org.as_str(), c.poll_s),
+            ("https://sentry.io", "o", 900)
+        );
+        let literal = format!("{base}{sec}token=\"sntrys_abc\"\n");
+        let e = parse_project("p", &literal).unwrap_err();
+        assert!(e.contains("is a reference"), "{e}");
+        let other = ok.replace("\"sentry\"", "\"crashlytics\"");
+        let e = parse_project("p", &other).unwrap_err();
+        assert!(e.contains("is `sentry`"), "{e}");
     }
 
     #[test]

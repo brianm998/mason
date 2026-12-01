@@ -122,51 +122,76 @@ pub struct RunIndex {
     by_task: std::collections::HashMap<TaskId, Vec<StepRun>>,
     /// The latest start among a task's runs.
     last_start: std::collections::HashMap<TaskId, u64>,
-    /// Typical (low, high) per step name; absent with too few samples.
-    typical: std::collections::HashMap<String, (u64, u64)>,
+    /// Typical (low, high) per project and step name; absent with too few samples.
+    typical: std::collections::HashMap<(ProjectId, String), (u64, u64)>,
     /// Runs looked at while building: one visit per run, twice at most.
     pub visits: usize,
 }
 
 impl RunIndex {
-    pub fn build<'r>(runs: impl Iterator<Item = &'r StepRun>) -> RunIndex {
+    /// The index over a world's step runs.
+    pub fn of_world(w: &World) -> RunIndex {
+        RunIndex::build(w.step_runs.values(), |id| {
+            w.tasks.get(&id).map(|t| {
+                let over = matches!(t.state, State::Landed | State::Failed);
+                (t.project, over.then_some(t.state_entered_at.0))
+            })
+        })
+    }
+
+    /// `task_of` gives a run's project and, for a task that landed or failed, when it did.
+    /// A run of an unknown task counts toward no typical time.
+    pub fn build<'r>(
+        runs: impl Iterator<Item = &'r StepRun>,
+        task_of: impl Fn(TaskId) -> Option<(ProjectId, Option<u64>)>,
+    ) -> RunIndex {
         let mut ix = RunIndex::default();
         for r in runs {
             ix.visits += 1;
             ix.by_task.entry(r.task).or_default().push(r.clone());
         }
-        let mut spans: std::collections::HashMap<&str, Vec<u64>> = Default::default();
+        let mut spans: std::collections::HashMap<(ProjectId, &str), Vec<u64>> = Default::default();
         for (task, rs) in ix.by_task.iter_mut() {
             rs.sort_by_key(|r| r.id);
             ix.visits += rs.len();
             ix.last_start
                 .insert(*task, rs.iter().map(|r| r.started_at.0).max().unwrap_or(0));
+            let info = task_of(*task);
             // A run ends when the task's next one starts: the earliest start
-            // among the runs after it, taken as a suffix minimum.
+            // among the runs after it, taken as a suffix minimum. The last run
+            // (a successful landing) ends when the task landed or failed.
             let mut next: Option<u64> = None;
             for r in rs.iter().rev() {
                 if r.outcome == Some(StepOutcome::Succeeded) && !r.name.is_empty() {
-                    if let Some(end) = next {
-                        spans
-                            .entry(r.name.as_str())
-                            .or_default()
-                            .push(end.saturating_sub(r.started_at.0));
+                    if let Some((project, over)) = info {
+                        let end = next.or_else(|| over.filter(|at| *at >= r.started_at.0));
+                        if let Some(end) = end {
+                            spans
+                                .entry((project, r.name.as_str()))
+                                .or_default()
+                                .push(end.saturating_sub(r.started_at.0));
+                        }
                     }
                 }
                 next = Some(next.map_or(r.started_at.0, |n| n.min(r.started_at.0)));
             }
         }
-        for (name, v) in spans {
+        for ((project, name), v) in spans {
             if let Some(t) = mason_core::progress::middle_half(&v) {
-                ix.typical.insert(name.to_string(), t);
+                ix.typical.insert((project, name.to_string()), t);
             }
         }
         ix
     }
 
-    /// The upper end of the typical time for a step name, when there are enough runs.
-    pub fn typical_hi(&self, step: &str) -> Option<u64> {
-        self.typical.get(step).map(|(_, hi)| *hi)
+    /// The typical (low, high) time of a project's step, when there are enough runs.
+    pub fn typical(&self, project: ProjectId, step: &str) -> Option<(u64, u64)> {
+        self.typical.get(&(project, step.to_string())).copied()
+    }
+
+    /// The upper end of [`RunIndex::typical`].
+    pub fn typical_hi(&self, project: ProjectId, step: &str) -> Option<u64> {
+        self.typical(project, step).map(|(_, hi)| hi)
     }
 
     /// When the task's latest step run started (0: none).
@@ -211,7 +236,7 @@ impl<'a> Ctx<'a> {
             red_held: crate::redwatch::held(d, w, now),
             issues,
             owner_sessions: d.store.open_owner_sessions().unwrap_or_default(),
-            runs: RunIndex::build(w.step_runs.values()),
+            runs: RunIndex::of_world(w),
             blocks,
             waits: d.broker.waits_snapshot(),
             row_bodies: true,
@@ -525,8 +550,8 @@ impl<'a> Ctx<'a> {
 
     /// Typical time in a step, from this project's own history: only with
     /// enough samples to say (five), as `(low, high)` ms (the middle half).
-    fn typical(&self, step: &str) -> Option<(u64, u64)> {
-        self.runs.typical.get(step).copied()
+    fn typical(&self, t: &Task) -> Option<(u64, u64)> {
+        self.runs.typical(t.project, &t.step)
     }
 
     fn progress(&self, t: &Task) -> Vec<ProgressCell> {
@@ -575,7 +600,7 @@ impl<'a> Ctx<'a> {
     pub fn row(&self, t: &Task) -> TaskRow {
         let since = self.state_since(t);
         let in_state = self.now.saturating_sub(since);
-        let typical = self.typical(&t.step);
+        let typical = self.typical(t);
         let model = if t.state.is_step() {
             let def = self.def_of(t);
             def.step(&t.step)
@@ -2841,6 +2866,11 @@ mod index_tests {
         }
     }
 
+    /// Every task in project 1 and still under way.
+    fn under_way(_: TaskId) -> Option<(ProjectId, Option<u64>)> {
+        Some((ProjectId(1), None))
+    }
+
     /// The code this index replaced: every run scans every run.
     fn naive(runs: &[StepRun], step: &str) -> Option<(u64, u64)> {
         let mut spans = vec![];
@@ -2886,12 +2916,12 @@ mod index_tests {
     #[test]
     fn typical_figures_match_the_code_they_replaced() {
         let runs = data(60);
-        let ix = RunIndex::build(runs.iter());
+        let ix = RunIndex::build(runs.iter(), under_way);
         let mut some = 0;
         for name in ["explore", "develop", "test", "land", "nothing", ""] {
             let want = naive(&runs, name).filter(|_| !name.is_empty());
             some += usize::from(want.is_some());
-            assert_eq!(ix.typical.get(name).copied(), want, "{name}");
+            assert_eq!(ix.typical(ProjectId(1), name), want, "{name}");
         }
         assert!(some >= 3, "the data must exercise real figures");
     }
@@ -2901,7 +2931,7 @@ mod index_tests {
         // By construction, not by timing: the visits grow in step with the runs.
         for n in [50, 500, 5_000] {
             let runs = data(n);
-            let ix = RunIndex::build(runs.iter());
+            let ix = RunIndex::build(runs.iter(), under_way);
             assert_eq!(ix.visits, 2 * runs.len(), "{n} tasks");
             // A row reads one task's runs and never the whole history.
             assert_eq!(ix.of_task(TaskId(0)).len(), 6);
@@ -2911,10 +2941,76 @@ mod index_tests {
     #[test]
     fn a_tasks_runs_are_sorted_and_its_last_start_is_the_latest() {
         let runs = [run(5, 1, "a", 10, true), run(2, 1, "a", 30, true)];
-        let ix = RunIndex::build(runs.iter());
+        let ix = RunIndex::build(runs.iter(), under_way);
         let ids: Vec<u64> = ix.of_task(TaskId(1)).iter().map(|r| r.id.0).collect();
         assert_eq!(ids, vec![2, 5]);
         assert_eq!(ix.last_start[&TaskId(1)], 30);
+    }
+
+    const MIN: u64 = 60_000;
+
+    /// One succeeded `land` run per task, started at `start` and the task's only run.
+    fn land_runs(tasks: u64, start: u64) -> Vec<StepRun> {
+        (1..=tasks)
+            .map(|t| run(t, t, "land", start, true))
+            .collect()
+    }
+
+    /// Task `t` of project 1 landed `19 + t` minutes after `start`.
+    fn landed(start: u64) -> impl Fn(TaskId) -> Option<(ProjectId, Option<u64>)> {
+        move |t| Some((ProjectId(1), Some(start + (19 + t.0) * MIN)))
+    }
+
+    #[test]
+    fn a_last_land_run_ends_when_its_task_landed() {
+        let runs = land_runs(5, 1_000);
+        let ix = RunIndex::build(runs.iter(), landed(1_000));
+        assert_eq!(ix.typical_hi(ProjectId(1), "land"), Some(23 * MIN));
+        // Another project's landings say nothing about this one.
+        assert_eq!(ix.typical_hi(ProjectId(2), "land"), None);
+        // Not landed yet, or a state entered before the run began: no span.
+        let ix = RunIndex::build(runs.iter(), under_way);
+        assert_eq!(ix.typical_hi(ProjectId(1), "land"), None);
+        let ix = RunIndex::build(runs.iter(), |_| Some((ProjectId(1), Some(999))));
+        assert_eq!(ix.typical_hi(ProjectId(1), "land"), None);
+    }
+
+    /// The `stuck:task` findings for a task that has been landing, silent, for `ms`,
+    /// after `landings` landed tasks whose land runs took 20 minutes and up.
+    fn stuck_landing(landings: u64, ms: u64) -> Vec<String> {
+        use mason_core::health::{judge, Facts, Limits, TaskFact};
+        let runs = land_runs(landings, 1_000);
+        let ix = RunIndex::build(runs.iter(), landed(1_000));
+        let x = Facts {
+            tasks: vec![TaskFact {
+                id: 99,
+                state: "landing".into(),
+                is_step: true,
+                in_state_ms: ms,
+                typical_hi_ms: ix.typical_hi(ProjectId(1), "land"),
+                silent_ms: ms,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        judge(&x, &Limits::default())
+            .into_iter()
+            .filter(|f| f.key.starts_with("stuck:task:"))
+            .map(|f| f.summary)
+            .collect()
+    }
+
+    #[test]
+    fn landed_tasks_give_the_judge_a_typical_landing_time() {
+        assert!(stuck_landing(5, 40 * MIN).is_empty());
+        let out = stuck_landing(5, 240 * MIN);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("usually at most 23 min"), "{out:?}");
+        // Three landings are too few to say a typical time: the landing floor applies.
+        assert!(stuck_landing(3, 40 * MIN).is_empty());
+        let out = stuck_landing(3, 240 * MIN);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("no history for this step"), "{out:?}");
     }
 }
 
