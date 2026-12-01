@@ -46,7 +46,8 @@ struct St {
 pub struct OwnWait {
     task: TaskId,
     lease: StepLease,
-    park_after: Duration,
+    /// `None`: the session keeps its slot while it waits.
+    park_after: Option<Duration>,
     reacquire: Reacquire,
     st: Mutex<St>,
     cv: Condvar,
@@ -120,7 +121,7 @@ impl OwnWait {
     pub fn new(
         task: TaskId,
         lease: StepLease,
-        park_after: Duration,
+        park_after: Option<Duration>,
         reacquire: Reacquire,
     ) -> Arc<OwnWait> {
         Arc::new(OwnWait {
@@ -166,7 +167,10 @@ impl OwnWait {
             st.last = Some(r.clone());
         }
         let excused = !runs.is_empty() || st.returning;
-        if !st.over && should_park(quiet, self.park_after, runs.len(), st.away) {
+        let due = self
+            .park_after
+            .is_some_and(|p| should_park(quiet, p, runs.len(), st.away));
+        if !st.over && due {
             let held = self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(held) = held {
                 st.away = true;
@@ -310,6 +314,12 @@ impl Daemon {
         if let Some(w) = w {
             w.end();
         }
+    }
+
+    /// Are the places in line of `task`'s commands kept for a restarted session? Not with two
+    /// attempts, whose commands cannot be told apart.
+    pub(crate) fn session_keeps_places(&self, task: TaskId) -> bool {
+        self.own_wait(task).is_some_and(|w| w.park_after.is_some())
     }
 
     /// See [`OwnWait::take_over`].

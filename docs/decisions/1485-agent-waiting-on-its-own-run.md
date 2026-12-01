@@ -15,6 +15,9 @@ Agents queued builds with `mason run --needs compile` as background commands and
 7. **A stop that happens.** The timeout note, the silent-stop note and the note that continues a lost host say how long the command had waited.
 8. **Place in line.** When a lost host is restarted within the same step run, its waiting requests are closed and their ranks kept. A new request of the same task with the same label (the command) and the same resources takes the kept rank, once, until the step ends. Nobody gains a place they did not already have.
 
+## Two attempts
+In a round with two develop attempts (decision 1410) both sessions are excused from the silence limits, but neither gives its slot back and no place in line is kept: the two run commands under one task and cannot be told apart.
+
 ## Not done
 - A daemon restart still drops queued `mason run` requests: the broker keeps no queue on disk, and the client exits when the daemon goes. Their places are not kept.
 - A step that fails and runs again starts at the back of the line.
