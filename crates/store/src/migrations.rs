@@ -1016,6 +1016,18 @@ const STEPS: &[&str] = &[
          floor_s  INTEGER NOT NULL,
          at_ms    INTEGER NOT NULL
      );",
+    // (s1418) the crash-service issues that got a task: which task, and the regression it was
+    // for (empty: filed while new), so an issue gets one task and each later regression one
+    // more. Additive.
+    "CREATE TABLE crash_intake (
+         project  TEXT NOT NULL,
+         source   TEXT NOT NULL,
+         issue_id TEXT NOT NULL,
+         task     INTEGER NOT NULL,
+         marker   TEXT NOT NULL,
+         filed_at INTEGER NOT NULL,
+         PRIMARY KEY (project, source, issue_id)
+     );",
     // (#1386, decision 1452) one row per suite round of a test step that ran a fail-first phase
     // or ended red: the first phase's time, the expected time of what it did not run, and the
     // time to the first red. NULL: not applicable or not known. Additive.
