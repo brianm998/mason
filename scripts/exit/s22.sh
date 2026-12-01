@@ -272,7 +272,10 @@ cat > "$root/mason.json" <<JSON
 JSON
 m resume >/dev/null
 m review run | sed 's/^/   /'
-wait_for 60 "the review's proposal" sh -c "$bin/mason --data-dir $root/d --config-dir $root/c proposals | grep -q 'Review steps queue behind develop'"
+# The first proposal is filed before the review writes its refusals: wait for the whole review.
+review_done() { m review --json | python3 -c 'import json,sys; sys.exit(0 if (json.load(sys.stdin).get("last") or {}).get("completed") else 1)'; }
+wait_for 60 "the review to complete" review_done
+m proposals | grep -q 'Review steps queue behind develop'
 m pause --mode claims --for 2h >/dev/null
 refused=$(find "$root/d/t" -name analyst-refused.txt | head -1)
 [ -n "$refused" ]

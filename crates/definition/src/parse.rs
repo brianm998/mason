@@ -44,6 +44,7 @@ pub const STEP_KEYS: &[&str] = &[
     "join",
     "policy",
     "gates",
+    "repeat_new",
     "extends",
     "pty",
 ];
@@ -269,6 +270,11 @@ fn parse_step(
             "when" => step.when = string(v, &path, out),
             "policy" => step.policy = string(v, &path, out),
             "gates" => step.gates = strings(v, &path, out).unwrap_or_default(),
+            "repeat_new" => match v.as_str() {
+                Some("report") => step.repeat_new = Some(RepeatMode::Report),
+                Some("enforce") => step.repeat_new = Some(RepeatMode::Enforce),
+                _ => out.push(Problem::new(&path, "must be \"report\" or \"enforce\"")),
+            },
             "join" => {
                 if let Some(s) = string(v, &path, out) {
                     match s.as_str() {
@@ -594,6 +600,23 @@ mod tests {
         assert!(e[0].message.contains("did you mean `agreement`"), "{e:?}");
         let bad = format!("{OK}\n[watch.ci]\nred_ticket_after = \"soon\"\n");
         assert!(parse(&bad).is_err());
+    }
+
+    #[test]
+    fn watch_ci_auto_revert_is_off_and_dry_run_by_default() {
+        let on = format!("{OK}\n[watch.ci]\nenabled = true\n");
+        let r = parse(&on).unwrap().watch_ci.unwrap();
+        assert_eq!(
+            (r.auto_revert, r.dry_run, r.max_reverts_per_day),
+            (false, true, 1)
+        );
+        let set = format!("{on}auto_revert = true\ndry_run = false\nmax_reverts_per_day = 3\n");
+        let r = parse(&set).unwrap().watch_ci.unwrap();
+        assert_eq!(
+            (r.auto_revert, r.dry_run, r.max_reverts_per_day),
+            (true, false, 3)
+        );
+        assert!(parse(&format!("{on}dry_run = \"no\"\n")).is_err());
     }
 
     #[test]

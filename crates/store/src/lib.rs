@@ -304,6 +304,23 @@ pub struct BatchRow {
     pub head: String,
     /// The verification round the batch is in (0 until the first one starts).
     pub round: u64,
+    /// The base tip the batch was promoted onto (empty: not recorded).
+    pub base_tip: String,
+}
+
+/// What was done, or would be done, about a landed batch that turned the base red.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevertRow {
+    pub batch: u64,
+    pub project: String,
+    pub at: u64,
+    /// `dry-run`, `held`, `reverting` (being pushed) or `reverted`.
+    pub action: String,
+    /// The commit of the first red run of the job that blamed the batch.
+    pub red_sha: String,
+    /// The revert commit (empty: none was made).
+    pub revert: String,
+    pub detail: String,
 }
 
 /// A batch entering a phase (s788).
@@ -1498,6 +1515,17 @@ impl Store {
         })
     }
 
+    /// Forget the task's last green test step: its next one is judged from the start.
+    pub fn clear_task_step_green(&self, task: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM task_step_greens WHERE task = ?1",
+                params![task as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// The tree and step run of the task's last green test step.
     pub fn last_task_step_green(&self, task: u64) -> Result<Option<(String, u64)>, StoreError> {
         self.read(move |c| {
@@ -1507,6 +1535,23 @@ impl Store {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
             )
             .optional()
+        })
+    }
+
+    /// Take back `suite`'s green on `tree`: something found after the run says it proves
+    /// nothing (a flaky new test), so no later round or task may reuse it.
+    pub fn forget_suite_green(&self, task: u64, tree: &str, suite: &str) -> Result<(), StoreError> {
+        let (t, s) = (tree.to_string(), suite.to_string());
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM evidence WHERE tree = ?1 AND suite = ?2",
+                params![t, s],
+            )?;
+            c.execute(
+                "DELETE FROM task_greens WHERE task = ?1 AND suite = ?2 AND tree = ?3",
+                params![task as i64, s, t],
+            )
+            .map(|_| ())
         })
     }
 
@@ -3279,6 +3324,65 @@ impl Store {
         })
     }
 
+    /// Record the base tip a batch was promoted onto.
+    pub fn set_batch_base(&self, id: u64, base_tip: &str) -> Result<(), StoreError> {
+        let b = base_tip.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE batches SET base_tip=?2 WHERE id=?1",
+                params![id as i64, b],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Keep the one row a batch has in the revert log, replacing an earlier one.
+    pub fn put_revert(&self, row: &RevertRow) -> Result<(), StoreError> {
+        let r = row.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO revert_log(batch, project, at, action, red_sha, revert, detail)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![r.batch as i64, r.project, r.at as i64, r.action, r.red_sha, r.revert, r.detail],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Drop a batch's row: a revert that was about to be pushed and was not.
+    pub fn clear_revert(&self, batch: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM revert_log WHERE batch = ?1",
+                params![batch as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// A project's revert log, oldest batch first.
+    pub fn reverts(&self, project: &str) -> Result<Vec<RevertRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT batch, project, at, action, red_sha, revert, detail FROM revert_log
+                 WHERE project = ?1 ORDER BY batch",
+            )?;
+            let rows = st.query_map(params![p], |r| {
+                Ok(RevertRow {
+                    batch: r.get::<_, i64>(0)? as u64,
+                    project: r.get(1)?,
+                    at: r.get::<_, i64>(2)? as u64,
+                    action: r.get(3)?,
+                    red_sha: r.get(4)?,
+                    revert: r.get(5)?,
+                    detail: r.get(6)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     /// Record the verification round a batch is in.
     pub fn set_batch_round(&self, id: u64, round: u64) -> Result<(), StoreError> {
         self.write(move |c| {
@@ -3364,8 +3468,8 @@ impl Store {
         let p = project.map(String::from);
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT id, project, at, finished_at, phase, tasks, landed, parked, note, head, round
-                 FROM batches WHERE (?1 IS NULL OR project = ?1) ORDER BY id DESC LIMIT ?2",
+                "SELECT id, project, at, finished_at, phase, tasks, landed, parked, note, head, round,
+                 base_tip FROM batches WHERE (?1 IS NULL OR project = ?1) ORDER BY id DESC LIMIT ?2",
             )?;
             let rows = st.query_map(params![p, limit], |r| {
                 Ok(BatchRow {
@@ -3380,6 +3484,7 @@ impl Store {
                     note: r.get(8)?,
                     head: r.get(9)?,
                     round: r.get::<_, i64>(10)? as u64,
+                    base_tip: r.get(11)?,
                 })
             })?;
             rows.collect()

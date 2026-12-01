@@ -1237,6 +1237,9 @@ pub struct ProjectCfg {
     /// Clone the landing area's warm build into a new task's directory when it is of the commit
     /// the task starts from (`task_cache_seed`; default off, decision 0552).
     pub task_cache_seed: bool,
+    /// The Xcode compilation cache store all the project's tasks share (`xcode_cache`, optional;
+    /// default off). With it every command's environment turns Xcode's cache on (decision 1406).
+    pub xcode_cache: Option<String>,
     /// How long the pipeline's worktrees and their build output are kept (s1145).
     pub keep: crate::worktrees::KeepCfg,
     /// A command that reads a task body on stdin and prints `clear` or
@@ -2182,6 +2185,7 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         }
     };
     crate::proposals::parse_cfg(id, &doc)?;
+    crate::critic::parse_cfg(id, &doc)?;
     crate::introspect::parse_cfg(id, &doc)?;
     crate::schedule::parse(id, &doc)?;
     Ok(ProjectCfg {
@@ -2250,6 +2254,13 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         keep: crate::worktrees::KeepCfg::parse(id, &doc)?,
+        xcode_cache: match s("xcode_cache").filter(|t| !t.trim().is_empty()) {
+            Some(t) => {
+                crate::xcodecache::check_template(&t).map_err(|e| format!("{id}: {e}"))?;
+                Some(t)
+            }
+            None => None,
+        },
         task_cache: match s("task_cache").filter(|t| !t.trim().is_empty()) {
             Some(t) => {
                 crate::taskcache::check_template(&t).map_err(|e| format!("{id}: {e}"))?;

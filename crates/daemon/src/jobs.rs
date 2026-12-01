@@ -140,6 +140,34 @@ fn save_feedback(
     append_history(dir, run.0, step, reason, feedback);
 }
 
+/// Send a landed task whose change was reverted back to developing (decision 1401), with the
+/// red as its feedback. The feedback is written first: the step starts with the event.
+pub(crate) fn reopen(d: &Arc<Daemon>, task: TaskId, reason: &str, feedback: &str) -> bool {
+    let run = d.world().ok().map_or(0, |w| {
+        w.step_runs
+            .values()
+            .filter(|r| r.task == task)
+            .map(|r| r.id.0)
+            .max()
+            .unwrap_or(0)
+    });
+    save_feedback(
+        &d.task_dir(task),
+        StepRunId(run),
+        "land",
+        reason,
+        feedback,
+        "fix",
+    );
+    d.emit(EventKind::Reopened {
+        task,
+        reason: reason.to_string(),
+        to_step: String::new(),
+    })
+    .map_err(|e| tracing::warn!(task = task.0, "cannot reopen the task: {e}"))
+    .is_ok()
+}
+
 /// Is the next test round the last one the test step will give (another red would fail the
 /// task), after at least one red round? `done`: test rounds that went red so far.
 pub(crate) fn last_round_ahead(done: u32, max_rounds: u32) -> bool {
@@ -613,6 +641,37 @@ fn repin_for_send_back(
     }
 }
 
+/// A step's settings for a task after the five layers (Part 5).
+pub(crate) fn resolved_step(
+    d: &Daemon,
+    project: &str,
+    pid: ProjectId,
+    task: TaskId,
+    def: &Definition,
+    step: &Step,
+) -> Result<Resolved, String> {
+    let now = now_ms();
+    let runtime: Vec<RuntimeOverride> = d
+        .store
+        .overrides(project, now)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|o| RuntimeOverride {
+            key: o.key,
+            value: o.value,
+            owner: o.owner,
+            expires_at: o.expires_at,
+        })
+        .collect();
+    let task_overrides = d.store.task_overrides(task.0).map_err(|e| e.to_string())?;
+    resolve(def, step, &d.overlay(pid), &runtime, &task_overrides, now).map_err(|p| {
+        p.iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
 pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String> {
     let w = d.world().map_err(|e| e.to_string())?;
     let t = w.tasks.get(&task).ok_or("the task is gone")?;
@@ -639,34 +698,7 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         )
     })?
     .clone();
-    let now = now_ms();
-    let runtime: Vec<RuntimeOverride> = d
-        .store
-        .overrides(&project.id, now)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|o| RuntimeOverride {
-            key: o.key,
-            value: o.value,
-            owner: o.owner,
-            expires_at: o.expires_at,
-        })
-        .collect();
-    let task_overrides = d.store.task_overrides(task.0).map_err(|e| e.to_string())?;
-    let res = resolve(
-        &def,
-        &step,
-        &d.overlay(t.project),
-        &runtime,
-        &task_overrides,
-        now,
-    )
-    .map_err(|p| {
-        p.iter()
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
+    let res = resolved_step(d, &project.id, t.project, task, &def, &step)?;
     Ok(Ctx {
         d: d.clone(),
         task,
@@ -860,7 +892,7 @@ pub(crate) fn test_step_budget(
 }
 
 fn step_env_facts(c: &Ctx) -> Vec<(String, String)> {
-    vec![
+    let mut env: Vec<(String, String)> = vec![
         ("MASON_TASK".into(), c.task.0.to_string()),
         (
             "MASON_TASK_CACHE".into(),
@@ -886,7 +918,10 @@ fn step_env_facts(c: &Ctx) -> Vec<(String, String)> {
             "MASON_PROGRESS_FILE".into(),
             progress_file(c).to_string_lossy().into_owned(),
         ),
-    ]
+    ];
+    // Nothing unless the project names an `xcode_cache` (decision 1406).
+    env.extend(crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt));
+    env
 }
 
 pub(crate) fn step_env(c: &Ctx) -> Value {
@@ -1419,6 +1454,7 @@ fn say_resumed(c: &Ctx, text: &str) {
 /// test step keeps it only while the worktree still has the recorded tree. `resumable` is
 /// false for a later pass of a step in the same job, which merges as a fresh run does.
 pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, String> {
+    prepare_xcode_cache(c);
     if resumable {
         if let Some((_, tree)) = read_prepared(c) {
             let now = git::run(&c.wt, &["rev-parse", "HEAD^{tree}"])
@@ -1488,6 +1524,13 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
         crate::worktrees::run_due_setup(c)?;
     }
     Ok(conflicts)
+}
+
+/// Before a step's commands build: the project's Xcode cache is there, and pruned if the disk
+/// is under its floor. Nothing without `xcode_cache`.
+fn prepare_xcode_cache(c: &Ctx) {
+    let env = crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt);
+    crate::xcodecache::prepare(&c.d, &env);
 }
 
 fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
@@ -1655,6 +1698,7 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         run: c.run.0,
         base_fold: None,
         project: c.project.id.clone(),
+        xcode: crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt),
         reds: Default::default(),
         last_red: std::sync::Mutex::new(None),
         check_failing: Default::default(),
@@ -1716,6 +1760,7 @@ pub(crate) fn conflict_note(base: &str, files: &str) -> String {
 }
 
 pub(crate) fn prepare_worktree_only(c: &Ctx) -> Result<(), String> {
+    prepare_xcode_cache(c);
     wait_out_environment(c, "preparing the worktree", || {
         let lock = c.d.repo_lock(c.project_id);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2137,6 +2182,9 @@ struct TestChecks {
     base_fold: Option<(ProjectId, String)>,
     /// The project's name, for the suites' recorded run times.
     project: String,
+    /// What the project's `xcode_cache` adds to a check's environment (decision 1406); empty
+    /// without the setting.
+    xcode: Vec<(String, String)>,
     /// The known-red tests the last checks failed, and the base merges made for them while a
     /// check was queued (s525).
     reds: crate::fixsync::Reds,
@@ -2394,14 +2442,17 @@ impl TestChecks {
                 // tree (the exit-scripts runner) finds them here; a landing check has no task
                 // and gets none. MASON_EXIT_CACHE=1 lets the exit-scripts runner use it: only an
                 // agent's check sets it, so a test step's verdict never counts cached passes.
-                env: vec![
+                env: [
                     ("MASON_HELD".to_string(), held_text(uses)),
                     (
                         "MASON_TASK_CACHE".to_string(),
                         crate::taskcache::own_dir(&self.slots.d, self.task),
                     ),
                     ("MASON_EXIT_CACHE".to_string(), "1".to_string()),
-                ],
+                ]
+                .into_iter()
+                .chain(self.xcode.clone())
+                .collect(),
                 limit,
                 tree: crate::hostedcheck::tree_key(&self.wt),
                 holds: uses.clone(),
@@ -3525,6 +3576,7 @@ impl TestChecks {
             older
         };
         let used_before = self.calls.used_total();
+        crate::xcodecache::prepare(&self.slots.d, &self.xcode);
         let mut out = self.check_one(name, scope);
         if let Some(why) = superseded_now() {
             out = CheckRun::Done {
@@ -3765,7 +3817,10 @@ impl TestChecks {
                 cmd: cmd.to_string(),
                 build: None,
                 cwd: self.wt.clone(),
-                env: vec![("MASON_HELD".to_string(), held_text(uses))],
+                env: [("MASON_HELD".to_string(), held_text(uses))]
+                    .into_iter()
+                    .chain(self.xcode.clone())
+                    .collect(),
                 limit: self.timeout,
                 tree: crate::hostedcheck::tree_key(&self.wt),
                 holds: uses.clone(),
@@ -5016,6 +5071,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Chat => "chat",
         StepKind::Health => "health",
         StepKind::Triage => "triage",
+        StepKind::Critique => "critique",
     };
     // Only while the feedback it was written with is still there.
     let round_reason = if conflicts.is_some() {
@@ -5108,8 +5164,15 @@ fn agent_job(c: &Ctx) {
             | StepKind::Validate
             | StepKind::Chat
             | StepKind::Health
-            | StepKind::Triage => String::new(),
+            | StepKind::Triage
+            | StepKind::Critique => String::new(),
         }
+    };
+
+    // Why the plan critic sent the last plan back (task 1382).
+    let prompt = match crate::critic::explore_block(&dir) {
+        Some(b) if kind == StepKind::Explore => format!("{prompt}\n\n{b}"),
+        _ => prompt,
     };
 
     // The owner's notes on this task's retries override the task text (task 988). The develop
@@ -5262,6 +5325,7 @@ fn agent_job(c: &Ctx) {
         run: c.run.0,
         base_fold: (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref())),
         project: c.project.id.clone(),
+        xcode: crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt),
         reds: Default::default(),
         last_red: std::sync::Mutex::new(load_last_red(&c.task_dir(), c.task.0, c.run.0)),
         check_failing: Default::default(),
@@ -5715,6 +5779,9 @@ fn agent_job(c: &Ctx) {
             commits,
         );
         tracing::warn!(task = c.task.0, run = c.run.0, "{note}");
+        if kind == StepKind::Develop {
+            crate::critic::measure(c, "timeout");
+        }
         return c.fail(note);
     }
     finish_agent(c, report, &dir);
@@ -6158,6 +6225,16 @@ fn add_removals(dir: &Path, extra: &serde_json::Value) {
 
 fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
     let task = c.task;
+    // The critic's prediction against what the develop run took (task 1382).
+    if c.state == State::Developing {
+        match &report.end {
+            StepEnd::Accepted { tool, .. } if tool == "submit_change" => {
+                crate::critic::measure(c, "submitted")
+            }
+            StepEnd::Failed(_) => crate::critic::measure(c, "failed"),
+            _ => {}
+        }
+    }
     match report.end {
         // An explorer found nothing to build: the owner gets a window to veto the close (s254).
         StepEnd::Accepted { tool, submission } if tool == "submit_close" => {
@@ -6233,6 +6310,11 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     crate::reviewfindings::keep_advice(dir, &advice);
                     append_history(dir, c.run.0, &c.step.name, "approved with minor findings", &advice);
                 }
+            }
+            // A plan's size is checked before develop starts (task 1382): it may be split, or
+            // sent back to exploring.
+            if c.state == State::Exploring && crate::critic::after_explore(c, &submission) {
+                return;
             }
             c.green();
         }
