@@ -6086,6 +6086,16 @@ impl Runner {
             side_by_side.then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
             &mut passed,
         );
+        // After an early landing the base has moved under the search, and the verdict that a
+        // group is red together may be from before the move: it is blamed only when it is
+        // still red on the base as it is now. One that is not stays for the next round.
+        let found = match found {
+            plan::Pin::Groups(mut g) if !gone.is_empty() => {
+                g.retain(|g| g.len() == 1 || red(g));
+                plan::Pin::Groups(g)
+            }
+            f => f,
+        };
         (found, runs.into_inner())
     }
 
@@ -6344,6 +6354,12 @@ impl Runner {
         }
         let all: Vec<u64> = groups.iter().flatten().copied().collect();
         active.retain(|t| !all.contains(&t.id));
+        // Only a search that landed a half early can come back with nobody (#1396).
+        if said.is_empty() {
+            return Settled::Parked(format!(
+                "batch #{batch_id} was red in {red_in}; the red did not show again on the new base: the rest is verified again"
+            ));
+        }
         Settled::Parked(format!(
             "batch #{batch_id} was red in {red_in}; split to find it: {}; the rest went on",
             said.join("; ")

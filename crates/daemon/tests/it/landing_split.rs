@@ -271,3 +271,22 @@ fn a_red_that_needs_tasks_from_both_halves_lands_nothing_early() {
     assert!(!batch_notes(&w).iter().any(|n| n.contains("landed early")));
     assert!(!w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
 }
+
+#[test]
+fn a_joint_red_from_before_an_early_landing_is_blamed_only_if_it_still_shows() {
+    // #1396: both halves are red. In the first, `one` passes and lands early; the second half
+    // was red together on the old base, which `one` cures. Its two tasks pass alone on the new
+    // base, and so does the pair: nobody there is blamed.
+    let w = world(&full_batch(4), &[]);
+    let t1 = w.task("one", &[("x/cure.txt", "1")]);
+    let t2 = w.task("two", &[("x/red.integration", "boom")]);
+    let a = w.task("left", &[("x/stale.a", "1")]);
+    let b = w.task("right", &[("x/stale.b", "1")]);
+    wait_for("the three innocent tasks to land", 180, || {
+        w.landed(t1) && w.landed(a) && w.landed(b)
+    });
+    wait_for("the culprit to go back", 60, || w.sent_back(t2).is_some());
+    assert!(w.sent_back(a).is_none() && w.sent_back(b).is_none());
+    assert!(w.on_main("x/stale.a") && w.on_main("x/stale.b"));
+    assert!(!w.on_main("x/red.integration"));
+}

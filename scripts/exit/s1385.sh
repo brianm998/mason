@@ -6,4 +6,5 @@ cd "$(git rev-parse --show-toplevel)"
 cargo test -p mason-landing plan::tests::the_half_that_passed -- --quiet
 cargo test -p mason-daemon --test it the_half_that_passed_lands_early -- --quiet
 cargo test -p mason-daemon --test it a_red_that_needs_tasks_from_both_halves -- --quiet
+cargo test -p mason-daemon --test it a_joint_red_from_before_an_early_landing -- --quiet
 echo "s1385 passed"

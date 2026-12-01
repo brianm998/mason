@@ -30,6 +30,8 @@ fi
 echo "1..1"
 if [ -n "$(find . -name "red.$n" -not -path "./.git/*")" ]; then echo "not ok 1 - $n"; exit 1; fi
 if [ "$n" = integration ] && [ -n "$(find . -name joint.a -not -path "./.git/*")" ] && [ -n "$(find . -name joint.b -not -path "./.git/*")" ]; then echo "not ok 1 - $n (joint)"; exit 1; fi
+# `stale.a` with `stale.b` is red only in a tree without `cure.txt`.
+if [ "$n" = integration ] && [ -n "$(find . -name stale.a -not -path "./.git/*")" ] && [ -n "$(find . -name stale.b -not -path "./.git/*")" ] && [ -z "$(find . -name cure.txt -not -path "./.git/*")" ]; then echo "not ok 1 - $n (stale)"; exit 1; fi
 echo "ok 1 - $n"
 "#;
 
