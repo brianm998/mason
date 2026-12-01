@@ -24,6 +24,8 @@ struct Base {
     jobs: Mutex<BTreeMap<u64, Vec<ActionsJob>>>,
     /// Jobs whose annotations say they hit the time limit.
     noted: Mutex<Vec<u64>>,
+    /// Recorded logs by job, where a test needs more than the stock line.
+    logs: Mutex<BTreeMap<u64, String>>,
 }
 
 impl Base {
@@ -75,6 +77,9 @@ impl Source for Base {
             .unwrap_or_default())
     }
     fn log_tail(&self, job: u64) -> Option<String> {
+        if let Some(l) = self.logs.lock().unwrap().get(&job) {
+            return Some(l.clone());
+        }
         Some(format!("log of job {job}\nFAILED test_x"))
     }
     fn annotations(&self, job: u64) -> Option<String> {
@@ -750,4 +755,70 @@ fn a_change_the_owner_was_asked_about_is_not_reverted() {
     b.red(&reverting(false));
     assert!(b.w.d.store.reverts("scratch").unwrap().is_empty());
     b.untouched(&before);
+}
+
+const SWIFT: &str = "StarCore/Sources/StarCore/HorizonSubmissionUploader.swift";
+
+fn swift_log(prefix: &str, line: u32) -> String {
+    format!(
+        "2026-11-30T07:01:02.1234567Z {prefix}{SWIFT}:{line}:17: error: 'UUID' is ambiguous for type lookup in this context\n##[error]Process completed with exit code 1.\n"
+    )
+}
+
+#[test]
+fn three_jobs_of_two_workflows_on_one_compile_error_are_one_task_and_a_fourth_adds_none() {
+    let (_s, d, pid) = start();
+    let (b, mut r) = (Base::default(), rules());
+    r.agreement = 1;
+    r.exclude = vec![];
+    b.run(
+        1,
+        "CLI Build",
+        "success",
+        &[("build", "success"), ("lint", "success")],
+    );
+    b.run(2, "Gherkin", "success", &[("desktop", "success")]);
+    pass(&d, pid, &r, &b, 10_000).unwrap();
+    b.run(
+        3,
+        "CLI Build",
+        "failure",
+        &[("build", "failure"), ("lint", "failure")],
+    );
+    b.run(4, "Gherkin", "failure", &[("desktop", "failure")]);
+    {
+        let mut l = b.logs.lock().unwrap();
+        l.insert(30, swift_log("/Users/runner/work/star/star/", 12));
+        l.insert(31, swift_log("/Users/runner/work/star/star/", 12));
+        l.insert(40, swift_log("/home/runner/work/star/star/", 15));
+    }
+    pass(&d, pid, &r, &b, 20_000).unwrap();
+    let all = tasks(&d);
+    assert_eq!(all.len(), 1, "{all:#?}");
+    for k in ["CLI Build/build", "CLI Build/lint", "Gherkin/desktop"] {
+        assert!(
+            all[0].title.contains(k) || all[0].body.contains(k),
+            "{k} not named in {}",
+            all[0].body
+        );
+    }
+    // A fourth job red on the same error in a later pass attaches to it.
+    b.run(
+        5,
+        "CLI Build",
+        "failure",
+        &[
+            ("build", "failure"),
+            ("lint", "failure"),
+            ("extra", "failure"),
+        ],
+    );
+    b.logs
+        .lock()
+        .unwrap()
+        .insert(52, swift_log("/Users/runner/work/star/star/", 99));
+    pass(&d, pid, &r, &b, 30_000).unwrap();
+    let all = tasks(&d);
+    assert_eq!(all.len(), 1, "{all:#?}");
+    assert!(all[0].body.contains("CLI Build/extra"), "{}", all[0].body);
 }
