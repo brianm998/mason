@@ -218,6 +218,8 @@ public final class MonitorModel {
     public var landNowAsk: LandNowTarget?
     /// The placement change the owner chose and has not yet confirmed (#834).
     public var placementAsk: PlacementAsk?
+    /// The restart the owner pressed and has not yet confirmed.
+    public var restartAsk: RestartAsk?
 
     /// The button was pressed: ask first if the daemon says to, else act.
     public func pressUpdateDaemon() {
@@ -745,7 +747,7 @@ public final class MonitorModel {
     }
 
     public func cancel(_ task: UInt64) { command { $0.cancel = .with { $0.task = task } } }
-    public func retry(_ task: UInt64, from: String = "", seen: UInt64 = 0) { command { $0.retry = .with { $0.task = task; $0.from = from; $0.seen = seen } } }
+    public func retry(_ task: UInt64, from: String = "", seen: UInt64 = 0, restart: Bool = false) { command { $0.retry = .with { $0.task = task; $0.from = from; $0.seen = seen; $0.restart = restart } } }
     public func approve(_ task: UInt64, priority: String = "") { command { $0.approve = .with { $0.task = task; $0.priority = priority } } }
     /// Put a proposed task aside; it comes back only by hand.
     public func deferTask(_ task: UInt64) { command { $0.defer = .with { $0.task = task } } }
