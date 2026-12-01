@@ -144,6 +144,37 @@ pub struct Suite {
     /// (`*` matches any run of characters). When every one of them succeeded on one run of the
     /// base branch, the suite is recorded green at that run's commit (#774).
     pub ci_jobs: Vec<String>,
+    /// `needs = ["xcodegen", "env:ANDROID_HOME"]`: what a machine must have to run the suite,
+    /// a command found on a job's `PATH` or, after `env:`, a variable that is set. A node that
+    /// does not report every one is not sent the suite (s1468). This Mac is not checked.
+    pub needs: Vec<String>,
+}
+
+/// The prefix of a `needs` entry that names an environment variable.
+pub const NEED_ENV: &str = "env:";
+
+/// Is `need` a form of `needs` MASON knows: a command name (letters, digits, `.`, `_`, `+` and
+/// `-`, not starting with `-` or `.`), or `env:` and a variable name?
+pub fn valid_need(need: &str) -> bool {
+    if need.len() > 100 {
+        return false;
+    }
+    match need.strip_prefix(NEED_ENV) {
+        Some(v) => {
+            v.bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }
+        None => {
+            need.bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && need
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        }
+    }
 }
 
 /// The `narrow_*` keys of a suite (s386): where its tests live, how one is named, and the
@@ -231,6 +262,7 @@ impl Suite {
             shard_command: None,
             dev_shard_command: None,
             ci_jobs: vec![],
+            needs: vec![],
         }
     }
 }

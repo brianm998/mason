@@ -532,6 +532,28 @@ pub(crate) fn run_at_base(
     cmd: &str,
     expect: &[String],
 ) -> Option<(Vec<String>, String, bool)> {
+    run_at_base_on(c, base, build, cmd, expect, None)
+}
+
+/// A node to run a base check on: the one a red was found on, and the suite (or step) it is of.
+pub(crate) struct OnNode<'a> {
+    pub nid: &'a str,
+    pub scope: &'a str,
+}
+
+/// How long a base check bound to a node waits for the node to take it.
+const NODE_ROOM_WAIT: Duration = Duration::from_secs(600);
+
+/// [`run_at_base`]; with `node`, the command runs there and nowhere else (s1468). `None` when
+/// that node gives no result.
+pub(crate) fn run_at_base_on(
+    c: &Ctx,
+    base: &str,
+    build: Option<&str>,
+    cmd: &str,
+    expect: &[String],
+    node: Option<&OnNode>,
+) -> Option<(Vec<String>, String, bool)> {
     let repo = &c.project.path;
     let wt = c.task_dir().join(format!("base-r{}", c.run.0));
     let lock = c.d.repo_lock(c.project_id);
@@ -551,7 +573,7 @@ pub(crate) fn run_at_base(
         return None;
     }
     let log = c.task_dir().join(format!("base-r{}.log", c.run.0));
-    let result = (|| {
+    let here = || {
         let full = match build {
             Some(b) => format!("({b}) && ({cmd})"),
             None => cmd.to_string(),
@@ -599,17 +621,90 @@ pub(crate) fn run_at_base(
         let text = std::fs::read(&log)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        Some((
+        Some(text)
+    };
+    let text = match node {
+        Some(n) => on_node(c, &wt, build, cmd, n),
+        None => here(),
+    };
+    let result = text.map(|text| {
+        (
             crate::rerun::failing_names(&text),
             crate::jobs::tail(&text, 30),
             crate::rerun::ran_them(&text, expect),
-        ))
-    })();
+        )
+    });
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(repo, &wt);
     }
     result
+}
+
+/// `cmd` in the checkout `wt`, run on the node `n` names: its output, or `None` when the node
+/// did not take it in time, did not finish it, or the step's run ended.
+fn on_node(
+    c: &Ctx,
+    wt: &std::path::Path,
+    build: Option<&str>,
+    cmd: &str,
+    n: &OnNode,
+) -> Option<String> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!(
+        "t{}r{}-base-{}-{}",
+        c.task.0,
+        c.run.0,
+        crate::daemon::now_ms(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let limit = c
+        .res
+        .budget
+        .as_ref()
+        .map_or(c.project.test_timeout, |a| a.value);
+    let mut spec = crate::remote::spec_for(
+        &c.project.id,
+        &id,
+        None,
+        &pty_wrap(c.step.pty, cmd),
+        limit,
+        &step_env_pairs(c),
+        "node",
+        "",
+    );
+    spec.suite = n.scope.to_string();
+    spec.build = build.map(|b| pty_wrap(c.step.pty, b));
+    let dir = c.task_dir();
+    let began = Instant::now();
+    let stop = || {
+        let ended = c.d.world().is_ok_and(|w| w.open_run(c.task) != Some(c.run));
+        if ended || c.d.is_shutting_down() {
+            return Some(crate::remote::StopWhy::Gone);
+        }
+        let waited = began.elapsed();
+        let no_room = waited >= NODE_ROOM_WAIT && !crate::node_exec::is_sent(&dir, &id);
+        (no_room || waited >= NODE_ROOM_WAIT + limit).then_some(crate::remote::StopWhy::Skipped)
+    };
+    let _bound = crate::node_exec::bound_to_node(&id);
+    let out = crate::node_exec::execute(
+        &c.d,
+        Some(&crate::place::only_nid(n.nid)),
+        &spec,
+        wt,
+        &c.project.base_ref(),
+        &dir,
+        &stop,
+        &mut |_, _| {},
+    );
+    match out {
+        Ok(crate::remote::Outcome::Done(f)) if !f.timed_out && f.signal == 0 => Some(f.output),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(task = c.task.0, "base check on a node: {e:?}");
+            None
+        }
+    }
 }
 
 /// The merge base of the change and the project's base.

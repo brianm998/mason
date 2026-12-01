@@ -75,6 +75,8 @@ pub struct Inputs {
     /// Whether `com.apple.testmanagerd.control` can be looked up from this process: `None` when
     /// not asked (not macOS, or a test).
     pub xctest: Option<bool>,
+    /// Each `needs` entry a paired coordinator asked about, with whether a job here has it.
+    pub needs: Vec<(String, bool)>,
 }
 
 /// One line of the report.
@@ -286,6 +288,21 @@ pub fn evaluate(i: &Inputs, at_ms: u64) -> Report {
             "testmanagerd is not reachable from this node's launchd domain, so `xcodebuild test` fails at once (\"Connection init failed at lookup with error 3\"): it is a per-login-session service (LimitLoadToSessionType Aqua), and this user has no GUI session. Builds still work; test runs stay on the coordinator until the node user is logged in at the console".into(),
         ),
         None => {}
+    }
+    // A suite that needs what is missing here is kept away; the node takes the others.
+    for (need, ok) in &i.needs {
+        let what = match need.strip_prefix(mason_testing::NEED_ENV) {
+            Some(v) => format!("the variable {v} set in the node daemon's environment"),
+            None => format!("`{need}` on the PATH a job gets"),
+        };
+        let detail = if *ok {
+            format!("need {need}: {what}")
+        } else {
+            format!(
+                "missing need {need}: a suite that needs {what} is not sent to this node (docs/nodes.md)"
+            )
+        };
+        add("need", *ok, false, detail);
     }
     Report { at_ms, checks }
 }
@@ -698,6 +715,7 @@ pub fn gather_in(
         mdns,
         tools,
         xctest: testmanagerd_reachable(),
+        needs: vec![],
     }
 }
 
@@ -740,6 +758,7 @@ mod tests {
                 ("java".into(), Ok("openjdk 21\n".into())),
             ],
             xctest: Some(true),
+            needs: vec![],
         }
     }
 

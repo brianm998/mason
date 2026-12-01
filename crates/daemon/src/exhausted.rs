@@ -268,6 +268,20 @@ fn check_at_base(
         ));
         return out;
     };
+    // A red found on a node is asked of that node: what its machine lacks is red at the base
+    // there too, and is never reported as the change's (s1468).
+    let nid = crate::node_exec::node_of_red(&c.task_dir(), c.run.0, scope);
+    let node = nid.as_deref().map(|nid| basecheck::OnNode { nid, scope });
+    let at = nid.as_deref().map_or_else(String::new, |nid| {
+        let name =
+            c.d.nodes
+                .snapshot()
+                .0
+                .into_iter()
+                .find(|r| r.nid == nid)
+                .map_or_else(|| nid.to_string(), |r| r.name);
+        format!(" on node {name}")
+    });
     let mut runs: Vec<Option<Vec<String>>> = vec![];
     let mut red: Vec<String> = vec![];
     let mut tail = String::new();
@@ -280,12 +294,12 @@ fn check_at_base(
             let _g = basecheck::BASE_RUN.take(
                 c,
                 &format!(
-                    "{} at {}",
+                    "{} at {}{at}",
                     basecheck::command_label(&cmd_for(&left)),
                     basecheck::short(&base)
                 ),
             );
-            basecheck::run_at_base(c, &base, build, &cmd_for(&left), &left)
+            basecheck::run_at_base_on(c, &base, build, &cmd_for(&left), &left, node.as_ref())
         }
         .and_then(|(failing, t, ran)| {
             tail = t;
@@ -294,7 +308,12 @@ fn check_at_base(
         if let Some(f) = &r {
             red.extend(left.iter().filter(|t| f.contains(t)).cloned());
         }
+        // A node that gave no result is not waited for again.
+        let gave_up = node.is_some() && r.is_none();
         runs.push(r);
+        if gave_up {
+            break;
+        }
     }
     let j = judge(&tests, &runs);
     for t in &j.red {
@@ -313,7 +332,7 @@ fn check_at_base(
             ),
         };
         let body = format!(
-            "`{t}` {what} in `{scope}`, and also fails at `{base}` (the merge base), so it fails \
+            "`{t}` {what} in `{scope}`, and also fails at `{base}` (the merge base){at}, so it fails \
              without the task's change. It is now known red (tasks that fail only on it are \
              excused) until a run proves it green.\n\n\
              Output tail:\n```\n{tail}\n```\n\nFiled by the test step's {by}.{guard}",
@@ -324,7 +343,7 @@ fn check_at_base(
             crate::knownred::add(&c.d.store, scope, t, &f.text());
         }
         out.lines.push(format!(
-            "{t}: red at the merge base {} too; added to the known-red ledger, {}",
+            "{t}: red at the merge base {}{at} too; added to the known-red ledger, {}",
             basecheck::short(&base),
             fix.map_or("no fix could be filed".to_string(), |f| format!(
                 "fix: {}",
@@ -333,7 +352,13 @@ fn check_at_base(
         ));
         out.excused.push(t.clone());
     }
-    out.why = why_not_excused(&base, &j, runs.len());
+    out.why = why_not_excused(&base, &j, runs.len()).map(|w| {
+        if at.is_empty() {
+            w
+        } else {
+            format!("{w} (checked{at}, where it failed)")
+        }
+    });
     out
 }
 
