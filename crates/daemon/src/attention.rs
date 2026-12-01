@@ -243,6 +243,13 @@ fn answer_by(
     let picked = card
         .pick(answer)
         .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)));
+    if actor == Actor::Triage && card.key == crate::reviewcap::KEY {
+        return Err((
+            403,
+            "triage may not answer this: what happens at the review round cap is the owner's call"
+                .into(),
+        ));
+    }
     if actor == Actor::Triage {
         triage_may_answer(&card, &text, diagnosis.as_ref(), picked)?;
     }
@@ -308,6 +315,34 @@ fn answer_by(
             .unwrap_or(step);
     }
     let decision = t.decision.expect("checked by card_of");
+    // The pipeline's card at the review round cap (task 1381): land and cancel are carried out
+    // here; any other answer is one more round, the ordinary way back to develop.
+    let capped = crate::reviewcap::pending(d, task, &card.key, &current);
+    if let Some(capped) = &capped {
+        let before = decisions_len(d, task);
+        let done = match picked {
+            Some(crate::reviewcap::LAND_OPTION) => {
+                record(d, &card.ask);
+                Some(crate::reviewcap::land(d, t, capped, decision, &stored))
+            }
+            Some(crate::reviewcap::CANCEL_OPTION) => {
+                record(d, &card.ask);
+                Some(crate::reviewcap::cancel(d, task, capped))
+            }
+            _ => {
+                step = capped.back_to(&def).unwrap_or(step);
+                None
+            }
+        };
+        if let Some(done) = done {
+            if let Err(why) = done {
+                forget_after(d, task, before);
+                return Err(why);
+            }
+            intervened(d);
+            return Ok(stored);
+        }
+    }
     record(d, &card.ask);
     d.emit(EventKind::Answered {
         task,
@@ -319,6 +354,9 @@ fn answer_by(
         StoreError::Rejected(r) => (409, format!("not allowed: {r:?}")),
         other => (500, other.to_string()),
     })?;
+    if let Some(capped) = &capped {
+        crate::reviewcap::decided(d, task, capped, crate::reviewcap::CapDecision::Round);
+    }
     intervened(d);
     Ok(stored)
 }

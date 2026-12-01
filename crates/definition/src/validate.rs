@@ -256,7 +256,12 @@ fn unlisted_suites(def: &Definition, w: &mut Vec<Problem>) {
 }
 
 /// Gates a test step may name.
-pub const GATES: &[&str] = &["negative_control", "assertion_scan", "acceptance"];
+pub const GATES: &[&str] = &[
+    "negative_control",
+    "assertion_scan",
+    "acceptance",
+    "repeat_new",
+];
 
 /// Suites, environments, bindings, the impact map and signatures all refer to
 /// each other and to the definition's resources; every reference must exist.
@@ -411,6 +416,12 @@ fn validate_testing(def: &Definition, p: &mut Vec<Problem>) {
                 "gates judge suites; this step names none",
             ));
         }
+        if s.repeat_new.is_some() && !s.gates.iter().any(|g| g == "repeat_new") {
+            p.push(Problem::new(
+                format!("{base}.repeat_new"),
+                "sets the mode of the `repeat_new` gate, which `gates` does not name",
+            ));
+        }
     }
 }
 
@@ -430,7 +441,14 @@ fn type_keys(k: StepType) -> &'static [&'static str] {
     match k {
         StepType::Agent => &["agent", "model", "effort", "budget", "tools", "read_only"],
         StepType::Command => &["command", "budget"],
-        StepType::Test => &["command", "build", "suites", "budget", "gates"],
+        StepType::Test => &[
+            "command",
+            "build",
+            "suites",
+            "budget",
+            "gates",
+            "repeat_new",
+        ],
         StepType::Gate => &["command", "suites", "budget"],
         StepType::Approval => &[],
         StepType::Ci => &["suites", "budget", "policy"],
@@ -475,6 +493,9 @@ fn set_keys(s: &Step) -> Vec<&'static str> {
     }
     if !s.gates.is_empty() {
         v.push("gates");
+    }
+    if s.repeat_new.is_some() {
+        v.push("repeat_new");
     }
     v
 }

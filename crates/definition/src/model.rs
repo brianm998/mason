@@ -112,6 +112,16 @@ pub enum Join {
     FirstRed,
 }
 
+/// The `repeat_new` gate's mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatMode {
+    /// A flaky new test is noted and recorded; the step stays green.
+    #[default]
+    Report,
+    /// A flaky new test makes the step red.
+    Enforce,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub name: String,
@@ -142,8 +152,10 @@ pub struct Step {
     pub join: Option<Join>,
     pub policy: Option<String>,
     /// Optional gates on a test step: `negative_control`, `assertion_scan`,
-    /// `acceptance` (Part 8).
+    /// `acceptance` (Part 8), `repeat_new`.
     pub gates: Vec<String>,
+    /// What the `repeat_new` gate does with a flaky new test; unset means report.
+    pub repeat_new: Option<RepeatMode>,
     /// For a plugin step: the step type's name, as written in `type = "..."`.
     pub plugin: Option<String>,
     /// For a plugin step: its settings (every key the built-in steps do not use).
@@ -180,6 +192,7 @@ impl Step {
             join: None,
             policy: None,
             gates: vec![],
+            repeat_new: None,
             plugin: None,
             config: BTreeMap::new(),
         }

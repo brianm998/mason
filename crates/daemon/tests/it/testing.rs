@@ -273,6 +273,70 @@ fn a_baseline_failure_is_excused_but_a_new_failure_is_the_tasks() {
 }
 
 #[test]
+fn the_ledger_rerun_has_the_short_floor_and_a_wait_that_cannot_succeed_stays_ledgered() {
+    // The suite's `rerun` command is what the ledger run executes. It stands for a test that
+    // waits for something that never comes: it says the floor it was given and fails at once,
+    // so nothing here depends on how long anything takes.
+    const LEDGER: &str = r##"#!/bin/sh
+echo "1..1"
+echo "# MASON_TEST_MIN_WAIT_S=${MASON_TEST_MIN_WAIT_S:-unset}"
+echo "not ok 1 - stuck"
+exit 1
+"##;
+    let s = world(
+        vec![commit(HELLO, "add hello")],
+        &[("ledger.sh", LEDGER)],
+        &def(r#"rerun = "sh ledger.sh {tests}""#, "", ""),
+    );
+    let d = start(&s);
+    let t = file_it(&d, "Fix stuck");
+    d.store
+        .ledger_seen_red("checks", "stuck", "base", "", 1)
+        .unwrap();
+    d.store.ledger_set_fix("checks", "stuck", t.0).unwrap();
+    wait_state(&d, t, State::Landed, 90);
+    let entry = || {
+        d.store
+            .ledger()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.suite == "checks" && r.test == "stuck")
+    };
+    // The run's time is recorded before the entry is reopened.
+    wait_for("the ledger run to reopen the entry", 90, || {
+        entry().is_some_and(|r| r.note.contains("still red"))
+    });
+    // Still there after the reopen. Its fix link may already name the follow-up task.
+    assert!(entry().is_some(), "reopened, not lifted");
+    let logs: Vec<String> = std::fs::read_dir(d.cfg.task_dir(t.0).join("ledger"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    let floors: Vec<&str> = logs
+        .iter()
+        .flat_map(|l| l.lines())
+        .filter(|l| l.contains("MASON_TEST_MIN_WAIT_S="))
+        .map(str::trim)
+        .collect();
+    for f in &floors {
+        println!("ledger run log: {f}");
+    }
+    assert!(!floors.is_empty(), "{logs:?}");
+    assert!(
+        floors.iter().all(|f| *f == "# MASON_TEST_MIN_WAIT_S=120"),
+        "{floors:?}"
+    );
+    let runs = d.store.ledger_runs_since(0).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (runs[0].suite.as_str(), runs[0].task, runs[0].floor_s),
+        ("checks~ledger", t.0, 120)
+    );
+}
+
+#[test]
 fn only_what_the_impact_map_selects_runs_and_nothing_selected_is_untested() {
     let more = "[impact]\n\"docs/**\" = []\n\"src/**\" = [\"checks\"]\n";
     let s = world(
@@ -1486,4 +1550,182 @@ fn a_ci_run_with_every_mapped_job_green_records_the_suite_and_settles_a_debt_one
     let how = d.store.debts(Some(t.0), false).unwrap()[0].how.clone();
     assert!(how.contains("checks green on"), "{how}");
     assert_eq!(runs_of(&log), before, "the suite was not run");
+}
+
+// ---- repeat_new (#1383): a change's new tests run several times -------------
+
+/// A suite of one script per test under `tests/`, with names given as arguments to run only
+/// those, and libtest-shaped lines that carry each test's time.
+const REPEAT_RUNNER: &str = r#"#!/bin/sh
+names="$*"
+[ -z "$names" ] && names=$(ls tests)
+rc=0
+for t in $names; do
+  if sh "tests/$t"; then echo "test $t ... ok <0.010s>"; else echo "test $t ... FAILED <0.010s>"; rc=1; fi
+done
+exit $rc
+"#;
+
+fn repeat_def(mode: &str) -> String {
+    def(
+        "rerun = \"sh run.sh {tests}\"\npass_regex = '^test (.+) \\.\\.\\. ok(?: <[0-9.]+s>)?$'\nfail_regex = '^test (.+) \\.\\.\\. FAILED(?: <[0-9.]+s>)?$'",
+        &format!("gates = [\"repeat_new\"]\nrepeat_new = \"{mode}\""),
+        "",
+    )
+    .replace("command = \"sh checks.sh\"", "command = \"sh run.sh\"")
+    .replace("parser = \"tap\"", "parser = \"regex\"")
+    .replace("min_tests = 3", "min_tests = 1")
+}
+
+/// A test script that fails every third time it runs, counting in `counter`.
+fn one_in_three(counter: &std::path::Path) -> String {
+    format!(
+        "n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; [ $((n % 3)) != 0 ]",
+        c = counter.display()
+    )
+}
+
+fn repeat_world(mode: &str, turns: Vec<Value>) -> (Scratch, Arc<mason_daemon::Daemon>) {
+    let s = Scratch::new("false", json!({"steps": {"develop": turns}}));
+    s.push_files(
+        &[
+            (".mason/mason.toml", &repeat_def(mode)),
+            ("run.sh", REPEAT_RUNNER),
+            ("tests/old", "true\n"),
+        ],
+        "setup",
+    );
+    let d = start(&s);
+    (s, d)
+}
+
+/// A change that adds `tests/<name>` holding `body` (which has no single quote).
+fn adds_test(name: &str, body: &str) -> Value {
+    commit(
+        &format!("printf '%s\\n' '{body}' > tests/{name} && echo x > u-{name}.txt"),
+        &format!("add the test {name}"),
+    )
+}
+
+fn test_notes(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> String {
+    std::fs::read_to_string(d.cfg.task_dir(t.0).join("test-notes.txt")).unwrap_or_default()
+}
+
+#[test]
+fn a_flaky_new_test_is_noted_and_recorded_in_report_mode() {
+    let counter = s_counter();
+    let (_s, d) = repeat_world(
+        "report",
+        vec![adds_test("sometimes", &one_in_three(&counter))],
+    );
+    let t = file_it(&d, "Flaky new test, reported");
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(steps_run(&d, t), vec!["develop", "test", "land"]);
+    let notes = test_notes(&d, t);
+    assert!(
+        notes.contains("flaky new test: sometimes (report only)"),
+        "{notes}"
+    );
+    assert!(
+        closing(&d, t).1.contains("flaky new test: sometimes"),
+        "{:?}",
+        closing(&d, t)
+    );
+    let log = d.store.flaky_since(0).unwrap();
+    assert!(
+        log.iter().any(|r| r.0 == "checks" && r.1 == "sometimes"),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_flaky_new_test_is_red_with_its_log_in_enforce_mode() {
+    let counter = s_counter();
+    let (_s, d) = repeat_world(
+        "enforce",
+        vec![
+            adds_test("sometimes", &one_in_three(&counter)),
+            commit("echo true > tests/sometimes", "make the test deterministic"),
+        ],
+    );
+    let t = file_it(&d, "Flaky new test, enforced");
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(
+        steps_run(&d, t),
+        vec!["develop", "test", "develop", "test", "land"]
+    );
+    let reasons: Vec<String> = d
+        .store
+        .read_since(0, 100_000)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.event.kind {
+            EventKind::SentBack { task, reason, .. } if task == t => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(
+        reasons[0].contains("flaky new test: sometimes"),
+        "{reasons:?}"
+    );
+    // The attempt's own log is kept beside the step's others.
+    let logs: Vec<String> = std::fs::read_dir(d.cfg.task_dir(t.0))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("suites-r"))
+        .flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.contains("-rep2-") && n.ends_with(".log")
+        })
+        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .collect();
+    assert!(
+        logs.iter().any(|l| l.contains("test sometimes ... FAILED")),
+        "{logs:?}"
+    );
+    let log = d.store.flaky_since(0).unwrap();
+    assert!(log.iter().any(|r| r.1 == "sometimes"), "{log:?}");
+}
+
+#[test]
+fn a_stable_new_test_passes_in_both_modes() {
+    for mode in ["report", "enforce"] {
+        let runs = s_counter();
+        let body = format!("echo run >> {}", runs.display());
+        let (_s, d) = repeat_world(mode, vec![adds_test("steady", &body)]);
+        let t = file_it(&d, "Stable new test");
+        wait_state(&d, t, State::Landed, 120);
+        assert_eq!(steps_run(&d, t), vec!["develop", "test", "land"], "{mode}");
+        let notes = test_notes(&d, t);
+        assert!(!notes.contains("flaky new test"), "{mode}: {notes}");
+        assert!(
+            notes.contains("1 new test(s) passed every repetition"),
+            "{mode}: {notes}"
+        );
+        // The suite's own run, then ten repetitions of a 10 ms test.
+        assert!(runs_of(&runs) >= 11, "{mode}: {}", runs_of(&runs));
+        assert!(d.store.flaky_since(0).unwrap().is_empty(), "{mode}");
+    }
+}
+
+#[test]
+fn a_bulk_change_is_not_repeated_and_says_why() {
+    let runs = s_counter();
+    let script = format!(
+        "i=0; while [ $i -lt 201 ]; do i=$((i+1)); echo \"echo run >> {}\" > tests/bulk$i; done && echo x > u-bulk.txt",
+        runs.display()
+    );
+    let (_s, d) = repeat_world("enforce", vec![commit(&script, "add many tests")]);
+    let t = file_it(&d, "Bulk");
+    wait_state(&d, t, State::Landed, 120);
+    assert_eq!(steps_run(&d, t), vec!["develop", "test", "land"]);
+    let notes = test_notes(&d, t);
+    assert!(
+        notes.contains("repeat_new: skipped, a bulk change adds 201 new tests (more than 200)"),
+        "{notes}"
+    );
+    // Each ran once, in the suite's own run.
+    assert_eq!(runs_of(&runs), 201);
 }

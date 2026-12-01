@@ -1182,18 +1182,48 @@ func landingLayout(_ items: [Mason_V1_TaskLanding], _ batches: [Mason_V1_BatchLi
     return (groups, landing.filter { $0.batch == 0 })
 }
 
-/// "Batch #494 · 10 tasks · running suites · 17 min (usually ~6 min)".
+/// "Batch #494 · 10 tasks · running suites · 17 min (usually ~6 min)", or with the suites in
+/// flight "Batch #1010 · 6 tasks · running suites · cargo-workspace on GitHub · step 4 of 7
+/// (cargo test) · 19 min".
 func batchHeaderText(_ g: LandingBatchGroup) -> String {
     var parts = ["Batch #\(g.batch)"]
     let n = g.header?.members.count ?? 0
     let count = n > 0 ? n : g.members.count
     parts.append("\(count) task\(count == 1 ? "" : "s")")
     guard let b = g.header else { return parts.joined(separator: " · ") }
-    parts.append(b.stateText.isEmpty ? b.phase : b.stateText)
+    if b.suites.isEmpty || b.phaseWords.isEmpty {
+        parts.append(b.stateText.isEmpty ? b.phase : b.stateText)
+    } else {
+        parts.append(b.phaseWords)
+        for s in b.suites {
+            parts.append("\(s.name) on \(s.place)")
+            if !s.activity.isEmpty { parts.append(s.activity) }
+            let count = batchSuiteCount(s)
+            if !count.isEmpty { parts.append(count) }
+        }
+    }
     var time = "\(b.phaseMs / 60000) min"
     if b.typicalMs > 0 { time += " (usually ~\(max(1, b.typicalMs / 60000)) min)" }
     parts.append(time)
     return parts.joined(separator: " · ")
+}
+
+/// "1,212 of ~3,635 tests", "1,212 tests", or nothing before the first test is counted.
+func batchSuiteCount(_ s: Mason_V1_BatchSuiteProgress) -> String {
+    if s.done == 0 { return "" }
+    if s.total == 0 { return "\(groupedDigits(s.done)) tests" }
+    return "\(groupedDigits(s.done)) of \(s.totalExpected ? "~" : "")\(groupedDigits(s.total)) tests"
+}
+
+/// 1212 -> "1,212", whatever the locale: the daemon writes its numbers the same way.
+private func groupedDigits(_ n: UInt64) -> String {
+    let digits = Array(String(n))
+    var out = ""
+    for (i, c) in digits.enumerated() {
+        if i > 0 && (digits.count - i) % 3 == 0 { out.append(",") }
+        out.append(c)
+    }
+    return out
 }
 
 /// Stuck is the attention colour, a warning the slow (amber) one, else the normal text.
