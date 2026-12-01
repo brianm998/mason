@@ -5050,6 +5050,12 @@ fn adapter_logged(
                 project: crate::skills::load(project),
                 user: !agent.user_skills_off,
             };
+            // The definition is the base commit's too, so a task cannot change what
+            // its own edits are checked with (s1427).
+            a.edit_checks = d
+                .project_id_by_name(&project.id)
+                .map(|p| d.current_def(p).edit_check.clone())
+                .unwrap_or_default();
             Box::new(a)
         }
         Provider::Codex => {
@@ -7622,12 +7628,21 @@ fn run_command_on(
     {
         let (done, hdir) = (done.clone(), dir.clone());
         std::thread::spawn(move || {
-            let end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
-            while Instant::now() < end {
-                if done.load(Ordering::SeqCst) {
-                    return;
+            let mut end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
+            let mut credited = mason_step_host::registry::paused_ms(&hdir);
+            loop {
+                while Instant::now() < end {
+                    if done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                // Minutes the shed held the command stopped for heat are not charged.
+                let more = mason_step_host::registry::new_pause_credit(&hdir, &mut credited);
+                if more.is_zero() {
+                    break;
+                }
+                end += more;
             }
             mason_step_host::client::stop_or_reap(&hdir, 1000, "daemon");
         });

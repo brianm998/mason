@@ -1327,10 +1327,15 @@ fn run_hosted_once(
     {
         let (done, why, hdir) = (done.clone(), why.clone(), dir.clone());
         std::thread::spawn(move || {
-            let end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
+            let mut end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
+            let mut credited = mason_step_host::registry::paused_ms(&hdir);
             loop {
                 if done.load(Ordering::SeqCst) {
                     return;
+                }
+                // Minutes the shed held the suite stopped for heat are not charged to its limit.
+                if Instant::now() >= end {
+                    end += mason_step_host::registry::new_pause_credit(&hdir, &mut credited);
                 }
                 let stop = if Instant::now() >= end {
                     why.store(1, Ordering::SeqCst);
@@ -2006,10 +2011,12 @@ pub(crate) const CARGO_ONLY_PASSED_ENV: &str = "MASON_CARGO_ONLY_PASSED";
 
 /// `cmd`, the cargo suite's run, followed by the cargo-only scripts' cargo tests (#1281). The status
 /// is the first red of the two. Done to the final command, after any narrowing: a narrowed run's
-/// filters go to the end of the template, so the addition cannot live in the template.
+/// filters go to the end of the template, so the addition cannot live in the template. The helper
+/// is optional: a project without scripts/cargo-only.sh gets nothing added to its status.
 pub(crate) fn with_cargo_only(cmd: &str) -> String {
     format!(
-        "mason_co=0; {{ {cmd}\n}} || mason_co=$?; bash scripts/cargo-only.sh run || mason_co=$?; \
+        "mason_co=0; {{ {cmd}\n}} || mason_co=$?; \
+         if [ -f scripts/cargo-only.sh ]; then bash scripts/cargo-only.sh run || mason_co=$?; fi; \
          exit $mason_co"
     )
 }
@@ -9542,6 +9549,19 @@ mod debt_units_tests {
         );
         assert!(c.contains("bash scripts/cargo-only.sh run"), "{c}");
         assert!(c.ends_with("exit $mason_co"), "{c}");
+    }
+
+    #[test]
+    fn a_project_without_the_cargo_only_helper_keeps_the_cargo_runs_status() {
+        let dir = tempfile::tempdir().unwrap();
+        for (cmd, status) in [("true", 0), ("(exit 7)", 7)] {
+            let got = std::process::Command::new("/bin/sh")
+                .args(["-c", &with_cargo_only(cmd)])
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert_eq!(got.code(), Some(status), "{cmd}");
+        }
     }
 }
 

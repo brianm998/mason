@@ -1718,6 +1718,11 @@ impl Broker {
         )
     }
 
+    /// The die limit of the thermal gate in °C (0: the die is ignored), owner overrides applied.
+    pub fn thermal_max_c(&self) -> u32 {
+        lock(&self.st).thermal_max
+    }
+
     /// Read the CPU and stall sources afresh. Every plan is made right after
     /// this, so the ledger's stall reading is always current.
     fn cpu_gate(&self, st: &mut State) -> Option<CpuGate> {

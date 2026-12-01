@@ -99,6 +99,8 @@ pub struct Daemon {
     /// stop leaves them alone), and what it has done so far.
     pub watched: Mutex<std::collections::HashSet<String>>,
     pub stall_conts: AtomicU64,
+    /// The heat shed: what it holds stopped, and why (`shed.rs`).
+    pub shed: crate::shed::Shed,
     pub stall_kills: AtomicU64,
     /// Readings where a silent tree was spared because a member waits on a lease.
     pub stall_spared: AtomicU64,
@@ -353,6 +355,7 @@ impl Daemon {
             stop_log: Mutex::default(),
             watched: Mutex::default(),
             stall_conts: AtomicU64::new(0),
+            shed: Default::default(),
             stall_kills: AtomicU64::new(0),
             stall_spared: AtomicU64::new(0),
             ws_slow_closed: AtomicU64::new(0),
@@ -409,6 +412,13 @@ impl Daemon {
             d.progress_cleanup();
             // Before anything is claimed or launched.
             crate::agentbin::check_all(&d);
+            // A test's daemon measures nothing of the machine, so it does neither.
+            if measures_machine {
+                // Paused before any work is recovered, if the Mac has just reset itself.
+                crate::reboot::on_start(&d);
+                // Continue what an earlier daemon left stopped for heat, then watch the heat.
+                crate::shed::spawn(&d);
+            }
             d.recover();
             d.spawn_progress_ticker();
             d.spawn_sweeper();

@@ -9,6 +9,7 @@
 
 use crate::skills::{self, Skills};
 use mason_adapter_api::contract::preamble;
+use mason_adapter_api::editcheck::{EditCheck, Policy as EditPolicy};
 use mason_adapter_api::{
     netguard, AdapterError, AgentAdapter, AgentCaps, AgentEvent, BillingKind, Blocked, BlockedWhy,
     Canceller, Outcome, Overage, OverageState, PlanItem, PlanStatus, SessionHandle, SessionSpec,
@@ -204,6 +205,8 @@ pub struct ClaudeAdapter {
     pub egress: Option<std::sync::Arc<crate::egress::Proxy>>,
     /// The skills a session may use (s1153): the project's, and whether the owner's.
     pub skills: Skills,
+    /// The project's `[edit_check]` (s1427): empty, the sessions get no such hooks.
+    pub edit_checks: Vec<EditCheck>,
 }
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -224,6 +227,7 @@ impl ClaudeAdapter {
             sandbox: None,
             egress: None,
             skills: Skills::default(),
+            edit_checks: vec![],
         }
     }
 
@@ -303,7 +307,7 @@ impl ClaudeAdapter {
             args.extend(["--plugin-dir".into(), dir.display().to_string()]);
         }
         // Added to the project's and the owner's settings, not in place of them.
-        let settings = self.write_settings(&mcp_path, &skills)?;
+        let settings = self.write_settings(&mcp_path, &skills, &spec.workdir)?;
         args.extend(["--settings".into(), settings.display().to_string()]);
 
         // Built-in tools: read-only steps get no way to change the tree.
@@ -397,6 +401,7 @@ impl ClaudeAdapter {
         &self,
         mcp_path: &Path,
         skills: &skills::Prepared,
+        workdir: &Path,
     ) -> Result<PathBuf, AdapterError> {
         let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
         let mason = quote(
@@ -424,6 +429,25 @@ impl ClaudeAdapter {
             // The write-time rules (s1152). Unlike the guards it fails open.
             hook("Edit|Write|MultiEdit", format!("{mason} hook edit")),
         ]});
+        if !self.edit_checks.is_empty() {
+            let policy = mcp_path.with_file_name("edit_check.json");
+            let content = EditPolicy {
+                worktree: workdir.to_path_buf(),
+                checks: self.edit_checks.clone(),
+            };
+            std::fs::write(&policy, content.to_json().to_string()).map_err(AdapterError::Spawn)?;
+            // The check after each edit (s1427). Both fail open.
+            let check = |sub: &str| {
+                hook(
+                    "Edit|Write|MultiEdit",
+                    format!("{mason} hook {sub} --policy {}", quote(&policy)),
+                )
+            };
+            if let Some(pre) = settings["hooks"]["PreToolUse"].as_array_mut() {
+                pre.push(check("edit-snapshot"));
+            }
+            settings["hooks"]["PostToolUse"] = json!([check("edit-check")]);
+        }
         let path = mcp_path.with_file_name("settings.json");
         std::fs::write(&path, settings.to_string()).map_err(AdapterError::Spawn)?;
         Ok(path)
@@ -2043,6 +2067,43 @@ mod tests {
                 [a.state_dir.display().to_string()]
             );
         }
+    }
+
+    #[test]
+    fn the_edit_check_hooks_are_added_only_with_an_edit_check() {
+        let mut a = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
+        let c = a.build_command(&spec(StepKind::Develop), None).unwrap();
+        let plain = settings_of(&c)["hooks"].clone();
+        assert_eq!(plain.as_object().unwrap().len(), 1, "{plain}");
+        assert_eq!(plain["PreToolUse"].as_array().unwrap().len(), 3);
+        let dir = |c: &AgentCommand| {
+            let at = c.args.iter().position(|x| x == "--settings").unwrap();
+            PathBuf::from(&c.args[at + 1])
+        };
+        assert!(!dir(&c).with_file_name("edit_check.json").exists());
+
+        a.edit_checks = vec![EditCheck {
+            language: "rust".into(),
+            globs: vec!["**/*.rs".into()],
+            command: vec!["rustfmt".into(), "{file}".into()],
+        }];
+        let c = a.build_command(&spec(StepKind::Develop), None).unwrap();
+        let hooks = settings_of(&c)["hooks"].clone();
+        let pre = hooks["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 4);
+        let post = hooks["PostToolUse"].as_array().unwrap();
+        assert_eq!(post.len(), 1);
+        let policy = dir(&c).with_file_name("edit_check.json");
+        for (entry, sub) in [(&pre[3], "edit-snapshot"), (&post[0], "edit-check")] {
+            assert_eq!(entry["matcher"], "Edit|Write|MultiEdit");
+            let command = entry["hooks"][0]["command"].as_str().unwrap();
+            let tail = format!(" hook {sub} --policy '{}'", policy.display());
+            assert!(command.ends_with(&tail), "{command}");
+        }
+        let text = std::fs::read_to_string(policy).unwrap();
+        let read = EditPolicy::from_json(&serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!(read.worktree, PathBuf::from("/work"));
+        assert_eq!(read.checks, a.edit_checks);
     }
 
     #[test]

@@ -1487,7 +1487,10 @@ fn collect_placed(
                 mason_step_host::client::stop_or_reap(&hdir, 1000, "daemon");
                 return;
             }
-            if now_ms() >= deadline {
+            // Time the shed held the check stopped for heat moves the deadline out.
+            if now_ms() >= deadline
+                && now_ms() >= deadline + mason_step_host::registry::paused_ms(&hdir)
+            {
                 fired.store(true, Ordering::SeqCst);
                 mason_step_host::client::stop_or_reap(&hdir, 1000, "daemon");
                 return;
@@ -1517,6 +1520,7 @@ fn collect_placed(
         Err(e) => return Err(format!("cannot collect the check's result: {e}")),
     };
     let stopped = stopped.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let deadline = deadline + mason_step_host::registry::paused_ms(&dir);
     let timed_out = stopped.is_none()
         && (fired.load(Ordering::SeqCst)
             || (rec.signal != 0 && rec.ended_ms > 0 && rec.ended_ms + 1500 >= deadline));
