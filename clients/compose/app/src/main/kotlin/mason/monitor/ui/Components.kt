@@ -41,6 +41,7 @@ import mason.monitor.Format
 import mason.monitor.MonitorModel
 import mason.monitor.PendingCommand
 import mason.monitor.PendingStage
+import mason.monitor.RestartAsk
 import mason.monitor.actionError
 import mason.monitor.isBusy
 import mason.monitor.pendingCommand
@@ -636,7 +637,7 @@ fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = 
                 !(!model.canAct && (it == "approve" || it == "reject"))
         }.partition { failedPage?.hidesUnderOther(it) == true }.let { (hidden, shown) ->
             shown.forEach { a ->
-                PendingPill(model, row.id, a, label(a), prominent = a == "approve", modifier = Modifier.testTag("action:${row.id}:$a")) { run(model, row, a) }
+                PendingPill(model, row.id, a, label(a, row.state), prominent = a == "approve", modifier = Modifier.testTag("action:${row.id}:$a")) { run(model, row, a) }
             }
             // Retry, Cancel and Skip all testing fold away behind a diagnosis.
             if (hidden.isNotEmpty()) {
@@ -645,7 +646,7 @@ fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = 
                     modifier = Modifier.clickable { otherOpen = !otherOpen }.testTag("action:${row.id}:other-actions"),
                 )
                 if (otherOpen) hidden.forEach { a ->
-                    PendingPill(model, row.id, a, label(a), modifier = Modifier.testTag("action:${row.id}:$a")) { run(model, row, a) }
+                    PendingPill(model, row.id, a, label(a, row.state), modifier = Modifier.testTag("action:${row.id}:$a")) { run(model, row, a) }
                 }
             }
         }
@@ -663,10 +664,20 @@ fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = 
                 dismissButton = { TextButton(onClick = { model.answerSessionPrompt(false) }) { Text("Cancel") } },
             )
         }
+        model.restartAsk?.takeIf { it.task == row.id }?.let { ask ->
+            AlertDialog(
+                onDismissRequest = { model.cancelRestart() },
+                title = { Text(RestartAsk.TITLE) },
+                text = { Text(ask.confirmText, style = theme.body()) },
+                confirmButton = { TextButton(onClick = { model.confirmRestart() }, modifier = Modifier.testTag("restart-confirm")) { Text("Restart") } },
+                dismissButton = { TextButton(onClick = { model.cancelRestart() }) { Text("Cancel") } },
+            )
+        }
     }
 }
 
-private fun label(a: String) = when (a) {
+private fun label(a: String, state: String) = when (a) {
+    "retry" -> if (RestartAsk.needed(state)) "Restart…" else "Retry"
     "skip_test" -> "Skip test"
     "skip_all_tests" -> "Skip all testing"
     "land_now" -> "Land now"
@@ -678,7 +689,7 @@ private fun label(a: String) = when (a) {
 private fun run(model: MonitorModel, row: TaskRow, a: String) {
     when (a) {
         "cancel" -> model.cancel(row.id)
-        "retry" -> model.retry(row.id, seen = row.last_run)
+        "retry" -> model.pressRetry(row.id, row.state, row.last_run)
         "approve" -> model.approve(row.id)
         "revive" -> model.revive(row.id)
         "reject" -> model.reject(row.id)
