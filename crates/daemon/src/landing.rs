@@ -5364,7 +5364,8 @@ impl Runner {
     }
 
     /// Ask until a service answers with something final. A transient failure backs
-    /// off; a permanent one raises attention at once and ends the wait.
+    /// off; a permanent one raises attention at once and ends the wait. A superseded
+    /// stacked batch stops waiting: its answer would be thrown away.
     fn ask<T>(
         &self,
         what: &str,
@@ -5378,6 +5379,9 @@ impl Runner {
         loop {
             if started.elapsed().as_secs() > timeout_s {
                 return Err(format!("{what}: still not finished after {timeout_s} s"));
+            }
+            if self.superseded().is_some() {
+                return Err(format!("{what}: not waited for (superseded)"));
             }
             let now = started.elapsed().as_secs();
             match f() {
@@ -5505,7 +5509,6 @@ impl Runner {
         self.d.landing.ci.start(batch, &name, now_ms());
         self.say(&format!("waiting for CI on {name}"));
         let skipped = std::cell::Cell::new(false);
-        let superseded = std::cell::Cell::new(false);
         let looks = std::cell::RefCell::new(Vec::<mason_core::ci_stuck::Look>::new());
         let stuck_key = self.alert_key("ci-stuck");
         // The commit until the trigger names the run.
@@ -5519,11 +5522,6 @@ impl Runner {
                 // Land now: stop waiting. CI is owed on the base after the merge.
                 if self.land_now() {
                     skipped.set(true);
-                    return Ok(Some(CiState::Green));
-                }
-                // Stacked on a tree that no longer holds: the answer would be thrown away.
-                if self.superseded().is_some() {
-                    superseded.set(true);
                     return Ok(Some(CiState::Green));
                 }
                 let (state, detail) = ci.status_detail(&run)?;
@@ -5565,13 +5563,14 @@ impl Runner {
         }
         self.point("ci_finished");
         // No verdict (land now, timeout, an error): the run must not carry on by itself.
-        let cancelled = if skipped.get() || superseded.get() || r.is_err() {
+        let cancelled = if skipped.get() || r.is_err() {
             self.cancel_ci(&run_id, &name)
         } else {
             0
         };
         self.drop_candidate(&name, ref_id);
-        if superseded.get() {
+        // `ask` stops waiting once the stack is superseded; that is not the batch's failure.
+        if r.is_err() && self.superseded().is_some() {
             self.d.landing.ci.finish(batch, "skipped");
             let note = cancelled_note(&name, "superseded", cancelled)
                 .unwrap_or_else(|| format!("CI on {name}: not waited for (superseded)"));
