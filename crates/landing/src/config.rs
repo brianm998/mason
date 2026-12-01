@@ -649,6 +649,30 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
     }
 
     #[test]
+    fn ci_local_maps_each_job_to_its_suites() {
+        let c = parse("[ci.local]\nlint = [\"fmt\", \"clippy\"]\n\"test (linux)\" = [\"unit\"]\n")
+            .unwrap();
+        assert_eq!(c.ci_local["lint"], ["fmt", "clippy"]);
+        assert_eq!(c.ci_local["test (linux)"], ["unit"]);
+        assert_eq!(c.ci_local.len(), 2);
+    }
+
+    #[test]
+    fn ci_local_mistakes_are_named() {
+        for (text, want) in [
+            ("ci = 3", "ci: write the table [ci.local]"),
+            ("[ci.remote]\nlint = [\"fmt\"]\n", "only `local` is known"),
+            ("[ci]\nlocal = 3\n", "write job = [\"suite\"] pairs"),
+            ("[ci.local]\nlint = \"fmt\"\n", "ci.local.lint:"),
+            ("[ci.local]\nlint = []\n", "ci.local.lint:"),
+            ("[ci.local]\nlint = [1]\n", "ci.local.lint:"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
+        }
+    }
+
+    #[test]
     fn every_mistake_is_named() {
         for (text, want) in [
             ("mode = \"yolo\"", "unknown `yolo`"),
