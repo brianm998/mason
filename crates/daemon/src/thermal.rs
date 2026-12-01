@@ -16,6 +16,12 @@
 //! for 647 minutes, up to 99.6 °C. So the sampler also reads the die temperature and the SMC's
 //! power-limit state from the `AppleSMC` IOKit service (no root needed). Both are `None` when the
 //! service or a key is missing, and then the gate behaves as it did with `pmset` alone.
+//!
+//! The SMC keys read for the power limit were never confirmed to track it. What did come before
+//! every T2 reset is in the kernel log: `X86PlatformPlugin fSMC_PLimitNotification`, 90 to 250
+//! times a minute (2026-12-01: from 07:16 before the 07:18 hang, from 07:24 before the 07:40
+//! one), and none in quiet hours. So the sampler also follows those notices with `log stream`
+//! and counts the package as power-limited while they come [`PLIMIT_PER_MIN`] times a minute.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -29,6 +35,53 @@ pub const LIMIT_MS: u64 = 30_000;
 
 /// No reading yet, or the reading failed.
 const NONE: u32 = u32::MAX;
+
+/// The kernel's notice each time the SMC moves the package power limit.
+pub const PLIMIT_NOTICE: &str = "fSMC_PLimitNotification";
+
+/// This many notices within a minute count as power limiting. Storms before the resets ran at
+/// 90-250 a minute; a few a minute come at boot and during short bursts of load.
+pub const PLIMIT_PER_MIN: u32 = 30;
+
+/// When the power-limit notices came, over the last minute. Pure: the caller gives the clock.
+#[derive(Debug, Default)]
+pub struct NoticeRate {
+    times: VecDeque<u64>,
+}
+
+impl NoticeRate {
+    const WINDOW_MS: u64 = 60_000;
+
+    fn prune(&mut self, now: u64) {
+        while self
+            .times
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= Self::WINDOW_MS)
+        {
+            self.times.pop_front();
+        }
+    }
+
+    pub fn add(&mut self, now: u64) {
+        self.times.push_back(now);
+        self.prune(now);
+    }
+
+    /// Notices within the last minute.
+    pub fn per_min(&mut self, now: u64) -> u32 {
+        self.prune(now);
+        self.times.len() as u32
+    }
+}
+
+/// Whether the package counts as power-limited: the SMC says so, or the notices come at
+/// [`PLIMIT_PER_MIN`] or more. `None` when neither can be read.
+pub fn limited_now(smc: Option<bool>, notices_per_min: Option<u32>) -> Option<bool> {
+    match (smc, notices_per_min) {
+        (None, None) => None,
+        (s, n) => Some(s.unwrap_or(false) || n.is_some_and(|n| n >= PLIMIT_PER_MIN)),
+    }
+}
 
 /// Where the numbers come from. Tests inject their own.
 pub trait ThermalSource: Send + Sync + std::fmt::Debug {
@@ -190,6 +243,8 @@ pub struct Reading {
     pub speed_pct: Option<u32>,
     pub die_c: Option<f32>,
     pub limited_ms: Option<u64>,
+    /// Power-limit notices in the kernel log over the last minute (`None`: not followed).
+    pub notices_per_min: Option<u32>,
 }
 
 /// The samples behind a [`Reading`]. Pure: the sampler thread feeds it the clock.
@@ -263,6 +318,7 @@ impl Tracker {
                     (Some(s), Some(l)) => l.saturating_sub(s),
                     _ => 0,
                 }),
+            notices_per_min: None,
         }
     }
 }
@@ -438,7 +494,48 @@ mod smc {
     }
 }
 
-/// The real source: `pmset` and the SMC, on a thread of its own.
+/// Follow the kernel's power-limit notices with `log stream`, into `rate`; `on` is set while the
+/// stream runs. A stream that ends is started again a minute later.
+#[cfg(target_os = "macos")]
+fn follow_notices(rate: Arc<Mutex<NoticeRate>>, on: Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::BufRead;
+    let _ = std::thread::Builder::new()
+        .name("thermal-notices".into())
+        .spawn(move || loop {
+            let child = std::process::Command::new("/usr/bin/log")
+                .args([
+                    "stream",
+                    "--style",
+                    "compact",
+                    "--predicate",
+                    &format!("eventMessage CONTAINS \"{PLIMIT_NOTICE}\""),
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .stdin(std::process::Stdio::null())
+                .spawn();
+            if let Ok(mut child) = child {
+                on.store(true, Ordering::SeqCst);
+                if let Some(out) = child.stdout.take() {
+                    for line in std::io::BufReader::new(out).lines() {
+                        let Ok(line) = line else { break };
+                        if line.contains(PLIMIT_NOTICE) {
+                            if let Ok(mut r) = rate.lock() {
+                                r.add(crate::daemon::now_ms());
+                            }
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                on.store(false, Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        });
+}
+
+/// The real source: `pmset`, the SMC and the kernel's power-limit notices, on threads of their
+/// own.
 #[derive(Debug)]
 pub struct Sampler(Arc<Mutex<Reading>>);
 
@@ -454,6 +551,9 @@ impl Sampler {
                 .spawn(move || {
                     let mut tracker = Tracker::default();
                     let mut smc = smc::Smc::open();
+                    let notices = Arc::new(Mutex::new(NoticeRate::default()));
+                    let following = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    follow_notices(notices.clone(), following.clone());
                     loop {
                         let now = crate::daemon::now_ms();
                         let speed = std::process::Command::new("/usr/bin/pmset")
@@ -465,10 +565,18 @@ impl Sampler {
                             smc = smc::Smc::open();
                         }
                         let die = smc.as_ref().and_then(|s| s.die_c());
-                        let limited = smc.as_ref().and_then(|s| s.power_limited());
+                        let per_min = following
+                            .load(Ordering::SeqCst)
+                            .then(|| notices.lock().ok().map(|mut n| n.per_min(now)))
+                            .flatten();
+                        let limited =
+                            limited_now(smc.as_ref().and_then(|s| s.power_limited()), per_min);
                         tracker.update(now, speed, die, limited);
                         if let Ok(mut r) = out.lock() {
-                            *r = tracker.reading(now);
+                            *r = Reading {
+                                notices_per_min: per_min,
+                                ..tracker.reading(now)
+                            };
                         }
                         std::thread::sleep(std::time::Duration::from_secs(5));
                     }
@@ -522,6 +630,31 @@ mod tests {
         );
         assert_eq!(parse_pressure_level("other 3\n"), None);
         assert_eq!(parse_pressure_level(""), None);
+    }
+
+    #[test]
+    fn power_limit_notices_are_counted_over_the_last_minute() {
+        let mut r = NoticeRate::default();
+        for t in 0..40 {
+            r.add(t * 1_000);
+        }
+        assert_eq!(r.per_min(39_000), 40);
+        // At 70 s the first ten (0-10 s) have left the window.
+        assert_eq!(r.per_min(70_000), 29);
+        assert_eq!(r.per_min(200_000), 0);
+    }
+
+    #[test]
+    fn a_storm_of_notices_counts_as_power_limited_even_when_the_smc_says_not() {
+        assert_eq!(limited_now(None, None), None);
+        assert_eq!(limited_now(Some(false), None), Some(false));
+        assert_eq!(limited_now(Some(true), Some(0)), Some(true));
+        assert_eq!(
+            limited_now(Some(false), Some(PLIMIT_PER_MIN - 1)),
+            Some(false)
+        );
+        assert_eq!(limited_now(Some(false), Some(PLIMIT_PER_MIN)), Some(true));
+        assert_eq!(limited_now(None, Some(250)), Some(true));
     }
 
     #[test]

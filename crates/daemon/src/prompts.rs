@@ -210,7 +210,11 @@ pub fn develop_prompt(
          so `full: true` (everything, with a `why`) is rarely worth its wait. While you iterate, \
          scope each check (`changed`, `tests`); make one unscoped check before you submit. A new \
          check cancels your earlier one of the same suite, and each reply says how many runner \
-         minutes this round's checks used.",
+         minutes this round's checks used. If a suite fails only on a node because a tool or SDK \
+         is missing there (exit 127, \"not found\", \"SDK location not found\", a `*-MISSING` \
+         preflight), that is the node's environment, not your change: do not edit code or suite \
+         commands for it; file one MASON-project proposal naming the node and the tool, and ask \
+         once to re-run the step on this Mac.",
         progress = PROGRESS_LINE,
         proj = p.id,
         task_text = fenced(&format!("TASK #{task}: {title}"), trust, body),
@@ -534,6 +538,16 @@ mod tests {
             },
         );
         assert!(p.contains("a.rs") && p.contains("1 test failed") && p.contains("run_check"));
+        assert!(
+            p.contains(
+                "If a suite fails only on a node because a tool or SDK is missing there (exit 127, \
+                 \"not found\", \"SDK location not found\", a `*-MISSING` preflight), that is the \
+                 node's environment, not your change: do not edit code or suite commands for it; \
+                 file one MASON-project proposal naming the node and the tool, and ask once to \
+                 re-run the step on this Mac."
+            ),
+            "{p}"
+        );
         let q = develop_prompt(
             3,
             "T",

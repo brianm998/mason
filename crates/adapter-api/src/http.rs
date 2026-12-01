@@ -8,7 +8,7 @@
 use crate::github_budget;
 use crate::netguard;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
@@ -93,6 +93,23 @@ pub trait Http: Send + Sync {
             ..resp
         })
     }
+
+    /// [`Http::download`] that keeps no more than `max` bytes: `None` when a 2xx answer's body
+    /// is larger, and `dest` is then removed.
+    fn download_capped(
+        &self,
+        r: &Request,
+        dest: &std::path::Path,
+        max: u64,
+    ) -> Result<Option<Response>, Transport> {
+        let resp = self.download(r, dest)?;
+        if (200..300).contains(&resp.status) && std::fs::metadata(dest).is_ok_and(|m| m.len() > max)
+        {
+            let _ = std::fs::remove_file(dest);
+            return Ok(None);
+        }
+        Ok(Some(resp))
+    }
 }
 
 // ---- the real thing ------------------------------------------------------------
@@ -165,6 +182,25 @@ impl Http for Curl {
         // the headers and ignores the file then.
         self.fetch(r, Some(dest))
     }
+
+    fn download_capped(
+        &self,
+        r: &Request,
+        dest: &std::path::Path,
+        max: u64,
+    ) -> Result<Option<Response>, Transport> {
+        // curl writes to a pipe and is stopped at the limit, so an answer of unknown length
+        // cannot fill the disk.
+        self.run(r, Output::Capped(dest, max))
+    }
+}
+
+/// Where curl's answer body goes.
+enum Output<'a> {
+    Text,
+    File(&'a std::path::Path),
+    /// A file of at most this many bytes.
+    Capped(&'a std::path::Path, u64),
 }
 
 impl Curl {
@@ -175,6 +211,13 @@ impl Curl {
         r: &Request,
         out_file: Option<&std::path::Path>,
     ) -> Result<Response, Transport> {
+        let output = out_file.map_or(Output::Text, Output::File);
+        self.run(r, output)?
+            .ok_or_else(|| Transport("the answer is over the size limit".into()))
+    }
+
+    /// `None`: only with [`Output::Capped`], the body is over its limit.
+    fn run(&self, r: &Request, output: Output) -> Result<Option<Response>, Transport> {
         netguard::check(&r.url).map_err(|e| Transport(e.to_string()))?;
         let github = is_github_api(&r.url);
         // `GET /rate_limit` is free (not charged to any quota) and says what the quota is, so it
@@ -186,13 +229,13 @@ impl Curl {
             // its own refusal, with the time left to the reset.
             if let Some(wait) = github_budget::wait_s() {
                 let reset = github_budget::exhausted_until().unwrap_or_default();
-                return Ok(Response {
+                return Ok(Some(Response {
                     status: 403,
                     headers: github_budget::refusal_headers(wait, reset),
                     body: format!(
                         "{{\"message\":\"API rate limit exceeded (not sent: MASON waits {wait} s for the reset)\"}}"
                     ),
-                });
+                }));
             }
         }
         let cfg = self.config(r)?;
@@ -202,7 +245,7 @@ impl Curl {
         cmd.args(["-sS", "--max-time", &self.timeout_s.to_string(), "-D"])
             .arg(&hdr)
             .args(["-K", "-"]);
-        if let Some(f) = out_file {
+        if let Output::File(f) = output {
             cmd.arg("-o").arg(f);
         }
         cmd.stdin(Stdio::piped())
@@ -217,6 +260,37 @@ impl Curl {
             .ok_or_else(|| Transport("no stdin".into()))?
             .write_all(cfg.as_bytes())
             .map_err(|e| Transport(e.to_string()))?;
+        let mut over = false;
+        if let Output::Capped(dest, max) = output {
+            let stdout = child.stdout.take();
+            let copied = stdout
+                .ok_or_else(|| std::io::Error::other("no stdout"))
+                .and_then(|o| {
+                    let mut f = std::fs::File::create(dest)?;
+                    std::io::copy(&mut o.take(max.saturating_add(1)), &mut f)
+                });
+            over = matches!(copied, Ok(n) if n > max);
+            if over || copied.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(dest);
+            }
+            if let Err(e) = copied {
+                let _ = std::fs::remove_file(&hdr);
+                return Err(Transport(format!("cannot write {}: {e}", dest.display())));
+            }
+        }
+        if over {
+            // The request was made and answered: it counts, whatever became of the body.
+            let head = std::fs::read_to_string(&hdr).unwrap_or_default();
+            let _ = std::fs::remove_file(&hdr);
+            if github && !rate_limit {
+                if let Ok((status, headers)) = parse_head(&head) {
+                    github_budget::note_request(&r.method, &r.url, status, &headers);
+                }
+            }
+            return Ok(None);
+        }
         let out = child
             .wait_with_output()
             .map_err(|e| Transport(e.to_string()))?;
@@ -236,11 +310,11 @@ impl Curl {
         } else if github {
             github_budget::note_request(&r.method, &r.url, status, &headers);
         }
-        Ok(Response {
+        Ok(Some(Response {
             status,
             headers,
             body,
-        })
+        }))
     }
 
     /// Read `GET /rate_limit` with the request's own credentials when the record is due for it
