@@ -386,6 +386,20 @@ fn check_at_base(
     };
     // A suite's own parser reads the base run too: only it knows a build suite's failures.
     let suite = c.def.testing.suites.iter().find(|s| s.name == scope);
+    // A red found on a node is asked of that node: what its machine lacks is red at the base
+    // there too, and is never reported as the change's (s1468).
+    let nid = crate::node_exec::node_of_red(&c.task_dir(), c.run.0, scope);
+    let node = nid.as_deref().map(|nid| basecheck::OnNode { nid, scope });
+    let at = nid.as_deref().map_or_else(String::new, |nid| {
+        let name =
+            c.d.nodes
+                .snapshot()
+                .0
+                .into_iter()
+                .find(|r| r.nid == nid)
+                .map_or_else(|| nid.to_string(), |r| r.name);
+        format!(" on node {name}")
+    });
     let mut runs: Vec<Option<Vec<String>>> = vec![];
     let mut done = 0;
     let mut red: Vec<String> = vec![];
@@ -400,15 +414,27 @@ fn check_at_base(
             let _g = basecheck::BASE_RUN.take(
                 c,
                 &format!(
-                    "{} at {}",
+                    "{} at {}{at}",
                     basecheck::command_label(&cmd_for(&left)),
                     basecheck::short(&base)
                 ),
             );
-            basecheck::run_at_base(c, &base, build, &cmd_for(&left), &left, suite)
+            basecheck::run_at_base_on(
+                c,
+                &base,
+                build,
+                &cmd_for(&left),
+                &left,
+                suite,
+                node.as_ref(),
+            )
         };
         let Some((failing, t, ran)) = r else {
             runs.push(None);
+            // A node that gave no result is not waited for again.
+            if node.is_some() {
+                break;
+            }
             continue;
         };
         tail = t;
@@ -427,11 +453,16 @@ fn check_at_base(
                 .into_iter()
                 .filter(|t| crate::baselift::is_pseudo(t))
                 .collect();
-            if !hit.is_empty() {
+            let none = hit.is_empty();
+            if !none {
                 red.extend(hit.iter().cloned());
                 runs.push(Some(hit));
             }
             runs.push(None);
+            // Nor one whose run told nothing.
+            if none && node.is_some() {
+                break;
+            }
         }
     }
     let mut j = judge(&tests, &runs);
@@ -457,7 +488,7 @@ fn check_at_base(
             ),
         };
         let body = format!(
-            "`{t}` {what} in `{scope}`, and also fails at `{base}` (the merge base), so it fails \
+            "`{t}` {what} in `{scope}`, and also fails at `{base}` (the merge base){at}, so it fails \
              without the task's change. It is now known red (tasks that fail only on it are \
              excused) until a run proves it green.\n\n\
              Output tail:\n```\n{tail}\n```\n\nFiled by the test step's {by}.{guard}",
@@ -477,7 +508,7 @@ fn check_at_base(
             }
         };
         out.lines.push(format!(
-            "{t}: red at the merge base {} too; {ledger}, {}",
+            "{t}: red at the merge base {}{at} too; {ledger}, {}",
             basecheck::short(&base),
             fix.map_or("no fix could be filed".to_string(), |f| format!(
                 "fix: {}",
@@ -500,7 +531,14 @@ fn check_at_base(
             mine.join("`, `")
         ));
     }
-    out.why = (!why.is_empty()).then(|| why.join("; "));
+    out.why = (!why.is_empty()).then(|| {
+        let why = why.join("; ");
+        if at.is_empty() {
+            why
+        } else {
+            format!("{why} (checked{at}, where it failed)")
+        }
+    });
     out
 }
 

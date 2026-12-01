@@ -547,7 +547,18 @@ fn candidates(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec) -> Vec<Candid
     let Ok(identity) = crate::lan::load_or_create_identity(&d.cfg.data_dir) else {
         return vec![];
     };
-    let mut rows = d.nodes.usable(&cfg, &spec.suite, &spec.command);
+    let needs = crate::nodes::needs_of(d, &spec.project, &spec.suite);
+    let mut rows = d
+        .nodes
+        .usable(&cfg, &spec.project, &spec.suite, &spec.command, &needs);
+    // A run bound to one node goes there or nowhere (s1468).
+    let want = match want.and_then(crate::place::only_for) {
+        Some(nid) => {
+            rows.retain(|r| r.0.nid == nid);
+            Some(nid)
+        }
+        None => want,
+    };
     // The node the placement chose first, then the rest as they were ranked.
     if let Some(w) = want {
         if let Some(i) = rows.iter().position(|r| r.0.nid == w) {
@@ -773,6 +784,8 @@ pub fn execute(
     let Some(chosen) = want.and_then(crate::place::wait_for) else {
         return attempt(d, want, spec, cwd, base_ref, dir, stop, live);
     };
+    // Bound to one node (the base check of a red found there): each try names it again.
+    let only = crate::place::only_for(chosen).is_some();
     // The run holds the broker's unit of the node `nodewait::pick` names (when any could take
     // it), so that is the node it goes to first.
     let chosen = if chosen.is_empty() {
@@ -781,7 +794,8 @@ pub fn execute(
         chosen.to_string()
     };
     let step = poll_interval();
-    let mut chosen = Some(chosen.as_str());
+    let chosen_node = chosen.as_str();
+    let mut chosen = Some(chosen_node);
     let mut failed = 0u32;
     let mut said = false;
     let mut waiting = Waiting::new(d, &spec.id);
@@ -798,10 +812,19 @@ pub fn execute(
         // A job already sent is attached to whatever room the nodes say they have: it is the
         // one taking it up.
         let sent = is_sent(dir, &spec.id);
-        let room = if sent { None } else { no_room(d, spec) };
+        let room = match crate::place::only_for(chosen_node) {
+            _ if sent => None,
+            Some(nid) => no_room_on(d, spec, nid),
+            None => no_room(d, spec),
+        };
         if sent || (since.elapsed() >= rest && room.is_none()) {
             waiting.end();
-            match attempt(d, chosen.take(), spec, cwd, base_ref, dir, stop, live) {
+            let want = if only {
+                Some(chosen_node)
+            } else {
+                chosen.take()
+            };
+            match attempt(d, want, spec, cwd, base_ref, dir, stop, live) {
                 Err(Fail::Environmental(why)) if is_base_failure(&why) => {
                     tracing::warn!(run = %spec.id, "{why}");
                     return Err(Fail::Error(crate::remote::env_err(&why)));
@@ -889,6 +912,14 @@ impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.end();
     }
+}
+
+/// Why node `nid` cannot take `spec` now, or `None` when it says it has a job free.
+fn no_room_on(d: &Arc<Daemon>, spec: &RunSpec, nid: &str) -> Option<crate::nodewait::Why> {
+    let (enabled, allowed, mut cands) =
+        crate::nodes::candidates_for(d, &spec.project, &spec.suite, &spec.command);
+    cands.retain(|c| c.nid == nid);
+    crate::nodewait::diagnose(enabled, allowed, &cands)
 }
 
 /// Why no node can take `spec` now, or `None` when one says it has a job free: nodes on and open
@@ -1211,6 +1242,40 @@ pub fn follow(
         dir.join(format!("{}.where", spec.id)),
         format!("{}\n", finished.ran_on),
     );
+    let phase_s = if finished.phase.as_deref() == Some("build") {
+        build_s
+    } else {
+        run_s
+    };
+    // A base check bound to this node is judged as it came: it asks what this node says.
+    let bound = bound_runs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&spec.id);
+    let missing = node_cannot_run(
+        finished.code,
+        finished.signal,
+        finished.timed_out,
+        phase_s,
+        &finished.output,
+    )
+    .filter(|_| !bound);
+    if let Some(what) = missing {
+        let key = crate::nodes::refusal_key(&spec.suite, &spec.command);
+        if d.nodes
+            .refuse(&rec.nid, &spec.project, key, &spec.id, now_ms())
+        {
+            _ended.outcome.set("cancelled");
+            let why = format!("node {name} cannot run `{key}`: {what}");
+            let _ = std::fs::write(dir.join(format!("{}.where", spec.id)), format!("{why}\n"));
+            let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+            let _ = std::fs::remove_file(&rec_path);
+            return Err(Fail::Environmental(why));
+        }
+    }
+    if !bound && (finished.code != 0 || finished.signal != 0) {
+        note_node_red(dir, &spec.id, &spec.suite, &rec.nid);
+    }
     // Kept on disk before the node is told it may forget the job: a replay of the call after a
     // takeover (the agent has no answer yet) takes this instead of running the check again.
     save_result(dir, &spec.id, &rec.nid, &finished);
@@ -1219,9 +1284,167 @@ pub fn follow(
     Ok(Outcome::Done(finished))
 }
 
+/// How long into a phase a missing tool still shows: a command that ran longer than this did
+/// work before it failed, and its result is judged.
+const PREFLIGHT_S: u64 = 30;
+
+/// Does a finished run say its machine lacks a tool, rather than anything of the code? It failed
+/// in the first [`PREFLIGHT_S`] seconds of its phase with exit 127 (command not found), or with a
+/// line that starts with a preflight marker ending `-MISSING` (`ANDROID-SDK-MISSING`). Gives
+/// what it said. Pure.
+pub fn node_cannot_run(
+    code: i32,
+    signal: i32,
+    timed_out: bool,
+    phase_s: u64,
+    output: &str,
+) -> Option<String> {
+    if timed_out || phase_s > PREFLIGHT_S || (code == 0 && signal == 0) {
+        return None;
+    }
+    let marker = output.lines().map(str::trim).find(|l| {
+        let word = l
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .next()
+            .unwrap_or_default();
+        word.strip_suffix("-MISSING").is_some_and(|head| {
+            head.bytes().any(|c| c.is_ascii_uppercase())
+                && head
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || b"-_".contains(&c))
+        })
+    });
+    if let Some(l) = marker {
+        return Some(l.chars().take(200).collect());
+    }
+    (code == 127 && signal == 0).then(|| {
+        let said = output
+            .lines()
+            .rev()
+            .find(|l| l.contains("not found"))
+            .map_or_else(String::new, |l| {
+                format!(": {}", l.trim().chars().take(200).collect::<String>())
+            });
+        format!("exit status 127{said}")
+    })
+}
+
+/// The runs bound to one node ([`bound_to_node`]).
+fn bound_runs() -> &'static Mutex<std::collections::HashSet<String>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// While the guard lives, run `id` asks what one node says of it: its result is not read as that
+/// node lacking a tool.
+pub struct Bound(String);
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        bound_runs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+pub fn bound_to_node(id: &str) -> Bound {
+    bound_runs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string());
+    Bound(id.to_string())
+}
+
+/// Where the note of a task step's red on a node is kept, in the task's directory: by the step
+/// run and the suite (or step) the red is of.
+fn node_red_path(task_dir: &Path, run: u64, scope: &str) -> PathBuf {
+    let scope: String = scope
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    task_dir.join(format!("node-red-r{run}-{scope}"))
+}
+
+/// Run `id` of `scope`, logged in `dir`, was red on node `nid`. Only a task step's run is noted
+/// (`t<task>r<run>…`); a suite's logs are in `suites-r<run>` under the task's directory.
+fn note_node_red(dir: &Path, id: &str, scope: &str, nid: &str) {
+    let Some(run) = id
+        .strip_prefix('t')
+        .and_then(|r| r.split_once('r'))
+        .filter(|(t, _)| t.parse::<u64>().is_ok())
+        .map(|(_, r)| {
+            r.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|r| r.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let suites = dir
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy() == format!("suites-r{run}"));
+    let task_dir = match dir.parent() {
+        Some(p) if suites => p,
+        _ => dir,
+    };
+    let _ = std::fs::write(node_red_path(task_dir, run, scope), nid);
+}
+
+/// The node a red of `scope` in step run `run` was found on, if any run of it there was red.
+pub fn node_of_red(task_dir: &Path, run: u64, scope: &str) -> Option<String> {
+    std::fs::read_to_string(node_red_path(task_dir, run, scope))
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_tool_at_the_start_is_the_machines_and_other_reds_are_the_runs() {
+        let cant = |code, secs, out: &str| node_cannot_run(code, 0, false, secs, out);
+        let why = cant(127, 0, "sh: xcodegen: command not found\n").unwrap();
+        assert!(why.contains("127") && why.contains("xcodegen"), "{why}");
+        for out in [
+            "ANDROID-SDK-MISSING\n",
+            "== preflight\n  ANDROID-SDK-MISSING: set ANDROID_HOME\n",
+            "UV_MISSING-MISSING no uv\n",
+        ] {
+            assert!(cant(1, 0, out).is_some(), "{out}");
+        }
+        // A green run, an ordinary red, a marker said in passing, and a run that did work first.
+        assert_eq!(cant(0, 0, "ANDROID-SDK-MISSING\n"), None);
+        assert_eq!(cant(1, 0, "test a ... FAILED\n"), None);
+        assert_eq!(
+            cant(1, 0, "it prints ANDROID-SDK-MISSING when unset\n"),
+            None
+        );
+        assert_eq!(cant(1, 0, "-MISSING\n"), None);
+        assert_eq!(cant(127, PREFLIGHT_S + 1, "x: command not found\n"), None);
+        assert_eq!(node_cannot_run(127, 0, true, 0, ""), None);
+    }
+
+    #[test]
+    fn a_red_on_a_node_is_noted_for_its_step_run_and_suite() {
+        let t = tempfile::tempdir().unwrap();
+        let suites = t.path().join("suites-r7");
+        std::fs::create_dir_all(&suites).unwrap();
+        note_node_red(&suites, "t3r7-r-kotlin-build", "kotlin-build", "n1");
+        assert_eq!(
+            node_of_red(t.path(), 7, "kotlin-build").as_deref(),
+            Some("n1")
+        );
+        assert_eq!(node_of_red(t.path(), 7, "unit"), None);
+        assert_eq!(node_of_red(t.path(), 8, "kotlin-build"), None);
+        note_node_red(t.path(), "t3r8-test", "test", "n2");
+        assert_eq!(node_of_red(t.path(), 8, "test").as_deref(), Some("n2"));
+        // A run no task step owns leaves no note.
+        note_node_red(t.path(), "full-p-unit", "unit", "n3");
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 3);
+    }
 
     #[test]
     fn a_node_run_says_where_and_how_long() {

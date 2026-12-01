@@ -305,6 +305,9 @@ pub struct Jobs {
     root: PathBuf,
     live: Mutex<BTreeMap<String, Arc<Handle>>>,
     busy: Mutex<BTreeSet<(String, String, u32)>>,
+    /// The `needs` each coordinator (its directory name) last asked about (s1468). Memory only:
+    /// every poll says them again.
+    needs: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 fn key(coord: &str, id: &str) -> String {
@@ -338,11 +341,45 @@ pub fn host_socket(data_dir: &Path, key: &str) -> PathBuf {
 }
 
 impl Jobs {
+    /// Remember the needs coordinator `coord` asks about.
+    pub fn set_needs(&self, coord: &str, needs: BTreeSet<String>) {
+        self.needs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(coord.to_string(), needs);
+    }
+
+    /// What `coord` asked about last.
+    pub fn needs(&self, coord: &str) -> Vec<String> {
+        self.needs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(coord)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// What any coordinator asks about.
+    pub fn all_needs(&self) -> Vec<String> {
+        let all: BTreeSet<String> = self
+            .needs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        all.into_iter().collect()
+    }
+
     pub fn new(data_dir: &Path) -> Jobs {
         Jobs {
             root: data_dir.join("node"),
             live: Mutex::new(BTreeMap::new()),
             busy: Mutex::new(BTreeSet::new()),
+            needs: Default::default(),
         }
     }
 
@@ -1102,6 +1139,59 @@ pub fn job_path(shims: Option<&Path>, home: &str, base_path: &str) -> String {
     path.join(":")
 }
 
+/// Does a job here have `need` (`mason_testing::valid_need`): its command on the `PATH` a job
+/// gets ([`job_path`]), or, for `env:NAME`, the variable set and not empty in the node's
+/// environment (which [`pass_needed_env`] then gives the job).
+pub fn has_need(need: &str, base: &dyn Fn(&str) -> Option<String>) -> bool {
+    if !mason_testing::valid_need(need) {
+        return false;
+    }
+    if let Some(name) = need.strip_prefix(mason_testing::NEED_ENV) {
+        return base(name).is_some_and(|v| !v.is_empty());
+    }
+    let path = job_path(
+        None,
+        &base("HOME").unwrap_or_default(),
+        &base("PATH").unwrap_or_default(),
+    );
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .any(|d| {
+            d.join(need).metadata().is_ok_and(|m| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    m.is_file() && m.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    m.is_file()
+                }
+            })
+        })
+}
+
+/// Give a job the node's value of every variable an `env:` need names. A variable the job
+/// already has keeps its value, and no `MASON_*` one is taken from the node.
+pub fn pass_needed_env(
+    env: &mut Vec<(String, String)>,
+    needs: &[String],
+    base: &dyn Fn(&str) -> Option<String>,
+) {
+    for name in needs
+        .iter()
+        .filter(|n| mason_testing::valid_need(n))
+        .filter_map(|n| n.strip_prefix(mason_testing::NEED_ENV))
+    {
+        if name.starts_with("MASON_") || env.iter().any(|(k, _)| k == name) {
+            continue;
+        }
+        if let Some(v) = base(name) {
+            env.push((name.to_string(), v));
+        }
+    }
+}
+
 /// The shims a node puts first on `PATH`: nothing a job does may appear on the screen. `caffeinate`
 /// loses its `-u` (which wakes the display) and `xcodebuild` refuses a test run that selects a UI
 /// test bundle (the "Automation Running" overlay).
@@ -1487,7 +1577,8 @@ fn drive(jobs: &Arc<Jobs>, d: &Arc<Daemon>, h: &Arc<Handle>) {
     let path = base("PATH").unwrap_or_default();
     let _ = write_shims(&shims, &path);
     let _ = write_cli_shim(&shims, node_cli().as_deref());
-    let env = job_env(&job, &slot, &shims, &base);
+    let mut env = job_env(&job, &slot, &shims, &base);
+    pass_needed_env(&mut env, &jobs.needs(&job.coord), &base);
     let deadline = Instant::now()
         + Duration::from_millis((job.started_ms + job.limit_s * 1000).saturating_sub(now_ms()));
     let mut result: Option<(i32, i32, bool, bool)> = None; // code, signal, timed_out, cancelled
@@ -1636,6 +1727,38 @@ mod tests {
 
     /// The data directory `docs/nodes.md` sets a node up with.
     const DOCUMENTED: &str = "/Users/masonnode/Library/Application Support/mason";
+
+    #[test]
+    fn a_need_is_a_command_on_the_jobs_path_or_a_variable_that_is_set() {
+        let base = |k: &str| match k {
+            "PATH" => Some("/usr/bin:/bin".to_string()),
+            "ANDROID_HOME" => Some("/sdk".to_string()),
+            "EMPTY" => Some(String::new()),
+            "MASON_X" => Some("x".to_string()),
+            _ => None,
+        };
+        assert!(has_need("sh", &base));
+        assert!(!has_need("mason-no-such-tool-s1468", &base));
+        assert!(has_need("env:ANDROID_HOME", &base));
+        assert!(!has_need("env:EMPTY", &base));
+        assert!(!has_need("env:UNSET", &base));
+        assert!(!has_need("/bin/sh", &base));
+        let mut env = vec![("PATH".to_string(), "/shims".to_string())];
+        let needs = [
+            "env:ANDROID_HOME",
+            "env:PATH",
+            "env:UNSET",
+            "env:MASON_X",
+            "sh",
+        ]
+        .map(String::from);
+        pass_needed_env(&mut env, &needs, &base);
+        assert_eq!(
+            env,
+            [("PATH", "/shims"), ("ANDROID_HOME", "/sdk")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+    }
 
     #[test]
     fn the_base_of_a_job_is_optional_and_a_bad_one_is_no_base() {

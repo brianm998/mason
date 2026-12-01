@@ -3907,6 +3907,13 @@ fn main() {
                     let restart = a.flag("--restart");
                     let message = a.opt("--message");
                     finish(&a);
+                    // Restarting a running step is the owner's act: say who. An agent inside
+                    // a step is not the owner.
+                    if std::env::var_os("MASON_TASK").is_none()
+                        && std::env::var("MASON_AS").is_err()
+                    {
+                        std::env::set_var("MASON_AS", owner_identity());
+                    }
                     // Without --from the daemon picks: the failed step when the
                     // failure was not about the code, otherwise developing. Say
                     // which before sending.
@@ -3920,7 +3927,7 @@ fn main() {
                     }
                     if t["step"].as_str().is_some_and(|s| s.contains("land")) {
                         println!(
-                            "Task #{id} is in landing: if its batch is running it leaves the batch, and its new commits will not join it"
+                            "Task #{id} is in landing: while a batch holds it the retry is refused; from the queue, --restart takes it out"
                         );
                     }
                     let mut body = from.as_ref().map_or(json!({}), |f| json!({"to": f}));
