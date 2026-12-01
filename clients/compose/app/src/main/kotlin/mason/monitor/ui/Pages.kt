@@ -944,18 +944,40 @@ fun landingLayout(items: List<mason.v1.TaskLanding>, batches: List<mason.v1.Batc
     )
 }
 
-/** "Batch #494 · 10 tasks · running suites · 17 min (usually ~6 min)". */
+/**
+ * "Batch #494 · 10 tasks · running suites · 17 min (usually ~6 min)", or with the suites in flight
+ * "Batch #1010 · 6 tasks · running suites · cargo-workspace on GitHub · step 4 of 7 (cargo test) · 19 min".
+ */
 fun batchHeaderText(g: LandingBatchGroup): String {
     val parts = mutableListOf("Batch #${g.batch}")
     val n = g.header?.members?.size ?: 0
     val count = if (n > 0) n else g.members.size
     parts += "$count task${if (count == 1) "" else "s"}"
     val b = g.header ?: return parts.joinToString(" · ")
-    parts += b.state_text.ifEmpty { b.phase }
+    if (b.suites.isEmpty() || b.phase_words.isEmpty()) {
+        parts += b.state_text.ifEmpty { b.phase }
+    } else {
+        parts += b.phase_words
+        b.suites.forEach { s ->
+            parts += "${s.name} on ${s.place}"
+            if (s.activity.isNotEmpty()) parts += s.activity
+            val tests = batchSuiteCount(s)
+            if (tests.isNotEmpty()) parts += tests
+        }
+    }
     var time = "${b.phase_ms / 60000} min"
     if (b.typical_ms > 0) time += " (usually ~${maxOf(1L, b.typical_ms / 60000)} min)"
     parts += time
     return parts.joinToString(" · ")
+}
+
+/** "1,212 of ~3,635 tests", "1,212 tests", or nothing before the first test is counted. */
+fun batchSuiteCount(s: mason.v1.BatchSuiteProgress): String {
+    // The daemon writes its numbers with commas whatever the locale; so do the clients.
+    fun grouped(n: Long) = n.toString().reversed().chunked(3).joinToString(",").reversed()
+    if (s.done == 0L) return ""
+    if (s.total == 0L) return "${grouped(s.done)} tests"
+    return "${grouped(s.done)} of ${if (s.total_expected) "~" else ""}${grouped(s.total)} tests"
 }
 
 /** Stuck is the attention colour, a warning the slow (amber) one, else the normal text. */

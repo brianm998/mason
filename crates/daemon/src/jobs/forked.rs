@@ -26,7 +26,7 @@ fn note_b(c: &Ctx) -> String {
 }
 
 /// The second attempt's own folder in the task's folder.
-fn alt_dir(c: &Ctx) -> PathBuf {
+pub(super) fn alt_dir(c: &Ctx) -> PathBuf {
     c.task_dir().join(format!("alt-r{}", c.run.0))
 }
 

@@ -19,8 +19,10 @@ pub mod basefold;
 pub mod baselift;
 pub mod batch_ci;
 pub mod batch_jobs;
+pub mod batch_progress;
 pub mod bg;
 pub mod blockers;
+mod cargo_targets;
 pub mod ci_schedule;
 pub mod ci_watch;
 pub mod circling;
@@ -157,5 +159,6 @@ pub mod watch;
 pub mod watchdog;
 pub mod worktrees;
 pub mod ws;
+pub mod xcodecache;
 
 pub use daemon::Daemon;

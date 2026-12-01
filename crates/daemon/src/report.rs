@@ -34,6 +34,8 @@ pub struct Rows {
     pub batches: Vec<(String, String)>,
     /// The context rows written in the window (s1108).
     pub context: Vec<mason_store::ContextRun>,
+    /// The post-landing re-runs of known-red tests in the window (task 1380).
+    pub ledger_runs: Vec<mason_store::LedgerRun>,
 }
 
 #[derive(Default)]
@@ -267,6 +269,7 @@ impl Collector {
             "flaky": {"sightings": rows.flaky.len(), "by_test": flaky},
             "open_debts": debts,
             "batches": batch_counts(&rows.batches),
+            "ledger_runs": ledger_times(&rows.ledger_runs, project),
             "context": crate::context::by_fill(
                 rows.context.iter().filter(|r| in_p(&r.project)),
                 &self.sent_back_runs,
@@ -349,6 +352,30 @@ fn batch_counts(batches: &[(String, String)]) -> Value {
     })
 }
 
+/// The wall time of the `~ledger` re-runs, one entry per project, suite and the floor they ran
+/// under (task 1380), the longest total first.
+fn ledger_times(runs: &[mason_store::LedgerRun], project: Option<&str>) -> Value {
+    let mut by: BTreeMap<(&str, &str, u64), Vec<u64>> = BTreeMap::new();
+    for r in runs
+        .iter()
+        .filter(|r| project.is_none_or(|p| p == r.project))
+    {
+        by.entry((&r.project, &r.suite, r.floor_s))
+            .or_default()
+            .push(r.ms);
+    }
+    let mut out: Vec<Value> = by
+        .into_iter()
+        .map(|((p, s, floor), ms)| {
+            json!({"project": p, "suite": s, "floor_s": floor, "runs": ms.len(),
+                   "median_ms": median(ms.clone()), "max_ms": ms.iter().max(),
+                   "total_ms": ms.iter().sum::<u64>()})
+        })
+        .collect();
+    out.sort_by_key(|v| std::cmp::Reverse(v["total_ms"].as_u64()));
+    json!(out)
+}
+
 /// The report for the last `days` days, read once.
 pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
     let to = now_ms();
@@ -401,6 +428,13 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
             .slowest_tests(project, SLOWEST_TESTS)
             .unwrap_or_default(),
         context: d.store.context_runs_since(from).unwrap_or_default(),
+        ledger_runs: d
+            .store
+            .ledger_runs_since(from)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.at_ms < to)
+            .collect(),
         batches: d
             .store
             .batches(project, 2000)
@@ -664,6 +698,17 @@ mod tests {
             open_debts: vec![("p".into(), "suite:x".into())],
             batches: vec![],
             context: vec![],
+            ledger_runs: [("p", 5_000), ("p", 1_000), ("p", 3_000), ("q", 20_000)]
+                .iter()
+                .map(|(p, ms)| mason_store::LedgerRun {
+                    project: p.to_string(),
+                    task: 1,
+                    suite: "cargo~ledger".into(),
+                    ms: *ms,
+                    floor_s: 120,
+                    at_ms: day1,
+                })
+                .collect(),
             slowest: ["a", "b", "c"]
                 .iter()
                 .zip([4_000, 3_000, 1_000])
@@ -715,5 +760,14 @@ mod tests {
         assert_eq!(names, ["a", "b", "c"]);
         assert_eq!(slow[0]["median_ms"], 4_000);
         assert_eq!(slow[0]["share_percent"], 40.0);
+        assert_eq!(
+            v["ledger_runs"],
+            json!([
+                {"project": "q", "suite": "cargo~ledger", "floor_s": 120, "runs": 1,
+                 "median_ms": 20_000, "max_ms": 20_000, "total_ms": 20_000},
+                {"project": "p", "suite": "cargo~ledger", "floor_s": 120, "runs": 3,
+                 "median_ms": 3_000, "max_ms": 5_000, "total_ms": 9_000},
+            ])
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! The testing tables of a definition: what parses, and every reference that
 //! must exist.
 
-use mason_definition::{parse, validate, Capabilities};
+use mason_definition::{parse, validate, Capabilities, RepeatMode};
 use mason_testing::{EnvKind, ParserKind, When};
 
 const BASE: &str = r#"schema = 1
@@ -744,4 +744,38 @@ fn a_pytest_suite_narrowed_by_dotted_names_warns_and_file_does_not() {
     assert!(!warn("{file}::{}")
         .iter()
         .any(|x| x.contains("pytest takes")));
+}
+
+#[test]
+fn repeat_new_is_a_gate_with_a_report_or_enforce_mode() {
+    let mode = |m: &str| {
+        BASE.replace(
+            "gates = [\"assertion_scan\"]",
+            &format!("gates = [\"repeat_new\"]\n{m}"),
+        )
+    };
+    for (line, want) in [
+        ("", None),
+        ("repeat_new = \"report\"", Some(RepeatMode::Report)),
+        ("repeat_new = \"enforce\"", Some(RepeatMode::Enforce)),
+    ] {
+        let text = mode(line);
+        assert!(problems(&text).is_empty(), "{:?}", problems(&text));
+        let d = parse(&text).unwrap();
+        assert_eq!(d.step("test").unwrap().repeat_new, want, "{line}");
+    }
+    let bad = problems(&mode("repeat_new = \"block\""));
+    assert!(
+        bad.iter()
+            .any(|p| p.contains("must be \"report\" or \"enforce\"")),
+        "{bad:?}"
+    );
+    let stray = problems(&BASE.replace(
+        "gates = [\"assertion_scan\"]",
+        "gates = [\"assertion_scan\"]\nrepeat_new = \"enforce\"",
+    ));
+    assert!(
+        stray.iter().any(|p| p.starts_with("step.test.repeat_new")),
+        "{stray:?}"
+    );
 }
