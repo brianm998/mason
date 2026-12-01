@@ -20,11 +20,12 @@ use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope, ContractHa
 use mason_adapter_api::{AgentAdapter, SessionSpec, StepKind};
 use mason_adapters::claude::ClaudeAdapter;
 use mason_adapters::codex::CodexAdapter;
+use mason_adapters::egress::Proxy;
 use mason_adapters::hosted::HostLaunch;
 use mason_adapters::runner::{
     hold_note, worth_a_stronger_model, FailReason, RunnerConfig, StepEnd, StepReport, StepRunner,
 };
-use mason_adapters::sandbox::{SandboxKind, SandboxPolicy};
+use mason_adapters::sandbox::{NetworkPolicy, SandboxKind, SandboxPolicy};
 use mason_core::*;
 use mason_definition::graph::{after, Outcome, Transition};
 use mason_definition::layers::{resolve, Resolved, RuntimeOverride};
@@ -126,7 +127,7 @@ fn append_history(dir: &Path, run: u64, step: &str, reason: &str, text: &str) {
 /// round, with why that round happens (written together so the two cannot get out of step), and
 /// as one more entry of the history. Done whether the task goes back or fails, so a retry and the
 /// diagnosis see the round that used up the last chance.
-fn save_feedback(
+pub(crate) fn save_feedback(
     dir: &Path,
     run: StepRunId,
     step: &str,
@@ -366,6 +367,28 @@ impl Ctx {
         conflict_runs(&self.d.task_dir(self.task))
     }
 
+    /// The history the detectors read (Part 14): how this attempt ended, and why.
+    pub(crate) fn record_attempt(&self, outcome: Outcome, reason: &str) {
+        let _ = self
+            .d
+            .store
+            .record_attempt(&mason_core::introspect::Attempt {
+                task: self.task.0,
+                project: self.project.id.clone(),
+                step: self.step.name.clone(),
+                outcome: match outcome {
+                    Outcome::Green => "green",
+                    Outcome::Red => "red",
+                    Outcome::Fail => "fail",
+                }
+                .into(),
+                signature: mason_core::introspect::signature(reason),
+                reason: reason.to_string(),
+                retry_n: self.attempt,
+                at: now_ms(),
+            });
+    }
+
     fn conclude_round(
         &self,
         outcome: Outcome,
@@ -384,25 +407,7 @@ impl Ctx {
             .crash
             .point(&format!("before_event:{:?}", self.state));
         let rounds = self.res.max_rounds.as_ref().map(|a| a.value);
-        // The history the detectors read (Part 14): how this attempt ended, and why.
-        let _ = self
-            .d
-            .store
-            .record_attempt(&mason_core::introspect::Attempt {
-                task: self.task.0,
-                project: self.project.id.clone(),
-                step: self.step.name.clone(),
-                outcome: match outcome {
-                    Outcome::Green => "green",
-                    Outcome::Red => "red",
-                    Outcome::Fail => "fail",
-                }
-                .into(),
-                signature: mason_core::introspect::signature(&reason),
-                reason: reason.clone(),
-                retry_n: self.attempt,
-                at: now_ms(),
-            });
+        self.record_attempt(outcome, &reason);
         // Saved only for a red round: a failure with no feedback leaves the earlier files alone.
         let keep = || {
             if let Some(f) = feedback.as_deref().filter(|_| outcome == Outcome::Red) {
@@ -4865,7 +4870,71 @@ struct WeakeningCheck {
 /// The agent CLI for this project's provider, under the step host and, if the
 /// project asks for one, an OS sandbox.
 pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
-    adapter_for(&c.d, &c.project, &c.wt)
+    let dir = c.task_dir();
+    let log = EgressLog {
+        log: dir.join(EGRESS_LOG),
+        step: &c.step.name,
+        port_file: Some(dir.join(EGRESS_PORT)),
+    };
+    adapter_logged(&c.d, &c.project, &c.wt, log)
+}
+
+/// The connections the network allowlist refused (s1413): in a task's directory for its
+/// steps, in the data directory for every other session.
+const EGRESS_LOG: &str = "egress.jsonl";
+/// The port a task's allowlist proxy last listened on.
+const EGRESS_PORT: &str = "egress.port";
+
+/// The refused connections of a task's steps, as the task page lists them.
+pub(crate) fn blocked_connections(task_dir: &std::path::Path) -> Vec<String> {
+    mason_adapters::egress::blocked(&task_dir.join(EGRESS_LOG))
+}
+
+/// Where a session's refused connections go.
+struct EgressLog<'a> {
+    log: PathBuf,
+    step: &'a str,
+    /// Remembers the port, so a session found again after a daemon restart, whose sandbox
+    /// still allows only the old one, gets its proxy back.
+    port_file: Option<PathBuf>,
+}
+
+/// Start the allowlist proxy and point the sandbox at it. If it cannot start, the policy
+/// says so and the sandbox refuses to run anything: never an open network.
+fn open_egress(
+    hosts: Vec<String>,
+    at: EgressLog,
+    sockets: PathBuf,
+    policy: &mut SandboxPolicy,
+) -> Option<Arc<Proxy>> {
+    let preferred = at
+        .port_file
+        .as_ref()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| t.trim().parse().ok());
+    // The profile names real paths, so the directory has to exist first.
+    let _ = std::fs::create_dir_all(&sockets);
+    match Proxy::start(hosts, &at.log, at.step, preferred) {
+        Ok(proxy) => {
+            if let Some(f) = &at.port_file {
+                let _ = f.parent().map(std::fs::create_dir_all);
+                if let Err(e) = std::fs::write(f, proxy.port().to_string()) {
+                    tracing::warn!("the network proxy's port could not be kept: {e}");
+                }
+            }
+            policy.network = NetworkPolicy::Proxy {
+                port: proxy.port(),
+                sockets: vec![mason_adapters::sandbox::canon(&sockets)],
+            };
+            Some(Arc::new(proxy))
+        }
+        Err(e) => {
+            policy.network = NetworkPolicy::Unavailable(format!(
+                "the network allowlist's proxy could not start: {e}"
+            ));
+            None
+        }
+    }
 }
 
 /// The same for a session that is not a step of the graph (an owner session, s364).
@@ -4874,6 +4943,20 @@ pub(crate) fn adapter_for(
     project: &ProjectCfg,
     wt: &std::path::Path,
 ) -> Box<dyn AgentAdapter> {
+    let log = EgressLog {
+        log: d.cfg.data_dir.join(EGRESS_LOG),
+        step: "session",
+        port_file: None,
+    };
+    adapter_logged(d, project, wt, log)
+}
+
+fn adapter_logged(
+    d: &Daemon,
+    project: &ProjectCfg,
+    wt: &std::path::Path,
+    log: EgressLog,
+) -> Box<dyn AgentAdapter> {
     let agent = project.agent();
     let host = HostLaunch {
         host_bin: d.cfg.host_bin.clone(),
@@ -4881,7 +4964,7 @@ pub(crate) fn adapter_for(
         heartbeat: d.cfg.heartbeat,
         linger: Duration::from_secs(600),
     };
-    let sandbox = (agent.sandbox != SandboxKind::None).then(|| {
+    let mut sandbox = (agent.sandbox != SandboxKind::None).then(|| {
         let mut p = SandboxPolicy::new(agent.sandbox, wt, &d.cfg.agent_state_dir());
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             p.extra = [".claude", ".claude.json", ".codex"]
@@ -4893,6 +4976,10 @@ pub(crate) fn adapter_for(
         p.extra.push(project.path.join(".git"));
         p
     });
+    let egress = agent
+        .network_allow
+        .zip(sandbox.as_mut())
+        .and_then(|(hosts, p)| open_egress(hosts, log, d.cfg.sockets_dir(), p));
     match agent.provider {
         Provider::Claude => {
             let bin = project
@@ -4903,6 +4990,7 @@ pub(crate) fn adapter_for(
                 .with_host(host);
             a.env_file = Some(d.cfg.config_dir.join("claude.env"));
             a.sandbox = sandbox;
+            a.egress = egress;
             // From the base commit, never the worktree (s1153).
             a.skills = mason_adapters::skills::Skills {
                 project: crate::skills::load(project),
@@ -4915,6 +5003,7 @@ pub(crate) fn adapter_for(
             let mut a = CodexAdapter::new(bin, d.cfg.mcp_bin.clone(), d.cfg.agent_state_dir())
                 .with_host(host);
             a.sandbox = sandbox;
+            a.egress = egress;
             Box::new(a)
         }
     }
@@ -5085,9 +5174,11 @@ fn agent_job(c: &Ctx) {
     let round_reason = round_reason.filter(|r| r.trim() != "conflict" || conflict_only);
     let candidates = pack_candidates(c.step.prompt.as_deref(), pack_name, round_reason.as_deref());
     let mut found: Option<String> = None;
+    let mut used = None;
     for (i, name) in candidates.iter().enumerate() {
         match crate::prompts::load_pack_file(&c.project, name) {
             Ok(text) => {
+                used = Some((name.clone(), mason_adapter_api::card::hash(&text)));
                 found = Some(text);
                 break;
             }
@@ -5101,6 +5192,9 @@ fn agent_job(c: &Ctx) {
             }
             Err(_) => {}
         }
+    }
+    if kind == StepKind::Review {
+        crate::reviewcap::note_pack(&dir, used.as_ref());
     }
     let prompt = if let Some(pack) = found {
         crate::prompts::from_pack(
@@ -6216,7 +6310,7 @@ fn finish_agent(c: &Ctx, report: StepReport, dir: &Path) {
 }
 
 /// Add the reviewer's `removes` to the developer's, which landing's audit reads.
-fn add_removals(dir: &Path, extra: &serde_json::Value) {
+pub(crate) fn add_removals(dir: &Path, extra: &serde_json::Value) {
     let Some(extra) = extra.as_array().filter(|a| !a.is_empty()) else {
         return;
     };
@@ -6288,6 +6382,8 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                         .and_then(|t| serde_json::from_str(&t).ok());
                 submission = crate::criteria::apply_review(plan.as_ref(), change.as_ref(), submission);
             }
+            // Whether the reviewer asked for changes, whatever validation makes of it.
+            let asked_changes = c.state == State::Review && submission["verdict"] == "changes";
             if c.state == State::Review && submission["verdict"] == "changes" {
                 match crate::validate::run(c, plan.as_ref(), &submission) {
                     crate::validate::Outcome::Stands => {}
@@ -6313,13 +6409,22 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     submission["summary"].as_str().unwrap_or(""),
                     &submission["findings"],
                 );
-                return c.conclude(Outcome::Red, "the reviewer asked for changes".into(), Some(feedback));
+                let reason = "the reviewer asked for changes";
+                // On the last round the owner decides; the task does not fail (task 1381).
+                if crate::reviewcap::at_cap(c) {
+                    return crate::reviewcap::raise(c, dir, &submission, reason, &feedback);
+                }
+                return c.conclude(Outcome::Red, reason.into(), Some(feedback));
             }
             if c.state == State::Review {
                 // Approved, with advice: kept in the history and for a later develop round.
                 if let Some(advice) = crate::reviewfindings::advice(&submission["findings"]) {
                     crate::reviewfindings::keep_advice(dir, &advice);
                     append_history(dir, c.run.0, &c.step.name, "approved with minor findings", &advice);
+                }
+                // On the last round, what validation left as minor is filed as proposals.
+                if asked_changes && crate::reviewcap::at_cap(c) {
+                    crate::reviewcap::minor_only(c, dir, &submission);
                 }
             }
             // A plan's size is checked before develop starts (task 1382): it may be split, or

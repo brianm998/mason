@@ -44,6 +44,8 @@ fn name(k: &EventKind) -> &'static str {
         ExplorationRequested { .. } => "ExplorationRequested",
         QuestionAsked { .. } => "QuestionAsked",
         Answered { .. } => "Answered",
+        ReviewCapped { .. } => "ReviewCapped",
+        ReviewCapAccepted { .. } => "ReviewCapAccepted",
         StepFailed { .. } => "StepFailed",
         Retried { .. } => "Retried",
         Repinned { .. } => "Repinned",
@@ -98,8 +100,12 @@ pub fn reduce_in_place(
     match &event.kind {
         EventKind::ProjectRegistered { project, .. }
         | EventKind::ProjectRenamed { project, .. } => touched.projects.push(*project),
-        EventKind::QuestionAsked { .. } => touched.decisions.push(DecisionId(w.next_decision)),
-        EventKind::Answered { decision, .. } => touched.decisions.push(*decision),
+        EventKind::QuestionAsked { .. } | EventKind::ReviewCapped { .. } => {
+            touched.decisions.push(DecisionId(w.next_decision))
+        }
+        EventKind::Answered { decision, .. } | EventKind::ReviewCapAccepted { decision, .. } => {
+            touched.decisions.push(*decision)
+        }
         _ => {}
     }
     let state_before = subject.and_then(|id| w.tasks.get(&id).map(|t| t.state));
@@ -142,6 +148,8 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ExplorationRequested { task, .. }
         | QuestionAsked { task, .. }
         | Answered { task, .. }
+        | ReviewCapped { task, .. }
+        | ReviewCapAccepted { task, .. }
         | StepFailed { task, .. }
         | Retried { task, .. }
         | Repinned { task, .. }
@@ -436,9 +444,15 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 return Err(illegal(t.state, k));
             }
         }
-        E::QuestionAsked { task, question } => {
+        E::QuestionAsked { task, question } | E::ReviewCapped { task, question } => {
             let from = get(w, *task)?.state;
-            if !matches!(from, S::Exploring | S::Developing | S::Testing | S::Landing) {
+            // The pipeline's own card at the review round cap is raised from review only.
+            let allowed = if matches!(k, E::ReviewCapped { .. }) {
+                from == S::Review
+            } else {
+                matches!(from, S::Exploring | S::Developing | S::Testing | S::Landing)
+            };
+            if !allowed {
                 return Err(illegal(from, k));
             }
             w.leave(*task, StepOutcome::Asked);
@@ -482,6 +496,30 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 .answer = Some(answer.clone());
             w.tasks.get_mut(task).expect("exists").decision = None;
             w.enter(*task, S::Developing, step, fx);
+        }
+        E::ReviewCapAccepted {
+            task,
+            decision,
+            answer,
+            next,
+        } => {
+            let t = get(w, *task)?;
+            // Onward only: review or later, never back and never straight to landed.
+            if t.state != S::NeedsAttention
+                || !next.state.is_step()
+                || order(next.state) < order(S::Review)
+            {
+                return Err(illegal(t.state, k));
+            }
+            if t.decision != Some(*decision) {
+                return Err(ReduceError::StaleAnswer);
+            }
+            w.decisions
+                .get_mut(decision)
+                .ok_or(ReduceError::StaleAnswer)?
+                .answer = Some(answer.clone());
+            w.tasks.get_mut(task).expect("exists").decision = None;
+            w.enter(*task, next.state, &next.step, fx);
         }
         E::StepFailed {
             task,
