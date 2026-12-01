@@ -486,10 +486,9 @@ fn check_at_base(
         ));
         out.excused.push(t.clone());
         for g in given {
-            if g != t && in_checkout(&c.wt, std::slice::from_ref(g)).contains(t) {
-                if !out.excused.contains(g) {
-                    out.excused.push(g.clone());
-                }
+            let same = g != t && in_checkout(&c.wt, std::slice::from_ref(g)).contains(t);
+            if same && !out.excused.contains(g) {
+                out.excused.push(g.clone());
             }
         }
     }
