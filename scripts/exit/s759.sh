@@ -5,8 +5,9 @@
 # The snapshot test in crates/daemon/src/remote.rs covers the file's creation.
 set -euo pipefail
 # The CI shard env must not reach a one-commit repo that has no run-exit-scripts.sh, and the
-# run's time budget would add a summary line to the output compared below.
-unset MASON_EXIT_SHARD MASON_EXIT_PLAN MASON_RUN_BUDGET_S
+# run's time budget would add a summary line to the output compared below. A check that names
+# the scripts to run (MASON_EXIT_ONLY) names none of that repo's.
+unset MASON_EXIT_SHARD MASON_EXIT_PLAN MASON_EXIT_ONLY MASON_RUN_BUDGET_S
 cd "$(dirname "$0")/../.."
 root=$PWD
 tmp=$(mktemp -d)
@@ -26,9 +27,8 @@ set +e; out=$(MASON_BASE=nope bash scripts/run-changed-exit-scripts.sh 2>&1); rc
 echo "== list: the named script runs"
 printf 'scripts/exit/s001.sh\n' > .mason/changed-files.txt
 out=$(MASON_BASE=nope bash scripts/run-changed-exit-scripts.sh 2>&1) || { echo "$out" >&2; echo "FAILED" >&2; exit 1; }
-# The runner prints one MASON-EXIT-TIME line per script it runs (#1277); its time varies.
-out=$(printf '%s\n' "$out" | sed '/^MASON-EXIT-TIME /d')
-[ "$out" = "PASS s001" ] || { echo "$out" >&2; echo "FAILED: wanted PASS s001" >&2; exit 1; }
+# The runner prints each script's time too (#1277).
+[ "$(printf '%s\n' "$out" | grep -v '^MASON-EXIT-TIME ')" = "PASS s001" ] || { echo "$out" >&2; echo "FAILED: wanted PASS s001" >&2; exit 1; }
 printf 'scripts/exit/s002.sh\n' > .mason/changed-files.txt
 set +e; out=$(bash scripts/run-changed-exit-scripts.sh 2>&1); rc=$?; set -e
 [ "$rc" -ne 0 ] && echo "$out" | grep -qx "FAIL s002" || { echo "$out" >&2; echo "FAILED" >&2; exit 1; }

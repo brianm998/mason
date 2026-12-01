@@ -10,6 +10,7 @@ pub mod checks;
 pub mod ci_schedule;
 pub mod ci_stuck;
 pub mod ci_watch;
+pub mod crash;
 mod entities;
 mod event;
 pub mod full_test;
@@ -22,6 +23,7 @@ pub mod progress_text;
 pub mod proposal;
 pub mod red_base;
 pub mod reset_text;
+pub mod restart;
 mod task;
 pub mod usage_text;
 

@@ -30,8 +30,8 @@ pub mod verdict;
 
 pub use live::{Counts, LiveCount};
 pub use model::{
-    Binding, DeviceType, EnvKind, Environment, ImpactMap, Narrow, ParserKind, Selection, Signature,
-    Suite, Testing, When, WholeLater,
+    valid_need, Binding, DeviceType, EnvKind, Environment, ImpactMap, Narrow, ParserKind,
+    Selection, Signature, Suite, Testing, When, WholeLater, NEED_ENV,
 };
 pub use results::{Case, Results, Status};
 pub use verdict::{
