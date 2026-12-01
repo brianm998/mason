@@ -3,6 +3,9 @@
 //! s1043 (decision 1036): a batch whose CI stays pending with the same jobs raises a `landing`
 //! alert that names the batch and the running job, and clears it when the run turns green or
 //! red. The scripted CI is held by a file; nothing here asserts how long anything took.
+//!
+//! s1470 (decision 1460): a run none of whose jobs gets a runner is cancelled and dispatched
+//! again, once per batch; running jobs are never cancelled.
 
 use crate::support;
 use std::path::Path;
@@ -62,4 +65,128 @@ fn a_pending_run_that_does_not_change_raises_an_alert_cleared_by_green() {
 #[test]
 fn the_alert_is_cleared_when_the_run_turns_red() {
     run("red");
+}
+
+/// A `direct-ci` world whose scripted CI writes down every trigger and cancel. `status` is a
+/// shell command; `$t` in it is how many times CI has been triggered, and a `release` file in
+/// the directory replaces its answer.
+fn counted(dir: &Path, status: &str) -> W {
+    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+    let dir = dir.display().to_string();
+    let status = status.to_string();
+    world_with(
+        toml,
+        &move |_| {
+            let trigger = format!("echo $MASON_REF >> '{dir}/triggers'; echo $MASON_SHA");
+            let cancel = format!("echo $MASON_REF >> '{dir}/cancels'; echo 1");
+            let status = format!(
+                "if [ -f '{dir}/release' ]; then cat '{dir}/release'; else t=$(($(wc -l < '{dir}/triggers'))); {status}; fi"
+            );
+            format!(
+                "[ci]\nkind = \"command\"\ntrigger = \"{}\"\nstatus = \"{}\"\ncancel = \"{}\"\npoll_s = 1\ntimeout_s = 120\nstuck_after = \"1s\"\n",
+                q(&trigger),
+                q(&status),
+                q(&cancel)
+            )
+        },
+        &[],
+    )
+}
+
+fn lines(p: &Path) -> Vec<String> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn finished_note(w: &W) -> String {
+    let batch = || {
+        w.d.store
+            .batches(Some("scratch"), 50)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == 1 && b.finished_at.is_some())
+    };
+    wait_for("the batch to finish", 90, || batch().is_some());
+    batch().unwrap().note
+}
+
+const NO_RUNNER: &str = "echo pending; echo 'queued: 6'";
+
+#[test]
+fn a_run_with_no_runner_is_dispatched_again_once_and_the_batch_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = counted(
+        dir.path(),
+        &format!("if [ $t -lt 2 ]; then {NO_RUNNER}; else echo green; fi"),
+    );
+    let t = w.task("no runner", &[("x/ok.txt", "1")]);
+    wait_for("the task to land", 90, || w.landed(t));
+    let note = finished_note(&w);
+    assert!(
+        note.contains("re-dispatched once as mason/ci/scratch-b1-")
+            && note.contains("for want of a runner"),
+        "{note}"
+    );
+    assert!(note.contains("1 run cancelled"), "{note}");
+    let triggers = lines(&dir.path().join("triggers"));
+    assert_eq!(triggers.len(), 2, "{triggers:?}");
+    assert_ne!(triggers[0], triggers[1], "a new ref");
+    // One cancel: the starved run's.
+    assert_eq!(lines(&dir.path().join("cancels")), triggers[..1]);
+    assert!(stuck_alert(&w).is_none());
+    wait_for("both refs to be removed", 60, || {
+        w.d.store.open_refs("scratch").unwrap().is_empty()
+    });
+    let left = sh(&w.s.origin, &["branch", "--list", "mason/ci/*"]);
+    assert!(left.trim().is_empty(), "{left}");
+}
+
+#[test]
+fn a_second_run_with_no_runner_is_left_to_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = counted(dir.path(), NO_RUNNER);
+    let t = w.task("never a runner", &[("x/ok.txt", "1")]);
+    let mut alert = (String::new(), String::new());
+    wait_for("the alert of the second stall", 90, || {
+        mason_daemon::attention::alerts_now(&w.d)
+            .into_iter()
+            .find(|(k, _, _)| k.contains("ci-stuck"))
+            .is_some_and(|(k, _, text)| {
+                alert = (k, text);
+                true
+            })
+    });
+    // The first stall raised nothing: the only alert is the one no diagnosis reads.
+    assert!(alert.0.ends_with(":ci-stuck-outside:b1"), "{alert:?}");
+    assert!(alert.1.contains("6 queued, no runner yet"), "{alert:?}");
+    assert!(alert.1.contains("outside the code"), "{alert:?}");
+    // Several more polls pass the limit again: still one cancel and two triggers.
+    let polls = dir.path().join("release");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(lines(&dir.path().join("triggers")).len(), 2);
+    assert_eq!(lines(&dir.path().join("cancels")).len(), 1);
+    assert!(stuck_alert(&w).is_some(), "the alert stays");
+    std::fs::write(polls, "green\n").unwrap();
+    wait_for("the task to land", 90, || w.landed(t));
+    wait_for("the alert to clear", 90, || stuck_alert(&w).is_none());
+    assert!(finished_note(&w).contains("for want of a runner"));
+}
+
+#[test]
+fn running_jobs_that_say_nothing_are_not_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = counted(
+        dir.path(),
+        "echo pending; echo 'running: trd (windows-2022)'; echo 'queued: 2'",
+    );
+    let t = w.task("silent job", &[("x/ok.txt", "1")]);
+    wait_for("the stuck alert", 90, || stuck_alert(&w).is_some());
+    assert_eq!(lines(&dir.path().join("triggers")).len(), 1);
+    assert!(lines(&dir.path().join("cancels")).is_empty());
+    std::fs::write(dir.path().join("release"), "green\n").unwrap();
+    wait_for("the task to land", 90, || w.landed(t));
+    assert!(!finished_note(&w).contains("re-dispatched"));
 }

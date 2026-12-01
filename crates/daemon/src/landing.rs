@@ -1415,6 +1415,7 @@ fn run_batch(
                     ci,
                     real_ci_red: std::sync::atomic::AtomicBool::new(false),
                     ci_red_jobs: Default::default(),
+                    redispatched: Mutex::new(None),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
                     floor_red: std::sync::atomic::AtomicBool::new(false),
                     reused: std::sync::atomic::AtomicUsize::new(0),
@@ -1595,6 +1596,9 @@ struct Runner {
     /// Set when the network stopped the batch (#1185): why, and how long to hold the next one.
     /// The batch then waits with its tasks instead of failing them.
     offline: Mutex<Option<(String, Duration)>>,
+    /// The batch's one CI re-dispatch for want of a runner (s1470): what the batch's note says
+    /// of it. Kept in every note the batch records from then on.
+    redispatched: Mutex<Option<String>>,
     /// What Land now stopped in this batch's verification (`suite:NAME`, `ci:NAME`): the
     /// members owe it as deferred debts once they land.
     stopped: Arc<Mutex<BTreeSet<String>>>,
@@ -1794,10 +1798,15 @@ impl Runner {
             "landed" => self.phase(PHASES, "landed"),
             _ => {}
         }
+        let note = match &*self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(r) if note.is_empty() => r.clone(),
+            Some(r) if !note.contains(r.as_str()) => format!("{r}; {note}"),
+            _ => note.to_string(),
+        };
         let _ = self
             .d
             .store
-            .set_batch(id, phase, &l, &p, note, head, done, now_ms());
+            .set_batch(id, phase, &l, &p, &note, head, done, now_ms());
         self.d.poke();
     }
 
@@ -5031,6 +5040,12 @@ impl Runner {
 
     /// Record one look at a pending run and raise or clear the "CI has not changed" alert.
     /// `at` is (CI branch, run id, run URL or empty).
+    ///
+    /// A run none of whose jobs has a runner (s1470) is told apart. While the batch has not
+    /// re-dispatched, no alert is raised and the answer is `true`: the caller dispatches the
+    /// run again. After that the alert is raised under a key no diagnosis reads
+    /// (`ci-stuck-outside`), because the cause is outside the code and the owner decides.
+    #[allow(clippy::too_many_arguments)]
     fn watch_stuck(
         &self,
         looks: &mut Vec<mason_core::ci_stuck::Look>,
@@ -5039,8 +5054,8 @@ impl Runner {
         after_s: u64,
         at: (&str, &str, &str),
         detail: &[CiRunJobs],
-    ) {
-        use mason_core::ci_stuck::{span, stuck_for, Look};
+    ) -> bool {
+        use mason_core::ci_stuck::{no_runner, span, stuck_for, Look};
         let mut sum = CiJobCounts::default();
         for w in detail {
             sum.merge(&w.jobs);
@@ -5070,10 +5085,26 @@ impl Runner {
             let (first, last) = (looks[0].clone(), looks[looks.len() - 1].clone());
             *looks = vec![first, last];
         }
+        let outside_key = self.alert_key("ci-stuck-outside");
         let Some(quiet) = stuck_for(looks, after_s) else {
             self.d.landing.clear(self.pid, key);
-            return;
+            self.d.landing.clear(self.pid, &outside_key);
+            return false;
         };
+        let workflows: Vec<(u64, u64)> = detail
+            .iter()
+            .map(|w| (w.jobs.total, w.jobs.queued))
+            .collect();
+        let starved = no_runner(&workflows);
+        let again = self
+            .redispatched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if starved && !again {
+            self.d.landing.clear(self.pid, key);
+            return true;
+        }
         let (branch, run, url) = at;
         let jobs = if sum.total == 0 {
             "the CI gave no job detail".to_string()
@@ -5104,19 +5135,34 @@ impl Runner {
             // In steps of `stuck_after`, so the text (and any announcement of it) holds still.
             span(quiet - quiet % after_s)
         );
+        let (key, other, text) = if starved {
+            let text = format!(
+                "{text}; already dispatched again once, so MASON leaves it to you: the cause is outside the code"
+            );
+            (outside_key.as_str(), key, text)
+        } else {
+            (key, outside_key.as_str(), text)
+        };
+        self.d.landing.clear(self.pid, other);
         self.d.landing.raise(self.pid, key, "landing", &text);
         self.d.poke();
+        false
     }
 
     /// `direct-ci` and `local-only-ci`: push `mason/ci/<project>-b<batch>-<n>`, run CI
     /// on it, take the answer, delete the ref. `(green, notes, failed job names)`.
+    ///
+    /// A run that got no runner for `stuck_after_s` is cancelled and the same commit is pushed
+    /// and triggered under the next `<n>`, once per batch (s1470, decision 1460). `timeout_s`
+    /// counts from the first push.
     fn ci_verify(&self, wt: &Path) -> Result<(bool, Vec<String>, Vec<String>), String> {
         let (ci, cfg) = self.ci.clone().ok_or("the project has no [ci] section")?;
         self.real_ci_red
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
-        let name = format!("mason/ci/{}-b{batch}-{}", self.project().id, self.next_n());
-        let (sha, ref_id) = self.push_candidate(wt, "ci", &name)?;
+        let next_name = || format!("mason/ci/{}-b{batch}-{}", self.project().id, self.next_n());
+        let mut name = next_name();
+        let (sha, mut ref_id) = self.push_candidate(wt, "ci", &name)?;
         let started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
         self.say(&format!("waiting for CI on {name}"));
@@ -5125,16 +5171,20 @@ impl Runner {
         let stuck_key = self.alert_key("ci-stuck");
         // The commit until the trigger names the run.
         let mut run_id = sha.clone();
-        let r = (|| {
-            let run = self.ask("CI trigger", started, cfg.timeout_s, cfg.poll_s, || {
+        let r = loop {
+            let run = match self.ask("CI trigger", started, cfg.timeout_s, cfg.poll_s, || {
                 ci.trigger(&name, &sha).map(Some)
-            })?;
+            }) {
+                Ok(run) => run,
+                Err(e) => break Err(e),
+            };
             run_id.clone_from(&run);
-            self.ask("CI", started, cfg.timeout_s, cfg.poll_s, || {
+            // `None`: no job of the run got a runner, and the batch may dispatch it again.
+            let waited = self.ask("CI", started, cfg.timeout_s, cfg.poll_s, || {
                 // Land now: stop waiting. CI is owed on the base after the merge.
                 if self.land_now() {
                     skipped.set(true);
-                    return Ok(Some(CiState::Green));
+                    return Ok(Some(Some(CiState::Green)));
                 }
                 let (state, detail) = ci.status_detail(&run)?;
                 Ok(match state {
@@ -5151,7 +5201,7 @@ impl Runner {
                                 .find(|u| !u.is_empty())
                                 .unwrap_or_default();
                         }
-                        // Only looks: nothing is cancelled and no verdict changes.
+                        // No verdict changes here: it alerts, or asks for the re-dispatch.
                         self.watch_stuck(
                             &mut looks.borrow_mut(),
                             &stuck_key,
@@ -5159,15 +5209,46 @@ impl Runner {
                             cfg.stuck_after_s,
                             (&name, &run, &url),
                             &detail,
-                        );
-                        None
+                        )
+                        .then_some(None)
                     }
-                    done => Some(done),
+                    done => Some(Some(done)),
                 })
-            })
-        })();
+            });
+            match waited {
+                Ok(Some(state)) => break Ok(state),
+                Err(e) => break Err(e),
+                Ok(None) => {}
+            }
+            // Cancel while the ref is there, then leave its runs out of the commit's state.
+            let cancelled = self.cancel_ci(&run, &name);
+            ci.disown(&run, &name);
+            let next = next_name();
+            // A push that fails ends the batch; the old ref is left to the cleanup below.
+            match self.push_candidate(wt, "ci", &next) {
+                Ok((_, id)) => {
+                    self.drop_candidate(&name, ref_id);
+                    let note = format!(
+                        "CI on {name} got no runner for {}: {}, re-dispatched once as {next} for want of a runner",
+                        mason_core::ci_stuck::span(cfg.stuck_after_s),
+                        runs_cancelled(cancelled)
+                    );
+                    let _ = self.d.store.append_batch_note(batch, &note);
+                    self.say(&note);
+                    *self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+                    name = next;
+                    ref_id = id;
+                }
+                Err(e) => break Err(e),
+            }
+            looks.borrow_mut().clear();
+            self.d.landing.ci.start(batch, &name, now_ms());
+        };
         // The alert never outlives the run: finished, red, yielded, timed out or failed.
         self.d.landing.clear(self.pid, &stuck_key);
+        self.d
+            .landing
+            .clear(self.pid, &self.alert_key("ci-stuck-outside"));
         match &r {
             Ok(CiState::Green) => self.d.landing.ci.finish(batch, "green"),
             Ok(CiState::Red { .. }) => self.d.landing.ci.finish(batch, "red"),

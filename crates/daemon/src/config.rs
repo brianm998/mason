@@ -1624,7 +1624,8 @@ pub struct CiCfg {
     /// Give up on a run after this long.
     pub timeout_s: u64,
     /// Tell the owner when a pending run's jobs have not changed for this long (seconds;
-    /// `0`: never). Only an alert; nothing is cancelled and no verdict changes.
+    /// `0`: never). A landing run with every job still queued is first dispatched again, once
+    /// per batch (s1470); otherwise only an alert. No verdict changes.
     pub stuck_after_s: u64,
     /// Tell infrastructure reds from real ones (`github-actions` only): only infrastructure
     /// is rerun, a real red goes back to the tasks at once. Off by default.
