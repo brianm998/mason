@@ -67,8 +67,8 @@ fn the_alert_is_cleared_when_the_run_turns_red() {
     run("red");
 }
 
-/// A `direct-ci` world whose scripted CI writes down every trigger and cancel. `status` is a
-/// shell command; `$t` in it is how many times CI has been triggered, and a `release` file in
+/// A `direct-ci` world whose scripted CI writes down every trigger, poll and cancel. `status`
+/// is a shell command; `$t` in it is how many times CI has been triggered, and a `release` file in
 /// the directory replaces its answer.
 fn counted(dir: &Path, status: &str) -> W {
     let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
@@ -80,7 +80,7 @@ fn counted(dir: &Path, status: &str) -> W {
             let trigger = format!("echo $MASON_REF >> '{dir}/triggers'; echo $MASON_SHA");
             let cancel = format!("echo $MASON_REF >> '{dir}/cancels'; echo 1");
             let status = format!(
-                "if [ -f '{dir}/release' ]; then cat '{dir}/release'; else t=$(($(wc -l < '{dir}/triggers'))); {status}; fi"
+                "echo >> '{dir}/polls'; if [ -f '{dir}/release' ]; then cat '{dir}/release'; else t=$(($(wc -l < '{dir}/triggers'))); {status}; fi"
             );
             format!(
                 "[ci]\nkind = \"command\"\ntrigger = \"{}\"\nstatus = \"{}\"\ncancel = \"{}\"\npoll_s = 1\ntimeout_s = 120\nstuck_after = \"1s\"\n",
@@ -163,13 +163,14 @@ fn a_second_run_with_no_runner_is_left_to_the_owner() {
     assert!(alert.0.ends_with(":ci-stuck-outside:b1"), "{alert:?}");
     assert!(alert.1.contains("6 queued, no runner yet"), "{alert:?}");
     assert!(alert.1.contains("outside the code"), "{alert:?}");
-    // Several more polls pass the limit again: still one cancel and two triggers.
-    let polls = dir.path().join("release");
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    // Several more polls, each past the limit again: still one cancel and two triggers.
+    let polls = dir.path().join("polls");
+    let seen = lines(&polls).len();
+    wait_for("three more polls", 90, || lines(&polls).len() >= seen + 3);
     assert_eq!(lines(&dir.path().join("triggers")).len(), 2);
     assert_eq!(lines(&dir.path().join("cancels")).len(), 1);
     assert!(stuck_alert(&w).is_some(), "the alert stays");
-    std::fs::write(polls, "green\n").unwrap();
+    std::fs::write(dir.path().join("release"), "green\n").unwrap();
     wait_for("the task to land", 90, || w.landed(t));
     wait_for("the alert to clear", 90, || stuck_alert(&w).is_none());
     assert!(finished_note(&w).contains("for want of a runner"));
