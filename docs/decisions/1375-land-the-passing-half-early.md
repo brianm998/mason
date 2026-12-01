@@ -14,3 +14,5 @@ When a split has one red half and one green half, and the green half's run was t
 - No gate is weaker: the same `verify`, the same promotion; only the timing differs, and the red half's tasks are not landed.
 - Pull-request mode never lands early (not attempted).
 - A task judged red in a half on the old base and not run again as a single task is sent back as before; a clash fixed by the landing is possible but rare.
+- Auto-revert (1401) does not cover a batch that pushed more than once: it records no base for it. Reverting only the last push would send back tasks whose code stayed on the base.
+- An unfinished batch that landed part of itself holds the revert of an older batch.
