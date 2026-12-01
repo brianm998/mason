@@ -1202,75 +1202,199 @@ impl<'a> Ctx<'a> {
     }
 
     /// What an agent is doing, for the home page: `working` (it holds its `llm` slot),
-    /// `waiting_check` (its `run_check` is out, on GitHub or queued here) or `waiting_slot`
-    /// (its step waits for an `llm` slot). `None` for a task that is no agent now.
-    /// Returns (state, place, runs_on, run_url, resource).
+    /// `waiting_check` (its `run_check` is queued or out, on GitHub, a node or here) or
+    /// `waiting_slot` (its step waits for an `llm` slot), with what it waits for (#1524, see
+    /// [`crate::agentwait`]). `None` for a task that is no agent now.
     fn agent_state(
         &self,
         t: &Task,
         llm_holders: &std::collections::HashSet<TaskId>,
         holds: &[crate::remote::RemoteHold],
         runs: &[crate::running::Run],
-    ) -> Option<(&'static str, String, String, String, String)> {
+    ) -> Option<crate::agentwait::Wait> {
+        use crate::agentwait::{Check, Inputs, Where};
+        use mason_core::checks::CheckPhase;
         if llm_holders.contains(&t.id) {
-            return Some((
-                "working",
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ));
+            return Some(crate::agentwait::Wait {
+                state: "working",
+                ..Default::default()
+            });
         }
         if !t.state.is_step() {
             return None;
         }
-        if let Some(h) = holds.iter().find(|h| h.task == t.id.0 && h.kind == "check") {
-            let (url, runs_on) = crate::remote::record_view(&h.record);
-            return Some((
-                "waiting_check",
-                "github".into(),
-                runs_on,
-                url,
-                String::new(),
-            ));
+        let rec = self.develop_record(t);
+        let winfo = self.wait_view.tasks.get(&t.id.0);
+        let queue_of = |i: &mason_protocol::WaitInfo, since: u64| crate::agentwait::Queue {
+            resource: i.resource.clone(),
+            place: i.position,
+            holders: {
+                let mut v: Vec<String> = vec![];
+                for h in &i.holders {
+                    let l = if h.task > 0 {
+                        format!("#{}", h.task)
+                    } else {
+                        h.label.clone()
+                    };
+                    if !v.contains(&l) {
+                        v.push(l);
+                    }
+                }
+                v
+            },
+            use_text: match self.d.broker.limit(&i.resource) {
+                Some(l) if !i.resource.starts_with("llm") => {
+                    format!("{} of {l}", self.d.broker.used(&i.resource))
+                }
+                _ => String::new(),
+            },
+            since_ms: since,
+        };
+        let wait_since = self.w.waits.get(&t.id).map_or(0, |w| w.since.0);
+        let open = rec.as_ref().and_then(|r| r.check_open());
+        let last = rec.as_ref().and_then(|r| r.checks.last());
+        let check = last.map(|c| Check {
+            n: c.n,
+            scope: c.scope.clone(),
+            phase: c.phase.name().to_string(),
+            result: c.result.clone(),
+            waited_ms: c.waited_ms,
+            ran_ms: c.ran_ms
+                + if matches!(c.phase, CheckPhase::Building | CheckPhase::Running) {
+                    self.now.saturating_sub(c.phase_ms)
+                } else {
+                    0
+                },
+            usual_ms: c.usual_ms,
+        });
+        let mut i = Inputs {
+            now_ms: self.now,
+            check,
+            ..Default::default()
+        };
+        // Waiting for its session comes before the check: the check may be over while the
+        // agent still waits to take its slot back.
+        if let Some(w) = winfo.filter(|w| w.resource.starts_with("llm")) {
+            i.llm = Some(queue_of(w, wait_since));
+            return crate::agentwait::assemble(&i, &|n| self.node_name(n));
         }
+        let hold = holds.iter().find(|h| h.task == t.id.0 && h.kind == "check");
         let node = runs.iter().find(|r| {
             r.task == Some(t.id.0)
                 && r.kind == crate::running::Kind::Check
                 && matches!(r.host, crate::running::Host::Node(_))
         });
+        let mine = crate::remote_runs::of_task(&self.d.cfg.hosts_dir(), t.id.0);
+        if hold.is_none() && node.is_none() && open.is_none() && mine.is_empty() {
+            return None;
+        }
+        // The suites: those out on GitHub, those with a count, and the node's run.
+        let subs: Vec<&mason_core::progress::SubProgress> = rec
+            .iter()
+            .flat_map(|r| r.subs.iter())
+            .filter(|s| s.name.starts_with("check "))
+            .collect();
+        let mut suites: Vec<mason_protocol::AgentSuite> = vec![];
+        let mut push = |name: String, state: &str, place: &str| {
+            if suites.iter().any(|s| s.name == name) {
+                return;
+            }
+            let wanted = format!("check {name}");
+            let (done, total) = subs.iter().find(|s| s.name == wanted).map_or((0, 0), |s| {
+                (
+                    s.done.value,
+                    if s.total.is_real() { s.total.value } else { 0 },
+                )
+            });
+            suites.push(mason_protocol::AgentSuite {
+                name,
+                state: state.into(),
+                done,
+                total,
+                place: place.into(),
+            });
+        };
+        for r in &mine {
+            let name = if r.suite.is_empty() {
+                crate::batch_progress::suite_of(&r.id)
+            } else {
+                r.suite.clone()
+            };
+            push(name, if r.waiting { "queued" } else { "running" }, "GitHub");
+        }
         if let Some(r) = node {
-            return Some((
-                "waiting_check",
-                r.host.key(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ));
+            push(r.name.clone(), "running", &r.host.key());
         }
-        // A step that has not started its agent is queued, not an active model; one that
-        // has started (it has a live record) and waits for a session again is `waiting_slot`.
-        let live = self.develop_record(t)?;
-        if live.check_open().is_some() {
-            return Some((
-                "waiting_check",
-                "here".into(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ));
+        for s in &subs {
+            let name = s.name.trim_start_matches("check ").to_string();
+            let state = if s.total.is_real() && s.total.value > 0 && s.done.value >= s.total.value {
+                "passed"
+            } else {
+                "running"
+            };
+            push(name, state, "");
         }
-        let w = self.wait_view.tasks.get(&t.id.0)?;
-        if w.resource.starts_with("llm") {
-            return Some((
-                "waiting_slot",
-                String::new(),
-                String::new(),
-                String::new(),
-                w.resource.clone(),
-            ));
+        i.suites = suites;
+        i.waits_for_runner = mine.iter().any(|r| r.waiting);
+        i.last_output_ms = rec
+            .iter()
+            .map(|r| r.updated_at_ms.max(r.output.last_output_ms))
+            .chain(mine.iter().filter_map(|r| r.polled_ms))
+            .max()
+            .unwrap_or(0);
+        if let Some(h) = hold {
+            let (url, runs_on) = crate::remote::record_view(&h.record);
+            i.running = Some(Where::Github { url, runs_on });
+            i.activity = mine
+                .iter()
+                .find(|r| !r.waiting)
+                .map(|r| crate::batch_progress::github_activity(&r.jobs, false))
+                .unwrap_or_default();
+        } else if let Some(r) = node {
+            if let crate::running::Host::Node(n) = &r.host {
+                i.running = Some(Where::Node(n.clone()));
+            }
+        } else if matches!(open, Some(CheckPhase::Building | CheckPhase::Running))
+            && !i.waits_for_runner
+        {
+            i.running = Some(Where::Here);
+        } else {
+            let since = last
+                .filter(|c| c.phase == CheckPhase::Waiting)
+                .map_or(wait_since, |c| c.phase_ms);
+            if let Some(w) = winfo {
+                i.queue = Some(queue_of(w, since));
+            } else if open == Some(CheckPhase::Waiting) && !i.waits_for_runner {
+                // Waiting in a queue the scheduler does not list: say so, never "here".
+                i.queue = Some(crate::agentwait::Queue {
+                    since_ms: since,
+                    ..Default::default()
+                });
+            }
         }
-        None
+        crate::agentwait::assemble(&i, &|n| self.node_name(n))
+    }
+
+    /// What one task's agent waits for, for the task page (`mason task show`): the same facts
+    /// the home page's agent list shows ([`Self::agent_state`]). `None` unless it waits.
+    pub fn agent_wait_of(&self, t: &Task) -> Option<crate::agentwait::Wait> {
+        let holders = self.d.broker.llm_holders();
+        let holds =
+            crate::remote::running_holds(&crate::remote::holds_dir(&self.d.cfg.hosts_dir()));
+        let runs = crate::running::runs(self.d, self.w);
+        self.agent_state(t, &holders, &holds, &runs)
+            .filter(|w| w.state != "working")
+    }
+
+    /// A node's name for its id, the id itself when it is not paired.
+    fn node_name(&self, nid: &str) -> String {
+        self.d
+            .nodes
+            .snapshot()
+            .0
+            .into_iter()
+            .find(|r| r.nid == nid)
+            .map_or_else(|| nid.to_string(), |r| r.name)
     }
 
     pub fn home(&self, project: &str) -> HomeView {
@@ -1314,8 +1438,7 @@ impl<'a> Ctx<'a> {
             active: tasks
                 .iter()
                 .filter_map(|t| {
-                    let (state, place, runs_on, run_url, resource) =
-                        self.agent_state(t, &llm_holders, &holds, &runs)?;
+                    let w = self.agent_state(t, &llm_holders, &holds, &runs)?;
                     let r = self.row(t);
                     // A held session is never hidden: with no model on the
                     // row, fall back to its display name, then the step.
@@ -1333,11 +1456,22 @@ impl<'a> Ctx<'a> {
                         project: r.project,
                         task: t.id.0,
                         step: t.step.clone(),
-                        state: state.into(),
-                        place,
-                        runs_on,
-                        run_url,
-                        resource,
+                        state: w.state.into(),
+                        place: w.place,
+                        runs_on: w.runs_on,
+                        run_url: w.run_url,
+                        resource: w.resource,
+                        check: w.check,
+                        scope: w.scope,
+                        suites: w.suites,
+                        queue: w.queue,
+                        queue_place: w.queue_place,
+                        queue_holders: w.queue_holders,
+                        waited_s: w.waited_s,
+                        quiet_s: w.quiet_s,
+                        quiet_long: w.quiet_long,
+                        summary: w.summary,
+                        detail: w.detail,
                     })
                 })
                 .collect(),

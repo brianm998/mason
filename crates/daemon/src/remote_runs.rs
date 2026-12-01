@@ -59,6 +59,35 @@ pub fn seen(scope: &Path, prefix: &str) -> Vec<Seen> {
         .collect()
 }
 
+/// An unfinished agent check of one task in the registry ([`of_task`]).
+#[derive(Clone, Debug, Default)]
+pub struct TaskRun {
+    pub id: String,
+    pub suite: String,
+    /// It waits for a runner pool unit.
+    pub waiting: bool,
+    pub jobs: Vec<Job>,
+    pub polled_ms: Option<u64>,
+}
+
+/// The unfinished agent checks of `task` under `scope`.
+pub fn of_task(scope: &Path, task: u64) -> Vec<TaskRun> {
+    let scope = scope.display().to_string();
+    reg()
+        .iter()
+        .filter(|e| {
+            e.scope == scope && e.task == task && e.finished_ms.is_none() && e.kind == "agent check"
+        })
+        .map(|e| TaskRun {
+            id: e.id.clone(),
+            suite: e.suite.clone(),
+            waiting: e.waiting,
+            jobs: e.jobs.clone(),
+            polled_ms: e.polled_ms,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Default)]
 struct Entry {
     /// The daemon (its hosts directory) the run belongs to.
