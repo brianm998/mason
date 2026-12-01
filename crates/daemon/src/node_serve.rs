@@ -845,6 +845,28 @@ fn gather(d: &Daemon, s: &NodeSettings, jobs_running: u32) -> Gathered {
     }
 }
 
+/// Each of `needs`, with whether a job here has it.
+fn needs_here(needs: &[String]) -> Vec<(String, bool)> {
+    let base = |k: &str| std::env::var(k).ok();
+    needs
+        .iter()
+        .map(|n| (n.clone(), crate::node_run::has_need(n, &base)))
+        .collect()
+}
+
+/// The `need=` values of a status request's query, as the coordinator wrote them (not
+/// percent-decoded: no need has a character that must be). Forms MASON does not know are left.
+fn needs_asked(query: Option<&str>) -> std::collections::BTreeSet<String> {
+    query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|kv| kv.strip_prefix("need="))
+        .filter(|n| mason_testing::valid_need(n))
+        .take(200)
+        .map(String::from)
+        .collect()
+}
+
 /// What this node reports (§3.4): the same JSON for a coordinator's poll and `mason node status`.
 /// `coord` is the asking coordinator's directory name, for what the node keeps for it.
 pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value {
@@ -886,6 +908,10 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
         "disks_unreadable": g.other_disks.iter().filter(|v| v.free_gb.is_none())
             .map(|v| v.path.clone()).collect::<Vec<_>>(),
         "toolchains": toolchains(),
+        "needs": needs_here(&coord.map_or_else(|| d.node.jobs.all_needs(), |c| d.node.jobs.needs(c)))
+            .into_iter()
+            .map(|(n, ok)| (n, Value::Bool(ok)))
+            .collect::<serde_json::Map<_, _>>(),
         "projects": projects,
         "mirrors": mirrors,
         "settings": s.to_json(),
@@ -1211,6 +1237,7 @@ async fn pair(
 async fn remote_status(
     State(d): State<Arc<Daemon>>,
     Extension(PeerFp(fp)): Extension<PeerFp>,
+    RawQuery(query): RawQuery,
     body: Option<Json<Value>>,
 ) -> Res {
     let sent = match body {
@@ -1218,6 +1245,9 @@ async fn remote_status(
         _ => NodeSettings::default(),
     };
     d.node.remember(&fp, sent);
+    d.node
+        .jobs
+        .set_needs(&coord_of(&fp), needs_asked(query.as_deref()));
     let d2 = d.clone();
     let v = d
         .pool
@@ -1512,8 +1542,9 @@ pub fn run_doctor(d: &Arc<Daemon>) -> crate::node_doctor::Report {
         .clone();
     let exe = std::env::current_exe().unwrap_or_default();
     let allow = std::env::var_os("MASON_NODE_ALLOW_UNSIGNED").is_some();
-    let inputs =
+    let mut inputs =
         crate::node_doctor::gather(&exe, &d.cfg.data_dir, d.node.info().is_some(), mdns, allow);
+    inputs.needs = needs_here(&d.node.jobs.all_needs());
     let r = crate::node_doctor::evaluate(&inputs, now_ms());
     if measures_machine(d) {
         *d.node.doctor.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());

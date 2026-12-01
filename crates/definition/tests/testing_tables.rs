@@ -401,6 +401,44 @@ fn suites_bound_to_the_test_step_but_not_listed_warn() {
     assert!(warn(&unbound).is_empty());
 }
 
+// s1468: a suite may say what a machine needs to run it.
+#[test]
+fn a_suite_may_name_what_it_needs_and_an_unknown_form_is_refused() {
+    let text = with(
+        "command = \"cargo nextest run\"\n",
+        "command = \"cargo nextest run\"\nneeds = [\"xcodegen\", \"env:ANDROID_HOME\", \"uv\"]\n",
+    );
+    let d = parse(&text).unwrap();
+    assert!(validate(&d, &Capabilities::now()).is_empty());
+    assert_eq!(
+        d.testing.suite("unit").unwrap().needs,
+        ["xcodegen", "env:ANDROID_HOME", "uv"]
+    );
+    assert!(d.testing.suite("e2e").unwrap().needs.is_empty());
+    for bad in [
+        "file:/x",
+        "env:",
+        "env:1X",
+        "env:A-B",
+        "/usr/bin/uv",
+        "a b",
+        "",
+        "-v",
+    ] {
+        let text = with(
+            "command = \"cargo nextest run\"\n",
+            &format!("command = \"cargo nextest run\"\nneeds = [\"uv\", \"{bad}\"]\n"),
+        );
+        assert!(
+            problems(&text)
+                .iter()
+                .any(|m| m.contains("suite.unit.needs[1]") && m.contains("not a need")),
+            "{bad:?}: {:?}",
+            problems(&text)
+        );
+    }
+}
+
 // s178: a suite may build first, holding `compile` only for the build.
 #[test]
 fn a_suite_may_have_its_own_build_and_it_must_not_be_empty() {

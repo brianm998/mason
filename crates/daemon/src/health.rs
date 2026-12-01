@@ -94,7 +94,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         ..Default::default()
     };
     let Ok(w) = d.world() else { return x };
-    let ix = crate::views::RunIndex::build(w.step_runs.values());
+    let ix = crate::views::RunIndex::of_world(&w);
     let waits = d.broker.waits_snapshot();
     let holders = d.broker.waits_holders();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
@@ -211,7 +211,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 state: mason_store::state_name(t.state).to_string(),
                 is_step: true,
                 in_state_ms: in_state,
-                typical_hi_ms: ix.typical_hi(&t.step),
+                typical_hi_ms: ix.typical_hi(t.project, &t.step),
                 silent_ms: silent,
                 waiting: wait.clone().map(|r| (r, since_run)),
                 holders: hf.clone(),
@@ -728,7 +728,11 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
              messages (the progress lines below, `mason task show <id>`), then either restart the \
              round with a note (`acted` with action `restart_round`: the task and the reason, \
              which becomes the note; the same as `mason task retry <id> --from develop --restart \
-             --message ...`), or propose a fix, or ask the owner (`needs_owner`).\n",
+             --message ...`), or propose a fix, or ask the owner (`needs_owner`). The daemon \
+             refuses `restart_round` and `release_holder` on a task that is in a running landing \
+             batch, is queued to land, waits for capacity or another task, or has a live run: a \
+             finding does not outweigh that. A refusal names the fact; record it, and do not try \
+             another action with the same effect.\n",
         );
     }
     s.push_str("\n# New since the last session\n");
@@ -932,7 +936,7 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
             let action = x["action"].as_str().unwrap_or("");
             let task = x["task"].as_u64().unwrap_or(0);
             let reason = x["reason"].as_str().unwrap_or("");
-            let r = act(d, action, task, reason);
+            let r = act(d, action, task, reason, false);
             crate::attention::intervene(
                 d,
                 &format!("health_{action}"),
@@ -1061,12 +1065,14 @@ fn file(d: &Arc<Daemon>, sid: u64, pid: ProjectId, key: &str, x: &Value) -> Stri
     }
 }
 
-/// One owner-safe action, as the owner could take it.
+/// One owner-safe action, as the owner could take it. `owner`: the owner chose it; otherwise it
+/// is held to what an automated actor may do to a task that is making progress (decision 1447).
 pub(crate) fn act(
     d: &Arc<Daemon>,
     action: &str,
     task: u64,
     reason: &str,
+    owner: bool,
 ) -> Result<String, String> {
     if !HEALTH_ACTIONS.contains(&action) {
         return Err(format!("{action:?} is not an allowed action"));
@@ -1133,6 +1139,10 @@ pub(crate) fn act(
                 .map_err(|(_, e)| e)
         }
         "release_holder" => {
+            // Stopping a progressing task's commands throws its work away as a restart does.
+            if !owner {
+                crate::restartguard::check(d, &w, t, mason_core::restart::Actor::Automated)?;
+            }
             drop(w);
             let reg = mason_step_host::registry::Registry::new(d.cfg.hosts_dir());
             let mut stopped = 0;

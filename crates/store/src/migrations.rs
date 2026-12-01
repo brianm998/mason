@@ -1016,6 +1016,33 @@ const STEPS: &[&str] = &[
          floor_s  INTEGER NOT NULL,
          at_ms    INTEGER NOT NULL
      );",
+    // (s1418) the crash-service issues that got a task: which task, and the regression it was
+    // for (empty: filed while new), so an issue gets one task and each later regression one
+    // more. Additive.
+    "CREATE TABLE crash_intake (
+         project  TEXT NOT NULL,
+         source   TEXT NOT NULL,
+         issue_id TEXT NOT NULL,
+         task     INTEGER NOT NULL,
+         marker   TEXT NOT NULL,
+         filed_at INTEGER NOT NULL,
+         PRIMARY KEY (project, source, issue_id)
+     );",
+    // (#1386, decision 1452) one row per suite round of a test step that ran a fail-first phase
+    // or ended red: the first phase's time, the expected time of what it did not run, and the
+    // time to the first red. NULL: not applicable or not known. Additive.
+    "CREATE TABLE round_phases (
+         project      TEXT NOT NULL,
+         task         INTEGER NOT NULL,
+         suite        TEXT NOT NULL,
+         round        INTEGER NOT NULL,
+         phase1_ms    INTEGER,
+         red_first    INTEGER NOT NULL,
+         saved_ms     INTEGER,
+         first_red_ms INTEGER,
+         at_ms        INTEGER NOT NULL,
+         PRIMARY KEY (task, suite, round)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
