@@ -494,6 +494,22 @@ mod smc {
     }
 }
 
+/// Runs `"$@"` until its own standard input closes, then stops it. The daemon holds the write
+/// end of that pipe (opened close-on-exec), so the command ends when the daemon exits or execs a
+/// takeover: a bare `log stream` outlived the update self-test's daemon (2026-12-01) and would
+/// only have died at the next line it wrote.
+pub const TIED_TO_PARENT: &str = "exec 3<&0\n\"$@\" </dev/null & p=$!\n\
+     (cat <&3 >/dev/null; kill $p 2>/dev/null) &\nwait $p\n";
+
+/// `cmd` under [`TIED_TO_PARENT`], with a piped standard input the caller keeps open.
+pub fn tied_to_parent(cmd: &[&str]) -> std::process::Command {
+    let mut c = std::process::Command::new("/bin/sh");
+    c.args(["-c", TIED_TO_PARENT, "sh"])
+        .args(cmd)
+        .stdin(std::process::Stdio::piped());
+    c
+}
+
 /// Follow the kernel's power-limit notices with `log stream`, into `rate`; `on` is set while the
 /// stream runs. A stream that ends is started again a minute later.
 #[cfg(target_os = "macos")]
@@ -502,18 +518,19 @@ fn follow_notices(rate: Arc<Mutex<NoticeRate>>, on: Arc<std::sync::atomic::Atomi
     let _ = std::thread::Builder::new()
         .name("thermal-notices".into())
         .spawn(move || loop {
-            let child = std::process::Command::new("/usr/bin/log")
-                .args([
-                    "stream",
-                    "--style",
-                    "compact",
-                    "--predicate",
-                    &format!("eventMessage CONTAINS \"{PLIMIT_NOTICE}\""),
-                ])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .stdin(std::process::Stdio::null())
-                .spawn();
+            let predicate = format!("eventMessage CONTAINS \"{PLIMIT_NOTICE}\"");
+            // `child` keeps the stream's standard input open for as long as it is followed.
+            let child = tied_to_parent(&[
+                "/usr/bin/log",
+                "stream",
+                "--style",
+                "compact",
+                "--predicate",
+                &predicate,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
             if let Ok(mut child) = child {
                 on.store(true, Ordering::SeqCst);
                 if let Some(out) = child.stdout.take() {
@@ -655,6 +672,30 @@ mod tests {
         );
         assert_eq!(limited_now(Some(false), Some(PLIMIT_PER_MIN)), Some(true));
         assert_eq!(limited_now(None, Some(250)), Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tied_command_ends_when_its_parent_lets_go_of_it() {
+        let mut child = tied_to_parent(&["/bin/sleep", "600"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The parent letting go: what its exit or a takeover's exec does to the pipe.
+        drop(child.stdin.take());
+        // Bounded so a regression fails instead of hanging; no duration is asserted.
+        let mut ended = false;
+        for _ in 0..600 {
+            if child.try_wait().unwrap().is_some() {
+                ended = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !ended {
+            let _ = child.kill();
+        }
+        assert!(ended, "the command outlived its parent's pipe");
     }
 
     #[test]
