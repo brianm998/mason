@@ -615,6 +615,16 @@ if [ "${MASON_EXIT_IN_CHECK:-}" = 1 ]; then echo "NOT RUN s7 (over 900 s, too sl
 echo "PASS s1"
 "#;
 
+/// A stand-in for the repo's scripts/cargo-only.sh, which the daemon runs after the cargo suite's
+/// command when an exit-scripts suite runs beside it (#1281): it reports one script as passed.
+const CARGO_ONLY_STAND_IN: &str = r#"#!/bin/sh
+# Stands in for scripts/cargo-only.sh in the scratch repository.
+if [ "$1" = run ] && [ -n "${MASON_CARGO_ONLY_EXTRAS:-}" ]; then
+  echo "test cargo-only/s1 ... ok"
+fi
+exit 0
+"#;
+
 /// A check and then a test step over a change the impact map gives `selected` for; returns what
 /// the fake runner recorded, and the task's logs.
 fn exit_script_runs(selected: &str) -> (String, String) {
@@ -659,8 +669,8 @@ when = ["development", "test_step"]
             (".mason/mason.toml", definition.as_str()),
             ("checks.sh", CHECKS),
             ("run-changed-exit-scripts.sh", FAKE_EXITS),
-            // Run after the cargo suite's own command when exit scripts run beside it (#1281).
-            ("scripts/cargo-only.sh", "exit 0\n"),
+            // Beside the exit scripts the cargo suite's run ends with this (#1281).
+            ("scripts/cargo-only.sh", CARGO_ONLY_STAND_IN),
         ],
         "project setup",
     );

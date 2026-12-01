@@ -1367,6 +1367,29 @@ fn task_greens_are_kept_per_task_suite_and_definition_newest_first() {
 }
 
 #[test]
+fn a_round_phase_row_is_read_back_and_a_retried_round_replaces_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path().join("s.db")).unwrap();
+    let mut row = mason_store::RoundPhase {
+        project: "p".into(),
+        task: 1,
+        suite: "cargo".into(),
+        round: 7,
+        phase1_ms: Some(40),
+        red_first: true,
+        saved_ms: None,
+        first_red_ms: Some(50),
+        at_ms: 100,
+    };
+    s.put_round_phase(&row).unwrap();
+    assert_eq!(s.round_phases_since(100).unwrap(), vec![row.clone()]);
+    row.saved_ms = Some(9000);
+    s.put_round_phase(&row).unwrap();
+    assert_eq!(s.round_phases_since(0).unwrap(), vec![row]);
+    assert!(s.round_phases_since(101).unwrap().is_empty());
+}
+
+#[test]
 fn a_task_step_green_is_kept_per_task_and_clears_the_reds_since() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path().join("s.db")).unwrap();

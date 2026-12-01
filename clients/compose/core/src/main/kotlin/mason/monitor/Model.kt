@@ -222,6 +222,22 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var landNowAsk by mutableStateOf<LandNowTarget?>(null)
     /** The placement change the owner chose and has not yet confirmed (#834). */
     var placementAsk by mutableStateOf<PlacementAsk?>(null)
+    /** The restart the owner pressed and has not yet confirmed. */
+    var restartAsk by mutableStateOf<RestartAsk?>(null)
+
+    /** Retry was pressed: a running step is asked about first, anything else is retried at once. */
+    fun pressRetry(task: Long, state: String, seen: Long) {
+        if (RestartAsk.needed(state)) restartAsk = RestartAsk(task, state, seen) else retry(task, seen = seen)
+    }
+
+    fun cancelRestart() { restartAsk = null }
+
+    /** "Restart" in the dialog: the retry carries the confirmation. */
+    fun confirmRestart() {
+        val ask = restartAsk ?: return
+        restartAsk = null
+        retry(ask.task, seen = ask.seen, restart = true)
+    }
 
     /** The button was pressed: ask first if the daemon says to, else act. */
     fun pressUpdateDaemon() {
@@ -668,7 +684,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     fun cancel(task: Long) = send(Command(cancel = TaskRef(task = task)))
-    fun retry(task: Long, from: String = "", seen: Long = 0) = send(Command(retry = Retry(task = task, from = from, seen = seen)))
+    fun retry(task: Long, from: String = "", seen: Long = 0, restart: Boolean = false) =
+        send(Command(retry = Retry(task = task, from = from, seen = seen, restart = restart)))
     fun approve(task: Long, priority: String = "") = send(Command(approve = ApproveTask(task = task, priority = priority)))
     /** Put a proposed task aside; it comes back only by hand. */
     fun deferTask(task: Long) = send(Command(defer = TaskRef(task = task)))
