@@ -1973,8 +1973,10 @@ pub(crate) const CARGO_ONLY_PASSED_ENV: &str = "MASON_CARGO_ONLY_PASSED";
 /// is the first red of the two. Done to the final command, after any narrowing: a narrowed run's
 /// filters go to the end of the template, so the addition cannot live in the template.
 pub(crate) fn with_cargo_only(cmd: &str) -> String {
+    // A tree without the script has no answers to give: the exit scripts then run whole.
     format!(
-        "mason_co=0; {{ {cmd}\n}} || mason_co=$?; bash scripts/cargo-only.sh run || mason_co=$?; \
+        "mason_co=0; {{ {cmd}\n}} || mason_co=$?; \
+         [ ! -f scripts/cargo-only.sh ] || bash scripts/cargo-only.sh run || mason_co=$?; \
          exit $mason_co"
     )
 }
@@ -9017,6 +9019,25 @@ mod debt_units_tests {
         );
         assert!(c.contains("bash scripts/cargo-only.sh run"), "{c}");
         assert!(c.ends_with("exit $mason_co"), "{c}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_without_the_cargo_only_script_keeps_the_cargo_runs_status() {
+        let t = tempfile::tempdir().unwrap();
+        let status = |cmd: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", &with_cargo_only(cmd)])
+                .current_dir(t.path())
+                .status()
+                .unwrap()
+                .code()
+        };
+        assert_eq!(status("true"), Some(0));
+        assert_eq!(status("(exit 3)"), Some(3));
+        std::fs::create_dir(t.path().join("scripts")).unwrap();
+        std::fs::write(t.path().join("scripts/cargo-only.sh"), "exit 5\n").unwrap();
+        assert_eq!(status("true"), Some(5));
     }
 }
 
