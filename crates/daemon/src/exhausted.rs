@@ -11,10 +11,15 @@
 //! is run at the merge base the same way, and added only if it is red there too (s416): failing
 //! in many tasks is not proof, since each task's own change can break it (a format check fails
 //! on each task's own unformatted code). The pure parts are first; the rest uses the daemon.
+//!
+//! A build suite's failures are compiler locations, which carry the path of the checkout they
+//! were built in (s1469): every name is made relative to the repository and listed once before
+//! it is recorded, compared or printed, so the task's checkout and the base's compare equal.
 
 use crate::basecheck;
 use crate::jobs::Ctx;
 use mason_core::*;
+use std::path::{Path, PathBuf};
 
 /// Base runs of the failing tests before they are called green at the base.
 pub const BASE_RUNS: usize = 3;
@@ -22,6 +27,75 @@ pub const BASE_RUNS: usize = 3;
 pub const MIN_TASKS: usize = 3;
 /// The span those tasks must fall in.
 pub const WINDOW_MS: u64 = 7 * 86_400_000;
+
+/// `rest` of an absolute `name` in a checkout whose root is not known here: a node's job slot
+/// (`.../work/<coordinator>/<project>/<slot>/rest`) or a GitHub runner's workspace
+/// (`.../runner/work/<repo>/<repo>/rest`).
+fn in_remote_checkout(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices("/work/").filter_map(move |(i, m)| {
+        let after = &name[i + m.len()..];
+        let mut p = after.splitn(3, '/');
+        let (a, b, tail) = (p.next()?, p.next()?, p.next()?);
+        if name[..i].ends_with("/runner") && a == b {
+            return Some(tail);
+        }
+        let (slot, rest) = tail.split_once('/')?;
+        (!slot.is_empty() && slot.bytes().all(|c| c.is_ascii_digit())).then_some(rest)
+    })
+}
+
+/// A failing name with the checkout it was seen in taken off. A name under one of `roots` (the
+/// run's checkout) becomes the path from that root. A name in a remote checkout's layout does
+/// too, if `in_tree` says the file it names is in the repository. Any other name is unchanged.
+pub fn relative_name(name: &str, roots: &[PathBuf], in_tree: &dyn Fn(&str) -> bool) -> String {
+    if !name.starts_with('/') {
+        return name.to_string();
+    }
+    for r in roots {
+        let r = r.to_string_lossy();
+        let rest = name
+            .strip_prefix(r.trim_end_matches('/'))
+            .and_then(|x| x.strip_prefix('/'));
+        if let Some(rest) = rest.filter(|x| !x.is_empty()) {
+            return rest.to_string();
+        }
+    }
+    in_remote_checkout(name)
+        .find(|rest| {
+            // `path:line` names the file `path`.
+            let file = rest.rsplit_once(':').map_or(*rest, |(f, _)| f);
+            in_tree(file)
+        })
+        .map_or_else(|| name.to_string(), String::from)
+}
+
+/// [`relative_name`] of each of `names`, each result once, in the order first seen.
+pub fn relative_names(
+    names: &[String],
+    roots: &[PathBuf],
+    in_tree: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .iter()
+        .map(|n| relative_name(n, roots, in_tree))
+        .filter(|n| seen.insert(n.clone()))
+        .collect()
+}
+
+/// [`relative_names`] for the checkout at `wt`, under the path given and the one it resolves to.
+pub fn in_checkout(wt: &Path, names: &[String]) -> Vec<String> {
+    let mut roots = vec![wt.to_path_buf()];
+    roots.extend(std::fs::canonicalize(wt).ok().filter(|p| p != wt));
+    relative_names(names, &roots, &|f| wt.join(f).is_file())
+}
+
+/// Is `test` this task's own to fix? `own` are the tests whose ledger fix is the task. The fix
+/// of a suite's `build` entry is also the fix of the compiler locations that stand for it.
+pub fn is_own(own: &[String], test: &str) -> bool {
+    own.iter()
+        .any(|o| o == test || (o == "build" && crate::baselift::is_pseudo(test)))
+}
 
 /// The tests that failed on every run of every round. A round whose failing tests are not
 /// known (`None`) leaves nothing proved.
@@ -128,7 +202,8 @@ fn round_file(c: &Ctx, run: u64) -> std::path::PathBuf {
 /// Keep what failed on every run of this run's round, for the last round to read. Keyed by
 /// run id, so a round number reused after a green run or a retry never reads an old file.
 pub fn record_round(c: &Ctx, persistent: &[String]) {
-    let _ = std::fs::write(round_file(c, c.run.0), persistent.join("\n"));
+    let names = in_checkout(&c.wt, persistent);
+    let _ = std::fs::write(round_file(c, c.run.0), names.join("\n"));
 }
 
 /// What failed in each counted run ([`Ctx::round_runs`]); a missing file is unknown.
@@ -137,9 +212,11 @@ fn rounds_so_far(c: &Ctx) -> Vec<Option<Vec<String>>> {
         .unwrap_or_else(|| vec![c.run.0])
         .into_iter()
         .map(|r| {
-            std::fs::read_to_string(round_file(c, r))
-                .ok()
-                .map(|t| t.lines().map(String::from).collect())
+            std::fs::read_to_string(round_file(c, r)).ok().map(|t| {
+                let names: Vec<String> = t.lines().map(String::from).collect();
+                // A file written before names were made relative (s1469).
+                in_checkout(&c.wt, &names)
+            })
         })
         .collect()
 }
@@ -150,7 +227,8 @@ fn rounds_so_far(c: &Ctx) -> Vec<Option<Vec<String>>> {
 /// does not make a test known red (s416). A retry of the same task counts once.
 pub fn record_persistent(c: &Ctx, scope: &str, tests: &[String]) -> Vec<String> {
     let now = crate::daemon::now_ms();
-    for t in tests {
+    let tests = in_checkout(&c.wt, tests);
+    for t in &tests {
         let _ = c.d.store.record_persistent_red(scope, t, c.task.0, now);
     }
     let known = crate::knownred::known_for(&c.d.store, scope);
@@ -187,14 +265,47 @@ fn file_fix(c: &Ctx, test: &str, base: &str, body: &str) -> Option<basecheck::Fi
     })
 }
 
+/// The fix of the suite's `build` ledger entry, which a red at the base of its compiler
+/// locations is (s1469): the entry's task while it is open, else the one filed for it now.
+/// `None` when the suite has no such entry.
+fn build_entry_fix(c: &Ctx, scope: &str, base: &str, body: &str) -> Option<Option<basecheck::Fix>> {
+    let row =
+        c.d.store
+            .ledger()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|r| r.suite == scope && r.test == "build")?;
+    if row.source == "base" {
+        let now = crate::daemon::now_ms();
+        let _ = c.d.store.ledger_seen_red(scope, "build", "base", base, now);
+    }
+    let open = row.fix_task.filter(|n| {
+        c.d.world().is_ok_and(|w| {
+            w.tasks
+                .get(&TaskId(*n))
+                .is_some_and(|t| !t.state.is_terminal())
+        })
+    });
+    if let Some(n) = open {
+        return Some(Some(basecheck::Fix::Task(n)));
+    }
+    let fix = file_fix(c, &basecheck::fix_name(scope, "build"), base, body);
+    if let Some(basecheck::Fix::Task(n)) = &fix {
+        let _ = c.d.store.ledger_set_fix(scope, "build", *n);
+    }
+    Some(fix)
+}
+
 /// A check run at the base, given the command that runs only the tests it is given.
 pub type BaseCheck<'a> = &'a dyn Fn(&dyn Fn(&[String]) -> String) -> Exhausted;
 
 /// What the last-round check found.
 #[derive(Debug, Default)]
 pub struct Exhausted {
-    /// Tests that are red at the base: in the ledger now, with a fix task. One line each.
+    /// Tests that are red at the base: in the ledger now, with a fix task. Each is here by its
+    /// repository-relative name and by every name the caller gave it.
     pub excused: Vec<String>,
+    /// One line for each of those tests.
     pub lines: Vec<String>,
     /// Why the tests that are not excused are the change's (or could not be checked).
     pub why: Option<String>,
@@ -214,7 +325,11 @@ pub fn on_last_round(
     let every = persistent_across(&rounds_so_far(c));
     let tests: Vec<String> = candidates
         .iter()
-        .filter(|t| every.contains(t))
+        .filter(|t| {
+            in_checkout(&c.wt, std::slice::from_ref(*t))
+                .iter()
+                .all(|r| every.contains(r))
+        })
         .cloned()
         .collect();
     check_at_base(c, scope, build, cmd_for, &tests, Origin::LastRound)
@@ -257,7 +372,8 @@ fn check_at_base(
     origin: Origin,
 ) -> Exhausted {
     let mut out = Exhausted::default();
-    let tests = tests.to_vec();
+    let given = tests;
+    let tests = in_checkout(&c.wt, given);
     if tests.is_empty() {
         return out;
     }
@@ -268,6 +384,8 @@ fn check_at_base(
         ));
         return out;
     };
+    // A suite's own parser reads the base run too: only it knows a build suite's failures.
+    let suite = c.def.testing.suites.iter().find(|s| s.name == scope);
     // A red found on a node is asked of that node: what its machine lacks is red at the base
     // there too, and is never reported as the change's (s1468).
     let nid = crate::node_exec::node_of_red(&c.task_dir(), c.run.0, scope);
@@ -283,6 +401,7 @@ fn check_at_base(
         format!(" on node {name}")
     });
     let mut runs: Vec<Option<Vec<String>>> = vec![];
+    let mut done = 0;
     let mut red: Vec<String> = vec![];
     let mut tail = String::new();
     for _ in 0..BASE_RUNS {
@@ -290,6 +409,7 @@ fn check_at_base(
         if left.is_empty() {
             break;
         }
+        done += 1;
         let r = {
             let _g = basecheck::BASE_RUN.take(
                 c,
@@ -299,23 +419,59 @@ fn check_at_base(
                     basecheck::short(&base)
                 ),
             );
-            basecheck::run_at_base_on(c, &base, build, &cmd_for(&left), &left, node.as_ref())
-        }
-        .and_then(|(failing, t, ran)| {
-            tail = t;
-            ran.then_some(failing)
-        });
-        if let Some(f) = &r {
-            red.extend(left.iter().filter(|t| f.contains(t)).cloned());
-        }
-        // A node that gave no result is not waited for again.
-        let gave_up = node.is_some() && r.is_none();
-        runs.push(r);
-        if gave_up {
-            break;
+            basecheck::run_at_base_on(
+                c,
+                &base,
+                build,
+                &cmd_for(&left),
+                &left,
+                suite,
+                node.as_ref(),
+            )
+        };
+        let Some((failing, t, ran)) = r else {
+            runs.push(None);
+            // A node that gave no result is not waited for again.
+            if node.is_some() {
+                break;
+            }
+            continue;
+        };
+        tail = t;
+        let hit: Vec<String> = left
+            .iter()
+            .filter(|t| failing.contains(t))
+            .cloned()
+            .collect();
+        if ran {
+            red.extend(hit);
+            runs.push(Some(failing));
+        } else {
+            // A build stops at its first errors, so not every location need appear: one that
+            // failed here is red all the same, and the others are not told.
+            let hit: Vec<String> = hit
+                .into_iter()
+                .filter(|t| crate::baselift::is_pseudo(t))
+                .collect();
+            let none = hit.is_empty();
+            if !none {
+                red.extend(hit.iter().cloned());
+                runs.push(Some(hit));
+            }
+            runs.push(None);
+            // Nor one whose run told nothing.
+            if none && node.is_some() {
+                break;
+            }
         }
     }
-    let j = judge(&tests, &runs);
+    let mut j = judge(&tests, &runs);
+    // The task filed to fix a red is not excused for it.
+    let own = basecheck::own_tests(&c.d.store, scope, c.task.0);
+    let (mine, others): (Vec<String>, Vec<String>) = std::mem::take(&mut j.red)
+        .into_iter()
+        .partition(|t| is_own(&own, t));
+    j.red = others;
     for t in &j.red {
         let (what, by) = match origin {
             Origin::LastRound => (
@@ -338,12 +494,21 @@ fn check_at_base(
              Output tail:\n```\n{tail}\n```\n\nFiled by the test step's {by}.{guard}",
             guard = basecheck::client_guard_note(&format!("{scope} {t} {tail}"))
         );
-        let fix = file_fix(c, t, &base, &body);
-        if let Some(f) = &fix {
-            crate::knownred::add(&c.d.store, scope, t, &f.text());
-        }
+        let matched = crate::baselift::is_pseudo(t)
+            .then(|| build_entry_fix(c, scope, &base, &body))
+            .flatten();
+        let (fix, ledger) = match matched {
+            Some(fix) => (fix, "the known-red ledger has the suite's `build`"),
+            None => {
+                let fix = file_fix(c, &basecheck::fix_name(scope, t), &base, &body);
+                if let Some(f) = &fix {
+                    crate::knownred::add(&c.d.store, scope, t, &f.text());
+                }
+                (fix, "added to the known-red ledger")
+            }
+        };
         out.lines.push(format!(
-            "{t}: red at the merge base {}{at} too; added to the known-red ledger, {}",
+            "{t}: red at the merge base {}{at} too; {ledger}, {}",
             basecheck::short(&base),
             fix.map_or("no fix could be filed".to_string(), |f| format!(
                 "fix: {}",
@@ -351,12 +516,27 @@ fn check_at_base(
             ))
         ));
         out.excused.push(t.clone());
+        for g in given {
+            let same = g != t && in_checkout(&c.wt, std::slice::from_ref(g)).contains(t);
+            if same && !out.excused.contains(g) {
+                out.excused.push(g.clone());
+            }
+        }
     }
-    out.why = why_not_excused(&base, &j, runs.len()).map(|w| {
+    let mut why: Vec<String> = why_not_excused(&base, &j, done).into_iter().collect();
+    if !mine.is_empty() {
+        why.push(format!(
+            "red at the base {} too, but this task is the fix for it: `{}`",
+            basecheck::short(&base),
+            mine.join("`, `")
+        ));
+    }
+    out.why = (!why.is_empty()).then(|| {
+        let why = why.join("; ");
         if at.is_empty() {
-            w
+            why
         } else {
-            format!("{w} (checked{at}, where it failed)")
+            format!("{why} (checked{at}, where it failed)")
         }
     });
     out
@@ -410,6 +590,69 @@ mod tests {
             "{why}"
         );
         assert!(why_not_excused("b", &Judged::default(), 3).is_none());
+    }
+
+    #[test]
+    fn a_base_runs_location_matches_the_tasks_after_normalisation() {
+        let head = relative_names(
+            &s(&["/w/star/1404/a/b.swift:6"]),
+            &[PathBuf::from("/w/star/1404")],
+            &|_| false,
+        );
+        let base = relative_names(
+            &s(&["/t/1404/base-r1/a/b.swift:6"]),
+            &[PathBuf::from("/t/1404/base-r1/")],
+            &|_| false,
+        );
+        let j = judge(&head, &[Some(base)]);
+        assert_eq!(j.red, s(&["a/b.swift:6"]));
+        assert!(j.green.is_empty() && j.unknown.is_empty());
+    }
+
+    #[test]
+    fn the_same_location_sixteen_times_is_printed_once() {
+        let many = vec!["/w/star/1404/a/b.swift:6".to_string(); 16];
+        let names = relative_names(&many, &[PathBuf::from("/w/star/1404")], &|_| false);
+        let why = why_not_excused("0123456789abcdef", &judge(&names, &[None]), 1).unwrap();
+        assert_eq!(why, "could not check at the base 0123456789: `a/b.swift:6`");
+    }
+
+    #[test]
+    fn only_a_name_in_a_checkout_is_rewritten_and_order_is_kept() {
+        let roots = [PathBuf::from("/w/star/14")];
+        let in_tree = |f: &str| f == "a/b.swift";
+        let names = s(&[
+            "z::test",
+            "/w/star/1404/a/b.swift:6",
+            "/n/work/mac/star/2/a/b.swift:6",
+            "/Users/runner/work/star/star/a/b.swift:6",
+            "a/b.swift:6",
+            "/n/work/mac/star/2/other.swift:1",
+            "/usr/include/a/b.swift:6",
+            "build",
+        ]);
+        assert_eq!(
+            relative_names(&names, &roots, &in_tree),
+            s(&[
+                "z::test",
+                // Another checkout whose number only starts the same.
+                "/w/star/1404/a/b.swift:6",
+                "a/b.swift:6",
+                "/n/work/mac/star/2/other.swift:1",
+                "/usr/include/a/b.swift:6",
+                "build",
+            ])
+        );
+    }
+
+    #[test]
+    fn the_fix_of_a_build_entry_owns_its_locations_and_nothing_else() {
+        let own = s(&["build"]);
+        assert!(is_own(&own, "build"));
+        assert!(is_own(&own, "a/b.swift:6"));
+        assert!(!is_own(&own, "a::test"));
+        assert!(!is_own(&[], "a/b.swift:6"));
+        assert!(is_own(&s(&["a::test"]), "a::test"));
     }
 
     #[test]

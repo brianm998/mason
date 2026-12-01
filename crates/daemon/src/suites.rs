@@ -1327,10 +1327,15 @@ fn run_hosted_once(
     {
         let (done, why, hdir) = (done.clone(), why.clone(), dir.clone());
         std::thread::spawn(move || {
-            let end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
+            let mut end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
+            let mut credited = mason_step_host::registry::paused_ms(&hdir);
             loop {
                 if done.load(Ordering::SeqCst) {
                     return;
+                }
+                // Minutes the shed held the suite stopped for heat are not charged to its limit.
+                if Instant::now() >= end {
+                    end += mason_step_host::registry::new_pause_credit(&hdir, &mut credited);
                 }
                 let stop = if Instant::now() >= end {
                     why.store(1, Ordering::SeqCst);

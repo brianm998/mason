@@ -19,6 +19,8 @@ pub enum Signal {
     Kill,
     /// Resume a stopped process (SIGCONT).
     Cont,
+    /// Stop a process until it is continued (SIGSTOP; the daemon's heat shed).
+    Stop,
 }
 
 #[cfg(unix)]
@@ -27,6 +29,7 @@ fn nix_signal(s: Signal) -> nix::sys::signal::Signal {
         Signal::Term => nix::sys::signal::Signal::SIGTERM,
         Signal::Kill => nix::sys::signal::Signal::SIGKILL,
         Signal::Cont => nix::sys::signal::Signal::SIGCONT,
+        Signal::Stop => nix::sys::signal::Signal::SIGSTOP,
     }
 }
 
@@ -107,7 +110,7 @@ pub fn spawn_group(cmd: &mut Command) -> io::Result<std::process::Child> {
 
 /// Signal every process in the group led by `pgid` (`killpg`). On Windows the
 /// group is the job [`spawn_group`] made for `pgid`; there are no signals, so
-/// `Term` and `Kill` both terminate it, and `Cont` is `Unsupported`.
+/// `Term` and `Kill` both terminate it, and `Cont` and `Stop` are `Unsupported`.
 pub fn signal_group(pgid: u32, sig: Signal) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -116,9 +119,9 @@ pub fn signal_group(pgid: u32, sig: Signal) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if sig == Signal::Cont {
+        if sig == Signal::Cont || sig == Signal::Stop {
             return Err(crate::unsupported(
-                "resuming a stopped process",
+                "stopping or resuming a process",
                 "process trees",
             ));
         }
@@ -135,9 +138,9 @@ pub fn signal_process(pid: u32, sig: Signal) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if sig == Signal::Cont {
+        if sig == Signal::Cont || sig == Signal::Stop {
             return Err(crate::unsupported(
-                "resuming a stopped process",
+                "stopping or resuming a process",
                 "process trees",
             ));
         }
