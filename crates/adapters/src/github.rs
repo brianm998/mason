@@ -367,6 +367,13 @@ fn tail_lines(text: &str, n: usize) -> String {
     all[all.len().saturating_sub(n)..].join("\n")
 }
 
+/// The run and job ids in a job's page address (`.../actions/runs/9/job/123`).
+pub fn run_and_job_of(url: &str) -> Option<(u64, u64)> {
+    let (before, _) = url.rsplit_once("/job/")?;
+    let (_, run) = before.rsplit_once("/runs/")?;
+    Some((run.parse().ok()?, job_id_of(url)?))
+}
+
 /// The job id in a check run's `details_url` (`.../runs/9/job/123`).
 fn job_id_of(url: &str) -> Option<u64> {
     let (_, id) = url.rsplit_once("/job/")?;
@@ -1689,6 +1696,13 @@ impl GitHub {
     }
 
     fn download_raw(&self, url: &str, dest: &Path, with_token: bool) -> Result<Response, ApiError> {
+        let r = self.download_request(url, with_token)?;
+        self.http
+            .download(&r, dest)
+            .map_err(|e| ApiError::new(ErrorKind::Unavailable, e.to_string()))
+    }
+
+    fn download_request(&self, url: &str, with_token: bool) -> Result<Request, ApiError> {
         let mut r = Request::get(url);
         if with_token {
             let token = self.token.read()?;
@@ -1698,8 +1712,130 @@ impl GitHub {
                 .with("X-GitHub-Api-Version", "2022-11-28")
                 .with("User-Agent", "mason");
         }
-        self.http
-            .download(&r, dest)
-            .map_err(|e| ApiError::new(ErrorKind::Unavailable, e.to_string()))
+        Ok(r)
     }
+
+    // ---- CI files for agents (task 1466) ---------------------------------------------------
+
+    /// The repository this adapter asks about, `owner/name`.
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    /// Does the repository have the run, as far as the token can see? `NotFound` if not.
+    pub fn see_run(&self, run: u64) -> Result<(), ApiError> {
+        self.json(Request::get(&self.url(&format!("/actions/runs/{run}"))))
+            .map(|_| ())
+    }
+
+    /// The artifacts of a run (the first 100).
+    pub fn run_artifacts(&self, run: u64) -> Result<Vec<RunArtifact>, ApiError> {
+        let v = self.json(Request::get(
+            &self.url(&format!("/actions/runs/{run}/artifacts?per_page=100")),
+        ))?;
+        Ok(v["artifacts"]
+            .as_array()
+            .ok_or_else(|| {
+                ApiError::new(ErrorKind::Unavailable, "a list of artifacts was expected")
+            })?
+            .iter()
+            .filter_map(|a| {
+                Some(RunArtifact {
+                    id: a["id"].as_u64()?,
+                    name: a["name"].as_str()?.to_string(),
+                    size: a["size_in_bytes"].as_u64().unwrap_or(0),
+                    expired: a["expired"].as_bool() == Some(true),
+                })
+            })
+            .collect())
+    }
+
+    /// An artifact's zip to `dest`, at most `max` bytes. `false`: it is larger.
+    pub fn artifact_capped(&self, id: u64, dest: &Path, max: u64) -> Result<bool, ApiError> {
+        self.capped(&format!("/actions/artifacts/{id}/zip"), dest, max)
+    }
+
+    /// A job's whole log to `dest`, at most `max` bytes. `false`: it is larger.
+    pub fn job_log_capped(&self, job: u64, dest: &Path, max: u64) -> Result<bool, ApiError> {
+        self.capped(&format!("/actions/jobs/{job}/logs"), dest, max)
+    }
+
+    /// A download of one of this repository's paths. The redirect GitHub answers with is
+    /// followed once, without the token. Errors name no address: a signed one is a key.
+    fn capped(&self, path: &str, dest: &Path, max: u64) -> Result<bool, ApiError> {
+        let ask = |url: &str, with_token: bool| -> Result<Option<Response>, ApiError> {
+            let r = self.download_request(url, with_token)?;
+            self.http
+                .download_capped(&r, dest, max)
+                .map_err(|_| ApiError::new(ErrorKind::Unavailable, "the download did not complete"))
+        };
+        let Some(mut resp) = ask(&self.url(path), true)? else {
+            return Ok(false);
+        };
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let to = resp
+                .header("location")
+                // Never a file or another scheme; plain HTTP only if the API itself is.
+                .filter(|to| {
+                    to.starts_with("https://")
+                        || (self.api.starts_with("http://") && to.starts_with("http://"))
+                })
+                .map(String::from)
+                .ok_or_else(|| {
+                    ApiError::new(ErrorKind::Unavailable, "a redirect with no usable location")
+                })?;
+            resp = match ask(&to, false)? {
+                Some(r) => r,
+                None => return Ok(false),
+            };
+        }
+        if resp.status == 410 {
+            let _ = std::fs::remove_file(dest);
+            return Err(ApiError::new(
+                ErrorKind::NotFound,
+                "it has expired (HTTP 410)",
+            ));
+        }
+        match classify(resp.status, &resp.headers, "") {
+            None if (200..300).contains(&resp.status) => Ok(true),
+            e => {
+                let _ = std::fs::remove_file(dest);
+                Err(e.unwrap_or_else(|| {
+                    ApiError::new(ErrorKind::Unavailable, format!("HTTP {}", resp.status))
+                }))
+            }
+        }
+    }
+
+    /// Replace every occurrence of this adapter's token in `data`: what MASON hands an agent
+    /// never carries it, whatever a log or an artifact holds.
+    pub fn scrub(&self, data: &[u8]) -> Option<Vec<u8>> {
+        let token = self.token.read().ok()?;
+        let t = token.as_bytes();
+        if t.is_empty() || !data.windows(t.len()).any(|w| w == t) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            if data[i..].starts_with(t) {
+                out.extend_from_slice(b"[redacted]");
+                i += t.len();
+            } else {
+                out.push(data[i]);
+                i += 1;
+            }
+        }
+        Some(out)
+    }
+}
+
+/// One artifact of a run, as the list of them says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunArtifact {
+    pub id: u64,
+    pub name: String,
+    /// Its size in bytes, as GitHub gives it (`0` if it does not).
+    pub size: u64,
+    pub expired: bool,
 }

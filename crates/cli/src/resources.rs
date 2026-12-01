@@ -275,22 +275,26 @@ fn run_watched(
         last = Instant::now();
         let now = mason_daemon::daemon::now_ms();
         // Only the daemon knows who waits for a turn: a tree with one of them in it is not stuck.
-        let waiting = d
-            .call("GET", "/stall/waiting", None)
-            .ok()
-            .map(|v| {
-                v["pids"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|p| p.as_u64().map(|p| p as u32))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Processes the daemon holds stopped for heat are among them, and listed as `held`:
+        // never continued here.
+        let reply = d.call("GET", "/stall/waiting", None).ok();
+        let pids_of = |k: &str| -> std::collections::HashSet<u32> {
+            reply
+                .as_ref()
+                .map(|v| {
+                    v[k].as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_u64().map(|p| p as u32))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (waiting, held) = (pids_of("pids"), pids_of("held"));
         let procs = mason_daemon::hung::read_ps();
         match tick(&mut st, &th, now, &procs, root, 0, &waiting) {
             Some(Action::Cont(pids)) => {
-                let n = pids
+                let n = mason_daemon::watch::unheld(pids, &held)
                     .iter()
                     .filter(|p| mason_daemon::watch::cont(**p))
                     .count();
