@@ -910,6 +910,10 @@ pub struct RetryAsk {
     /// The owner asked for this retry: a landing run that was red for this task is run again
     /// instead of reused (decision 0962). Off for every retry the daemon makes by itself.
     pub forget_red: bool,
+    /// The owner is asking, by name. Everything else is an automated actor, which may not
+    /// retry a task that is making progress (decision 1447). `restart` is the owner's
+    /// confirmation.
+    pub owner: bool,
 }
 
 /// Forget the cached red landing runs that include `task`, because the owner asked for it to
@@ -964,7 +968,17 @@ pub fn retry_task(
                 format!("already retried (run {latest} is {now})"),
             ));
         }
-    } else if t.state.is_step() && !ask.restart {
+    }
+    // Decided from facts, the same for every caller (decision 1447).
+    let actor = if ask.owner {
+        mason_core::restart::Actor::Owner {
+            confirmed: ask.restart,
+        }
+    } else {
+        mason_core::restart::Actor::Automated
+    };
+    crate::restartguard::check(d, &w, t, actor).map_err(|why| fail(StatusCode::CONFLICT, why))?;
+    if ask.seen.is_none() && t.state.is_step() && !ask.restart {
         return Err(fail(
             StatusCode::CONFLICT,
             format!(
@@ -1030,9 +1044,16 @@ pub fn retry_task(
 
 async fn retry(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     body: Option<Json<Value>>,
 ) -> Res {
+    // An agent inside a step is not the owner, whatever name it sends.
+    let agent = headers
+        .get("x-mason-client")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.starts_with("agent:"));
+    let owner = !agent && crate::attention::is_owner(&d, &who_of(&headers));
     let ask = RetryAsk {
         to: body
             .as_ref()
@@ -1049,6 +1070,7 @@ async fn retry(
             .and_then(|b| b["message"].as_str())
             .map(String::from),
         forget_red: true,
+        owner,
     };
     let d2 = d.clone();
     let (to, step) = d
