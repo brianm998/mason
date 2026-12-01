@@ -14,10 +14,12 @@ pub const GREEN: &str = "green";
 pub const RED: &str = "red";
 pub const CUT_OFF: &str = "cut off";
 
-/// The three ways a full test starts.
+/// The ways a full test starts.
 pub const NIGHTLY: &str = "nightly";
 pub const QUIET: &str = "quiet";
 pub const MANUAL: &str = "manual";
+/// A landing batch asked, as only a newer full test would let it narrow (s1471).
+pub const BATCH: &str = "batch";
 
 /// One row of the record, as the decision needs it. Newest first when passed in a slice.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -154,6 +156,9 @@ pub enum Gate {
     NarrowPlus(Vec<RedJob>),
     /// The whole suite, for this reason.
     Whole(String),
+    /// The whole suite, for a reason only a newer full test ends: the red one has no red jobs
+    /// on record, or the newest is too old. The batch asks the schedule for one (s1471).
+    WholeUntilNewer(String),
 }
 
 /// Is the backstop standing? `runs` is the record, newest first; the newest finished test
@@ -161,7 +166,8 @@ pub enum Gate {
 /// after `sha` (`None`: cannot tell, taken as some). A test older than `max_age_ms` with
 /// untested commits since backs nothing, and neither does no test at all. A green one narrows.
 /// A red one narrows only when its red jobs are on record and each has an open ticket, and
-/// the batch then runs those red tests too; otherwise the whole suite runs.
+/// the batch then runs those red tests too; otherwise the whole suite runs. Red jobs not on
+/// record and a test that is too old answer [`Gate::WholeUntilNewer`].
 pub fn narrow_gate(
     runs: &[Tested],
     now: u64,
@@ -180,23 +186,23 @@ pub fn narrow_gate(
             .filter(|j| j.ticket.is_none())
             .map(RedJob::key)
             .collect();
-        let why = if last.red.is_empty() {
-            Some("its red jobs are not on record".to_string())
-        } else if unticketed.is_empty() {
-            None
-        } else {
-            Some(format!("no open ticket for {}", unticketed.join(", ")))
-        };
-        if let Some(why) = why {
-            return Gate::Whole(format!(
+        let whole = |why: &str| {
+            format!(
                 "the last full test ({} at {}) was red and {why}; batches run the whole suite until a full test is green or every red has a ticket",
                 short(&last.commit),
                 when(last.finished_ms)
-            ));
+            )
+        };
+        if last.red.is_empty() {
+            return Gate::WholeUntilNewer(whole("its red jobs are not on record"));
+        }
+        if !unticketed.is_empty() {
+            let why = format!("no open ticket for {}", unticketed.join(", "));
+            return Gate::Whole(whole(&why));
         }
     }
     if now.saturating_sub(last.finished_ms) > max_age_ms && commits_since(&last.commit) != Some(0) {
-        return Gate::Whole(format!(
+        return Gate::WholeUntilNewer(format!(
             "the last {} full test ({} at {}) is older than {} h and commits have landed since; batches run the whole suite until a newer full test finishes",
             last.verdict,
             short(&last.commit),
@@ -586,7 +592,7 @@ mod tests {
         assert_eq!(gate(&[run(GREEN, 1000)], 2000, Some(5)), Gate::Narrow);
         assert!(matches!(gate(&[], 2000, None), Gate::Whole(w) if w.contains("no full test")));
         let red = gate(&[run(RED, 1000)], 2000, Some(0));
-        assert!(matches!(red, Gate::Whole(w) if w.contains("was red")));
+        assert!(matches!(red, Gate::WholeUntilNewer(w) if w.contains("was red")));
     }
 
     #[test]
@@ -594,7 +600,10 @@ mod tests {
         let runs = [run(GREEN, 3000), run(RED, 2000)];
         assert_eq!(gate(&runs, 4000, Some(1)), Gate::Narrow);
         let runs = [run(CUT_OFF, 3000), run(RED, 2000), run(GREEN, 1000)];
-        assert!(matches!(gate(&runs, 4000, Some(1)), Gate::Whole(_)));
+        assert!(matches!(
+            gate(&runs, 4000, Some(1)),
+            Gate::WholeUntilNewer(_)
+        ));
     }
 
     #[test]
@@ -602,11 +611,11 @@ mod tests {
         let now = DEFAULT_MAX_AGE_MS + 5000;
         assert!(matches!(
             gate(&[run(GREEN, 1000)], now, Some(3)),
-            Gate::Whole(w) if w.contains("older than 36 h")
+            Gate::WholeUntilNewer(w) if w.contains("older than 36 h")
         ));
         assert!(matches!(
             gate(&[run(GREEN, 1000)], now, None),
-            Gate::Whole(_)
+            Gate::WholeUntilNewer(_)
         ));
         assert_eq!(gate(&[run(GREEN, 1000)], now, Some(0)), Gate::Narrow);
     }
@@ -685,9 +694,9 @@ mod tests {
         let red = [two_reds(Some("#1200"))];
         assert!(matches!(
             gate(&red, now, Some(3)),
-            Gate::Whole(w) if w.contains("older than 36 h")
+            Gate::WholeUntilNewer(w) if w.contains("older than 36 h")
         ));
-        assert!(matches!(gate(&red, now, None), Gate::Whole(_)));
+        assert!(matches!(gate(&red, now, None), Gate::WholeUntilNewer(_)));
         assert!(matches!(gate(&red, now, Some(0)), Gate::NarrowPlus(_)));
     }
 
