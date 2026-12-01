@@ -99,6 +99,7 @@ mod repin;
 mod replay;
 mod report;
 mod restart_limit;
+mod restart_rule;
 mod resume_loss;
 mod retry_idempotent;
 mod retry_outside;
