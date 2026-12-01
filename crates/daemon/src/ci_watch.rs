@@ -924,7 +924,7 @@ pub(crate) fn save_logs(
         })
         .collect();
     let dir = d.task_dir(TaskId(task));
-    let note = crate::cifiles::save_red(&p, &dir, &jobs);
+    let note = crate::cifiles::save_red(p, &dir, &jobs);
     if !note.is_empty() {
         tracing::debug!(task, "{note}");
     }
