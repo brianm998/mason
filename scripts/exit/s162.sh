@@ -15,10 +15,7 @@ m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAILED: $*" >&2; [ ! -f "$root/doctor.out" ] || cat "$root/doctor.out" >&2; tail -20 "$root/masond.log" >&2; exit 1; }
 doctor() { m doctor >"$root/doctor.out" 2>&1 || fail "mason doctor exited non-zero"; }
 
-mkdir -p "$root/c/projects" "$root/repo/.mason" "$root/bin"
-# doctor fails a project whose agent cannot run, and a CI runner has no `claude` CLI.
-printf '#!/bin/sh\nexit 0\n' > "$root/bin/claude"
-chmod +x "$root/bin/claude"
+mkdir -p "$root/c/projects" "$root/repo/.mason"
 git init -q -b main "$root/repo"
 echo base > "$root/repo/base.txt"
 write_def() { # $1: extra line for the test step
@@ -59,7 +56,8 @@ cat > "$root/c/projects/star.toml" <<TOML
 path = "$root/repo"
 base = "main"
 test = "true"
-claude_bin = "$root/bin/claude"
+# Never run: doctor fails a project whose agent binary cannot be started (s1287).
+claude_bin = "$bin/fake-claude"
 TOML
 write_def "" one
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')

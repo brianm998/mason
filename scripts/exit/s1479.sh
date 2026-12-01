@@ -11,8 +11,8 @@ echo "== 1. the symlink test is unix-only"
 grep -B2 'fn a_symlinked_directory_is_mapped_under_both_names' crates/daemon/src/xcodecache.rs |
   head -n1 | grep -qx ' *#\[cfg(unix)\]' || fail "the symlink test in xcodecache.rs lacks #[cfg(unix)]"
 
-echo "== 2. s162 brings its own agent binary"
-grep -qx 'claude_bin = "$root/bin/claude"' scripts/exit/s162.sh || fail "s162.sh sets no claude_bin"
+echo "== 2. s162 names its agent binary"
+grep -qx 'claude_bin = "$bin/fake-claude"' scripts/exit/s162.sh || fail "s162.sh sets no claude_bin"
 
 echo "== 3. s162 passes with no claude on PATH"
 # Every command on PATH except claude, linked into one directory.
