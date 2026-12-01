@@ -19,16 +19,21 @@ object ActiveSummary {
         if (active.isEmpty()) return null
         val parts = listOf(
             active.count { it.state.isEmpty() || it.state == "working" } to "working",
-            active.count { it.state == "waiting_check" && it.place == "github" } to "waiting on GitHub checks",
-            active.count { it.state == "waiting_check" && it.place != "github" } to "waiting on checks here",
+            active.count { it.state == "waiting_check" && it.queue.isEmpty() && it.place == "github" } to "waiting on GitHub checks",
+            active.count { it.state == "waiting_check" && it.queue.isEmpty() && it.place.startsWith("node:") } to "waiting on checks on nodes",
+            active.count { it.state == "waiting_check" && it.queue.isEmpty() && it.place != "github" && !it.place.startsWith("node:") } to "waiting on checks here",
+            active.count { it.state == "waiting_check" && it.queue.isNotEmpty() } to "queued for a check",
             active.count { it.state == "waiting_slot" } to "waiting for a slot",
         )
         val text = parts.filter { it.first > 0 }.joinToString(", ") { "${it.first} ${it.second}" }
         return "${active.size} agent${if (active.size == 1) "" else "s"}: $text"
     }
 
-    /** What one agent is doing, for its row. */
-    fun state(a: ActiveModel): String = when (a.state) {
+    /** The lines of the task page for one waiting agent: the same facts as the row, one per line. */
+    fun detail(a: ActiveModel): List<String> = a.detail
+
+    /** What one agent is doing, for its row: the daemon's one line when it sent one (#1524). */
+    fun state(a: ActiveModel): String = if (a.summary.isNotEmpty()) a.summary else when (a.state) {
         "waiting_check" -> if (a.place == "github") "waiting on a GitHub check" else "waiting on a check here"
         "waiting_slot" -> "waiting for ${a.resource.ifEmpty { "a slot" }}"
         else -> "working"

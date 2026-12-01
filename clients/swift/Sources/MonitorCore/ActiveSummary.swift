@@ -14,22 +14,28 @@ public enum ActiveSummary {
         func n(_ f: (Mason_V1_ActiveModel) -> Bool) -> Int { active.filter(f).count }
         let parts: [(Int, String)] = [
             (n { $0.state.isEmpty || $0.state == "working" }, "working"),
-            (n { $0.state == "waiting_check" && $0.place == "github" }, "waiting on GitHub checks"),
-            (n { $0.state == "waiting_check" && $0.place != "github" }, "waiting on checks here"),
+            (n { $0.state == "waiting_check" && $0.queue.isEmpty && $0.place == "github" }, "waiting on GitHub checks"),
+            (n { $0.state == "waiting_check" && $0.queue.isEmpty && $0.place.hasPrefix("node:") }, "waiting on checks on nodes"),
+            (n { $0.state == "waiting_check" && $0.queue.isEmpty && $0.place != "github" && !$0.place.hasPrefix("node:") }, "waiting on checks here"),
+            (n { $0.state == "waiting_check" && !$0.queue.isEmpty }, "queued for a check"),
             (n { $0.state == "waiting_slot" }, "waiting for a slot"),
         ]
         let text = parts.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
         return "\(active.count) agent\(active.count == 1 ? "" : "s"): \(text)"
     }
 
-    /// What one agent is doing, for its row.
+    /// What one agent is doing, for its row. The daemon's one line when it sent one (#1524), else the older words.
     public static func state(_ a: Mason_V1_ActiveModel) -> String {
+        if !a.summary.isEmpty { return a.summary }
         switch a.state {
         case "waiting_check": return a.place == "github" ? "waiting on a GitHub check" : "waiting on a check here"
         case "waiting_slot": return "waiting for \(a.resource.isEmpty ? "a slot" : a.resource)"
         default: return "working"
         }
     }
+
+    /// The lines of the task page for one waiting agent: the same facts as the row, one per line.
+    public static func detail(_ a: Mason_V1_ActiveModel) -> [String] { a.detail }
 
     /// "13 of 16 runners: 7 checks, 4 test steps, 2 debts; macOS 2 of 4"; nil when nothing is
     /// out on GitHub.

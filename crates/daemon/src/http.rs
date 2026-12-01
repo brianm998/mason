@@ -188,6 +188,15 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .map(|r| crate::running::run_json(r, now))
             .collect::<Vec<_>>());
         v["run_on"] = crate::place::effective_line(d, t.id.0);
+        // What its agent waits for (#1524): the lines the home page's agent list is made from.
+        if let Some(a) = crate::views::Ctx::new(d, w).agent_wait_of(t) {
+            v["agent_wait"] = json!({
+                "state": a.state, "summary": a.summary, "detail": a.detail,
+                "queue": a.queue, "queue_place": a.queue_place,
+                "queue_holders": a.queue_holders, "waited_s": a.waited_s,
+                "quiet_s": a.quiet_s, "quiet_long": a.quiet_long,
+            });
+        }
         if t.state == State::Canceled && t.cancel_keeps_branch {
             v["revive"] = json!(format!(
                 "`mason task revive {}` puts it back in the queue with its branch and links; `retry` does not revive a canceled task",
@@ -322,6 +331,12 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                             "runs_on": a.map(|a| a.runs_on.clone()).filter(|p| !p.is_empty()),
                             "run_url": a.map(|a| a.run_url.clone()).filter(|p| !p.is_empty()),
                             "resource": a.map(|a| a.resource.clone()).filter(|p| !p.is_empty()),
+                            "summary": a.map(|a| a.summary.clone()).filter(|p| !p.is_empty()),
+                            "queue": a.map(|a| a.queue.clone()).filter(|p| !p.is_empty()),
+                            "queue_place": a.map(|a| a.queue_place),
+                            "queue_holders": a.map(|a| a.queue_holders.clone()),
+                            "quiet_long": a.map(|a| a.quiet_long),
+                            "detail": a.map(|a| a.detail.clone()),
                         })
                     })
                 }).collect::<Vec<_>>(),

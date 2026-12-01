@@ -3271,6 +3271,9 @@ fn main() {
                     a["display"].as_str().unwrap_or("?"),
                     match a["state"].as_str() {
                         Some("working") => " (working)".to_string(),
+                        Some("waiting_check" | "waiting_slot") if a["summary"].is_string() => {
+                            format!(" ({})", a["summary"].as_str().unwrap_or(""))
+                        }
                         Some("waiting_check") => format!(
                             " (waiting on a check {})",
                             match a["where"].as_str().unwrap_or("") {
@@ -3568,6 +3571,9 @@ fn main() {
                         );
                     }
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
+                    for l in t["agent_wait"]["detail"].as_array().into_iter().flatten() {
+                        println!("  waiting   {}", l.as_str().unwrap_or(""));
+                    }
                     if let Some(m) = t["model"]["display"].as_str() {
                         println!("  model     {m}");
                         if let Some(w) = t["model"]["why"].as_str().filter(|w| !w.is_empty()) {
@@ -5224,30 +5230,39 @@ mod open_session_tests {
 /// "7 agents: 2 working, 5 waiting on GitHub checks" from `mason status --json`; `None` when no
 /// agent has a state.
 fn agents_line(s: &Value) -> Option<String> {
-    let states: Vec<(&str, &str)> = s["active"]
+    // (state, place, queued): `queued` when the agent's check waits in a queue (#1524).
+    let states: Vec<(&str, &str, bool)> = s["active"]
         .as_array()?
         .iter()
-        .filter_map(|a| Some((a["state"].as_str()?, a["where"].as_str().unwrap_or(""))))
+        .filter_map(|a| {
+            Some((
+                a["state"].as_str()?,
+                a["where"].as_str().unwrap_or(""),
+                a["queue"].as_str().is_some_and(|q| !q.is_empty()),
+            ))
+        })
         .collect();
     if states.is_empty() {
         return None;
     }
-    let n = |f: &dyn Fn(&(&str, &str)) -> bool| states.iter().filter(|x| f(x)).count();
+    let n = |f: &dyn Fn(&(&str, &str, bool)) -> bool| states.iter().filter(|x| f(x)).count();
+    let check = |x: &(&str, &str, bool)| x.0 == "waiting_check";
     let mut parts = vec![];
     for (c, w) in [
         (n(&|x| x.0 == "working"), "working".to_string()),
         (
-            n(&|x| x.0 == "waiting_check" && x.1 == "github"),
+            n(&|x| check(x) && !x.2 && x.1 == "github"),
             "waiting on GitHub checks".to_string(),
         ),
         (
-            n(&|x| x.0 == "waiting_check" && x.1.starts_with("node:")),
+            n(&|x| check(x) && !x.2 && x.1.starts_with("node:")),
             "waiting on checks on nodes".to_string(),
         ),
         (
-            n(&|x| x.0 == "waiting_check" && x.1 != "github" && !x.1.starts_with("node:")),
+            n(&|x| check(x) && !x.2 && x.1 != "github" && !x.1.starts_with("node:")),
             "waiting on checks here".to_string(),
         ),
+        (n(&|x| check(x) && x.2), "queued for a check".to_string()),
         (
             n(&|x| x.0 == "waiting_slot"),
             "waiting for a slot".to_string(),
@@ -5364,6 +5379,13 @@ mod answer_tests {
             Some("7 agents: 2 working, 5 waiting on GitHub checks")
         );
         assert_eq!(super::agents_line(&serde_json::json!({"active": []})), None);
+        // A check queued for a runner is counted as queued, never as "here" (#1524).
+        let q = serde_json::json!({"state": "waiting_check", "where": "github", "queue": "a GitHub runner"});
+        let h = serde_json::json!({"state": "waiting_check", "where": "here"});
+        assert_eq!(
+            super::agents_line(&serde_json::json!({"active": [q, h]})).as_deref(),
+            Some("2 agents: 1 waiting on checks here, 1 queued for a check")
+        );
         let r = serde_json::json!({
             "pools": [{"name": "gha", "used": 13, "limit": 16}, {"name": "gha-macos", "used": 2, "limit": 4}],
             "checks": 7, "test_steps": 4, "batches": 0, "debts": 2,

@@ -2660,11 +2660,95 @@ public nonisolated struct Mason_V1_ActiveModel: @unchecked Sendable {
     set {_uniqueStorage()._resource = newValue}
   }
 
+  /// What the agent waits for (#1524). The check's number and scope, and each suite with its state.
+  public var check: UInt32 {
+    get {_storage._check}
+    set {_uniqueStorage()._check = newValue}
+  }
+
+  public var scope: String {
+    get {_storage._scope}
+    set {_uniqueStorage()._scope = newValue}
+  }
+
+  public var suites: [Mason_V1_AgentSuite] {
+    get {_storage._suites}
+    set {_uniqueStorage()._suites = newValue}
+  }
+
+  /// The queue it is in ("a GitHub runner", "a job slot on node marmot", "a local slot (compile)",
+  /// "an LLM session"), its place in it (1 is next, 0 unknown) and who holds it. Empty when it is
+  /// not queued.
+  public var queue: String {
+    get {_storage._queue}
+    set {_uniqueStorage()._queue = newValue}
+  }
+
+  public var queuePlace: UInt32 {
+    get {_storage._queuePlace}
+    set {_uniqueStorage()._queuePlace = newValue}
+  }
+
+  public var queueHolders: [String] {
+    get {_storage._queueHolders}
+    set {_uniqueStorage()._queueHolders = newValue}
+  }
+
+  /// How long it has waited, and how long since anything came from its run. `quiet_long`: longer
+  /// than the suite usually takes, a fact to look at, not a verdict.
+  public var waitedS: UInt64 {
+    get {_storage._waitedS}
+    set {_uniqueStorage()._waitedS = newValue}
+  }
+
+  public var quietS: UInt64 {
+    get {_storage._quietS}
+    set {_uniqueStorage()._quietS = newValue}
+  }
+
+  public var quietLong: Bool {
+    get {_storage._quietLong}
+    set {_uniqueStorage()._quietLong = newValue}
+  }
+
+  /// One line for the agent list, and the lines for the task page. Both monitors, `mason status`
+  /// and `mason task show` print these.
+  public var summary: String {
+    get {_storage._summary}
+    set {_uniqueStorage()._summary = newValue}
+  }
+
+  public var detail: [String] {
+    get {_storage._detail}
+    set {_uniqueStorage()._detail = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// One suite of a check an agent waits for: queued, running, passed or failed.
+public nonisolated struct Mason_V1_AgentSuite: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var name: String = String()
+
+  public var state: String = String()
+
+  public var done: UInt64 = 0
+
+  public var total: UInt64 = 0
+
+  public var place: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// One pool of runner units (`gha`, `gha-macos`): held and the limit.
@@ -9058,7 +9142,7 @@ nonisolated extension Mason_V1_AttentionItem: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_ActiveModel: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ActiveModel"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}model\0\u{1}project\0\u{1}task\0\u{1}step\0\u{1}display\0\u{3}model_use\0\u{1}state\0\u{1}place\0\u{3}runs_on\0\u{3}run_url\0\u{1}resource\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}model\0\u{1}project\0\u{1}task\0\u{1}step\0\u{1}display\0\u{3}model_use\0\u{1}state\0\u{1}place\0\u{3}runs_on\0\u{3}run_url\0\u{1}resource\0\u{1}check\0\u{1}scope\0\u{1}suites\0\u{1}queue\0\u{3}queue_place\0\u{3}queue_holders\0\u{3}waited_s\0\u{3}quiet_s\0\u{3}quiet_long\0\u{1}summary\0\u{1}detail\0")
 
   fileprivate class _StorageClass {
     var _model: String = String()
@@ -9072,6 +9156,17 @@ nonisolated extension Mason_V1_ActiveModel: SwiftProtobuf.Message, SwiftProtobuf
     var _runsOn: String = String()
     var _runURL: String = String()
     var _resource: String = String()
+    var _check: UInt32 = 0
+    var _scope: String = String()
+    var _suites: [Mason_V1_AgentSuite] = []
+    var _queue: String = String()
+    var _queuePlace: UInt32 = 0
+    var _queueHolders: [String] = []
+    var _waitedS: UInt64 = 0
+    var _quietS: UInt64 = 0
+    var _quietLong: Bool = false
+    var _summary: String = String()
+    var _detail: [String] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -9093,6 +9188,17 @@ nonisolated extension Mason_V1_ActiveModel: SwiftProtobuf.Message, SwiftProtobuf
       _runsOn = source._runsOn
       _runURL = source._runURL
       _resource = source._resource
+      _check = source._check
+      _scope = source._scope
+      _suites = source._suites
+      _queue = source._queue
+      _queuePlace = source._queuePlace
+      _queueHolders = source._queueHolders
+      _waitedS = source._waitedS
+      _quietS = source._quietS
+      _quietLong = source._quietLong
+      _summary = source._summary
+      _detail = source._detail
     }
   }
 
@@ -9122,6 +9228,17 @@ nonisolated extension Mason_V1_ActiveModel: SwiftProtobuf.Message, SwiftProtobuf
         case 9: try { try decoder.decodeSingularStringField(value: &_storage._runsOn) }()
         case 10: try { try decoder.decodeSingularStringField(value: &_storage._runURL) }()
         case 11: try { try decoder.decodeSingularStringField(value: &_storage._resource) }()
+        case 12: try { try decoder.decodeSingularUInt32Field(value: &_storage._check) }()
+        case 13: try { try decoder.decodeSingularStringField(value: &_storage._scope) }()
+        case 14: try { try decoder.decodeRepeatedMessageField(value: &_storage._suites) }()
+        case 15: try { try decoder.decodeSingularStringField(value: &_storage._queue) }()
+        case 16: try { try decoder.decodeSingularUInt32Field(value: &_storage._queuePlace) }()
+        case 17: try { try decoder.decodeRepeatedStringField(value: &_storage._queueHolders) }()
+        case 18: try { try decoder.decodeSingularUInt64Field(value: &_storage._waitedS) }()
+        case 19: try { try decoder.decodeSingularUInt64Field(value: &_storage._quietS) }()
+        case 20: try { try decoder.decodeSingularBoolField(value: &_storage._quietLong) }()
+        case 21: try { try decoder.decodeSingularStringField(value: &_storage._summary) }()
+        case 22: try { try decoder.decodeRepeatedStringField(value: &_storage._detail) }()
         default: break
         }
       }
@@ -9167,6 +9284,39 @@ nonisolated extension Mason_V1_ActiveModel: SwiftProtobuf.Message, SwiftProtobuf
       if !_storage._resource.isEmpty {
         try visitor.visitSingularStringField(value: _storage._resource, fieldNumber: 11)
       }
+      if _storage._check != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._check, fieldNumber: 12)
+      }
+      if !_storage._scope.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._scope, fieldNumber: 13)
+      }
+      if !_storage._suites.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._suites, fieldNumber: 14)
+      }
+      if !_storage._queue.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._queue, fieldNumber: 15)
+      }
+      if _storage._queuePlace != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._queuePlace, fieldNumber: 16)
+      }
+      if !_storage._queueHolders.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._queueHolders, fieldNumber: 17)
+      }
+      if _storage._waitedS != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._waitedS, fieldNumber: 18)
+      }
+      if _storage._quietS != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._quietS, fieldNumber: 19)
+      }
+      if _storage._quietLong != false {
+        try visitor.visitSingularBoolField(value: _storage._quietLong, fieldNumber: 20)
+      }
+      if !_storage._summary.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._summary, fieldNumber: 21)
+      }
+      if !_storage._detail.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._detail, fieldNumber: 22)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -9187,10 +9337,71 @@ nonisolated extension Mason_V1_ActiveModel: SwiftProtobuf.Message, SwiftProtobuf
         if _storage._runsOn != rhs_storage._runsOn {return false}
         if _storage._runURL != rhs_storage._runURL {return false}
         if _storage._resource != rhs_storage._resource {return false}
+        if _storage._check != rhs_storage._check {return false}
+        if _storage._scope != rhs_storage._scope {return false}
+        if _storage._suites != rhs_storage._suites {return false}
+        if _storage._queue != rhs_storage._queue {return false}
+        if _storage._queuePlace != rhs_storage._queuePlace {return false}
+        if _storage._queueHolders != rhs_storage._queueHolders {return false}
+        if _storage._waitedS != rhs_storage._waitedS {return false}
+        if _storage._quietS != rhs_storage._quietS {return false}
+        if _storage._quietLong != rhs_storage._quietLong {return false}
+        if _storage._summary != rhs_storage._summary {return false}
+        if _storage._detail != rhs_storage._detail {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_AgentSuite: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".AgentSuite"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}state\0\u{1}done\0\u{1}total\0\u{1}place\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.state) }()
+      case 3: try { try decoder.decodeSingularUInt64Field(value: &self.done) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self.total) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.place) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    if !self.state.isEmpty {
+      try visitor.visitSingularStringField(value: self.state, fieldNumber: 2)
+    }
+    if self.done != 0 {
+      try visitor.visitSingularUInt64Field(value: self.done, fieldNumber: 3)
+    }
+    if self.total != 0 {
+      try visitor.visitSingularUInt64Field(value: self.total, fieldNumber: 4)
+    }
+    if !self.place.isEmpty {
+      try visitor.visitSingularStringField(value: self.place, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_AgentSuite, rhs: Mason_V1_AgentSuite) -> Bool {
+    if lhs.name != rhs.name {return false}
+    if lhs.state != rhs.state {return false}
+    if lhs.done != rhs.done {return false}
+    if lhs.total != rhs.total {return false}
+    if lhs.place != rhs.place {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -1632,4 +1632,23 @@ class MonitorCoreTest {
         assertEquals("13 of 16 runners: 7 checks, 4 test steps, 2 debts; macOS 2 of 4", ActiveSummary.github(r))
         assertNull(ActiveSummary.github(null))
     }
+
+    @Test
+    fun agentQueuedForARunnerIsNeverSaidToBeHere() {
+        val q = ActiveModel(
+            task = 1, state = "waiting_check", place = "github", queue = "a GitHub runner",
+            summary = "check 2 (unit queued) queued for a GitHub runner, 3rd in line, 5 min",
+        )
+        val s = ActiveModel(
+            task = 2, state = "waiting_slot", queue = "an LLM session",
+            summary = "check 2 finished (green); waiting for an LLM session, 2nd in line, 31 min",
+        )
+        val h = ActiveModel(task = 3, state = "waiting_check", place = "here")
+        assertEquals(q.summary, ActiveSummary.state(q))
+        assertEquals(s.summary, ActiveSummary.state(s))
+        assertEquals(
+            "3 agents: 1 waiting on checks here, 1 queued for a check, 1 waiting for a slot",
+            ActiveSummary.header(listOf(q, s, h)),
+        )
+    }
 }
