@@ -942,7 +942,7 @@ echo "ok 1 - ran"
 
 /// A project whose batch tier narrows `cargo` over a two-crate workspace, with a full-test
 /// schedule behind it. `log` collects what each run of the suite was asked to run.
-fn narrowing_world(log: &std::path::Path) -> lw::World {
+fn narrowing_world(log: &std::path::Path) -> lw::W {
     narrowing_world_on(
         log,
         "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nrun_name = \"Full\"\nwhen_quiet = \"24h\"\n",
@@ -1166,7 +1166,7 @@ fn asked_rows(d: &Arc<Daemon>) -> Vec<mason_store::FullTestRow> {
     rows
 }
 
-fn batch_noted(w: &lw::World, say: &str) -> bool {
+fn batch_noted(w: &lw::W, say: &str) -> bool {
     w.d.store
         .batches(Some("scratch"), 10)
         .unwrap()
@@ -1186,14 +1186,14 @@ fn a_red_with_no_jobs_on_record_asks_for_one_full_test_of_a_tip() {
         mason_core::full_test::Gate::WholeUntilNewer(_)
     ));
     let p = w.d.project(pid).unwrap();
-    let first = request_full(&w.d, &p).unwrap();
+    let first = request_full(&w.d, p).unwrap();
     assert!(first.starts_with("requested a full test of"), "{first}");
-    let second = request_full(&w.d, &p).unwrap();
+    let second = request_full(&w.d, p).unwrap();
     assert!(!second.starts_with("requested"), "{second}");
     wait_for("the requested full test", 120, || {
         asked_rows(&w.d).iter().any(|r| r.finished_ms > 0)
     });
-    let third = request_full(&w.d, &p).unwrap();
+    let third = request_full(&w.d, p).unwrap();
     assert!(third.contains("ended green"), "{third}");
     assert_eq!(asked_rows(&w.d).len(), 1);
 }
