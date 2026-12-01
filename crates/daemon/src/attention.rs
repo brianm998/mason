@@ -591,7 +591,12 @@ const DISK_SIZES_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3
 /// canceled, waiting, or landed with the test still red). One alert per entry.
 pub const LEDGER_STALE_MS: u64 = 7 * 86_400_000;
 
-fn ledger_alerts(d: &Daemon, w: &mason_engine::World, now: u64) -> Vec<(String, String, String)> {
+/// Those entries, each with its fix task's state (`None`: no fix task, or one that is gone).
+fn stale_entries(
+    d: &Daemon,
+    w: &mason_engine::World,
+    now: u64,
+) -> Vec<(mason_store::LedgerRow, Option<State>)> {
     let mut out = vec![];
     for r in d.store.ledger().unwrap_or_default() {
         // An owner's quarantine and an automatic flake quarantine (which expires by itself) are
@@ -614,9 +619,16 @@ fn ledger_alerts(d: &Daemon, w: &mason_engine::World, now: u64) -> Vec<(String, 
                     | State::Landing
             )
         );
-        if moving {
-            continue;
+        if !moving {
+            out.push((r, state));
         }
+    }
+    out
+}
+
+fn ledger_alerts(d: &Daemon, w: &mason_engine::World, now: u64) -> Vec<(String, String, String)> {
+    let mut out = vec![];
+    for (r, state) in stale_entries(d, w, now) {
         let fix = match r.fix_task {
             Some(n) => format!(
                 "fix task #{n} is {}",
@@ -636,6 +648,88 @@ fn ledger_alerts(d: &Daemon, w: &mason_engine::World, now: u64) -> Vec<(String, 
         ));
     }
     out
+}
+
+/// The project a ledger entry belongs to (the ledger does not keep it): its old fix task's,
+/// else the one project whose repository has the commit the red was first seen at (of several,
+/// the one whose definition has the suite). `None` when that does not name exactly one.
+fn entry_project(
+    d: &Daemon,
+    w: &mason_engine::World,
+    r: &mason_store::LedgerRow,
+) -> Option<ProjectId> {
+    if let Some(t) = r.fix_task.and_then(|n| w.tasks.get(&TaskId(n))) {
+        return Some(t.project);
+    }
+    if r.first_base.is_empty() {
+        return None;
+    }
+    let commit = format!("{}^{{commit}}", r.first_base);
+    let mut has: Vec<ProjectId> = d
+        .projects()
+        .iter()
+        .filter(|(_, p)| mason_landing::git::ok(&p.path, &["cat-file", "-e", &commit]))
+        .map(|(id, _)| *id)
+        .collect();
+    if has.len() > 1 {
+        let suite = crate::baselift::base_suite(&r.suite);
+        has.retain(|id| {
+            let def = d.current_def(*id);
+            def.testing.suites.iter().any(|s| s.name == suite)
+        });
+    }
+    match has[..] {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// File the fix task of each stale entry that has none, or whose fix task is gone or canceled
+/// (s1469). Once filed the entry names it, so the next pass files nothing. The entry's alert
+/// stays while there is no task to point it at.
+fn file_missing_fixes(d: &Arc<Daemon>, now: u64) {
+    let Ok(w) = d.world() else { return };
+    for (r, state) in stale_entries(d, &w, now) {
+        if !matches!(state, None | Some(State::Canceled)) {
+            continue;
+        }
+        let Some(pid) = entry_project(d, &w, &r) else {
+            continue;
+        };
+        let Some(name) = d.projects().get(&pid).map(|p| p.id.clone()) else {
+            continue;
+        };
+        let suite = crate::baselift::base_suite(&r.suite);
+        let cmd = d
+            .current_def(pid)
+            .testing
+            .suites
+            .iter()
+            .find(|s| s.name == suite)
+            .map_or_else(
+                || format!("(the command of `{suite}`)"),
+                |s| s.command.clone(),
+            );
+        let seen = crate::basecheck::Seen {
+            project: pid,
+            project_name: &name,
+            task: 0,
+            step: &r.suite,
+            base: &r.first_base,
+            cmd: &cmd,
+            log_tail: "(none kept: filed because the known-red entry had no fix task)",
+            follows: None,
+        };
+        if let Some(n) = crate::basecheck::fix_entry(d, &r.suite, &seen, &r.test) {
+            tracing::info!(suite = %r.suite, test = %r.test, task = n, "filed the fix of a known-red entry");
+        }
+    }
+}
+
+/// The periodic pass: file what a stale known-red entry lacks, then bring the alerts up to date.
+pub fn alert_pass(d: &Arc<Daemon>) -> (Vec<String>, Vec<String>) {
+    file_missing_fixes(d, now_ms());
+    sync_alerts(d)
 }
 
 /// Free disk is below the floor, or a store write was just refused for want of it. Names the
@@ -1115,6 +1209,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             format!("Paused ({}) for {scope} by {}", p.mode, p.owner),
         ));
     }
+    out.extend(crate::shed::alerts(d));
     // A provider event is one item, whatever number of tasks wait on it.
     out.extend(crate::holds::alerts(d));
     // A debt is owed once a run has tried it and its suite was still red (s393).

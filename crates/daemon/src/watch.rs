@@ -11,6 +11,9 @@
 //!   waiting on a MASON lease (a nested `mason run`), which is waiting its
 //!   turn, not stuck.
 //!
+//! A process the heat shed (`shed.rs`) holds stopped is held on purpose: its tree counts as
+//! waiting (spared, never killed) and the process is not continued here.
+//!
 //! Silent means no new output bytes and no CPU movement anywhere in the tree
 //! since the last progress. The decision ([`tick`]) is pure; [`Watch`] reads
 //! `ps`, sends the signals and tells the daemon.
@@ -120,6 +123,11 @@ pub fn tick(
     None
 }
 
+/// The processes of a [`Action::Cont`] that the heat shed does not hold stopped.
+pub fn unheld(pids: Vec<u32>, held: &HashSet<u32>) -> Vec<u32> {
+    pids.into_iter().filter(|p| !held.contains(p)).collect()
+}
+
 /// "no output or CPU for 30 min" (seconds when under a minute).
 pub fn stalled_text(silent_ms: u64) -> String {
     let s = silent_ms / 1000;
@@ -197,10 +205,12 @@ impl Watch {
                 let procs = read_ps();
                 let bytes = std::fs::metadata(&log).map_or(0, |m| m.len());
                 let now = now_ms();
-                let waiting = d2.broker.waiting_pids();
+                let held = d2.shed.held_pids();
+                let mut waiting = d2.broker.waiting_pids();
+                waiting.extend(&held);
                 match tick(&mut st, &th, now, &procs, root, bytes, &waiting) {
                     Some(Action::Cont(pids)) => {
-                        let n = pids.iter().filter(|p| cont(**p)).count();
+                        let n = unheld(pids, &held).iter().filter(|p| cont(**p)).count();
                         if n > 0 {
                             d2.stall_conts.fetch_add(1, Ordering::SeqCst);
                             let text = format!(
@@ -348,6 +358,34 @@ mod tests {
             tick(&mut st, &TH, 1000, &procs, 10, 0, &waiting),
             Some(Action::Cont(vec![11]))
         );
+    }
+
+    #[test]
+    fn a_tree_held_for_heat_is_spared_and_its_held_processes_are_not_continued() {
+        // The shed stopped 11 and 12; 13 was stopped by something else.
+        let procs = [
+            p(10, 1, 5, false),
+            p(11, 10, 0, true),
+            p(12, 10, 0, true),
+            p(13, 10, 0, true),
+        ];
+        let held = HashSet::from([11, 12]);
+        let mut st = State::new(0);
+        let th = Thresholds {
+            cont_after_ms: 0,
+            kill_after_ms: 300,
+        };
+        tick(&mut st, &th, 0, &procs, 10, 0, &held);
+        assert_eq!(
+            tick(&mut st, &th, 1000, &procs, 10, 0, &held),
+            Some(Action::Spared)
+        );
+        let mut st = State::new(0);
+        tick(&mut st, &TH, 0, &procs, 10, 0, &held);
+        let Some(Action::Cont(pids)) = tick(&mut st, &TH, 100, &procs, 10, 0, &held) else {
+            panic!("expected a continue")
+        };
+        assert_eq!(unheld(pids, &held), vec![13]);
     }
 
     #[test]

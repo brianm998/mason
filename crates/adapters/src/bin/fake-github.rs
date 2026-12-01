@@ -34,6 +34,15 @@
 //! `POST .../actions/runs/9001/cancel` is appended to `cancel.log`. While a file `run-hold`
 //! exists in DIR the run and its job are `queued`, not completed.
 //!
+//! CI files (task 1466):
+//! - `run-N.json`: run N, answered at `GET .../actions/runs/N`.
+//! - `artifacts-N.json`: the artifacts of run N (`{"id", "name", "size_in_bytes", "expired"}`),
+//!   answered at `.../actions/runs/N/artifacts`; the zip of artifact ID is the file
+//!   `artifact-ID.zip`, answered at `.../actions/artifacts/ID/zip`.
+//! - `ci-red.json` (`{"marker": PATH, "red": N, "green": M}`): `GET .../actions/runs?head_sha=SHA`
+//!   answers one completed run of workflow `CI`: run N, failed, when SHA (in the bare repository
+//!   named in `origin-path`) holds PATH, else run M, green. Its jobs are `jobs-N.json`.
+//!
 //! A comment is appended to `comments.log`; closing an issue (`PATCH`) marks it
 //! closed in `issues.json`. Every request is appended to `requests.log`.
 
@@ -114,6 +123,17 @@ fn artifact_for(dir: &Path, n: &str) -> Option<Vec<u8>> {
         "run-artifact.zip"
     };
     std::fs::read(dir.join(file)).ok()
+}
+
+/// Does commit `sha` of the repository in `origin-path` hold `path`?
+fn commit_holds(dir: &Path, sha: &str, path: &str) -> bool {
+    std::fs::read_to_string(dir.join("origin-path")).is_ok_and(|bare| {
+        std::process::Command::new("git")
+            .args(["cat-file", "-e", &format!("{sha}:{path}")])
+            .current_dir(bare.trim())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }
 
 /// The `mason/run/**` branch of the repository in `origin-path` that points at `sha`.
@@ -238,6 +258,54 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
             }
             let _ = std::fs::write(&issues_path, issues.to_string());
             reply(&mut out, "200 OK", &[], "{}");
+        }
+        ("GET", ["repos", _, _, "actions", "runs"])
+            if target.contains("head_sha=") && dir.join("ci-red.json").exists() =>
+        {
+            let sha = target
+                .split("head_sha=")
+                .nth(1)
+                .and_then(|r| r.split('&').next())
+                .unwrap_or("");
+            let cfg = read_json(&dir.join("ci-red.json"), json!({}));
+            let red = commit_holds(dir, sha, cfg["marker"].as_str().unwrap_or_default());
+            let id = cfg[if red { "red" } else { "green" }].as_u64().unwrap_or(0);
+            let run = json!({"id": id, "name": "CI", "status": "completed",
+                "conclusion": if red { "failure" } else { "success" }, "head_sha": sha,
+                "event": "push", "html_url": format!("https://github.com/o/r/actions/runs/{id}"),
+                "created_at": "2026-11-29T10:00:00Z"});
+            reply(
+                &mut out,
+                "200 OK",
+                &[],
+                &json!({"total_count": 1, "workflow_runs": [run]}).to_string(),
+            );
+        }
+        ("GET", ["repos", _, _, "actions", "runs", n])
+            if dir.join(format!("run-{n}.json")).exists() =>
+        {
+            let run = read_json(&dir.join(format!("run-{n}.json")), json!({}));
+            reply(&mut out, "200 OK", &[], &run.to_string());
+        }
+        ("GET", ["repos", _, _, "actions", "runs", n, "artifacts"])
+            if dir.join(format!("artifacts-{n}.json")).exists() =>
+        {
+            let list = read_json(&dir.join(format!("artifacts-{n}.json")), json!([]));
+            let c = list.as_array().map_or(0, Vec::len);
+            reply(
+                &mut out,
+                "200 OK",
+                &[],
+                &json!({"total_count": c, "artifacts": list}).to_string(),
+            );
+        }
+        ("GET", ["repos", _, _, "actions", "artifacts", n, "zip"])
+            if dir.join(format!("artifact-{n}.zip")).exists() =>
+        {
+            match std::fs::read(dir.join(format!("artifact-{n}.zip"))) {
+                Ok(b) => reply_bytes(&mut out, &b),
+                Err(_) => reply(&mut out, "410 Gone", &[], "{\"message\":\"Gone\"}"),
+            }
         }
         ("GET", ["repos", _, _, "actions", "runs"])
             if target.contains("head_sha=") && dir.join("run-artifact.zip").exists() =>

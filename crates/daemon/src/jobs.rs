@@ -1737,7 +1737,9 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         crate::contentscan::Source::new(&c.d.cfg.config_dir, &c.project.id),
         Box::new(|| false),
     );
-    ContractHandle::with_validator(StepKind::Develop, checks, Some(validator))
+    let contract = ContractHandle::with_validator(StepKind::Develop, checks, Some(validator));
+    crate::cifiles::attach(&contract, &c.project, c.task_dir());
+    contract
 }
 
 /// The tool-call limit of a develop agent once the step's budget is known. A `run_check`
@@ -5341,6 +5343,14 @@ fn agent_job(c: &Ctx) {
         _ => prompt,
     };
 
+    // The CI logs and artifacts already in the task's folder (task 1466).
+    let prompt = match crate::cifiles::prompt_block(&dir) {
+        Some(b) if matches!(kind, StepKind::Develop | StepKind::Explore) => {
+            format!("{prompt}\n\n{b}")
+        }
+        _ => prompt,
+    };
+
     // The numbers MASON reserved for this task (a task claimed before numbers existed gets
     // them now), stated as facts in every explore and develop prompt. A review is told the
     // ones already stored, so it does not take those files for unrequested ones; it
@@ -5691,6 +5701,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         );
         contract.set_on_edit(Arc::new(move |input| rules.answer(input)));
     }
+    // CI logs and artifacts, fetched by MASON into the task's folder (task 1466).
+    crate::cifiles::attach(&contract, &c.project, c.task_dir());
     {
         // Kept as the call is accepted, so a round that then fails leaves its notes.
         let (dir, run, step) = (dir.clone(), c.run.0, c.step.name.clone());
@@ -7530,12 +7542,21 @@ fn run_command_on(
     {
         let (done, hdir) = (done.clone(), dir.clone());
         std::thread::spawn(move || {
-            let end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
-            while Instant::now() < end {
-                if done.load(Ordering::SeqCst) {
-                    return;
+            let mut end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
+            let mut credited = mason_step_host::registry::paused_ms(&hdir);
+            loop {
+                while Instant::now() < end {
+                    if done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                // Minutes the shed held the command stopped for heat are not charged.
+                let more = mason_step_host::registry::new_pause_credit(&hdir, &mut credited);
+                if more.is_zero() {
+                    break;
+                }
+                end += more;
             }
             mason_step_host::client::stop_or_reap(&hdir, 1000, "daemon");
         });
@@ -7891,6 +7912,10 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
     // The owner's retry notes end with the task (task 988).
     if landed || t.state == State::Canceled {
         crate::ownernotes::clear(&d.task_dir(task));
+    }
+    // The CI files fetched for it go with the task (task 1466).
+    if landed || t.state == State::Canceled {
+        crate::cifiles::remove(&d.task_dir(task));
     }
     {
         let lock = d.repo_lock(t.project);
