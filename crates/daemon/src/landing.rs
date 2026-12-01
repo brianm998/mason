@@ -6236,6 +6236,11 @@ fn covering_suites(def: &mason_definition::Definition, jobs: &[String]) -> Vec<S
 /// named what failed, they share a name.
 fn same_red(run: &crate::suites::OverRun, signatures: &[String]) -> bool {
     let failing: Vec<&String> = run.failing.values().flatten().collect();
+    // A compiler error names no test or script the run's failures could be compared with.
+    let signatures: Vec<&String> = signatures
+        .iter()
+        .filter(|s| !mason_core::ci_watch::is_error_sig(s))
+        .collect();
     !run.green
         && (signatures.is_empty()
             || failing.is_empty()
