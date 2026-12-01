@@ -659,6 +659,8 @@ when = ["development", "test_step"]
             (".mason/mason.toml", definition.as_str()),
             ("checks.sh", CHECKS),
             ("run-changed-exit-scripts.sh", FAKE_EXITS),
+            // Beside the exit scripts the cargo suite's run ends with this (#1281).
+            ("scripts/cargo-only.sh", "exit 0\n"),
         ],
         "project setup",
     );
