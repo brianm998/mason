@@ -105,7 +105,12 @@ fn an_agent_waiting_on_its_queued_command_frees_its_session_and_is_left_alone() 
     let second = file_task(&d, "Runs meanwhile");
     wait_state(&d, second, State::Landed, 120);
     // Well past both limits: no alert, no stop.
-    std::thread::sleep(Duration::from_secs(9));
+    // The agent has been quiet longer than the stop limit, and nothing was said all that time.
+    let quiet_since = std::fs::metadata(&quiet).unwrap().modified().unwrap();
+    wait_for("the agent to be quiet past the stop limit", 120, || {
+        assert!(!silent(&d, first), "{:?}", alerts_now(&d));
+        quiet_since.elapsed().unwrap_or_default() > Duration::from_secs(9)
+    });
     assert!(!silent(&d, first), "{:?}", alerts_now(&d));
     assert!(d
         .store
