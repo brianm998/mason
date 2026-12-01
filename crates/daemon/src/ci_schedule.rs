@@ -442,6 +442,126 @@ pub fn decide_full(
     )
 }
 
+// ---- a full test a batch asks for (s1471) ------------------------------------------------------
+
+/// The full test a batch last asked a schedule for.
+#[derive(Clone, Debug)]
+pub(crate) struct Asked {
+    /// The base tip it was asked for.
+    tip: String,
+    /// What the schedule last answered; empty before it has.
+    said: String,
+    /// Not answered yet, or made to wait by the runner limit: the tick asks again.
+    waits: bool,
+}
+
+/// Ask the project's full-test schedule (the first with a trigger) for a run of the base tip
+/// now, at most once per tip, and say where that stands, for the batch's note. The schedule
+/// decides as it does for its own triggers, not forced: its record of full tests, the CI host's
+/// runs, the runner share (#1280, s1218) and, for `suites`, the place below every task. `None`
+/// when the project has no such schedule or its base cannot be read. Does not wait for the run.
+pub fn request_full(d: &Arc<Daemon>, project: &ProjectCfg) -> Option<String> {
+    let specs = project.schedules();
+    let spec = specs.iter().find(|s| {
+        s.ci.as_ref()
+            .is_some_and(|c| c.at.is_some() || c.when_quiet.is_some())
+    })?;
+    let pid = d.project_id_by_name(&project.id)?;
+    let tip = Git { d, p: project, pid }.tip().ok()?;
+    let short = full::short(&tip);
+    let key = crate::schedule::row_name(&project.id, &spec.name);
+    // Held to the end, so two batches asking at once ask once.
+    let mut asked = d.intro.asked.lock().unwrap_or_else(|e| e.into_inner());
+    for s in specs.iter().filter(|s| s.ci.is_some()) {
+        let rows = d.store.full_tests(&project.id, &s.name).unwrap_or_default();
+        // A row still open that nothing runs or follows was lost: the schedule cuts it off.
+        let name = crate::schedule::row_name(&project.id, &s.name);
+        let live = crate::introspect::job_runs(d, &name)
+            || d.store
+                .schedule(&name)
+                .ok()
+                .flatten()
+                .is_some_and(|row| !row.follow.is_empty());
+        let counts = |r: &&FullTestRow| r.finished_ms > 0 || live;
+        if let Some(r) = rows.iter().filter(counts).find(|r| r.commit == tip) {
+            return Some(if r.finished_ms == 0 {
+                format!(
+                    "a full test of the base tip {short} is running (schedule `{}`, trigger {})",
+                    s.name, r.trigger
+                )
+            } else {
+                format!(
+                    "the full test of the base tip {short} ended {} (schedule `{}`); no other is requested for this tip",
+                    r.verdict, s.name
+                )
+            });
+        }
+        if let Some(r) = rows.iter().find(|r| r.finished_ms == 0 && live) {
+            return Some(format!(
+                "no new full test is requested: one of {} is running (schedule `{}`)",
+                full::short(&r.commit),
+                s.name
+            ));
+        }
+    }
+    if let Some(a) = asked.get(&key).filter(|a| a.tip == tip) {
+        let said = if a.said.is_empty() {
+            "not answered yet"
+        } else {
+            &a.said
+        };
+        return Some(format!(
+            "a full test of the base tip {short} was already requested from schedule `{}`{}: {said}",
+            spec.name,
+            if a.waits { " and waits" } else { "" }
+        ));
+    }
+    asked.insert(
+        key,
+        Asked {
+            tip: tip.clone(),
+            said: String::new(),
+            waits: true,
+        },
+    );
+    drop(asked);
+    crate::introspect::start_requested(d, &project.id, &spec.name);
+    Some(format!(
+        "requested a full test of the base tip {short} from schedule `{}`: starting now, within the schedule's runner and debt limits",
+        spec.name
+    ))
+}
+
+/// Should the tick ask this schedule again for a batch's request? Not while the runner limit
+/// that deferred it still holds, so waiting costs no call to the CI host.
+pub(crate) fn request_waits(d: &Daemon, name: &str) -> bool {
+    let deferred = match d
+        .intro
+        .asked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+    {
+        Some(a) if a.waits => a.said.starts_with(DEFERRED),
+        _ => return false,
+    };
+    if !deferred {
+        return true;
+    }
+    let (used, limit, share) = d.broker.gha_use();
+    full_start_deferred(used, limit, share, d.broker.gha_task_waiting() as u32).is_none()
+}
+
+/// The schedule `name` ran and answered `said`: a deferred run leaves the request waiting,
+/// anything else ends it.
+pub(crate) fn request_answered(d: &Daemon, name: &str, said: &str) {
+    let mut asked = d.intro.asked.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = asked.get_mut(name).filter(|a| a.waits) {
+        a.said = said.to_string();
+        a.waits = said.starts_with(DEFERRED);
+    }
+}
+
 // ---- running it ----------------------------------------------------------------------------------------------------
 
 /// Run a `ci` schedule: step the followed run if there is one, else decide and dispatch. Returns

@@ -391,8 +391,9 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
 
 /// What the `batch` tier runs now (s804): `None` when it does not narrow; `Some(Narrow)` when the
 /// scheduled full test stands behind it; `Some(NarrowPlus(jobs))` when it is red and every red
-/// job has an open ticket (s1323); `Some(Whole(why))` when it is red for anything else, too old
-/// with untested commits since, or missing, so batches run the whole suite.
+/// job has an open ticket (s1323); `Some(Whole(why))` when it is red for an unticketed job or
+/// missing, and `Some(WholeUntilNewer(why))` when its red jobs are not on record or it is too old
+/// with untested commits since (s1471): both run the whole suite.
 pub fn batch_gate(
     d: &Daemon,
     p: &crate::config::ProjectCfg,
@@ -3297,6 +3298,13 @@ impl Runner {
             mason_core::full_test::Gate::Whole(why) => {
                 if local.iter().any(|s| tier.contains(s)) {
                     notes.push(format!("the batch runs the whole suite: {why}"));
+                }
+                return None;
+            }
+            mason_core::full_test::Gate::WholeUntilNewer(why) => {
+                if local.iter().any(|s| tier.contains(s)) {
+                    notes.push(format!("the batch runs the whole suite: {why}"));
+                    notes.extend(crate::ci_schedule::request_full(&self.d, self.project()));
                 }
                 return None;
             }
