@@ -129,7 +129,7 @@ fn append_history(dir: &Path, run: u64, step: &str, reason: &str, text: &str) {
 /// round, with why that round happens (written together so the two cannot get out of step), and
 /// as one more entry of the history. Done whether the task goes back or fails, so a retry and the
 /// diagnosis see the round that used up the last chance.
-fn save_feedback(
+pub(crate) fn save_feedback(
     dir: &Path,
     run: StepRunId,
     step: &str,
@@ -374,6 +374,28 @@ impl Ctx {
         conflict_runs(&self.d.task_dir(self.task))
     }
 
+    /// The history the detectors read (Part 14): how this attempt ended, and why.
+    pub(crate) fn record_attempt(&self, outcome: Outcome, reason: &str) {
+        let _ = self
+            .d
+            .store
+            .record_attempt(&mason_core::introspect::Attempt {
+                task: self.task.0,
+                project: self.project.id.clone(),
+                step: self.step.name.clone(),
+                outcome: match outcome {
+                    Outcome::Green => "green",
+                    Outcome::Red => "red",
+                    Outcome::Fail => "fail",
+                }
+                .into(),
+                signature: mason_core::introspect::signature(reason),
+                reason: reason.to_string(),
+                retry_n: self.attempt,
+                at: now_ms(),
+            });
+    }
+
     fn conclude_round(
         &self,
         outcome: Outcome,
@@ -392,25 +414,7 @@ impl Ctx {
             .crash
             .point(&format!("before_event:{:?}", self.state));
         let rounds = self.res.max_rounds.as_ref().map(|a| a.value);
-        // The history the detectors read (Part 14): how this attempt ended, and why.
-        let _ = self
-            .d
-            .store
-            .record_attempt(&mason_core::introspect::Attempt {
-                task: self.task.0,
-                project: self.project.id.clone(),
-                step: self.step.name.clone(),
-                outcome: match outcome {
-                    Outcome::Green => "green",
-                    Outcome::Red => "red",
-                    Outcome::Fail => "fail",
-                }
-                .into(),
-                signature: mason_core::introspect::signature(&reason),
-                reason: reason.clone(),
-                retry_n: self.attempt,
-                at: now_ms(),
-            });
+        self.record_attempt(outcome, &reason);
         // Saved only for a red round: a failure with no feedback leaves the earlier files alone.
         let keep = || {
             if let Some(f) = feedback.as_deref().filter(|_| outcome == Outcome::Red) {
@@ -5208,9 +5212,11 @@ fn agent_job(c: &Ctx) {
     let round_reason = round_reason.filter(|r| r.trim() != "conflict" || conflict_only);
     let candidates = pack_candidates(c.step.prompt.as_deref(), pack_name, round_reason.as_deref());
     let mut found: Option<String> = None;
+    let mut used = None;
     for (i, name) in candidates.iter().enumerate() {
         match crate::prompts::load_pack_file(&c.project, name) {
             Ok(text) => {
+                used = Some((name.clone(), mason_adapter_api::card::hash(&text)));
                 found = Some(text);
                 break;
             }
@@ -5224,6 +5230,9 @@ fn agent_job(c: &Ctx) {
             }
             Err(_) => {}
         }
+    }
+    if kind == StepKind::Review {
+        crate::reviewcap::note_pack(&dir, used.as_ref());
     }
     let prompt = if let Some(pack) = found {
         crate::prompts::from_pack(
@@ -6444,7 +6453,7 @@ fn finish_agent(c: &Ctx, report: StepReport, dir: &Path) {
 }
 
 /// Add the reviewer's `removes` to the developer's, which landing's audit reads.
-fn add_removals(dir: &Path, extra: &serde_json::Value) {
+pub(crate) fn add_removals(dir: &Path, extra: &serde_json::Value) {
     let Some(extra) = extra.as_array().filter(|a| !a.is_empty()) else {
         return;
     };
@@ -6516,6 +6525,8 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                         .and_then(|t| serde_json::from_str(&t).ok());
                 submission = crate::criteria::apply_review(plan.as_ref(), change.as_ref(), submission);
             }
+            // Whether the reviewer asked for changes, whatever validation makes of it.
+            let asked_changes = c.state == State::Review && submission["verdict"] == "changes";
             if c.state == State::Review && submission["verdict"] == "changes" {
                 match crate::validate::run(c, plan.as_ref(), &submission) {
                     crate::validate::Outcome::Stands => {}
@@ -6541,13 +6552,22 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     submission["summary"].as_str().unwrap_or(""),
                     &submission["findings"],
                 );
-                return c.conclude(Outcome::Red, "the reviewer asked for changes".into(), Some(feedback));
+                let reason = "the reviewer asked for changes";
+                // On the last round the owner decides; the task does not fail (task 1381).
+                if crate::reviewcap::at_cap(c) {
+                    return crate::reviewcap::raise(c, dir, &submission, reason, &feedback);
+                }
+                return c.conclude(Outcome::Red, reason.into(), Some(feedback));
             }
             if c.state == State::Review {
                 // Approved, with advice: kept in the history and for a later develop round.
                 if let Some(advice) = crate::reviewfindings::advice(&submission["findings"]) {
                     crate::reviewfindings::keep_advice(dir, &advice);
                     append_history(dir, c.run.0, &c.step.name, crate::roundbudget::ADVICE, &advice);
+                }
+                // On the last round, what validation left as minor is filed as proposals.
+                if asked_changes && crate::reviewcap::at_cap(c) {
+                    crate::reviewcap::minor_only(c, dir, &submission);
                 }
             }
             // A plan's size is checked before develop starts (task 1382): it may be split, or
