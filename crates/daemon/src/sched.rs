@@ -4697,7 +4697,22 @@ pub(crate) mod tests {
             b.lease_set_task(id, TaskId(task));
             id
         };
+        // The holder takes its kernel lock, so a slow run never reaps it.
         let holder = b.lease_open("holder", &one);
+        let LeaseState::Granted {
+            classes,
+            exclusive,
+            capacity,
+            locks_dir,
+        } = b.lease_poll(holder)
+        else {
+            panic!("the holder was not granted");
+        };
+        let take = mason_resources::Take { classes, exclusive };
+        let _held = Locks::new(locks_dir)
+            .unwrap()
+            .take(holder, "holder", 0, &take, &capacity)
+            .unwrap();
         let mine = open("task 5 `cargo build`", 5);
         let later = open("task 6 `cargo build`", 6);
         let runs = b.task_runs(TaskId(5));
