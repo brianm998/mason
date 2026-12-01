@@ -682,6 +682,36 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
     }
 
     #[test]
+    fn ci_local_maps_jobs_to_suites_and_names_every_malformed_entry() {
+        let c = parse("[ci.local]\n\"static checks\" = [\"lint\", \"unit\"]\n").unwrap();
+        assert_eq!(c.ci_local["static checks"], ["lint", "unit"]);
+        assert_eq!(c.ci_local.len(), 1);
+        for (text, want) in [
+            ("ci = 3", "write the table [ci.local]"),
+            ("[ci]\nremote = {}", "only `local` is known"),
+            ("[ci]\nlocal = 3", "write job = [\"suite\"] pairs"),
+            (
+                "[ci.local]\nunit = \"unit\"",
+                "ci.local.unit: must be a non-empty list",
+            ),
+            (
+                "[ci.local]\nunit = []",
+                "ci.local.unit: must be a non-empty list",
+            ),
+            (
+                "[ci.local]\nunit = [1]",
+                "ci.local.unit: must be a non-empty list",
+            ),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(
+                e.iter().any(|m| m.contains(want)),
+                "{text:?} wanted `{want}` in {e:?}"
+            );
+        }
+    }
+
+    #[test]
     fn durations() {
         assert_eq!(parse_duration("20m"), Some(Duration::from_secs(1200)));
         assert_eq!(parse_duration("1h30m"), Some(Duration::from_secs(5400)));
