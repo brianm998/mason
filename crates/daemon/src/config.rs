@@ -1327,6 +1327,9 @@ pub struct AgentCfg {
     /// `[agent] user_skills = false`: the owner's user-level skills do not load in this
     /// project's sessions (they do by default; s1153).
     pub user_skills_off: bool,
+    /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
+    /// side and the first green one is kept (task 1392; off by default).
+    pub develop_attempts: bool,
 }
 
 /// The allowlist of a project that names no `network_hosts`: the model API and GitHub.
@@ -1454,6 +1457,12 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         )
         .filter(|m| !m.is_empty()),
     };
+    let develop_attempts = match doc.get("develop_attempts") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("{id}: `develop_attempts` is `true` or `false`"))?,
+    };
     let sandbox = match s("sandbox") {
         None => Default::default(),
         Some(v) => {
@@ -1461,6 +1470,7 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         }
     };
     Ok(AgentCfg {
+        develop_attempts,
         network_allow: parse_network(id, doc, provider, sandbox)?,
         user_skills_off: parse_user_skills_off(id, doc)?,
         provider,
@@ -2668,6 +2678,17 @@ mod tests {
         assert!(off("[agent]\nuser_skils = false").is_err());
         assert!(off("agent = 1").is_err());
         assert!(!AgentCfg::default().user_skills_off);
+    }
+
+    #[test]
+    fn develop_attempts_is_off_unless_set_true() {
+        let m = |t: &str| {
+            parse_agent("p", &t.parse::<DocumentMut>().unwrap()).map(|a| a.develop_attempts)
+        };
+        assert_eq!(m(""), Ok(false));
+        assert_eq!(m("develop_attempts = false"), Ok(false));
+        assert_eq!(m("develop_attempts = true"), Ok(true));
+        assert!(m("develop_attempts = 2").is_err());
     }
 
     #[test]
