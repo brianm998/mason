@@ -1,0 +1,15 @@
+.mason/run.json
+crates/daemon/src/attention.rs
+crates/daemon/src/basecheck.rs
+crates/daemon/src/defs.rs
+crates/daemon/src/exhausted.rs
+crates/daemon/src/prompts.rs
+crates/daemon/tests/it/testing.rs
+docs/decisions/1459-base-red-builds-match-across-checkouts.md
+docs/decisions/1462-node-missing-tool-is-the-nodes-fault.md
+docs/stages/s1469.md
+docs/stages/s1472.md
+docs/stages/s1481.md
+scripts/exit/s1469.sh
+scripts/exit/s1472.sh
+scripts/exit/s1481.sh
