@@ -1004,6 +1004,18 @@ const STEPS: &[&str] = &[
          revert  TEXT NOT NULL,
          detail  TEXT NOT NULL
      );",
+    // The wall time of each post-landing re-run of a suite's known-red tests (task 1380,
+    // decision 1398), with the test-wait floor it ran under: what `mason report` shows.
+    // Additive.
+    "CREATE TABLE ledger_runs (
+         id       INTEGER PRIMARY KEY AUTOINCREMENT,
+         project  TEXT NOT NULL,
+         task     INTEGER NOT NULL,
+         suite    TEXT NOT NULL,
+         ms       INTEGER NOT NULL,
+         floor_s  INTEGER NOT NULL,
+         at_ms    INTEGER NOT NULL
+     );",
     // (s1418) the crash-service issues that got a task: which task, and the regression it was
     // for (empty: filed while new), so an issue gets one task and each later regression one
     // more. Additive.

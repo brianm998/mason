@@ -199,6 +199,9 @@ pub struct ClaudeAdapter {
     pub host: Option<crate::hosted::HostLaunch>,
     /// Run the CLI under an OS sandbox (off by default).
     pub sandbox: Option<crate::sandbox::SandboxPolicy>,
+    /// The allowlist proxy the sandbox points at (s1413), kept running as long as
+    /// the adapter is.
+    pub egress: Option<std::sync::Arc<crate::egress::Proxy>>,
     /// The skills a session may use (s1153): the project's, and whether the owner's.
     pub skills: Skills,
 }
@@ -219,6 +222,7 @@ impl ClaudeAdapter {
             env_file: None,
             host: None,
             sandbox: None,
+            egress: None,
             skills: Skills::default(),
         }
     }

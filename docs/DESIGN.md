@@ -419,6 +419,7 @@ Five concepts that adapt to a backend API, desktop GUI, mobile client or anythin
 - **Negative control:** run new tests against the old code and require them to fail.
 - **Assertion-weakening scan:** a change that removes or loosens assertions must explain itself.
 - **Acceptance table:** each criterion in the plan needs evidence.
+- **Repeat new tests:** after a green run, run the tests the change added several more times; one that fails once is flaky (report or enforce).
 - **Quarantine:** always with an owner and expiry.
 
 ### Evidence and skipping
