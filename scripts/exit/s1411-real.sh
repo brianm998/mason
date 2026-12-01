@@ -15,3 +15,4 @@ for t in \
   cargo test -q -p mason-daemon --test it "ci_watch::$t" -- --exact
 done
 echo "OK s1411-real"
+echo "RESULT s1411-real: the base-red revert tests passed $(date +%F)"
