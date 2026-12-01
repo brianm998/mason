@@ -426,6 +426,31 @@ pub struct TaskLease {
     pub ms: u64,
 }
 
+/// A `mason run` request of a task that is queued or running ([`Broker::task_runs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskRun {
+    /// The command, as the request's label names it.
+    pub command: String,
+    /// The first resource it asks for.
+    pub resource: String,
+    /// Granted (running); otherwise it waits in line.
+    pub held: bool,
+    /// Its place in line among the requests for any resource it asks for, from 1; 0 once held.
+    pub position: usize,
+    /// How long it has waited (until now, or until it was granted).
+    pub waited_ms: u64,
+    /// How long it has held what it was granted; 0 while it waits.
+    pub held_ms: u64,
+}
+
+/// A waiting request MASON closed with its lost session: its place, for the same command asked
+/// again by the same task.
+struct KeptPlace {
+    label: String,
+    needs: mason_scheduler::Needs,
+    rank: Rank,
+}
+
 enum Meta {
     Task,
     External {
@@ -490,6 +515,8 @@ struct State {
     /// An agent step's deadline, by task, while it runs: a `mason run` of that task's
     /// waits in the queue are added to it when granted (s363).
     wait_credit: HashMap<TaskId, mason_adapter_api::DeadlineExtra>,
+    /// Places in line kept for a restarted agent step, by task, until the step ends.
+    kept_places: HashMap<TaskId, Vec<KeptPlace>>,
     /// Resources whose limit was set by the owner (config or live) and so are
     /// not changed by a definition that happens to declare the same name.
     fixed: HashSet<String>,
@@ -1131,6 +1158,7 @@ impl Broker {
                 deadlocks_logged: BTreeSet::new(),
                 origins: HashMap::new(),
                 wait_credit: HashMap::new(),
+                kept_places: HashMap::new(),
                 idle: HashMap::new(),
                 compile_idle_kill_s: cfg.compile_idle_kill_s,
                 notes: vec![],
@@ -3322,14 +3350,163 @@ impl Broker {
 
     /// The agent step of `task` ended: its `mason run` waits no longer count for it.
     pub fn stop_crediting_waits(&self, task: TaskId) {
-        lock(&self.st).wait_credit.remove(&task);
+        let mut st = lock(&self.st);
+        st.wait_credit.remove(&task);
+        st.kept_places.remove(&task);
     }
 
     pub fn lease_set_task(&self, id: u64, task: TaskId) {
         let mut st = lock(&self.st);
         if st.meta.contains_key(&id) {
             st.lease_tasks.insert(id, task);
+            if Self::take_kept_place(&mut st, id, task) {
+                st = self.pass(st);
+                drop(st);
+                self.cv.notify_all();
+            }
         }
+    }
+
+    /// Give waiting request `id` the place a lost session of its task left for the same command
+    /// and resources, once. Its priority is the new request's.
+    fn take_kept_place(st: &mut State, id: u64, task: TaskId) -> bool {
+        let snap = st.ledger.snapshot();
+        let Some(r) = snap.waiting.iter().find(|r| r.id == id) else {
+            return false;
+        };
+        let Some(kept) = st.kept_places.get_mut(&task) else {
+            return false;
+        };
+        let Some(i) = kept
+            .iter()
+            .position(|k| k.label == r.label && k.needs == r.needs)
+        else {
+            return false;
+        };
+        let k = kept.remove(i);
+        st.ledger
+            .rerank(id, k.rank.with_priority(r.rank.priority()));
+        true
+    }
+
+    /// The task a `mason run` lease was opened for.
+    pub fn lease_task(&self, id: u64) -> Option<TaskId> {
+        lock(&self.st).lease_tasks.get(&id).copied()
+    }
+
+    /// The `mason run` requests of `task` that are queued or running, oldest first. A request
+    /// whose client has gone is reaped first, as at any pass.
+    pub fn task_runs(&self, task: TaskId) -> Vec<TaskRun> {
+        let mut st = lock(&self.st);
+        if !st.lease_tasks.values().any(|t| *t == task) {
+            return vec![];
+        }
+        st = self.pass(st);
+        let out = Self::runs_of(&st, task);
+        drop(st);
+        self.cv.notify_all();
+        out
+    }
+
+    fn runs_of(st: &State, task: TaskId) -> Vec<TaskRun> {
+        let snap = st.ledger.snapshot();
+        let mut ids: Vec<u64> = st
+            .lease_tasks
+            .iter()
+            .filter(|(_, t)| **t == task)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        let own = format!("task {} ", task.0);
+        ids.into_iter()
+            .filter_map(|id| {
+                let Some(Meta::External {
+                    pipeline: None,
+                    opened,
+                    granted_at,
+                    ..
+                }) = st.meta.get(&id)
+                else {
+                    return None;
+                };
+                let waiting = snap.waiting.iter().position(|r| r.id == id);
+                let (label, needs) = match waiting {
+                    Some(i) => (&snap.waiting[i].label, &snap.waiting[i].needs),
+                    None => {
+                        let h = snap.holders.iter().find(|h| h.id == id)?;
+                        (&h.label, &h.needs)
+                    }
+                };
+                let resource = needs
+                    .amounts
+                    .keys()
+                    .next()
+                    .map_or_else(|| EXCLUSIVE.to_string(), Clone::clone);
+                // In rank order: every request before it that wants one of the same.
+                let position = waiting.map_or(0, |i| {
+                    1 + snap.waiting[..i]
+                        .iter()
+                        .filter(|r| {
+                            r.needs
+                                .amounts
+                                .keys()
+                                .any(|k| needs.amounts.contains_key(k))
+                        })
+                        .count()
+                });
+                let granted = granted_at.filter(|_| waiting.is_none());
+                Some(TaskRun {
+                    command: label.strip_prefix(&own).unwrap_or(label).to_string(),
+                    resource,
+                    held: waiting.is_none(),
+                    position,
+                    waited_ms: granted
+                        .map_or_else(|| opened.elapsed(), |g| g.duration_since(*opened))
+                        .as_millis() as u64,
+                    held_ms: granted.map_or(0, |g| g.elapsed().as_millis() as u64),
+                })
+            })
+            .collect()
+    }
+
+    /// `task`'s agent session was lost and is started again in the same step: close its waiting
+    /// `mason run` requests (their clients are gone with it) and keep their places in line for
+    /// the same commands asked again before the step ends. Returns what was waiting.
+    pub fn keep_places(&self, task: TaskId) -> Vec<TaskRun> {
+        let mut st = lock(&self.st);
+        let waiting: Vec<TaskRun> = Self::runs_of(&st, task)
+            .into_iter()
+            .filter(|r| !r.held)
+            .collect();
+        let snap = st.ledger.snapshot();
+        let mut closed = false;
+        for r in &snap.waiting {
+            let mine = st.lease_tasks.get(&r.id) == Some(&task)
+                && matches!(
+                    st.meta.get(&r.id),
+                    Some(Meta::External { pipeline: None, .. })
+                );
+            if !mine {
+                continue;
+            }
+            st.ledger.release(r.id);
+            st.meta.remove(&r.id);
+            st.lease_tasks.remove(&r.id);
+            st.kept_places.entry(task).or_default().push(KeptPlace {
+                label: r.label.clone(),
+                needs: r.needs.clone(),
+                rank: r.rank,
+            });
+            closed = true;
+        }
+        if closed {
+            st = self.pass(st);
+        }
+        drop(st);
+        if closed {
+            self.cv.notify_all();
+        }
+        waiting
     }
 
     /// Give a task's waiting requests (its step's and those of its `mason run`
@@ -4496,6 +4673,58 @@ pub(crate) mod tests {
         if let Some(Meta::External { last_poll, .. }) = lock(&b.st).meta.get_mut(&id) {
             *last_poll = Instant::now().checked_sub(by).expect("uptime");
         }
+    }
+
+    #[test]
+    fn a_restarted_session_keeps_the_place_of_the_command_it_had_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ResourceCfg {
+            machine: BTreeMap::from([("compile".to_string(), 1)]),
+            ..Default::default()
+        };
+        let b = Broker::new(
+            dir.path().join("locks"),
+            dir.path().join("limits.kv"),
+            &cfg,
+            2,
+            crate::cpu::FakeCpu::new(0),
+            &[],
+        )
+        .unwrap();
+        let one = BTreeMap::from([("compile".to_string(), 1)]);
+        let open = |label: &str, task: u64| {
+            let id = b.lease_open(label, &one);
+            b.lease_set_task(id, TaskId(task));
+            id
+        };
+        let holder = b.lease_open("holder", &one);
+        let mine = open("task 5 `cargo build`", 5);
+        let later = open("task 6 `cargo build`", 6);
+        let runs = b.task_runs(TaskId(5));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].command.as_str(), runs[0].held, runs[0].position),
+            ("`cargo build`", false, 1)
+        );
+        assert_eq!(b.task_runs(TaskId(6))[0].position, 2);
+        assert_eq!(b.keep_places(TaskId(5)).len(), 1);
+        assert!(matches!(b.lease_poll(mine), LeaseState::Gone));
+        // Another command of the task gets no kept place; the same one does, once.
+        let other = open("task 5 `cargo test`", 5);
+        assert_eq!(b.task_runs(TaskId(5))[0].position, 2);
+        b.lease_close(other);
+        open("task 5 `cargo build`", 5);
+        assert_eq!(b.task_runs(TaskId(5))[0].position, 1);
+        assert_eq!(b.task_runs(TaskId(6))[0].position, 2);
+        open("task 5 `cargo build`", 5);
+        assert_eq!(b.task_runs(TaskId(5))[1].position, 3);
+        // The step's end forgets what was kept.
+        b.keep_places(TaskId(6));
+        assert!(matches!(b.lease_poll(later), LeaseState::Gone));
+        b.stop_crediting_waits(TaskId(6));
+        open("task 6 `cargo build`", 6);
+        assert_eq!(b.task_runs(TaskId(6))[0].position, 3);
+        b.lease_close(holder);
     }
 
     #[test]

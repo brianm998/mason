@@ -75,6 +75,9 @@ pub struct DaemonConfig {
     pub launch_frozen_alert: bool,
     /// A project's fetches must have been failing this long before `fetch:<project>` is raised.
     pub fetch_alert_after: Duration,
+    /// An agent quiet this long while a `mason run` of its task is queued or running gives its
+    /// LLM session slot back (decision 1485).
+    pub agent_run_park_after: Duration,
     /// A speech command running longer than this for one sentence is killed.
     pub speech_timeout: Duration,
     /// How often alerts are brought up to date and notifications sent.
@@ -1098,6 +1101,7 @@ impl DaemonConfig {
             stuck_after: Duration::from_secs(300),
             launch_frozen_alert: true,
             fetch_alert_after: Duration::from_secs(15 * 60),
+            agent_run_park_after: Duration::from_secs(60),
             speech_timeout: Duration::from_secs(30),
             attention_interval: Duration::from_secs(5),
             env_retry: Duration::from_secs(30),

@@ -247,6 +247,10 @@ impl Ctx {
 
     /// Hand the step's resources back and let a waiting task have them.
     pub(crate) fn release_lease(&self) {
+        // A request of the agent's for its slot back is withdrawn with the rest.
+        if self.d.take_over_own_wait(self.task) {
+            self.d.set_parked(self.task, false);
+        }
         let l = self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.d.live.leave_suites(self.task.0);
         if l.is_some() {
@@ -1097,6 +1101,10 @@ fn wait_open(c: &Ctx) -> Result<(), ()> {
 /// The agent step's session slot, once its account is open. A hold that
 /// begins while the step queues for the slot sends it back to waiting.
 fn get_lease(c: &Ctx) -> Result<(), ()> {
+    // Given back for a command of the agent's own: the step takes the slot itself now.
+    if c.d.take_over_own_wait(c.task) {
+        c.d.set_parked(c.task, false);
+    }
     loop {
         wait_open(c)?;
         let have = c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -4332,8 +4340,10 @@ impl CheckSlots {
             Want::PoolOrNode(u, h) => (true, Some(u), None, Some(h)),
             Want::Node(u) => (true, None, Some(u), None),
         };
+        // A slot given back for a command of the agent's own stays given back: the check's now.
+        let away = self.d.take_over_own_wait(self.task);
         let held = self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if held.is_some() {
+        if held.is_some() || away {
             // Parked on a check: the session is free for others while it waits (#765).
             self.d.set_parked(self.task, true);
             drop(held);
@@ -4439,6 +4449,7 @@ impl CheckSlots {
 
     /// Queue for the agent's slot again, before the agent is told the result.
     fn take_agent_slot_back(&self) {
+        self.d.take_over_own_wait(self.task);
         // No longer parked: from here the task counts as waiting for its session, which
         // keeps a new admission from taking it.
         self.d.set_parked(self.task, false);
@@ -5376,6 +5387,12 @@ fn agent_job(c: &Ctx) {
         && std::env::var("MASON_REMOTE_SHIM").as_deref() != Ok("off")
         && matches!(kind, StepKind::Develop | StepKind::Review)
         && crate::place::task_checks_on_github(&c.d, &c.project.id, c.task.0);
+    // How to wait for a command of its own (decision 1485).
+    let prompt = if kind == StepKind::Develop && !review_task {
+        format!("{prompt}\n\n{}", crate::ownwait::PROMPT_LINE)
+    } else {
+        prompt
+    };
     let prompt = if remote_shims && kind == StepKind::Develop {
         format!("{prompt}\n\n{}", crate::agentshim::PROMPT_LINE)
     } else {
@@ -5398,6 +5415,8 @@ fn agent_job(c: &Ctx) {
     struct StopCrediting<'a>(&'a Ctx);
     impl Drop for StopCrediting<'_> {
         fn drop(&mut self) {
+            // Before the commands are closed: their end must not ask for a slot.
+            self.0.d.end_own_wait(self.0.task);
             self.0.d.broker.stop_crediting_waits(self.0.task);
             end_run_leases(&self.0.d, self.0.task);
             // A check that ended without handing the session back leaves no parked mark (#765).
@@ -5406,6 +5425,8 @@ fn agent_job(c: &Ctx) {
         }
     }
     let _credit = StopCrediting(c);
+    let own = own_wait_of(c, deadline_extra.clone());
+    c.d.set_own_wait(c.task, own.clone());
     let checks = Box::new(TestChecks {
         cmd: tests_cmd,
         wt: c.wt.clone(),
@@ -5702,6 +5723,7 @@ fn agent_job(c: &Ctx) {
     spec.idle = Some(mason_adapter_api::IdlePolicy {
         alert_after: c.project.agent_idle_alert,
         stop_after: c.project.agent_idle_stop,
+        waiting: Some(idle_wait(c.d.clone(), own.clone())),
         report: {
             let (d, run, task, step) = (c.d.clone(), c.run.0, c.task.0, c.step.name.clone());
             Arc::new(move |ms| {
@@ -5864,7 +5886,7 @@ fn agent_job(c: &Ctx) {
                 .ok()
                 .and_then(|w| w.step_runs.get(&c.run).map(|r| r.started_at.0));
         let (elapsed, restarted) = launch_elapsed(launched, now_ms(), c.d.started_ms, started);
-        let note = crate::deadline::timeout_note(
+        let mut note = crate::deadline::timeout_note(
             budget,
             elapsed,
             restarted,
@@ -5872,6 +5894,9 @@ fn agent_job(c: &Ctx) {
             seen.silent_for(),
             commits,
         );
+        if let Some(r) = own.last() {
+            note = format!("{note}; {}", crate::ownwait::stop_note(&r));
+        }
         tracing::warn!(task = c.task.0, run = c.run.0, "{note}");
         if kind == StepKind::Develop {
             crate::critic::measure(c, "timeout");
@@ -5895,6 +5920,38 @@ fn launch_elapsed(
             daemon_started_ms > l,
         ),
         _ => (started.elapsed(), false),
+    }
+}
+
+/// The session slot of an agent step that may give it back for a command of its own: taken
+/// back through the queue at the step's own rank, the wait added to its deadline.
+fn own_wait_of(c: &Ctx, extra: mason_adapter_api::DeadlineExtra) -> Arc<crate::ownwait::OwnWait> {
+    let slots = CheckSlots::new(c);
+    let lease = c.lease.clone();
+    crate::ownwait::OwnWait::new(
+        c.task,
+        lease,
+        c.d.cfg.agent_run_park_after,
+        Box::new(move |wanted| {
+            let needs = crate::sched::needs_of(&slots.agent_uses, Some(&slots.account));
+            let leave = || !wanted();
+            credit_wait(&extra, CHECK_CREDIT_EVERY, || {
+                slots
+                    .acquire(needs, &slots.step, false, None, Some(&leave), false)
+                    .ok()
+            })
+        }),
+    )
+}
+
+/// What the idle watcher asks of an agent step's own commands.
+fn idle_wait(d: Arc<Daemon>, own: Arc<crate::ownwait::OwnWait>) -> mason_adapter_api::IdleWait {
+    let park = d.cfg.agent_run_park_after;
+    let last = own.clone();
+    mason_adapter_api::IdleWait {
+        every: (park / 4).clamp(Duration::from_millis(20), Duration::from_secs(1)),
+        look: Arc::new(move |l| own.tick(&d, l.output, l.busy, l.quiet)),
+        note: Arc::new(move || last.last().map(|r| crate::ownwait::stop_note(&r))),
     }
 }
 
@@ -6091,6 +6148,8 @@ fn settle_all(
     // not counted toward the restart budget again (s399).
     let mut forgiven = 0usize;
     let mut lost_at = now_ms();
+    // What a lost session's commands were waiting on, for the note that continues it.
+    let mut queued_note: Option<String> = None;
     loop {
         // The CLI never ran (s1287): not an attempt, not a failure, nothing to retry. The
         // project is held, and the step waits for it (`run_inner`).
@@ -6136,6 +6195,14 @@ fn settle_all(
                 }
                 // Only what is verifiably the recorded process: the CLI the dead
                 // host left running must not work beside its replacement.
+                // Its queued commands go with it; the same commands keep their places in line.
+                queued_note = c.d.broker.keep_places(c.task).first().map(|r| {
+                    format!(
+                        "When the session stopped, {}. Run the same command again: it keeps \
+                             its place in line.",
+                        crate::ownwait::stop_note(r)
+                    )
+                });
                 tracing::warn!(host = %newest, "reaping a lost host before its replacement");
                 mason_step_host::registry::reap_dir_by(
                     &root.join(&newest),
@@ -6205,6 +6272,10 @@ fn settle_all(
             }
             _ => return Some(report),
         };
+        // A session that ended while its slot was given back for a command takes one first.
+        if c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_none() && get_lease(c).is_err() {
+            return None;
+        }
         if fresh {
             // What the lost session used is kept; the new one starts its own totals.
             record_usage(c, spec, &report);
@@ -6222,6 +6293,10 @@ fn settle_all(
                 hl::silent_note()
             } else {
                 hl::interrupted_note(lost_at)
+            };
+            let note = match queued_note.take() {
+                Some(q) => format!("{note} {q}"),
+                None => note,
             };
             report = runner.resume(report, note, spec.clone(), contract);
             resumed = true;

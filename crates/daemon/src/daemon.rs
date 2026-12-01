@@ -66,8 +66,11 @@ pub struct Daemon {
     pub(crate) file_held: Mutex<HashMap<TaskId, Instant>>,
     /// The projects whose agent CLI cannot be started (see `agentbin`).
     pub(crate) agent_holds: crate::agentbin::Holds,
-    /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
+    /// Tasks whose agent gave its session back to wait on a `run_check` (#765) or on a
+    /// `mason run` command of its own (decision 1485).
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
+    /// Running agent steps that may give their session back for a command of their own.
+    pub(crate) own_waits: Mutex<HashMap<TaskId, Arc<crate::ownwait::OwnWait>>>,
     /// The checks and test-step suites running now, which a takeover waits for (#1329).
     pub live: crate::livework::Live,
     fetch_locks: Mutex<HashMap<PathBuf, Arc<Mutex<Option<std::time::Instant>>>>>,
@@ -329,6 +332,7 @@ impl Daemon {
             file_held: Mutex::default(),
             agent_holds: Default::default(),
             parked: Mutex::default(),
+            own_waits: Mutex::default(),
             live: Default::default(),
             repo_locks: Mutex::default(),
             fetch_locks: Mutex::default(),
