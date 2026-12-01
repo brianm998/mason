@@ -12,5 +12,5 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 cargo test -q -p mason-daemon --test it net_outage:: 2>&1 | tee "$log"
 # A filter that matched nothing would pass.
-grep -q 'test result: ok\. 6 passed' "$log"
+grep -q 'test result: ok\. 8 passed' "$log"
 echo "OK s1144"
