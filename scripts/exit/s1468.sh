@@ -157,6 +157,13 @@ until { mn node doctor 2>/dev/null || true; } | grep 'missing need env:MASON_S14
 done
 
 echo "== 2. kotlin-build runs on this Mac, unit on the node"
+# In favor-remote a suite runs here while no node is known to take it: wait until the
+# coordinator has polled the node since it was switched on.
+end=$((SECONDS + 120))
+until m node list --json 2>/dev/null | jf "any(n.get('usable') and (n.get('needs') or {}).get('env:MASON_S1468_SDK') is False for n in j['nodes'])" | grep True >/dev/null; do
+  [ $SECONDS -lt $end ] || fail "the coordinator never saw the node accepting"
+  sleep 0.2
+done
 m task add "Needs the SDK" --project scratch --body "x" >/dev/null
 landed 0
 grep -q '^kotlin here$' "$root/ran" || fail "kotlin-build did not run here"
