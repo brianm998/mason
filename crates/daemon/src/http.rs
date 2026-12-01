@@ -4305,10 +4305,14 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
     })))
 }
 
-/// The processes of lease requests still waiting, for a `mason run` watching its own tree.
+/// The processes of lease requests still waiting, for a `mason run` watching its own tree, and
+/// (`held`, also among `pids`) the processes the heat shed holds stopped: the watcher spares
+/// those and does not continue them.
 async fn stall_waiting(Shared(d): Shared<Arc<Daemon>>) -> Res {
-    let pids: Vec<u32> = d.broker.waiting_pids().into_iter().collect();
-    Ok(Json(json!({"pids": pids})))
+    let held: Vec<u32> = d.shed.held_pids().into_iter().collect();
+    let mut pids: Vec<u32> = d.broker.waiting_pids().into_iter().collect();
+    pids.extend(&held);
+    Ok(Json(json!({"pids": pids, "held": held})))
 }
 
 /// A `mason run` child's watcher says what it did, so `mason health` counts it.
