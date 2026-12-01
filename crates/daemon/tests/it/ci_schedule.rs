@@ -943,6 +943,14 @@ echo "ok 1 - ran"
 /// A project whose batch tier narrows `cargo` over a two-crate workspace, with a full-test
 /// schedule behind it. `log` collects what each run of the suite was asked to run.
 fn narrowing_world(log: &std::path::Path) -> lw::W {
+    narrowing_world_on(
+        log,
+        "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nrun_name = \"Full\"\nwhen_quiet = \"24h\"\n",
+    )
+}
+
+/// As [`narrowing_world`] with this schedule.
+fn narrowing_world_on(log: &std::path::Path, text: &str) -> lw::W {
     let def = format!(
         r#"schema = 1
 start = "develop"
@@ -972,10 +980,7 @@ level = "unit"
     );
     let landing =
         "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\nnarrow = true\n";
-    let schedule = |_: &Scratch| {
-        "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nrun_name = \"Full\"\nwhen_quiet = \"24h\"\n"
-            .to_string()
-    };
+    let schedule = |_: &Scratch| text.to_string();
     let manifest =
         |n: &str| format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     let (a, b) = (manifest("a"), manifest("b"));
@@ -1125,4 +1130,103 @@ fn a_red_job_is_ticketed_by_an_open_task_the_ci_watch_or_a_quarantine_and_else_r
     whole("no open ticket for CI/test/linux");
     file_task(&w.d, "tests::broke fails on main");
     assert!(matches!(gate(&w.d, pid), Gate::NarrowPlus(_)));
+}
+
+// ---- a batch asks for the full test that would let it narrow (s1471) ------------------------
+
+const SUITES_SCHEDULE: &str =
+    "[schedule.nightly]\nkind = \"suites\"\nsuites = [\"cargo\"]\nwhen_quiet = \"24h\"\n";
+
+/// A finished red full test of an older commit, with `red` as its red jobs ("" for none).
+fn old_red(d: &Arc<Daemon>, red: &str) {
+    let id = d
+        .store
+        .add_full_test(&mason_store::FullTestRow {
+            project: "scratch".into(),
+            schedule: "nightly".into(),
+            commit: "oldsha".into(),
+            trigger: "nightly".into(),
+            started_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    if !red.is_empty() {
+        d.store.set_full_test_red(id, red).unwrap();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    d.store.finish_full_test(id, now, "red", "").unwrap();
+}
+
+fn asked_rows(d: &Arc<Daemon>) -> Vec<mason_store::FullTestRow> {
+    let mut rows = d.store.full_tests("scratch", "nightly").unwrap();
+    rows.retain(|r| r.trigger == "batch");
+    rows
+}
+
+fn batch_noted(w: &lw::W, say: &str) -> bool {
+    w.d.store
+        .batches(Some("scratch"), 10)
+        .unwrap()
+        .iter()
+        .any(|b| b.note.contains(say))
+}
+
+#[test]
+fn a_red_with_no_jobs_on_record_asks_for_one_full_test_of_a_tip() {
+    use mason_daemon::ci_schedule::request_full;
+    let dir = tempfile::tempdir().unwrap();
+    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    old_red(&w.d, "");
+    assert!(matches!(
+        gate(&w.d, pid),
+        mason_core::full_test::Gate::WholeUntilNewer(_)
+    ));
+    let p = w.d.project(pid).unwrap();
+    let first = request_full(&w.d, p).unwrap();
+    assert!(first.starts_with("requested a full test of"), "{first}");
+    let second = request_full(&w.d, p).unwrap();
+    assert!(!second.starts_with("requested"), "{second}");
+    wait_for("the requested full test", 120, || {
+        asked_rows(&w.d).iter().any(|r| r.finished_ms > 0)
+    });
+    let third = request_full(&w.d, p).unwrap();
+    assert!(third.contains("ended green"), "{third}");
+    assert_eq!(asked_rows(&w.d).len(), 1);
+}
+
+#[test]
+fn forming_a_batch_past_an_unrecorded_red_starts_a_full_test_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
+    old_red(&w.d, "");
+    let t = w.task("one", &[("crates/a/src/lib.rs", "// changed\n")]);
+    wait_for("the task to land", 120, || w.landed(t));
+    wait_for("the batch note", 30, || {
+        batch_noted(&w, "requested a full test of the base tip")
+    });
+    wait_for("the requested full test", 120, || {
+        asked_rows(&w.d).iter().any(|r| r.finished_ms > 0)
+    });
+    assert_eq!(asked_rows(&w.d).len(), 1);
+}
+
+#[test]
+fn a_batch_past_an_unticketed_red_asks_for_no_full_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
+    old_red(
+        &w.d,
+        r#"[{"workflow":"CI","job":"windows","group":"windows","signatures":[]}]"#,
+    );
+    let t = w.task("one", &[("crates/a/src/lib.rs", "// changed\n")]);
+    wait_for("the task to land", 120, || w.landed(t));
+    wait_for("the batch note", 30, || {
+        batch_noted(&w, "no open ticket for CI/windows")
+    });
+    assert!(!batch_noted(&w, "requested"));
+    assert!(asked_rows(&w.d).is_empty());
 }

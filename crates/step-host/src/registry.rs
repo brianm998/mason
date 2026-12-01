@@ -11,6 +11,7 @@
 //! <root>/<id>/hb          last heartbeat time in ms, rewritten atomically
 //! <root>/<id>/sock        unix socket while the host is running
 //! <root>/<id>/host.err    the host's own standard error, written by the launcher
+//! <root>/<id>/paused      ms the daemon has held the command stopped for heat, in total
 //! ```
 
 use std::collections::HashMap;
@@ -85,11 +86,40 @@ pub fn remaining_at(limit: std::time::Duration, started_ms: u64, now: u64) -> st
 /// What is left of `limit` for the host in `dir`, counted from when that host started
 /// (`started_ms` in its `host.kv`), so a restarted daemon does not begin the count again.
 /// A host whose record cannot be read gets the whole limit.
+///
+/// Time the daemon held the command stopped for heat ([`paused_ms`]) is added to the limit: a
+/// run is not charged for minutes it was not allowed to run.
 pub fn remaining_limit(limit: std::time::Duration, dir: &Path) -> std::time::Duration {
+    let limit = limit + Duration::from_millis(paused_ms(dir));
     match HostInfo::read(dir) {
         Ok(i) => remaining_at(limit, i.started_ms, now_ms()),
         Err(_) => limit,
     }
+}
+
+/// How long, in ms in total, the daemon has held the command of the host in `dir` stopped
+/// (SIGSTOP) while the machine was too hot. 0 when it never was.
+pub fn paused_ms(dir: &Path) -> u64 {
+    fs::read_to_string(dir.join("paused"))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Record the total [`paused_ms`] of the host in `dir`, atomically.
+pub fn write_paused_ms(dir: &Path, ms: u64) -> io::Result<()> {
+    let tmp = dir.join("paused.tmp");
+    fs::write(&tmp, ms.to_string())?;
+    fs::rename(&tmp, dir.join("paused"))
+}
+
+/// A deadline timer's check once its end has come: the paused time recorded since the timer
+/// last looked (`credited`, updated here), by which the end moves out. Zero: the end stands.
+pub fn new_pause_credit(dir: &Path, credited: &mut u64) -> Duration {
+    let now = paused_ms(dir);
+    let more = now.saturating_sub(*credited);
+    *credited = (*credited).max(now);
+    Duration::from_millis(more)
 }
 
 /// Whether the command of the host in `dir` really ran past `limit` (s355). A deadline
@@ -101,8 +131,11 @@ pub fn remaining_limit(limit: std::time::Duration, dir: &Path) -> std::time::Dur
 pub fn ran_past(limit: std::time::Duration, dir: &Path) -> bool {
     match (HostInfo::read(dir), ExitRecord::read(dir)) {
         (Ok(h), Ok(e)) => {
-            e.signal != 0
-                || u128::from(e.ended_ms.saturating_sub(h.started_ms)) >= limit.as_millis()
+            let ran = e
+                .ended_ms
+                .saturating_sub(h.started_ms)
+                .saturating_sub(paused_ms(dir));
+            e.signal != 0 || u128::from(ran) >= limit.as_millis()
         }
         _ => true,
     }
@@ -678,6 +711,36 @@ mod ran_past_tests {
         assert!(
             ran_past(D::from_secs(1800), none.path()),
             "no records: it did"
+        );
+    }
+
+    #[test]
+    fn time_held_stopped_for_heat_is_not_charged_to_the_limit() {
+        let t = tempfile::tempdir().unwrap();
+        // 35 min from start to end, 10 of them stopped: 25 min of running, under 30.
+        host(t.path(), 1_000, 1_000 + 35 * 60_000, 0);
+        assert!(ran_past(D::from_secs(1800), t.path()));
+        super::write_paused_ms(t.path(), 10 * 60_000).unwrap();
+        assert_eq!(super::paused_ms(t.path()), 10 * 60_000);
+        assert!(!ran_past(D::from_secs(1800), t.path()));
+    }
+
+    #[test]
+    fn a_deadline_moves_out_by_the_pause_recorded_since_it_last_looked() {
+        let t = tempfile::tempdir().unwrap();
+        let mut credited = super::paused_ms(t.path());
+        assert_eq!(credited, 0);
+        assert_eq!(super::new_pause_credit(t.path(), &mut credited), D::ZERO);
+        super::write_paused_ms(t.path(), 4_000).unwrap();
+        assert_eq!(
+            super::new_pause_credit(t.path(), &mut credited),
+            D::from_millis(4_000)
+        );
+        assert_eq!(super::new_pause_credit(t.path(), &mut credited), D::ZERO);
+        super::write_paused_ms(t.path(), 6_500).unwrap();
+        assert_eq!(
+            super::new_pause_credit(t.path(), &mut credited),
+            D::from_millis(2_500)
         );
     }
 }

@@ -544,6 +544,26 @@ mod tests {
     }
 
     #[test]
+    fn ci_local_reads_job_suite_lists_and_rejects_malformed_ones() {
+        let c = parse("[ci.local]\nlinux = [\"alpha\", \"beta\"]\n").unwrap();
+        assert_eq!(c.ci_local["linux"], ["alpha", "beta"]);
+        for (text, want) in [
+            ("ci = 1\n", "write the table [ci.local]"),
+            ("[ci]\nother = 1\n", "only `local` is known"),
+            ("[ci]\nlocal = 1\n", "write job = [\"suite\"] pairs"),
+            ("[ci.local]\nlinux = []\n", "non-empty list of suite names"),
+            ("[ci.local]\nlinux = [1]\n", "non-empty list of suite names"),
+            (
+                "[ci.local]\nlinux = \"alpha\"\n",
+                "non-empty list of suite names",
+            ),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
+        }
+    }
+
+    #[test]
     fn whole_later_batch_needs_a_tier_that_lists_the_suite() {
         let c = parse("[[tier]]\nname = \"batch\"\nsuites = [\"desktop\"]\n").unwrap();
         let claim = |s: &str, w: &str| vec![(s.to_string(), w.to_string())];
