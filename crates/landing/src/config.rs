@@ -522,6 +522,33 @@ pub fn whole_later_problems(
 mod tests {
     use super::*;
 
+    /// s213 stage 1: its exit script runs the tests named `ci_local`.
+    #[test]
+    fn ci_local_reads_job_suites_and_rejects_malformed_tables() {
+        let c = parse("[ci.local]\n\"unit (linux)\" = [\"alpha\", \"beta\"]\n").unwrap();
+        assert_eq!(c.ci_local["unit (linux)"], ["alpha", "beta"]);
+        for (text, want) in [
+            (
+                "[ci.local]\njob = []\n",
+                "ci.local.job: must be a non-empty list",
+            ),
+            (
+                "[ci.local]\njob = \"alpha\"\n",
+                "ci.local.job: must be a non-empty list",
+            ),
+            (
+                "[ci.local]\njob = [1]\n",
+                "ci.local.job: must be a non-empty list",
+            ),
+            ("[ci]\nlocal = 1\n", "ci.local: write job"),
+            ("[ci.remote]\n", "ci: only `local` is known"),
+            ("ci = 1\n", "ci: write the table [ci.local]"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
+        }
+    }
+
     #[test]
     fn narrow_reads_only_on_the_batch_tier_and_needs_a_full_test_trigger() {
         let c = parse(
@@ -666,6 +693,30 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
         assert!(need("pr-batch", true, true, false).is_empty());
         assert!(need("pr-each", true, false, false)[0].contains("[host]"));
         assert!(need("host-queue", false, false, false).len() == 2);
+    }
+
+    #[test]
+    fn ci_local_maps_each_job_to_its_suites() {
+        let c = parse("[ci.local]\nlint = [\"fmt\", \"clippy\"]\n\"test (linux)\" = [\"unit\"]\n")
+            .unwrap();
+        assert_eq!(c.ci_local["lint"], ["fmt", "clippy"]);
+        assert_eq!(c.ci_local["test (linux)"], ["unit"]);
+        assert_eq!(c.ci_local.len(), 2);
+    }
+
+    #[test]
+    fn ci_local_mistakes_are_named() {
+        for (text, want) in [
+            ("ci = 3", "ci: write the table [ci.local]"),
+            ("[ci.remote]\nlint = [\"fmt\"]\n", "only `local` is known"),
+            ("[ci]\nlocal = 3\n", "write job = [\"suite\"] pairs"),
+            ("[ci.local]\nlint = \"fmt\"\n", "ci.local.lint:"),
+            ("[ci.local]\nlint = []\n", "ci.local.lint:"),
+            ("[ci.local]\nlint = [1]\n", "ci.local.lint:"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
+        }
     }
 
     #[test]
