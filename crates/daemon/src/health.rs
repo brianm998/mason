@@ -94,7 +94,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         ..Default::default()
     };
     let Ok(w) = d.world() else { return x };
-    let ix = crate::views::RunIndex::build(w.step_runs.values());
+    let ix = crate::views::RunIndex::of_world(&w);
     let waits = d.broker.waits_snapshot();
     let holders = d.broker.waits_holders();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
@@ -211,7 +211,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 state: mason_store::state_name(t.state).to_string(),
                 is_step: true,
                 in_state_ms: in_state,
-                typical_hi_ms: ix.typical_hi(&t.step),
+                typical_hi_ms: ix.typical_hi(t.project, &t.step),
                 silent_ms: silent,
                 waiting: wait.clone().map(|r| (r, since_run)),
                 holders: hf.clone(),
