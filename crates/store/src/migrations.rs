@@ -1004,6 +1004,18 @@ const STEPS: &[&str] = &[
          revert  TEXT NOT NULL,
          detail  TEXT NOT NULL
      );",
+    // The wall time of each post-landing re-run of a suite's known-red tests (task 1380,
+    // decision 1398), with the test-wait floor it ran under: what `mason report` shows.
+    // Additive.
+    "CREATE TABLE ledger_runs (
+         id       INTEGER PRIMARY KEY AUTOINCREMENT,
+         project  TEXT NOT NULL,
+         task     INTEGER NOT NULL,
+         suite    TEXT NOT NULL,
+         ms       INTEGER NOT NULL,
+         floor_s  INTEGER NOT NULL,
+         at_ms    INTEGER NOT NULL
+     );",
     // (#1386, decision 1452) one row per suite round of a test step that ran a fail-first phase
     // or ended red: the first phase's time, the expected time of what it did not run, and the
     // time to the first red. NULL: not applicable or not known. Additive.

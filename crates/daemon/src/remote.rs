@@ -378,6 +378,8 @@ pub struct Site {
     /// Told what a run in progress is doing ("on GitHub: running, 4 min"), whenever that text
     /// changes. For display only.
     pub on_phase: Option<PhaseFn>,
+    /// Told each time a look at a run still going got an answer. For display only.
+    pub on_poll: Option<PollFn>,
     /// This coordinator's tag, part of the name of every run ref it pushes (`mason/run/<project>/
     /// <tag>-<id>`; empty: no tag). The backstop ([`reap_unrecorded`]) cancels only runs whose
     /// ref carries it, so another coordinator's runs on the same repository are never touched.
@@ -433,6 +435,10 @@ pub fn recent_pickup_s() -> Option<u64> {
 /// A sink for the text of a run's current phase.
 pub type PhaseFn = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// A sink for an answered poll: the run's id, its suite, its jobs as last read, and the
+/// milliseconds to the next look.
+pub type PollFn = Arc<dyn Fn(&str, &str, &[mason_adapters::github::ActionJob], u64) + Send + Sync>;
+
 /// What a project's `[remote_runs]` gives, for one worktree. `None`: the project has no `[remote_runs]`.
 pub fn site_for(d: &Daemon, project: &str, cwd: &Path) -> Option<Site> {
     site_for_task(d, project, cwd, None)
@@ -470,6 +476,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         poll_s: 10,
         env_retry: d.cfg.env_retry,
         on_phase: None,
+        on_poll: None,
         owner_tag: coordinator_tag(&d.cfg.data_dir),
     })
 }
@@ -490,6 +497,14 @@ pub fn site_for_run(
     covered: bool,
 ) -> Option<Site> {
     let mut site = site_for_task(d, project, cwd, task)?;
+    if task.is_none() {
+        // A landing batch's run has no output here while it is out: its polls are what the
+        // members' progress shows (s1444).
+        let d = d.clone();
+        site.on_poll = Some(Arc::new(move |id, suite, jobs, every_ms| {
+            crate::batch_progress::github_beat(&d, id, suite, &job_view(jobs), every_ms);
+        }));
+    }
     if site.fallback_local {
         let after = project_cfg(d, project)?
             .services
@@ -2121,6 +2136,14 @@ pub fn execute(
                 grant.give(&per_job);
             }
         }
+        if let (Ok(Step::Wait), Some(f)) = (&step, &site.on_poll) {
+            f(
+                &spec.id,
+                &spec.suite,
+                &live.jobs,
+                poller.interval_s.saturating_mul(1000),
+            );
+        }
         match step {
             Ok(Step::Wait) => outage_since = None,
             Ok(Step::Fail(why)) => {
@@ -2612,25 +2635,28 @@ fn fresh_jobs(
 /// The jobs of a run as the monitor lists them.
 pub fn job_view(jobs: &[mason_adapters::github::ActionJob]) -> Vec<crate::remote_runs::Job> {
     jobs.iter()
-        .map(|j| crate::remote_runs::Job {
-            name: j.name.clone(),
-            state: match j.status.as_str() {
-                "completed" => "done",
-                "in_progress" => "running",
-                _ => "queued",
+        .map(|j| {
+            let at = (j.status == "in_progress")
+                .then(|| {
+                    j.steps
+                        .iter()
+                        .position(|s| s.status == "in_progress")
+                        .or_else(|| j.steps.iter().position(|s| s.status == "queued"))
+                })
+                .flatten();
+            crate::remote_runs::Job {
+                name: j.name.clone(),
+                state: match j.status.as_str() {
+                    "completed" => "done",
+                    "in_progress" => "running",
+                    _ => "queued",
+                }
+                .into(),
+                conclusion: j.conclusion.clone().unwrap_or_default(),
+                step: at.map(|i| j.steps[i].name.clone()).unwrap_or_default(),
+                step_index: at.map_or(0, |i| i as u32 + 1),
+                steps_total: j.steps.len() as u32,
             }
-            .into(),
-            conclusion: j.conclusion.clone().unwrap_or_default(),
-            step: if j.status == "in_progress" {
-                j.steps
-                    .iter()
-                    .find(|s| s.status == "in_progress")
-                    .or_else(|| j.steps.iter().find(|s| s.status == "queued"))
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
         })
         .collect()
 }
@@ -2712,7 +2738,7 @@ pub fn phase_text(
 }
 
 /// Is this job one that runs the command: `run`, or `run (3)` of a sharded run?
-fn is_run_job(name: &str) -> bool {
+pub(crate) fn is_run_job(name: &str) -> bool {
     name == RUN_JOB || name.strip_prefix("run (").is_some_and(|r| r.ends_with(')'))
 }
 
@@ -5396,6 +5422,7 @@ mod tests {
             poll_s: 10,
             env_retry: Duration::from_secs(30),
             on_phase: None,
+            on_poll: None,
             owner_tag: String::new(),
         }
     }
@@ -7966,6 +7993,30 @@ mod tests {
     }
 
     #[test]
+    fn every_answered_poll_of_a_run_in_progress_is_told() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let mut s = site(&r, gh, clock(), false);
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = told.clone();
+        s.on_poll = Some(Arc::new(move |id: &str, _: &str, _: &[_], every: u64| {
+            assert!(every > 0);
+            sink.lock().unwrap().push(id.to_string())
+        }));
+        let logs = tempfile::tempdir().unwrap();
+        let Ok(Outcome::Done(_)) = execute(&s, &spec("po1"), logs.path(), &|| None, &Grant::test())
+        else {
+            panic!("not done")
+        };
+        let told = told.lock().unwrap();
+        assert!(!told.is_empty());
+        assert!(told.iter().all(|id| id == "po1"), "{told:?}");
+    }
+
+    #[test]
     fn iso_times_and_ref_names() {
         assert_eq!(parse_iso("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(
@@ -8130,6 +8181,7 @@ mod tests {
             poll_s: 10,
             env_retry: Duration::from_secs(30),
             on_phase: None,
+            on_poll: None,
             owner_tag: String::new(),
         };
         let dir = r._t.path().join("runs");
