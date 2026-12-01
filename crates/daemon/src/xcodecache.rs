@@ -402,6 +402,7 @@ mod tests {
         assert!(b.config.contains("w/p/2=/^mason-worktree"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_directory_is_mapped_under_both_names() {
         let t = tempfile::tempdir().unwrap();
