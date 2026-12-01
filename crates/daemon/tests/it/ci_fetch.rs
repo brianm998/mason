@@ -456,7 +456,7 @@ fn a_landing_ci_red_leaves_the_failed_jobs_log_in_the_task_folder_and_the_feedba
     // The files go with the task's cleanup.
     w.d.emit(EventKind::Canceled {
         task: t,
-        delete_branch: false,
+        delete_branch: true,
     })
     .unwrap();
     wait_for("the CI files to be removed", 60, || {

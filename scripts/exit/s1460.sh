@@ -62,6 +62,8 @@ next = "land"
 [step.land]
 type = "landing"
 category = "landing"
+on_red = "develop"
+max_rounds = 3
 TOML
 echo scratch > "$root/repo/README"
 git -C "$root/repo" add -A
