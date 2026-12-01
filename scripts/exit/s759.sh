@@ -26,7 +26,8 @@ set +e; out=$(MASON_BASE=nope bash scripts/run-changed-exit-scripts.sh 2>&1); rc
 echo "== list: the named script runs"
 printf 'scripts/exit/s001.sh\n' > .mason/changed-files.txt
 out=$(MASON_BASE=nope bash scripts/run-changed-exit-scripts.sh 2>&1) || { echo "$out" >&2; echo "FAILED" >&2; exit 1; }
-[ "$out" = "PASS s001" ] || { echo "$out" >&2; echo "FAILED: wanted PASS s001" >&2; exit 1; }
+# The runner also prints the script's measured time (#1277); the rest must be exactly the verdict (s1483).
+[ "$(printf '%s\n' "$out" | grep -v '^MASON-EXIT-TIME ')" = "PASS s001" ] || { echo "$out" >&2; echo "FAILED: wanted PASS s001" >&2; exit 1; }
 printf 'scripts/exit/s002.sh\n' > .mason/changed-files.txt
 set +e; out=$(bash scripts/run-changed-exit-scripts.sh 2>&1); rc=$?; set -e
 [ "$rc" -ne 0 ] && echo "$out" | grep -qx "FAIL s002" || { echo "$out" >&2; echo "FAILED" >&2; exit 1; }
