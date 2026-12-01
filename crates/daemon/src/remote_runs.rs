@@ -28,6 +28,35 @@ pub struct Job {
     pub state: String,
     pub conclusion: String,
     pub step: String,
+    /// The shown step's place among the job's steps (1 first, 0 none) and how many it has.
+    pub step_index: u32,
+    pub steps_total: u32,
+}
+
+/// An unfinished run as the landing view reads it ([`seen`]).
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub id: String,
+    /// It waits for a runner pool unit.
+    pub waiting: bool,
+    pub jobs: Vec<Job>,
+    /// When a poll last got an answer and found it still going.
+    pub polled_ms: Option<u64>,
+}
+
+/// The unfinished runs under `scope` whose id begins with `prefix`.
+pub fn seen(scope: &Path, prefix: &str) -> Vec<Seen> {
+    let scope = scope.display().to_string();
+    reg()
+        .iter()
+        .filter(|e| e.scope == scope && e.finished_ms.is_none() && e.id.starts_with(prefix))
+        .map(|e| Seen {
+            id: e.id.clone(),
+            waiting: e.waiting,
+            jobs: e.jobs.clone(),
+            polled_ms: e.polled_ms,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]

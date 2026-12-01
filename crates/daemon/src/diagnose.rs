@@ -472,6 +472,16 @@ pub(crate) fn log_tails(dir: &std::path::Path, files: usize, lines: usize) -> St
         .join("\n")
 }
 
+/// What every diagnosis prompt says about the `cause` (task 1395).
+pub const CAUSE_ASK: &str = "Always give `cause`, what went wrong, as one of: `plan_gap` (the \
+plan missed or got something wrong), `misread_task` (the task was misunderstood), \
+`missing_test` (a test is missing or too weak), `code_defect` (the code is wrong), `flaky_test`, \
+`base_red` (the base branch is already red), `environment` (the machine, the network or an \
+outside service), `pipeline_defect` (MASON itself) or `other` (say what in `cause_note`). The \
+first four are the task's own work; for any other the recommended option must hold a fix-later \
+action (`file_task`, or `wait_for` on an open task) and a fix-now action (`land_now`, `retry`, \
+`wait_for` or `open_session`).";
+
 /// The prompt: what the agent is shown. Pure over its inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn prompt(
@@ -507,7 +517,7 @@ pub fn prompt(
          and have no option you would recommend, give `handoff` with a `brief` instead of \
          `options`. Say in the summary why the recommended option beats the others. Set \
          `no_code_change` only if the code is right and running it again is expected to pass; \
-         MASON then retries by itself. Put the decisive lines in `evidence_lines`, and copy the lines your diagnosis rests on, exactly, into `quote` \
+         MASON then retries by itself. {causes} Put the decisive lines that back the cause in `evidence_lines`, and copy the lines your diagnosis rests on, exactly, into `quote` \
          (1 to 10 lines from the failure, the test logs or the code you blame; a quote that is not found is refused).\n\n\
          # The task\n{title}\n\n{body}\n\n\
          # The plan\n{plan}\n\n\
@@ -516,6 +526,7 @@ pub fn prompt(
          # The end of the last test logs\n{logs}\n\n\
          # git diff --stat against the base\n{diffstat}\n",
         steps = steps.join(", "),
+        causes = CAUSE_ASK,
         plan = plan.map_or("(none)".to_string(), |p| p.to_string()),
         tried = tried.map_or(String::new(), |t| format!("{t}\n\n")),
         history = if history.trim().is_empty() {
@@ -874,7 +885,10 @@ pub fn recommended_first(mut a: Value) -> Value {
 /// Store a submitted diagnosis, and apply its recommended option or leave the card pending.
 pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     let a = recommended_first(a);
-    let cause = a["cause"].as_str().unwrap_or("code").to_string();
+    // No cause is not read as the task's own: the contract requires one.
+    let outside = a["cause"]
+        .as_str()
+        .is_some_and(mason_adapter_api::contract::is_outside);
     // A hand-off stands in for the card: the brief is kept and the owner is told.
     if a["handoff"].is_object() {
         crate::recovery::record_handoff(d, task, &a);
@@ -925,9 +939,9 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     if let Some(card) = build_card(id, task, &a) {
         let _ = d.store.set_diagnosis_card(id, &card.to_string());
     }
-    // A failure the diagnosis puts outside the code is read by triage before the owner is asked
+    // A failure the diagnosis puts outside the task's own work is read by triage before the owner is asked
     // (task 1271, only where the project turned it on).
-    if action != Action::Apply && cause != "code" {
+    if action != Action::Apply && outside {
         crate::triage::on_failure_card(d, TaskId(task));
     }
     if action == Action::Apply {
@@ -1596,6 +1610,7 @@ mod tests {
             "explore, develop",
             "submit_diagnosis",
             "exactly one `recommended`",
+            "Always give `cause`",
             "why the recommended option beats the others",
             "complete enough to carry out without further",
         ] {

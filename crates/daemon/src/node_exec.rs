@@ -1044,6 +1044,8 @@ pub fn follow(
         match st {
             Ok(r) if r.status == 200 => {
                 misses = 0;
+                // The node answered: the run is alive, for the views.
+                crate::remote_runs::polled(&rec_path, None, now_ms());
                 let job = r.json()["job"].clone();
                 let base = job["base"].as_str().unwrap_or_default();
                 if let Some(why) = base_failure(&name, &spec.project, base_ref, &rec.base, base) {

@@ -123,6 +123,7 @@ const MODES: &[&str] = &["local", "remote", "favor-local", "favor-remote"];
 const DISP: &[&str] = &["proposed", "queued"];
 const PROVIDERS: &[&str] = &["claude", "codex"];
 const SANDBOXES: &[&str] = &["none", "sandbox-exec", "bubblewrap"];
+const NETWORKS: &[&str] = &["none", "allowlist"];
 const NOLIM: i64 = i64::MAX;
 
 use Eff::{Live, Restart, Step};
@@ -167,6 +168,15 @@ pub static KEYS: &[K] = &[
         Guard,
         Step,
     ),
+    k(
+        "network",
+        "models",
+        Choice(NETWORKS),
+        "\"none\"",
+        Guard,
+        Step,
+    ),
+    k("network_hosts", "models", List, "null", Guard, Step),
     k("agent.user_skills", "models", Bool, "true", Guard, Step),
     k("agent_env.*", "models", Str, "null", Guard, Step),
     k("step.*.model", "models", Str, "null", Plain, Step),
@@ -896,6 +906,13 @@ fn effective_special(cfg: &crate::config::ProjectCfg, path: &str, legacy: &Value
         "sandbox" => json!(format!("{:?}", agent.sandbox)
             .to_lowercase()
             .replace("sandboxexec", "sandbox-exec")),
+        "network" => json!(if agent.network_allow.is_some() {
+            "allowlist"
+        } else {
+            "none"
+        }),
+        // The list in force, which is the default one when the file names none.
+        "network_hosts" => json!(agent.network_allow),
         "agent.user_skills" => json!(!agent.user_skills_off),
         "introspect.enabled" => json!(intro.enabled),
         "introspect.analyst" => json!(intro.analyst),
