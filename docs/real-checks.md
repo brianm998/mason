@@ -115,19 +115,17 @@ These other checks are run by hand too. They are on this page so that the list i
   scratch repository and a token. `S26_REPO=owner/scratch bash scripts/exit/s26-real.sh`
 - **s40-real.sh:** approve and reject through both monitors against a real daemon; no model.
   Needs macOS and Swift. `bash scripts/exit/s40-real.sh`
-
-- **s1410-real.sh:** a real daemon with the scripted agent; the test step must report a new test
-  that fails every other run as flaky. No model; builds the workspace. Record the RESULT line.
-  `bash scripts/exit/s1410-real.sh`
-- **s1411-real.sh:** a landed batch that turns the base red is reverted (real git and daemon, a
-  scripted view of CI); no model and no real service; builds the tests. Record the RESULT line.
-  `bash scripts/exit/s1411-real.sh`
-- **s1413-real.sh:** the network allowlist under the machine's own `sandbox-exec`; no model. Needs
-  macOS; elsewhere it prints SKIPPED. Record the RESULT or SKIPPED line.
-  `bash scripts/exit/s1413-real.sh`
-- **s1416-real.sh:** two worktrees share one Xcode compilation cache; no model. Needs a Mac with
-  Xcode 26 or later; builds only, and keeps its temporary directory. Record the RESULT line and the
-  cache hits it prints. `bash scripts/exit/s1416-real.sh`
+- **s1410-real.sh:** a real daemon with the scripted agent reports a flaky new test in its test
+  step; nothing real. `bash scripts/exit/s1410-real.sh`
+- **s1411-real.sh:** real git and a real daemon revert a landed batch that turned the base red; the
+  base's CI is scripted; no real service. `bash scripts/exit/s1411-real.sh`
+- **s1413-real.sh:** the network confinement under the machine's own `sandbox-exec` (macOS); skips
+  where it is not installed. `bash scripts/exit/s1413-real.sh`
+- **s1416-real.sh:** two Xcode builds share a compilation cache store. Needs a Mac with Xcode 26 or
+  later; builds only, runs no tests. `bash scripts/exit/s1416-real.sh`
+- **s1418-real.sh:** a real daemon files one proposed task for a new crash issue from a fake Sentry
+  on loopback; no model and no real service; builds the workspace and needs `python3`.
+  `bash scripts/exit/s1418-real.sh`
 
 Record each RESULT line under Results.
 

@@ -56,6 +56,8 @@ cat > "$root/c/projects/star.toml" <<TOML
 path = "$root/repo"
 base = "main"
 test = "true"
+# Never run: doctor fails a project whose agent binary cannot be started (s1287).
+claude_bin = "$bin/fake-claude"
 TOML
 write_def "" one
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')

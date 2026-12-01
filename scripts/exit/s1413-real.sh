@@ -11,4 +11,4 @@ if ! command -v sandbox-exec >/dev/null 2>&1; then
 fi
 cargo test -q -p mason-adapters --test sandbox sandbox_exec_really
 MASON_S1413_REAL=1 bash scripts/exit/s1413.sh
-echo "RESULT s1413-real: the network allowlist held under the real sandbox-exec $(date +%F)"
+echo "RESULT s1413-real: the live sandbox test and the exit test passed"

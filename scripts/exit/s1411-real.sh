@@ -14,5 +14,4 @@ for t in \
   a_change_the_owner_was_asked_about_is_not_reverted; do
   cargo test -q -p mason-daemon --test it "ci_watch::$t" -- --exact
 done
-echo "OK s1411-real"
-echo "RESULT s1411-real: the base-red revert tests passed $(date +%F)"
+echo "RESULT s1411-real: the four revert tests passed"

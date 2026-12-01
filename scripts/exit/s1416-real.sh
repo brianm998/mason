@@ -61,4 +61,4 @@ hits="$(printf '%s' "$line" | sed -nE 's/.*[^0-9]([0-9]+) hits \/.*/\1/p')"
   { echo "the second worktree reported no cache hits; see $root" >&2; exit 1; }
 echo "s1416-real: second worktree: $line; store $(du -sh "$store" | cut -f1); kept in $root"
 ls "$store"
-echo "RESULT s1416-real: the second worktree reported compilation cache hits $(date +%F)"
+echo "RESULT s1416-real: the second worktree reported cache hits"

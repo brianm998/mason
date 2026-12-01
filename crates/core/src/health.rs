@@ -570,28 +570,41 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                     ev,
                 ));
             }
-            // Without history for the step, only the floor applies.
-            let hi = t.typical_hi_ms.unwrap_or(0);
-            let limit = hi.saturating_mul(l.stuck_factor).max(l.stuck_min_ms);
+            // Without history for the step, only the floor applies: a landing runs whole
+            // suites, so its floor is the long-landing one.
+            let limit = match t.typical_hi_ms {
+                Some(hi) => hi.saturating_mul(l.stuck_factor).max(l.stuck_min_ms),
+                None if t.state == "landing" => l.long_landing_min_ms.max(l.stuck_min_ms),
+                None => l.stuck_min_ms,
+            };
             if t.in_state_ms > limit && t.silent_ms >= l.stuck_min_ms && !t.pool_wait {
+                let (usual, why) = match t.typical_hi_ms {
+                    Some(hi) => (
+                        format!("usually at most {} min", mins(hi)),
+                        format!(
+                            "limit {} x {} min = {} min",
+                            l.stuck_factor,
+                            mins(hi),
+                            mins(limit)
+                        ),
+                    ),
+                    None => (
+                        "no history for this step".to_string(),
+                        format!("limit {} min (no history for this step)", mins(limit)),
+                    ),
+                };
                 out.push(f(
                     format!("stuck:task:{}", t.id),
                     "stuck",
                     Severity::Warn,
                     format!(
-                        "#{} has been {} for {} min, usually at most {} min, with no progress for {} min",
+                        "#{} has been {} for {} min, {usual}, with no progress for {} min",
                         t.id,
                         t.state,
                         mins(t.in_state_ms),
-                        mins(hi),
                         mins(t.silent_ms)
                     ),
-                    vec![format!(
-                        "limit {} x {} min = {} min",
-                        l.stuck_factor,
-                        mins(hi),
-                        mins(limit)
-                    )],
+                    vec![why],
                 ));
             }
         }
@@ -1236,9 +1249,9 @@ mod tests {
             id: 11,
             state: "landing".into(),
             is_step: true,
-            in_state_ms: 36 * MIN,
+            in_state_ms: 3 * H,
             typical_hi_ms: None,
-            silent_ms: 36 * MIN,
+            silent_ms: 3 * H,
             waiting: Some(("a GitHub runner: 19 of 16 in use".into(), 36 * MIN)),
             holders: None,
             pool_wait: true,
@@ -1250,13 +1263,46 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(keys(&judge(&x(&t), &l())), ["overloaded:slots"]);
-        // Not a pool wait: judged as before.
+        // Not a pool wait: past the landing floor, it is judged.
         t.pool_wait = false;
         assert!(keys(&judge(&x(&t), &l())).contains(&"stuck:task:11".to_string()));
         // A pool wait past wait_ms is still stuck:wait.
         t.pool_wait = true;
         t.waiting = Some(("a GitHub runner".into(), 3 * H));
         assert!(keys(&judge(&x(&t), &l())).contains(&"stuck:wait:11".to_string()));
+    }
+
+    #[test]
+    fn a_landing_without_history_gets_the_long_landing_floor() {
+        let landing = |ms| {
+            let x = Facts {
+                tasks: vec![TaskFact {
+                    id: 12,
+                    state: "landing".into(),
+                    is_step: true,
+                    in_state_ms: ms,
+                    silent_ms: ms,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            judge(&x, &l())
+                .into_iter()
+                .filter(|f| f.key == "stuck:task:12")
+                .collect::<Vec<_>>()
+        };
+        assert!(landing(45 * MIN).is_empty());
+        assert!(landing(l().long_landing_min_ms).is_empty());
+        let out = landing(l().long_landing_min_ms + MIN);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].summary,
+            "#12 has been landing for 121 min, no history for this step, with no progress for 121 min"
+        );
+        assert_eq!(
+            out[0].evidence,
+            ["limit 120 min (no history for this step)"]
+        );
     }
 
     fn waiter(id: u64, wait: u64, h: Option<HolderFact>) -> TaskFact {

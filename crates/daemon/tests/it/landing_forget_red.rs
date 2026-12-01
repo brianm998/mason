@@ -41,6 +41,7 @@ fn post(
     body: serde_json::Value,
 ) -> (u16, serde_json::Value) {
     let d = d.clone();
+    let owner = d.cfg.owner_names[0].clone();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -51,7 +52,7 @@ fn post(
                 .method("POST")
                 .uri(path)
                 .header("content-type", "application/json")
-                .header("x-mason-as", "owner")
+                .header("x-mason-as", owner)
                 .body(axum::body::Body::from(body.to_string()))
                 .unwrap();
             let resp = mason_daemon::http::api_router(d)
@@ -109,6 +110,15 @@ fn sent_back_once(toml: &str, now: bool) -> (W, TaskId, tempfile::TempDir, usize
 
 fn retry_from_land(w: &W, t: TaskId, auto: bool) {
     if auto {
+        // The daemon retries a task by itself only once it has stopped (decision 1447).
+        if state_of(&w.d, t) != State::Failed {
+            w.d.emit(EventKind::StepFailed {
+                task: t,
+                reason: "stopped".into(),
+                class: None,
+            })
+            .unwrap();
+        }
         let ask = mason_daemon::http::RetryAsk {
             to: Some("land".into()),
             restart: true,
