@@ -5179,12 +5179,13 @@ impl Runner {
                 Err(e) => break Err(e),
             };
             run_id.clone_from(&run);
-            // `None`: no job of the run got a runner, and the batch may dispatch it again.
+            // `Pending` as the answer: no job of the run got a runner, and the batch may
+            // dispatch it again. The closure keeps the type of a plain verdict.
             let waited = self.ask("CI", started, cfg.timeout_s, cfg.poll_s, || {
                 // Land now: stop waiting. CI is owed on the base after the merge.
                 if self.land_now() {
                     skipped.set(true);
-                    return Ok(Some(Some(CiState::Green)));
+                    return Ok(Some(CiState::Green));
                 }
                 let (state, detail) = ci.status_detail(&run)?;
                 Ok(match state {
@@ -5210,15 +5211,13 @@ impl Runner {
                             (&name, &run, &url),
                             &detail,
                         )
-                        .then_some(None)
+                        .then_some(CiState::Pending)
                     }
-                    done => Some(Some(done)),
+                    done => Some(done),
                 })
             });
-            match waited {
-                Ok(Some(state)) => break Ok(state),
-                Err(e) => break Err(e),
-                Ok(None) => {}
+            if !matches!(waited, Ok(CiState::Pending)) {
+                break waited;
             }
             // Cancel while the ref is there, then leave its runs out of the commit's state.
             let cancelled = self.cancel_ci(&run, &name);
