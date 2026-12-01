@@ -342,6 +342,8 @@ is lost shows up before a job meets it:
   need a window server connection, so the only fix is a GUI session for the node user; with
   FileVault on, that means someone logging in at the console after each boot.
 
+- **needs:** each `needs` entry a paired coordinator asked about (see "What a suite needs").
+
 A failure that stops the node doing a job makes it `not accepting`, with the reason as `mason node
 list` shows it on the iMac. A new tool that does not run as `masonnode` is almost always a missing
 license or first-launch step (section 1.2).
@@ -603,7 +605,8 @@ mode = "remote"      # or "favor-remote", "favor-local", "local"
 - A suite with `remote = false`, one whose environment leases a device or simulator, and one that
   uses `exclusive` always run on the coordinator.
 - A node takes a suite only if it has its toolchain: Xcode for a suite named `swift*`, Java for
-  `compose*`, otherwise Rust; and the Xcode version the command names, if it names one.
+  `compose*`, otherwise Rust; and the Xcode version the command names, if it names one. It must
+  also have everything the suite's `needs` names (below).
 - A `remote` project waits while nodes are off or no node has the toolchain. The daemon log says
   "waiting for a node".
 - A project with no suites, only a `test` command (and perhaps a `build`), is placed the same way:
@@ -614,6 +617,54 @@ mode = "remote"      # or "favor-remote", "favor-local", "local"
 - Baseline runs, and landing's lint tier and build floor unless the definition sends them away,
   still run on the coordinator.
 - A project with `[remote_runs]` keeps using `[remote_runs] mode`, which wins over `[placement]`.
+
+## What a suite needs
+
+The toolchain rule above is all MASON can tell from a suite's name. Say the rest in the
+definition:
+
+```toml
+[suite.kotlin-build]
+command = "./gradlew assembleDebug"
+parser = "gradle"
+level = "build"
+needs = ["env:ANDROID_HOME"]
+
+[suite.ios-build]
+command = "xcodegen && xcodebuild build -scheme App"
+parser = "xctest"
+level = "build"
+needs = ["xcodegen"]
+```
+
+- A plain name is a command, looked up on the `PATH` a job gets on the node (`~/.cargo/bin`, the
+  node daemon's own `PATH`, `/opt/homebrew/bin`, `/usr/local/bin` and the system's).
+- `env:NAME` is a variable that must be set, and not empty, in the node daemon's environment (for
+  a LaunchDaemon, its plist's `EnvironmentVariables`, or whatever its start script exports). The
+  node passes its value to the jobs.
+- `mason definition check` refuses any other form.
+- The coordinator asks each node about the needs the current definitions name. A node is sent a
+  suite only if it reports every one of them; a node on an older runtime reports none, so it takes
+  no suite with `needs` until it is updated.
+- `mason node doctor`, on the node, lists each need a paired coordinator asked about, and says
+  which are missing. A missing one does not stop the node taking other work.
+- `needs` is not checked on the coordinator or on GitHub: a suite no node covers goes where the
+  project's mode sends it otherwise (a `remote` project that only has nodes waits).
+
+### A tool nobody declared
+
+A job on a node that fails within 30 seconds of the start of its build or its command, with exit
+status 127 (command not found) or a line that starts with a marker ending `-MISSING` (such as
+`ANDROID-SDK-MISSING`, as a suite's own preflight prints), is not a result. The node is not sent
+that suite again for 30 minutes (the daemon forgets this when it restarts), and the run goes to
+the next place. If the same run comes back to the same node and fails the same way, it is judged.
+
+### The base check of a node's red
+
+On a task's last round, a test still red is run at the merge base before it is called the
+change's. A red found on a node is checked on that node and no other. The failure text and the
+fix task say so. If the node does not take the check within 10 minutes, or gives no result, the
+text says it could not be checked.
 
 ## A node's git state
 
