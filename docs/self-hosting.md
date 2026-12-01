@@ -75,6 +75,8 @@ Every step of a task gets `MASON_TASK_CACHE`, a directory MASON owns under the d
 
 To give each task its own cargo target without the cleanup being your job, set `CARGO_TARGET_DIR=$MASON_TASK_CACHE` in the project's `test` and `build` commands. Parallel tasks still cannot see each other's generated code, and nothing is left behind. The cost is that each task's first build compiles every crate (80 to 215 seconds measured for this repository).
 
+For Xcode projects, `xcode_cache = "$HOME/.cache/mason/xcode-cas"` in the project file (off by default; Xcode 26 or later) gives every task one shared compilation cache: each command of a step or `run_check` on this machine gets `XCODE_XCCONFIG_FILE` naming a settings file that turns the cache on and maps the task's paths to fixed names. The log of a run that used it ends with `xcode cache: H hits, M misses`, and the store is pruned when its disk is under `[disk] floor_gb` (`docs/stages/s1416.md`).
+
 To keep dependencies warm across tasks, add a shared compiler cache: install `sccache` and set `RUSTC_WRAPPER=sccache` in the same commands. Compiled dependencies are then reused from sccache's own store, while workspace crates still build per task. This is optional, and the daemon does not depend on sccache. The project file is yours to change; MASON only provides the directory and its cleanup.
 
 ## The pipeline's worktrees

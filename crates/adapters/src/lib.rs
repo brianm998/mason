@@ -6,6 +6,7 @@ pub mod ci_infra;
 pub mod claude;
 pub mod codex;
 pub mod devices;
+pub mod egress;
 pub mod fake;
 pub mod fakehost;
 pub mod generic;

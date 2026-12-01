@@ -288,7 +288,7 @@ pub struct DebtRow {
 }
 
 /// A batch the landing engine formed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchRow {
     pub id: u64,
     pub project: String,
@@ -1538,6 +1538,23 @@ impl Store {
         })
     }
 
+    /// Take back `suite`'s green on `tree`: something found after the run says it proves
+    /// nothing (a flaky new test), so no later round or task may reuse it.
+    pub fn forget_suite_green(&self, task: u64, tree: &str, suite: &str) -> Result<(), StoreError> {
+        let (t, s) = (tree.to_string(), suite.to_string());
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM evidence WHERE tree = ?1 AND suite = ?2",
+                params![t, s],
+            )?;
+            c.execute(
+                "DELETE FROM task_greens WHERE task = ?1 AND suite = ?2 AND tree = ?3",
+                params![task as i64, s, t],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// `suite` was red in a round of `task`'s test step, with these failing tests (#1289).
     pub fn put_task_step_red(
         &self,
@@ -1599,6 +1616,49 @@ impl Store {
                 params![p, s, ph],
             )?;
             Ok(())
+        })
+    }
+
+    /// Record the wall time of one post-landing re-run of a suite's known-red tests, and the
+    /// test-wait floor it ran under (task 1380).
+    pub fn record_ledger_run(
+        &self,
+        project: &str,
+        task: u64,
+        suite: &str,
+        ms: u64,
+        floor_s: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s) = (project.to_string(), suite.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO ledger_runs(project, task, suite, ms, floor_s, at_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![p, task as i64, s, ms as i64, floor_s as i64, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The `~ledger` re-runs recorded at or after `from_ms`, oldest first.
+    pub fn ledger_runs_since(&self, from_ms: u64) -> Result<Vec<LedgerRun>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT project, task, suite, ms, floor_s, at_ms FROM ledger_runs \
+                 WHERE at_ms >= ?1 ORDER BY at_ms, id",
+            )?;
+            let rows = st.query_map(params![from_ms as i64], |r| {
+                Ok(LedgerRun {
+                    project: r.get(0)?,
+                    task: r.get::<_, i64>(1)? as u64,
+                    suite: r.get(2)?,
+                    ms: r.get::<_, i64>(3)? as u64,
+                    floor_s: r.get::<_, i64>(4)? as u64,
+                    at_ms: r.get::<_, i64>(5)? as u64,
+                })
+            })?;
+            rows.collect()
         })
     }
 
@@ -5524,6 +5584,20 @@ fn marks_of(t: &str) -> std::collections::BTreeMap<String, u64> {
             Some((k.to_string(), v.parse().ok()?))
         })
         .collect()
+}
+
+/// One post-landing re-run of a suite's known-red tests (task 1380).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerRun {
+    pub project: String,
+    pub task: u64,
+    /// The name it ran under, `<suite>~ledger`.
+    pub suite: String,
+    /// Its wall time, waits for the machine included.
+    pub ms: u64,
+    /// `MASON_TEST_MIN_WAIT_S` as it ran.
+    pub floor_s: u64,
+    pub at_ms: u64,
 }
 
 /// How many runs of a test its time is kept for (s634).
