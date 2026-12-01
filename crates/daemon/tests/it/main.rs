@@ -13,6 +13,7 @@ mod abandoned_run;
 mod agent_bin;
 mod apns;
 mod approvals;
+mod attempts;
 mod attention;
 mod audit_e2e;
 mod auto_quarantine;

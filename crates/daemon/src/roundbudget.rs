@@ -15,6 +15,11 @@ pub const TOTAL: usize = 4;
 /// Send-backs with one signature after which the next round gets the note.
 pub const SAME: usize = 2;
 
+/// History entries that record something and send nothing back: they are not counted.
+pub const RUNNER_TIME: &str = "runner time of this round's checks";
+/// An approving review's advice.
+pub const ADVICE: &str = "approved with minor findings";
+
 /// One send-back: the step it came from and the reason given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Round {
@@ -24,7 +29,8 @@ pub struct Round {
 }
 
 /// The send-backs in a feedback history (`## After run N (step): reason` headings), leaving out
-/// the runs in `skip` (conflicts with the base, which have their own limit).
+/// the runs in `skip` (conflicts with the base, which have their own limit) and the entries
+/// that are not send-backs ([`RUNNER_TIME`], [`ADVICE`]).
 pub fn parse(history: &str, skip: &[u64]) -> Vec<Round> {
     history
         .lines()
@@ -40,7 +46,7 @@ pub fn parse(history: &str, skip: &[u64]) -> Vec<Round> {
                 reason: reason.trim().to_string(),
             })
         })
-        .filter(|r| !skip.contains(&r.run))
+        .filter(|r| !skip.contains(&r.run) && r.reason != RUNNER_TIME && r.reason != ADVICE)
         .collect()
 }
 
@@ -107,6 +113,8 @@ pub fn lines(dir: &Path) -> Vec<String> {
         .map(|(sig, n)| format!("{n} x {sig}"))
         .collect();
     v.push(format!("{} send-backs in all", rounds.len()));
+    // What two develop attempts saved and cost (task 1392).
+    v.extend(crate::attempts::lines(dir));
     v
 }
 
@@ -150,6 +158,20 @@ mod tests {
         assert!(trigger(&r).unwrap().contains("same reason"));
         let one = parse(&hist(&[(1, "test", "3 tests red")]), &[]);
         assert!(note(&one).is_none());
+    }
+
+    #[test]
+    fn runner_time_and_review_advice_are_not_send_backs() {
+        let h = hist(&[
+            (1, "develop", RUNNER_TIME),
+            (2, "test", "test red"),
+            (3, "develop", RUNNER_TIME),
+            (4, "review", ADVICE),
+            (5, "review", ADVICE),
+        ]);
+        let r = parse(&h, &[]);
+        assert_eq!(by_reason(&r), vec![("test: test red".to_string(), 1)]);
+        assert!(note(&r).is_none());
     }
 
     #[test]
