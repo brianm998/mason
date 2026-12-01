@@ -466,13 +466,15 @@ fn route_of(
 
 /// After a step ends: file what its agent proposed. A refusal is recorded (it shows with the
 /// owner's interventions) and logged in the step's directory; nothing else is filed for it.
+/// Returns, for each proposal in order, the task it became (`None`: refused).
 pub fn file_from_report(
     d: &Arc<Daemon>,
     task: TaskId,
     project: ProjectId,
     proposals: &[Value],
     dir: &Path,
-) {
+) -> Vec<Option<u64>> {
+    let mut filed = vec![];
     for p in proposals {
         let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
         let f = Filing {
@@ -487,13 +489,17 @@ pub fn file_from_report(
             lookback: None,
         };
         match file(d, &f) {
-            Ok(done) => tracing::info!(
-                task = task.0,
-                filed = done.task.0,
-                route = done.route,
-                "proposal filed"
-            ),
+            Ok(done) => {
+                filed.push(Some(done.task.0));
+                tracing::info!(
+                    task = task.0,
+                    filed = done.task.0,
+                    route = done.route,
+                    "proposal filed"
+                )
+            }
             Err(why) => {
+                filed.push(None);
                 tracing::info!(task = task.0, %why, "proposal refused");
                 crate::attention::intervene(
                     d,
@@ -514,6 +520,7 @@ pub fn file_from_report(
             }
         }
     }
+    filed
 }
 
 // ---- the owner's actions -------------------------------------------------------------------

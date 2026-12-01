@@ -113,7 +113,7 @@ fn silent() -> Value {
 fn replay_card() -> Value {
     json!({
         "summary": "The trd windows job hangs in tests/scan.rs on the base too since task 1000 landed.",
-        "cause": "outside",
+        "cause": "base_red",
         "quote": "SCAN-HANG-LINE",
         "evidence_lines": ["tests/scan.rs:41 SCAN-HANG-LINE"],
         "options": [
@@ -381,7 +381,8 @@ fn a_recommended_retry_releases_the_retry_and_waits_for_the_loop() {
     let card = json!({
         "summary": "The hook refused the push once; trying again may work.",
         "quote": "Rejected",
-        "cause": "outside",
+        "cause": "environment",
+        "evidence_lines": ["rejected by the hook"],
         "options": [
             {"label": "Retry now", "recommended": true, "actions": [
                 {"action": "retry", "note": "again"},
@@ -404,6 +405,8 @@ fn a_recommended_retry_releases_the_retry_and_waits_for_the_loop() {
     let single = json!({
         "summary": "The hook refused the push once.",
         "quote": "Rejected",
+        "cause": "code_defect",
+        "evidence_lines": ["rejected by the hook"],
         "options": [
             {"label": "Retry", "recommended": true, "action": "retry", "note": "again"},
             {"label": "Cancel", "recommended": false, "action": "cancel"}]
@@ -422,6 +425,18 @@ fn a_recommended_retry_releases_the_retry_and_waits_for_the_loop() {
     );
     mason_daemon::autoretry::pass(&w.d);
     assert_eq!(w.retries(u, true), 1, "the loop made the retry");
+    // `mason report` counts the two diagnoses under their causes (task 1395).
+    let by = mason_daemon::report::report(&w.d, None, 1)["diagnoses"].clone();
+    assert_eq!(by["total"], 2, "{by:#}");
+    assert_eq!(
+        by["by_cause"]["environment"],
+        json!({"count": 1, "example_task": t.0})
+    );
+    assert_eq!(
+        by["by_cause"]["code_defect"],
+        json!({"count": 1, "example_task": u.0})
+    );
+    assert_eq!(by["unlabelled"]["count"], 0);
 }
 
 #[test]
