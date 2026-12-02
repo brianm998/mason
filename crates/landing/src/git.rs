@@ -400,14 +400,30 @@ pub enum CatchUp {
 
 /// Bring the branch checked out in `wt` up to date with `base_ref`.
 pub fn catch_up(wt: &Path, base_ref: &str) -> Result<CatchUp, GitError> {
+    catch_up_with(wt, base_ref, &[])
+}
+
+/// [`catch_up`], first merging conflicted JSON files matching `json_union` key-wise (#1550).
+pub fn catch_up_with(
+    wt: &Path,
+    base_ref: &str,
+    json_union: &[String],
+) -> Result<CatchUp, GitError> {
     if is_ancestor(wt, base_ref, "HEAD") {
         return Ok(CatchUp::UpToDate);
     }
     match run(wt, &["merge", "--no-edit", base_ref]) {
         Ok(_) => Ok(CatchUp::Merged),
         Err(e) => {
-            let conflicts =
+            let mut conflicts =
                 run(wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+            if !json_union.is_empty() && !conflicts.trim().is_empty() {
+                let left = crate::jsonunion::resolve_files(wt, json_union, &conflicts);
+                if left.is_empty() && run(wt, &["commit", "--no-edit"]).is_ok() {
+                    return Ok(CatchUp::Merged);
+                }
+                conflicts = left.join("\n");
+            }
             let _ = run(wt, &["merge", "--abort"]);
             if conflicts.trim().is_empty() {
                 Err(e)
