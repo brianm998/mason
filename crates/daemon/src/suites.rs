@@ -4182,7 +4182,10 @@ fn narrow_units_for_step(
     let mut stale: std::collections::BTreeSet<String> = Default::default();
     let mut old_lines: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
     if let Some(Ok(cov)) = &coverage {
-        for p in paths.iter().filter(|p| !mason_testing::glob::matches(&n.tests, p)) {
+        for p in paths
+            .iter()
+            .filter(|p| !mason_testing::glob::matches(&n.tests, p))
+        {
             let same = !cov.dirty
                 && git::run(&c.wt, &["diff", "--name-only", &cov.commit, base, "--", p])
                     .is_ok_and(|o| o.trim().is_empty());
@@ -4473,7 +4476,10 @@ fn old_side_lines(diff: &str) -> Vec<u32> {
 /// and for each that fell back to test names, why.
 fn map_note(uses: &std::collections::BTreeMap<String, mason_testing::narrow::MapUse>) -> String {
     use mason_testing::narrow::MapUse;
-    let mapped = uses.values().filter(|u| matches!(u, MapUse::Mapped(_))).count();
+    let mapped = uses
+        .values()
+        .filter(|u| matches!(u, MapUse::Mapped(_)))
+        .count();
     let fell: Vec<String> = uses
         .iter()
         .filter_map(|(p, u)| match u {
@@ -9720,7 +9726,10 @@ mod narrow_map_tests {
             "a.swift".to_string(),
             MapUse::Mapped(BTreeSet::new()),
         )]));
-        assert!(all.contains("coverage map") && !all.contains("fell back"), "{all}");
+        assert!(
+            all.contains("coverage map") && !all.contains("fell back"),
+            "{all}"
+        );
     }
 
     #[test]
@@ -9728,7 +9737,10 @@ mod narrow_map_tests {
         let wt = Path::new("/w");
         assert_eq!(narrow_map_path(wt, "m/x.json"), Path::new("/w/m/x.json"));
         if let Some(h) = std::env::var_os("HOME") {
-            assert_eq!(narrow_map_path(wt, "~/x.json"), PathBuf::from(h).join("x.json"));
+            assert_eq!(
+                narrow_map_path(wt, "~/x.json"),
+                PathBuf::from(h).join("x.json")
+            );
         }
     }
 }
