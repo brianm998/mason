@@ -782,7 +782,8 @@ fn lines_with_one_target_selection_share_one_cargo_call() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     for id in ["s10", "s11", "s12"] {
         assert!(
-            out.lines().any(|l| l == format!("test cargo-only/{id} ... ok")),
+            out.lines()
+                .any(|l| l == format!("test cargo-only/{id} ... ok")),
             "{out}"
         );
     }
@@ -794,7 +795,14 @@ fn a_red_grouped_run_is_repeated_per_line_to_name_the_failing_script() {
     let bad = cargo_only("cargo test -q -p d --test it -- bad::");
     let (out, code, calls) = run_extras_counting(&[("s10", good.as_str()), ("s11", bad.as_str())]);
     assert_eq!(code, 1, "{out}");
-    assert_eq!(calls.len(), 3, "one grouped call, then one per line: {calls:?}");
+    assert_eq!(
+        calls.len(),
+        3,
+        "one grouped call, then one per line: {calls:?}"
+    );
     assert!(out.contains("MASON-CARGO-ONLY s11 FAILED"), "{out}");
-    assert!(out.lines().any(|l| l == "test cargo-only/s10 ... ok"), "{out}");
+    assert!(
+        out.lines().any(|l| l == "test cargo-only/s10 ... ok"),
+        "{out}"
+    );
 }
