@@ -5130,6 +5130,10 @@ mod tests {
         status_runs: Mutex<Vec<serde_json::Value>>,
         /// Listing by status fails.
         list_fails: Mutex<bool>,
+        /// The next this many artifact downloads answer Azure's 503 `ServerBusy` (#1541).
+        download_fails: Mutex<u32>,
+        /// The file names each download was written to.
+        download_names: Mutex<Vec<String>>,
     }
 
     impl FakeGh {
@@ -5155,6 +5159,8 @@ mod tests {
                 dispatch_lost: Mutex::new(false),
                 status_runs: Mutex::new(vec![]),
                 list_fails: Mutex::new(false),
+                download_fails: Mutex::new(0),
+                download_names: Mutex::new(vec![]),
             })
         }
         fn requests(&self) -> Vec<String> {
@@ -5421,6 +5427,24 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{} {} (download)", r.method, r.url));
+            self.download_names.lock().unwrap().push(
+                dest.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            {
+                let mut n = self.download_fails.lock().unwrap();
+                if *n > 0 {
+                    *n -= 1;
+                    let body = "<?xml version=\"1.0\"?><Error><Code>ServerBusy</Code><Message>Egress is over the account limit.</Message></Error>";
+                    std::fs::write(dest, body).map_err(|e| Transport(e.to_string()))?;
+                    return Ok(Response {
+                        status: 503,
+                        headers: vec![],
+                        body: body.into(),
+                    });
+                }
+            }
             std::fs::copy(&self.zip, dest).map_err(|e| Transport(e.to_string()))?;
             Ok(Response {
                 status: 200,
@@ -7222,6 +7246,82 @@ mod tests {
             "{e:?}"
         );
         assert_eq!(refs(&r.bare), "");
+    }
+
+    /// #1541: a download that fails once (Azure's 503) is tried again; the run's 304 after its
+    /// end still means "completed", so the next poll fetches the artifact.
+    #[test]
+    fn a_503_on_the_artifact_download_is_tried_again_and_collected() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        *gh.download_fails.lock().unwrap() = 1;
+        let s = site(&r, gh.clone(), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let out = execute(&s, &spec("x1541a"), logs.path(), &|| None, &Grant::test());
+        assert!(out.is_ok(), "{:?}", out.err());
+        let names = gh.download_names.lock().unwrap().clone();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let recs: Vec<_> = std::fs::read_dir(logs.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".remote"))
+            .collect();
+        assert_eq!(recs.len(), 1);
+        let st = State::load(&recs[0].path()).unwrap();
+        assert!(st.collected && st.completed, "{st:?}");
+    }
+
+    /// #1541: a download that keeps failing ends the check as environmental, naming the error;
+    /// an error body is never written under the artifact's own name.
+    #[test]
+    fn a_download_that_keeps_failing_is_environmental_and_leaves_no_error_body() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        *gh.download_fails.lock().unwrap() = u32::MAX;
+        let s = site(&r, gh.clone(), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let e = execute(&s, &spec("x1541b"), logs.path(), &|| None, &Grant::test())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&e, Fail::Environmental(w) if w.contains("could not be downloaded")),
+            "{e:?}"
+        );
+        let names = gh.download_names.lock().unwrap().clone();
+        assert_eq!(names.len() as u32, DOWNLOAD_FAILS_MAX, "{names:?}");
+        assert!(names.iter().all(|n| n != "artifact.zip"), "{names:?}");
+    }
+
+    /// #1541: a record saved before the fields existed loads, with today's behaviour.
+    #[test]
+    fn a_record_without_the_download_fields_still_loads() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.remote");
+        let st = State {
+            sha: "abc".into(),
+            completed: true,
+            dl_fails: 2,
+            dl_first_ms: Some(7),
+            ..Default::default()
+        };
+        st.save(&p);
+        let back = State::load(&p).unwrap();
+        assert!(back.completed && back.dl_fails == 2 && back.dl_first_ms == Some(7));
+        let text = std::fs::read_to_string(&p).unwrap();
+        let old: String = text
+            .lines()
+            .filter(|l| !l.starts_with("completed") && !l.starts_with("dl_"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&p, old).unwrap();
+        let back = State::load(&p).unwrap();
+        assert!(!back.completed && back.dl_fails == 0 && back.dl_first_ms.is_none());
     }
 
     #[test]
