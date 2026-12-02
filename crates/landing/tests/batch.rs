@@ -68,6 +68,7 @@ impl Fx {
             base: "main",
             remote: remote.then_some("origin"),
             resolver,
+            json_union: &[],
             max_fold: 3,
             push_backoff: &[],
         }
@@ -605,4 +606,69 @@ fn a_batch_push_the_remote_rejects_once_is_tried_again() {
         panic!("{f:?}")
     };
     assert_eq!(fx.origin_main(), commit);
+}
+
+const CAT: &str = "{\n  \"a\": \"1\"\n}\n";
+
+/// A catalogue on main, then two tasks that each add a key to it.
+fn catalogue_tasks(fx: &Fx, v1: &str, v2: &str) -> [BatchTask; 2] {
+    write_commit(&fx.repo, "L.json", CAT);
+    sh(&fx.repo, &["push", "-q", "origin", "main"]);
+    [fx.branch("t1", "L.json", v1), fx.branch("t2", "L.json", v2)]
+}
+
+#[test]
+fn json_union_lands_two_tasks_adding_different_keys() {
+    let fx = Fx::new();
+    let ts = catalogue_tasks(
+        &fx,
+        "{\n  \"a\": \"1\",\n  \"b\": \"2\"\n}\n",
+        "{\n  \"a\": \"1\",\n  \"c\": \"3\"\n}\n",
+    );
+    let globs = ["*.json".to_string()];
+    let b = Batch {
+        json_union: &globs,
+        ..fx.batch(None, true)
+    };
+    let a = b.assemble(&ts, &nop).unwrap();
+    assert_eq!(a.merged, [1, 2]);
+    assert_eq!(a.resolved, [2]);
+    assert!(a.ejected.is_empty() && a.deferred.is_empty() && a.unkept.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(fx.int_wt.join("L.json")).unwrap(),
+        "{\n  \"a\": \"1\",\n  \"b\": \"2\",\n  \"c\": \"3\"\n}\n"
+    );
+    assert_eq!(sh(&fx.int_wt, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn json_union_leaves_a_key_changed_differently_on_both_sides() {
+    let fx = Fx::new();
+    let ts = catalogue_tasks(&fx, "{\n  \"a\": \"X\"\n}\n", "{\n  \"a\": \"Y\"\n}\n");
+    let globs = ["*.json".to_string()];
+    let b = Batch {
+        json_union: &globs,
+        ..fx.batch(None, true)
+    };
+    let a = b.assemble(&ts, &nop).unwrap();
+    assert_eq!(a.merged, [1]);
+    assert_eq!(a.deferred.len(), 1);
+}
+
+#[test]
+fn a_glob_that_does_not_match_keeps_todays_behaviour() {
+    let fx = Fx::new();
+    let ts = catalogue_tasks(
+        &fx,
+        "{\n  \"a\": \"1\",\n  \"b\": \"2\"\n}\n",
+        "{\n  \"a\": \"1\",\n  \"c\": \"3\"\n}\n",
+    );
+    let globs = ["other/*.json".to_string()];
+    let b = Batch {
+        json_union: &globs,
+        ..fx.batch(None, true)
+    };
+    let a = b.assemble(&ts, &nop).unwrap();
+    assert_eq!(a.merged, [1]);
+    assert_eq!(a.deferred.len(), 1);
 }

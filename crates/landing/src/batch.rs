@@ -51,6 +51,8 @@ pub struct Batch<'a> {
     pub remote: Option<&'a str>,
     /// A command that resolves a merge conflict in the worktree.
     pub resolver: Option<&'a str>,
+    /// Globs of JSON files merged key-wise before the resolver (#1550).
+    pub json_union: &'a [String],
     pub max_fold: u32,
     /// Waits between tries of a develop push the remote rejects transiently (#1247).
     pub push_backoff: &'a [std::time::Duration],
@@ -301,9 +303,18 @@ impl Batch<'_> {
     /// Run the resolver on a conflicted merge. True if it left the merge
     /// complete: no conflict markers left unmerged, committed.
     fn resolve(&self, task: u64, files: &str) -> bool {
+        let mut files = files.to_string();
+        if !self.json_union.is_empty() {
+            let left = crate::jsonunion::resolve_files(self.int_wt, self.json_union, &files);
+            if left.is_empty() {
+                return self.conclude();
+            }
+            files = left.join("\n");
+        }
         let Some(cmd) = self.resolver else {
             return false;
         };
+        let files = files.as_str();
         let ran = crate::proc::output(
             Command::new("sh")
                 .args(["-c", cmd])
@@ -316,6 +327,11 @@ impl Batch<'_> {
         if !matches!(ran, Ok(o) if o.status.success()) {
             return false;
         }
+        self.conclude()
+    }
+
+    /// After a resolution: no conflict markers left, and the merge committed.
+    fn conclude(&self) -> bool {
         let wt = self.int_wt;
         // Staging marks the files resolved, so look for leftover markers after.
         if git::run(wt, &["add", "-A"]).is_err() {
@@ -388,7 +404,9 @@ impl Batch<'_> {
                 let tip = git::rev_parse(self.repo, &base_ref)?;
                 if tip != seen {
                     // The base moved while the batch was verified: fold it in.
-                    if let CatchUp::Conflict(files) = git::catch_up(wt, &base_ref)? {
+                    if let CatchUp::Conflict(files) =
+                        git::catch_up_with(wt, &base_ref, self.json_union)?
+                    {
                         return Ok(Ok(Finish::Conflict(files)));
                     }
                     folds += 1;
