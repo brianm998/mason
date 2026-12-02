@@ -1628,6 +1628,12 @@ pub enum CheckRun {
     Long {
         id: String,
     },
+    /// The check is still going and goes on. The call is answered now so that a short model
+    /// turn reads the context before the provider's prompt cache lapses; the agent calls
+    /// `run_check` again and the next call attaches to the same run.
+    Running {
+        summary: String,
+    },
     Unknown,
 }
 
@@ -2030,6 +2036,10 @@ impl ContractHandle {
                             "check {name}: {}. {summary}",
                             if passed { "PASSED" } else { "FAILED" }
                         ),
+                    },
+                    CheckRun::Running { summary } => ToolReply {
+                        ok: true,
+                        text: format!("check {name}: STILL RUNNING. {summary}"),
                     },
                     CheckRun::Long { id } => {
                         st.suspended_check = Some(id);

@@ -398,7 +398,15 @@ impl<'a> StepRunner<'a> {
                     }
                     Some(AgentEvent::Text(_)) => go_live(&spec),
                     Some(ev @ (AgentEvent::Context { .. } | AgentEvent::Compacted { .. })) => {
-                        r.context.observe(&ev)
+                        r.context.observe(&ev);
+                        if let (Some(f), AgentEvent::Context { .. }) = (&spec.on_agent_event, &ev) {
+                            f(&ev);
+                        }
+                    }
+                    Some(ev @ AgentEvent::CacheTurn { .. }) => {
+                        if let Some(f) = &spec.on_agent_event {
+                            f(&ev);
+                        }
                     }
                     Some(AgentEvent::Finished(o)) => break o,
                     None => {
