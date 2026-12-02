@@ -1390,8 +1390,13 @@ pub struct ProjectCfg {
     /// (`hold_back_secs`, default 7200; 0 turns the hold off) (s398).
     pub hold_back_secs: u64,
     /// How many tasks beyond the LLM limit may be in agent steps at once while their agents are
-    /// parked on checks (`park_extra`; default: the limit) (#765, decision 0749).
+    /// parked on checks (`park_extra`; default: half the limit, since #1526; was the limit) (#765, decision 0749).
     pub park_extra: Option<u32>,
+    /// Tokens of context parked agents may hold before nothing new is admitted
+    /// (`park_context`; default 2,000,000; 0 turns it off) (#1526).
+    pub park_context: Option<u64>,
+    /// Hold urgent tasks too when the usage window will not last (`pace_urgent`) (#1526).
+    pub pace_urgent: bool,
     /// Tasks admitted and not yet landed, failed or canceled that a project may have at once
     /// (`max_in_flight`; 0 or absent: no cap) (#1275).
     pub max_in_flight: Option<u32>,
@@ -2553,6 +2558,14 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .get("park_extra")
             .and_then(|v| v.as_integer())
             .map(|n| n.clamp(0, u32::MAX as i64) as u32),
+        park_context: doc
+            .get("park_context")
+            .and_then(|v| v.as_integer())
+            .map(|n| n.max(0) as u64),
+        pace_urgent: doc
+            .get("pace_urgent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         hold_back_ignore: doc
             .get("hold_back_ignore")
             .and_then(|v| v.as_array())

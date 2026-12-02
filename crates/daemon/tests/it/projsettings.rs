@@ -330,6 +330,8 @@ fn every_writable_key_sets_and_unsets_with_comments_intact() {
         ("auto_retry", json!(false)),
         ("hold_back_ignore", json!(["a"])),
         ("park_extra", json!(2)),
+        ("park_context", json!(1000000)),
+        ("pace_urgent", json!(true)),
         ("small_run_s", json!(10)),
         ("max_in_flight", json!(3)),
         ("stuck_after_h", json!(12)),
