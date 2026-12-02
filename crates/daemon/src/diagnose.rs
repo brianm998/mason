@@ -714,7 +714,9 @@ fn diagnose(
             "NOTE: this task has not failed. It is stuck: it has been {how} with no progress \
              (health finding `{key}`). Look at why. You may fix it only with an option whose \
              action is `unblock` (release the task's blockers) or `release_holder` (stop its \
-             stuck command host), recommended and applied by MASON by itself, or give `handoff`.\n\n{text}"
+             stuck command host), recommended and applied by MASON by itself, or give `handoff` \
+             with a `brief`. Whichever you give, `submit_diagnosis` also needs `cause` and \
+             `evidence_lines`, or it is refused.\n\n{text}"
         ),
         _ => text,
     };
@@ -785,13 +787,21 @@ fn diagnose(
         return;
     }
     let StepEnd::Accepted { submission, .. } = report.end else {
-        tracing::info!(task = task.0, "the diagnosis ended without a verdict");
+        let end = end_name(&report.end);
+        tracing::info!(task = task.0, end = %end, "the diagnosis ended without a verdict");
         // Counted all the same, so a session that never answers is not tried again and again.
-        // The row is never a card or words about the task (`card_text`).
+        // The row is never a card or words about the task (`card_text`). It keeps how the
+        // session ended and what it called, so the cause can be read from the row (s1535).
         let _ = d.store.add_diagnosis(
             task.0,
             "none",
-            &json!({"ran_on": ran_on}).to_string(),
+            &json!({
+                "ran_on": ran_on,
+                "end": end,
+                "rejections": report.rejections,
+                "tool_calls": report.tool_calls,
+            })
+            .to_string(),
             "none",
             now_ms(),
             failed_at,
@@ -809,6 +819,58 @@ fn diagnose(
         o.insert("ran_on".into(), json!(ran_on));
     }
     record_verdict(d, c.task, submission);
+}
+
+/// How a session that gave no verdict ended, in words a row can keep: `deadline`, `no_submission`
+/// (it stopped without calling the tool), `crash: ..`, `host_lost: ..`, `hold`, `asked`, ...
+pub fn end_name(end: &StepEnd) -> String {
+    use mason_adapters::runner::FailReason;
+    match end {
+        StepEnd::Accepted { .. } => "accepted".into(),
+        StepEnd::ExplorationRequested { .. } => "exploration_requested".into(),
+        StepEnd::Asked { .. } => "asked".into(),
+        StepEnd::Suspended { .. } => "suspended".into(),
+        StepEnd::Hold(_) => "hold".into(),
+        StepEnd::Failed(FailReason::NoResult { .. }) => "no_submission".into(),
+        StepEnd::Failed(FailReason::Timeout) => "deadline".into(),
+        StepEnd::Failed(FailReason::Crash { detail }) => format!("crash: {detail}"),
+        StepEnd::Failed(FailReason::HostLost { detail }) => format!("host_lost: {detail}"),
+    }
+}
+
+/// Sessions in a row that ended without a verdict before the daemon says so.
+pub const NO_VERDICT_STREAK: usize = 3;
+
+/// One alert when the last [`NO_VERDICT_STREAK`] diagnoses all ended without a verdict: the
+/// recovery path is probably broken, not the tasks.
+pub fn no_verdict_alert(rows: &[DiagnosisRow]) -> Option<(String, String, String)> {
+    let last: Vec<&DiagnosisRow> = rows
+        .iter()
+        .filter(|r| !is_cause(r) || r.verdict == "none")
+        .rev()
+        .take(NO_VERDICT_STREAK)
+        .collect();
+    if last.len() < NO_VERDICT_STREAK || !last.iter().all(|r| r.verdict == "none") {
+        return None;
+    }
+    let ends: Vec<String> = last
+        .iter()
+        .map(|r| {
+            serde_json::from_str::<Value>(&r.args)
+                .ok()
+                .and_then(|a| a["end"].as_str().map(String::from))
+                .unwrap_or_else(|| "not recorded".into())
+        })
+        .collect();
+    Some((
+        format!("diagnosis-no-verdict:{}", last[0].id),
+        "needs_you".to_string(),
+        format!(
+            "The last {NO_VERDICT_STREAK} recovery sessions ended without a verdict (ends: {}); \
+             see `mason task diagnosis <id>`",
+            ends.join(", ")
+        ),
+    ))
 }
 
 /// The checkout of the base [`diagnose`] made for a session, removed when the session is over.
@@ -1228,6 +1290,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
             )
         })
         .chain(crate::diagcause::alerts(d))
+        .chain(no_verdict_alert(&d.store.diagnoses(None).unwrap_or_default()))
         .chain(crate::recovery::alerts(d))
         .chain(applied_alerts(d))
         .collect()
