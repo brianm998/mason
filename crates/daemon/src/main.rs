@@ -134,6 +134,10 @@ fn main() {
                 cfg.fetch_alert_after =
                     Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
             }
+            "--agent-run-park-ms" => {
+                cfg.agent_run_park_after =
+                    Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
+            }
             "--introspect-ms" => {
                 cfg.introspect_interval =
                     Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
