@@ -344,6 +344,16 @@ fn dir_target(
     })
 }
 
+/// The modules of a directory target with their text, as selection reads them: what the
+/// coverage map hashes to see which modules changed since it was made.
+pub fn module_texts(
+    t: &TestTarget,
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    dir_target(t, files, read).map_or_else(Vec::new, |d| d.mods)
+}
+
 /// One changed `src` file: does `text` (a test target's source) depend on it?
 fn references(p: &Pkg, same_package: bool, changed_rel: &str, content: &str, text: &str) -> bool {
     // Tests that run the crate's binaries, or include its source by path, depend on all of it.
@@ -538,6 +548,210 @@ fn reaches_all(path: &str, named: &str) -> bool {
         || (!path.is_empty() && named.contains(path))
 }
 
+/// The functions of Rust source `text` as (name, first line, last line), 1-based, innermost
+/// last. A light scanner: it skips comments, strings and char literals, and takes a body from
+/// the first `{` after `fn name` outside parentheses; a declaration ending in `;` has none.
+pub fn fn_spans(text: &str) -> Vec<(String, u32, u32)> {
+    let b: Vec<char> = text.chars().collect();
+    let mut out = vec![];
+    let mut line = 1u32;
+    let mut depth = 0i32;
+    // (name, line of `fn`, nesting of ()[] since the name)
+    let mut pending: Option<(String, u32, i32)> = None;
+    let mut stack: Vec<(i32, String, u32)> = vec![];
+    let mut i = 0;
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            '\n' => line += 1,
+            '/' if b.get(i + 1) == Some(&'/') => {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '/' if b.get(i + 1) == Some(&'*') => {
+                let mut n = 0;
+                while i < b.len() {
+                    if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+                        n += 1;
+                        i += 2;
+                    } else if b[i] == '*' && b.get(i + 1) == Some(&'/') {
+                        n -= 1;
+                        i += 2;
+                        if n == 0 {
+                            break;
+                        }
+                    } else {
+                        if b[i] == '\n' {
+                            line += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            'r' if i == 0 || !ident(b[i - 1]) => {
+                // A raw string r#"..."#, or an identifier starting with r.
+                let mut j = i + 1;
+                while b.get(j) == Some(&'#') {
+                    j += 1;
+                }
+                if b.get(j) == Some(&'"') && (j > i + 1 || b.get(i + 1) == Some(&'"')) {
+                    let hashes = j - i - 1;
+                    j += 1;
+                    while j < b.len() {
+                        if b[j] == '"' && (1..=hashes).all(|k| b.get(j + k) == Some(&'#')) {
+                            j += hashes;
+                            break;
+                        }
+                        if b[j] == '\n' {
+                            line += 1;
+                        }
+                        j += 1;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < b.len() && b[i] != '"' {
+                    if b[i] == '\\' {
+                        i += 1;
+                    }
+                    if b.get(i) == Some(&'\n') {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            '\'' => {
+                // A char literal ('x', '\n') or a lifetime ('a).
+                if b.get(i + 1) == Some(&'\\') {
+                    i += 2;
+                    while i < b.len() && b[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                } else if b.get(i + 2) == Some(&'\'') {
+                    i += 3;
+                    continue;
+                }
+            }
+            '(' | '[' => {
+                if let Some(p) = pending.as_mut() {
+                    p.2 += 1;
+                }
+            }
+            ')' | ']' => {
+                if let Some(p) = pending.as_mut() {
+                    p.2 -= 1;
+                }
+            }
+            ';' => {
+                if pending.as_ref().is_some_and(|p| p.2 <= 0) {
+                    pending = None;
+                }
+            }
+            '{' => {
+                if let Some((n, l, nest)) = pending.take() {
+                    if nest <= 0 {
+                        stack.push((depth, n, l));
+                    } else {
+                        pending = Some((n, l, nest));
+                    }
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if stack.last().is_some_and(|(d, _, _)| *d == depth) {
+                    if let Some((_, n, l)) = stack.pop() {
+                        out.push((n, l, line));
+                    }
+                }
+            }
+            'f' if (i == 0 || !ident(b[i - 1]))
+                && b.get(i + 1) == Some(&'n')
+                && b.get(i + 2).is_some_and(|c| c.is_whitespace()) =>
+            {
+                let mut j = i + 2;
+                while b.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                let st = j;
+                while b.get(j).is_some_and(|c| ident(*c)) {
+                    j += 1;
+                }
+                if j > st {
+                    pending = Some((b[st..j].iter().collect(), line, 0));
+                    i = j;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The names of the functions holding every line of `lines` (1-based) in `text`; `None` when a
+/// line is outside any function (a struct, a const, a signature's attribute, an import).
+pub fn fns_holding(text: &str, lines: &BTreeSet<u32>) -> Option<BTreeSet<String>> {
+    if lines.is_empty() {
+        return None;
+    }
+    let spans = fn_spans(text);
+    let mut names = BTreeSet::new();
+    for l in lines {
+        let here: Vec<&str> = spans
+            .iter()
+            .filter(|(_, a, z)| a <= l && l <= z)
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        if here.is_empty() {
+            return None;
+        }
+        names.extend(here.into_iter().map(String::from));
+    }
+    Some(names)
+}
+
+/// The new-side lines each file of a zero-context unified diff (`git diff -U0`) touches. A pure
+/// deletion counts as the line it follows.
+pub fn changed_lines(diff: &str) -> BTreeMap<String, BTreeSet<u32>> {
+    let mut out: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut cur: Option<String> = None;
+    for l in diff.lines() {
+        if let Some(f) = l.strip_prefix("+++ ") {
+            cur = f.strip_prefix("b/").map(String::from);
+        } else if l.starts_with("--- ") {
+            continue;
+        } else if let (Some(r), Some(f)) = (l.strip_prefix("@@ "), cur.as_ref()) {
+            let Some(plus) = r.split_whitespace().find(|w| w.starts_with('+')) else {
+                continue;
+            };
+            let (a, n) = plus[1..].split_once(',').unwrap_or((&plus[1..], "1"));
+            let (Ok(a), Ok(n)) = (a.parse::<u32>(), n.parse::<u32>()) else {
+                continue;
+            };
+            let set = out.entry(f.clone()).or_default();
+            if n == 0 {
+                set.insert(a.max(1));
+            } else {
+                set.extend(a..a + n);
+            }
+        }
+    }
+    out
+}
+
 /// The affected test targets for `changed` paths. `files` is every tracked path, `read` gives a
 /// file's text by its workspace-relative path. `named` is the text of the suite's commands: a
 /// changed path it names runs everything.
@@ -563,6 +777,23 @@ pub fn select_with(
     named: &str,
     cov: Option<&CoverageMap>,
 ) -> Pick {
+    select_lines(pkgs, changed, files, read, named, cov, &BTreeMap::new())
+}
+
+/// [`select_with`] knowing the new-side lines each changed file touches ([`changed_lines`]).
+/// With a map that holds per-test function sets (#1585), a changed `src` file whose touched
+/// lines all sit in functions the map knows picks the tests that ran one of those functions, by
+/// name, in each module the map still fits; any other change to a file keeps the file-level pick.
+/// A module the map does not list, or whose text changed since, runs whole.
+pub fn select_lines(
+    pkgs: &[Pkg],
+    changed: &[String],
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    named: &str,
+    cov: Option<&CoverageMap>,
+    lines: &BTreeMap<String, BTreeSet<u32>>,
+) -> Pick {
     let mut out: BTreeMap<String, Group> = BTreeMap::new();
     // Directory targets by root file, and the modules selected in them: (package, target) to
     // module names. Modules are a heuristic (decision 0696); the landing batch runs `it` whole.
@@ -580,9 +811,12 @@ pub fn select_with(
     // name scan.
     let fitting = |t: &TestTarget| {
         cov.filter(|m| {
-            m.target == t.src && m.main_hash == hash_text(&read(&t.src).unwrap_or_default())
+            m.target == t.src
+                && (!m.mod_hashes.is_empty()
+                    || m.main_hash == hash_text(&read(&t.src).unwrap_or_default()))
         })
     };
+    let mut picked_tests: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut fell_back: BTreeSet<(String, String)> = BTreeSet::new();
     // Packages run whole, with the targets of their dependents.
     let mut whole: BTreeSet<&str> = BTreeSet::new();
@@ -726,7 +960,29 @@ pub fn select_with(
                     // nor `main.rs` itself makes every module reference the change.
                     let map = fitting(t);
                     let full = format!("{}/{rel}", p.dir);
+                    // The functions the diff touched, when it says and the map knows them all.
+                    let keys: Option<BTreeSet<String>> = lines
+                        .get(&full)
+                        .and_then(|ls| fns_holding(&content, ls))
+                        .map(|ns| ns.iter().map(|n| crate::covmap::fn_key(&full, n)).collect())
+                        .filter(|ks: &BTreeSet<String>| {
+                            map.is_some_and(|c| c.has_tests() && ks.iter().all(|k| c.knows_fn(k)))
+                        });
                     for (m, text) in &d.mods {
+                        let key = (q.name.clone(), t.name.clone());
+                        if let Some(c) = map.filter(|c| !c.mod_hashes.is_empty()) {
+                            if !c.module_fits(m, text) {
+                                // New or changed since the map: nothing is known of it.
+                                picked.entry(key).or_default().insert(m.clone());
+                                continue;
+                            }
+                            if let Some(ks) = &keys {
+                                let hit: Vec<String> =
+                                    c.tests_running(m, ks).map(String::from).collect();
+                                picked_tests.entry(key).or_default().extend(hit);
+                                continue;
+                            }
+                        }
                         let (covered, scan) = match map {
                             Some(c) => {
                                 let listed = c.modules.get(m);
@@ -779,7 +1035,13 @@ pub fn select_with(
         }
     }
     // More than half of a target's modules: the filter list saves little, run it whole.
+    for key in picked_tests.keys() {
+        picked.entry(key.clone()).or_default();
+    }
     for ((pkg, target), mods) in picked {
+        let by_test = picked_tests
+            .remove(&(pkg.clone(), target.clone()))
+            .unwrap_or_default();
         let total = pkgs
             .iter()
             .filter(|q| q.name == pkg)
@@ -787,12 +1049,13 @@ pub fn select_with(
             .find(|t| t.name == target)
             .and_then(|t| dirs.get(&t.src))
             .map_or(0, |d| d.mods.len());
-        let how = pkgs
+        let cmap = pkgs
             .iter()
             .filter(|q| q.name == pkg)
             .flat_map(|q| &q.tests)
             .find(|t| t.name == target)
-            .and_then(&fitting)
+            .and_then(&fitting);
+        let how = cmap
             .map(|m| {
                 let back = fell_back.contains(&(pkg.clone(), target.clone()));
                 format!(
@@ -806,18 +1069,30 @@ pub fn select_with(
                 )
             })
             .unwrap_or_else(|| "by name scan (no coverage map)".to_string());
+        // Tests of a module that runs whole need no name of their own.
+        let by_test: BTreeSet<String> = by_test
+            .into_iter()
+            .filter(|t| !mods.iter().any(|m| t.starts_with(&format!("{m}::"))))
+            .collect();
+        let all_tests = cmap.map_or(0, |m| m.tests.len());
+        let n_picked = by_test.len() + cmap.map_or(0, |m| mods.iter().map(|x| m.tests_in(x)).sum());
         let g = out.entry(pkg).or_default();
-        if mods.len() * 2 > total {
+        if mods.len() * 2 > total || (all_tests > 0 && n_picked * 2 > all_tests) {
             g.tests.insert(target);
         } else {
-            g.notes.push(format!(
-                "{target}: {} of {total} modules, {how}",
-                mods.len()
-            ));
+            g.notes.push(if by_test.is_empty() {
+                format!("{target}: {} of {total} modules, {how}", mods.len())
+            } else {
+                format!(
+                    "{target}: {} of {all_tests} tests (by function) and {} of {total} modules, {how}",
+                    by_test.len(),
+                    mods.len()
+                )
+            });
             g.modules
                 .entry(target)
                 .or_default()
-                .extend(mods.iter().map(|m| format!("{m}::")));
+                .extend(mods.iter().map(|m| format!("{m}::")).chain(by_test));
         }
     }
     Pick::Some(out)
@@ -1491,6 +1766,7 @@ mod tests {
                 .iter()
                 .map(|(m, f)| (m.to_string(), f.iter().map(|s| s.to_string()).collect()))
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -1634,5 +1910,169 @@ mod tests {
             true,
         );
         assert!(b.contains("--test it") && !b.contains("mod_a"), "{b}");
+    }
+
+    const SHAPES: &str = "pub const K: u32 = 1;\n\npub fn area() -> u32 {\n    helper() + 1\n}\n\nfn helper() -> u32 {\n    2\n}\n\npub fn other() {}\n";
+
+    /// A map with per-test function sets for the three modules of `with_dir_target`.
+    fn fn_map(fx: &Fx) -> CoverageMap {
+        let k = |f: &str| format!("crates/leaf/src/shapes.rs::{f}");
+        let set = |fs: &[&str]| fs.iter().map(|f| k(f)).collect::<BTreeSet<_>>();
+        let tests = BTreeMap::from([
+            ("mod_a::t1".to_string(), set(&["area", "helper"])),
+            ("mod_b::t2".to_string(), set(&["area"])),
+            ("mod_b::t3".to_string(), set(&["other"])),
+            ("mod_c::t4".to_string(), set(&["other"])),
+            ("mod_c::t5".to_string(), set(&["other"])),
+            ("mod_c::t6".to_string(), set(&["other"])),
+        ]);
+        let mut m = map_for(
+            fx,
+            &[
+                ("mod_a", &["crates/leaf/src/shapes.rs"]),
+                ("mod_b", &["crates/leaf/src/shapes.rs"]),
+                ("mod_c", &["crates/leaf/src/shapes.rs"]),
+            ],
+        );
+        m.tests = tests;
+        m.mod_hashes = ["mod_a", "mod_b", "mod_c"]
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    hash_text(&fx.files[&format!("crates/leaf/tests/it/{n}.rs")]),
+                )
+            })
+            .collect();
+        m
+    }
+
+    fn rendered_lines(fx: &Fx, lines: &[(&str, &[u32])], cov: Option<&CoverageMap>) -> Vec<String> {
+        let changed = vec!["crates/leaf/src/shapes.rs".to_string()];
+        let files: Vec<String> = fx.files.keys().cloned().collect();
+        let lines = lines
+            .iter()
+            .map(|(f, ls)| (f.to_string(), ls.iter().copied().collect()))
+            .collect();
+        match select_lines(
+            &fx.pkgs,
+            &changed,
+            &files,
+            &|p| fx.files.get(p).cloned(),
+            "x",
+            cov,
+            &lines,
+        ) {
+            Pick::Some(g) => it_lines(render(&g)),
+            Pick::All { because } => vec![format!("ALL {because}")],
+        }
+    }
+
+    const SH: &str = "crates/leaf/src/shapes.rs";
+
+    #[test]
+    fn a_change_to_a_function_two_tests_cover_picks_those_two() {
+        let mut fx = with_dir_target();
+        fx.files.insert(SH.into(), SHAPES.into());
+        let m = fn_map(&fx);
+        // Line 4 is inside `area`.
+        assert_eq!(
+            rendered_lines(&fx, &[(SH, &[4])], Some(&m)),
+            vec!["-p leaf --test it -- mod_a::t1 mod_b::t2"]
+        );
+    }
+
+    #[test]
+    fn a_change_outside_any_function_picks_by_file() {
+        let mut fx = with_dir_target();
+        fx.files.insert(SH.into(), SHAPES.into());
+        let mut m = fn_map(&fx);
+        m.modules.insert("mod_c".into(), BTreeSet::new());
+        // Line 1 is the const: every module whose set holds the file runs, whole.
+        assert_eq!(
+            rendered_lines(&fx, &[(SH, &[1])], Some(&m)),
+            vec!["-p leaf --test it -- mod_a:: mod_b::"]
+        );
+    }
+
+    #[test]
+    fn a_function_the_map_does_not_know_falls_back_to_the_file_pick() {
+        let mut fx = with_dir_target();
+        let text = format!("{SHAPES}pub fn fresh() {{}}\n");
+        fx.files.insert(SH.into(), text);
+        let m = fn_map(&fx);
+        // Line 12 is `fresh`, in no test's set: the file-level pick (modules a, b, c all hold
+        // the file) runs the target whole, never fewer tests than that.
+        assert_eq!(
+            rendered_lines(&fx, &[(SH, &[12])], Some(&m)),
+            vec!["-p leaf --test it"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_file_keeps_the_name_scan() {
+        let mut fx = with_dir_target();
+        fx.files.insert(SH.into(), SHAPES.into());
+        let mut m = fn_map(&fx);
+        for fs in m.modules.values_mut() {
+            fs.clear();
+        }
+        m.tests.values_mut().for_each(BTreeSet::clear);
+        assert_eq!(
+            rendered_lines(&fx, &[(SH, &[4])], Some(&m)),
+            vec!["-p leaf --test it -- mod_a::"]
+        );
+    }
+
+    #[test]
+    fn a_new_module_runs_whole_while_old_modules_keep_their_entries() {
+        let mut fx = with_dir_target();
+        fx.files.insert(SH.into(), SHAPES.into());
+        let m = fn_map(&fx);
+        let main = fx.files["crates/leaf/tests/it/main.rs"].clone() + "mod mod_d;\n";
+        fx.files.insert("crates/leaf/tests/it/main.rs".into(), main);
+        fx.files
+            .insert("crates/leaf/tests/it/mod_d.rs".into(), "fn t() {}\n".into());
+        // main.rs changed since the map, yet the map still serves the unchanged modules.
+        assert_eq!(
+            rendered_lines(&fx, &[(SH, &[4])], Some(&m)),
+            vec!["-p leaf --test it -- mod_a::t1 mod_b::t2 mod_d::"]
+        );
+    }
+
+    #[test]
+    fn a_module_changed_since_the_map_runs_whole() {
+        let mut fx = with_dir_target();
+        fx.files.insert(SH.into(), SHAPES.into());
+        let m = fn_map(&fx);
+        fx.files.insert(
+            "crates/leaf/tests/it/mod_c.rs".into(),
+            "fn t2() {}\n".into(),
+        );
+        assert_eq!(
+            rendered_lines(&fx, &[(SH, &[4])], Some(&m)),
+            vec!["-p leaf --test it -- mod_a::t1 mod_b::t2 mod_c::"]
+        );
+    }
+
+    #[test]
+    fn functions_and_changed_lines_are_read_from_source_and_diff() {
+        let src = "fn a() {\n    let s = \"}\"; // }\n    let c = '}';\n}\nstruct S {\n    x: u8,\n}\nimpl S {\n    fn b(&self) -> [u8; 2] {\n        [1, 2]\n    }\n    fn decl(&self);\n}\n";
+        let spans = fn_spans(src);
+        assert_eq!(
+            spans,
+            vec![("a".to_string(), 1, 4), ("b".to_string(), 9, 11)]
+        );
+        let ls = |v: &[u32]| v.iter().copied().collect::<BTreeSet<u32>>();
+        assert_eq!(
+            fns_holding(src, &ls(&[2, 10])),
+            Some(BTreeSet::from(["a".to_string(), "b".to_string()]))
+        );
+        assert_eq!(fns_holding(src, &ls(&[2, 6])), None);
+        let d = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -3,0 +4,2 @@ fn q\n+a\n+b\n@@ -9 +11 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\n-f\n";
+        assert_eq!(
+            changed_lines(d),
+            BTreeMap::from([("x.rs".to_string(), ls(&[4, 5, 11, 21]))])
+        );
     }
 }
