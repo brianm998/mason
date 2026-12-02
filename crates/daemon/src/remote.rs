@@ -1159,6 +1159,13 @@ struct State {
     pickup_s: Option<u64>,
     runs_on: String,
     collected: bool,
+    /// The run was seen `completed`: a 304 later (its ETag does not change after the end) still
+    /// means "completed", so a failed artifact download is tried again (#1541).
+    completed: bool,
+    /// Artifact downloads that failed (an error, not "no such artifact") since the run ended,
+    /// and when the first did.
+    dl_fails: u32,
+    dl_first_ms: Option<u64>,
     /// GitHub finished the run while no thread of ours was collecting it, and its units were
     /// given back (#787). The record is still attachable: a later call for the same run
     /// clears this and collects the result from GitHub.
@@ -1200,6 +1207,9 @@ impl State {
                 ("pickup_s", opt(self.pickup_s)),
                 ("runs_on", self.runs_on.clone()),
                 ("collected", (self.collected as u8).to_string()),
+                ("completed", (self.completed as u8).to_string()),
+                ("dl_fails", self.dl_fails.to_string()),
+                ("dl_first_ms", opt(self.dl_first_ms)),
                 ("released", (self.released as u8).to_string()),
                 ("ref_deleted", (self.ref_deleted as u8).to_string()),
                 ("dispatched", (self.dispatched as u8).to_string()),
@@ -1250,6 +1260,9 @@ impl State {
             pickup_s: n("pickup_s"),
             runs_on: s("runs_on"),
             collected: flag("collected"),
+            completed: flag("completed"),
+            dl_fails: s("dl_fails").parse().unwrap_or(0),
+            dl_first_ms: n("dl_first_ms"),
             released: flag("released"),
             ref_deleted: flag("ref_deleted"),
             dispatched: flag("dispatched"),
@@ -2111,7 +2124,7 @@ pub fn execute(
                 site.poll_s,
                 st.run_id.is_some(),
                 st.picked_ms.is_some(),
-                artifact_misses > 0,
+                artifact_misses > 0 || st.dl_fails > 0,
                 waited,
                 deadline,
             ),
@@ -2444,7 +2457,7 @@ fn poll(
                     id,
                     // Unchanged since the last look: a run that ended is looked at again only
                     // while its artifact is awaited.
-                    status: if *misses > 0 {
+                    status: if *misses > 0 || st.completed || st.dl_fails > 0 {
                         "completed".into()
                     } else if st.picked_ms.is_some() {
                         "in_progress".into()
@@ -2523,6 +2536,10 @@ fn poll(
     if st.picked_ms.is_none() {
         st.picked_ms = Some(now);
     }
+    if !st.completed {
+        st.completed = true;
+        st.save(rec);
+    }
     let conclusion = run.conclusion.clone().unwrap_or_default();
     if conclusion == "startup_failure" {
         return Ok(Step::Fail(format!(
@@ -2539,12 +2556,17 @@ fn poll(
         let mut cut: Vec<(u32, Vec<u8>)> = vec![];
         for k in st.shards.clone() {
             let zip = scratch.join(format!("artifact-{k}.zip"));
-            if !site
-                .gh
-                .download_artifact(run.id, &artifact_name(true, k), &zip)?
-            {
-                absent.push(k);
-                continue;
+            match download(site, st, rec, run.id, &artifact_name(true, k), &zip, now)? {
+                Dl::Got(true) => {}
+                Dl::Got(false) => {
+                    absent.push(k);
+                    continue;
+                }
+                Dl::Retry => {
+                    poller.observe(secs, Observed::Changed { etag: None });
+                    return Ok(Step::Wait);
+                }
+                Dl::Fail(why) => return Ok(Step::Fail(why)),
             }
             let into = scratch.join(format!("files-{k}"));
             std::fs::create_dir_all(&into).map_err(|e| {
@@ -2588,7 +2610,15 @@ fn poll(
         return Ok(Step::Parts(got, absent));
     }
     let zip = scratch.join("artifact.zip");
-    if !site.gh.download_artifact(run.id, ARTIFACT, &zip)? {
+    let got = match download(site, st, rec, run.id, ARTIFACT, &zip, now)? {
+        Dl::Got(b) => b,
+        Dl::Retry => {
+            poller.observe(secs, Observed::Changed { etag: None });
+            return Ok(Step::Wait);
+        }
+        Dl::Fail(why) => return Ok(Step::Fail(why)),
+    };
+    if !got {
         *misses += 1;
         // Artifacts can lag the run's end by a moment.
         if *misses >= 3 {
@@ -2617,6 +2647,59 @@ fn poll(
             }
         }
         Err(e) => Ok(Step::Fail(format!("run {}: {e}", run.url))),
+    }
+}
+
+/// How many failed artifact downloads, or how long after the first, end the check (#1541).
+const DOWNLOAD_FAILS_MAX: u32 = 5;
+const DOWNLOAD_FAILS_WINDOW_MS: u64 = 15 * 60 * 1000;
+
+enum Dl {
+    /// The download finished (`true`) or the run has no such artifact (`false`).
+    Got(bool),
+    /// The download failed; look again at the next poll.
+    Retry,
+    /// It failed too often: the check ends as an environmental failure with this reason.
+    Fail(String),
+}
+
+/// Download one artifact. An error from GitHub or the blob store (Azure's 503 `ServerBusy`)
+/// is counted and tried again at the next poll, and ends the check after a bounded number of
+/// failures or time. A rate limit is the poller's to wait out.
+fn download(
+    site: &Site,
+    st: &mut State,
+    rec: &Path,
+    run: u64,
+    name: &str,
+    zip: &Path,
+    now: u64,
+) -> Result<Dl, mason_adapter_api::service::ApiError> {
+    match site.gh.download_artifact(run, name, zip) {
+        Ok(b) => {
+            if st.dl_fails > 0 {
+                st.dl_fails = 0;
+                st.dl_first_ms = None;
+                st.save(rec);
+            }
+            Ok(Dl::Got(b))
+        }
+        Err(e) if matches!(e.kind, ErrorKind::RateLimited { .. }) => Err(e),
+        Err(e) => {
+            st.dl_fails += 1;
+            let first = *st.dl_first_ms.get_or_insert(now);
+            st.save(rec);
+            if st.dl_fails >= DOWNLOAD_FAILS_MAX
+                || now.saturating_sub(first) >= DOWNLOAD_FAILS_WINDOW_MS
+            {
+                Ok(Dl::Fail(format!(
+                    "the artifact of run {run} could not be downloaded ({} failures since the run ended): {e}",
+                    st.dl_fails
+                )))
+            } else {
+                Ok(Dl::Retry)
+            }
+        }
     }
 }
 
