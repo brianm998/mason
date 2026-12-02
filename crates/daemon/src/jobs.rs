@@ -1108,6 +1108,11 @@ fn wait_open(c: &Ctx) -> Result<(), ()> {
 fn get_lease(c: &Ctx) -> Result<(), ()> {
     loop {
         wait_open(c)?;
+        // A run that was canceled, retried or superseded starts nothing more (#1528).
+        if !still_open(c) {
+            c.release_lease();
+            return Err(());
+        }
         let have = c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         if !have {
             match acquire(c) {
@@ -6377,6 +6382,14 @@ fn settle_all(
             }
             _ => return Some(report),
         };
+        // Every branch above may lead here without a lease check (a signaled CLI keeps
+        // its lease): a run that is no longer open starts no session, and its slot goes
+        // back at once. A stop the daemon asked for looks like an outside signal, so
+        // this is also what keeps it from being retried (#1528).
+        if !still_open(c) {
+            c.release_lease();
+            return None;
+        }
         if fresh {
             // What the lost session used is kept; the new one starts its own totals.
             record_usage(c, spec, &report);
