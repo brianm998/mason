@@ -615,6 +615,21 @@ fn whole_later_and_narrow_smoke_parse_and_their_mistakes_are_named() {
 }
 
 #[test]
+fn narrow_map_parses_and_needs_the_other_narrow_keys() {
+    // #1522
+    let keys = "rerun = \"x {tests}\"\nnarrow_command = \"x {tests}\"\nnarrow_tests = \"t/*.rs\"\nnarrow_map = \"~/m.json\"";
+    let d = parse(&with(r#"rerun = "cargo nextest run {tests}""#, keys)).unwrap();
+    let s = d.testing.suite("unit").unwrap();
+    assert_eq!(s.narrow.as_ref().unwrap().map.as_deref(), Some("~/m.json"));
+    let text = with(
+        r#"rerun = "cargo nextest run {tests}""#,
+        "rerun = \"x {tests}\"\nnarrow_map = \"m.json\"",
+    );
+    let p = problems(&text);
+    assert!(p.iter().any(|x| x.contains("narrow_command")), "{p:?}");
+}
+
+#[test]
 fn narrow_packages_parses_and_needs_a_dev_command() {
     // s396: package-mode narrowing for a task's test step.
     let both = "dev_command = \"cargo test {packages}\"\nnarrow_packages = true";

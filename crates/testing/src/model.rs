@@ -198,6 +198,10 @@ pub struct Narrow {
     /// Units added to every narrowed pick of a suite with `whole_later` (`narrow_smoke`), by
     /// name, as `each` takes them.
     pub smoke: Vec<String>,
+    /// Star's per-test coverage map (`narrow_map`, #1522): a path to the map's JSON, `~` for
+    /// the home directory, else relative to the worktree. Changed source lines that it lists
+    /// pick the tests that run them; any other file is picked by name as before.
+    pub map: Option<String>,
 }
 
 /// Where a suite runs whole after a task's test step (`whole_later`), so the step need not.
