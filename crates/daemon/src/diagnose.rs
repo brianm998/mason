@@ -987,15 +987,18 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     } else {
         "pending"
     };
-    let Ok(id) = d
-        .store
-        .add_diagnosis(task, &verdict, &a.to_string(), status, now, failed_at)
-    else {
+    let card_args = a.clone();
+    let Ok(id) = d.store.add_diagnosis_with_card(
+        task,
+        &verdict,
+        &a.to_string(),
+        status,
+        now,
+        failed_at,
+        move |id| build_card(id, task, &card_args).map(|c| c.to_string()),
+    ) else {
         return;
     };
-    if let Some(card) = build_card(id, task, &a) {
-        let _ = d.store.set_diagnosis_card(id, &card.to_string());
-    }
     // A failure the diagnosis puts outside the task's own work is read by triage before the owner is asked
     // (task 1271, only where the project turned it on).
     if action != Action::Apply && outside {

@@ -3012,6 +3012,49 @@ impl Store {
         })
     }
 
+    /// Like `add_diagnosis`, but the card is written in the same write: `card` gets the new id and
+    /// returns the card text (or `None`). No read sees the row without its card.
+    pub fn add_diagnosis_with_card(
+        &self,
+        task: u64,
+        verdict: &str,
+        args: &str,
+        status: &str,
+        now_ms: u64,
+        failed_at: u64,
+        card: impl FnOnce(u64) -> Option<String> + Send + 'static,
+    ) -> Result<u64, StoreError> {
+        let (v, a, s) = (verdict.to_string(), args.to_string(), status.to_string());
+        self.write(move |c| {
+            c.execute_batch("SAVEPOINT diag_card")?;
+            let r = (|| {
+                c.execute(
+                    "INSERT INTO diagnoses(task, at_ms, verdict, args, status, failed_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![task as i64, now_ms as i64, v, a, s, failed_at as i64],
+                )?;
+                let id = c.last_insert_rowid() as u64;
+                if let Some(text) = card(id) {
+                    c.execute(
+                        "UPDATE diagnoses SET card = ?2 WHERE id = ?1",
+                        params![id as i64, text],
+                    )?;
+                }
+                Ok(id)
+            })();
+            match r {
+                Ok(id) => {
+                    c.execute_batch("RELEASE diag_card")?;
+                    Ok(id)
+                }
+                Err(e) => {
+                    let _ = c.execute_batch("ROLLBACK TO diag_card; RELEASE diag_card");
+                    Err(e)
+                }
+            }
+        })
+    }
+
     /// One decision of the recovery entry point. Returns its id.
     pub fn add_recovery(
         &self,
