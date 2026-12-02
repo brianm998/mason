@@ -1272,12 +1272,6 @@ impl<'a> Ctx<'a> {
             check,
             ..Default::default()
         };
-        // Waiting for its session comes before the check: the check may be over while the
-        // agent still waits to take its slot back.
-        if let Some(w) = winfo.filter(|w| w.resource.starts_with("llm")) {
-            i.llm = Some(queue_of(w, wait_since));
-            return crate::agentwait::assemble(&i, &|n| self.node_name(n));
-        }
         let hold = holds.iter().find(|h| h.task == t.id.0 && h.kind == "check");
         let node = runs.iter().find(|r| {
             r.task == Some(t.id.0)
@@ -1285,6 +1279,17 @@ impl<'a> Ctx<'a> {
                 && matches!(r.host, crate::running::Host::Node(_))
         });
         let mine = crate::remote_runs::of_task(&self.d.cfg.hosts_dir(), t.id.0);
+        // A step that has not started its agent is queued, not an active model. One that has
+        // (it has a live record) and waits for its session comes before the check: the check
+        // may be over while the agent still waits to take its slot back. A run that is out on
+        // GitHub or a node is a check being waited for.
+        if hold.is_none() && node.is_none() {
+            rec.as_ref()?;
+            if let Some(w) = winfo.filter(|w| w.resource.starts_with("llm")) {
+                i.llm = Some(queue_of(w, wait_since));
+                return crate::agentwait::assemble(&i, &|n| self.node_name(n));
+            }
+        }
         if hold.is_none() && node.is_none() && open.is_none() && mine.is_empty() {
             return None;
         }
