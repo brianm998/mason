@@ -158,6 +158,17 @@ fn run(point: &str, mode: &str) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // A half of a red batch that passed its split lands while the search goes on (#1396), so the
+    // clean task is shown landed before the batch is over: let it finish and delete its
+    // integration branch before the daemon is stopped.
+    let end = Instant::now() + Duration::from_secs(120);
+    while !sh(&s.repo, &["branch", "--list", "mason/int/*"])
+        .trim()
+        .is_empty()
+        && Instant::now() < end
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     drop(second);
     kill_hosts(&s.data_dir);
     let log = s.origin_log();

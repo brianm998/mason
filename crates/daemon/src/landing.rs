@@ -740,6 +740,14 @@ pub fn removals_view(dir: &Path) -> String {
 /// One run of a split batch's search: the tasks it held and what failed (s394).
 type SplitRun = (Vec<u64>, Vec<String>);
 
+/// What a search for the culprit needs to land a half that passed while it goes on (#1396):
+/// the heads the batch tested, and what to tell once a half is on the base (its tasks, the
+/// commit that promoted them, the base it was pushed onto).
+type EarlyLand<'a> = (
+    &'a HashMap<u64, String>,
+    &'a mut dyn FnMut(&[u64], String, String),
+);
+
 /// A subset of a red batch, assembled in a worktree and ready to run (#702).
 struct SplitJob {
     subset: Vec<u64>,
@@ -1409,6 +1417,7 @@ fn run_batch(
                     kind,
                     fps,
                     member_runs,
+                    early_runs: Default::default(),
                     waits: members.clone(),
                     member_tasks,
                     runs: Default::default(),
@@ -1556,6 +1565,8 @@ struct Runner {
     fps: HashMap<u64, Footprint>,
     /// The landing step runs of the batch's tasks: where its progress is shown.
     member_runs: Vec<StepRunId>,
+    /// The runs of members that landed while the rest of the batch went on (#1396).
+    early_runs: Mutex<Vec<StepRunId>>,
     /// The members as they waited in the queue: a task deferred to the next batch is
     /// put back as it was, so it keeps its place.
     waits: Vec<Wait>,
@@ -1734,7 +1745,13 @@ impl Runner {
 
     /// The run that shows the batch's suites (the first member's); the others are mirrored.
     fn sink(&self) -> Option<StepRunId> {
-        self.member_runs.first().copied()
+        // A member that landed early (#1396) has no running step to show anything on.
+        let early = self.early_runs.lock().unwrap_or_else(|e| e.into_inner());
+        self.member_runs
+            .iter()
+            .find(|r| !early.contains(r))
+            .or_else(|| self.member_runs.first())
+            .copied()
     }
 
     /// Copy the suite sub-counts of the sink run to the other members until `stop`.
@@ -1896,6 +1913,9 @@ impl Runner {
         let limit = self.cfg.max_fold as usize + ids.len() + 3;
         let mut note = String::new();
         let mut split_note = String::new();
+        // Tasks that landed ahead of the rest of a red batch (#1396), and what to say of them.
+        let mut early_ids: Vec<u64> = vec![];
+        let mut early_note = String::new();
         let mut commit = String::new();
         let force = self.kind == "force";
         // How long to wait before assembling again when the remote cannot be fetched.
@@ -2251,6 +2271,7 @@ impl Runner {
                             Some(&mapped),
                             &mapped,
                             None,
+                            None,
                         );
                         if let Some(e) = self.take_service_error() {
                             break 'outer Err(e);
@@ -2413,6 +2434,7 @@ impl Runner {
                                 None,
                                 &vr.failed.iter().cloned().collect::<Vec<_>>(),
                                 Some(&same),
+                                None,
                             );
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
@@ -2537,6 +2559,57 @@ impl Runner {
                             let alone = (!floor
                                 && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing))
                             .then_some(&vr.failing);
+                            // A half that passed its split and landed while the search
+                            // goes on (#1396): it is landed for good, whatever the search
+                            // finds next, so its tasks are told at once.
+                            let mut on_early = |ids: &[u64], c: String, onto: String| {
+                                // The revert of a red base (1401) takes a batch back to one
+                                // base: a batch that pushed twice has none it can name.
+                                let onto = if early_ids.is_empty() {
+                                    onto
+                                } else {
+                                    String::new()
+                                };
+                                let _ = d.store.set_batch_base(batch_id, &onto);
+                                early_ids.extend_from_slice(ids);
+                                landed.extend_from_slice(ids);
+                                commit = c;
+                                let names = early_ids
+                                    .iter()
+                                    .map(|t| format!("#{t}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                early_note = format!(
+                                    "{names} landed early: passed the full checks as a half of the split while the red was still being searched for"
+                                );
+                                self.record(
+                                    batch_id,
+                                    "red",
+                                    &landed,
+                                    &parked,
+                                    &format!("{early_note}; the rest is still being searched"),
+                                    &commit,
+                                    false,
+                                );
+                                for id in ids {
+                                    let _ = d.store.clear_landing_flag(*id);
+                                    if let Some(w) = self.waits.iter().find(|w| w.task.0 == *id) {
+                                        self.early_runs
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .push(w.run);
+                                        self.d.progress_message(
+                                            w.run,
+                                            &format!(
+                                                "landed in batch #{batch_id} ahead of the rest of it, which is still being searched for a red"
+                                            ),
+                                        );
+                                    }
+                                    if delivered.insert(*id) {
+                                        deliver(d, TaskId(*id), Verdict::Landed);
+                                    }
+                                }
+                            };
                             let (found, runs) = self.pin_red(
                                 &def,
                                 &batch,
@@ -2549,7 +2622,9 @@ impl Runner {
                                 None,
                                 &vr.failed.iter().cloned().collect::<Vec<_>>(),
                                 alone,
+                                Some((&tested, &mut on_early)),
                             );
+                            active.retain(|t| !early_ids.contains(&t.id));
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -2568,6 +2643,9 @@ impl Runner {
                                     if let Some(a) = alone {
                                         let k: usize = a.values().map(Vec::len).sum();
                                         n = format!("{n} (bisected on {k} failing test(s))");
+                                    }
+                                    if !early_note.is_empty() {
+                                        n = format!("{early_note}; {n}");
                                     }
                                     split_note = n.clone();
                                     note = n;
@@ -2924,7 +3002,14 @@ impl Runner {
                     commit = c;
                     let tip = onto.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if !tip.is_empty() {
-                        let _ = d.store.set_batch_base(batch_id, &tip);
+                        // After an early landing (#1396) this is the batch's second push:
+                        // no one base takes it all back, so none is recorded.
+                        let tip = if early_ids.is_empty() {
+                            tip.as_str()
+                        } else {
+                            ""
+                        };
+                        let _ = d.store.set_batch_base(batch_id, tip);
                     }
                     for t in &active {
                         landed.push(t.id);
@@ -2973,6 +3058,8 @@ impl Runner {
         let yielded = self.yielded.load(std::sync::atomic::Ordering::SeqCst);
         let phase = match (&outcome, landed.is_empty(), parked.is_empty()) {
             _ if (yielded || held) && landed.is_empty() && parked.is_empty() => "yielded",
+            // What landed early is on the base however the rest of the batch ended (#1396).
+            _ if !early_ids.is_empty() => "landed",
             (Ok(()), _, true) => "landed",
             (Ok(()), false, false) => "landed",
             (Ok(()), true, false) => "parked",
@@ -2988,6 +3075,11 @@ impl Runner {
             format!("{final_note}; reused {reused} run result(s) from an earlier batch over the same base and task heads")
         } else {
             final_note
+        };
+        let final_note = if early_note.is_empty() || final_note.contains(&early_note) {
+            final_note
+        } else {
+            format!("{early_note}; {final_note}")
         };
         self.record(
             batch_id,
@@ -3069,7 +3161,8 @@ impl Runner {
             }
             d.landing.wake();
         }
-        if was_ok && !commit.is_empty() {
+        // What landed early is on the base however the rest of the batch ended (#1396).
+        if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
             self.post_land(batch_id, &commit, &def, &log_dir);
         }
     }
@@ -5790,9 +5883,25 @@ impl Runner {
         mapped: Option<&[String]>,
         failed: &[String],
         alone: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+        early: Option<EarlyLand<'_>>,
     ) -> (plan::Pin, Vec<SplitRun>) {
         let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
         let runs: Vec<SplitRun> = vec![];
+        // Subsets that passed the same verification a batch of just them gets (#1396), with the
+        // tree that was verified. Only a split of whole suites over a real subset qualifies: a
+        // run of the failing tests alone, of mapped CI suites, or of the base is never enough.
+        let can_land_early = alone.is_none() && mapped.is_none() && early.is_some();
+        let greens: Mutex<HashMap<Vec<u64>, Assembled>> = Default::default();
+        let mark_green = |subset: &[u64], a: &Assembled| {
+            if can_land_early && !subset.is_empty() {
+                let mut k = subset.to_vec();
+                k.sort_unstable();
+                greens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(k, a.clone());
+            }
+        };
         // The second integration worktree of a split that runs both halves at once (#702).
         let int_wt_b = {
             let mut n = int_wt.as_os_str().to_owned();
@@ -5841,6 +5950,9 @@ impl Runner {
                     "batch #{batch_id} is red: reusing an earlier run of {} task(s)",
                     subset.len()
                 ));
+                if r.green {
+                    mark_green(subset, &a);
+                }
                 return Prep::Done(!r.green, (!r.green).then(|| r.notes.clone()));
             }
             *tried += 1;
@@ -5896,6 +6008,10 @@ impl Runner {
                 },
             };
             self.keep_run(&j.a.base_tip, &j.run_key, &j.run_filter, &r);
+            // A run that went the whole way green and was not a run of the failing tests alone.
+            if r.green && alone.is_none() && mapped.is_none() {
+                mark_green(&j.subset, &j.a);
+            }
             r
         };
         let note_red = |runs: &mut Vec<SplitRun>, subset: &[u64], notes: Vec<String>| {
@@ -5981,12 +6097,240 @@ impl Runner {
             }
             (out[0], out[1])
         };
-        let found = if side_by_side {
-            plan::pin_paired(&ids, &mut red, &mut red_pair)
-        } else {
-            plan::pin(&ids, &mut red)
+        // A half that passed while its sibling is red lands now, before the red half is searched
+        // further; what it could not do (see `land_early`) it leaves to the ordinary landing.
+        let mut early = early;
+        let mut gone: Vec<u64> = vec![];
+        let mut passed = |half: &[u64]| {
+            let Some((tested, on_early)) = early.as_mut() else {
+                return;
+            };
+            let mut k = half.to_vec();
+            k.sort_unstable();
+            let a = greens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&k)
+                .cloned();
+            let Some(a) = a else {
+                return;
+            };
+            // The members still in the batch: what already landed holds nobody back.
+            let rest: Vec<BatchTask> = active
+                .iter()
+                .filter(|t| !gone.contains(&t.id))
+                .cloned()
+                .collect();
+            if let Some((commit, onto)) = self.land_early(
+                def, batch, lock, &rest, log_dir, batch_id, rounds, &k, &a, tested,
+            ) {
+                gone.extend_from_slice(&k);
+                on_early(&k, commit, onto);
+            }
+        };
+        let found = plan::pin_early(
+            &ids,
+            &mut red,
+            side_by_side.then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
+            &mut passed,
+        );
+        // After an early landing the base has moved under the search, and the verdict that a
+        // group is red together may be from before the move: it is blamed only when it is
+        // still red on the base as it is now. One that is not stays for the next round.
+        let found = match found {
+            plan::Pin::Groups(mut g) if !gone.is_empty() => {
+                g.retain(|g| g.len() == 1 || red(g));
+                plan::Pin::Groups(g)
+            }
+            f => f,
         };
         (found, runs.into_inner())
+    }
+
+    /// Promote a subset of a red batch that passed its split (#1396). Only when the split run
+    /// was the verification a batch of exactly these tasks would get (`verify`: lint, the suites
+    /// their union selects, run whole, and the build floor, CI or candidate-ref gate), and
+    /// nothing today's promotion checks has changed. What lands is the verified tree: the
+    /// integration worktree is put on the commit that was verified and folded and re-verified by
+    /// `finish_with` if the base has moved since, as for any batch. `None`: nothing landed, and
+    /// the tasks stay in the batch for the ordinary landing.
+    #[allow(clippy::too_many_arguments)]
+    fn land_early(
+        &self,
+        def: &mason_definition::Definition,
+        batch: &Batch,
+        lock: &crate::daemon::RepoLock,
+        active: &[BatchTask],
+        log_dir: &Path,
+        batch_id: u64,
+        rounds: usize,
+        subset: &[u64],
+        a: &Assembled,
+        tested: &HashMap<u64, String>,
+    ) -> Option<(String, String)> {
+        // Nothing lands early where today's promotion would not: force and review modes, a
+        // freeze, a stopped tier owed after the merge, a yielding update.
+        if self.kind == "force"
+            || self.forced()
+            || self.cfg.mode.uses_pr()
+            || self.land_now()
+            || self.yield_now()
+            || !self
+                .stopped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            return None;
+        }
+        let p = self.project();
+        if self
+            .d
+            .store
+            .freezes()
+            .ok()
+            .is_none_or(|v| v.iter().any(|f| f.project == p.id))
+        {
+            return None;
+        }
+        let sub: Vec<BatchTask> = active
+            .iter()
+            .filter(|t| subset.contains(&t.id))
+            .cloned()
+            .collect();
+        // The tree is exactly these tasks: none ejected, deferred, dropped or already in.
+        if sub.len() != subset.len()
+            || a.merged.len() != sub.len()
+            || !a.ejected.is_empty()
+            || !a.deferred.is_empty()
+            || !a.unkept.is_empty()
+            || !a.already.is_empty()
+            || a.head.is_empty()
+        {
+            return None;
+        }
+        // Retried, canceled or moved after testing: as at promotion, not landed.
+        if sub.iter().any(|t| self.left(t.id))
+            || !mason_landing::batch::moved_after_testing(&sub, tested).is_empty()
+        {
+            return None;
+        }
+        // A batch of these tasks would get other tiers if their testing was skipped or waived:
+        // the split ran the whole-batch kind, so those tasks wait for the ordinary landing.
+        let test_step = def
+            .steps
+            .iter()
+            .find(|s| s.kind == mason_definition::StepType::Test)
+            .map_or("test", |s| s.name.as_str());
+        if sub.iter().any(|t| {
+            crate::suites::skip_for(&self.d, TaskId(t.id), "", test_step).is_some()
+                || crate::suites::immune(&self.d, TaskId(t.id)).is_some()
+        }) {
+            return None;
+        }
+        // A task does not land ahead of a batch member it depends on.
+        if let Ok(world) = self.d.world() {
+            let outside: Vec<TaskId> = active
+                .iter()
+                .filter(|t| !subset.contains(&t.id))
+                .map(|t| TaskId(t.id))
+                .collect();
+            if sub.iter().any(|t| {
+                world
+                    .tasks
+                    .get(&TaskId(t.id))
+                    .is_some_and(|w| w.blockers.iter().any(|b| outside.contains(b)))
+            }) {
+                return None;
+            }
+        }
+        let suites = self.suites_for(def, batch, a);
+        let outside = self.cfg.mode.uses_candidate_ref();
+        // The legacy single test command has its own re-test; it is not offered here.
+        if suites.is_empty() && !outside {
+            return None;
+        }
+        // The same boundary a whole batch passes: verified, nothing promoted yet.
+        self.point("batch_verified");
+        // Put the worktree on the verified commit, not on a fresh merge of the same tasks.
+        {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let wt = batch.int_wt;
+            let _ = git::run(wt, &["merge", "--abort"]);
+            if git::run(
+                wt,
+                &["checkout", "--force", "-B", batch.int_branch, &a.head],
+            )
+            .is_err()
+                || git::run(wt, &["reset", "--hard", "--quiet", &a.head]).is_err()
+            {
+                return None;
+            }
+            let _ = git::run(wt, &["clean", "-fd", "--quiet"]);
+        }
+        let names = subset
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.say(&format!(
+            "batch #{batch_id} is red; {names} passed the full checks as a half of the split: landing them now"
+        ));
+        let union_fp = Footprint {
+            files: batch.union_diff(a).into_iter().collect(),
+            suites: suites.iter().cloned().collect(),
+        };
+        let impacts = |path: &str| -> Vec<String> {
+            match def.testing.impact.select(&[path.to_string()], &suites) {
+                Selection::All => suites.clone(),
+                Selection::Some(v) => v,
+            }
+        };
+        let int_wt = batch.int_wt.to_path_buf();
+        // The base moved since the half was verified: the same rule as at promotion.
+        let mut reverify = |moved: &[String]| -> bool {
+            if self.forced() {
+                return true;
+            }
+            if !outside && !plan::needs_reverify(moved, &union_fp, &impacts) {
+                return true;
+            }
+            self.verify(
+                def,
+                &suites,
+                &int_wt,
+                &a.base_tip,
+                log_dir,
+                &format!("b{batch_id}-r{rounds}-early-fold"),
+            )
+            .green
+        };
+        // The base the half is pushed onto, read just before the push (decision 1401).
+        let onto = Mutex::new(String::new());
+        let point = |s: &str| {
+            if s == "batch_before_promote" {
+                if let Ok(tip) = git::rev_parse(&self.project().path, &batch.base_ref()) {
+                    *onto.lock().unwrap_or_else(|e| e.into_inner()) = tip;
+                }
+            }
+            self.point(s)
+        };
+        let fin = self.over_network(|| {
+            batch.finish_with(
+                a,
+                &|| Box::new(lock.lock().unwrap_or_else(|e| e.into_inner())),
+                &mut reverify,
+                &point,
+            )
+        });
+        match fin {
+            Ok(Ok(Finish::Promoted { commit, .. })) => {
+                self.defer_stopped(subset);
+                let onto = onto.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                Some((commit, onto))
+            }
+            _ => None,
+        }
     }
 
     /// Act on what splitting found: send back the task or tasks that reproduce the red
@@ -6058,6 +6402,12 @@ impl Runner {
         }
         let all: Vec<u64> = groups.iter().flatten().copied().collect();
         active.retain(|t| !all.contains(&t.id));
+        // Only a search that landed a half early can come back with nobody (#1396).
+        if said.is_empty() {
+            return Settled::Parked(format!(
+                "batch #{batch_id} was red in {red_in}; the red did not show again on the new base: the rest is verified again"
+            ));
+        }
         Settled::Parked(format!(
             "batch #{batch_id} was red in {red_in}; split to find it: {}; the rest went on",
             said.join("; ")
