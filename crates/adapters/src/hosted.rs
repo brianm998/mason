@@ -366,7 +366,7 @@ pub fn attach_as(
     if let Some(p) = spec
         .idle
         .clone()
-        .filter(|p| !p.alert_after.is_zero() || !p.stop_after.is_zero())
+        .filter(|p| !p.alert_after.is_zero() || !p.stop_after.is_zero() || p.waiting.is_some())
     {
         let (dir, sock, seen, idled, done) = (
             dir.clone(),
@@ -458,9 +458,72 @@ pub fn attach_as(
     })
 }
 
-/// Watch for silence: no new output and no contract call in flight. Past the
-/// alert limit it reports the silence; past the stop limit it leaves a note in the
-/// host's directory and stops the host. Ends when the session does.
+/// What one look at a session calls for.
+#[derive(Debug, PartialEq, Eq)]
+enum Silence {
+    /// Not silent: it printed, a call is in flight, or its wait excuses it.
+    Broken,
+    /// Quiet, and inside the limits.
+    Within,
+    /// Past the alert limit, for this long.
+    Alert(Duration),
+    /// Past the stop limit, for this long.
+    Stop(Duration),
+}
+
+/// The idle watcher's clock; time is passed in.
+struct Quiet {
+    /// Since the session last printed or had a call in flight.
+    unheard: Instant,
+    /// Since the silence last counted: an excused wait starts it again.
+    counted: Instant,
+}
+
+impl Quiet {
+    fn new(now: Instant) -> Quiet {
+        Quiet {
+            unheard: now,
+            counted: now,
+        }
+    }
+
+    fn look(
+        &mut self,
+        p: &mason_adapter_api::IdlePolicy,
+        now: Instant,
+        output: bool,
+        busy: bool,
+    ) -> Silence {
+        if output || busy {
+            *self = Quiet::new(now);
+        }
+        let excused = p.waiting.as_ref().is_some_and(|w| {
+            (w.look)(mason_adapter_api::IdleLook {
+                output,
+                busy,
+                quiet: now.saturating_duration_since(self.unheard),
+            })
+        });
+        if excused {
+            self.counted = now;
+        }
+        if output || busy || excused {
+            return Silence::Broken;
+        }
+        let quiet = now.saturating_duration_since(self.counted);
+        if !p.stop_after.is_zero() && quiet >= p.stop_after {
+            Silence::Stop(quiet)
+        } else if !p.alert_after.is_zero() && quiet >= p.alert_after {
+            Silence::Alert(quiet)
+        } else {
+            Silence::Within
+        }
+    }
+}
+
+/// Watch for silence: no new output, no contract call in flight and no wait that
+/// excuses it. Past the alert limit it reports the silence; past the stop limit it
+/// leaves a note in the host's directory and stops the host. Ends when the session does.
 fn watch_idle(
     p: &mason_adapter_api::IdlePolicy,
     dir: &Path,
@@ -474,46 +537,114 @@ fn watch_idle(
         .into_iter()
         .filter(|d| !d.is_zero())
         .collect();
-    let tick = limits.iter().min().map_or(Duration::from_secs(1), |m| {
+    let mut tick = limits.iter().min().map_or(Duration::from_secs(1), |m| {
         (*m / 20).clamp(Duration::from_millis(5), Duration::from_secs(1))
     });
-    let mut quiet_since = Instant::now();
+    if let Some(w) = &p.waiting {
+        tick = tick.min(w.every);
+    }
+    let mut clock = Quiet::new(Instant::now());
     let mut last = seen.load(Ordering::SeqCst);
     let mut alerted = false;
     while !done.load(Ordering::SeqCst) {
         thread::sleep(tick);
         let now = seen.load(Ordering::SeqCst);
         let busy = contract.as_ref().is_some_and(|c| c.call_in_flight());
-        if now != last || busy {
-            last = now;
-            quiet_since = Instant::now();
-            if alerted {
-                alerted = false;
-                (p.report)(None);
+        let output = std::mem::replace(&mut last, now) != now;
+        match clock.look(p, Instant::now(), output, busy) {
+            Silence::Broken => {
+                if alerted {
+                    alerted = false;
+                    (p.report)(None);
+                }
             }
-            continue;
-        }
-        let quiet = quiet_since.elapsed();
-        if !p.stop_after.is_zero() && quiet >= p.stop_after {
-            let note = format!(
-                "the session was stopped after {} of silence (no output, no tool call in flight)",
-                human(quiet)
-            );
-            let _ = std::fs::write(dir.join(SILENT_MARK), &note);
-            idled.store(true, Ordering::SeqCst);
-            if alerted {
-                (p.report)(None);
+            Silence::Within => {}
+            Silence::Alert(quiet) => {
+                alerted = true;
+                (p.report)(Some(quiet.as_millis() as u64));
             }
-            stop_host(sock);
-            return;
-        }
-        if !p.alert_after.is_zero() && quiet >= p.alert_after {
-            alerted = true;
-            (p.report)(Some(quiet.as_millis() as u64));
+            Silence::Stop(quiet) => {
+                let mut note = format!(
+                    "the session was stopped after {} of silence (no output, no tool call in flight)",
+                    human(quiet)
+                );
+                if let Some(more) = p.waiting.as_ref().and_then(|w| (w.note)()) {
+                    note = format!("{note}; {more}");
+                }
+                let _ = std::fs::write(dir.join(SILENT_MARK), &note);
+                idled.store(true, Ordering::SeqCst);
+                if alerted {
+                    (p.report)(None);
+                }
+                stop_host(sock);
+                return;
+            }
         }
     }
     if alerted {
         (p.report)(None);
+    }
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::{Quiet, Silence};
+    use mason_adapter_api::{IdlePolicy, IdleWait};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn policy(waiting: Arc<AtomicBool>) -> IdlePolicy {
+        IdlePolicy {
+            alert_after: Duration::from_secs(60),
+            stop_after: Duration::from_secs(5400),
+            report: Arc::new(|_| {}),
+            waiting: Some(IdleWait {
+                every: Duration::from_secs(1),
+                look: Arc::new(move |_| waiting.load(Ordering::SeqCst)),
+                note: Arc::new(|| None),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_wait_is_not_silence_however_long_and_the_limits_count_from_its_end() {
+        let waiting = Arc::new(AtomicBool::new(true));
+        let p = policy(waiting.clone());
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut q = Quiet::new(start);
+        for s in [30, 61, 5401, 20_000] {
+            assert_eq!(q.look(&p, at(s), false, false), Silence::Broken);
+        }
+        waiting.store(false, Ordering::SeqCst);
+        assert_eq!(q.look(&p, at(20_010), false, false), Silence::Within);
+        assert_eq!(
+            q.look(&p, at(20_060), false, false),
+            Silence::Alert(Duration::from_secs(60))
+        );
+        assert_eq!(
+            q.look(&p, at(25_400), false, false),
+            Silence::Stop(Duration::from_secs(5400))
+        );
+    }
+
+    #[test]
+    fn a_quiet_session_with_nothing_to_wait_for_is_alerted_and_stopped() {
+        let p = policy(Arc::default());
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut q = Quiet::new(start);
+        assert!(matches!(
+            q.look(&p, at(61), false, false),
+            Silence::Alert(_)
+        ));
+        assert_eq!(q.look(&p, at(62), true, false), Silence::Broken);
+        assert_eq!(q.look(&p, at(100), false, false), Silence::Within);
+        assert!(matches!(
+            q.look(&p, at(5462), false, false),
+            Silence::Stop(_)
+        ));
     }
 }
 

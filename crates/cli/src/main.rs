@@ -4014,6 +4014,12 @@ fn main() {
                                 if let Some(r) = row["ran_on"].as_str() {
                                     println!("    diagnosis: {r}");
                                 }
+                                if let Some(e) = row["args"]["end"].as_str() {
+                                    println!(
+                                        "    ended: {e} ({} refused, called {})",
+                                        row["args"]["rejections"], row["args"]["tool_calls"]
+                                    );
+                                }
                             }
                         }
                         (Some(w @ ("apply" | "dismiss")), Some(n)) => {

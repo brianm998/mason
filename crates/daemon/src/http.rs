@@ -224,6 +224,10 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         {
             v["wait"] = json!(line);
         }
+        // An agent that gave its session back for a command of its own names it (1485).
+        if let Some((_, line)) = d.own_command_wait(t.id) {
+            v["wait"] = json!(line);
+        }
         v["node_waits"] = json!(crate::nodewait::waiting_of(d, t.id.0, now));
         v["closing"] = d.store.closing(t.id.0).ok().flatten().map_or(
             Value::Null,
@@ -4403,7 +4407,7 @@ async fn lease_release(
 ) -> Res {
     let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let d2 = d.clone();
-    let had = d
+    let (had, resume) = d
         .pool
         .run(move || {
             // A command that ran to the end on its own says how long it took (s400).
@@ -4417,11 +4421,22 @@ async fn lease_release(
                     crate::daemon::now_ms(),
                 );
             }
-            d2.broker.lease_close(id)
+            let task = d2.broker.lease_task(id);
+            let had = d2.broker.lease_close(id);
+            // An agent that gave its session back for the command takes one before the
+            // command returns to it (decision 1485).
+            let resume = task.filter(|t| d2.resume_after_run(*t)).map(|t| t.0);
+            (had, resume)
         })
         .await
         .map_err(pool_err)?;
-    Ok(Json(json!({"released": had})))
+    Ok(Json(json!({"released": had, "resume_task": resume})))
+}
+
+/// Does the agent of this task hold its session again? A `mason run` waits for it (1485).
+async fn agent_resume(Shared(d): Shared<Arc<Daemon>>, Path(task): Path<u64>) -> Res {
+    let ready = d.agent_may_continue(TaskId(task));
+    Ok(Json(json!({"ready": ready})))
 }
 
 /// Render an agent's stream-json journal as readable lines.
@@ -4891,6 +4906,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/stall/waiting", get(stall_waiting))
         .route("/stall/event", post(stall_event))
         .route("/leases/{id}/release", post(lease_release))
+        .route("/agent-resume/{task}", get(agent_resume))
         .route("/debug/stall", post(debug_stall))
         .route("/debug/store-writes", post(debug_store_writes))
         .route("/debug/hold-repo-lock", post(debug_hold_repo_lock))

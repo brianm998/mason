@@ -179,6 +179,31 @@ pub struct IdlePolicy {
     /// Told how long the session has been silent once past `alert_after`
     /// (`Some(ms)`), and `None` when output resumes or the session ends.
     pub report: IdleSink,
+    /// Excuses a silence the session is not to blame for (decision 1485).
+    pub waiting: Option<IdleWait>,
+}
+
+/// Silence that is a wait: a command of the session's own that is queued or running.
+#[derive(Clone)]
+pub struct IdleWait {
+    /// Look at least this often.
+    pub every: Duration,
+    /// Told what the watcher sees at each look; true when the silence is excused, so neither
+    /// limit counts it.
+    pub look: std::sync::Arc<dyn Fn(IdleLook) -> bool + Send + Sync>,
+    /// What a stop of the session adds to its note.
+    pub note: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+}
+
+/// One look of the idle watcher at a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleLook {
+    /// It printed something since the last look.
+    pub output: bool,
+    /// A contract call is being answered.
+    pub busy: bool,
+    /// How long it has printed nothing and had no call in flight.
+    pub quiet: Duration,
 }
 
 pub type IdleSink = std::sync::Arc<dyn Fn(Option<u64>) + Send + Sync>;

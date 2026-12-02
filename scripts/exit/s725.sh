@@ -8,8 +8,6 @@
 # absent from agreement + 2 finished runs is forgotten.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --lib views::tests::the_home_ci_watch_banners_of_the_2026_11_19_shape
-cargo test -q -p mason-core ci_watch::tests::held_lines_split_open_and_landed_and_group_shards
-cargo test -q -p mason-core ci_watch::tests::a_job_absent_from_agreement_plus_two_finished_runs
+cargo test -q -p mason-daemon --lib views::banner_level_tests::ci_watch_banners
 cargo test -q -p mason-core ci_watch
 echo "s725: ok"
