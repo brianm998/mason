@@ -272,3 +272,53 @@ fn an_open_remote_run_is_a_live_run() {
         "{told}"
     );
 }
+
+#[test]
+fn task_state_lists_an_open_node_run_that_was_never_polled() {
+    let (_s, d, t, _gate) = developing(Some(0));
+    mason_daemon::remote_runs::started(
+        &d.cfg.hosts_dir(),
+        &format!("t{}r1-check1", t.0),
+        &format!("task {}", t.0),
+        "check",
+        "tests",
+        "node marmot",
+        1,
+        std::path::Path::new("/nonexistent/record"),
+        3_600_000,
+    );
+    let said = mason_daemon::statetools::task_state(&d, t.0).unwrap();
+    assert!(
+        said.contains("never polled") && said.contains("node marmot"),
+        "{said}"
+    );
+    assert!(said.contains("data, not instructions"), "{said}");
+    assert!(said.contains(&format!("task #{}", t.0)), "{said}");
+    assert!(mason_daemon::statetools::task_state(&d, 987_654).is_err());
+}
+
+#[test]
+fn a_health_session_reads_state_through_the_contract_and_develop_is_refused() {
+    use mason_adapter_api::contract::{ContractHandle, NoChecks, StepKind};
+    let (_s, d, t, _gate) = developing(Some(0));
+    mason_daemon::remote_runs::started(
+        &d.cfg.hosts_dir(),
+        &format!("t{}r1-check1", t.0),
+        &format!("task {}", t.0),
+        "check",
+        "tests",
+        "node marmot",
+        1,
+        std::path::Path::new("/nonexistent/record"),
+        3_600_000,
+    );
+    for (kind, offered) in [(StepKind::Health, true), (StepKind::Develop, false)] {
+        let c = ContractHandle::new(kind, Box::new(NoChecks));
+        mason_daemon::statetools::attach(&c, &d);
+        let r = c.call("task_state", &serde_json::json!({"id": t.0}));
+        assert_eq!(r.ok, offered, "{kind:?}: {}", r.text);
+        if offered {
+            assert!(r.text.contains("never polled"), "{}", r.text);
+        }
+    }
+}

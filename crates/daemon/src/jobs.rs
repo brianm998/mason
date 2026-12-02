@@ -5770,6 +5770,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     // CI logs and artifacts, fetched by MASON into the task's folder (task 1466).
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
+    // MASON's own state, for the read-only kinds that have no Bash (task 1495).
+    crate::statetools::attach(&contract, &c.d);
     {
         // Kept as the call is accepted, so a round that then fails leaves its notes.
         let (dir, run, step) = (dir.clone(), c.run.0, c.step.name.clone());
