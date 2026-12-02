@@ -213,6 +213,7 @@ mason: command-line client for the MASON pipeline
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
   mason self                          MASON on its own repository: limits, and changes held for you
+  mason proposals held [drop ID]     proposals a weekly cap refused, kept (seen N times)
   mason proposals [--open] [--json]   what agents noticed: source, severity, route, state
   mason proposal show <id> | approve <id> | reject <id> [--reason R]
   mason proposal edit <id> [--title T] [--body B] [--evidence E]   only while it waits for you
@@ -2666,6 +2667,49 @@ fn main() {
                         }
                     }
                 }
+            }
+        }
+        "proposals" if a.peek_pos() == Some("held") => {
+            let _ = a.pos();
+            if a.peek_pos() == Some("drop") {
+                let _ = a.pos();
+                let id = a
+                    .pos()
+                    .and_then(|x| x.trim_start_matches("#H").parse::<u64>().ok())
+                    .unwrap_or_else(|| die("usage: mason proposals held drop <id>"));
+                finish(&a);
+                let r = or_die(d.call(
+                    "POST",
+                    &format!("/proposals/held/{id}/drop"),
+                    Some(&json!({})),
+                ));
+                return println!(
+                    "{}",
+                    if r["dropped"].as_bool().unwrap_or(false) {
+                        "dropped"
+                    } else {
+                        "no such held proposal"
+                    }
+                );
+            }
+            finish(&a);
+            let r = or_die(d.call("GET", "/proposals/held", None));
+            if json_out {
+                return println!("{r:#}");
+            }
+            let list = r["held"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("no held proposals");
+            }
+            for p in list {
+                println!(
+                    "#H{:<4} seen {:<3} {:<7} {}\n      {}",
+                    p["id"],
+                    p["count"],
+                    p["source"].as_str().unwrap_or("?"),
+                    p["title"].as_str().unwrap_or(""),
+                    p["reason"].as_str().unwrap_or("")
+                );
             }
         }
         "proposals" => {
