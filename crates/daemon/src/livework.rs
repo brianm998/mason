@@ -53,6 +53,11 @@ impl Item {
 #[derive(Default)]
 pub struct Live {
     items: Mutex<Vec<Item>>,
+    /// Running agent steps that may give their session back for a command of their own
+    /// (decision 1485).
+    pub(crate) own_waits: Mutex<
+        std::collections::HashMap<mason_core::TaskId, std::sync::Arc<crate::ownwait::OwnWait>>,
+    >,
 }
 
 impl Live {
