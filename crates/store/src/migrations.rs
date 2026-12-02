@@ -1043,6 +1043,10 @@ const STEPS: &[&str] = &[
          at_ms        INTEGER NOT NULL,
          PRIMARY KEY (task, suite, round)
      );",
+    // (#1549) the merge base the task's last green test step ran against, so a later step can
+    // tell the task's own changes from base commits folded in since. Empty: not recorded.
+    // Additive.
+    "ALTER TABLE task_step_greens ADD COLUMN base TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
