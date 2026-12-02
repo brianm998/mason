@@ -481,7 +481,21 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// The wait of an agent on a command of its own, which holds no session (1485).
+    fn own_command(&self, t: &Task) -> Option<mason_protocol::WaitInfo> {
+        let (resource, sentence) = self.d.own_command_wait(t.id)?;
+        Some(mason_protocol::WaitInfo {
+            cause: "own-command".into(),
+            resource,
+            sentence,
+            ..Default::default()
+        })
+    }
+
     fn why_waiting(&self, t: &Task) -> String {
+        if let Some(i) = self.own_command(t) {
+            return i.sentence;
+        }
         // The sentence comes with the structured wait, from the same plan.
         if let Some(i) = self.wait_view.tasks.get(&t.id.0) {
             return crate::nodewait::line_for(self.d, i, self.now)
@@ -556,7 +570,10 @@ impl<'a> Ctx<'a> {
                         Activity::Waiting(_) | Activity::Held(_) => {
                             (CellState::Hatched, self.why_waiting(t))
                         }
-                        _ => (CellState::Part, "running".to_string()),
+                        _ => match self.own_command(t) {
+                            Some(i) => (CellState::Hatched, i.sentence),
+                            None => (CellState::Part, "running".to_string()),
+                        },
                     }
                 } else if done {
                     (CellState::Filled, String::new())
@@ -627,6 +644,7 @@ impl<'a> Ctx<'a> {
                     }
                     i
                 })
+                .or_else(|| self.own_command(t))
                 .or_else(|| self.red_wait(t)),
             enqueued_ms: t.enqueued_at.0,
             // Whole minutes, so a sidebar that changed in nothing else hashes the same.
@@ -1246,6 +1264,16 @@ impl<'a> Ctx<'a> {
                 String::new(),
                 String::new(),
                 String::new(),
+            ));
+        }
+        // An agent that gave its session back for a command of its own (1485).
+        if let Some((resource, _)) = self.d.own_command_wait(t.id) {
+            return Some((
+                "waiting_slot",
+                String::new(),
+                String::new(),
+                String::new(),
+                resource,
             ));
         }
         // A step that has not started its agent is queued, not an active model; one that

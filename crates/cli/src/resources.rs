@@ -145,8 +145,29 @@ fn acquire(
     }
 }
 
-fn release_lease(d: &Daemon, id: u64) {
-    let _ = d.call("POST", &format!("/leases/{id}/release"), Some(&json!({})));
+fn release_lease(d: &Daemon, id: u64, body: &Value) {
+    let said = d.call("POST", &format!("/leases/{id}/release"), Some(body));
+    if let Some(task) = said.ok().and_then(|v| v["resume_task"].as_u64()) {
+        wait_for_session(d, task);
+    }
+}
+
+/// The task's agent gave its LLM session back while this command ran (decision 1485): do not
+/// return to it until it holds one again. A daemon that cannot answer, or a caller that has
+/// gone, ends the wait; the agent then queues for its session when it speaks.
+fn wait_for_session(d: &Daemon, task: u64) {
+    let parent = mason_platform::process::parent_pid();
+    let mut said = false;
+    while mason_platform::process::parent_pid() == parent {
+        match d.call("GET", &format!("/agent-resume/{task}"), None) {
+            Ok(v) if v["ready"] == false => {}
+            _ => return,
+        }
+        if !std::mem::replace(&mut said, true) {
+            eprintln!("mason: the command has ended; waiting for task {task}'s agent session");
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
 }
 
 fn cwd() -> String {
@@ -223,15 +244,15 @@ pub fn run(
     let status = run_watched(d, &cmd[0], &cmd[1..], th, task.is_some());
     drop(held);
     // A command that finished and succeeded tells the daemon how long it took (s400).
-    if status.as_ref().is_ok_and(|s| s.success()) {
-        let body = json!({
+    let body = if status.as_ref().is_ok_and(|s| s.success()) {
+        json!({
             "cmd": cmd, "cwd": cwd(), "task": task,
             "ran_ms": began.elapsed().as_millis() as u64,
-        });
-        let _ = d.call("POST", &format!("/leases/{id}/release"), Some(&body));
+        })
     } else {
-        release_lease(d, id);
-    }
+        json!({})
+    };
+    release_lease(d, id, &body);
     match status {
         Ok(s) => Ok(s.code().unwrap_or(128 + signal_of(&s))),
         Err(e) => Err(format!("cannot run `{}`: {e}", cmd[0])),
@@ -344,7 +365,7 @@ pub fn hold(
         }
     }
     drop(held);
-    release_lease(d, id);
+    release_lease(d, id, &json!({}));
     Ok(())
 }
 
