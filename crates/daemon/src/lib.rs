@@ -75,6 +75,7 @@ pub mod landing;
 pub mod launchview;
 pub mod livework;
 pub mod logfmt;
+pub mod longwait;
 pub mod markers;
 pub mod monitor_inplace;
 pub mod net;

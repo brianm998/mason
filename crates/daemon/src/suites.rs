@@ -3272,6 +3272,10 @@ fn run_suite(
                         continue;
                     }
                     RedClass::Flaky { tests } => {
+                        // A script that never started (`not run: out of time`) is not a flake:
+                        // it ran once, in the rerun. Keep it out of the flake log and the
+                        // auto-quarantine inputs (#1499).
+                        let (not_run, tests) = split_not_run(tests);
                         for t in &tests {
                             let _ = d.store.record_flaky(
                                 &suite.name,
@@ -3284,14 +3288,29 @@ fn run_suite(
                         if let Some(pid) = d.project_id_by_name(&who.project) {
                             crate::autoquarantine::consider(d, pid, &suite.name, &tests);
                         }
-                        SuiteRun::Done {
-                            outcome: SuiteOutcome::Flaky,
-                            results: None,
-                            notes: vec![format!(
+                        let mut notes = vec![];
+                        if !tests.is_empty() {
+                            notes.push(format!(
                                 "{}: flaky, passed on an immediate rerun: {}",
                                 suite.name,
                                 tests.join(", ")
-                            )],
+                            ));
+                        }
+                        if !not_run.is_empty() {
+                            notes.push(format!(
+                                "{}: not run in the first attempt, run in the rerun: {}",
+                                suite.name,
+                                not_run.join(", ")
+                            ));
+                        }
+                        SuiteRun::Done {
+                            outcome: if tests.is_empty() {
+                                SuiteOutcome::Proven
+                            } else {
+                                SuiteOutcome::Flaky
+                            },
+                            results: None,
+                            notes,
                         }
                     }
                     RedClass::Baseline { tests } => SuiteRun::Done {
@@ -3535,6 +3554,12 @@ fn lift_proven(d: &Daemon, suite: &str, results: &Results) {
 
 /// Run the failing tests again, straight away. Returns what still fails, or
 /// `None` if the rerun could not tell (then nothing is called flaky).
+/// Split failed-then-passed names into those that never started (`not run: out of time`) and
+/// real flakes (#1499).
+fn split_not_run(tests: Vec<String>) -> (Vec<String>, Vec<String>) {
+    tests.into_iter().partition(|t| t.contains("(not run:"))
+}
+
 fn rerun_failing(
     who: &Who,
     suite: &Suite,
@@ -9842,5 +9867,21 @@ mod narrow_map_tests {
                 PathBuf::from(h).join("x.json")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod not_run_tests {
+    use super::split_not_run;
+
+    #[test]
+    fn not_run_scripts_are_not_flakes() {
+        let (nr, flaky) = split_not_run(vec![
+            "s3 (not run: out of time; run the check again to continue)".into(),
+            "s4".into(),
+        ]);
+        assert_eq!(nr.len(), 1);
+        assert!(nr[0].starts_with("s3"));
+        assert_eq!(flaky, vec!["s4".to_string()]);
     }
 }

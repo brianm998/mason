@@ -1842,6 +1842,95 @@ struct OpenPr {
     ref_id: u64,
 }
 
+fn task_is_open(s: mason_core::State) -> bool {
+    !matches!(
+        s,
+        mason_core::State::Landed | mason_core::State::Canceled | mason_core::State::Failed
+    )
+}
+
+/// Tasks (id, title, state) whose title names `test`.
+fn naming<'a>(
+    tasks: &'a [(u64, String, mason_core::State)],
+    test: &'a str,
+) -> impl Iterator<Item = &'a (u64, String, mason_core::State)> {
+    tasks.iter().filter(move |t| t.1.contains(test))
+}
+
+/// An open task whose title names every failing test: the fix already filed (none when no
+/// test name is known).
+fn open_fix_covering(
+    tasks: &[(u64, String, mason_core::State)],
+    failing: &[String],
+) -> Option<u64> {
+    if failing.is_empty() {
+        return None;
+    }
+    let first = naming(tasks, &failing[0]).find(|t| task_is_open(t.2))?;
+    failing
+        .iter()
+        .all(|n| naming(tasks, n).any(|t| t.0 == first.0))
+        .then_some(first.0)
+}
+
+/// The body of the fix task a base-red batch files: the failing tests with their first panic
+/// or error lines (about 40 lines at most), the base commit, the batch, the tasks whose
+/// titles name the same tests, and where the suite logs are.
+fn base_fix_body(
+    why: &str,
+    batch_id: u64,
+    commit: &str,
+    failing: &std::collections::BTreeMap<String, Vec<String>>,
+    notes: &[String],
+    log_dir: &Path,
+    tasks: &[(u64, String, mason_core::State)],
+) -> String {
+    let mut out = format!("{why}.\n\nBatch: #{batch_id}\nBase commit: {commit}\n");
+    let names: Vec<&String> = failing.values().flatten().collect();
+    if !names.is_empty() {
+        out.push_str("\nFailing tests:\n");
+        for (suite, ts) in failing {
+            for t in ts {
+                out.push_str(&format!("- {t} (suite {suite})\n"));
+            }
+        }
+    }
+    let all: Vec<&str> = notes.iter().flat_map(|n| n.lines()).collect();
+    let key = |l: &&str| {
+        let low = l.to_lowercase();
+        low.contains("panicked")
+            || low.contains("assert")
+            || low.contains("error")
+            || names.iter().any(|n| l.contains(n.as_str()))
+    };
+    let mut picked: Vec<&str> = all.iter().copied().filter(key).take(40).collect();
+    if picked.is_empty() {
+        picked = all.iter().copied().take(40).collect();
+    }
+    if !picked.is_empty() {
+        out.push_str("\nFirst panic or error lines:\n");
+        for l in picked {
+            out.push_str(&format!("    {l}\n"));
+        }
+    }
+    let mut rel: Vec<String> = vec![];
+    for n in &names {
+        for t in naming(tasks, n) {
+            let line = format!("- #{} \"{}\" ({:?})", t.0, t.1, t.2);
+            if !rel.contains(&line) {
+                rel.push(line);
+            }
+        }
+    }
+    if !rel.is_empty() {
+        out.push_str("\nTasks that name the same test:\n");
+        out.push_str(&rel.join("\n"));
+        out.push('\n');
+    }
+    out.push_str(&format!("\nSuite logs: {}\n", log_dir.display()));
+    out
+}
+
 /// What a split red batch came to.
 enum Settled {
     /// Tasks sent back; the batch's note.
@@ -2662,7 +2751,7 @@ impl Runner {
                                 continue 'outer;
                             }
                             Settled::Base(why) => {
-                                self.raise_base(&why);
+                                self.raise_base(&why, &vr, batch_id, &log_dir);
                                 break 'outer Err(why);
                             }
                         }
@@ -2828,7 +2917,7 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
-                                    self.raise_base(&why);
+                                    self.raise_base(&why, &vr, batch_id, &log_dir);
                                     break 'outer Err(why);
                                 }
                             }
@@ -3027,7 +3116,7 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
-                                    self.raise_base(&why);
+                                    self.raise_base(&why, &vr, batch_id, &log_dir);
                                     break 'outer Err(why);
                                 }
                             }
@@ -6292,14 +6381,40 @@ impl Runner {
         }
     }
 
-    fn raise_base(&self, why: &str) {
+    fn raise_base(&self, why: &str, vr: &crate::suites::OverRun, batch_id: u64, log_dir: &Path) {
         self.d.landing.raise(
             self.pid,
             "redbase",
             "landing",
             &format!("{}: {why}", self.project().id),
         );
-        self.freeze_base(why);
+        let p = self.project();
+        let commit = git::run(&p.path, &["rev-parse", &p.base])
+            .map(|c| c.trim().to_string())
+            .unwrap_or_default();
+        let open: Vec<(u64, String, mason_core::State)> = self
+            .d
+            .world()
+            .map(|w| {
+                w.tasks
+                    .iter()
+                    .filter(|(_, t)| t.project == self.pid)
+                    .map(|(id, t)| (id.0, t.title.clone(), t.state))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let names: Vec<String> = vr.failing.values().flatten().cloned().collect();
+        let covering = open_fix_covering(&open, &names);
+        let body = base_fix_body(
+            why,
+            batch_id,
+            &commit,
+            &vr.failing,
+            &vr.notes,
+            log_dir,
+            &open,
+        );
+        self.freeze_base(why, &body, covering);
         self.d.poke();
     }
 
@@ -6307,7 +6422,7 @@ impl Runner {
     /// next batches do not each re-verify the same red and fail their tasks' land step with
     /// the same reason. A freeze already in force (CI's or post-land's) is left alone. A green
     /// union later lifts it.
-    fn freeze_base(&self, why: &str) {
+    fn freeze_base(&self, why: &str, body: &str, covering: Option<u64>) {
         let d = &self.d;
         let p = self.project();
         let held = d
@@ -6318,11 +6433,11 @@ impl Runner {
         if held {
             return;
         }
-        let fix = d
-            .emit(EventKind::TaskFiled {
+        let fix = covering.or_else(|| {
+            d.emit(EventKind::TaskFiled {
                 project: self.pid,
                 title: "Fix the base: it is red on its own".to_string(),
-                body: format!("{why}."),
+                body: body.to_string(),
                 priority: Priority::Urgent,
                 trust: TrustSource::Owner,
                 explored: false,
@@ -6336,7 +6451,8 @@ impl Runner {
                     Effect::TaskCreated { task } => Some(task.0),
                     _ => None,
                 })
-            });
+            })
+        });
         let _ = d.store.set_freeze(&p.id, why, fix, now_ms());
     }
 
@@ -7844,6 +7960,48 @@ mod outage_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_fix_body_names_the_failing_test_its_panic_and_the_log() {
+        use mason_core::State;
+        let mut failing = std::collections::BTreeMap::new();
+        failing.insert(
+            "cargo-workspace".to_string(),
+            vec!["a_request_behind".to_string()],
+        );
+        let notes = vec![
+            "cargo-workspace: red".to_string(),
+            "thread 'a_request_behind' panicked at properties.rs:9: boom".to_string(),
+        ];
+        let tasks = vec![(1363, "Fix a_request_behind".to_string(), State::Testing)];
+        let b = base_fix_body(
+            "batch #1010 is red",
+            1010,
+            "abc123",
+            &failing,
+            &notes,
+            Path::new("/logs/batches/1010"),
+            &tasks,
+        );
+        assert!(b.contains("- a_request_behind (suite cargo-workspace)"));
+        assert!(b.contains("panicked at properties.rs:9: boom"));
+        assert!(b.contains("abc123") && b.contains("#1010"));
+        assert!(b.contains("#1363") && b.contains("/logs/batches/1010"));
+    }
+
+    #[test]
+    fn an_open_task_naming_every_failing_test_is_the_fix() {
+        use mason_core::State;
+        let tasks = vec![
+            (1, "Fix t_one and t_two".to_string(), State::Testing),
+            (2, "Fix t_three".to_string(), State::Landed),
+        ];
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(open_fix_covering(&tasks, &n(&["t_one", "t_two"])), Some(1));
+        assert_eq!(open_fix_covering(&tasks, &n(&["t_one", "t_x"])), None);
+        assert_eq!(open_fix_covering(&tasks, &n(&["t_three"])), None);
+        assert_eq!(open_fix_covering(&tasks, &[]), None);
+    }
 
     #[test]
     fn lint_parsers_read_coloured_output_and_rustfmt_diffs() {
