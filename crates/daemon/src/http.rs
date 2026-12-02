@@ -2267,6 +2267,7 @@ fn override_kind(path: &str) -> Option<(&'static str, Option<u64>)> {
             Some((kind, id.parse().ok()))
         }
         ["batches", _, "land-now"] => Some(("land_now_batch", None)),
+        ["debts", _, "waive"] => Some(("debt_waive", None)),
         ["pause"] => Some(("pause", None)),
         ["update", "now"] => Some(("update_now", None)),
         ["resources", "gate"] => Some(("gate", None)),
@@ -2878,6 +2879,22 @@ async fn debts_list(
     Query(q): Query<HashMap<String, String>>,
 ) -> Res {
     let open = q.get("open").is_some_and(|v| v != "0");
+    let project = q.get("project").cloned().unwrap_or_default();
+    // The typed list (#1568): unresolved debts only, as the protocol's `DebtList`.
+    if q.get("unresolved").is_some_and(|v| v != "0") {
+        let d2 = d.clone();
+        let v = d
+            .view_pool
+            .run(move || {
+                let w = d2.world().map_err(store_err)?;
+                let l = crate::views::Ctx::new(&d2, &w).debt_list(&project);
+                serde_json::to_value(&l)
+                    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            })
+            .await
+            .map_err(pool_err)??;
+        return Ok(Json(v));
+    }
     let d2 = d.clone();
     let rows = d
         .pool
@@ -2885,6 +2902,7 @@ async fn debts_list(
             let rows = d2.store.debts(None, open)?;
             Ok::<_, mason_store::StoreError>(
                 rows.iter()
+                    .filter(|x| project.is_empty() || x.project == project)
                     .map(|x| {
                         let mut v = debt_json(x);
                         v["no_effect"] = json!(crate::suites::skip_has_no_effect(&d2, x));
@@ -2897,6 +2915,96 @@ async fn debts_list(
         .map_err(pool_err)?
         .map_err(store_err)?;
     Ok(Json(json!({"debts": rows})))
+}
+
+/// Write a debt off (#1568). Owner only, and a reason is required: it is recorded with who and
+/// when, shown in the debt's history, and the debt is never listed as owed again.
+async fn debt_waive(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let who = who_of(&headers);
+    let reason = body
+        .as_ref()
+        .and_then(|b| b["reason"].as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            owner_only(&d2, &who, "waive a debt")?;
+            if reason.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "a waiver needs a reason: say why the skipped check is not owed",
+                ));
+            }
+            let row = d2
+                .store
+                .debts(None, false)
+                .map_err(store_err)?
+                .into_iter()
+                .find(|x| x.id == id)
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no debt #{id}")))?;
+            if row.status != "open" {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!("debt #{id} is already {}", row.status),
+                ));
+            }
+            d2.store
+                .waive_debt(id, now_ms(), &who, &reason)
+                .map_err(store_err)?;
+            // It is no longer owed: what waited on it is looked at again.
+            d2.poke();
+            Ok(Json(json!({"waived": true, "debt": id, "by": who})))
+        })
+        .await
+        .map_err(pool_err)?
+}
+
+/// A page of a project's batches, newest first, finished ones too (#1568).
+async fn batch_history(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").cloned().unwrap_or_default();
+    let num = |k: &str| q.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let (before, limit) = (num("before"), num("limit") as u32);
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let h = crate::views::Ctx::new(&d2, &w).batch_history(&project, before, limit);
+            serde_json::to_value(&h)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
+/// Everything the daemon knows about one batch (#1568).
+async fn batch_detail(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let b = crate::views::Ctx::new(&d2, &w).batch_detail(id);
+            if !b.found {
+                return Err(fail(StatusCode::NOT_FOUND, format!("no batch #{id}")));
+            }
+            serde_json::to_value(&b)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
 }
 
 /// Pay a debt by running the skipped suite on the base branch now.
@@ -4893,6 +5001,9 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/proposals/{task}/{act}", post(proposal_act))
         .route("/projects/{name}/improve", post(improve_start))
         .route("/debts", get(debts_list))
+        .route("/debts/{id}/waive", post(debt_waive))
+        .route("/batches", get(batch_history))
+        .route("/batches/{id}", get(batch_detail))
         .route("/debts/{id}/run", post(debt_run))
         .route("/quarantine", get(quarantine_list).post(quarantine_add))
         .route("/quarantine/remove", post(quarantine_remove))

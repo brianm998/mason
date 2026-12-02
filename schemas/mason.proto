@@ -79,7 +79,11 @@ message Subscribe {
   // Send the body of every sidebar row. When false, rows in the history sections
   // (landed, canceled, deferred, failed) have an empty body; active sections keep theirs.
   // Set only while the sidebar's body search is on. Additive (s561).
-  bool row_bodies = 7;}
+  bool row_bodies = 7;
+  // Only these projects (#1568: the monitor's selected projects). With `project` empty and this
+  // empty: all projects. `project` stays for older clients; when both are set, both apply.
+  repeated string projects = 8;
+}
 
 message Ping {
   uint64 nonce = 1;
@@ -124,6 +128,18 @@ message Command {
     SetPlacement set_placement = 23;
     // Ask for a diagnosis of a failed task (#1046). Owner only.
     TaskRef diagnose = 24;
+    // #1568. Pay a debt now: run the skipped suite on the base. The answer's JSON is
+    // {"paid": bool, "detail": text}.
+    DebtRef pay_debt = 25;
+    // Write a debt off. Owner only; `Command.reason` is required. The debt is then resolved
+    // and never listed again; its history keeps who, when and why.
+    DebtRef waive_debt = 26;
+    // Everything known about one batch: the answer's JSON is a `BatchDetail`.
+    BatchRef batch_detail = 27;
+    // A page of a project's batches, newest first: the answer's JSON is a `BatchHistory`.
+    BatchHistoryRequest batch_history = 28;
+    // The unresolved debts (not paid, not waived): the answer's JSON is a `DebtList`.
+    DebtListRequest list_debts = 29;
     Raw raw = 30;
   }
   // Who is acting and, optionally, why (recorded with overrides).
@@ -163,6 +179,23 @@ message ProjectPlacement {
 
 message BatchRef {
   uint64 batch = 1;
+}
+
+message DebtRef {
+  uint64 debt = 1;
+}
+
+message BatchHistoryRequest {
+  string project = 1;
+  // Only batches with an id below this (0: from the newest). Pass the last page's `next_before`.
+  uint64 before = 2;
+  // Page size (0: 20, at most 200).
+  uint32 limit = 3;
+}
+
+message DebtListRequest {
+  // Only this project's debts (empty: all).
+  string project = 1;
 }
 
 message ApproveTask {
@@ -1263,9 +1296,28 @@ message DebtLine {
   uint64 id = 1;
   uint64 task = 2;
   string scope = 3;
+  // open, paid or waived. The landing view and the debt list carry open debts only.
   string status = 4;
   string reason = 5;
   bool deferred = 6;
+  // Additive (#1568).
+  string project = 7;
+  uint64 created_ms = 8;
+  // "owed" | "queued for a runner" | "running" | "failed last attempt" | "deferred", and one
+  // line of why. Empty on a paid or waived debt.
+  string state = 9;
+  string state_why = 10;
+  // When a run last tried it (0: never) and how it came out ("red", "green" or empty).
+  uint64 last_attempt_ms = 11;
+  string last_result = 12;
+  uint32 attempts = 13;
+  // Its history, oldest first, one line each: filed, tried, paid or waived (who and why).
+  repeated string history = 14;
+}
+
+// The unresolved debts, for `DebtListRequest`.
+message DebtList {
+  repeated DebtLine debts = 1;
 }
 
 message TaskDetailView {
@@ -1503,6 +1555,117 @@ message LandingView {
   string project = 10;
   // What each task in the landing queue is doing: queued, or in a batch and its phase.
   repeated TaskLanding items = 11;
+  // One card per project in scope (#1568), each with its own batches, tasks, freezes, mode and
+  // debts. The flat fields above stay for older clients.
+  repeated ProjectLanding cards = 12;
+}
+
+// One project's landing state.
+message ProjectLanding {
+  string project = 1;
+  // How the project lands, in words: mode, window, size, batches at once.
+  string mode = 2;
+  string tracker = 3;
+  // Landing batches: live ones and the latest finished.
+  repeated BatchLine batches = 4;
+  // Queued tasks and tasks in a running batch.
+  repeated TaskLanding items = 5;
+  repeated FreezeLine freezes = 6;
+  // The open debts of this project.
+  repeated DebtLine debts = 7;
+  // The batches the queued tasks would form if nothing changed, in landing order.
+  repeated PlannedGroup planned = 8;
+  uint64 queue_idle_ms = 9;
+  // The landing settings the preview used (0: none), for showing "up to N".
+  uint32 max_size = 10;
+  uint64 window_s = 11;
+  uint32 parallel = 12;
+}
+
+// A group of queued tasks that would form one batch (#1568). Built by the same rules as the
+// real batching (`max_size`, `window`, `parallel`, `speculate`), so it matches what forms.
+message PlannedGroup {
+  // 1-based, in landing order.
+  uint32 ordinal = 1;
+  repeated uint64 tasks = 2;
+  // Why the group ends here: "max_size" (it is full), "window" (fewer than max_size and the
+  // window has not elapsed), "end_of_queue".
+  string ends = 3;
+  // Words for `ends`: "full at 3 tasks", "window ends in 40 s", "end of the queue".
+  string ends_text = 4;
+  // For the first group only: when it is expected to start ("now", "after batch #12 lands",
+  // "window ends in 40 s", "frozen until #9 lands", "after the update"). Empty on the others,
+  // which start after the group before them.
+  string starts = 5;
+  // Seconds until the window ends, when `ends` is "window".
+  uint64 window_left_s = 6;
+}
+
+// One batch of a project, in the history list.
+message BatchHistoryLine {
+  uint64 id = 1;
+  string project = 2;
+  // The phase; finished batches show their outcome: landed, parked, failed, abandoned.
+  string phase = 3;
+  bool finished = 4;
+  uint32 task_count = 5;
+  uint64 started_ms = 6;
+  // 0 while it runs.
+  uint64 finished_ms = 7;
+  uint32 landed_count = 8;
+  uint32 parked_count = 9;
+}
+
+message BatchHistory {
+  string project = 1;
+  repeated BatchHistoryLine batches = 2;
+  // Pass as `before` to get the next (older) page; 0 when there is no more.
+  uint64 next_before = 3;
+}
+
+// How long a batch spent in one phase.
+message PhaseTiming {
+  string phase = 1;
+  uint64 entered_ms = 2;
+  // Until the next phase began, or until now / its end for the last (0: unknown).
+  uint64 duration_ms = 3;
+}
+
+// One run of a split search: the tasks it held, and whether it was red.
+message SplitNode {
+  uint32 round = 1;
+  repeated uint64 tasks = 2;
+  bool red = 3;
+  string why = 4;
+  // Index into `BatchDetail.splits` of the run this one is a half of (-1: top of the search).
+  int32 parent = 5;
+  uint64 at_ms = 6;
+}
+
+// Everything the daemon knows about one batch.
+message BatchDetail {
+  BatchLine batch = 1;
+  uint64 started_ms = 2;
+  uint64 finished_ms = 3;
+  string base_tip = 4;
+  string head = 5;
+  // The full closing note.
+  string note = 6;
+  repeated PhaseTiming phases = 7;
+  // The split search as a tree: each run names the run it is a half of.
+  repeated SplitNode splits = 8;
+  // What it waits on right now ("CI queued", "a runner", "the freeze"), and for how long.
+  string waiting_on = 9;
+  uint64 waiting_ms = 10;
+  // Members' history: each task with its standing and title.
+  repeated BatchMemberDetail members = 11;
+  bool found = 12;
+}
+
+message BatchMemberDetail {
+  uint64 task = 1;
+  string title = 2;
+  string standing = 3;
 }
 
 // One landing task: either queued (with a position and why) or in a running batch.

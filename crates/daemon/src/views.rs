@@ -99,6 +99,8 @@ pub struct Ctx<'a> {
     waits: std::sync::Arc<std::collections::BTreeMap<TaskId, String>>,
     /// Whether history rows keep their body (default); the sidebar search asks for them.
     pub row_bodies: bool,
+    /// The monitor's selected projects for the landing cards (empty: all).
+    pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
     wait_view: std::sync::Arc<crate::waitview::WaitsView>,
     /// Tasks the owner made immune to testing (an open `tests:all` debt), read once per build.
@@ -240,6 +242,7 @@ impl<'a> Ctx<'a> {
             blocks,
             waits: d.broker.waits_snapshot(),
             row_bodies: true,
+            projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d
                 .store
@@ -1547,7 +1550,7 @@ impl<'a> Ctx<'a> {
                 .debts(Some(id), false)
                 .unwrap_or_default()
                 .iter()
-                .map(debt_line)
+                .map(|x| self.debt_line(x))
                 .collect(),
             log_tail: tail,
             branch: p.map_or_else(String::new, |p| p.branch(id)),
@@ -1593,7 +1596,10 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn landing(&self, project: &str) -> LandingView {
-        let in_scope = |p: &str| project.is_empty() || p == project;
+        let in_scope = |p: &str| {
+            (project.is_empty() || p == project)
+                && (self.projects.is_empty() || self.projects.iter().any(|x| x == p))
+        };
         let freezes: Vec<FreezeLine> = self
             .d
             .store
@@ -1609,6 +1615,7 @@ impl<'a> Ctx<'a> {
             })
             .collect();
         let mut modes = vec![];
+        let mut cards: Vec<ProjectLanding> = vec![];
         let mut trackers = vec![];
         let mut idle = 0;
         let mut running_total = 0;
@@ -1616,10 +1623,22 @@ impl<'a> Ctx<'a> {
             if !in_scope(&p.id) {
                 continue;
             }
-            trackers.push(crate::tracker::state_line(self.d, *pid));
-            idle += self.d.landing().idle_ms(*pid);
+            let tracker = crate::tracker::state_line(self.d, *pid);
+            trackers.push(tracker.clone());
+            let project_idle = self.d.landing().idle_ms(*pid);
+            idle += project_idle;
             running_total += self.d.landing().running_batches(*pid);
-            modes.push(match crate::landing::load_config(self.d, *pid) {
+            let cfg = crate::landing::load_config(self.d, *pid);
+            cards.push(ProjectLanding {
+                project: p.id.clone(),
+                tracker,
+                queue_idle_ms: project_idle,
+                max_size: cfg.as_ref().map_or(0, |c| c.max_size as u32),
+                window_s: cfg.as_ref().map_or(0, |c| c.window.as_secs()),
+                parallel: cfg.as_ref().map_or(0, |c| c.parallel as u32),
+                ..Default::default()
+            });
+            modes.push(match cfg {
                 Ok(c) => {
                     let mut s = format!("{}: {}", p.id, c.mode.name());
                     if !c.window.is_zero() {
@@ -1638,6 +1657,9 @@ impl<'a> Ctx<'a> {
                 }
                 Err(e) => e,
             });
+            if let (Some(c), Some(m)) = (cards.last_mut(), modes.last()) {
+                c.mode = m.clone();
+            }
         }
         let live: std::collections::BTreeSet<u64> = self
             .d
@@ -1648,10 +1670,9 @@ impl<'a> Ctx<'a> {
             .filter(|b| b.finished_at.is_none())
             .map(|b| b.id)
             .collect();
-        let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
         let mut histories = std::collections::HashMap::new();
         let in_flight = crate::running::runs(self.d, self.w);
-        LandingView {
+        let mut view = LandingView {
             project: project.to_string(),
             debts: self
                 .d
@@ -1660,7 +1681,7 @@ impl<'a> Ctx<'a> {
                 .unwrap_or_default()
                 .iter()
                 .filter(|x| in_scope(&x.project))
-                .map(debt_line)
+                .map(|x| self.debt_line(x))
                 .collect(),
             frozen: !freezes.is_empty(),
             note: if !freezes.is_empty() {
@@ -1689,40 +1710,53 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .filter(|b| in_scope(&b.project))
                 .take(12)
-                .map(|b| {
-                    let info = self.batch_info(b, &mut histories, &in_flight);
-                    BatchLine {
-                        id: b.id,
-                        project: b.project.clone(),
-                        phase: b.phase.clone(),
-                        tasks: ids(&b.tasks),
-                        landed: ids(&b.landed),
-                        parked: ids(&b.parked),
-                        note: b.note.clone(),
-                        running: live.contains(&b.id),
-                        allowed_actions: batch_actions(&b.phase, live.contains(&b.id)),
-                        ci: self
-                            .d
-                            .landing
-                            .ci
-                            .get(b.id)
-                            .map(|c| crate::batch_ci::to_proto(&c)),
-                        state_text: info.state.text,
-                        severity: info.state.severity.into(),
-                        severity_reason: info.state.reason,
-                        phase_ms: info.phase_ms,
-                        typical_ms: info.typical_ms.unwrap_or(0),
-                        split_round: b.round as u32,
-                        remaining: info.state.remaining as u32,
-                        members: info.members,
-                        phase_words: info.state.phase_words,
-                        suites: info.suites,
-                        last_progress_ms: info.last_progress_ms,
-                    }
-                })
+                .map(|b| self.batch_line(b, &live, &mut histories, &in_flight))
                 .collect(),
             freezes,
             queue_idle_ms: idle,
+            cards: vec![],
+        };
+        view.cards = self.cards(cards, &view, &live, &mut histories, &in_flight);
+        view
+    }
+
+    /// One batch as the client draws it.
+    fn batch_line(
+        &self,
+        b: &mason_store::BatchRow,
+        live: &std::collections::BTreeSet<u64>,
+        histories: &mut std::collections::HashMap<String, PhaseHistory>,
+        in_flight: &[crate::running::Run],
+    ) -> BatchLine {
+        let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+        let info = self.batch_info(b, histories, in_flight);
+        BatchLine {
+            id: b.id,
+            project: b.project.clone(),
+            phase: b.phase.clone(),
+            tasks: ids(&b.tasks),
+            landed: ids(&b.landed),
+            parked: ids(&b.parked),
+            note: b.note.clone(),
+            running: live.contains(&b.id),
+            allowed_actions: batch_actions(&b.phase, live.contains(&b.id)),
+            ci: self
+                .d
+                .landing
+                .ci
+                .get(b.id)
+                .map(|c| crate::batch_ci::to_proto(&c)),
+            state_text: info.state.text,
+            severity: info.state.severity.into(),
+            severity_reason: info.state.reason,
+            phase_ms: info.phase_ms,
+            typical_ms: info.typical_ms.unwrap_or(0),
+            split_round: b.round as u32,
+            remaining: info.state.remaining as u32,
+            members: info.members,
+            phase_words: info.state.phase_words,
+            suites: info.suites,
+            last_progress_ms: info.last_progress_ms,
         }
     }
 
@@ -1861,6 +1895,264 @@ impl<'a> Ctx<'a> {
             }
         }
         out
+    }
+
+    /// A debt as the client draws it.
+    pub fn debt_line(&self, x: &mason_store::DebtRow) -> DebtLine {
+        let landed = !x.landed.is_empty()
+            || self
+                .w
+                .tasks
+                .get(&TaskId(x.task))
+                .is_some_and(|t| t.state == State::Landed);
+        let (state, state_why) = debt_state(x, crate::suites::debt_running(x.id), landed);
+        DebtLine {
+            id: x.id,
+            task: x.task,
+            scope: x.scope.clone(),
+            status: x.status.clone(),
+            reason: x.reason.clone(),
+            deferred: x.deferred,
+            project: x.project.clone(),
+            created_ms: x.at,
+            state,
+            state_why,
+            last_attempt_ms: x.tried_at,
+            last_result: x.last_result.clone(),
+            attempts: x.attempts as u32,
+            history: debt_history(x),
+        }
+    }
+
+    /// The unresolved debts (not paid, not waived) of one project, or of all when empty.
+    pub fn debt_list(&self, project: &str) -> DebtList {
+        DebtList {
+            debts: self
+                .d
+                .store
+                .debts(None, true)
+                .unwrap_or_default()
+                .iter()
+                .filter(|x| project.is_empty() || x.project == project)
+                .map(|x| self.debt_line(x))
+                .collect(),
+        }
+    }
+
+    /// One card per project from the flat view `v`, which is already scoped.
+    fn cards(
+        &self,
+        mut cards: Vec<ProjectLanding>,
+        v: &LandingView,
+        live: &std::collections::BTreeSet<u64>,
+        histories: &mut std::collections::HashMap<String, PhaseHistory>,
+        in_flight: &[crate::running::Run],
+    ) -> Vec<ProjectLanding> {
+        let ids = self.d.projects();
+        for c in &mut cards {
+            let Some(pid) = ids.iter().find(|(_, p)| p.id == c.project).map(|(i, _)| *i) else {
+                continue;
+            };
+            c.items = v
+                .items
+                .iter()
+                .filter(|i| i.project == c.project)
+                .cloned()
+                .collect();
+            c.freezes = v
+                .freezes
+                .iter()
+                .filter(|f| f.project == c.project)
+                .cloned()
+                .collect();
+            c.debts = v
+                .debts
+                .iter()
+                .filter(|x| x.project == c.project)
+                .cloned()
+                .collect();
+            // Live batches first, then the latest finished, newest first.
+            c.batches = self
+                .d
+                .store
+                .batches(Some(&c.project), 12)
+                .unwrap_or_default()
+                .iter()
+                .map(|b| self.batch_line(b, live, histories, in_flight))
+                .collect();
+            let groups = crate::landing::planned_groups(self.d, pid);
+            let first = self.first_group_starts(pid, &c.project, &c.freezes, &groups);
+            c.planned = groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    planned_line(i, g, if i == 0 { first.clone() } else { String::new() })
+                })
+                .collect();
+        }
+        cards
+    }
+
+    /// When the first planned group is expected to start.
+    fn first_group_starts(
+        &self,
+        pid: ProjectId,
+        project: &str,
+        freezes: &[FreezeLine],
+        groups: &[mason_landing::plan::PlannedGroup],
+    ) -> String {
+        use mason_landing::plan::GroupEnd;
+        let Some(first) = groups.first() else {
+            return String::new();
+        };
+        if let Some(f) = freezes.first() {
+            return if f.fix_task > 0 {
+                format!("frozen until #{} lands", f.fix_task)
+            } else {
+                "frozen until the post-land suites are green".into()
+            };
+        }
+        if self.d.landing().draining() {
+            return "after the update".into();
+        }
+        let running: Vec<u64> = self
+            .d
+            .store
+            .batches(Some(project), 50)
+            .unwrap_or_default()
+            .iter()
+            .filter(|b| b.finished_at.is_none())
+            .map(|b| b.id)
+            .collect();
+        let cap = crate::landing::load_config(self.d, pid)
+            .map(|c| c.parallel.max(1))
+            .unwrap_or(1);
+        if running.len() >= cap {
+            // The oldest running batch lands first.
+            let oldest = running.iter().min().copied().unwrap_or(0);
+            return format!("after batch #{oldest} lands");
+        }
+        match first.end {
+            GroupEnd::Window(t) => format!("window ends in {} s", t.as_secs()),
+            _ => "now".into(),
+        }
+    }
+
+    /// Everything known about one batch.
+    pub fn batch_detail(&self, id: u64) -> BatchDetail {
+        let Ok(Some(b)) = self.d.store.batch(id) else {
+            return BatchDetail::default();
+        };
+        let live: std::collections::BTreeSet<u64> = if b.finished_at.is_none() {
+            [b.id].into()
+        } else {
+            Default::default()
+        };
+        let mut histories = std::collections::HashMap::new();
+        let in_flight = crate::running::runs(self.d, self.w);
+        let line = self.batch_line(&b, &live, &mut histories, &in_flight);
+        let phases = self.d.store.batch_phase_rows(id).unwrap_or_default();
+        let end = b.finished_at.unwrap_or(self.now);
+        let timings = phases
+            .iter()
+            .enumerate()
+            .map(|(i, p)| PhaseTiming {
+                phase: p.phase.clone(),
+                entered_ms: p.at,
+                duration_ms: phases.get(i + 1).map_or(end, |n| n.at).saturating_sub(p.at),
+            })
+            .collect();
+        let rows = self.d.store.batch_splits(id).unwrap_or_default();
+        let frozen = self
+            .d
+            .store
+            .freezes()
+            .unwrap_or_default()
+            .iter()
+            .any(|f| f.project == b.project);
+        let (waiting_on, waiting_ms) = if b.finished_at.is_some() {
+            (String::new(), 0)
+        } else if frozen {
+            ("the freeze on landing".to_string(), line.phase_ms)
+        } else if let Some(ci) = line
+            .ci
+            .as_ref()
+            .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
+        {
+            (
+                format!("CI on {} ({})", ci.ci_ref, ci.state),
+                self.now.saturating_sub(ci.started_ms),
+            )
+        } else {
+            (line.state_text.clone(), line.phase_ms)
+        };
+        BatchDetail {
+            started_ms: b.at,
+            finished_ms: b.finished_at.unwrap_or(0),
+            base_tip: b.base_tip.clone(),
+            head: b.head.clone(),
+            note: b.note.clone(),
+            phases: timings,
+            splits: split_tree(&rows),
+            waiting_on,
+            waiting_ms,
+            members: line
+                .members
+                .iter()
+                .map(|m| BatchMemberDetail {
+                    task: m.task,
+                    title: self
+                        .w
+                        .tasks
+                        .get(&TaskId(m.task))
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default(),
+                    standing: m.standing.clone(),
+                })
+                .collect(),
+            batch: Some(line),
+            found: true,
+        }
+    }
+
+    /// A page of a project's batches, newest first, finished ones too.
+    pub fn batch_history(&self, project: &str, before: u64, limit: u32) -> BatchHistory {
+        let limit = if limit == 0 { 20 } else { limit.min(200) };
+        let rows = self
+            .d
+            .store
+            .batches_page(
+                (!project.is_empty()).then_some(project),
+                (before > 0).then_some(before),
+                limit + 1,
+            )
+            .unwrap_or_default();
+        let more = rows.len() > limit as usize;
+        let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+        let batches: Vec<BatchHistoryLine> = rows
+            .iter()
+            .take(limit as usize)
+            .map(|b| BatchHistoryLine {
+                id: b.id,
+                project: b.project.clone(),
+                phase: b.phase.clone(),
+                finished: b.finished_at.is_some(),
+                task_count: ids(&b.tasks).len() as u32,
+                started_ms: b.at,
+                finished_ms: b.finished_at.unwrap_or(0),
+                landed_count: ids(&b.landed).len() as u32,
+                parked_count: ids(&b.parked).len() as u32,
+            })
+            .collect();
+        BatchHistory {
+            project: project.to_string(),
+            next_before: if more {
+                batches.last().map_or(0, |b| b.id)
+            } else {
+                0
+            },
+            batches,
+        }
     }
 
     pub fn usage(&self) -> UsageView {
@@ -2209,15 +2501,145 @@ fn log_tail(d: &Daemon, id: u64) -> String {
     tail
 }
 
-fn debt_line(x: &mason_store::DebtRow) -> DebtLine {
-    DebtLine {
-        id: x.id,
-        task: x.task,
-        scope: x.scope.clone(),
-        status: x.status.clone(),
-        reason: x.reason.clone(),
-        deferred: x.deferred,
+fn planned_line(i: usize, g: &mason_landing::plan::PlannedGroup, starts: String) -> PlannedGroup {
+    use mason_landing::plan::GroupEnd;
+    let (ends, text, left) = match g.end {
+        GroupEnd::MaxSize => ("max_size", format!("full at {} tasks", g.tasks.len()), 0),
+        GroupEnd::Window(t) => (
+            "window",
+            format!("window ends in {} s", t.as_secs()),
+            t.as_secs(),
+        ),
+        GroupEnd::EndOfQueue => ("end_of_queue", "end of the queue".to_string(), 0),
+    };
+    PlannedGroup {
+        ordinal: i as u32 + 1,
+        tasks: g.tasks.clone(),
+        ends: ends.into(),
+        ends_text: text,
+        starts,
+        window_left_s: left,
     }
+}
+
+/// The split search as a tree: each run names the earlier run of its round that held it and
+/// more (the smallest such), or -1 at the top.
+pub fn split_tree(rows: &[mason_store::BatchSplitRow]) -> Vec<SplitNode> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let parent = rows[..i]
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    p.round == r.round
+                        && p.tasks.len() > r.tasks.len()
+                        && r.tasks.iter().all(|t| p.tasks.contains(t))
+                })
+                .min_by_key(|(_, p)| p.tasks.len())
+                .map_or(-1, |(j, _)| j as i32);
+            SplitNode {
+                round: r.round as u32,
+                tasks: r.tasks.clone(),
+                red: r.red,
+                why: r.why.clone(),
+                parent,
+                at_ms: r.at,
+            }
+        })
+        .collect()
+}
+
+/// A debt's state and the one line of why (#1568): `running` while a run pays it, `failed last
+/// attempt` after a red run, `deferred` while its task has not landed and it waits for that,
+/// `owed` for a task that has not landed, and `queued for a runner` once the task landed and no
+/// run has had it yet. Empty once it is paid or waived.
+pub fn debt_state(x: &mason_store::DebtRow, running: bool, task_landed: bool) -> (String, String) {
+    if x.status != "open" {
+        return (String::new(), String::new());
+    }
+    let (state, why) = if running {
+        ("running", "a run is paying it on the base now".to_string())
+    } else if x.last_result == "red" && x.tried_at > 0 {
+        (
+            "failed last attempt",
+            format!(
+                "the last run was red ({} attempt{}); it is tried again after a landing touches the red or the backoff passes",
+                x.attempts,
+                if x.attempts == 1 { "" } else { "s" }
+            ),
+        )
+    } else if !task_landed && x.deferred {
+        (
+            "deferred",
+            format!(
+                "runs after #{} lands, as chosen when it was skipped",
+                x.task
+            ),
+        )
+    } else if !task_landed {
+        (
+            "owed",
+            format!("#{} has not landed; {} is not proven yet", x.task, x.scope),
+        )
+    } else {
+        (
+            "queued for a runner",
+            format!(
+                "#{} landed; waiting for an idle runner to run {}",
+                x.task, x.scope
+            ),
+        )
+    };
+    (state.to_string(), why)
+}
+
+/// A debt's history, oldest first, one line each.
+pub fn debt_history(x: &mason_store::DebtRow) -> Vec<String> {
+    let mut h = vec![format!(
+        "filed by {}: {}{}",
+        if x.owner.is_empty() {
+            "unknown"
+        } else {
+            &x.owner
+        },
+        if x.reason.is_empty() {
+            "no reason"
+        } else {
+            &x.reason
+        },
+        if x.deferred {
+            " (run after landing)"
+        } else {
+            ""
+        }
+    )];
+    if x.attempts > 0 {
+        h.push(format!(
+            "{} attempt{}; the last was {}",
+            x.attempts,
+            if x.attempts == 1 { "" } else { "s" },
+            if x.last_result.is_empty() {
+                "unknown"
+            } else {
+                &x.last_result
+            }
+        ));
+    }
+    match x.status.as_str() {
+        "paid" => h.push(format!("paid: {}", x.how)),
+        "waived" => h.push(format!(
+            "waived by {}: {}",
+            if x.waived_by.is_empty() {
+                "the owner"
+            } else {
+                &x.waived_by
+            },
+            x.waive_reason
+        )),
+        _ => {}
+    }
+    h
 }
 
 /// A short, plain sentence for an event, for clients that show a feed.
@@ -3438,5 +3860,144 @@ mod banner_level_tests {
         }
         assert!(b[0].detail.contains('d'));
         assert!(b[1].detail.contains("gh failed"));
+    }
+}
+
+#[cfg(test)]
+mod landing_card_tests {
+    use super::*;
+
+    fn debt(status: &str) -> mason_store::DebtRow {
+        mason_store::DebtRow {
+            id: 1,
+            at: 10,
+            task: 7,
+            project: "p".into(),
+            scope: "suite:alpha".into(),
+            reason: "flaky".into(),
+            owner: "me".into(),
+            deferred: false,
+            status: status.into(),
+            how: String::new(),
+            landed: String::new(),
+            tried_at: 0,
+            attempts: 0,
+            last_result: String::new(),
+            waived_at: 0,
+            waived_by: String::new(),
+            waive_reason: String::new(),
+            paid_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_debt_whose_task_has_not_landed_is_owed() {
+        let (s, why) = debt_state(&debt("open"), false, false);
+        assert_eq!(s, "owed");
+        assert!(why.contains("#7"), "{why}");
+    }
+
+    #[test]
+    fn a_deferred_debt_waits_for_its_task() {
+        let mut x = debt("open");
+        x.deferred = true;
+        assert_eq!(debt_state(&x, false, false).0, "deferred");
+        // Once the task landed it waits for a runner like any other.
+        assert_eq!(debt_state(&x, false, true).0, "queued for a runner");
+    }
+
+    #[test]
+    fn a_landed_debt_waits_for_a_runner_then_runs() {
+        let x = debt("open");
+        assert_eq!(debt_state(&x, false, true).0, "queued for a runner");
+        assert_eq!(debt_state(&x, true, true).0, "running");
+        // Running wins over an earlier red.
+        let mut y = debt("open");
+        y.tried_at = 5;
+        y.attempts = 1;
+        y.last_result = "red".into();
+        assert_eq!(debt_state(&y, true, true).0, "running");
+    }
+
+    #[test]
+    fn a_red_attempt_is_a_failed_last_attempt() {
+        let mut x = debt("open");
+        x.tried_at = 5;
+        x.attempts = 2;
+        x.last_result = "red".into();
+        let (s, why) = debt_state(&x, false, true);
+        assert_eq!(s, "failed last attempt");
+        assert!(why.contains("2 attempts"), "{why}");
+    }
+
+    #[test]
+    fn a_resolved_debt_has_no_state_and_its_history_says_how() {
+        let mut x = debt("waived");
+        x.waived_by = "owner".into();
+        x.waive_reason = "suite is retired".into();
+        assert_eq!(debt_state(&x, false, true), (String::new(), String::new()));
+        let h = debt_history(&x);
+        assert!(h[0].contains("filed by me"), "{h:?}");
+        assert!(
+            h.last()
+                .unwrap()
+                .contains("waived by owner: suite is retired"),
+            "{h:?}"
+        );
+        let mut p = debt("paid");
+        p.how = "green on abc".into();
+        assert!(debt_history(&p).last().unwrap().starts_with("paid: green"));
+    }
+
+    fn split(round: u64, tasks: &[u64], red: bool) -> mason_store::BatchSplitRow {
+        mason_store::BatchSplitRow {
+            round,
+            seq: 0,
+            tasks: tasks.to_vec(),
+            red,
+            why: String::new(),
+            at: 0,
+        }
+    }
+
+    #[test]
+    fn the_split_search_is_a_tree_of_halves() {
+        let rows = [
+            split(1, &[1, 2, 3, 4], true),
+            split(1, &[1, 2], true),
+            split(1, &[3, 4], false),
+            split(1, &[1], false),
+            // The next round starts again at the top.
+            split(2, &[2, 3], true),
+        ];
+        let t = split_tree(&rows);
+        let parents: Vec<i32> = t.iter().map(|n| n.parent).collect();
+        assert_eq!(parents, [-1, 0, 0, 1, -1]);
+        assert!(t[1].red && !t[2].red);
+    }
+
+    #[test]
+    fn planned_lines_say_why_each_group_ends() {
+        use mason_landing::plan::{GroupEnd, PlannedGroup};
+        use std::time::Duration;
+        let full = PlannedGroup {
+            tasks: vec![1, 2],
+            end: GroupEnd::MaxSize,
+        };
+        let wait = PlannedGroup {
+            tasks: vec![3],
+            end: GroupEnd::Window(Duration::from_secs(40)),
+        };
+        let a = planned_line(0, &full, "now".into());
+        assert_eq!(
+            (a.ordinal, a.ends.as_str(), a.starts.as_str()),
+            (1, "max_size", "now")
+        );
+        let b = planned_line(1, &wait, String::new());
+        assert_eq!(
+            (b.ordinal, b.ends.as_str(), b.window_left_s),
+            (2, "window", 40)
+        );
+        assert_eq!(b.ends_text, "window ends in 40 s");
     }
 }

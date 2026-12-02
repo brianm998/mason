@@ -912,6 +912,19 @@ pub fn removals_view(dir: &Path) -> String {
     s
 }
 
+/// Why a split run came out as it did, in a line, for the batch's detail (#1568).
+fn split_why(red: bool, source: &str, notes: Option<&[String]>) -> String {
+    let first = notes
+        .and_then(|n| n.first())
+        .map(|n| n.lines().next().unwrap_or_default().trim().to_string())
+        .filter(|n| !n.is_empty());
+    match (red, first) {
+        (true, Some(n)) => format!("red ({source}): {n}"),
+        (true, None) => format!("red ({source})"),
+        (false, _) => format!("green ({source})"),
+    }
+}
+
 /// One run of a split batch's search: the tasks it held and what failed (s394).
 type SplitRun = (Vec<u64>, Vec<String>);
 
@@ -1241,6 +1254,83 @@ fn note_read(d: &Daemon, pid: ProjectId, unread: Option<&str>, after: Duration) 
     }
 }
 
+/// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
+/// speculative batches that went red.
+fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
+    let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
+    if cfg.mode == config::Mode::PrEach {
+        1
+    } else if speculate > 0 {
+        let (_, recent) = d.landing.speculation(pid, speculate);
+        plan::batch_size(cfg.max_size, &recent)
+    } else {
+        cfg.max_size
+    }
+}
+
+/// The batches the project's queued tasks would form if nothing changed, in landing order, by
+/// the same rules [`form_and_start`] uses (`plan::form_batch` through `plan::plan_groups`).
+/// Tasks marked to land now start alone at once and tasks held by a freeze wait for it: neither
+/// is in a group. Reads only.
+pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
+    let waiting: Vec<Wait> = d
+        .landing
+        .lock()
+        .waiting
+        .get(&pid)
+        .cloned()
+        .unwrap_or_default();
+    if waiting.is_empty() {
+        return vec![];
+    }
+    let Ok(cfg) = read_config(d, pid) else {
+        return vec![];
+    };
+    let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
+    let freeze = d
+        .store
+        .freezes()
+        .ok()
+        .and_then(|v| v.into_iter().find(|f| f.project == pname));
+    let mut normal: Vec<Candidate> = vec![];
+    for w in &waiting {
+        let flag = d.store.landing_flag(w.task.0).ok().flatten();
+        let alone = match flag.as_deref() {
+            Some("force") => true,
+            Some("now" | crate::suites::LAND_NOW_RUNNING) => {
+                freeze.as_ref().is_none_or(|f| f.fix_task == Some(w.task.0))
+            }
+            _ => false,
+        };
+        if alone
+            || freeze
+                .as_ref()
+                .is_some_and(|f| f.fix_task != Some(w.task.0))
+        {
+            continue;
+        }
+        normal.push(Candidate {
+            id: w.task.0,
+            rank: w.rank,
+            ready_at: w.ready_at,
+            footprint: w.footprint.clone(),
+        });
+    }
+    let moving = moving_tasks(d, pid);
+    let others = if d.cfg.landing_window_always {
+        moving.len().max(1)
+    } else {
+        moving.len()
+    };
+    plan::plan_groups(
+        &normal,
+        landing_clock(d),
+        cfg.window,
+        effective_max_size(d, pid, &cfg),
+        others,
+    )
+}
+
 /// One look at the queue: start whatever may start. Returns how many tasks
 /// wait and how long until the next batch is due.
 fn form_and_start(
@@ -1362,14 +1452,7 @@ fn form_and_start(
     let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     loop {
         guard += 1;
-        let max_size = if cfg.mode == config::Mode::PrEach {
-            1
-        } else if speculate > 0 {
-            let (_, recent) = d.landing.speculation(pid, speculate);
-            plan::batch_size(cfg.max_size, &recent)
-        } else {
-            cfg.max_size
-        };
+        let max_size = effective_max_size(d, pid, &cfg);
         match plan::form_batch(&normal, now, cfg.window, max_size, others) {
             Formation::Empty => break,
             Formation::Wait(t) => {
@@ -6632,12 +6715,25 @@ impl Runner {
         };
         let runs = std::cell::RefCell::new(runs);
         let tried = std::cell::Cell::new(0usize);
+        // Keep each run of the search for the batch's detail (#1568): a failed write changes
+        // nothing about the search.
+        let keep = |subset: &[u64], red: bool, why: String| {
+            let _ =
+                self.d
+                    .store
+                    .add_batch_split(batch_id, rounds as u64, subset, red, &why, now_ms());
+        };
         let mut red = |subset: &[u64]| -> bool {
             let mut t = tried.get();
             let p = prepare(subset, batch, int_wt, &mut t);
             tried.set(t);
             match p {
                 Prep::Done(red, notes) => {
+                    keep(
+                        subset,
+                        red,
+                        split_why(red, "an earlier result", notes.as_deref()),
+                    );
                     if let Some(n) = notes {
                         note_red(&mut runs.borrow_mut(), subset, n);
                     }
@@ -6645,6 +6741,7 @@ impl Runner {
                 }
                 Prep::Run(j) => {
                     let r = execute(&j);
+                    keep(subset, !r.green, split_why(!r.green, "run", Some(&r.notes)));
                     if !r.green {
                         note_red(&mut runs.borrow_mut(), subset, r.notes.clone());
                     }
@@ -6671,12 +6768,18 @@ impl Runner {
             for (i, (p, r, sub)) in [(&jx, rx, x), (&jy, ry, y)].into_iter().enumerate() {
                 match (p, r) {
                     (Prep::Done(red, notes), _) => {
+                        keep(
+                            sub,
+                            *red,
+                            split_why(*red, "an earlier result", notes.as_deref()),
+                        );
                         if let Some(n) = notes {
                             note_red(&mut runs.borrow_mut(), sub, n.clone());
                         }
                         out[i] = *red;
                     }
                     (Prep::Run(_), Some(r)) => {
+                        keep(sub, !r.green, split_why(!r.green, "run", Some(&r.notes)));
                         if !r.green {
                             note_red(&mut runs.borrow_mut(), sub, r.notes.clone());
                         }

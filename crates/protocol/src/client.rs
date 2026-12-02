@@ -180,6 +180,7 @@ impl Client {
                 cpu_span_ms,
                 disk_span_ms,
                 row_bodies,
+                projects: vec![],
             })),
         })
     }

@@ -1064,6 +1064,23 @@ const STEPS: &[&str] = &[
     "ALTER TABLE task_step_greens ADD COLUMN base TEXT NOT NULL DEFAULT '';",
     // (#1499) exit scripts that never started ('not run: out of time') were logged as flakes.
     "DELETE FROM flaky WHERE test LIKE '%(not run:%';",
+    // (#1568) a debt's attempts and the last one's result (`red` or `green`; empty: none yet),
+    // and the owner's write-off: when, who and why (status `waived`). Additive.
+    "ALTER TABLE debts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE debts ADD COLUMN last_result TEXT NOT NULL DEFAULT '';
+     ALTER TABLE debts ADD COLUMN waived_at INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE debts ADD COLUMN waived_by TEXT NOT NULL DEFAULT '';
+     ALTER TABLE debts ADD COLUMN waive_reason TEXT NOT NULL DEFAULT '';
+     CREATE TABLE batch_splits (
+         batch INTEGER NOT NULL,
+         round INTEGER NOT NULL,
+         seq   INTEGER NOT NULL,
+         tasks TEXT NOT NULL,
+         red   INTEGER NOT NULL,
+         why   TEXT NOT NULL,
+         at    INTEGER NOT NULL
+     );
+     CREATE INDEX batch_splits_batch ON batch_splits(batch);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

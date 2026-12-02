@@ -7078,6 +7078,35 @@ pub fn spawn_debts(d: &Arc<Daemon>) {
 
 /// Pay a debt by running the skipped suite on the base branch's tip. Green
 /// pays it; red leaves it open and says why.
+/// The debts a run is paying now, for the landing view's debt state (#1568).
+static PAYING: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a run is paying this debt now.
+pub fn debt_running(id: u64) -> bool {
+    PAYING.lock().is_ok_and(|g| g.contains(&id))
+}
+
+/// Marks a debt as being paid until dropped.
+struct Paying(u64);
+
+impl Paying {
+    fn mark(id: u64) -> Paying {
+        if let Ok(mut g) = PAYING.lock() {
+            g.insert(id);
+        }
+        Paying(id)
+    }
+}
+
+impl Drop for Paying {
+    fn drop(&mut self) {
+        if let Ok(mut g) = PAYING.lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
 pub fn pay(d: &Arc<Daemon>, debt: u64) -> Result<String, String> {
     pay_with(d, debt, None)
 }
@@ -7093,9 +7122,13 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         .into_iter()
         .find(|x| x.id == debt)
         .ok_or("no such debt")?;
+    if row.status == "waived" {
+        return Ok("already waived".into());
+    }
     if row.status != "open" {
         return Ok("already paid".into());
     }
+    let _paying = Paying::mark(row.id);
     let pid = d
         .project_id_by_name(&row.project)
         .ok_or("its project is gone")?;
