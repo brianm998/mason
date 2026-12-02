@@ -774,6 +774,9 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
             s.push_str(&format!("    - {e}\n"));
         }
     }
+    if fresh.iter().any(|f| f.key.starts_with("stuck:host:")) {
+        s.push_str(STUCK_HOST_GUIDANCE);
+    }
     if fresh.iter().any(|f| f.key.starts_with("stuck:long:")) {
         s.push_str(
             "\nFor a `stuck:long:<id>` finding (a task in one state for hours, or on many check \
@@ -1002,7 +1005,8 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
                 WHO,
                 &format!(
                     "{}: {reason}",
-                    r.as_ref().map_or_else(|e| e.clone(), |o| o.clone())
+                    r.as_ref()
+                        .map_or_else(|e| format!("REFUSED, nothing done: {e}"), |o| o.clone())
                 ),
                 reason,
             );
@@ -1010,7 +1014,7 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
                 "action",
                 action,
                 Some(sid),
-                &json!({"task": task, "reason": reason, "result": format!("{r:?}")}).to_string(),
+                &json!({"task": task, "reason": reason, "refused": r.is_err(), "result": format!("{r:?}")}).to_string(),
                 now,
             );
             lines.push(match r {
@@ -1123,6 +1127,30 @@ fn file(d: &Arc<Daemon>, sid: u64, pid: ProjectId, key: &str, x: &Value) -> Stri
     }
 }
 
+/// Prompt paragraph for a `stuck:host:<id>` finding: a hung step is not a failed task, so
+/// `retry` is refused; these are the actions that apply.
+const STUCK_HOST_GUIDANCE: &str = "\nFor a `stuck:host:<id>` finding (a step whose command \
+    has been silent far longer than usual): `retry` does not apply, because only a failed \
+    task is retried and this one is still in its step. Free the hung step with `acted`: \
+    `restart_round` (the task and the reason, which becomes the note; for a task in its test \
+    step it restarts from `test`, the default there, argument `from`) or `release_holder` \
+    for a hung command host. The daemon refuses both on a task that is in a running landing \
+    batch, is queued to land, waits for capacity or another task, or has a live run. A \
+    refusal names the fact; record it, and do not try another action with the same effect.\n";
+
+/// Why `retry` is refused for a task that is not failed.
+fn retry_refusal(task: u64, state: State) -> String {
+    let name = mason_store::state_name(state);
+    if state.is_step() {
+        format!(
+            "#{task} is {name}; only a failed task is retried. For a hung step use \
+             restart_round (from `test` for a task in its test step) or release_holder"
+        )
+    } else {
+        format!("#{task} is {name}; only a failed task is retried")
+    }
+}
+
 /// The step a `restart_round` starts again from. A task stuck in its test step has finished,
 /// accepted code (it is only in `test` after its develop round was accepted), so it restarts
 /// there unless the caller asks for `develop`; any other task restarts develop.
@@ -1168,10 +1196,7 @@ pub(crate) fn act_from(
     match action {
         "retry" => {
             if t.state != State::Failed && t.state != State::NeedsAttention {
-                return Err(format!(
-                    "#{task} is {}; only a failed task is retried",
-                    mason_store::state_name(t.state)
-                ));
+                return Err(retry_refusal(task, t.state));
             }
             drop(w);
             crate::http::retry_task(
@@ -1465,6 +1490,29 @@ pub fn history_json(d: &Daemon, n: usize) -> Value {
         })
         .collect();
     json!({"history": shown})
+}
+
+#[cfg(test)]
+mod stuck_host_tests {
+    use super::*;
+
+    #[test]
+    fn guidance_names_the_actions() {
+        assert!(STUCK_HOST_GUIDANCE.contains("restart_round"));
+        assert!(STUCK_HOST_GUIDANCE.contains("release_holder"));
+        assert!(STUCK_HOST_GUIDANCE.contains("`test`"));
+    }
+
+    #[test]
+    fn retry_refusal_names_restart_round_for_a_step() {
+        let e = retry_refusal(7, State::Testing);
+        assert!(e.contains("only a failed task is retried"), "{e}");
+        assert!(
+            e.contains("restart_round") && e.contains("release_holder"),
+            "{e}"
+        );
+        assert!(!retry_refusal(7, State::Failed).contains("restart_round"));
+    }
 }
 
 #[cfg(test)]
