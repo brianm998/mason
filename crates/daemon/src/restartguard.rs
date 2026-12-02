@@ -34,7 +34,7 @@ pub fn facts(d: &Arc<Daemon>, w: &World, t: &Task) -> Facts {
     }
 }
 
-fn batch_of(d: &Daemon, t: &Task) -> Batch {
+pub(crate) fn batch_of(d: &Daemon, t: &Task) -> Batch {
     let row = d.project(t.project).and_then(|p| {
         d.store
             .batches(Some(p.id.as_str()), 50)

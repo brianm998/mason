@@ -151,6 +151,9 @@ pub struct TaskFact {
     /// The step is held for the owner's approval of a self-hosting change: a silent host
     /// is waiting for a decision, not stuck.
     pub held: bool,
+    /// Of `in_state_ms`, a landing's CI time in which it completed jobs: `stuck:long` does not
+    /// count it for a landing. Other states ignore it.
+    pub ci_progress_ms: u64,
 }
 
 /// How the text of a wait for a node starts when no unit of a node is in the broker's line (that
@@ -532,7 +535,15 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             let long = hi.saturating_mul(l.long_factor).max(floor);
             // Waits for rationed capacity are not the task's own time, and a wait for a runner
             // pool unit is judged by stuck:wait.
-            let working = t.in_state_ms.saturating_sub(t.capacity_wait_ms);
+            let ci_progress = if t.state == "landing" {
+                t.ci_progress_ms
+            } else {
+                0
+            };
+            let working = t
+                .in_state_ms
+                .saturating_sub(t.capacity_wait_ms)
+                .saturating_sub(ci_progress);
             let too_long = working > long && !t.pool_wait;
             let too_many = rounds > l.checks_max;
             if too_long || too_many {
@@ -544,7 +555,11 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                         mins(t.capacity_wait_ms),
                         mins(working),
                         mins(long)
-                    ),
+                    ) + &if ci_progress > 0 {
+                        format!(" (CI progress not counted: {} min)", mins(ci_progress))
+                    } else {
+                        String::new()
+                    },
                     format!(
                         "{rounds} full check rounds in this run (limit {}), attempt {}",
                         l.checks_max,
@@ -984,6 +999,7 @@ mod tests {
             pool_wait: false,
             capacity_wait_ms: 0,
             held: false,
+            ci_progress_ms: 0,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
             tasks: vec![t],
@@ -1036,6 +1052,7 @@ mod tests {
                 pool_wait,
                 capacity_wait_ms: capacity_min * MIN,
                 held: false,
+                ci_progress_ms: 0,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1145,6 +1162,7 @@ mod tests {
                 pool_wait: false,
                 capacity_wait_ms: 0,
                 held: false,
+                ci_progress_ms: 0,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1183,6 +1201,7 @@ mod tests {
                 pool_wait: false,
                 capacity_wait_ms: 0,
                 held: false,
+                ci_progress_ms: 0,
             }],
             load_pct: Some(40),
             ..Default::default()
@@ -1204,6 +1223,7 @@ mod tests {
             pool_wait: false,
             capacity_wait_ms: 0,
             held: false,
+            ci_progress_ms: 0,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1260,6 +1280,7 @@ mod tests {
             pool_wait: false,
             capacity_wait_ms: 0,
             held: false,
+            ci_progress_ms: 0,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1296,6 +1317,7 @@ mod tests {
             pool_wait: true,
             capacity_wait_ms: 0,
             held: false,
+            ci_progress_ms: 0,
         };
         let x = |t: &TaskFact| Facts {
             tasks: vec![t.clone()],
@@ -1345,6 +1367,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_landings_ci_progress_is_not_counted_by_stuck_long() {
+        let long = |state: &str, ci: u64| {
+            let x = Facts {
+                tasks: vec![TaskFact {
+                    id: 13,
+                    state: state.into(),
+                    is_step: true,
+                    in_state_ms: 139 * MIN,
+                    silent_ms: MIN,
+                    ci_progress_ms: ci,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            judge(&x, &l())
+                .into_iter()
+                .filter(|f| f.key == "stuck:long:13")
+                .count()
+        };
+        assert_eq!(long("landing", 0), 1);
+        assert_eq!(long("landing", 40 * MIN), 0);
+        // Only a landing gets the subtraction.
+        assert_eq!(long("developing", 40 * MIN), long("developing", 0));
+    }
+
     fn waiter(id: u64, wait: u64, h: Option<HolderFact>) -> TaskFact {
         TaskFact {
             id,
@@ -1358,6 +1406,7 @@ mod tests {
             pool_wait: false,
             capacity_wait_ms: 0,
             held: false,
+            ci_progress_ms: 0,
         }
     }
 

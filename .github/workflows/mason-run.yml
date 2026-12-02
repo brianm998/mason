@@ -198,6 +198,8 @@ jobs:
           name: ${{ inputs.sharded == 'true' && format('mason-run-{0}', matrix.shard) || 'mason-run' }}
           path: ${{ runner.temp }}/mason-out
           if-no-files-found: error
+          # upload-artifact v4.4+ skips dot-directories (.build/) unless told not to.
+          include-hidden-files: true
 
       # The verdict is result.json, which MASON reads from the artifact. A red suite
       # does not fail the run (GitHub emails the owner for every failed run); only a
