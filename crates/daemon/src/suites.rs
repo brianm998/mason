@@ -1779,6 +1779,9 @@ pub struct Members {
     /// What Land now stopped in this batch (`suite:NAME`, `ci:NAME`), filled in as runs are
     /// stopped. The landing engine turns it into one deferred debt per member when it lands.
     pub stopped: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// For a batch stacked on another (task 1385): says why its result no longer counts, once
+    /// it does not. Its runs are then stopped, and the batch throws them away.
+    pub superseded: Option<crate::hostedcheck::StopFn>,
 }
 
 impl Members {
@@ -1788,6 +1791,7 @@ impl Members {
             step: test_step_name(def).unwrap_or_default(),
             project: String::new(),
             stopped: Default::default(),
+            superseded: None,
         }
     }
 
@@ -1827,8 +1831,12 @@ impl Members {
             .insert(scope.to_string());
     }
 
-    /// Why the batch is to be landed without verification, if it is: a member is forced.
+    /// Why the batch is to be landed without verification, if it is: a member is forced. Also
+    /// why its runs are worth nothing any more (`superseded`): both stop every run of it.
     pub fn forced(&self, d: &Daemon) -> Option<String> {
+        if let Some(why) = self.superseded.as_ref().and_then(|f| f()) {
+            return Some(why);
+        }
         self.tasks
             .iter()
             .find(|t| d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
