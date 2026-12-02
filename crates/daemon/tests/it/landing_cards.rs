@@ -48,6 +48,13 @@ fn call(
         })
 }
 
+/// A 64-bit number in the protocol's JSON is a string.
+fn num(v: &Value) -> u64 {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0)
+}
+
 fn planned(w: &W, projects: &[&str]) -> Vec<mason_protocol::ProjectLanding> {
     let world = w.d.world().unwrap();
     let mut ctx = mason_daemon::views::Ctx::new(&w.d, &world);
@@ -121,7 +128,7 @@ fn the_planned_groups_are_the_batches_that_then_form_and_a_waived_debt_leaves_th
     );
     assert_eq!(code, 200, "{h}");
     assert_eq!(h["batches"].as_array().unwrap().len(), 1);
-    let before = h["nextBefore"].as_u64().unwrap();
+    let before = num(&h["nextBefore"]);
     assert!(before > 0, "{h}");
     let (_, h2) = call(
         &w.d,
@@ -130,7 +137,7 @@ fn the_planned_groups_are_the_batches_that_then_form_and_a_waived_debt_leaves_th
         &format!("/batches?project=scratch&before={before}&limit=10"),
         json!(null),
     );
-    assert!(h2["batches"][0]["id"].as_u64().unwrap() < before, "{h2}");
+    assert!(num(&h2["batches"][0]["id"]) < before, "{h2}");
     let (code, detail) = call(&w.d, "GET", "", &format!("/batches/{before}"), json!(null));
     assert_eq!(code, 200, "{detail}");
     assert_eq!(detail["found"], json!(true));
