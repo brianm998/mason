@@ -8679,6 +8679,49 @@ mod reuse_tests {
     }
 
     #[test]
+    fn since_split_leaves_base_only_paths_to_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "-q"]);
+        commit(dir.path(), "a/x");
+        commit(dir.path(), "b/x");
+        let base1 = git_in(dir.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        // The task's patch touches crate A; step one is green on it.
+        commit(dir.path(), "a/task");
+        let green = tree_of(dir.path());
+        let old = tree_diff(dir.path(), &base1, &green).unwrap();
+        // Develop moves crate B, a merge folds it in, and the resolution edits a/task.
+        commit(dir.path(), "b/develop");
+        std::fs::write(dir.path().join("a/task"), "resolved").unwrap();
+        git_in(dir.path(), &["commit", "-qam", "resolve"]);
+        let now = tree_of(dir.path());
+        let cur = tree_diff(dir.path(), &base1, &now).unwrap();
+        let all = tree_diff(dir.path(), &green, &now).unwrap();
+        assert!(all.contains(&"b/develop".to_string()));
+        let (own, base_only) = split_since(all.clone(), Some(&old), &cur);
+        assert_eq!(own, vec!["a/task".to_string()]);
+        assert_eq!(base_only, 1);
+        // A path the task's patch changed between rounds still counts.
+        let (own, _) = split_since(
+            vec!["a/new".into(), "b/develop".into()],
+            Some(&old),
+            &["a/new".to_string()],
+        );
+        assert_eq!(own, vec!["a/new".to_string()]);
+        // No recorded base: everything counts, as before.
+        let (own, n) = split_since(all.clone(), None, &cur);
+        assert_eq!(own, all);
+        assert_eq!(n, 0);
+        // Only base paths: nothing of the task's, so the green carries unless red.
+        let (def, a, _) = two_suite_def();
+        let (own, n) = split_since(vec!["b/develop".into()], Some(&old), &cur);
+        assert!(own.is_empty() && n == 1);
+        assert!(since_keeps_green(&def, &a, &own, false));
+        assert!(!since_keeps_green(&def, &a, &own, true));
+    }
+
+    #[test]
     fn since_the_last_green_step_only_touched_suites_run_again() {
         let dir = tempfile::tempdir().unwrap();
         git_in(dir.path(), &["init", "-q"]);
