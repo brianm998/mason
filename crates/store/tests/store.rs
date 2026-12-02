@@ -1663,3 +1663,18 @@ fn context_runs_apply_on_the_step_before_and_merge_a_replayed_session() {
     assert_eq!(s.context_runs_since(201).unwrap().len(), 1);
     assert!(s.context_runs_of_task(2).unwrap().is_empty());
 }
+
+#[test]
+fn a_diagnosis_added_with_its_card_is_never_read_without_it() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let id = s
+        .add_diagnosis_with_card(7, "none", "{}", "pending", (1, 2), |id| {
+            Some(format!("{{\"id\":{id}}}"))
+        })
+        .unwrap();
+    let rows = s.diagnoses(Some(7)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].card, format!("{{\"id\":{id}}}"));
+}
