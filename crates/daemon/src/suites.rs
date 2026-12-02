@@ -1779,6 +1779,9 @@ pub struct Members {
     /// What Land now stopped in this batch (`suite:NAME`, `ci:NAME`), filled in as runs are
     /// stopped. The landing engine turns it into one deferred debt per member when it lands.
     pub stopped: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// For a batch stacked on another (task 1385): says why its result no longer counts, once
+    /// it does not. Its runs are then stopped, and the batch throws them away.
+    pub superseded: Option<crate::hostedcheck::StopFn>,
 }
 
 impl Members {
@@ -1788,6 +1791,7 @@ impl Members {
             step: test_step_name(def).unwrap_or_default(),
             project: String::new(),
             stopped: Default::default(),
+            superseded: None,
         }
     }
 
@@ -1827,8 +1831,12 @@ impl Members {
             .insert(scope.to_string());
     }
 
-    /// Why the batch is to be landed without verification, if it is: a member is forced.
+    /// Why the batch is to be landed without verification, if it is: a member is forced. Also
+    /// why its runs are worth nothing any more (`superseded`): both stop every run of it.
     pub fn forced(&self, d: &Daemon) -> Option<String> {
+        if let Some(why) = self.superseded.as_ref().and_then(|f| f()) {
+            return Some(why);
+        }
         self.tasks
             .iter()
             .find(|t| d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
@@ -4173,9 +4181,46 @@ fn narrow_units_for_step(
         let diff = git::run(&c.wt, &["diff", "-U0", base, "--", p]).unwrap_or_default();
         added.insert(p.clone(), added_lines(&diff));
     }
+    // Star's coverage map (#1522): read once, with what this change needs to look itself up in it.
+    let coverage = n.map.as_deref().map(|m| {
+        std::fs::read_to_string(narrow_map_path(&c.wt, m))
+            .map_err(|e| format!("unreadable: {e}"))
+            .and_then(|t| mason_testing::narrow::Coverage::parse(&t))
+    });
+    let mut stale: std::collections::BTreeSet<String> = Default::default();
+    let mut old_lines: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+    if let Some(Ok(cov)) = &coverage {
+        for p in paths
+            .iter()
+            .filter(|p| !mason_testing::glob::matches(&n.tests, p))
+        {
+            let same = !cov.dirty
+                && git::run(&c.wt, &["diff", "--name-only", &cov.commit, base, "--", p])
+                    .is_ok_and(|o| o.trim().is_empty());
+            if !same {
+                stale.insert(p.clone());
+            }
+            let diff = git::run(&c.wt, &["diff", "-U0", base, "--", p]).unwrap_or_default();
+            old_lines.insert(p.clone(), old_side_lines(&diff));
+        }
+    }
+    let view = match &coverage {
+        Some(Ok(cov)) => Some(mason_testing::narrow::MapView {
+            coverage: cov,
+            stale: &stale,
+            old_lines: &old_lines,
+        }),
+        _ => None,
+    };
     let change = mason_testing::narrow::Change {
         paths: &paths,
         added: &added,
+        map: view.as_ref(),
+    };
+    let map_note = match &coverage {
+        None => String::new(),
+        Some(Err(e)) => format!(" (narrow_map {e}; picked by test names)"),
+        Some(Ok(_)) => map_note(&mason_testing::narrow::map_uses(n, &files, &change)),
     };
     let total = mason_testing::narrow::units(n, &files).len();
     let carried = |mut picked: Vec<mason_testing::narrow::Unit>| {
@@ -4224,13 +4269,13 @@ fn narrow_units_for_step(
     );
     let note = match case {
         None => format!(
-            "{}: narrowed to {} of {} test units ({list}); the landing batch runs it whole",
+            "{}: narrowed to {} of {} test units ({list}){map_note}; the landing batch runs it whole",
             suite.name,
             picked.len(),
             total
         ),
         Some((w, case)) => format!(
-            "{}: narrowed to {} of {} test units ({list}){}; runs whole at {}",
+            "{}: narrowed to {} of {} test units ({list}){map_note}{}; runs whole at {}",
             suite.name,
             picked.len(),
             total,
@@ -4405,6 +4450,60 @@ pub fn narrow_for_batch_plus(
         }
     );
     Ok((s, note))
+}
+
+/// Where a suite's `narrow_map` is: `~/` is the home directory, else relative to the worktree.
+fn narrow_map_path(wt: &Path, m: &str) -> PathBuf {
+    match (m.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => wt.join(m),
+    }
+}
+
+/// The old-side line numbers a `git diff -U0` touches (`@@ -a,b +c,d @@`): the lines it removes
+/// or changes, and for a pure insertion the line it follows (the map is of the old side).
+fn old_side_lines(diff: &str) -> Vec<u32> {
+    let mut out = vec![];
+    for l in diff.lines().filter(|l| l.starts_with("@@")) {
+        let Some(minus) = l.split_whitespace().find(|w| w.starts_with('-')) else {
+            continue;
+        };
+        let mut it = minus[1..].split(',');
+        let start: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let count: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+        if count == 0 {
+            out.push(start.max(1));
+        } else {
+            out.extend(start..start + count);
+        }
+    }
+    out
+}
+
+/// What the test step's note says about the coverage map: how many changed files it mapped,
+/// and for each that fell back to test names, why.
+fn map_note(uses: &std::collections::BTreeMap<String, mason_testing::narrow::MapUse>) -> String {
+    use mason_testing::narrow::MapUse;
+    let mapped = uses
+        .values()
+        .filter(|u| matches!(u, MapUse::Mapped(_)))
+        .count();
+    let fell: Vec<String> = uses
+        .iter()
+        .filter_map(|(p, u)| match u {
+            MapUse::Fallback(why) => Some(format!("{p}: {why}")),
+            _ => None,
+        })
+        .collect();
+    if fell.is_empty() {
+        format!(" by star's coverage map ({mapped} changed file(s) mapped)")
+    } else {
+        format!(
+            " by star's coverage map ({mapped} changed file(s) mapped; {} fell back to test names: {})",
+            fell.len(),
+            fell.join("; ")
+        )
+    }
 }
 
 /// The new-file line numbers a `git diff -U0` adds or changes (`@@ -a,b +c,d @@`).
@@ -9595,5 +9694,61 @@ mod ledger_floor_tests {
             String::from_utf8_lossy(&out.stdout),
             "MASON_TEST_MIN_WAIT_S=120\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod narrow_map_tests {
+    use super::*;
+    use mason_testing::narrow::MapUse;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn the_old_side_of_a_diff_is_what_the_map_is_looked_up_by() {
+        let diff = "@@ -10,2 +10,3 @@\n@@ -20 +21 @@\n@@ -30,0 +32,4 @@\n@@ -0,0 +1 @@\n";
+        assert_eq!(old_side_lines(diff), [10, 11, 20, 30, 1]);
+    }
+
+    #[test]
+    fn the_note_says_which_files_the_map_picked_and_why_the_others_fell_back() {
+        let uses = BTreeMap::from([
+            (
+                "a.swift".to_string(),
+                MapUse::Mapped(BTreeSet::from(["T".to_string()])),
+            ),
+            (
+                "b.swift".to_string(),
+                MapUse::Fallback("stale: changed since the map's commit".into()),
+            ),
+            (
+                "c.swift".to_string(),
+                MapUse::Fallback("absent from the map".into()),
+            ),
+        ]);
+        let note = map_note(&uses);
+        assert!(note.contains("coverage map"), "{note}");
+        assert!(note.contains("1 changed file(s) mapped"), "{note}");
+        assert!(note.contains("b.swift: stale"), "{note}");
+        assert!(note.contains("c.swift: absent"), "{note}");
+        let all = map_note(&BTreeMap::from([(
+            "a.swift".to_string(),
+            MapUse::Mapped(BTreeSet::new()),
+        )]));
+        assert!(
+            all.contains("coverage map") && !all.contains("fell back"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn a_map_path_is_under_home_or_the_worktree() {
+        let wt = Path::new("/w");
+        assert_eq!(narrow_map_path(wt, "m/x.json"), Path::new("/w/m/x.json"));
+        if let Some(h) = std::env::var_os("HOME") {
+            assert_eq!(
+                narrow_map_path(wt, "~/x.json"),
+                PathBuf::from(h).join("x.json")
+            );
+        }
     }
 }
