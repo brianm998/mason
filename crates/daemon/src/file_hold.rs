@@ -233,6 +233,9 @@ impl Daemon {
         if let Some(cap) = self.in_flight_hold(w, t.project) {
             return Some(crate::inflight::sentence(cap));
         }
+        if let Some(why) = self.pacing_hold(w, t, crate::usage::now_secs()) {
+            return Some(why);
+        }
         let (other, file) = self.file_hold(w, t)?;
         let limit = self.project(t.project).map_or(0, |p| p.hold_back_secs);
         let left = self

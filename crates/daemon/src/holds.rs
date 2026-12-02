@@ -633,6 +633,16 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     if let Ok(w) = d.world() {
         out.extend(d.stuck_alerts(&w, now));
     }
+    // A usage window that will not last: one alert per account (#1526).
+    for a in &d.accounts {
+        if let Some(why) = d.pace_hold(&a.name, now / 1000) {
+            out.push((
+                format!("pace-hold:{}", a.name),
+                "provider_warning".into(),
+                format!("{}: {why}", a.name),
+            ));
+        }
+    }
     for h in d.store.account_holds().unwrap_or_default() {
         if h.until_ms.is_some_and(|u| u <= now) {
             continue;
@@ -749,6 +759,15 @@ pub fn doing(d: &Daemon, account: &str) -> String {
             describe_with(&h, now, d.probes.owner(account))
         ),
         None => "nothing".into(),
+    }
+}
+
+/// `doing`, with the pacing facts after it (#1526).
+pub fn doing_with_pacing(d: &Daemon, account: &str) -> String {
+    let base = doing(d, account);
+    match d.world() {
+        Ok(w) => format!("{base}; {}", d.pacing_line(&w, account, now_ms() / 1000)),
+        Err(_) => base,
     }
 }
 

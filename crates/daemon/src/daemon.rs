@@ -68,6 +68,10 @@ pub struct Daemon {
     pub(crate) agent_holds: crate::agentbin::Holds,
     /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
+    /// When each agent was last parked on a check, epoch ms (#1526).
+    pub(crate) parked_at: Mutex<std::collections::HashMap<TaskId, u64>>,
+    /// Agents coming back from a check wait here to be let in a few at a time (#1526).
+    pub(crate) resume_gate: Mutex<crate::pacing::ResumeGate>,
     /// The checks and test-step suites running now, which a takeover waits for (#1329).
     pub live: crate::livework::Live,
     fetch_locks: Mutex<HashMap<PathBuf, Arc<Mutex<Option<std::time::Instant>>>>>,
@@ -331,6 +335,8 @@ impl Daemon {
             file_held: Mutex::default(),
             agent_holds: Default::default(),
             parked: Mutex::default(),
+            parked_at: Mutex::default(),
+            resume_gate: Mutex::default(),
             live: Default::default(),
             repo_locks: Mutex::default(),
             fetch_locks: Mutex::default(),
@@ -1229,7 +1235,12 @@ impl Daemon {
     pub(crate) fn set_parked(&self, task: TaskId, on: bool) {
         let mut p = self.parked.lock().unwrap_or_else(|e| e.into_inner());
         if on {
-            p.insert(task);
+            if p.insert(task) {
+                self.parked_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(task, now_ms());
+            }
         } else {
             p.remove(&task);
         }
@@ -1290,6 +1301,8 @@ impl Daemon {
             .iter()
             .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
             .collect();
+        let now_s = crate::usage::now_secs();
+        let pace_cache = std::cell::RefCell::new(std::collections::HashMap::new());
         w.tasks
             .values()
             .filter(|t| {
@@ -1310,6 +1323,13 @@ impl Daemon {
             .filter(|t| self.file_hold(w, t).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
             .filter(|t| self.in_flight_hold(w, t.project).is_none())
+            // A usage window that will not last, or too much context parked on checks, starts
+            // nothing new (#1526). Agents already started are not touched: a parked one that
+            // comes back is served before any admission (it is `unclaimed` again).
+            .filter(|t| {
+                self.pacing_hold_cached(w, t, now_s, &mut pace_cache.borrow_mut())
+                    .is_none()
+            })
             .min_by_key(|t| self.queued_rank(t))
             .map(|t| t.id)
     }
@@ -1583,7 +1603,7 @@ impl Daemon {
 /// Free LLM sessions to promise (#765). A task between steps or about to launch (`unclaimed`) is
 /// reserved a session; one whose agent is parked on a check (`parked`) is not, since it holds none
 /// and a check can take an hour. Parking must not let tasks grow without bound, so at most
-/// `limit + park_extra` (default: the limit) tasks are in agent steps at once. A parked agent that
+/// `limit + park_extra` (default: half the limit, #1526) tasks are in agent steps at once. A parked agent that
 /// comes back is `unclaimed` again, so it is served before any new admission.
 pub fn sessions_free(
     limit: u32,
@@ -1593,7 +1613,8 @@ pub fn sessions_free(
     park_extra: Option<u32>,
 ) -> u32 {
     let by_sessions = limit.saturating_sub(used).saturating_sub(unclaimed);
-    let cap = limit.saturating_add(park_extra.unwrap_or(limit));
+    let cap = limit
+        .saturating_add(park_extra.unwrap_or_else(|| crate::pacing::default_park_extra(limit)));
     let by_cap = cap
         .saturating_sub(used)
         .saturating_sub(unclaimed)
@@ -1730,8 +1751,11 @@ mod park_tests {
 
     #[test]
     fn parked_agents_do_not_hold_sessions_back() {
-        // llm = 2, two parked: a third queued task is admitted.
-        assert_eq!(sessions_free(2, 0, 0, 2, None), 2);
+        // llm = 2, two parked: a third queued task is admitted. The default `park_extra` is
+        // half the limit (1), so the cap is 3 tasks in agent steps: one more.
+        assert_eq!(sessions_free(2, 0, 0, 2, None), 1);
+        // With the old default (the whole limit) both free sessions were promised.
+        assert_eq!(sessions_free(2, 0, 0, 2, Some(2)), 2);
     }
 
     #[test]
@@ -1747,8 +1771,10 @@ mod park_tests {
     fn park_extra_caps_tasks_in_agent_steps() {
         // llm = 2, park_extra = 1: one working + two parked = 3, no fourth.
         assert_eq!(sessions_free(2, 1, 0, 2, Some(1)), 0);
-        // Two parked and one working leaves room under the default cap of 4 (not under 3).
-        assert_eq!(sessions_free(2, 1, 0, 2, None), 1);
+        // Two parked and one working leaves room under a cap of 4 (`park_extra` 2), not under
+        // the default cap of 3.
+        assert_eq!(sessions_free(2, 1, 0, 2, Some(2)), 1);
+        assert_eq!(sessions_free(2, 1, 0, 2, None), 0);
         assert_eq!(sessions_free(2, 0, 0, 2, Some(1)), 1);
     }
 
