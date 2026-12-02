@@ -1669,7 +1669,7 @@ fn a_diagnosis_added_with_its_card_is_never_read_without_it() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();
     let id = s
-        .add_diagnosis_with_card(7, "none", "{}", "pending", 1, 2, |id| {
+        .add_diagnosis_with_card(7, "none", "{}", "pending", (1, 2), |id| {
             Some(format!("{{\"id\":{id}}}"))
         })
         .unwrap();

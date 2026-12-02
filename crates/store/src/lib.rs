@@ -3020,8 +3020,7 @@ impl Store {
         verdict: &str,
         args: &str,
         status: &str,
-        now_ms: u64,
-        failed_at: u64,
+        (now_ms, failed_at): (u64, u64),
         card: impl FnOnce(u64) -> Option<String> + Send + 'static,
     ) -> Result<u64, StoreError> {
         let (v, a, s) = (verdict.to_string(), args.to_string(), status.to_string());

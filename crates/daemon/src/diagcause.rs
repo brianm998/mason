@@ -1519,8 +1519,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         &verdict,
         &a.to_string(),
         status,
-        now,
-        failed_at,
+        (now, failed_at),
         move |id| crate::diagnose::build_card(id, card_task, &card_args).map(|c| c.to_string()),
     ) else {
         return;

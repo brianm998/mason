@@ -993,8 +993,7 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         &verdict,
         &a.to_string(),
         status,
-        now,
-        failed_at,
+        (now, failed_at),
         move |id| build_card(id, task, &card_args).map(|c| c.to_string()),
     ) else {
         return;
