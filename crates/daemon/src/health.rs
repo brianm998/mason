@@ -697,7 +697,12 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
         "You are MASON's pipeline health session. The scheduled health check found problems \
          with the pipeline itself. Work out what is wrong and whether it can be fixed. You are in \
          a read-only checkout of MASON's own repository at its base; you may read logs, run \
-         `mason` read commands and read the store, and you may not change files.\n\n\
+         `mason` read commands and read the store, and you may not change files. If Bash is \
+         disabled in your session, the read-only tools `task_state` (a task's steps, last check \
+         results with the failing tests, open remote and node runs with poll ages), \
+         `batch_state` (phases, notes, the output tail of a batch's logs) and `node_state` read \
+         MASON's live state with no side effects: read the state with them before asking the \
+         owner to confirm it.\n\n\
          End with exactly one call of `submit_health`, choosing one or more of: `false_alarm` \
          (why the finding was wrong; if a threshold is wrong, add a proposal to change it), \
          `acted` (an operational fix through these owner-safe actions only: ",
@@ -739,6 +744,7 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
              another action with the same effect.\n",
         );
     }
+    s.push_str(&crate::proposals::held_prompt(d));
     s.push_str("\n# New since the last session\n");
     for f in fresh {
         s.push_str(&format!("- `{}`\n", f.key));
