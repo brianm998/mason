@@ -1545,14 +1545,15 @@ impl Store {
         &self,
         task: u64,
         tree: &str,
+        base: &str,
         step_run: u64,
         now_ms: u64,
     ) -> Result<(), StoreError> {
-        let t = tree.to_string();
+        let (t, b) = (tree.to_string(), base.to_string());
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO task_step_greens(task, tree, step_run, at) VALUES (?1,?2,?3,?4)",
-                params![task as i64, t, step_run as i64, now_ms as i64],
+                "INSERT OR REPLACE INTO task_step_greens(task, tree, base, step_run, at) VALUES (?1,?2,?3,?4,?5)",
+                params![task as i64, t, b, step_run as i64, now_ms as i64],
             )?;
             c.execute("DELETE FROM task_step_reds WHERE task = ?1", params![task as i64])
                 .map(|_| ())
@@ -1577,6 +1578,18 @@ impl Store {
                 "SELECT tree, step_run FROM task_step_greens WHERE task = ?1",
                 params![task as i64],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+        })
+    }
+
+    /// The merge base the task's last green test step ran against; empty when not recorded.
+    pub fn last_task_step_green_base(&self, task: u64) -> Result<Option<String>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT base FROM task_step_greens WHERE task = ?1",
+                params![task as i64],
+                |r| r.get::<_, String>(0),
             )
             .optional()
         })
