@@ -392,13 +392,22 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
                 .len() as u32;
             let max = d.cfg.health.health_proposals_per_week;
             if week >= max {
-                return Err(format!(
-                    "the health session filed {week} proposals this week and the limit is {max}"
+                return Err(hold(
+                    d,
+                    f,
+                    &tproj.id,
+                    "health",
+                    format!(
+                        "the health session filed {week} proposals this week and the limit is {max}"
+                    ),
+                    now,
                 ));
             }
-            crate::selfguard::check_filing_health(d, tid)?;
+            crate::selfguard::check_filing_health(d, tid)
+                .map_err(|e| hold(d, f, &tproj.id, "health", e, now))?;
         } else {
-            crate::selfguard::check_filing_as(d, tid, TrustSource::OwnerAgent)?;
+            crate::selfguard::check_filing_as(d, tid, TrustSource::OwnerAgent)
+                .map_err(|e| hold(d, f, &tproj.id, "agent", e, now))?;
         }
     }
     let appended = d
@@ -454,6 +463,90 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
         proposed,
         project: tproj.id.clone(),
     })
+}
+
+/// Keep a proposal a cap refused (#1494): merge it into an earlier held one with the same
+/// title or a similar one (the duplicate check filing uses), else add a row. Returns the refusal
+/// message, naming the held item. Files nothing and changes no limit.
+fn hold(
+    d: &Arc<Daemon>,
+    f: &Filing,
+    project: &str,
+    source: &str,
+    reason: String,
+    now: u64,
+) -> String {
+    let title = f.title.trim().to_string();
+    let held = d.store.held_proposals().unwrap_or_default();
+    let same = held.iter().find(|h| {
+        h.project == project
+            && (normalise(&h.title) == normalise(&title)
+                || similar(&title, &f.body, &h.title, &h.body))
+    });
+    let kept = match same {
+        Some(h) => d
+            .store
+            .bump_held_proposal(h.id, &reason, now)
+            .map(|n| (h.id, n)),
+        None => d
+            .store
+            .add_held_proposal(&mason_store::HeldProposal {
+                id: 0,
+                project: project.to_string(),
+                source: source.to_string(),
+                from_task: f.from_task.map(|t| t.0),
+                title,
+                body: f.body.trim().to_string(),
+                evidence: f.evidence.trim().to_string(),
+                reason: reason.clone(),
+                count: 1,
+                first_at: now,
+                last_at: now,
+            })
+            .map(|id| (id, 1)),
+    };
+    match kept {
+        Ok((id, n)) => format!(
+            "{reason}; not filed, already held as #H{id}, seen {n} time{} (the owner sees it with `mason proposals held`; do not propose it again)",
+            if n == 1 { "" } else { "s" }
+        ),
+        Err(_) => reason,
+    }
+}
+
+/// The held proposals as JSON, most often seen first.
+pub fn held_json(d: &Arc<Daemon>) -> Vec<Value> {
+    d.store
+        .held_proposals()
+        .unwrap_or_default()
+        .iter()
+        .map(|h| {
+            json!({"id": h.id, "project": h.project, "source": h.source, "from_task": h.from_task,
+                   "title": h.title, "body": h.body, "evidence": h.evidence, "reason": h.reason,
+                   "count": h.count, "first_at": h.first_at, "last_at": h.last_at})
+        })
+        .collect()
+}
+
+/// For a health session's prompt: what was refused before, so it cites instead of proposing.
+pub fn held_prompt(d: &Arc<Daemon>) -> String {
+    let held = d.store.held_proposals().unwrap_or_default();
+    if held.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "\n# Held proposals (refused by a weekly cap, waiting for the owner)\nDo not propose these again: cite the id in your summary.\n",
+    );
+    for h in held.iter().take(20) {
+        s.push_str(&format!(
+            "- #H{} {:?} (seen {} times): {}\n",
+            h.id,
+            h.title,
+            h.count,
+            h.evidence.lines().next().unwrap_or("")
+        ));
+    }
+    s
 }
 
 fn route_of(

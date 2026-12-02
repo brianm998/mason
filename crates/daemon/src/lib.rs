@@ -143,6 +143,7 @@ pub mod skills;
 pub mod ssh_keys;
 pub mod stable_app;
 pub mod stall;
+pub mod statetools;
 pub mod stopsig;
 pub mod suites;
 pub mod sweep;
