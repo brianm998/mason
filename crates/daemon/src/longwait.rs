@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A long `run_check` wait must not cost the whole context again (#1525).
+//!
+//! An agent that waits on a check for longer than the provider's prompt cache lives comes
+//! back to a cold cache and pays to write its whole context again. Per session, chosen from
+//! the context's size and how long the check has run, this module does one of three things:
+//!
+//! - **today's behaviour** (a provider that reports no cache lifetime, or a check that ends
+//!   before the cache would lapse): the call returns when the check is done;
+//! - **interim answer**: shortly before the lifetime ends the call is answered "still
+//!   running, call again". The check goes on in a worker of its own, and the next call with
+//!   the same name and scope attaches to it. The short turn between the two reads the whole
+//!   context and renews the cache. It costs the agent no work: no turn or budget counts it;
+//! - **fresh continuation**: where renewing would cost more than starting over, the agent's
+//!   turn is ended and the daemon continues the step in a new session whose brief says what
+//!   was changed, what was being checked and the result.
+//!
+//! The lifetime is what the provider's usage fields say was written (`CacheTurn`), never a
+//! constant. Nothing here does I/O except the thread that runs the check and the clock it is
+//! given, so tests inject both.
+
+use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope};
+use mason_adapter_api::AgentEvent;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+/// How the choice is made. The constants are the model's price ratios, not a provider's
+/// lifetime: a cache read costs a tenth of an input token, a 5-minute write 1.25 and a
+/// 1-hour write 2.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Policy {
+    /// The interim answer is given this long before the lifetime ends.
+    pub margin: Duration,
+    /// Tokens a fresh session writes before it is where the old one was: the step's prompt,
+    /// the brief and what it reads again.
+    pub fresh_start_tokens: u64,
+    /// The longest a retaking of the agent's session slot may wait for the interim turn. A
+    /// turn that cannot start in time renews nothing, so the wait goes on as it did.
+    pub retake_budget: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy {
+            margin: Duration::from_secs(120),
+            fresh_start_tokens: 30_000,
+            retake_budget: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What to do with a check that is still going at the edge of the cache lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Answer "still running" now; the agent calls again.
+    Interim,
+    /// End the session and continue in a fresh one.
+    Fresh,
+}
+
+impl Policy {
+    /// How long a call waits before it must answer, from the cache lifetime the provider
+    /// reported. `None`: the provider reported none (or one too short to act on), so the call
+    /// waits for the check as it always did.
+    pub fn interval(&self, ttl_s: Option<u64>) -> Option<Duration> {
+        let ttl = Duration::from_secs(ttl_s.filter(|t| *t > 0)?);
+        let i = ttl.checked_sub(self.margin)?;
+        (i >= Duration::from_secs(30)).then_some(i)
+    }
+
+    /// Weighted token cost of writing `tokens` once, by the lifetime written.
+    fn write_cost(tokens: u64, ttl_s: u64) -> u64 {
+        if ttl_s >= 3600 {
+            tokens * 2
+        } else {
+            tokens * 5 / 4
+        }
+    }
+
+    /// The check has run `elapsed` and is still going; the context holds `context` tokens.
+    /// Keeping warm costs a read of the whole context per lifetime still to wait; starting
+    /// over costs `fresh_start_tokens` written. `expected_left` is what is known of the wait
+    /// still ahead; without it a check that has run this long is assumed to run as long again.
+    pub fn plan(
+        &self,
+        ttl_s: u64,
+        context: u64,
+        elapsed: Duration,
+        expected_left: Option<Duration>,
+    ) -> Plan {
+        let Some(interval) = self.interval(Some(ttl_s)) else {
+            return Plan::Interim;
+        };
+        let left = expected_left.unwrap_or_else(|| elapsed.max(interval));
+        let renewals = left.as_secs().div_ceil(interval.as_secs().max(1));
+        let warm = renewals * context / 10;
+        let fresh = Self::write_cost(self.fresh_start_tokens, ttl_s);
+        if renewals >= 1 && warm > fresh {
+            Plan::Fresh
+        } else {
+            Plan::Interim
+        }
+    }
+}
+
+/// What one resume of the agent after a wait read from the cache and wrote to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeRecord {
+    /// `interim`, `final` or `fresh`.
+    pub kind: &'static str,
+    /// How long the agent had no model turn.
+    pub gap_ms: u64,
+    pub read: u64,
+    pub write_5m: u64,
+    pub write_1h: u64,
+    pub write_other: u64,
+}
+
+impl ResumeRecord {
+    pub fn text(&self) -> String {
+        format!(
+            "{} resume after {} s: read {} tokens, wrote {} (5 min {}, 1 h {}, other {})",
+            self.kind,
+            self.gap_ms / 1000,
+            self.read,
+            self.write_5m + self.write_1h + self.write_other,
+            self.write_5m,
+            self.write_1h,
+            self.write_other
+        )
+    }
+}
+
+#[derive(Default)]
+struct FactsInner {
+    ttl_s: Option<u64>,
+    context: u64,
+    /// A wait ended: the next model turn is the resume it caused.
+    mark: Option<(&'static str, u64)>,
+    pending: Option<Arc<Pending>>,
+}
+
+/// What the stream said of one session's cache, shared by the sink that reads the stream and
+/// the check handler that decides.
+#[derive(Default)]
+pub struct Facts(Mutex<FactsInner>);
+
+impl Facts {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FactsInner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lifetime of what was last written, from its kind. A turn that wrote nothing, or
+    /// wrote with no breakdown, leaves what is known as it was.
+    pub fn ttl_s(&self) -> Option<u64> {
+        self.lock().ttl_s
+    }
+
+    pub fn context(&self) -> u64 {
+        self.lock().context
+    }
+
+    pub fn set_ttl_s(&self, ttl: Option<u64>) {
+        self.lock().ttl_s = ttl;
+    }
+
+    pub fn set_context(&self, tokens: u64) {
+        self.lock().context = tokens;
+    }
+
+    /// Take an event of the stream. A `CacheTurn` that follows a marked wait is the resume's
+    /// cost, and is returned for recording.
+    pub fn observe(&self, ev: &AgentEvent) -> Option<ResumeRecord> {
+        let mut g = self.lock();
+        match ev {
+            AgentEvent::Context { used, .. } => {
+                g.context = *used;
+                None
+            }
+            AgentEvent::CacheTurn {
+                read,
+                write_5m,
+                write_1h,
+                write_other,
+            } => {
+                // The longest lifetime written this turn is the one the next turn can rely on.
+                if *write_1h > 0 {
+                    g.ttl_s = Some(3600);
+                } else if *write_5m > 0 {
+                    g.ttl_s = Some(300);
+                }
+                let (kind, gap_ms) = g.mark.take()?;
+                Some(ResumeRecord {
+                    kind,
+                    gap_ms,
+                    read: *read,
+                    write_5m: *write_5m,
+                    write_1h: *write_1h,
+                    write_other: *write_other,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The agent is about to be answered after `gap_ms` without a model turn.
+    pub fn mark_resume(&self, kind: &'static str, gap_ms: u64) {
+        self.lock().mark = Some((kind, gap_ms));
+    }
+
+    fn set_pending(&self, p: Arc<Pending>) {
+        self.lock().pending = Some(p);
+    }
+
+    /// The check a fresh continuation waits for, taken: its name, scope and reply text.
+    /// Waits while `still_open` says the step is wanted; `None` when it is not, or when no
+    /// check was left pending.
+    pub fn await_fresh(&self, still_open: &dyn Fn() -> bool) -> Option<Finished> {
+        let p = self.lock().pending.clone()?;
+        loop {
+            if let Some(f) = p.take_if_done(Duration::from_secs(2)) {
+                self.lock().pending = None;
+                return Some(f);
+            }
+            if !still_open() {
+                return None;
+            }
+        }
+    }
+}
+
+/// The facts of one step run's session, made on first use.
+pub fn facts(run: u64) -> Arc<Facts> {
+    static M: OnceLock<Mutex<HashMap<u64, Arc<Facts>>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(run)
+        .or_default()
+        .clone()
+}
+
+/// A finished check, as the brief of a fresh session tells it.
+pub struct Finished {
+    pub name: String,
+    pub scope: String,
+    pub passed: Option<bool>,
+    pub text: String,
+}
+
+/// One check running in a worker of its own.
+pub struct Pending {
+    key: String,
+    name: String,
+    scope: String,
+    /// When it began, by the injected clock.
+    started_ms: u64,
+    result: Mutex<Option<CheckRun>>,
+    cv: Condvar,
+    taken: AtomicBool,
+}
+
+impl Pending {
+    fn finish(&self, r: CheckRun) {
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        self.cv.notify_all();
+    }
+
+    fn take(&self) -> Option<CheckRun> {
+        let r = self.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if r.is_some() {
+            self.taken.store(true, Ordering::SeqCst);
+        }
+        r
+    }
+
+    fn take_if_done(&self, limit: Duration) -> Option<Finished> {
+        {
+            let g = self.result.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .cv
+                .wait_timeout_while(g, limit, |r| r.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        let r = self.take()?;
+        let (passed, text) = match r {
+            CheckRun::Done { passed, summary } => (Some(passed), summary),
+            CheckRun::Running { summary } | CheckRun::Long { id: summary } => (None, summary),
+            CheckRun::Unknown => (None, "unknown check".into()),
+        };
+        Some(Finished {
+            name: self.name.clone(),
+            scope: self.scope.clone(),
+            passed,
+            text,
+        })
+    }
+}
+
+/// The clock and the wait, injected so that no test sleeps.
+pub trait Time: Send + Sync {
+    fn now_ms(&self) -> u64;
+    /// Wait for `p` for at most `limit`; true if it has finished.
+    fn wait(&self, p: &Pending, limit: Duration) -> bool;
+}
+
+/// The real clock.
+pub struct RealTime(std::time::Instant);
+
+impl Default for RealTime {
+    fn default() -> Self {
+        RealTime(std::time::Instant::now())
+    }
+}
+
+impl Time for RealTime {
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+
+    fn wait(&self, p: &Pending, limit: Duration) -> bool {
+        let g = p.result.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, _) =
+            p.cv.wait_timeout_while(g, limit, |r| r.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+        g.is_some()
+    }
+}
+
+/// What the wrapper needs of the agent's session slot.
+pub trait AgentSlot: Send + Sync {
+    /// The agent waits on a check again: its slot goes back.
+    fn give_back(&self);
+    /// Take the slot back for a short turn, waiting at most `budget`. False: not in time, and
+    /// the agent does not hold one.
+    fn retake_within(&self, budget: Duration) -> bool;
+}
+
+/// The key of a check call: its name and what it narrows to, not the call's id.
+fn key_of(name: &str, scope: &CheckScope) -> String {
+    format!(
+        "{name}|{:?}|{:?}|{}|{}|{}",
+        scope.tests, scope.packages, scope.changed, scope.full, scope.merge_base
+    )
+}
+
+fn scope_words(scope: &CheckScope) -> String {
+    let mut parts = vec![];
+    if !scope.tests.is_empty() {
+        parts.push(format!("tests {}", scope.tests.join(", ")));
+    }
+    if !scope.packages.is_empty() {
+        parts.push(format!("packages {}", scope.packages.join(", ")));
+    }
+    if scope.changed {
+        parts.push("changed".into());
+    }
+    if parts.is_empty() {
+        "everything the step tests".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// A [`CheckHandler`] that runs the inner one in a worker and answers per [`Policy`].
+pub struct LongWait<H: CheckHandler + 'static> {
+    inner: Arc<H>,
+    slot: Arc<dyn AgentSlot>,
+    facts: Arc<Facts>,
+    policy: Policy,
+    time: Arc<dyn Time>,
+    pending: Mutex<Option<Arc<Pending>>>,
+    /// The last reply was not a check's answer: the inner handler is not told it was written.
+    interim: AtomicBool,
+}
+
+impl<H: CheckHandler + 'static> LongWait<H> {
+    pub fn new(
+        inner: Arc<H>,
+        slot: Arc<dyn AgentSlot>,
+        facts: Arc<Facts>,
+        policy: Policy,
+        time: Arc<dyn Time>,
+    ) -> Self {
+        LongWait {
+            inner,
+            slot,
+            facts,
+            policy,
+            time,
+            pending: Mutex::new(None),
+            interim: AtomicBool::new(false),
+        }
+    }
+
+    /// The pending run of this call, or a new one. `true` when the call attached.
+    fn find_or_start(&self, name: &str, scope: &CheckScope) -> (Arc<Pending>, bool) {
+        let key = key_of(name, scope);
+        let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = g.as_ref() {
+            if p.key == key && !p.taken.load(Ordering::SeqCst) {
+                return (p.clone(), true);
+            }
+        }
+        let p = Arc::new(Pending {
+            key,
+            name: name.to_string(),
+            scope: scope_words(scope),
+            started_ms: self.time.now_ms(),
+            result: Mutex::new(None),
+            cv: Condvar::new(),
+            taken: AtomicBool::new(false),
+        });
+        *g = Some(p.clone());
+        let (inner, worker, name, scope) = (
+            self.inner.clone(),
+            p.clone(),
+            name.to_string(),
+            scope.clone(),
+        );
+        std::thread::spawn(move || {
+            let r = inner.run_scoped(&name, &scope);
+            worker.finish(r);
+        });
+        (p, false)
+    }
+
+    fn reply_of(&self, p: &Pending, call_start: u64) -> CheckRun {
+        let r = p.take().unwrap_or(CheckRun::Unknown);
+        let gap = self.time.now_ms().saturating_sub(call_start);
+        // A short wait is no resume worth a record.
+        if gap >= 60_000 {
+            self.facts.mark_resume("final", gap);
+        }
+        r
+    }
+}
+
+impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
+    fn run(&self, name: &str) -> CheckRun {
+        self.run_scoped(name, &CheckScope::default())
+    }
+
+    fn run_scoped(&self, name: &str, scope: &CheckScope) -> CheckRun {
+        self.interim.store(false, Ordering::SeqCst);
+        let call_start = self.time.now_ms();
+        let (p, attached) = self.find_or_start(name, scope);
+        if attached {
+            // The agent is awake and holds its slot; it waits again.
+            self.slot.give_back();
+        }
+        let Some(interval) = self.policy.interval(self.facts.ttl_s()) else {
+            // No lifetime reported: as before, the call returns when the check is done.
+            while !self.time.wait(&p, Duration::from_secs(3600)) {}
+            return self.reply_of(&p, call_start);
+        };
+        if self.time.wait(&p, interval) {
+            return self.reply_of(&p, call_start);
+        }
+        let now = self.time.now_ms();
+        let elapsed = Duration::from_millis(now.saturating_sub(p.started_ms));
+        let ttl = self.facts.ttl_s().unwrap_or(0);
+        let gap = now.saturating_sub(call_start);
+        match self.policy.plan(ttl, self.facts.context(), elapsed, None) {
+            Plan::Fresh => {
+                self.facts.set_pending(p);
+                self.facts.mark_resume("fresh", gap);
+                self.interim.store(true, Ordering::SeqCst);
+                CheckRun::Long { id: "fresh".into() }
+            }
+            Plan::Interim => {
+                if self.slot.retake_within(self.policy.retake_budget) {
+                    self.facts.mark_resume("interim", gap);
+                    self.interim.store(true, Ordering::SeqCst);
+                    CheckRun::Running {
+                        summary: format!(
+                            "It has run {} min and goes on; nothing is lost. Call `run_check` \
+                             again with the same arguments: the call attaches to this run. Do \
+                             not start other work meanwhile.",
+                            elapsed.as_secs() / 60
+                        ),
+                    }
+                } else {
+                    // No session in time: an answer now would renew nothing. Wait as before.
+                    while !self.time.wait(&p, Duration::from_secs(3600)) {}
+                    self.reply_of(&p, call_start)
+                }
+            }
+        }
+    }
+
+    fn answered(&self, name: &str, scope: &CheckScope) {
+        if !self.interim.swap(false, Ordering::SeqCst) {
+            self.inner.answered(name, scope);
+        }
+    }
+}
+
+/// Keep one resume's cost: in the task's folder, and on the task page as a history line.
+pub fn record_resume(dir: &std::path::Path, run: u64, rec: &ResumeRecord) {
+    use std::io::Write;
+    let line = format!(
+        "{{\"run\":{run},\"kind\":\"{}\",\"gap_ms\":{},\"read\":{},\"write_5m\":{},\"write_1h\":{},\"write_other\":{}}}\n",
+        rec.kind, rec.gap_ms, rec.read, rec.write_5m, rec.write_1h, rec.write_other
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("resumes.jsonl"))
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// What a fresh session is told on top of the step's own prompt.
+pub fn brief(prompt: &str, changed: &str, f: &Finished) -> String {
+    let result = match f.passed {
+        Some(true) => "PASSED",
+        Some(false) => "FAILED",
+        None => "ended without a verdict",
+    };
+    format!(
+        "{prompt}\n\n## Continuing in a new session\n\nYour earlier session waited so long for a \
+         check that continuing it would have meant reading its whole transcript again, so this \
+         session carries on from here. Everything you committed is in the worktree.\n\n\
+         What was changed (`git log` and `git status` of the worktree):\n{changed}\n\n\
+         What was being checked: `{}`, on {}.\n\nThe result: check {}: {result}.\n{}\n\n\
+         Carry on from this result: fix what it shows, or submit if it is green and the change \
+         is complete.",
+        f.name,
+        f.scope,
+        f.name,
+        f.text.trim()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
+
+    /// A clock that moves only when a wait runs out. While the test holds the check at its
+    /// gate the wait gives up at once (nothing can finish it); once the test has opened the
+    /// gate (`open`) it waits for the result however long that takes.
+    #[derive(Default)]
+    struct Fake {
+        now: AtomicU64,
+        open: AtomicBool,
+    }
+
+    impl Time for Fake {
+        fn now_ms(&self) -> u64 {
+            self.now.load(Ordering::SeqCst)
+        }
+        fn wait(&self, p: &Pending, limit: Duration) -> bool {
+            let real = if self.open.load(Ordering::SeqCst) {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_millis(10)
+            };
+            let g = p.result.lock().unwrap();
+            let (g, _) = p.cv.wait_timeout_while(g, real, |r| r.is_none()).unwrap();
+            if g.is_some() {
+                return true;
+            }
+            self.now
+                .fetch_add(limit.as_millis() as u64, Ordering::SeqCst);
+            false
+        }
+    }
+
+    /// A check held by a gate; counts its runs.
+    struct Gated {
+        runs: AtomicU64,
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl CheckHandler for Gated {
+        fn run(&self, _: &str) -> CheckRun {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let _ = self.gate.lock().unwrap().recv();
+            CheckRun::Done {
+                passed: true,
+                summary: "all green".into(),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Slots {
+        given: AtomicU64,
+        retaken: AtomicU64,
+        in_time: AtomicBool,
+    }
+
+    impl AgentSlot for Slots {
+        fn give_back(&self) {
+            self.given.fetch_add(1, Ordering::SeqCst);
+        }
+        fn retake_within(&self, _: Duration) -> bool {
+            self.retaken.fetch_add(1, Ordering::SeqCst);
+            self.in_time.load(Ordering::SeqCst)
+        }
+    }
+
+    struct Rig {
+        lw: LongWait<Gated>,
+        gate: mpsc::Sender<()>,
+        inner: Arc<Gated>,
+        slots: Arc<Slots>,
+        facts: Arc<Facts>,
+        time: Arc<Fake>,
+    }
+
+    impl Rig {
+        /// Let the held check finish.
+        fn release(&self) {
+            self.time.open.store(true, Ordering::SeqCst);
+            self.gate.send(()).unwrap();
+        }
+    }
+
+    fn rig(ttl: Option<u64>, context: u64) -> Rig {
+        let (tx, rx) = mpsc::channel();
+        let inner = Arc::new(Gated {
+            runs: AtomicU64::new(0),
+            gate: Mutex::new(rx),
+        });
+        let slots = Arc::new(Slots::default());
+        slots.in_time.store(true, Ordering::SeqCst);
+        let facts = Arc::new(Facts::default());
+        facts.set_ttl_s(ttl);
+        facts.set_context(context);
+        let time = Arc::new(Fake::default());
+        let lw = LongWait::new(
+            inner.clone(),
+            slots.clone(),
+            facts.clone(),
+            Policy::default(),
+            time.clone(),
+        );
+        Rig {
+            lw,
+            gate: tx,
+            inner,
+            slots,
+            facts,
+            time,
+        }
+    }
+
+    fn text_of(r: &CheckRun) -> &'static str {
+        match r {
+            CheckRun::Done { .. } => "done",
+            CheckRun::Running { .. } => "running",
+            CheckRun::Long { .. } => "fresh",
+            CheckRun::Unknown => "unknown",
+        }
+    }
+
+    #[test]
+    fn a_check_that_outlasts_the_lifetime_gets_an_interim_answer_and_the_next_call_attaches() {
+        let r = rig(Some(3600), 200_000);
+        let first = r.lw.run("tests");
+        assert_eq!(text_of(&first), "running");
+        assert_eq!(r.slots.retaken.load(Ordering::SeqCst), 1);
+        // The interim reply is not a check's answer: the inner handler is not told.
+        r.lw.answered("tests", &CheckScope::default());
+        // The same call again attaches to the run that is still going; the check then ends.
+        r.release();
+        let last = r.lw.run("tests");
+        assert!(matches!(last, CheckRun::Done { passed: true, .. }));
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(r.slots.given.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_short_check_behaves_as_today() {
+        let r = rig(Some(3600), 200_000);
+        r.release();
+        let out = r.lw.run("tests");
+        assert!(matches!(out, CheckRun::Done { passed: true, .. }));
+        assert_eq!(r.slots.retaken.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_provider_that_reports_no_lifetime_keeps_today_behaviour() {
+        let r = rig(None, 900_000);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.lw.run("tests"));
+            r.release();
+            assert!(matches!(h.join().unwrap(), CheckRun::Done { .. }));
+        });
+        assert_eq!(r.slots.retaken.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_large_context_facing_a_long_wait_is_continued_fresh_with_the_brief() {
+        let r = rig(Some(3600), 900_000);
+        let out = r.lw.run("tests");
+        assert_eq!(text_of(&out), "fresh");
+        // No session slot was asked for: the agent's turn ends.
+        assert_eq!(r.slots.retaken.load(Ordering::SeqCst), 0);
+        r.release();
+        let done = r.facts.await_fresh(&|| true).expect("the check's result");
+        assert_eq!(done.passed, Some(true));
+        let text = brief("TASK", " abc change\n", &done);
+        assert!(text.starts_with("TASK"));
+        assert!(
+            text.contains("abc change") && text.contains("PASSED") && text.contains("all green")
+        );
+        // Taken once: a later call starts a run of its own.
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn no_session_in_time_means_no_interim_answer() {
+        let r = rig(Some(3600), 100_000);
+        r.slots.in_time.store(false, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.lw.run("tests"));
+            while r.slots.retaken.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            r.release();
+            assert!(matches!(h.join().unwrap(), CheckRun::Done { .. }));
+        });
+    }
+
+    #[test]
+    fn the_policy_follows_the_reported_lifetime_and_the_price_of_starting_over() {
+        let p = Policy::default();
+        assert_eq!(p.interval(None), None);
+        assert_eq!(p.interval(Some(3600)), Some(Duration::from_secs(3480)));
+        assert_eq!(p.interval(Some(300)), Some(Duration::from_secs(180)));
+        assert_eq!(p.interval(Some(60)), None);
+        let hour = Duration::from_secs(3600);
+        // A modest context is renewed; a very large one, or a very long wait, starts over.
+        assert_eq!(p.plan(3600, 200_000, hour, None), Plan::Interim);
+        assert_eq!(p.plan(3600, 900_000, hour, None), Plan::Fresh);
+        assert_eq!(p.plan(3600, 250_000, hour * 3, None), Plan::Fresh);
+        assert_eq!(p.plan(3600, 250_000, hour, Some(hour * 6)), Plan::Fresh);
+        assert_eq!(p.plan(3600, 250_000, hour, Some(hour)), Plan::Interim);
+    }
+
+    #[test]
+    fn what_a_resume_wrote_and_read_is_recorded_once() {
+        let f = Facts::default();
+        let turn = |read, w1h| AgentEvent::CacheTurn {
+            read,
+            write_5m: 0,
+            write_1h: w1h,
+            write_other: 0,
+        };
+        assert_eq!(f.observe(&turn(0, 50_000)), None);
+        assert_eq!(f.ttl_s(), Some(3600));
+        f.mark_resume("interim", 3_400_000);
+        let rec = f.observe(&turn(50_000, 100)).expect("the resume");
+        assert_eq!((rec.kind, rec.read, rec.write_1h), ("interim", 50_000, 100));
+        assert_eq!(f.observe(&turn(50_100, 10)), None);
+        // A turn that wrote nothing keeps the lifetime known.
+        assert_eq!(f.ttl_s(), Some(3600));
+        let five = AgentEvent::CacheTurn {
+            read: 0,
+            write_5m: 10,
+            write_1h: 0,
+            write_other: 0,
+        };
+        f.observe(&five);
+        assert_eq!(f.ttl_s(), Some(300));
+    }
+}
