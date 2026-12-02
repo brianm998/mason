@@ -1394,7 +1394,7 @@ fn a_task_step_green_is_kept_per_task_and_clears_the_reds_since() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path().join("s.db")).unwrap();
     assert_eq!(s.last_task_step_green(1).unwrap(), None);
-    s.put_task_step_green(1, "t1", 10, 100).unwrap();
+    s.put_task_step_green(1, "t1", "b1", 10, 100).unwrap();
     // A red round records its failing tests but leaves the last green where it was.
     s.put_task_step_red(1, "a", &["x".to_string(), "y".to_string()])
         .unwrap();
@@ -1411,12 +1411,16 @@ fn a_task_step_green_is_kept_per_task_and_clears_the_reds_since() {
         ]
     );
     assert!(s.task_step_reds(2).unwrap().is_empty());
-    s.put_task_step_green(1, "t2", 11, 200).unwrap();
+    s.put_task_step_green(1, "t2", "b2", 11, 200).unwrap();
     assert_eq!(
         s.last_task_step_green(1).unwrap(),
         Some(("t2".to_string(), 11))
     );
     assert!(s.task_step_reds(1).unwrap().is_empty());
+    assert_eq!(
+        s.last_task_step_green_base(1).unwrap().as_deref(),
+        Some("b2")
+    );
     assert_eq!(s.last_task_step_green(2).unwrap(), None);
 }
 

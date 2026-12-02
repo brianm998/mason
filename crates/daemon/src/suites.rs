@@ -2345,11 +2345,31 @@ fn untouched_by(def: &Definition, suite: &Suite, paths: &[String]) -> bool {
 }
 
 /// What changed since a task's last green test step (#1289): that step's tree and run, and the
-/// paths that differ from it now. The base commits folded in since then are part of the diff.
+/// paths the task itself changed since (#1549). Paths only develop's commits moved, folded in by
+/// a merge, are counted in `base_only` and left out of `paths`: the landing batch tests the
+/// merged tree, and develop's own landing proved those commits.
 pub(crate) struct Since {
     pub tree: String,
     pub run: u64,
     pub paths: Vec<String>,
+    pub base_only: usize,
+}
+
+/// Split the paths that differ between the last green tree and this one: those the task's patch
+/// touches (against its merge base) in either tree, and the base-only rest. Where the last
+/// green's base is unknown, everything counts as the task's.
+pub(crate) fn split_since(
+    all: Vec<String>,
+    old_patch: Option<&[String]>,
+    cur_patch: &[String],
+) -> (Vec<String>, usize) {
+    let Some(old) = old_patch else {
+        return (all, 0);
+    };
+    let (own, base): (Vec<String>, Vec<String>) = all
+        .into_iter()
+        .partition(|p| old.contains(p) || cur_patch.contains(p));
+    (own, base.len())
 }
 
 /// Whether a suite's green from the last green test step still stands: nothing red in it since,
@@ -2371,11 +2391,28 @@ fn since_last_green(c: &Ctx, tree: &str) -> Option<Since> {
     if git::run(&c.wt, &["cat-file", "-e", &format!("{from}^{{tree}}")]).is_err() {
         return None;
     }
-    let paths = tree_diff(&c.wt, &from, tree)?;
+    let all = tree_diff(&c.wt, &from, tree)?;
+    // The task's patch then and now: the green's own base, and this step's merge base.
+    let old_base =
+        c.d.store
+            .last_task_step_green_base(c.task.0)
+            .ok()
+            .flatten()
+            .filter(|b| !b.is_empty());
+    let old_patch = old_base.and_then(|b| tree_diff(&c.wt, &b, &from));
+    let cur_base = git::run(&c.wt, &["merge-base", &c.project.base_ref(), "HEAD"])
+        .ok()
+        .map(|b| b.trim().to_string());
+    let cur_patch = cur_base.and_then(|b| tree_diff(&c.wt, &b, tree));
+    let (paths, base_only) = match (old_patch, cur_patch) {
+        (Some(o), Some(cur)) => split_since(all, Some(&o), &cur),
+        _ => (all, 0),
+    };
     Some(Since {
         tree: from,
         run,
         paths,
+        base_only,
     })
 }
 
@@ -4982,13 +5019,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         };
         if let Some(s) = &since {
             // An identical tree is left to the exact-tree reuse below (#677).
-            if !s.paths.is_empty()
+            if (!s.paths.is_empty() || s.base_only > 0)
                 && since_keeps_green(&c.def, &sel.suite, &s.paths, reds.contains_key(&name))
             {
                 let note = format!(
-                    "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths)",
+                    "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths changed by the task, {} base-only left to landing)",
                     s.run,
-                    s.paths.len()
+                    s.paths.len(),
+                    s.base_only
                 );
                 details.push(note.clone());
                 notes.push(note);
@@ -4996,6 +5034,16 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 outcomes.push((name, SuiteOutcome::Reused));
                 continue;
             }
+        }
+        if let Some(s) = since.as_ref().filter(|s| s.base_only > 0) {
+            let note = format!(
+                "{name}: {} paths changed by the task since step run #{}; {} base-only paths left to landing",
+                s.paths.len(),
+                s.run,
+                s.base_only
+            );
+            details.push(note.clone());
+            notes.push(note);
         }
         // The last round before the task fails runs in one go, as every round did before
         // (s1462).
@@ -5508,7 +5556,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                // The next test step of this task starts from this tree (#1289).
     let _ = d
         .store
-        .put_task_step_green(c.task.0, &tree.tree, c.run.0, now_ms());
+        .put_task_step_green(c.task.0, &tree.tree, &tree.base, c.run.0, now_ms());
     c.green();
 }
 
@@ -8727,6 +8775,50 @@ mod reuse_tests {
         commit(dir.path(), "other/z");
         let t3 = tree_of(dir.path());
         assert_eq!(got(&b, &def, 7, &t3), None);
+    }
+
+    #[test]
+    fn since_split_leaves_base_only_paths_to_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "-q"]);
+        commit(dir.path(), "a/x");
+        commit(dir.path(), "b/x");
+        let base1 = git_in(dir.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        // The task's patch touches crate A; step one is green on it.
+        commit(dir.path(), "a/task");
+        let green = tree_of(dir.path());
+        let old = tree_diff(dir.path(), &base1, &green).unwrap();
+        // Develop moves crate B, a merge folds it in, and the resolution edits a/task.
+        commit(dir.path(), "b/develop");
+        let base2 = git_in(dir.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(dir.path().join("a/task"), "resolved").unwrap();
+        git_in(dir.path(), &["commit", "-qam", "resolve"]);
+        let now = tree_of(dir.path());
+        let cur = tree_diff(dir.path(), &base2, &now).unwrap();
+        let all = tree_diff(dir.path(), &green, &now).unwrap();
+        assert!(all.contains(&"b/develop".to_string()));
+        let (own, base_only) = split_since(all.clone(), Some(&old), &cur);
+        assert_eq!(own, vec!["a/task".to_string()]);
+        assert_eq!(base_only, 1);
+        // A path the task's patch changed between rounds still counts.
+        let (own, _) = split_since(
+            vec!["a/new".into(), "b/develop".into()],
+            Some(&old),
+            &["a/new".to_string()],
+        );
+        assert_eq!(own, vec!["a/new".to_string()]);
+        // No recorded base: everything counts, as before.
+        let (own, n) = split_since(all.clone(), None, &cur);
+        assert_eq!(own, all);
+        assert_eq!(n, 0);
+        // Only base paths: nothing of the task's, so the green carries unless red.
+        let (def, a, _) = two_suite_def();
+        let (own, n) = split_since(vec!["b/develop".into()], Some(&old), &cur);
+        assert!(own.is_empty() && n == 1);
+        assert!(since_keeps_green(&def, &a, &own, false));
+        assert!(!since_keeps_green(&def, &a, &own, true));
     }
 
     #[test]
