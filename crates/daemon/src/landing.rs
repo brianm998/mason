@@ -6608,6 +6608,8 @@ impl Runner {
             &mut red,
             side_by_side.then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
             &mut passed,
+            // Only a run of the failing tests alone shows the same red on the base.
+            alone.is_some(),
         );
         // After an early landing the base has moved under the search, and the verdict that a
         // group is red together may be from before the move: it is blamed only when it is

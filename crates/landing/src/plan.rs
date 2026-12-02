@@ -221,19 +221,19 @@ pub enum Pin {
 /// searched further; if neither half is red the red needs several tasks, and the set is
 /// shrunk one task at a time to the ones that are needed.
 ///
-/// When every task is red alone, `red(&[])` runs the suites over the base with no task: only
-/// a red there makes it the base's. Each task can be red alone with a red of its own (on
+/// `red(&[])` runs the suites over the base with no task and is asked first, before any split:
+/// a red there makes it the base's at once (one run, not a bisect of every task). Each task can be red alone with a red of its own (on
 /// 2026-11-18 one task failed `cargo fmt` and the other clippy), and calling that the base's
 /// blamed nobody and held both forever.
 pub fn pin(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool) -> Pin {
-    pin_with(ids, red, None, &mut |_| {})
+    pin_with(ids, red, None, &mut |_| {}, true)
 }
 
 /// [`pin`] where the two halves of each split are asked together: `pair(a, b)` runs both at once
 /// and answers `(red(a), red(b))`. It finds what [`pin`] finds for the same answers (`pair` is
 /// asked the very questions `pin` asks one after the other); only when the answers come differs.
 pub fn pin_paired(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool, pair: PairFn) -> Pin {
-    pin_with(ids, red, Some(pair), &mut |_| {})
+    pin_with(ids, red, Some(pair), &mut |_| {}, true)
 }
 
 /// [`pin`] / [`pin_paired`] that also says, as soon as a split shows it, which half passed while
@@ -246,8 +246,9 @@ pub fn pin_early(
     red: &mut dyn FnMut(&[u64]) -> bool,
     pair: Option<PairFn>,
     passed: &mut dyn FnMut(&[u64]),
+    base_first: bool,
 ) -> Pin {
-    pin_with(ids, red, pair, passed)
+    pin_with(ids, red, pair, passed, base_first)
 }
 
 type PairFn<'a> = &'a mut dyn FnMut(&[u64], &[u64]) -> (bool, bool);
@@ -257,10 +258,23 @@ fn pin_with(
     red: &mut dyn FnMut(&[u64]) -> bool,
     mut pair: Option<PairFn>,
     passed: &mut dyn FnMut(&[u64]),
+    base_first: bool,
 ) -> Pin {
+    // A batch of several is red as a whole: ask the base alone first. `red` narrows to the
+    // failing tests the batch showed, so a red here is the same red on the base, and splitting
+    // would only find every task "guilty" of it (batch #1010 took 155 minutes to say so).
+    // A green base leaves the search as it was: each task red alone with a red of its own
+    // (2026-11-18) is still blamed.
+    if base_first && ids.len() > 1 && red(&[]) {
+        return Pin::Base;
+    }
     let mut groups: Vec<Vec<u64>> = vec![];
     pin_into(ids, red, &mut pair, passed, &mut groups);
-    if ids.len() > 1 && groups.len() == ids.len() && groups.iter().all(|g| g.len() == 1) && red(&[])
+    if !base_first
+        && ids.len() > 1
+        && groups.len() == ids.len()
+        && groups.iter().all(|g| g.len() == 1)
+        && red(&[])
     {
         return Pin::Base;
     }
@@ -540,9 +554,13 @@ mod tests {
     /// Run `pin_early` and return what it found and the halves it offered, in order.
     fn early(ids: &[u64], red: impl Fn(&[u64]) -> bool) -> (Pin, Vec<Vec<u64>>) {
         let mut offered = vec![];
-        let r = pin_early(ids, &mut |s| red(s), None, &mut |h| {
-            offered.push(h.to_vec())
-        });
+        let r = pin_early(
+            ids,
+            &mut |s| red(s),
+            None,
+            &mut |h| offered.push(h.to_vec()),
+            true,
+        );
         (r, offered)
     }
 
@@ -580,6 +598,46 @@ mod tests {
     #[test]
     fn a_red_every_task_reproduces_is_the_bases() {
         assert_eq!(pin(&[1, 2, 3], &mut |_| true), Pin::Base);
+    }
+
+    #[test]
+    fn a_red_base_is_settled_by_one_call_without_splitting() {
+        let mut calls: Vec<Vec<u64>> = vec![];
+        let r = pin(&[1, 2, 3, 4, 5, 6], &mut |s| {
+            calls.push(s.to_vec());
+            true
+        });
+        assert_eq!(r, Pin::Base);
+        assert_eq!(calls, vec![Vec::<u64>::new()]);
+    }
+
+    #[test]
+    fn without_failing_tests_the_base_is_asked_only_after_every_task_was_red() {
+        let mut calls: Vec<Vec<u64>> = vec![];
+        let r = pin_early(
+            &[1, 2, 3],
+            &mut |s| {
+                calls.push(s.to_vec());
+                true
+            },
+            None,
+            &mut |_| {},
+            false,
+        );
+        assert_eq!(r, Pin::Base);
+        assert_eq!(calls.last(), Some(&Vec::<u64>::new()));
+        assert!(calls.len() > 1);
+    }
+
+    #[test]
+    fn a_green_base_still_bisects() {
+        let mut calls = 0;
+        let r = pin(&[1, 2, 3, 4], &mut |s| {
+            calls += 1;
+            s.contains(&3)
+        });
+        assert_eq!(r, Pin::Groups(vec![vec![3]]));
+        assert!(calls > 1);
     }
 
     #[test]
