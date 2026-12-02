@@ -11,6 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
+mason-workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
 mason-platform = { version = "0.1.0", path = "../platform" }
 
 # The tests signal processes directly.

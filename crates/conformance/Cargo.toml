@@ -20,6 +20,7 @@ name = "conformance"
 path = "src/main.rs"
 
 [dependencies]
+mason-workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
 mason-core = { version = "0.1.0", path = "../core" }
 mason-plugins = { version = "0.1.0", path = "../plugins" }
 mason-protocol = { version = "0.1.0", path = "../protocol" }

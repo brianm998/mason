@@ -13,3 +13,6 @@ workspace = true
 
 [dev-dependencies]
 proptest = "1"
+
+[dependencies]
+mason-workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
