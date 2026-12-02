@@ -71,17 +71,17 @@ split_line() {
   printf '%s\t%s\n' "${key# }" "${filt# }"
 }
 
-# Runs one cargo test line on its own, as before grouping: prints why it is bad, or nothing.
+# Runs one cargo test line on its own, as before grouping: appends why it is bad to file `$2`.
 run_line() {
-  local l=$1 out rc n
+  local l=$1 bad=$2 out rc n
   out=$(mktemp)
   l=$(printf '%s\n' "$l" | sed -E 's/ (-q|--quiet)( |$)/ /g')
   eval "$l" > "$out" 2>&1; rc=$?
   cat "$out"
-  if [ $rc -ne 0 ]; then echo "a cargo test line failed: $l"
+  if [ $rc -ne 0 ]; then echo "a cargo test line failed: $l" >> "$bad"
   else
     n=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$out" | awk '{t += $1} END {print t + 0}')
-    [ "$n" -ne 0 ] || echo "ran no test: $l"
+    [ "$n" -ne 0 ] || echo "ran no test: $l" >> "$bad"
   fi
   rm -f "$out"
 }
@@ -90,7 +90,7 @@ run_line() {
 # Records `$work/bad.ID` for a script with a bad line. A red grouped run, or a line whose filters
 # matched no passing test, is run again line by line so the failing script is named.
 run_group() {
-  local work=$1 key=$2 recs=$3 id raw filt f all=0 cmd filters= out rc ok=1 why
+  local work=$1 key=$2 recs=$3 id raw filt f all=0 cmd filters= out rc ok=1
   while IFS="$(printf '\t')" read -r id raw filt; do
     [ -n "$filt" ] || all=1
     for f in $filt; do case " $filters " in *" $f "*) ;; *) filters="$filters $f" ;; esac; done
@@ -117,9 +117,7 @@ EOT
   [ $ok -eq 1 ] && return 0
   echo "cargo-only: grouped run was not green, running its lines one by one"
   while IFS="$(printf '\t')" read -r id raw filt; do
-    why=$(run_line "$raw")
-    printf '%s\n' "$why" | grep -E '^(a cargo test line failed|ran no test)' > "$work/why" || true
-    if [ -s "$work/why" ]; then head -1 "$work/why" >> "$work/bad.$id"; fi
+    run_line "$raw" "$work/bad.$id"
   done <<EOT
 $recs
 EOT
@@ -180,8 +178,7 @@ EOT
     esac
     if [ $run_alone -eq 1 ]; then
       while IFS="$tab" read -r id l _f; do
-        why=$(run_line "$l")
-        printf '%s\n' "$why" | grep -E '^(a cargo test line failed|ran no test)' | head -1 >> "$work/bad.$id" || true
+        run_line "$l" "$work/bad.$id"
       done <<EOT
 $recs
 EOT
