@@ -192,6 +192,25 @@ public final class MonitorModel {
 
     /// What to say about the daemon's own version; empty when there is nothing to say.
     public var daemonUpdateText: String { updateInfo?.daemonText ?? "" }
+    /// Whether the pending masond update matters: "none", "wait", "soon", "now", or "" (masond is not behind).
+    public var daemonAdvice: String { updateInfo?.advice ?? "" }
+    /// The badge's words for the advice; empty when there is none.
+    public var daemonAdviceBadge: String { Self.adviceBadge(daemonAdvice) }
+    /// The line beside the badge, including whether there is a regular update cycle.
+    public var daemonAdviceHeadline: String { updateInfo?.adviceHeadline ?? "" }
+    /// The text of the (i) popover, exactly as the daemon sent it.
+    public var daemonAdviceWhy: String { updateInfo?.adviceWhy ?? "" }
+    /// When the regular update cycle next runs; empty when none is configured.
+    public var daemonNextCycle: String { updateInfo?.nextCycle ?? "" }
+    public static func adviceBadge(_ advice: String) -> String {
+        switch advice {
+        case "none": return "Not needed"
+        case "wait": return "Can wait for quiet"
+        case "soon": return "Update soon"
+        case "now": return "Update now"
+        default: return ""
+        }
+    }
     public var canUpdateDaemon: Bool { canAct && updateInfo?.daemonCanUpdate == true }
 
     /// On the `release` channel (a packaged install) there is no source to build from: the

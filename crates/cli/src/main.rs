@@ -2553,6 +2553,16 @@ fn main() {
                     if let Some(l) = r["cost_now"].as_str() {
                         println!("cost      {l}");
                     }
+                    if let Some(a) = r["advice"].as_object() {
+                        println!(
+                            "advice    {}: {}",
+                            a["advice"].as_str().unwrap_or("?"),
+                            a["headline"].as_str().unwrap_or("")
+                        );
+                        for l in a["why"].as_str().unwrap_or("").lines() {
+                            println!("          {l}");
+                        }
+                    }
                     for n in r["nodes"].as_array().into_iter().flatten() {
                         println!(
                             "node      {:<16} {}",

@@ -194,8 +194,46 @@ private fun updateRow(
         BannerImage(icon, theme)
         Text(one.text, style = theme.body(FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).semantics { contentDescription = if (one.detail.isEmpty()) one.text else "${one.text}. ${one.detail}" })
+        if (id == "daemon-update") AdviceBadge(model, theme)
         if (button != null) Button(onClick = action, modifier = Modifier.testTag(id)) { Text(button) }
         DetailsButton(model, one, id, button, daemonUpdate, action)
+    }
+}
+
+/** How much the pending masond update matters: a badge in words and colour, and a circled "i" that opens the daemon's full reason. */
+@Composable
+private fun AdviceBadge(model: MonitorModel, theme: Theme) {
+    val words = model.daemonAdviceBadge
+    if (words.isEmpty()) return
+    val colour = when (model.daemonAdvice) {
+        "none" -> theme.ok
+        "wait" -> theme.muted
+        "soon" -> theme.slow
+        else -> theme.attention
+    }
+    var open by remember { mutableStateOf(false) }
+    Text(
+        words, style = theme.body(FontWeight.Medium), color = colour,
+        modifier = Modifier.padding(horizontal = 4.dp).border(BorderStroke(1.dp, colour), RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 2.dp).testTag("daemon-update-advice"),
+    )
+    IconButton(
+        onClick = { open = true },
+        modifier = Modifier.testTag("daemon-update-why").semantics { contentDescription = "Why this update matters" },
+    ) { Text("\u24D8") }
+    if (open) {
+        AlertDialog(
+            onDismissRequest = { open = false },
+            modifier = Modifier.testTag("daemon-update-why-dialog"),
+            title = { Text(words) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(model.daemonAdviceHeadline)
+                    Text(model.daemonAdviceWhy, modifier = Modifier.testTag("daemon-update-why-text"))
+                }
+            },
+            confirmButton = { TextButton(onClick = { open = false }, modifier = Modifier.testTag("daemon-update-why-close")) { Text("Close") } },
+        )
     }
 }
 

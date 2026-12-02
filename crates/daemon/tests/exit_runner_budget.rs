@@ -720,3 +720,89 @@ fn the_extras_do_nothing_unless_exit_scripts_run_beside_the_cargo_suite() {
     assert!(o.status.success());
     assert!(o.stdout.is_empty());
 }
+
+/// Like [`run_extras`], with a fake cargo that logs each call's arguments to a file and prints
+/// one passing test per filter it was given (or one test when it got none), failing when an
+/// argument is `bad::`. Returns (stdout, exit code, the calls, one per line).
+fn run_extras_counting(scripts: &[(&str, &str)]) -> (String, i32, Vec<String>) {
+    let r = Repo::new(scripts);
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("calls.log");
+    let fake = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nfor a in \"$@\"; do if [ \"$a\" = bad:: ]; then echo 'test bad::t ... FAILED'; exit 101; fi; done\n\
+         seen=0; after=0\nfor a in \"$@\"; do if [ $after = 1 ]; then echo \"test ${{a}}x ... ok\"; seen=1; fi; if [ \"$a\" = -- ]; then after=1; fi; done\n\
+         [ $seen = 1 ] || echo 'test plain ... ok'\necho 'test result: ok. 1 passed; 0 failed'\n",
+        log.display()
+    );
+    std::fs::write(bin.path().join("cargo"), fake).unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(bin.path().join("cargo"))
+        .status()
+        .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let o = Command::new("bash")
+        .arg(cargo_only_helper())
+        .arg("run")
+        .current_dir(r.path())
+        .env("MASON_BASE", &r.base)
+        .env("MASON_CARGO_ONLY_EXTRAS", "1")
+        .env("PATH", path)
+        .env_remove("MASON_EXIT_ONLY")
+        .env_remove("MASON_CARGO_ONLY_BUDGET_S")
+        .output()
+        .unwrap();
+    let calls = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        o.status.code().unwrap_or(-1),
+        calls,
+    )
+}
+
+#[test]
+fn lines_with_one_target_selection_share_one_cargo_call() {
+    let a = cargo_only("cargo test -q -p d --test it -- one::\ncargo test -q -p d --test it two::");
+    let b = cargo_only("cargo test -q -p d --test it -- one::");
+    let c = cargo_only("cargo test -q -p d --lib three::\ncargo test -q -p d --test it four::");
+    let (out, code, calls) = run_extras_counting(&[
+        ("s10", a.as_str()),
+        ("s11", b.as_str()),
+        ("s12", c.as_str()),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for id in ["s10", "s11", "s12"] {
+        assert!(
+            out.lines()
+                .any(|l| l == format!("test cargo-only/{id} ... ok")),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn a_red_grouped_run_is_repeated_per_line_to_name_the_failing_script() {
+    let good = cargo_only("cargo test -q -p d --test it -- one::");
+    let bad = cargo_only("cargo test -q -p d --test it -- bad::");
+    let (out, code, calls) = run_extras_counting(&[("s10", good.as_str()), ("s11", bad.as_str())]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(
+        calls.len(),
+        3,
+        "one grouped call, then one per line: {calls:?}"
+    );
+    assert!(out.contains("MASON-CARGO-ONLY s11 FAILED"), "{out}");
+    assert!(
+        out.lines().any(|l| l == "test cargo-only/s10 ... ok"),
+        "{out}"
+    );
+}

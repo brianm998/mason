@@ -2452,6 +2452,9 @@ async fn update_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "held_since_ms": held.map(|h| h.0), "next_window_ms": held.map(|h| h.1),
                 "plan": crate::update_plan::status_lines(&d2, now_ms()),
                 "cost_now": crate::update_plan::cost_line(&d2),
+                "advice": crate::update_plan::advice_now(&d2, &c).map(|a| json!({
+                    "advice": a.advice, "headline": a.headline, "why": a.why, "next_cycle": a.next_cycle,
+                })),
                 "phase": s.phase, "target": s.target, "error": s.error, "log": s.log,
                 // Where each paired node's update stands (`node_fleet`).
                 "nodes": crate::node_fleet::states_json(&d2),
