@@ -728,7 +728,9 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
              messages (the progress lines below, `mason task show <id>`), then either restart the \
              round with a note (`acted` with action `restart_round`: the task and the reason, \
              which becomes the note; the same as `mason task retry <id> --from develop --restart \
-             --message ...`), or propose a fix, or ask the owner (`needs_owner`). The daemon \
+             --message ...`; when the red check says `0 failing` and an open run is on a node, \
+             say so in the note and recommend running on this Mac, since a restart re-dispatches \
+             to the same node), or propose a fix, or ask the owner (`needs_owner`). The daemon \
              refuses `restart_round` and `release_holder` on a task that is in a running landing \
              batch, is queued to land, waits for capacity or another task, or has a live run: a \
              finding does not outweigh that. A refusal names the fact; record it, and do not try \
