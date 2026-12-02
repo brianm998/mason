@@ -3305,7 +3305,7 @@ fn run_suite(
                         }
                         SuiteRun::Done {
                             outcome: if tests.is_empty() {
-                                SuiteOutcome::Green
+                                SuiteOutcome::Proven
                             } else {
                                 SuiteOutcome::Flaky
                             },
