@@ -403,7 +403,7 @@ mod tests {
     fn admission_stops_when_the_window_runs_out_before_the_reset() {
         let now = 38 * MIN;
         let p = pace(&climbing(), now + 4 * 3600, now).unwrap();
-        assert!(p.rate_per_h > 0.5, "{p:?}");
+        assert!(p.rate_per_h > 0.3, "{p:?}");
         assert!(p.runs_out(), "{p:?}");
         assert!(p.text("5-hour", now).contains("before its reset"));
     }

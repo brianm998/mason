@@ -12,5 +12,5 @@ grep -q 'pace_resume' crates/daemon/src/ownwait.rs
 # Pacing must not appear on any path that stops a running step.
 ! grep -n 'pacing_hold\|pace_hold' crates/daemon/src/jobs.rs crates/daemon/src/ownwait.rs
 cargo test -p mason-daemon --lib pacing::tests:: -- --quiet
-cargo test -p mason-daemon --test pacing -- --quiet
+cargo test -p mason-daemon --test it pacing:: -- --quiet
 echo "s1550 passed"

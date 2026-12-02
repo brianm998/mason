@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![cfg(unix)]
-// Unix-only: the scratch daemon runs shell commands and unix sockets.
 
 //! #1526 end to end: an account whose readings climb fast holds a queued task with the reason
 //! shown, in one alert and in `mason usage`; once the window resets the task starts and lands.
 //! Readings are injected; no timing is asserted.
 
-mod support;
+use crate::support;
 use mason_adapter_api::{UsageSnapshot, Window, WindowState};
 use mason_core::*;
 use mason_daemon::views::Ctx;
