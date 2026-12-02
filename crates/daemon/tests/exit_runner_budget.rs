@@ -609,6 +609,16 @@ fn the_guard_accepts_only_cargo_test_lines_under_the_mark() {
 
 /// A repository with `scripts` and a fake `cargo` that prints `cargo_out` and exits `cargo_rc`.
 fn run_extras(scripts: &[(&str, &str)], cargo_out: &str, cargo_rc: i32) -> (String, i32) {
+    run_extras_within(None, scripts, cargo_out, cargo_rc)
+}
+
+/// [`run_extras`] with `MASON_CARGO_ONLY_BUDGET_S` set, or left to the script's default.
+fn run_extras_within(
+    budget_s: Option<u64>,
+    scripts: &[(&str, &str)],
+    cargo_out: &str,
+    cargo_rc: i32,
+) -> (String, i32) {
     let r = Repo::new(scripts);
     let bin = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -626,16 +636,19 @@ fn run_extras(scripts: &[(&str, &str)], cargo_out: &str, cargo_rc: i32) -> (Stri
         bin.path().display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let o = Command::new("bash")
-        .arg(cargo_only_helper())
+    let mut cmd = Command::new("bash");
+    cmd.arg(cargo_only_helper())
         .arg("run")
         .current_dir(r.path())
         .env("MASON_BASE", &r.base)
         .env("MASON_CARGO_ONLY_EXTRAS", "1")
         .env("PATH", path)
         .env_remove("MASON_EXIT_ONLY")
-        .output()
-        .unwrap();
+        .env_remove("MASON_CARGO_ONLY_BUDGET_S");
+    if let Some(b) = budget_s {
+        cmd.env("MASON_CARGO_ONLY_BUDGET_S", b.to_string());
+    }
+    let o = cmd.output().unwrap();
     (
         String::from_utf8_lossy(&o.stdout).into_owned(),
         o.status.code().unwrap_or(-1),
@@ -677,6 +690,20 @@ fn a_marked_script_whose_test_fails_or_does_not_run_is_failed() {
         out.contains("MASON-CARGO-ONLY s10 FAILED (ran no test"),
         "{out}"
     );
+}
+
+#[test]
+fn a_script_past_the_extras_budget_is_left_to_the_exit_scripts() {
+    // Cargo would fail if it were called: a script left out is neither passed nor failed.
+    let one = cargo_only("cargo test -q -p x --test y");
+    let (out, code) = run_extras_within(Some(0), &[("s10", one.as_str())], "boom", 101);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("cargo-only: s10 left to the exit scripts"),
+        "{out}"
+    );
+    assert!(!out.contains("cargo-only/s10"), "{out}");
+    assert!(!out.contains("MASON-CARGO-ONLY"), "{out}");
 }
 
 #[test]

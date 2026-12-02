@@ -1116,6 +1116,11 @@ fn get_lease(c: &Ctx) -> Result<(), ()> {
     }
     loop {
         wait_open(c)?;
+        // A run that was canceled, retried or superseded starts nothing more (#1528).
+        if !still_open(c) {
+            c.release_lease();
+            return Err(());
+        }
         let have = c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         if !have {
             match acquire(c) {
@@ -5801,6 +5806,17 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     if remote_shims {
         crate::agentshim::apply(&mut spec.env, &c.d.cfg.data_dir);
     }
+    // Only when the owner set a collector: the session exports its own spans and token counts
+    // into this task's trace (s1417).
+    if agent.provider == Provider::Claude {
+        let who = crate::telemetry::Session {
+            task: c.task,
+            run: c.run,
+            project: &c.project.id,
+            step: &c.step.name,
+        };
+        crate::telemetry::agent_env(&c.d, &mut spec.env, &who);
+    }
     // Whoever the agent runs `mason run` for: it ranks the request as this
     // task's pipeline work. Set last so a project's agent_env cannot name
     // another task.
@@ -6460,6 +6476,14 @@ fn settle_all(
             }
             _ => return Some(report),
         };
+        // Every branch above may lead here without a lease check (a signaled CLI keeps
+        // its lease): a run that is no longer open starts no session, and its slot goes
+        // back at once. A stop the daemon asked for looks like an outside signal, so
+        // this is also what keeps it from being retried (#1528).
+        if !still_open(c) {
+            c.release_lease();
+            return None;
+        }
         // A session that ended while its slot was given back for a command takes one first.
         if c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_none() && get_lease(c).is_err() {
             return None;

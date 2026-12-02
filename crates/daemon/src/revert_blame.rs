@@ -165,7 +165,8 @@ pub(crate) fn held(
         .into_iter()
         .find(|b| {
             b.id != batch
-                && b.phase == "landed"
+                // A batch still running may have landed part of itself (#1396).
+                && (b.phase == "landed" || b.finished_at.is_none())
                 && !b.landed.is_empty()
                 && !b.head.is_empty()
                 && b.head != head

@@ -536,6 +536,11 @@ pub trait BuildSystemAdapter: Send + Sync {
     fn cancel(&self, _run: &str, _git_ref: &str) -> Result<usize, ApiError> {
         Ok(0)
     }
+    /// MASON gave up on the runs of `run` on `git_ref` and started the same commit again on
+    /// another ref: from now on they are no part of that commit's state. A system whose run id
+    /// is the commit must leave them out, or the cancelled run would be read as red; one that
+    /// gives every trigger its own id has nothing to do.
+    fn disown(&self, _run: &str, _git_ref: &str) {}
     /// Does the repository at `repo` let CI run on a candidate ref?
     /// (`mason doctor` and, later, `mason init` use this.)
     fn doctor(&self, repo: &Path) -> Vec<Problem>;

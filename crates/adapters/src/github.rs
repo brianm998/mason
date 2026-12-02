@@ -66,6 +66,8 @@ pub struct GitHub {
     /// The runs and jobs the last unfinished `status_detail` read, for the `progress` that the
     /// landing asks for right after it (the same commit): not read twice.
     last_read: Arc<std::sync::Mutex<Option<ReadRuns>>>,
+    /// `(commit, branch)` whose runs were disowned: left out of the commit's state.
+    disowned: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
 }
 
 /// What `status_detail` read of a commit's runs while they were unfinished.
@@ -173,7 +175,21 @@ impl GitHub {
             infra: None,
             names: Default::default(),
             last_read: Default::default(),
+            disowned: Default::default(),
         }
+    }
+
+    /// `runs` of `sha` without those on a disowned branch.
+    fn owned(&self, sha: &str, mut runs: Vec<Value>) -> Vec<Value> {
+        let gone = self.disowned.lock().unwrap_or_else(|e| e.into_inner());
+        if !gone.is_empty() {
+            runs.retain(|r| {
+                r["head_branch"]
+                    .as_str()
+                    .is_none_or(|b| !gone.contains(&(sha.to_string(), b.to_string())))
+            });
+        }
+        runs
     }
 
     /// The workflow's own name for a run (`CI`), not the run's `name`, which is its display
@@ -1014,6 +1030,16 @@ impl BuildSystemAdapter for GitHub {
         }
     }
 
+    fn disown(&self, run: &str, git_ref: &str) {
+        let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        self.disowned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((run.to_string(), branch.to_string()));
+        // What was read before still lists them.
+        *self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// While a run is unfinished the jobs of every run of the commit are read (one request
     /// each, no logs) and told apart by state, one entry per workflow run. A failed read of
     /// the jobs only leaves the detail out; the verdict never depends on it.
@@ -1022,6 +1048,7 @@ impl BuildSystemAdapter for GitHub {
             &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
         ))?;
         let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
+        let runs = self.owned(run, runs);
         if runs.is_empty() {
             return Ok((CiState::Pending, vec![])); // not started yet
         }
@@ -1136,10 +1163,8 @@ impl BuildSystemAdapter for GitHub {
                 let v = self.json(Request::get(
                     &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
                 ))?;
-                (
-                    v["workflow_runs"].as_array().cloned().unwrap_or_default(),
-                    Default::default(),
-                )
+                let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
+                (self.owned(run, runs), Default::default())
             }
         };
         let mut out = CiProgress::default();

@@ -38,6 +38,16 @@ pub fn stuck_for(looks: &[Look], after_s: u64) -> Option<u64> {
     (quiet >= after_s).then_some(quiet)
 }
 
+/// No job of the run has a runner: every workflow lists jobs and each of them is queued.
+/// `workflows` is `(jobs listed, jobs queued)` per workflow run. A workflow that lists no job
+/// (finished, or not read) proves nothing, so it answers no (s1470, decision 1460).
+pub fn no_runner(workflows: &[(u64, u64)]) -> bool {
+    !workflows.is_empty()
+        && workflows
+            .iter()
+            .all(|&(total, queued)| total > 0 && queued == total)
+}
+
 /// "45 min", "2 h 5 min", "30 s".
 pub fn span(secs: u64) -> String {
     match secs {
@@ -105,6 +115,17 @@ mod tests {
         let l = [look(0, "a", true), look(99999, "a", true)];
         assert_eq!(stuck_for(&l, 0), None);
         assert_eq!(stuck_for(&[], 10), None);
+    }
+
+    #[test]
+    fn only_a_run_with_every_job_queued_has_no_runner() {
+        assert!(no_runner(&[(6, 6)]));
+        assert!(no_runner(&[(1, 1), (3, 3)]));
+        assert!(!no_runner(&[]));
+        assert!(!no_runner(&[(3, 2)]));
+        assert!(!no_runner(&[(2, 2), (4, 0)]));
+        // A finished workflow lists no job in the pending detail.
+        assert!(!no_runner(&[(2, 2), (0, 0)]));
     }
 
     #[test]

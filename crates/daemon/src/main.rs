@@ -234,6 +234,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    cfg.telemetry = match mason_daemon::config::load_telemetry(&cfg.config_dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    };
     // `[nodes]` is read live afterwards; a bad table is refused here, as a bad `[lan]` is.
     if let Err(e) = mason_daemon::config::load_nodes(&cfg.config_dir) {
         eprintln!("masond: {}: {e}", cfg.config_dir.display());

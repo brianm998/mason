@@ -14,7 +14,8 @@
 //!
 //! * a landing step failed, of any class ([`on_step_failed`]); its automatic retry is held;
 //! * a second outside failure of a task with the same `health::signature`;
-//! * a `ci-stuck` alert of a batch that is still waiting ([`pass`]);
+//! * a `ci-stuck` alert of a batch that is still waiting ([`pass`]); not `ci-stuck-outside`,
+//!   a run that got no runner even after its re-dispatch (s1470);
 //! * an `autoretry::bursts` group ([`pass`]).
 //!
 //! A cause is keyed by `sig:<project>:<signature>`, `batch:<project>:<id>` or `burst:...`. While
@@ -1948,6 +1949,8 @@ mod tests {
     fn a_stuck_alert_key_names_its_project_and_batch() {
         assert_eq!(parse_stuck_key("landing:3:ci-stuck:b17"), Some((3, 17)));
         assert_eq!(parse_stuck_key("landing:3:other:b17"), None);
+        // A run with no runner after its re-dispatch is not diagnosed (s1470).
+        assert_eq!(parse_stuck_key("landing:3:ci-stuck-outside:b17"), None);
         assert_eq!(parse_stuck_key("ci-stuck:b17"), None);
     }
 

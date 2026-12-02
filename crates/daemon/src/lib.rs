@@ -149,6 +149,7 @@ pub mod targets;
 pub mod targettimes;
 pub mod taskcache;
 pub mod taskedit;
+pub mod telemetry;
 pub mod thermal;
 pub mod tiermap;
 pub mod tracker;
