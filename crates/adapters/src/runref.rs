@@ -290,6 +290,15 @@ pub fn workflow_problems(files: &[(String, String)], workflow: &str) -> Vec<Stri
                     "{workflow} does not accept `workflow_dispatch`, which is how a run starts with its shard list and runner as inputs; add `on: {{ workflow_dispatch: {{ inputs: ... }} }}` (the copy `mason remote setup` writes has it)"
                 ));
             }
+            if t.contains("actions/upload-artifact")
+                && !t
+                    .lines()
+                    .any(|l| l.trim().starts_with("include-hidden-files: true"))
+            {
+                out.push(format!(
+                    "{workflow} uploads the results without `include-hidden-files: true`, so results under a dot-directory such as .build/ would be dropped; add include-hidden-files: true to the upload step"
+                ));
+            }
             if fires_on(&push_trigger(t), SAMPLE_REF) {
                 out.push(format!(
                     "{workflow} also runs on pushes to `mason/run/**`, so every run would start twice (once by the push, once by the dispatch); remove its `push` trigger"
@@ -393,6 +402,18 @@ mod tests {
             workflow_problems(&files(&[("mason-run.yml", old)]), "mason-run.yml").len(),
             2
         );
+    }
+
+    #[test]
+    fn an_upload_without_hidden_files_is_flagged() {
+        let up = "name: r\non:\n  workflow_dispatch:\njobs:\n  j:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          path: x\n";
+        let p = workflow_problems(&files(&[("mason-run.yml", up)]), "mason-run.yml");
+        assert!(
+            p.iter().any(|x| x.contains("include-hidden-files: true")),
+            "{p:?}"
+        );
+        let ok = format!("{up}          include-hidden-files: true\n");
+        assert!(workflow_problems(&files(&[("mason-run.yml", &ok)]), "mason-run.yml").is_empty());
     }
 
     #[test]

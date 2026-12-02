@@ -28,6 +28,9 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
 - **Test fixtures must ad-hoc sign any binary they copy** (`codesign -s -`). If an unsigned
   Mach-O is deleted while macOS is scanning it, `syspolicyd` segfaults, and until launchd
   restarts it every new non-Apple process hangs at 0% CPU.
+- Put a new daemon integration test in a new module under `crates/daemon/tests/it/` (one file per
+  stage, listed in `main.rs`), not at the end of `suite_builds.rs` or `testing.rs`: tasks that
+  append there conflict with each other in every batch.
 - `pgrep -x masond` also matches the daemons MASON's own tests start. Stop a daemon by the pid in
   its `daemon.json`.
 - Don't add a line to `scripts/exit/weights.txt` for a new exit script: unknown scripts weigh 60 and

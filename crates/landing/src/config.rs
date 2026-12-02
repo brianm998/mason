@@ -155,6 +155,9 @@ pub struct LandingConfig {
     /// exit 0 with the conflict resolved and the tree clean, or the task is
     /// ejected. (The resolving agent plugs in here.)
     pub resolver: Option<String>,
+    /// `json_union = [globs]` (#1550): conflicted JSON files matching one are merged key-wise
+    /// before the resolver runs, when no key was changed differently on both sides.
+    pub json_union: Vec<String>,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
     /// `[ci.local]`: a CI job name and the local suites that cover it. A red confined to
@@ -184,6 +187,7 @@ impl Default for LandingConfig {
                 Rung::Ask,
             ],
             resolver: None,
+            json_union: vec![],
             max_fold: 3,
             ci_local: Default::default(),
             floor_where: None,
@@ -246,6 +250,7 @@ const TOP: &[&str] = &[
     "tier",
     "on_red",
     "resolver",
+    "json_union",
     "max_fold",
     "ci",
     "floor_where",
@@ -308,6 +313,14 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
             "resolver" => match v.as_str() {
                 Some(s) if !s.trim().is_empty() => c.resolver = Some(s.into()),
                 _ => p.push("resolver: must be a command".into()),
+            },
+            "json_union" => match v.as_array().map(|a| {
+                a.iter()
+                    .map(|x| x.as_str().filter(|s| !s.trim().is_empty()))
+                    .collect::<Option<Vec<_>>>()
+            }) {
+                Some(Some(g)) => c.json_union = g.into_iter().map(String::from).collect(),
+                _ => p.push("json_union: must be a list of glob strings".into()),
             },
             "tier" => match v.as_array_of_tables() {
                 Some(tables) => {

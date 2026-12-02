@@ -86,6 +86,33 @@ fn load_reading(
     }
 }
 
+/// A batch CI's progress time, only when it started at or after the landing state was entered
+/// (a CI from an earlier round is not this landing's).
+pub fn ci_progress_since(c: &crate::batch_ci::CiNow, entered_ms: u64) -> u64 {
+    if c.started_ms >= entered_ms {
+        c.progress_ms
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod ci_progress_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_ci_started_in_this_landing_state_counts() {
+        let c = crate::batch_ci::CiNow {
+            started_ms: 5_000,
+            progress_ms: 900,
+            ..Default::default()
+        };
+        assert_eq!(ci_progress_since(&c, 5_000), 900);
+        assert_eq!(ci_progress_since(&c, 4_000), 900);
+        assert_eq!(ci_progress_since(&c, 5_001), 0);
+    }
+}
+
 /// Everything the judgement needs. Takes no broker lock: the wait reasons are the published
 /// snapshot.
 pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
@@ -180,6 +207,13 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             if running && silent > 0 && wait.is_none() {
                 x.silent_hosts.push((t.id.0, silent));
             }
+            // Held for the owner's approval: the same test as views.rs `pending_hold`.
+            let held = d
+                .store
+                .hold(t.id.0)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.approved_by.is_none());
             let runs = d.store.check_runs(t.id.0).unwrap_or_default();
             let attempt = w
                 .step_runs
@@ -206,6 +240,16 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     .collect(),
                 remote: crate::remote_runs::open_of(&d.cfg.hosts_dir(), t.id.0, now),
             });
+            // A landing's CI time in which jobs completed; only a CI started in this landing
+            // state counts.
+            let ci_progress_ms = if t.state == State::Landing {
+                crate::restartguard::batch_of(d, t)
+                    .id
+                    .and_then(|b| d.landing.ci.get(b))
+                    .map_or(0, |c| ci_progress_since(&c, t.state_entered_at.0))
+            } else {
+                0
+            };
             x.tasks.push(TaskFact {
                 id: t.id.0,
                 state: mason_store::state_name(t.state).to_string(),
@@ -215,6 +259,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 silent_ms: silent,
                 waiting: wait.clone().map(|r| (r, since_run)),
                 holders: hf.clone(),
+                held,
                 pool_wait: crate::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.id.0),
                 capacity_wait_ms: health::capacity_wait_ms(
                     &wait_events,
@@ -227,6 +272,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     t.state_entered_at.0,
                     now,
                 ),
+                ci_progress_ms,
             });
         } else if t.state == State::Queued {
             if let Some(r) = wait.clone() {
@@ -241,6 +287,8 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     holders: hf.clone(),
                     pool_wait: false,
                     capacity_wait_ms: 0,
+                    held: false,
+                    ci_progress_ms: 0,
                 });
             }
         }
