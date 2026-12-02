@@ -730,7 +730,9 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
              which becomes the note; the same as `mason task retry <id> --from <step> --restart \
              --message ...`; for a task stuck in its test step, restart from `test` (the \
              default there, argument `from`); restart from `develop` only when the code needs \
-             another round), or propose a fix, or ask the owner (`needs_owner`). The daemon \
+             another round; when the red check says `0 failing` and an open run is on a node, \
+             say so in the note and recommend running on this Mac, since a restart re-dispatches \
+             to the same node), or propose a fix, or ask the owner (`needs_owner`). The daemon \
              refuses `restart_round` and `release_holder` on a task that is in a running landing \
              batch, is queued to land, waits for capacity or another task, or has a live run: a \
              finding does not outweigh that. A refusal names the fact; record it, and do not try \
