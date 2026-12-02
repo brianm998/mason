@@ -3880,7 +3880,19 @@ impl Runner {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
             };
-            match crate::suites::narrow_for_batch_plus(def, suite, wt, base, &extra) {
+            let medians = self
+                .d
+                .store
+                .target_medians(&self.project().id, &suite.name)
+                .ok();
+            match crate::suites::narrow_for_batch_plus(
+                def,
+                suite,
+                wt,
+                base,
+                &extra,
+                medians.as_ref(),
+            ) {
                 Ok((s, note)) => {
                     if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
                         *slot = s;
