@@ -1302,6 +1302,12 @@ impl DaemonConfig {
     }
 }
 
+/// The Claude CLI's variable for the context size its auto-compaction works from.
+pub const AUTOCOMPACT_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+/// Tokens of context a Claude session may fill before the CLI compacts it
+/// (`autocompact_window`; 0 leaves the CLI's own window).
+pub const DEFAULT_AUTOCOMPACT_WINDOW: u64 = 400_000;
+
 #[derive(Clone, Debug)]
 pub struct ProjectCfg {
     pub id: String,
@@ -2323,13 +2329,26 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             agent_env.push((k.to_string(), v.to_string()));
         }
     }
+    let agent = parse_agent(id, &doc)?;
+    if agent.provider == Provider::Claude {
+        let window = match doc.get("autocompact_window") {
+            None => DEFAULT_AUTOCOMPACT_WINDOW,
+            Some(v) => v
+                .as_integer()
+                .ok_or_else(|| format!("{id}: autocompact_window must be an integer"))?
+                .max(0) as u64,
+        };
+        // An explicit agent_env entry wins; zero leaves the CLI's own window.
+        if window > 0 && !agent_env.iter().any(|(k, _)| k == AUTOCOMPACT_ENV) {
+            agent_env.push((AUTOCOMPACT_ENV.to_string(), window.to_string()));
+        }
+    }
     let base = need("base")?;
     if !mason_landing::git::valid_branch(&base) {
         return Err(format!(
             "{id}: base branch {base:?} is not a plain branch name"
         ));
     }
-    let agent = parse_agent(id, &doc)?;
     let diagnose_model = match doc.get("diagnose_model") {
         None => None,
         Some(v) => match v.as_str().map(str::trim).filter(|m| !m.is_empty()) {
@@ -2719,11 +2738,33 @@ mod tests {
     }
 
     #[test]
+    fn autocompact_window_reaches_agent_env() {
+        let base = "path=\"/r\"\nbase=\"main\"\ntest=\"t\"\n";
+        let window = |extra: &str| {
+            parse_project("p", &format!("{base}{extra}"))
+                .unwrap()
+                .agent_env
+                .into_iter()
+                .find(|(k, _)| k == AUTOCOMPACT_ENV)
+                .map(|(_, v)| v)
+        };
+        assert_eq!(window(""), Some("400000".to_string()));
+        assert_eq!(window("autocompact_window=250000\n"), Some("250000".into()));
+        assert_eq!(window("autocompact_window=0\n"), None);
+        assert_eq!(window("provider=\"codex\"\n"), None);
+        assert_eq!(
+            window("[agent_env]\nCLAUDE_CODE_AUTO_COMPACT_WINDOW=\"300000\"\n"),
+            Some("300000".into())
+        );
+        assert!(parse_project("p", &format!("{base}autocompact_window=\"x\"\n")).is_err());
+    }
+
+    #[test]
     fn remote_env_and_limits_are_read() {
         let t = "path=\"/r\"\nbase=\"main\"\ntest=\"t\"\nremote=\"origin\"\nmodel=\"haiku\"\nstep_timeout_s=60\n[agent_env]\nFOO=\"bar\"\n";
         let p = parse_project("p", t).unwrap();
         assert_eq!(p.base_ref(), "origin/main");
-        assert_eq!(p.agent_env, vec![("FOO".to_string(), "bar".to_string())]);
+        assert_eq!(p.agent_env[0], ("FOO".to_string(), "bar".to_string()));
         assert_eq!(p.step_timeout, Duration::from_secs(60));
         assert_eq!(p.model.as_deref(), Some("haiku"));
     }
