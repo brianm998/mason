@@ -2246,6 +2246,7 @@ impl Runner {
             base: &p.base,
             remote,
             resolver: self.cfg.resolver.as_deref(),
+            json_union: &self.cfg.json_union,
             max_fold: self.cfg.max_fold,
             push_backoff: &d.cfg.network_backoff,
         };

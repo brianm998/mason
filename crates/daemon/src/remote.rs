@@ -5826,6 +5826,27 @@ mod tests {
         }
     }
 
+    fn upload_text(f: &str) -> String {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::read_to_string(root.join(f)).unwrap()
+    }
+
+    #[test]
+    fn the_template_workflow_uploads_hidden_files() {
+        let t = upload_text("templates/github/mason-run.yml");
+        assert!(t.contains("include-hidden-files: true"));
+        let files = vec![("mason-run.yml".to_string(), t)];
+        assert!(mason_adapters::runref::workflow_problems(&files, "mason-run.yml").is_empty());
+    }
+
+    // .github/workflows/** is protected: remote runs overlay the base copy, so this goes
+    // green once the owner has approved and landed the workflow edit.
+    #[test]
+    fn masons_own_workflow_uploads_hidden_files() {
+        let t = upload_text(".github/workflows/mason-run.yml");
+        assert!(t.contains("include-hidden-files: true"));
+    }
+
     #[test]
     fn the_workflows_restore_one_shared_key_and_only_the_base_branch_saves_it() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
