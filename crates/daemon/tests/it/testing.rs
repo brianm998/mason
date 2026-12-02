@@ -1881,9 +1881,9 @@ fn a_stale_known_red_entry_without_a_fix_gets_one_task_over_two_alert_passes() {
     );
 }
 
-/// s1462: a test with red history runs first, and its red ends the round before the rest.
+/// s1462, s1575: only the task's own red runs first; a first round with none runs in one go.
 #[test]
-fn a_historically_fragile_test_goes_red_in_the_first_phase() {
+fn only_a_tasks_own_red_runs_in_the_first_phase() {
     let log = s_counter().with_extension("phases");
     // Logs what each run was asked for; with names it runs only `mine`.
     let checks = CHECKS.replace(
@@ -1905,7 +1905,7 @@ fn a_historically_fragile_test_goes_red_in_the_first_phase() {
         "setup",
     );
     let d = start(&s);
-    // Another task's check saw `mine` red lately.
+    // Another task saw `mine` red lately: history alone starts no first phase.
     d.store
         .put_red_sightings(9999, "checks", &["mine".to_string()], now_wall_ms())
         .unwrap();
@@ -1915,25 +1915,15 @@ fn a_historically_fragile_test_goes_red_in_the_first_phase() {
         steps_run(&d, t),
         vec!["develop", "test", "develop", "test", "land"]
     );
-    let rows: Vec<_> = d
-        .store
-        .round_phases_since(0)
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.task == t.0)
-        .collect();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    // The first round ended red in its first phase; the second passed it and ran the rest.
-    assert!(rows[0].red_first, "{rows:?}");
-    assert!(rows[0].first_red_ms.is_some(), "{rows:?}");
-    assert!(!rows[1].red_first, "{rows:?}");
-    assert!(rows[1].first_red_ms.is_none(), "{rows:?}");
-    assert!(rows[1].phase1_ms.is_some(), "{rows:?}");
     let runs = std::fs::read_to_string(&log).unwrap();
     let runs: Vec<&str> = runs.lines().collect();
-    let whole = runs.iter().position(|r| *r == "run:").expect("a whole run");
-    // Before any whole run: the red first phase (and its reruns), then the second round's
-    // green first phase. Each asked for `mine` alone.
-    assert!(whole >= 2, "{runs:?}");
-    assert!(runs[..whole].iter().all(|r| *r == "run:mine"), "{runs:?}");
+    // Round 1 had no own reds: one whole run, no `f` phase. Round 2 has `mine` red: it runs
+    // by name first, then the whole pick.
+    assert_eq!(runs.first(), Some(&"run:"), "{runs:?}");
+    let named = runs
+        .iter()
+        .position(|r| *r == "run:mine")
+        .expect("a first phase");
+    assert!(named >= 1, "{runs:?}");
+    assert!(runs[named..].contains(&"run:"), "{runs:?}");
 }
