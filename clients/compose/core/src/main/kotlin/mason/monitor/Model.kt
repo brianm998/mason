@@ -172,6 +172,17 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** What to say about the daemon's own version; empty when there is nothing to say. */
     val daemonUpdateText: String get() = updateInfo?.daemon_text ?: ""
+    /** Whether the pending masond update matters: "none", "wait", "soon", "now" or "" (masond is not behind). */
+    val daemonAdvice: String get() = updateInfo?.advice ?: ""
+    /** The badge's words for [daemonAdvice]; empty when there is no advice. */
+    val daemonAdviceBadge: String get() = adviceBadge(daemonAdvice)
+    /** The line beside the badge, including whether there is a regular update cycle. */
+    val daemonAdviceHeadline: String get() = updateInfo?.advice_headline ?: ""
+    /** The text of the (i) dialog, exactly as the daemon sent it. */
+    val daemonAdviceWhy: String get() = updateInfo?.advice_why ?: ""
+    /** When the regular update cycle next runs; empty when none is configured. */
+    val daemonNextCycle: String get() = updateInfo?.next_cycle ?: ""
+
     /** The masond update is only progressing (fetching, building, testing, restarting): not a bar row. */
     val daemonUpdateIsInfo: Boolean get() = updateInfo?.daemon_level == "info"
 
@@ -1261,6 +1272,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     companion object {
+        /** The badge's words for a daemon advice ("none", "wait", "soon", "now"); empty for anything else. */
+        fun adviceBadge(advice: String): String = when (advice) {
+            "none" -> "Not needed"
+            "wait" -> "Can wait for quiet"
+            "soon" -> "Update soon"
+            "now" -> "Update now"
+            else -> ""
+        }
+
         /** The priorities the approval picker offers, and the one it starts at. */
         val APPROVAL_PRIORITIES = listOf("urgent", "high", "normal", "low")
         const val DEFAULT_APPROVAL_PRIORITY = "normal"

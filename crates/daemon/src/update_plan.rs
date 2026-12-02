@@ -24,8 +24,9 @@ use crate::update::{self, Runtimes, UpdateCfg};
 use mason_landing::git;
 
 /// How much a pending update matters. The order is the order of urgency.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
+    #[default]
     None,
     OffPeak,
     Normal,
@@ -524,6 +525,8 @@ pub struct PlanState {
     pub none_target: Option<(String, String)>,
     /// A target whose build failed, and when: not tried again for an hour.
     pub failed: Option<(String, u64)>,
+    /// What the last look found in the range running..target, whether or not `[auto]` is on.
+    pub range: Option<RangeFacts>,
 }
 
 const RETRY_AFTER_FAILURE_MS: u64 = 3_600_000;
@@ -604,9 +607,299 @@ pub fn assess_range(
     Ok((by_paths, vec![why]))
 }
 
+// ---- the advice the monitors show ------------------------------------------------------------------
+
+/// What is known about the range `running..target`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RangeFacts {
+    pub running: String,
+    pub target: String,
+    pub priority: Priority,
+    /// Why it has that priority.
+    pub reasons: Vec<String>,
+    pub commits: u32,
+    pub files: Vec<String>,
+    /// Landed tasks whose merge changed something the daemon or CLI runs: number and title.
+    pub behaviour: Vec<(u64, String)>,
+    /// Why the range could not be read.
+    pub error: Option<String>,
+}
+
+/// The merge commits of `git log --first-parent -m --name-only --format=@@%s`: for each task
+/// branch merged, the files the merge changed.
+pub fn parse_landed(log: &str) -> Vec<(u64, Vec<String>)> {
+    let mut out: Vec<(u64, Vec<String>)> = vec![];
+    let mut cur: Option<usize> = None;
+    for l in log.lines() {
+        if let Some(subject) = l.strip_prefix("@@") {
+            cur = None;
+            if subject.starts_with("Merge branch '") {
+                if let Some(t) = task_ids_in(subject).first() {
+                    out.push((*t, vec![]));
+                    cur = Some(out.len() - 1);
+                }
+            }
+        } else if let (Some(i), false) = (cur, l.trim().is_empty()) {
+            out[i].1.push(l.trim().to_string());
+        }
+    }
+    out
+}
+
+/// Read the range in the mirror. Never fails: what could not be read is in `error`.
+pub fn gather_range(
+    d: &Daemon,
+    cfg: &UpdateCfg,
+    mirror: &Path,
+    running: &str,
+    target: &str,
+) -> RangeFacts {
+    let mut f = RangeFacts {
+        running: running.to_string(),
+        target: target.to_string(),
+        ..Default::default()
+    };
+    let (priority, reasons) = match assess_range(d, cfg, mirror, running, target) {
+        Ok(x) => x,
+        Err(e) => {
+            f.error = Some(e);
+            return f;
+        }
+    };
+    f.priority = priority;
+    f.reasons = reasons;
+    let range = format!("{running}..{target}");
+    f.commits = git::run(mirror, &["rev-list", "--count", &range])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    match git::run(mirror, &["diff", "--name-only", running, target]) {
+        Ok(s) => f.files = s.lines().map(String::from).collect(),
+        Err(e) => {
+            f.error = Some(e.to_string());
+            return f;
+        }
+    }
+    let repo_file = git::run(
+        mirror,
+        &["show", &format!("{target}:.mason/update-priority.toml")],
+    )
+    .ok();
+    let rules = Rules::resolve(&cfg.auto, repo_file.as_deref());
+    let log = git::run(
+        mirror,
+        &[
+            "log",
+            "--first-parent",
+            "-m",
+            "--name-only",
+            "--format=@@%s",
+            &range,
+        ],
+    )
+    .unwrap_or_default();
+    let world = d.world().ok();
+    for (t, files) in parse_landed(&log) {
+        if classify_paths(&files, &rules) == Priority::None
+            || f.behaviour.iter().any(|(n, _)| *n == t)
+        {
+            continue;
+        }
+        let title = world
+            .as_ref()
+            .and_then(|w| w.tasks.get(&mason_core::TaskId(t)).map(|x| x.title.clone()))
+            .unwrap_or_else(|| "(title not known)".into());
+        f.behaviour.push((t, title));
+    }
+    f
+}
+
+/// What the monitors show about a pending update.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Advice {
+    /// `none`, `wait`, `soon` or `now`.
+    pub advice: String,
+    pub headline: String,
+    pub why: String,
+    pub next_cycle: String,
+}
+
+pub fn advice_name(p: Priority) -> &'static str {
+    match p {
+        Priority::None => "none",
+        Priority::OffPeak => "wait",
+        Priority::Normal => "soon",
+        Priority::Urgent => "now",
+    }
+}
+
+fn hhmm(m: u32) -> String {
+    format!("{:02}:{:02}", m / 60 % 24, m % 60)
+}
+
+/// When the regular cycle next runs; empty when none is configured. `minute` is the local
+/// minute of the day.
+pub fn next_cycle(a: &AutoCfg, minute: u32) -> String {
+    if !a.enabled {
+        return String::new();
+    }
+    let Some(w) = a.offpeak else {
+        return "at any quiet moment".into();
+    };
+    let to = minutes_to_window(w, minute);
+    if to == 0 {
+        format!("now (the {}-{} window is open)", hhmm(w.0), hhmm(w.1))
+    } else {
+        format!("{} (in {} h {} min)", hhmm(w.0), to / 60, to % 60)
+    }
+}
+
+const NO_CYCLE: &str = "no regular update cycle: updates only when you press Update";
+
+/// Pure: the advice for a range. `cost` is `Cost::describe` now (empty: nothing to interrupt).
+pub fn render_advice(f: &RangeFacts, a: &AutoCfg, cost: &str, minute: u32) -> Advice {
+    let cycle = next_cycle(a, minute);
+    let unreadable = f.error.is_some();
+    // A range that could not be read cannot be ruled harmless.
+    let advice = if unreadable {
+        "soon"
+    } else {
+        advice_name(f.priority)
+    };
+    let window = a
+        .offpeak
+        .map(|w| format!("the off-peak window {}-{}", hhmm(w.0), hhmm(w.1)))
+        .unwrap_or_else(|| "a quiet moment".into());
+    let reasons = f.reasons.join("; ");
+    let verdict = match advice {
+        "none" => format!("No takeover is needed: {reasons}."),
+        "wait" => format!("This can wait until {window}: {reasons}."),
+        "now" => format!("Update now because {reasons}."),
+        _ if unreadable => {
+            "Could not tell what it changes, so update at the next quiet moment.".to_string()
+        }
+        _ => "Update at the next quiet moment; it need not be at once.".to_string(),
+    };
+    let mut why: Vec<String> = vec![];
+    if let Some(e) = &f.error {
+        why.push(format!(
+            "Could not read the range {}..{} ({e}), so I could not tell what this update changes.",
+            &f.running[..f.running.len().min(8)],
+            &f.target[..f.target.len().min(8)]
+        ));
+    } else {
+        let mut crates: Vec<&str> = f
+            .files
+            .iter()
+            .filter_map(|p| p.strip_prefix("crates/")?.split('/').next())
+            .collect();
+        crates.sort();
+        crates.dedup();
+        let n = f.files.len();
+        why.push(format!(
+            "{} commit{} ({} → {}) changed {n} file{}{}.",
+            f.commits,
+            if f.commits == 1 { "" } else { "s" },
+            &f.running[..f.running.len().min(8)],
+            &f.target[..f.target.len().min(8)],
+            if n == 1 { "" } else { "s" },
+            if crates.is_empty() {
+                ", none under crates/".to_string()
+            } else {
+                format!(", in the crates {}", crates.join(", "))
+            }
+        ));
+        if f.behaviour.is_empty() {
+            why.push("No landed task changed how the pipeline behaves.".into());
+        } else {
+            why.push("Changes to how the pipeline behaves:".into());
+            for (t, title) in &f.behaviour {
+                why.push(format!("  #{t} {title}"));
+            }
+        }
+        let schemas = f.files.iter().any(|p| p.starts_with("schemas/"));
+        let store = f.files.iter().any(|p| p.starts_with("crates/store/"));
+        why.push(match (schemas, store) {
+            (false, false) => "schemas/ and crates/store did not change: nodes need no matching build and a rollback is safe.".into(),
+            (true, false) => "schemas/ changed: nodes need the same build, and a rollback may not be safe.".into(),
+            (false, true) => "crates/store changed (migrations): a rollback may not be safe.".into(),
+            (true, true) => "schemas/ and crates/store changed: nodes need the same build, and a rollback may not be safe.".into(),
+        });
+        if f.files.iter().any(|p| p.starts_with("crates/telemetry/")) {
+            why.push("Telemetry changed; it is off by default.".into());
+        }
+    }
+    why.push(if cost.is_empty() {
+        "A takeover now would interrupt nothing.".to_string()
+    } else {
+        format!("A takeover now would interrupt: {cost}. It waits for running checks and landing batches to finish.")
+    });
+    why.push(verdict);
+    why.push(if a.enabled {
+        format!(
+            "Regular update cycle: on; next {}; a normal update waits at most {} h.",
+            cycle,
+            a.normal_max_wait_s / 3600
+        )
+    } else {
+        format!(
+            "There is {NO_CYCLE}. To turn one on, put `[auto]` and `enabled = true` in update.toml (the off-peak window is {DEFAULT_OFFPEAK} unless you set `offpeak`)."
+        )
+    });
+    let lead = match advice {
+        "none" => "No takeover needed".to_string(),
+        "wait" => "Can wait for quiet".to_string(),
+        "now" => format!(
+            "Update now: {}",
+            f.reasons.first().map_or("", |s| s.as_str())
+        ),
+        _ if unreadable => "Could not tell what it changes; update at the next quiet moment".into(),
+        _ => "Update at the next quiet moment".to_string(),
+    };
+    let headline = if a.enabled {
+        format!("{lead}; next regular window {cycle}")
+    } else {
+        format!("{lead}; {NO_CYCLE}")
+    };
+    Advice {
+        advice: advice.into(),
+        headline,
+        why: why.join("\n"),
+        next_cycle: cycle,
+    }
+}
+
+/// The advice for the monitors: only while the daemon is behind the channel and the last look
+/// at the range is for this target.
+pub fn advice_now(d: &Daemon, c: &update::Check) -> Option<Advice> {
+    if !c.outdated || c.channel == "release" {
+        return None;
+    }
+    let f = lock(&d.update_plan).range.clone()?;
+    if f.target != c.latest {
+        return None;
+    }
+    let a = UpdateCfg::load(&d.cfg.config_dir)
+        .map(|c| c.auto)
+        .unwrap_or_default();
+    let minute = if a.enabled && a.offpeak.is_some() {
+        clock_minute(now_ms())
+    } else {
+        0
+    };
+    Some(render_advice(&f, &a, &cost_now(d).describe(), minute))
+}
+
 /// Called after every look at the channel: file what a newer build brings. A newer build
 /// replaces a waiting one.
 pub fn found_newer(d: &Arc<Daemon>, cfg: &UpdateCfg, target: &str) {
+    // Reading the range changes nothing, so it is done whether or not `[auto]` is on: the
+    // monitors show what it says (#1556). Only taking over needs `[auto]`.
+    if let Some(running) = d.cfg.runtime_sha.clone() {
+        let rt = Runtimes::new(&d.cfg.data_dir);
+        let facts = gather_range(d, cfg, &rt.mirror(), &running, target);
+        lock(&d.update_plan).range = Some(facts);
+    }
     // A channel switched to an improvement's own branch is the owner's to take over, as its
     // `switch` setting says.
     if !cfg.auto.enabled || crate::improve::switched(d).is_some() {
@@ -1123,5 +1416,124 @@ mod tests {
         // Nothing is switched on by silence: no `[auto]`, or one without `enabled`.
         assert!(!AutoCfg::from_doc(&"".parse().unwrap()).enabled);
         assert!(!AutoCfg::from_doc(&"[auto]\ncost_max = 1\n".parse().unwrap()).enabled);
+    }
+
+    fn facts(paths: &[&str], reasons: &[&str], p: Priority) -> RangeFacts {
+        RangeFacts {
+            running: "41f574816aaa".into(),
+            target: "61d8a179abbb".into(),
+            priority: p,
+            reasons: reasons.iter().map(|s| s.to_string()).collect(),
+            commits: 100,
+            files: files(paths),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn advice_follows_the_changed_paths() {
+        let r = rules();
+        let a = AutoCfg::default();
+        for (paths, want) in [
+            (vec!["docs/a.md", "clients/x.swift"], "none"),
+            (vec!["crates/cli/src/main.rs"], "wait"),
+            (vec!["crates/daemon/src/landing.rs"], "soon"),
+        ] {
+            let p = classify_paths(&files(&paths), &r);
+            let adv = render_advice(&facts(&paths, &["why"], p), &a, "", 0);
+            assert_eq!(adv.advice, want, "{paths:?}");
+        }
+        let adv = render_advice(
+            &facts(
+                &["crates/daemon/src/a.rs"],
+                &["a commit carries an Update-Urgent: line"],
+                Priority::Urgent,
+            ),
+            &a,
+            "",
+            0,
+        );
+        assert_eq!(adv.advice, "now");
+        assert!(adv
+            .why
+            .contains("Update now because a commit carries an Update-Urgent: line"));
+        assert!(adv.headline.starts_with("Update now:"));
+    }
+
+    #[test]
+    fn a_later_normal_range_keeps_the_urgent_advice() {
+        let old = Pending {
+            target: "a".into(),
+            priority: Priority::Urgent,
+            reasons: vec!["urgent task #5 landed".into()],
+            since_ms: 1,
+            waiting_for: String::new(),
+            latest_ms: 0,
+        };
+        let new = Pending {
+            target: "b".into(),
+            priority: Priority::Normal,
+            reasons: vec!["daemon code changed".into()],
+            since_ms: 2,
+            waiting_for: String::new(),
+            latest_ms: 0,
+        };
+        let m = merge(Some(&old), new);
+        assert_eq!(advice_name(m.priority), "now");
+        assert!(m.reasons.contains(&"urgent task #5 landed".to_string()));
+    }
+
+    #[test]
+    fn the_why_names_tasks_schemas_and_failures() {
+        let mut f = facts(
+            &["crates/daemon/src/a.rs", "schemas/mason.proto"],
+            &["daemon code changed"],
+            Priority::Normal,
+        );
+        f.behaviour = vec![(1528, "A cancelled run starts no agent".into())];
+        let adv = render_advice(&f, &AutoCfg::default(), "1 check would start over", 0);
+        assert!(adv.why.contains("#1528 A cancelled run starts no agent"));
+        assert!(adv.why.contains("schemas/ changed"));
+        assert!(adv.why.contains("1 check would start over"));
+        assert!(adv.why.contains("in the crates daemon"));
+        let g = facts(&["crates/daemon/src/a.rs"], &["x"], Priority::Normal);
+        assert!(render_advice(&g, &AutoCfg::default(), "", 0)
+            .why
+            .contains("schemas/ and crates/store did not change"));
+        let bad = RangeFacts {
+            error: Some("git failed".into()),
+            ..Default::default()
+        };
+        let adv = render_advice(&bad, &AutoCfg::default(), "", 0);
+        assert!(adv.why.contains("Could not read the range"));
+        assert_eq!(adv.advice, "soon");
+    }
+
+    #[test]
+    fn the_cycle_is_empty_when_auto_is_off() {
+        let f = facts(&["crates/daemon/src/a.rs"], &["x"], Priority::Normal);
+        let off = render_advice(&f, &AutoCfg::default(), "", 0);
+        assert_eq!(off.next_cycle, "");
+        assert!(off
+            .headline
+            .contains("no regular update cycle: updates only when you press Update"));
+        assert!(off.why.contains("enabled = true"));
+        let on = AutoCfg {
+            enabled: true,
+            ..AutoCfg::default()
+        };
+        let adv = render_advice(&f, &on, "", 22 * 60);
+        assert_eq!(adv.next_cycle, "01:00 (in 3 h 0 min)");
+        assert!(adv.why.contains("a normal update waits at most 4 h"));
+        assert!(next_cycle(&on, 2 * 60).starts_with("now"));
+    }
+
+    #[test]
+    fn landed_tasks_come_from_merge_commits_with_their_files() {
+        let log = "@@Merge branch 'mason/mason/t1499'\n\ncrates/daemon/src/a.rs\n@@Merge remote-tracking branch 'origin/develop' into mason/mason/t1499\n\nx.rs\n@@Fix a thing\n\ndocs/b.md\n";
+        assert_eq!(
+            parse_landed(log),
+            vec![(1499, vec!["crates/daemon/src/a.rs".to_string()])]
+        );
     }
 }

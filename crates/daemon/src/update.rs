@@ -1593,6 +1593,9 @@ pub fn info(d: &Daemon) -> Option<mason_protocol::UpdateInfo> {
         })
         .collect();
     let (daemon_button, daemon_confirm) = button_for(&s, daemon_can_update);
+    let advice = crate::update_plan::advice_now(d, &c).unwrap_or_default();
+    // A masond that is behind and can be updated is an "action" row at every advice, so the
+    // banner and its button stay where the owner looks; the advice badge says how much it matters.
     let daemon_level = if daemon_text.is_empty() {
         ""
     } else if daemon_can_update {
@@ -1614,6 +1617,10 @@ pub fn info(d: &Daemon) -> Option<mason_protocol::UpdateInfo> {
             String::new()
         },
         download_url: c.download_url.clone(),
+        advice: advice.advice,
+        advice_headline: advice.headline,
+        advice_why: advice.why,
+        next_cycle: advice.next_cycle,
     })
 }
 

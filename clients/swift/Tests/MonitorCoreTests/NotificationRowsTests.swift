@@ -195,4 +195,27 @@ final class NotificationLevelTests: XCTestCase {
         XCTAssertEqual(m.notificationRows().count, 1)
         XCTAssertEqual(m.infoSummary, "")
     }
+
+    /// #1556: each advice state has its words, the (i) text is what the daemon sent, and the
+    /// commit count is still found in the daemon's sentence.
+    func testTheDaemonUpdateAdviceHasWordsAndTheDaemonsWhy() {
+        let words = ["none": "Not needed", "wait": "Can wait for quiet", "soon": "Update soon", "now": "Update now"]
+        for (advice, badge) in words {
+            let m = MonitorModel(preferences: MemoryPreferences())
+            m.connected = true
+            var h = HeaderView()
+            var u = Mason_V1_UpdateInfo()
+            u.daemonText = "masond is 100 commits behind develop (41f57481 → 61d8a179)."
+            u.daemonCanUpdate = true
+            u.advice = advice
+            u.adviceHeadline = "headline"
+            u.adviceWhy = "100 commits changed 29 files.\n  #1528 A cancelled run starts no agent"
+            h.update = u
+            m.header = h
+            XCTAssertEqual(m.daemonAdviceBadge, badge)
+            XCTAssertEqual(m.daemonAdviceWhy, u.adviceWhy)
+            XCTAssertEqual(m.daemonCommitsBehind, 100)
+        }
+        XCTAssertEqual(MonitorModel.adviceBadge(""), "")
+    }
 }
