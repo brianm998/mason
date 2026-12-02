@@ -8701,10 +8701,11 @@ mod reuse_tests {
         let old = tree_diff(dir.path(), &base1, &green).unwrap();
         // Develop moves crate B, a merge folds it in, and the resolution edits a/task.
         commit(dir.path(), "b/develop");
+        let base2 = git_in(dir.path(), &["rev-parse", "HEAD"]);
         std::fs::write(dir.path().join("a/task"), "resolved").unwrap();
         git_in(dir.path(), &["commit", "-qam", "resolve"]);
         let now = tree_of(dir.path());
-        let cur = tree_diff(dir.path(), &base1, &now).unwrap();
+        let cur = tree_diff(dir.path(), &base2, &now).unwrap();
         let all = tree_diff(dir.path(), &green, &now).unwrap();
         assert!(all.contains(&"b/develop".to_string()));
         let (own, base_only) = split_since(all.clone(), Some(&old), &cur);
