@@ -577,6 +577,17 @@ mod tests {
         assert_eq!((s.busy_pct(), s.source()), (Some(15), "mach"));
     }
 
+    /// The name scripts/exit/s81.sh runs: a primary reading older than MAX_AGE is not
+    /// used; the gate reads the fallback instead.
+    #[test]
+    fn an_old_reading_is_unknown() {
+        let s = sampler(Some(70));
+        s.ingest(Ok((5, "mach"))).unwrap();
+        assert_eq!((s.busy_pct(), s.source()), (Some(5), "mach"));
+        s.at.store(now_ms() - 2 * MAX_AGE.as_millis() as u64, Ordering::SeqCst);
+        assert_eq!((s.busy_pct(), s.source()), (Some(70), "loadavg"));
+    }
+
     #[test]
     fn the_old_reading_is_old_by_max_age() {
         let now = 1_000_000;
