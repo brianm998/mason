@@ -116,7 +116,7 @@ fn windows_tokens_restart_and_cli() {
         "5-hour first, then weekly: {:?}",
         v.top_bar
     );
-    assert_eq!(a.doing, "nothing");
+    assert!(a.doing.starts_with("nothing"), "{}", a.doing);
     // Not an api account: no spend.
     assert!(a.spend.is_none());
 

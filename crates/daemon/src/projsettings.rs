@@ -264,6 +264,8 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    k("park_context", "limits", Int(0, NOLIM), "null", Plain, Live),
+    k("pace_urgent", "limits", Bool, "false", Plain, Live),
     k(
         "max_in_flight",
         "limits",

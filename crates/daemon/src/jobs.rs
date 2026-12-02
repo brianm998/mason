@@ -4521,6 +4521,8 @@ impl CheckSlots {
         // keeps a new admission from taking it.
         self.d.set_parked(self.task, false);
         self.d.admit();
+        // Many agents returning together take their slots a few at a time (#1526).
+        self.d.pace_resume(self.task, &|| true);
         let needs = crate::sched::needs_of(&self.agent_uses, Some(&self.account));
         if let Ok(l) = self.acquire(needs, &self.step, false, None, None, false) {
             *self.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
