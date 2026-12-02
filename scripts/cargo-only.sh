@@ -10,7 +10,10 @@
 #                              that failed or ran no test prints `MASON-CARGO-ONLY sNNN FAILED (why)`
 #                              and the run exits 1. Does nothing unless MASON_CARGO_ONLY_EXTRAS=1 (the
 #                              daemon sets it when exit scripts run beside the cargo suite).
-#                              No script is started once MASON_CARGO_ONLY_BUDGET_S (600) seconds have
+#                              Lines with the same target selection (`-p X --test it`) share one cargo call
+#                              with all their filters after `--` (#1576); a red grouped run is run again
+#                              line by line to name the failing script.
+#                              No cargo call is started once MASON_CARGO_ONLY_BUDGET_S (600) seconds have
 #                              passed here (s1470): these lines share the cargo suite's time limit. One
 #                              left out is not reported as passed, so the exit scripts run it whole.
 #
@@ -42,10 +45,91 @@ $(code_of "$f")
 EOT
 }
 
+# Words of a plain `cargo test` line split into the target selection (`key`: everything but the test
+# filters, with -q dropped) and the test filters. Prints "key<TAB>filters", or nothing when the line
+# cannot be grouped (quoted text, or a libtest flag after `--`): it then runs alone.
+split_line() {
+  local w key= filt= after=0 skip=0
+  case "$1" in *\"*) return 0 ;; esac
+  set -f
+  for w in ${1#cargo test}; do
+    if [ $skip -eq 1 ]; then key="$key $w"; skip=0; continue; fi
+    if [ $after -eq 1 ]; then
+      case "$w" in -*) set +f; return 0 ;; esac
+      filt="$filt $w"; continue
+    fi
+    case "$w" in
+      -q|--quiet) ;;
+      --) after=1 ;;
+      -p|--package|--test|--bin|--example|--bench|--features|-F|--exclude|--target|--profile|-j|--jobs)
+        key="$key $w"; skip=1 ;;
+      -*) key="$key $w" ;;
+      *) filt="$filt $w" ;;
+    esac
+  done
+  set +f
+  printf '%s\t%s\n' "${key# }" "${filt# }"
+}
+
+# Runs one cargo test line on its own, as before grouping: prints why it is bad, or nothing.
+run_line() {
+  local l=$1 out rc n
+  out=$(mktemp)
+  l=$(printf '%s\n' "$l" | sed -E 's/ (-q|--quiet)( |$)/ /g')
+  eval "$l" > "$out" 2>&1; rc=$?
+  cat "$out"
+  if [ $rc -ne 0 ]; then echo "a cargo test line failed: $l"
+  else
+    n=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$out" | awk '{t += $1} END {print t + 0}')
+    [ "$n" -ne 0 ] || echo "ran no test: $l"
+  fi
+  rm -f "$out"
+}
+
+# One cargo call for every line with the target selection `$2`, filters of all of them after `--`.
+# Records `$work/bad.ID` for a script with a bad line. A red grouped run, or a line whose filters
+# matched no passing test, is run again line by line so the failing script is named.
+run_group() {
+  local work=$1 key=$2 recs=$3 id raw filt f all=0 cmd filters= out rc ok=1 why
+  while IFS="$(printf '\t')" read -r id raw filt; do
+    [ -n "$filt" ] || all=1
+    for f in $filt; do case " $filters " in *" $f "*) ;; *) filters="$filters $f" ;; esac; done
+  done <<EOT
+$recs
+EOT
+  cmd="cargo test $key"
+  if [ $all -eq 0 ] && [ -n "$filters" ]; then cmd="$cmd --$filters"; fi
+  out=$(mktemp)
+  set -f; eval "$cmd" > "$out" 2>&1; rc=$?; set +f
+  cat "$out"
+  if [ $rc -ne 0 ]; then ok=0; else
+    local names n
+    names=$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$out")
+    n=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$out" | awk '{t += $1} END {print t + 0}')
+    while IFS="$(printf '\t')" read -r id raw filt; do
+      if [ -z "$filt" ]; then [ "$n" -ne 0 ] || ok=0; continue; fi
+      for f in $filt; do printf '%s\n' "$names" | grep -qF -- "$f" || ok=0; done
+    done <<EOT
+$recs
+EOT
+  fi
+  rm -f "$out"
+  [ $ok -eq 1 ] && return 0
+  echo "cargo-only: grouped run was not green, running its lines one by one"
+  while IFS="$(printf '\t')" read -r id raw filt; do
+    why=$(run_line "$raw")
+    printf '%s\n' "$why" | grep -E '^(a cargo test line failed|ran no test)' > "$work/why" || true
+    if [ -s "$work/why" ]; then head -1 "$work/why" >> "$work/bad.$id"; fi
+  done <<EOT
+$recs
+EOT
+  return 0
+}
+
 run() {
   [ -n "${MASON_CARGO_ONLY_EXTRAS:-}" ] || return 0
   cd "$(git rev-parse --show-toplevel)" || return 0
-  local here base selected s id l out rc n bad all=0
+  local here base selected s id l all=0 sp n=0 keys k recs
   local budget=${MASON_CARGO_ONLY_BUDGET_S:-600} start=$SECONDS
   here=$(cd "$(dirname "$0")" && pwd)
   # The same selection scripts/run-changed-exit-scripts.sh makes.
@@ -59,37 +143,64 @@ run() {
     fi
     selected=$(bash "$here/select-exit-scripts.sh" "$base") || return 0
   fi
-  out=$(mktemp); trap 'rm -f "$out"' RETURN
+  local work tab
+  tab=$(printf '\t')
+  work=$(mktemp -d); trap 'rm -rf "$work"' RETURN
+  : > "$work/scripts"; : > "$work/recs"
   for s in $selected; do
     case "$s" in *-real.sh|*-manual.sh) continue ;; esac
     [ -e "$s" ] || continue
     is_marked "$s" || continue
     [ -z "$(problems "$s")" ] || continue
     id=$(basename "$s" .sh)
-    if [ $((SECONDS - start)) -ge "$budget" ]; then
-      echo "cargo-only: $id left to the exit scripts (${budget} s spent here)"
-      continue
-    fi
-    bad=
+    echo "$id" >> "$work/scripts"
     while IFS= read -r l; do
       [ -n "$l" ] || continue
-      # Quiet output has no per-test lines, so a failure would not be named.
-      l=$(printf '%s\n' "$l" | sed -E 's/ (-q|--quiet)( |$)/ /g')
-      eval "$l" > "$out" 2>&1; rc=$?
-      cat "$out"
-      if [ $rc -ne 0 ]; then bad="a cargo test line failed: $l"; break; fi
-      n=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$out" | awk '{t += $1} END {print t + 0}')
-      if [ "$n" -eq 0 ]; then bad="ran no test: $l"; break; fi
+      n=$((n + 1))
+      sp=$(split_line "$l")
+      if [ -n "$sp" ]; then k=${sp%%"$tab"*}; else k="alone $n"; fi
+      # key, script, raw line, filters
+      printf '%s\t%s\t%s\t%s\n' "$k" "$id" "$l" "${sp#*"$tab"}" >> "$work/recs"
     done <<EOT
 $(cargo_lines "$s")
 EOT
-    if [ -z "$bad" ]; then
-      echo "test cargo-only/$id ... ok"
-    else
-      echo "MASON-CARGO-ONLY $id FAILED ($bad)"
-      all=1
-    fi
   done
+  # Groups in order of first appearance.
+  keys=$(awk -F'\t' '!seen[$1]++ {print $1}' "$work/recs")
+  while IFS= read -r k; do
+    [ -n "$k" ] || continue
+    recs=$(awk -F'\t' -v k="$k" '$1 == k {printf "%s\t%s\t%s\n", $2, $3, $4}' "$work/recs")
+    if [ $((SECONDS - start)) -ge "$budget" ]; then
+      printf '%s\n' "$recs" | cut -f1 | sort -u | while IFS= read -r id; do echo "$id" >> "$work/left"; done
+      continue
+    fi
+    case "$k" in
+      "alone "*) run_alone=1 ;;
+      *) run_alone=0 ;;
+    esac
+    if [ $run_alone -eq 1 ]; then
+      while IFS="$tab" read -r id l _f; do
+        why=$(run_line "$l")
+        printf '%s\n' "$why" | grep -E '^(a cargo test line failed|ran no test)' | head -1 >> "$work/bad.$id" || true
+      done <<EOT
+$recs
+EOT
+    else
+      run_group "$work" "$k" "$recs"
+    fi
+  done <<EOT
+$keys
+EOT
+  while IFS= read -r id; do
+    if [ -s "$work/bad.$id" ]; then
+      echo "MASON-CARGO-ONLY $id FAILED ($(head -1 "$work/bad.$id"))"
+      all=1
+    elif [ -f "$work/left" ] && grep -qxF -- "$id" "$work/left"; then
+      echo "cargo-only: $id left to the exit scripts (${budget} s spent here)"
+    else
+      echo "test cargo-only/$id ... ok"
+    fi
+  done < "$work/scripts"
   return $all
 }
 
