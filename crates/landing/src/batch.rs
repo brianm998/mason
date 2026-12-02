@@ -184,9 +184,21 @@ impl Batch<'_> {
         tasks: &[BatchTask],
         point: &dyn Fn(&str),
     ) -> Result<Assembled, GitError> {
+        self.assemble_on(None, tasks, point)
+    }
+
+    /// [`Batch::assemble`] on top of `onto`, the merge commit of a batch still being verified,
+    /// instead of the base (task 1385). `base_tip` is then `onto`. Such a tree holds commits
+    /// the base does not: the caller must not promote it before the base holds `onto`.
+    pub fn assemble_on(
+        &self,
+        onto: Option<&str>,
+        tasks: &[BatchTask],
+        point: &dyn Fn(&str),
+    ) -> Result<Assembled, GitError> {
         self.fetch()?;
         let base_ref = self.base_ref();
-        let base_tip = git::rev_parse(self.repo, &base_ref)?;
+        let base_tip = git::rev_parse(self.repo, onto.unwrap_or(&base_ref))?;
         self.ensure_wt(&base_tip)?;
         let wt = self.int_wt;
         // A crash may have left a merge half done.
