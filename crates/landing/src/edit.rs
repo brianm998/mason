@@ -9,7 +9,7 @@ use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    /// A top-level key: `mode`, `base`, `window`, `max_size`, `parallel`, `max_fold`, `resolver`.
+    /// A top-level key: `mode`, `base`, `window`, `max_size`, `parallel`, `speculate`, `max_fold`, `resolver`.
     Set {
         key: String,
         value: serde_json::Value,
@@ -72,7 +72,14 @@ fn keep(t: &mut dyn toml_edit::TableLike, key: &str, mut new: Item) {
 }
 
 const KEYS: &[&str] = &[
-    "mode", "base", "window", "max_size", "parallel", "max_fold", "resolver",
+    "mode",
+    "base",
+    "window",
+    "max_size",
+    "parallel",
+    "speculate",
+    "max_fold",
+    "resolver",
 ];
 
 fn tiers_mut(d: &mut DocumentMut) -> &mut ArrayOfTables {
@@ -212,6 +219,7 @@ pub fn form(text: &str) -> serde_json::Value {
         "window_s": cfg.window.as_secs(),
         "max_size": cfg.max_size,
         "parallel": cfg.parallel,
+        "speculate": cfg.speculate,
         "max_fold": cfg.max_fold,
         "resolver": cfg.resolver,
         "tiers": cfg.tiers.iter().map(|t| serde_json::json!({"name": t.name, "suites": t.suites, "ci": t.ci, "on_red": t.on_red})).collect::<Vec<_>>(),

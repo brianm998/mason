@@ -1631,6 +1631,9 @@ impl<'a> Ctx<'a> {
                     if c.parallel > 1 {
                         s.push_str(&format!(", {} batches at once", c.parallel));
                     }
+                    if c.speculate > 1 {
+                        s.push_str(&format!(", up to {} stacked", c.speculate));
+                    }
                     s
                 }
                 Err(e) => e,
