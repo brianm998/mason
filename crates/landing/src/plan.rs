@@ -96,6 +96,68 @@ pub fn may_run_alongside(running: &[Footprint], f: &Footprint, parallel: usize) 
     running.len() < parallel && running.iter().all(|r| !r.overlaps(f))
 }
 
+/// How many batches may be in verification at once when later ones are stacked on the merge
+/// result of earlier ones (task 1385), sized like Zuul's dependent pipeline: it starts at 2,
+/// grows by one after a merge, halves after a red and never falls below 1 (no speculation).
+/// `max` (at least 1) caps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeculativeWindow {
+    size: usize,
+    max: usize,
+}
+
+impl SpeculativeWindow {
+    /// The size a window starts at, when its cap allows it.
+    pub const START: usize = 2;
+
+    pub fn new(max: usize) -> Self {
+        let max = max.max(1);
+        SpeculativeWindow {
+            size: Self::START.min(max),
+            max,
+        }
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The cap changed (the configuration was edited): the size stays, within the new cap.
+    pub fn set_max(&mut self, max: usize) {
+        self.max = max.max(1);
+        self.size = self.size.min(self.max);
+    }
+
+    pub fn on_merge(&mut self) {
+        self.size = (self.size + 1).min(self.max);
+    }
+
+    pub fn on_red(&mut self) {
+        self.size = (self.size / 2).max(1);
+    }
+}
+
+/// How many recent batch outcomes [`batch_size`] is fed.
+pub const RECENT_BATCHES: usize = 20;
+
+/// The largest batch to form, following the recent red rate (task 1385, after Mergify's
+/// dynamic batch size): `max_size` shrunk by the share of `recent` batches that went red
+/// (`true`), never below 1. With no history it is `max_size`; a `max_size` of 0 (no cap)
+/// stays 0.
+pub fn batch_size(max_size: usize, recent: &[bool]) -> usize {
+    if max_size == 0 || recent.is_empty() {
+        return max_size;
+    }
+    let green = recent.iter().filter(|red| !**red).count();
+    (max_size.saturating_mul(green) / recent.len()).clamp(1, max_size)
+}
+
+/// May a verification result be used? Only for the exact commit it was built on: `result_base`
+/// is the base the batch ran on, `current_base` the commit it is about to land onto.
+pub fn usable_result(result_base: &str, current_base: &str) -> bool {
+    !result_base.is_empty() && result_base == current_base
+}
+
 /// The tasks a red points at: those whose changes impact a suite that failed.
 /// Empty if the failure cannot be pinned to anyone by impact.
 pub fn blame_by_impact(failed: &BTreeSet<String>, tasks: &[(u64, &Footprint)]) -> Vec<u64> {
@@ -348,6 +410,58 @@ mod tests {
     }
 
     #[test]
+    fn the_window_starts_at_two_grows_by_one_halves_on_a_red_and_keeps_its_bounds() {
+        let mut w = SpeculativeWindow::new(5);
+        assert_eq!(w.size(), 2);
+        w.on_merge();
+        assert_eq!(w.size(), 3);
+        for _ in 0..10 {
+            w.on_merge();
+        }
+        assert_eq!(w.size(), 5, "capped");
+        w.on_red();
+        assert_eq!(w.size(), 2, "halved, rounding down");
+        w.on_red();
+        assert_eq!(w.size(), 1);
+        w.on_red();
+        assert_eq!(w.size(), 1, "floor");
+        w.on_merge();
+        assert_eq!(w.size(), 2);
+        // A cap below the start holds from the beginning, and 0 counts as 1.
+        assert_eq!(SpeculativeWindow::new(1).size(), 1);
+        assert_eq!(SpeculativeWindow::new(0).size(), 1);
+        // A lowered cap pulls the size down; a raised one lets it grow again.
+        let mut w = SpeculativeWindow::new(4);
+        w.set_max(1);
+        assert_eq!(w.size(), 1);
+        w.set_max(3);
+        w.on_merge();
+        assert_eq!(w.size(), 2);
+    }
+
+    #[test]
+    fn the_batch_size_follows_the_recent_red_rate() {
+        assert_eq!(batch_size(10, &[]), 10);
+        assert_eq!(batch_size(10, &[false; 8]), 10);
+        let mut sizes = vec![];
+        for reds in 0..=10 {
+            let recent: Vec<bool> = (0..10).map(|i| i < reds).collect();
+            sizes.push(batch_size(10, &recent));
+        }
+        assert_eq!(sizes, [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1]);
+        assert_eq!(batch_size(1, &[true, true]), 1);
+        assert_eq!(batch_size(0, &[true]), 0, "no cap stays no cap");
+    }
+
+    #[test]
+    fn a_result_counts_only_for_the_base_it_ran_on() {
+        assert!(usable_result("abc123", "abc123"));
+        assert!(!usable_result("abc123", "def456"));
+        assert!(!usable_result("abc123", "abc1234"));
+        assert!(!usable_result("", ""));
+    }
+
+    #[test]
     fn blame_follows_impact() {
         let (a, b, c) = (
             Footprint::new([], ["unit"]),
@@ -517,6 +631,21 @@ mod tests {
             let bad = (bad % n) as u64;
             let ids: Vec<u64> = (0..n as u64).collect();
             prop_assert_eq!(bisect(&ids, &mut |s| s.contains(&bad)), Bisect::Culprit(bad));
+        }
+
+        // Whatever the history, the window stays between 1 and its cap and the batch
+        // size between 1 and the largest size.
+        #[test]
+        fn the_window_and_the_batch_size_stay_in_bounds(
+            reds in proptest::collection::vec(proptest::bool::ANY, 0..40),
+            max in 1usize..16,
+        ) {
+            let mut w = SpeculativeWindow::new(max);
+            for r in &reds {
+                if *r { w.on_red() } else { w.on_merge() }
+                prop_assert!((1..=max).contains(&w.size()));
+            }
+            prop_assert!((1..=max).contains(&batch_size(max, &reds)));
         }
 
         // Footprint overlap is symmetric.
