@@ -725,6 +725,34 @@ class MonitorCoreTest {
     private fun result(id: String, ok: Boolean, error: String = "") =
         ServerMessage(result = CommandResult(id = id, ok = ok, error = error))
 
+    @Test fun theDaemonUpdateAdviceHasWordsAndTheDaemonsWhy() {
+        val words = mapOf("none" to "Not needed", "wait" to "Can wait for quiet", "soon" to "Update soon", "now" to "Update now")
+        for ((advice, badge) in words) {
+            val m = MonitorModel()
+            m.apply(
+                ServerMessage(
+                    view = ViewUpdate(
+                        view = View(
+                            header_ = HeaderView(
+                                update = UpdateInfo(
+                                    daemon_text = "masond is 100 commits behind develop (41f57481 → 61d8a179).",
+                                    daemon_can_update = true,
+                                    advice = advice,
+                                    advice_headline = "headline",
+                                    advice_why = "100 commits changed 29 files.\n  #1528 A cancelled run starts no agent",
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(badge, m.daemonAdviceBadge)
+            assertEquals("100 commits changed 29 files.\n  #1528 A cancelled run starts no agent", m.daemonAdviceWhy)
+            assertEquals(100, m.daemonCommitsBehind)
+        }
+        assertEquals("", MonitorModel.adviceBadge(""))
+    }
+
     @Test fun aMonitorOffersToUpdateOnlyWhenItsOwnSourceMoved() {
         val m = MonitorModel()
         m.onInstall = {}

@@ -198,6 +198,8 @@ struct BannersView: View {
     var onProbe: (([String: CGRect]) -> Void)?
     @State private var heights: [String: CGFloat] = [:]
     @State private var buttonWidth: CGFloat = 0
+    /// The (i) popover of the masond update's advice is open.
+    @State private var adviceOpen = false
     @State private var dragStart: CGFloat?
 
     var body: some View {
@@ -412,9 +414,39 @@ struct BannersView: View {
                 .accessibilityLabel(row.detail.isEmpty ? row.text : row.text + ". " + row.detail)
                 .accessibilityIdentifier(row.uiID + "-text")
                 .probe(row.uiID + "-text")
+            if row.clientID == "daemon-update" { adviceView }
             if let button = row.button { Button(button) { press(row) }.accessibilityIdentifier(row.uiID) }
         }
         .accessibilityIdentifier(row.button == nil ? row.uiID : row.uiID + "-banner")
+    }
+
+    /// How much the pending masond update matters: a badge in words and colour, and a circled "i" that opens the daemon's reason.
+    @ViewBuilder var adviceView: some View {
+        let words = model.daemonAdviceBadge
+        if !words.isEmpty {
+            let colour: Color = switch model.daemonAdvice {
+            case "none": theme.ok
+            case "wait": theme.muted
+            case "soon": theme.slow
+            default: theme.attention
+            }
+            Text(words).font(theme.body(.medium)).foregroundStyle(colour)
+                .padding(.horizontal, 8).padding(.vertical, 2)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(colour))
+                .accessibilityIdentifier("daemon-update-advice")
+            Button { adviceOpen = true } label: { Image(systemName: "info.circle") }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Why this update matters")
+                .accessibilityIdentifier("daemon-update-why")
+                .popover(isPresented: $adviceOpen) {
+                    VStack(alignment: .leading, spacing: theme.spacing) {
+                        Text(model.daemonAdviceHeadline).font(theme.body(.medium))
+                        Text(model.daemonAdviceWhy).font(theme.body(.regular)).textSelection(.enabled)
+                            .accessibilityIdentifier("daemon-update-why-text")
+                    }
+                    .padding(theme.spacingLarge).frame(minWidth: 420, maxWidth: 560)
+                }
+        }
     }
 
     private func press(_ row: NotificationRow) {
