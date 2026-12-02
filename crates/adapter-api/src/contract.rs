@@ -297,7 +297,8 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "acted": {"type": "array", "items": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": HEALTH_ACTIONS},
                     "task": {"type": "integer"},
-                    "reason": {"type": "string"}}, "required": ["action", "task", "reason"]}},
+                    "reason": {"type": "string"},
+                    "from": {"type": "string", "enum": ["develop", "test"], "description": "For restart_round: the step to start again from; default the test step for a task in test, else develop"}}, "required": ["action", "task", "reason"]}},
                 "proposed": {"type": "array", "items": {"type": "object", "properties": {
                     "finding": {"type": "string", "description": "The finding's key; it is the dedupe key"},
                     "title": {"type": "string", "description": "Up to 120 characters"},
