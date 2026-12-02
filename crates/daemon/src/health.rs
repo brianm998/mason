@@ -207,6 +207,13 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             if running && silent > 0 && wait.is_none() {
                 x.silent_hosts.push((t.id.0, silent));
             }
+            // Held for the owner's approval: the same test as views.rs `pending_hold`.
+            let held = d
+                .store
+                .hold(t.id.0)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.approved_by.is_none());
             let runs = d.store.check_runs(t.id.0).unwrap_or_default();
             let attempt = w
                 .step_runs
@@ -252,6 +259,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 silent_ms: silent,
                 waiting: wait.clone().map(|r| (r, since_run)),
                 holders: hf.clone(),
+                held,
                 pool_wait: crate::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.id.0),
                 capacity_wait_ms: health::capacity_wait_ms(
                     &wait_events,
@@ -279,6 +287,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     holders: hf.clone(),
                     pool_wait: false,
                     capacity_wait_ms: 0,
+                    held: false,
                     ci_progress_ms: 0,
                 });
             }
