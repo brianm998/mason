@@ -2651,6 +2651,7 @@ impl TestChecks {
             let mut small = false;
             if let Some(v) = &exit_picked {
                 suite.command = light_exit_command(&suite.command, v);
+                split_kept = keep_exit_split(&mut suite, v);
                 exit_handled = true;
                 narrowed.push(format!(
                     "{name}: {} script(s): those the changes since the green select, your own and \
@@ -2852,6 +2853,7 @@ impl TestChecks {
                     // also picks every script that names a changed path (about 160 for #1234's
                     // one-script change on 2026-11-27, 70 minutes on four runners).
                     suite.command = light_exit_command(&suite.command, &a.exits);
+                    split_kept = keep_exit_split(&mut suite, &a.exits);
                     ran_tests.extend(a.exits.iter().map(|e| format!("exit script {e}")));
                 } else if suite.build.is_some() {
                     build_only = true;
@@ -2866,6 +2868,12 @@ impl TestChecks {
             // A command that is not the suite's own is not what its `shard_command` runs: one
             // runner, unless the narrowing above split it for itself (#873).
             if suite.command != before && !split_kept {
+                if suite.shards > 1 {
+                    narrowed.push(format!(
+                        "{name}: runs whole because its command is narrowed to named tests, \
+                         not the suite's own selection"
+                    ));
+                }
                 suite.shards = 0;
             }
             let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
@@ -3408,6 +3416,23 @@ fn shell_word(s: &str) -> String {
 /// change adds or edits, so scripts/run-changed-exit-scripts.sh runs those and skips its selector.
 fn light_exit_command(command: &str, exits: &[String]) -> String {
     format!("MASON_EXIT_ONLY={} {command}", shell_word(&exits.join(" ")))
+}
+
+/// An exit-scripts command with a `MASON_EXIT_ONLY` prefix is still the suite's own selection:
+/// every shard's runner selects the same scripts and keeps its own share (`MASON_EXIT_SHARD`).
+/// Gives the shard command the same prefix and keeps the suite's shards, so the check goes out
+/// as one job per shard and not as one whole run (#1542). False when the suite has no split.
+fn keep_exit_split(suite: &mut mason_testing::Suite, exits: &[String]) -> bool {
+    if suite.shards <= 1 {
+        return false;
+    }
+    match suite.shard_command.as_deref() {
+        Some(sc) => {
+            suite.shard_command = Some(light_exit_command(sc, exits));
+            true
+        }
+        None => false,
+    }
 }
 
 impl CheckHandler for TestChecks {
@@ -7974,6 +7999,35 @@ mod tests {
             "MASON_EXIT_ONLY='scripts/exit/s1.sh scripts/exit/s2.sh' \
              bash scripts/run-changed-exit-scripts.sh"
         );
+    }
+
+    #[test]
+    fn a_prefixed_exit_command_keeps_its_shards_and_prefixes_the_shard_command() {
+        let mut suite = mason_testing::Suite::new(
+            "exit-scripts",
+            "bash scripts/run-changed-exit-scripts.sh",
+            mason_testing::ParserKind::Regex,
+        );
+        suite.shards = 4;
+        suite.shard_command = Some(
+            "MASON_EXIT_SHARD=$MASON_SHARD/$MASON_SHARDS bash scripts/run-changed-exit-scripts.sh"
+                .into(),
+        );
+        assert!(super::keep_exit_split(
+            &mut suite,
+            &["scripts/exit/s1.sh".into()]
+        ));
+        assert_eq!(suite.shards, 4);
+        assert!(suite
+            .shard_command
+            .as_deref()
+            .unwrap()
+            .starts_with("MASON_EXIT_ONLY="));
+        let mut whole = mason_testing::Suite::new("x", "true", mason_testing::ParserKind::Regex);
+        assert!(!super::keep_exit_split(
+            &mut whole,
+            &["scripts/exit/s1.sh".into()]
+        ));
     }
 
     /// A world with one task's runs: `(name, outcome)` in order, ids from 1.
