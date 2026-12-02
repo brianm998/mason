@@ -1062,6 +1062,8 @@ const STEPS: &[&str] = &[
     // tell the task's own changes from base commits folded in since. Empty: not recorded.
     // Additive.
     "ALTER TABLE task_step_greens ADD COLUMN base TEXT NOT NULL DEFAULT '';",
+    // (#1499) exit scripts that never started ('not run: out of time') were logged as flakes.
+    "DELETE FROM flaky WHERE test LIKE '%(not run:%';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
