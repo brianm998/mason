@@ -988,6 +988,9 @@ pub(crate) fn attempt_noting(
     follow(d, &rec, spec, cwd, base_ref, dir, stop, live)
 }
 
+/// Extra time, beyond the miss budget, a node gets to answer its first poll.
+const NEVER_ANSWERED_SLACK_MS: u64 = 30_000;
+
 /// Tells the "Remote runs" list that a run ended, when it goes out of scope.
 struct Ended {
     scope: PathBuf,
@@ -1065,6 +1068,12 @@ pub fn follow(
     let mut misses = 0u32;
     let give_up = rec.sent_ms + spec.limit.as_millis() as u64 + MARGIN_MS;
     let lost_after = cfg.lost_after_polls.max(1);
+    // A node that has not answered one poll with a 200 within this long is given up on, however
+    // slowly its requests fail (#1492).
+    let never_answered_by = now_ms()
+        .saturating_add(poll.as_millis() as u64 * u64::from(lost_after))
+        .saturating_add(NEVER_ANSWERED_SLACK_MS);
+    let mut answered_once = false;
     let end = loop {
         if let Some(why) = stop() {
             let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
@@ -1075,6 +1084,7 @@ pub fn follow(
         match st {
             Ok(r) if r.status == 200 => {
                 misses = 0;
+                answered_once = true;
                 // The node answered: the run is alive, for the views.
                 crate::remote_runs::polled(&rec_path, None, now_ms());
                 let job = r.json()["job"].clone();
@@ -1127,8 +1137,21 @@ pub fn follow(
                     "node {name} no longer trusts this coordinator"
                 )));
             }
-            Ok(_) | Err(_) => {
+            other => {
+                match &other {
+                    Ok(r) => {
+                        tracing::warn!(run = %id, node = %name, status = r.status, "node poll was not a 200")
+                    }
+                    Err(e) => tracing::warn!(run = %id, node = %name, "node poll failed: {e:?}"),
+                }
                 misses += 1;
+                if !answered_once && (misses >= lost_after || now_ms() > never_answered_by) {
+                    let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
+                    let _ = std::fs::remove_file(&rec_path);
+                    return Err(Fail::Environmental(format!(
+                        "node {name} never answered for run {id}"
+                    )));
+                }
                 if misses >= lost_after {
                     let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
                     let _ = std::fs::remove_file(&rec_path);
