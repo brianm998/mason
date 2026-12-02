@@ -1043,6 +1043,21 @@ const STEPS: &[&str] = &[
          at_ms        INTEGER NOT NULL,
          PRIMARY KEY (task, suite, round)
      );",
+    // (#1494) a proposal the weekly caps refused, kept so the owner sees it and later health
+    // sessions cite it instead of deriving it again; one row per duplicate group, with a count.
+    "CREATE TABLE held_proposals (
+         id        INTEGER PRIMARY KEY AUTOINCREMENT,
+         project   TEXT NOT NULL,
+         source    TEXT NOT NULL,
+         from_task INTEGER,
+         title     TEXT NOT NULL,
+         body      TEXT NOT NULL,
+         evidence  TEXT NOT NULL,
+         reason    TEXT NOT NULL,
+         count     INTEGER NOT NULL,
+         first_at  INTEGER NOT NULL,
+         last_at   INTEGER NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

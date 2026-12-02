@@ -380,6 +380,22 @@ pub struct TrackerItemRow {
     pub labelled: Option<bool>,
 }
 
+/// A proposal a cap refused, kept as one row per duplicate group (#1494).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldProposal {
+    pub id: u64,
+    pub project: String,
+    pub source: String,
+    pub from_task: Option<u64>,
+    pub title: String,
+    pub body: String,
+    pub evidence: String,
+    pub reason: String,
+    pub count: u32,
+    pub first_at: u64,
+    pub last_at: u64,
+}
+
 /// A self-change waiting for (or given) the owner's approval.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldRow {
@@ -4108,6 +4124,73 @@ impl Store {
             c.execute(
                 "UPDATE self_holds SET approved_by = ?2, approved_at = ?3 WHERE task = ?1 AND approved_by IS NULL",
                 params![task as i64, w, now_ms as i64],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
+    // ---- held proposals (#1494) ----
+
+    /// Keep a refused proposal as a new row (`count` 1). Returns its id.
+    pub fn add_held_proposal(&self, h: &HeldProposal) -> Result<u64, StoreError> {
+        let h = h.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO held_proposals(project, source, from_task, title, body, evidence, reason, count, first_at, last_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,?8)",
+                params![h.project, h.source, h.from_task.map(|x| x as i64), h.title, h.body, h.evidence, h.reason, h.last_at as i64],
+            )?;
+            Ok(c.last_insert_rowid() as u64)
+        })
+    }
+
+    /// Count one more sighting of held proposal `id`; returns the new count.
+    pub fn bump_held_proposal(
+        &self,
+        id: u64,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<u32, StoreError> {
+        let r = reason.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE held_proposals SET count = count + 1, last_at = ?2, reason = ?3 WHERE id = ?1",
+                params![id as i64, now_ms as i64, r],
+            )?;
+            c.query_row("SELECT count FROM held_proposals WHERE id = ?1", params![id as i64], |r| r.get::<_, i64>(0))
+                .map(|n| n as u32)
+        })
+    }
+
+    /// Held proposals, most often seen first.
+    pub fn held_proposals(&self) -> Result<Vec<HeldProposal>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare("SELECT id, project, source, from_task, title, body, evidence, reason, count, first_at, last_at FROM held_proposals ORDER BY count DESC, id")?;
+            let rows = st.query_map([], |r| {
+                Ok(HeldProposal {
+                    id: r.get::<_, i64>(0)? as u64,
+                    project: r.get(1)?,
+                    source: r.get(2)?,
+                    from_task: r.get::<_, Option<i64>>(3)?.map(|x| x as u64),
+                    title: r.get(4)?,
+                    body: r.get(5)?,
+                    evidence: r.get(6)?,
+                    reason: r.get(7)?,
+                    count: r.get::<_, i64>(8)? as u32,
+                    first_at: r.get::<_, i64>(9)? as u64,
+                    last_at: r.get::<_, i64>(10)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Drop held proposal `id`; true if it existed.
+    pub fn drop_held_proposal(&self, id: u64) -> Result<bool, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM held_proposals WHERE id = ?1",
+                params![id as i64],
             )
             .map(|n| n > 0)
         })

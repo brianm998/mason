@@ -735,6 +735,7 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
              another action with the same effect.\n",
         );
     }
+    s.push_str(&crate::proposals::held_prompt(d));
     s.push_str("\n# New since the last session\n");
     for f in fresh {
         s.push_str(&format!("- `{}`\n", f.key));
