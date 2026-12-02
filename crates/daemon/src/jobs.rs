@@ -4509,9 +4509,68 @@ impl CheckSlots {
         .map(Some)
     }
 
+    /// The agent waits on a check again (a second call that attaches to the run still going):
+    /// its slot goes back, as at the start of a check. Nothing if it holds none.
+    fn give_agent_slot_back(&self) {
+        if self.no_agent {
+            return;
+        }
+        let held = self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if held.is_some() {
+            if !self.beside {
+                self.d.set_parked(self.task, true);
+            }
+            drop(held);
+            self.d.admit();
+        }
+    }
+
+    /// The agent's slot for a short turn that renews its prompt cache (#1525): queued for like
+    /// any session, but for no longer than `budget`, since a turn that starts after the cache
+    /// has lapsed renews nothing. False: not in time, and the agent holds none.
+    fn retake_within(&self, budget: Duration) -> bool {
+        if self.no_agent
+            || self
+                .lease
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            return true;
+        }
+        if !self.beside {
+            self.d.set_parked(self.task, false);
+        }
+        self.d.admit();
+        let began = std::time::Instant::now();
+        let out_of_time = move || began.elapsed() >= budget;
+        let needs = crate::sched::needs_of(&self.agent_uses, Some(&self.account));
+        match self.acquire(needs, &self.step, false, None, Some(&out_of_time), false) {
+            Ok(l) => {
+                *self.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
+                true
+            }
+            Err(_) => {
+                if !self.beside {
+                    self.d.set_parked(self.task, true);
+                }
+                false
+            }
+        }
+    }
+
     /// Queue for the agent's slot again, before the agent is told the result.
     fn take_agent_slot_back(&self) {
         if self.no_agent {
+            return;
+        }
+        // Already holds one (an interim turn took it while the check went on).
+        if self
+            .lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return;
         }
         if !self.beside {
@@ -4525,6 +4584,19 @@ impl CheckSlots {
         if let Ok(l) = self.acquire(needs, &self.step, false, None, None, false) {
             *self.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
         }
+    }
+}
+
+/// The agent's slot of a develop run's checks, as the long-wait wrapper takes and gives it.
+struct SlotHandle(Arc<TestChecks>);
+
+impl crate::longwait::AgentSlot for SlotHandle {
+    fn give_back(&self) {
+        self.0.slots.give_agent_slot_back();
+    }
+
+    fn retake_within(&self, budget: Duration) -> bool {
+        self.0.slots.retake_within(budget)
     }
 }
 
@@ -5634,7 +5706,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     let mut checks = test_checks(c, &dir, deadline_extra.clone());
     checks.base_fold = (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref()));
-    let checks = Box::new(checks);
+    // A long wait renews the agent's prompt cache or continues in a fresh session (#1525).
+    let checks: Box<dyn CheckHandler> = if c.alt {
+        Box::new(checks)
+    } else {
+        let checks = Arc::new(checks);
+        Box::new(crate::longwait::LongWait::new(
+            checks.clone(),
+            Arc::new(SlotHandle(checks)),
+            crate::longwait::facts(c.run.0),
+            crate::longwait::Policy::default(),
+            Arc::new(crate::longwait::RealTime::default()),
+        ))
+    };
     let validator = (kind == StepKind::Develop && !review_task).then(|| {
         let (d, task, project) = (c.d.clone(), c.task, c.project.id.clone());
         change_validator(
@@ -6008,7 +6092,11 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             }
             crate::edits::record(&task_dir, run.0, ev);
             if !alt {
-                d.progress_agent_event(run, ev)
+                d.progress_agent_event(run, ev);
+                // What a resume after a long wait wrote and read (#1525).
+                if let Some(rec) = crate::longwait::facts(run.0).observe(ev) {
+                    crate::longwait::record_resume(&task_dir, run.0, &rec);
+                }
             }
         }));
     }
@@ -6377,6 +6465,8 @@ fn settle_all(
     // not counted toward the restart budget again (s399).
     let mut forgiven = 0usize;
     let mut lost_at = now_ms();
+    // The prompt of a fresh session that continues after a long check.
+    let mut brief: Option<String> = None;
     // What a lost session's commands were waiting on, for the note that continues it.
     let mut queued_note: Option<String> = None;
     loop {
@@ -6388,6 +6478,27 @@ fn settle_all(
             return None;
         }
         let fresh = match &report.end {
+            // The agent's turn was ended for a long check (#1525): when it is done, a new
+            // session carries on with a brief, not the whole transcript read again.
+            StepEnd::Suspended { check_id } if check_id == "fresh" => {
+                let facts = crate::longwait::facts(c.run.0);
+                let Some(done) = facts.await_fresh(&|| still_open(c)) else {
+                    c.release_lease();
+                    return None;
+                };
+                let changed = git::run(
+                    &c.wt,
+                    &[
+                        "log",
+                        "--oneline",
+                        &format!("{}..HEAD", c.project.base_ref()),
+                    ],
+                )
+                .unwrap_or_default()
+                    + &git::run(&c.wt, &["status", "--short"]).unwrap_or_default();
+                brief = Some(crate::longwait::brief(&spec.prompt, &changed, &done));
+                true
+            }
             StepEnd::Failed(FailReason::HostLost { detail }) => {
                 let lost = mason_adapters::hosted::lost_invocations(&root, &base);
                 let newest = lost.last().cloned().unwrap_or_else(|| base.clone());
@@ -6520,7 +6631,11 @@ fn settle_all(
             record_usage(c, spec, &report);
             rec.write(c, "launch", spec);
             contract.clear_pending();
-            report = runner.run(spec.clone(), contract);
+            let mut next = spec.clone();
+            if let Some(b) = brief.take() {
+                next.prompt = b;
+            }
+            report = runner.run(next, contract);
             resumed = false;
         } else {
             rec.write(c, "resume", spec);

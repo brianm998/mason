@@ -145,6 +145,8 @@ jobs:
           name: ${{ inputs.sharded == 'true' && format('mason-run-{0}', matrix.shard) || 'mason-run' }}
           path: ${{ runner.temp }}/mason-out
           if-no-files-found: error
+          # upload-artifact v4.4+ skips dot-directories (.build/) unless told not to.
+          include-hidden-files: true
 
       # The job is red when the command was, so the run reads the same in the Actions UI.
       - name: exit

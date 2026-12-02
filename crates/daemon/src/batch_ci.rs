@@ -19,6 +19,13 @@ pub struct CiNow {
     /// queued, running, green or red.
     pub state: String,
     pub workflows: Vec<CiWorkflowJobs>,
+    /// Time of the polls in which a job completed (not sent over the protocol). Records and
+    /// reports only; health's stuck:long reads it for a landing, nothing here decides.
+    pub progress_ms: u64,
+    /// Completed (passed + failed) jobs as of the last poll.
+    pub last_done: u32,
+    /// When the last poll (or the start) was.
+    pub last_poll_ms: u64,
 }
 
 #[derive(Default)]
@@ -40,13 +47,28 @@ impl CiBook {
                 started_ms: now_ms,
                 state: "queued".into(),
                 workflows: vec![],
+                progress_ms: 0,
+                last_done: 0,
+                last_poll_ms: now_ms,
             },
         );
     }
 
     /// The latest counts from a poll.
     pub fn update(&self, batch: u64, p: &CiProgress) {
+        self.update_at(batch, p, crate::daemon::now_ms());
+    }
+
+    /// [`update`](Self::update) at an explicit time: when the completed-job count rose, the
+    /// interval since the previous poll counts as progress.
+    pub fn update_at(&self, batch: u64, p: &CiProgress, now_ms: u64) {
         if let Some(c) = self.lock().get_mut(&batch) {
+            let done: u32 = p.workflows.iter().map(|w| w.passed + w.failed).sum();
+            if done > c.last_done {
+                c.progress_ms += now_ms.saturating_sub(c.last_poll_ms);
+            }
+            c.last_done = done;
+            c.last_poll_ms = now_ms;
             c.state = running_state(&p.workflows).into();
             c.workflows = p.workflows.clone();
         }
@@ -145,6 +167,26 @@ mod tests {
             running_names: vec![],
             url: url.into(),
         }
+    }
+
+    #[test]
+    fn only_polls_that_saw_a_completion_count_as_progress() {
+        let b = CiBook::default();
+        let p = |r, d| CiProgress {
+            workflows: vec![w(0, r, d, 0, "")],
+        };
+        b.start(7, "r", 1000);
+        b.update_at(7, &p(2, 0), 2000);
+        assert_eq!(b.get(7).unwrap().progress_ms, 0);
+        b.update_at(7, &p(1, 1), 3000);
+        assert_eq!(b.get(7).unwrap().progress_ms, 1000);
+        b.update_at(7, &p(1, 1), 4000);
+        assert_eq!(b.get(7).unwrap().progress_ms, 1000);
+        b.update_at(7, &p(0, 2), 6000);
+        assert_eq!(b.get(7).unwrap().progress_ms, 3000);
+        b.start(7, "r2", 9000);
+        let c = b.get(7).unwrap();
+        assert_eq!((c.progress_ms, c.last_done), (0, 0));
     }
 
     #[test]
