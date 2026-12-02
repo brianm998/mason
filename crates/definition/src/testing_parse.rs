@@ -43,6 +43,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "narrow_never",
     "narrow_packages",
     "narrow_smoke",
+    "narrow_map",
     "whole_later",
     "resume_after_loss",
     "remote",
@@ -156,7 +157,7 @@ fn plugin_name(v: &str) -> Option<&str> {
 /// `{}` or a `split` that is no regex is refused.
 fn narrow(
     base: &str,
-    [command, tests, root, split, each]: [Option<String>; 5],
+    [command, tests, root, split, each, map]: [Option<String>; 6],
     never: Vec<String>,
     smoke: Vec<String>,
     out: &mut Vec<Problem>,
@@ -166,6 +167,7 @@ fn narrow(
         || root.is_some()
         || split.is_some()
         || each.is_some()
+        || map.is_some()
         || !never.is_empty();
     if !any && !smoke.is_empty() {
         out.push(Problem::new(
@@ -210,6 +212,7 @@ fn narrow(
         each,
         never,
         smoke,
+        map,
     })
 }
 
@@ -225,7 +228,7 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
         let mut s = Suite::new(name, "", ParserKind::Junit);
         let (mut have_cmd, mut have_parser) = (false, false);
         // The `narrow_*` keys (s386), put together once the table is read.
-        let mut nw: [Option<String>; 5] = Default::default();
+        let mut nw: [Option<String>; 6] = Default::default();
         let mut never: Vec<String> = vec![];
         let mut smoke: Vec<String> = vec![];
         for (k, v) in tbl.iter() {
@@ -323,6 +326,7 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                 "narrow_split" => nw[3] = string(v, &path, out),
                 "narrow_each" => nw[4] = string(v, &path, out),
                 "narrow_never" => never = strings(v, &path, out),
+                "narrow_map" => nw[5] = string(v, &path, out),
                 "narrow_smoke" => smoke = strings(v, &path, out),
                 "whole_later" => {
                     if let Some(w) = string(v, &path, out) {
