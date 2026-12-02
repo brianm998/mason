@@ -4011,8 +4011,7 @@ fn main() {
                                 if let Some(e) = row["args"]["end"].as_str() {
                                     println!(
                                         "    ended: {e} ({} refused, called {})",
-                                        row["args"]["rejections"],
-                                        row["args"]["tool_calls"]
+                                        row["args"]["rejections"], row["args"]["tool_calls"]
                                     );
                                 }
                             }
