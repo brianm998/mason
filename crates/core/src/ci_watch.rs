@@ -112,12 +112,159 @@ fn names_job(text: &str, workflow: &str, job: &str) -> bool {
     }
 }
 
+/// Prefix of a compiler-error signature: `error: <repo-relative path>: <message>`.
+pub const ERROR_SIG: &str = "error: ";
+
+/// Whether a signature is a compiler error, rather than a script or test name a command can run.
+pub fn is_error_sig(sig: &str) -> bool {
+    sig.starts_with(ERROR_SIG)
+}
+
+/// A path as the repository knows it: the checkout prefix of a GitHub runner
+/// (`/Users/runner/work/<repo>/<repo>/`, `/home/runner/work/...`, `D:\a\<repo>\<repo>\`) and
+/// a leading `./` or `file://` removed, backslashes turned into slashes. Another absolute path
+/// is kept whole (its prefix cannot be known).
+pub fn repo_relative(path: &str) -> String {
+    let p = path.trim().trim_start_matches("file://").replace('\\', "/");
+    let comps: Vec<&str> = p.split('/').collect();
+    for (i, c) in comps.iter().enumerate() {
+        let marker = *c == "work" || (*c == "a" && i > 0 && comps[i - 1].ends_with(':'));
+        if marker && comps.len() > i + 3 {
+            return comps[i + 3..].join("/");
+        }
+    }
+    p.trim_start_matches("./").to_string()
+}
+
+fn squash(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn error_sig(path: &str, msg: &str) -> Option<String> {
+    let msg = squash(msg);
+    if msg.is_empty() {
+        return None;
+    }
+    let path = repo_relative(path);
+    Some(if path.is_empty() {
+        format!("{ERROR_SIG}{msg}")
+    } else {
+        format!("{ERROR_SIG}{path}: {msg}")
+    })
+}
+
+/// `src/a.swift:12:5` or `src/a.swift:12` to `src/a.swift`.
+fn strip_location(head: &str) -> Option<&str> {
+    let mut h = head;
+    for _ in 0..2 {
+        match h.rsplit_once(':') {
+            Some((a, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => h = a,
+            _ => break,
+        }
+    }
+    (h.len() < head.len() && !h.is_empty()).then_some(h)
+}
+
+/// A compiler error on one line: Swift/Clang/GCC `path:line:col: error: message`, MSVC and C#
+/// `path(line,col): error C1234: message`, Kotlin `e: path:line:col message` and
+/// `e: path: (line, col): message`.
+fn compiler_error_line(l: &str) -> Option<String> {
+    let l = l.trim();
+    if let Some(rest) = l.strip_prefix("e: ") {
+        if let Some((path, tail)) = rest.split_once(": (") {
+            let (_, msg) = tail.split_once("): ")?;
+            return error_sig(path, msg);
+        }
+        let (loc, msg) = rest.split_once(' ')?;
+        let path = strip_location(loc)?;
+        return error_sig(path, msg);
+    }
+    if let Some(i) = l.find("): error ") {
+        let head = &l[..i];
+        let (path, nums) = head.rsplit_once('(')?;
+        if nums.is_empty()
+            || !nums
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b',' || b == b' ')
+        {
+            return None;
+        }
+        let rest = &l[i + "): error ".len()..];
+        let (code, msg) = rest.split_once(": ")?;
+        let letters = code.bytes().take_while(u8::is_ascii_uppercase).count();
+        if letters == 0
+            || letters == code.len()
+            || !code[letters..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        // MSVC ends the line with ` [project.vcxproj]`.
+        let msg = match msg.rfind(" [") {
+            Some(j) if msg.ends_with(']') => &msg[..j],
+            _ => msg,
+        };
+        return error_sig(path, &format!("{code} {msg}"));
+    }
+    let i = l.find(": error: ")?;
+    let path = strip_location(&l[..i])?;
+    if path.contains(char::is_whitespace) && !path.contains('/') {
+        return None;
+    }
+    error_sig(path, &l[i + ": error: ".len()..])
+}
+
+/// The location line that follows a rustc error: `--> path:line:col`.
+fn rustc_location(l: &str) -> Option<&str> {
+    let rest = l.trim().strip_prefix("--> ")?;
+    strip_location(rest.trim())
+}
+
+/// A rustc error head: `error[E0425]: message` or `error: message`, with the code.
+fn rustc_head(l: &str) -> Option<(Option<&str>, &str)> {
+    let rest = l.strip_prefix("error")?;
+    if let Some(r) = rest.strip_prefix('[') {
+        let (code, msg) = r.split_once("]: ")?;
+        return Some((Some(code), msg));
+    }
+    rest.strip_prefix(": ").map(|m| (None, m))
+}
+
+/// A failed test of a runner that is not cargo's: Gradle/JUnit `Class > test() FAILED` as
+/// `Class > test()`; XCTest `Test Case '-[Suite test]' failed` as `Suite.test`.
+fn other_test_failure(l: &str) -> Option<String> {
+    let t = l.trim();
+    if let Some(head) = t.strip_suffix(" FAILED") {
+        if head.contains(" > ")
+            && !head.starts_with('>')
+            && !head.contains("Task :")
+            && !head.contains(": ")
+        {
+            return Some(squash(head));
+        }
+    }
+    let rest = t.strip_prefix("Test Case '")?;
+    let (name, after) = rest.split_once('\'')?;
+    if !after.trim_start().starts_with("failed") {
+        return None;
+    }
+    let name = match name.strip_prefix("-[").and_then(|n| n.strip_suffix(']')) {
+        Some(n) => n.replace(' ', "."),
+        None => name.to_string(),
+    };
+    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
+}
+
 /// What failed in a job's log: the `FAILED: scripts/exit/sNN.sh` lines of the exit-script
 /// runner, the `test x ... FAILED` names and the `error: test failed, to rerun pass '...'`
-/// lines of cargo. Sorted and without repeats; empty for any other log.
+/// lines of cargo, compiler errors (Swift/Clang/GCC, rustc, Kotlin, MSVC and C#) as
+/// `error: <repo-relative path>: <message>` without checkout prefix, line, column or
+/// timestamp, so the same error matches across systems, runners and nearby commits, and failed
+/// tests of Gradle/JUnit and XCTest. Sorted and without repeats; empty for any other log (a
+/// toolchain not listed here gives no signature and its excerpt is kept as it is).
 pub fn signatures(log: &str) -> Vec<String> {
     let mut v: BTreeSet<String> = BTreeSet::new();
-    for l in log.lines() {
+    let lines: Vec<String> = log.lines().map(clean_line).collect();
+    for (n, l) in lines.iter().enumerate() {
         if let Some(i) = l.find("FAILED: scripts/exit/") {
             let rest = &l[i + "FAILED: ".len()..];
             if let Some(w) = rest.split_whitespace().next() {
@@ -139,6 +286,27 @@ pub fn signatures(log: &str) -> Vec<String> {
                     v.insert(a.to_string());
                 }
             }
+        } else if let Some(s) = other_test_failure(l) {
+            v.insert(s);
+        } else if let Some((code, msg)) = rustc_head(l) {
+            let at = lines[n + 1..]
+                .iter()
+                .take(3)
+                .find_map(|x| rustc_location(x));
+            let text = match code {
+                Some(c) => format!("[{c}] {msg}"),
+                None => msg.to_string(),
+            };
+            match at {
+                Some(path) => v.extend(error_sig(path, &text)),
+                None if code.is_some() => v.extend(error_sig("", &text)),
+                None => {}
+            }
+        } else if let Some(s) = compiler_error_line(l) {
+            v.insert(s);
+        }
+        if v.len() >= 50 {
+            break;
         }
     }
     v.into_iter().collect()
@@ -265,6 +433,8 @@ pub struct State {
     /// Only workflows that were seeded.
     pub workflows: BTreeMap<String, WorkflowState>,
     pub filed: Vec<Filed>,
+    /// Jobs attached to open tasks in the latest pass; the daemon drains it, it is not saved.
+    pub attached: Vec<Attached>,
 }
 
 /// What a filing is for.
@@ -295,6 +465,30 @@ pub struct File {
     pub also: Vec<String>,
     /// Tasks that landed within the lookback naming one of the failures.
     pub repeats: Vec<Repeat>,
+    /// Jobs of other workflows filed under this one (the same failure on another system).
+    pub others: Vec<Other>,
+    /// Tickets, or jobs filed in this pass, that already name some of this job's failures
+    /// (it was filed for the rest only).
+    pub see: Vec<String>,
+}
+
+/// A job of another workflow that shares the failure of a filing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Other {
+    pub workflow: String,
+    pub job: String,
+    pub at: RunRef,
+}
+
+/// A red job attached to a task that was already open: the daemon says so on the task, and
+/// raises it to urgent for a gate job. Taken by the daemon after each pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attached {
+    pub ticket: u64,
+    pub workflow: String,
+    pub job: String,
+    pub urgent: bool,
+    pub at: RunRef,
 }
 
 /// A landed task that named a failure which is red again.
@@ -546,13 +740,44 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
             js.covered = js.covered.max(f.at.run);
             return;
         }
-        if let Some(t) = f.signatures.iter().find_map(|s| ctx.named_sigs.get(s)) {
-            // An open task or issue names one of the scripts or tests that failed.
-            if t.is_some() {
-                js.ticket = *t;
+        // Open tasks or issues that name the failures of the job. When one ticket names all of
+        // them the job is attached to it; when only some are named, the job is filed for the
+        // rest and names the first ticket.
+        let named: Vec<(&String, &Option<u64>)> = f
+            .signatures
+            .iter()
+            .filter_map(|s| ctx.named_sigs.get(s).map(|t| (s, t)))
+            .collect();
+        if !named.is_empty() {
+            let first = named
+                .iter()
+                .find_map(|(_, t)| **t)
+                .or(named.first().and_then(|(_, t)| **t));
+            if named.len() == f.signatures.len() {
+                if let Some(t) = first {
+                    js.ticket = Some(t);
+                    state.attached.push(Attached {
+                        ticket: t,
+                        workflow: f.workflow.clone(),
+                        job: f.job.clone(),
+                        urgent: f.urgent,
+                        at: f.at.clone(),
+                    });
+                }
+                js.covered = js.covered.max(f.at.run);
+                return;
             }
-            js.covered = js.covered.max(f.at.run);
-            return;
+            let rest: Vec<String> = f
+                .signatures
+                .iter()
+                .filter(|s| !ctx.named_sigs.contains_key(*s))
+                .cloned()
+                .collect();
+            f.signatures = rest;
+            f.see.push(match first {
+                Some(t) => format!("#{t}"),
+                None => "an open issue".to_string(),
+            });
         }
         // An over task covered this run (its body cites it and names the job or its shard
         // group), or, for a long red whose history is unknown, its title names the job:
@@ -569,20 +794,55 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
             return;
         }
         if !f.signatures.is_empty() && !decided.contains(&group) {
-            // The same failure on another system (another group of the same workflow, filed
-            // in this pass): one ticket naming both.
-            if let Some(g) = out.iter_mut().find(|g| {
-                g.why != Why::Timeout
-                    && g.workflow == f.workflow
-                    && g.group() != group
-                    && g.signatures.iter().any(|s| f.signatures.contains(s))
-            }) {
+            // The same failure on another system or in another workflow (filed in this pass):
+            // one ticket naming both, when it names every failure of this job; when it names
+            // only some, this job is filed for the rest and says so.
+            let overlap: Vec<usize> = out
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| {
+                    g.why != Why::Timeout
+                        && g.group() != group
+                        && g.signatures.iter().any(|s| f.signatures.contains(s))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let whole = overlap
+                .iter()
+                .copied()
+                .find(|&i| f.signatures.iter().all(|s| out[i].signatures.contains(s)));
+            if let Some(i) = whole {
                 decided.insert(group.clone());
-                g.also.push(f.job.clone());
-                g.signatures.extend(f.signatures.iter().cloned());
-                g.signatures.sort();
-                g.signatures.dedup();
+                let g = &mut out[i];
+                if g.workflow == f.workflow {
+                    g.also.push(f.job.clone());
+                } else {
+                    g.others.push(Other {
+                        workflow: f.workflow.clone(),
+                        job: f.job.clone(),
+                        at: f.at.clone(),
+                    });
+                }
+                g.urgent |= f.urgent;
                 return;
+            }
+            if !overlap.is_empty() {
+                let known: BTreeSet<&String> = overlap
+                    .iter()
+                    .flat_map(|&i| out[i].signatures.iter())
+                    .collect();
+                let rest: Vec<String> = f
+                    .signatures
+                    .iter()
+                    .filter(|s| !known.contains(s))
+                    .cloned()
+                    .collect();
+                for &i in &overlap {
+                    f.see.push(format!("the ticket for {}", out[i].key()));
+                }
+                if !rest.is_empty() {
+                    f.signatures = rest;
+                }
             }
         }
         if !decided.insert(group.clone()) {
@@ -732,6 +992,8 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                                     signatures: vec![],
                                     also: vec![],
                                     repeats: vec![],
+                                    others: vec![],
+                                    see: vec![],
                                 },
                             );
                         }
@@ -764,6 +1026,8 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                                         signatures: vec![],
                                         also: vec![],
                                         repeats: vec![],
+                                        others: vec![],
+                                        see: vec![],
                                     },
                                 );
                                 continue;
@@ -794,6 +1058,8 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                                     signatures: vec![],
                                     also: vec![],
                                     repeats: vec![],
+                                    others: vec![],
+                                    see: vec![],
                                 },
                             );
                         }
@@ -862,6 +1128,8 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                 signatures: vec![],
                 also: vec![],
                 repeats: vec![],
+                others: vec![],
+                see: vec![],
             },
         );
     }
@@ -1116,6 +1384,19 @@ pub fn filed(state: &mut State, f: &File, task: Option<u64>, now_ms: u64, url: &
                     });
                     js.landed_ms = None;
                 }
+            }
+        }
+    }
+    if f.why != Why::Timeout {
+        for o in &f.others {
+            let js = state
+                .workflows
+                .get_mut(&o.workflow)
+                .and_then(|w| w.jobs.get_mut(&o.job));
+            if let Some(js) = js {
+                js.ticket = task;
+                js.covered = js.covered.max(o.at.run.max(js.last_red.run));
+                js.landed_ms = None;
             }
         }
     }
@@ -2136,5 +2417,249 @@ mod tests {
         assert_eq!(f.len(), 2);
         assert_eq!(f.iter().filter(|x| x.auto).count(), 1);
         assert_eq!(f.iter().filter(|x| x.proposed).count(), 1);
+    }
+
+    // ---- one ticket per cause (task 1527) -----------------------------------------------
+
+    const SWIFT_ERR: &str = "error: StarCore/Sources/StarCore/HorizonSubmissionUploader.swift: 'UUID' is ambiguous for type lookup in this context";
+
+    fn swift_log(prefix: &str, line: u32) -> String {
+        format!(
+            "2026-11-30T07:01:02.1234567Z {prefix}StarCore/Sources/StarCore/HorizonSubmissionUploader.swift:{line}:17: error: 'UUID' is ambiguous for type lookup in this context\n\
+             2026-11-30T07:01:02.1234567Z warning: unrelated\n"
+        )
+    }
+
+    #[test]
+    fn one_swift_error_has_one_signature_whatever_the_checkout() {
+        let a = signatures(&swift_log("/Users/runner/work/star/star/", 12));
+        let b = signatures(&swift_log("/home/runner/work/star/star/", 14));
+        let c = signatures(&swift_log("D:\\a\\star\\star\\", 99));
+        assert_eq!(a, vec![SWIFT_ERR.to_string()]);
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+    }
+
+    #[test]
+    fn other_toolchains_are_read() {
+        let rustc = "error[E0425]: cannot find value `x` in this scope\n  --> crates/a/src/lib.rs:10:5\n   |\n";
+        assert_eq!(
+            signatures(rustc),
+            vec![
+                "error: crates/a/src/lib.rs: [E0425] cannot find value `x` in this scope"
+                    .to_string()
+            ]
+        );
+        let kotlin =
+            "e: file:///home/runner/work/app/app/src/Main.kt:12:5 Unresolved reference: foo\n";
+        assert_eq!(
+            signatures(kotlin),
+            vec!["error: src/Main.kt: Unresolved reference: foo".to_string()]
+        );
+        let kotlin2 =
+            "e: /home/runner/work/app/app/src/Main.kt: (12, 5): Unresolved reference: foo\n";
+        assert_eq!(signatures(kotlin2), signatures(kotlin));
+        let msvc = "D:\\a\\p\\p\\src\\x.cpp(12,3): error C2065: 'y': undeclared identifier [D:\\a\\p\\p\\x.vcxproj]\n";
+        assert_eq!(
+            signatures(msvc),
+            vec!["error: src/x.cpp: C2065 'y': undeclared identifier".to_string()]
+        );
+        // Not a compile error: cargo's own summary lines.
+        assert!(
+            signatures("error: could not compile `a` (lib) due to 1 previous error\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn failed_tests_of_gradle_and_xctest_are_read() {
+        let mac = "GeneratedFeatureTests > uiVideoImportCancelFeature() FAILED\n    java.lang.AssertionError\n> Task :desktop:test FAILED\n";
+        let ubuntu =
+            "2026-11-30T07:01:02.1Z GeneratedFeatureTests > uiVideoImportCancelFeature() FAILED\n";
+        let want = vec!["GeneratedFeatureTests > uiVideoImportCancelFeature()".to_string()];
+        assert_eq!(signatures(mac), want);
+        assert_eq!(signatures(ubuntu), want);
+        assert_eq!(
+            signatures("Test Case '-[StarTests.UploaderTests testRetry]' failed (0.4 seconds).\n"),
+            vec!["StarTests.UploaderTests.testRetry".to_string()]
+        );
+    }
+
+    fn cause_rules() -> Rules {
+        Rules {
+            exclude: vec![],
+            agreement: 1,
+            max_open_auto: 20,
+            ..rules()
+        }
+    }
+
+    fn red_with(id: u64, wf: &str, jobs: &[(&str, &[&str])]) -> RunRec {
+        let named: Vec<(&str, &str)> = jobs.iter().map(|(n, _)| (*n, "failure")).collect();
+        let mut r = run(id, wf, "failure", &named);
+        for (j, (_, sigs)) in r.jobs.iter_mut().zip(jobs) {
+            j.signatures = sigs.iter().map(|s| s.to_string()).collect();
+        }
+        r
+    }
+
+    fn green(id: u64, wf: &str, jobs: &[&str]) -> RunRec {
+        let named: Vec<(&str, &str)> = jobs.iter().map(|n| (*n, "success")).collect();
+        run(id, wf, "success", &named)
+    }
+
+    fn cause_go(
+        s: &mut State,
+        runs: &[RunRec],
+        now: u64,
+        sigs: &BTreeMap<String, Option<u64>>,
+        landed: &BTreeMap<u64, u64>,
+    ) -> Vec<File> {
+        let r = cause_rules();
+        step(
+            s,
+            runs,
+            &Ctx {
+                rules: &r,
+                now_ms: now,
+                named: &none(),
+                open_auto: 0,
+                open_approved: 0,
+                recent: &[],
+                landed,
+                named_sigs: sigs,
+            },
+        )
+    }
+
+    fn base() -> State {
+        let mut s = State::default();
+        let r1 = green(1, "CLI Build", &["build", "build-linux"]);
+        let r2 = green(2, "Gherkin", &["desktop"]);
+        cause_go(&mut s, &[r1, r2], 5000, &none(), &BTreeMap::new());
+        s
+    }
+
+    #[test]
+    fn jobs_of_two_workflows_with_one_error_file_one_task_naming_all() {
+        let mut s = base();
+        let runs = [
+            red_with(
+                3,
+                "CLI Build",
+                &[("build", &[SWIFT_ERR]), ("build-linux", &[SWIFT_ERR])],
+            ),
+            red_with(4, "Gherkin", &[("desktop", &[SWIFT_ERR])]),
+        ];
+        let f = cause_go(&mut s, &runs, 6000, &none(), &BTreeMap::new());
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].also.len() + f[0].others.len(), 2);
+        assert_eq!(f[0].others[0].workflow, "Gherkin");
+        filed(&mut s, &f[0], Some(7), 6000, "u");
+        let j = &s.workflows["Gherkin"].jobs["desktop"];
+        assert_eq!(j.ticket, Some(7));
+        assert!(held(j));
+        assert_eq!(held_back(&s, &cause_rules()).len(), 3);
+    }
+
+    #[test]
+    fn a_job_in_a_later_pass_attaches_to_the_open_task() {
+        let mut s = base();
+        let f = cause_go(
+            &mut s,
+            &[red_with(3, "CLI Build", &[("build", &[SWIFT_ERR])])],
+            6000,
+            &none(),
+            &BTreeMap::new(),
+        );
+        filed(&mut s, &f[0], Some(7), 6000, "u");
+        let sigs: BTreeMap<String, Option<u64>> = [(SWIFT_ERR.to_string(), Some(7))].into();
+        let f = cause_go(
+            &mut s,
+            &[red_with(4, "Gherkin", &[("desktop", &[SWIFT_ERR])])],
+            7000,
+            &sigs,
+            &BTreeMap::new(),
+        );
+        assert!(f.is_empty());
+        assert_eq!(s.workflows["Gherkin"].jobs["desktop"].ticket, Some(7));
+        assert_eq!(s.attached.len(), 1);
+        assert_eq!(s.attached[0].ticket, 7);
+        assert!(!s.attached[0].urgent);
+        assert!(held(&s.workflows["Gherkin"].jobs["desktop"]));
+    }
+
+    #[test]
+    fn a_job_with_a_second_error_files_for_the_second() {
+        let mut s = base();
+        let other = "error: StarCore/Sources/StarCore/Other.swift: cannot find 'x' in scope";
+        let sigs: BTreeMap<String, Option<u64>> = [(SWIFT_ERR.to_string(), Some(7))].into();
+        let f = cause_go(
+            &mut s,
+            &[red_with(3, "CLI Build", &[("build", &[SWIFT_ERR, other])])],
+            6000,
+            &sigs,
+            &BTreeMap::new(),
+        );
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].signatures, vec![other.to_string()]);
+        assert_eq!(f[0].see, vec!["#7".to_string()]);
+        assert!(s.attached.is_empty());
+    }
+
+    #[test]
+    fn different_messages_in_one_file_stay_apart() {
+        let mut s = base();
+        let a = "error: A.swift: 'UUID' is ambiguous";
+        let b = "error: A.swift: cannot find 'x' in scope";
+        let runs = [
+            red_with(3, "CLI Build", &[("build", &[a])]),
+            red_with(4, "Gherkin", &[("desktop", &[b])]),
+        ];
+        let f = cause_go(&mut s, &runs, 6000, &none(), &BTreeMap::new());
+        assert_eq!(f.len(), 2);
+        assert!(f.iter().all(|x| x.others.is_empty() && x.also.is_empty()));
+    }
+
+    #[test]
+    fn a_gate_job_attaching_is_urgent_and_freezes() {
+        let mut s = State::default();
+        let r1 = green(1, "CLI Build", &["build"]);
+        let r2 = green(2, "CI", &["pr-gate"]);
+        cause_go(&mut s, &[r1, r2], 5000, &none(), &BTreeMap::new());
+        let sigs: BTreeMap<String, Option<u64>> = [(SWIFT_ERR.to_string(), Some(7))].into();
+        let f = cause_go(
+            &mut s,
+            &[red_with(3, "CI", &[("pr-gate", &[SWIFT_ERR])])],
+            6000,
+            &sigs,
+            &BTreeMap::new(),
+        );
+        assert!(f.is_empty());
+        assert!(s.attached[0].urgent);
+        assert_eq!(freezing(&s), vec![("CI/pr-gate".to_string(), Some(7))]);
+    }
+
+    #[test]
+    fn a_job_still_red_after_the_ticket_landed_is_filed_again() {
+        let mut s = base();
+        let sigs: BTreeMap<String, Option<u64>> = [(SWIFT_ERR.to_string(), Some(7))].into();
+        cause_go(
+            &mut s,
+            &[red_with(3, "CLI Build", &[("build", &[SWIFT_ERR])])],
+            6000,
+            &sigs,
+            &BTreeMap::new(),
+        );
+        // Ticket 7 landed at 3500 ms; run 4 is of a later commit and still red.
+        let landed: BTreeMap<u64, u64> = [(7, 3500)].into();
+        let f = cause_go(
+            &mut s,
+            &[red_with(4, "CLI Build", &[("build", &[SWIFT_ERR])])],
+            6000 + 4 * 3_600_000,
+            &none(),
+            &landed,
+        );
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].why, Why::LongRed);
     }
 }
