@@ -53,6 +53,8 @@ pub struct DaemonConfig {
     pub lan: LanCfg,
     /// `[node]`: this daemon accepts work from other Macs. Read once at start.
     pub node: NodeCfg,
+    /// `[telemetry]`: OpenTelemetry export, off unless an endpoint is set. Read once at start.
+    pub telemetry: TelemetryCfg,
     pub stall_threshold: Duration,
     /// How long a provider hold waits before the session is resumed.
     pub hold_retry: Duration,
@@ -239,6 +241,129 @@ pub fn load_lan(config_dir: &std::path::Path) -> Result<LanCfg, String> {
     match std::fs::read_to_string(config_dir.join("daemon.toml")) {
         Ok(t) => parse_lan(&t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LanCfg::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
+// ---- telemetry: OpenTelemetry export (s1417) ----------------------------------------------------
+
+/// `[telemetry]` in `daemon.toml`. Nothing is exported, and no agent session is told to export,
+/// unless `otlp_endpoint` is set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelemetryCfg {
+    pub otlp_endpoint: Option<OtlpEndpoint>,
+    /// How often the exporter reads the event log. Not a setting; tests shorten it.
+    pub every: Duration,
+}
+
+impl Default for TelemetryCfg {
+    fn default() -> Self {
+        TelemetryCfg {
+            otlp_endpoint: None,
+            every: Duration::from_secs(1),
+        }
+    }
+}
+
+/// An OTLP/HTTP collector's base URL, taken apart. `/v1/traces` and `/v1/metrics` go after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtlpEndpoint {
+    /// The URL as agent sessions are given it, without a trailing `/`.
+    pub url: String,
+    /// A host name or address; an IPv6 address without its brackets.
+    pub host: String,
+    pub port: u16,
+    /// The path before `/v1/…`: empty, or starting with `/` and not ending with one.
+    pub path: String,
+}
+
+impl OtlpEndpoint {
+    pub fn parse(url: &str) -> Result<OtlpEndpoint, String> {
+        let rest = url
+            .strip_prefix("http://")
+            .ok_or("must start with http:// (https is not supported; use a local collector)")?;
+        if rest.contains(['?', '#', '@']) {
+            return Err("takes no user, query or fragment".into());
+        }
+        if !rest.chars().all(|c| c.is_ascii_graphic()) {
+            return Err("has a space or a character that is not ASCII".into());
+        }
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(v6) => {
+                let (host, after) = v6.split_once(']').ok_or("has a `[` without a `]`")?;
+                host.parse::<std::net::Ipv6Addr>()
+                    .map_err(|_| format!("has a bad IPv6 address {host:?}"))?;
+                let port = match after {
+                    "" => None,
+                    p => Some(p.strip_prefix(':').ok_or("has text after `]`")?),
+                };
+                (host, port)
+            }
+            None => {
+                let (host, port) = match authority.split_once(':') {
+                    Some((h, p)) => (h, Some(p)),
+                    None => (authority, None),
+                };
+                let ok = !host.is_empty()
+                    && host.len() <= 253
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
+                if !ok {
+                    return Err(format!("has a bad host {host:?}"));
+                }
+                (host, port)
+            }
+        };
+        let port = match port {
+            None => 80,
+            Some(p) => p
+                .parse::<u16>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("has a bad port {p:?}"))?,
+        };
+        Ok(OtlpEndpoint {
+            url: url.trim_end_matches('/').to_string(),
+            host: host.to_string(),
+            port,
+            path: path.trim_end_matches('/').to_string(),
+        })
+    }
+}
+
+/// Read the `[telemetry]` table. Any bad value is an error that names the file and the setting.
+pub fn parse_telemetry(text: &str) -> Result<TelemetryCfg, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let mut out = TelemetryCfg::default();
+    let Some(item) = doc.get("telemetry") else {
+        return Ok(out);
+    };
+    let table = item
+        .as_table_like()
+        .ok_or("daemon.toml: `telemetry` must be a table: [telemetry]")?;
+    for (name, v) in table.iter() {
+        match name {
+            "otlp_endpoint" => {
+                let url = v.as_str().ok_or(
+                    "daemon.toml: telemetry.otlp_endpoint must be a URL in quotes, e.g. \"http://127.0.0.1:4318\"",
+                )?;
+                out.otlp_endpoint =
+                    Some(OtlpEndpoint::parse(url).map_err(|e| {
+                        format!("daemon.toml: telemetry.otlp_endpoint {url:?} {e}")
+                    })?);
+            }
+            other => return Err(format!("daemon.toml: unknown setting telemetry.{other}")),
+        }
+    }
+    Ok(out)
+}
+
+pub fn load_telemetry(config_dir: &std::path::Path) -> Result<TelemetryCfg, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_telemetry(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TelemetryCfg::default()),
         Err(e) => Err(format!("daemon.toml: {e}")),
     }
 }
@@ -1018,9 +1143,9 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
     for (key, item) in doc.iter() {
         if matches!(
             key,
-            "lan" | "targets" | "sessions" | "onboarding" | "node" | "nodes"
+            "lan" | "targets" | "sessions" | "onboarding" | "node" | "nodes" | "telemetry"
         ) {
-            continue; // read by `parse_lan`, `parse_targets`, `parse_node` and `parse_nodes`
+            continue; // each read by its own `parse_…`
         }
         let table = item
             .as_table_like()
@@ -1090,6 +1215,7 @@ impl DaemonConfig {
             port: 0,
             lan: LanCfg::default(),
             node: NodeCfg::default(),
+            telemetry: TelemetryCfg::default(),
             stall_threshold: Duration::from_millis(500),
             hold_retry: Duration::from_secs(60),
             debug: false,
@@ -3159,6 +3285,76 @@ mod tests {
         );
         assert_eq!(NodeSettings::strictest(&[]), NodeSettings::default());
         assert_eq!(NodeSettings::strictest(&[a]), a);
+    }
+
+    #[test]
+    fn telemetry_is_off_by_default_and_bad_values_name_the_file_and_setting() {
+        use super::{parse_telemetry, OtlpEndpoint};
+        for off in ["", "[daemon]\nport = 1\n", "[telemetry]\n"] {
+            assert_eq!(parse_telemetry(off).unwrap().otlp_endpoint, None, "{off}");
+        }
+        let on = |url: &str| {
+            parse_telemetry(&format!("[telemetry]\notlp_endpoint = \"{url}\"\n"))
+                .map(|t| t.otlp_endpoint.unwrap())
+        };
+        let e = |url: &str, host: &str, port, path: &str| OtlpEndpoint {
+            url: url.into(),
+            host: host.into(),
+            port,
+            path: path.into(),
+        };
+        assert_eq!(
+            on("http://127.0.0.1:4318/").unwrap(),
+            e("http://127.0.0.1:4318", "127.0.0.1", 4318, "")
+        );
+        assert_eq!(
+            on("http://collector.local/otlp/").unwrap(),
+            e(
+                "http://collector.local/otlp",
+                "collector.local",
+                80,
+                "/otlp"
+            )
+        );
+        assert_eq!(
+            on("http://[::1]:9").unwrap(),
+            e("http://[::1]:9", "::1", 9, "")
+        );
+        for bad in [
+            "https://c:4318",
+            "grpc://c:4317",
+            "127.0.0.1:4318",
+            "http://",
+            "http://a b",
+            "http://u@c",
+            "http://c?x=1",
+            "http://c:0",
+            "http://c:70000",
+            "http://[nope]:1",
+            "http://c,d",
+        ] {
+            let e = on(bad).unwrap_err();
+            assert!(
+                e.starts_with("daemon.toml: telemetry.otlp_endpoint "),
+                "{bad}: {e}"
+            );
+        }
+        for bad in [
+            "telemetry = 1\n",
+            "[telemetry]\notlp_endpoint = 4318\n",
+            "[telemetry]\nwat = 1\n",
+        ] {
+            let e = parse_telemetry(bad).unwrap_err();
+            assert!(
+                e.starts_with("daemon.toml: ") && e.contains("telemetry"),
+                "{e}"
+            );
+        }
+        // The port reader leaves the table to `parse_telemetry`.
+        assert_eq!(
+            super::parse_daemon_port("[telemetry]\nwat = 1\n").unwrap(),
+            None
+        );
     }
 
     #[test]

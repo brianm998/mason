@@ -749,6 +749,7 @@ dependencies = [
  "mason-scheduler",
  "mason-step-host",
  "mason-store",
+ "mason-telemetry",
  "mason-testing",
  "mdns-sd",
  "nix",
@@ -913,6 +914,16 @@ dependencies = [
  "mason-engine",
  "rusqlite",
  "tempfile",
+]
+
+[[package]]
+name = "mason-telemetry"
+version = "0.1.0"
+dependencies = [
+ "mason-core",
+ "mason-engine",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
