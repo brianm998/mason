@@ -1679,7 +1679,27 @@ impl GitHub {
         else {
             return Ok(false);
         };
-        let first = self.download_raw(&url, dest, true)?;
+        // Downloaded under a temporary name: an error body (Azure's 503 `ServerBusy` XML) must
+        // never be left under the artifact's name (#1541).
+        let part = {
+            let mut n = dest.as_os_str().to_owned();
+            n.push(".part");
+            std::path::PathBuf::from(n)
+        };
+        match self.download_to(&url, &part) {
+            Ok(()) => std::fs::rename(&part, dest)
+                .map(|_| true)
+                .map_err(|e| ApiError::new(ErrorKind::Unavailable, e.to_string())),
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_file(dest);
+                Err(e)
+            }
+        }
+    }
+
+    fn download_to(&self, url: &str, dest: &Path) -> Result<(), ApiError> {
+        let first = self.download_raw(url, dest, true)?;
         let resp = match first.status {
             301 | 302 | 303 | 307 | 308 => {
                 let to = first.header("location").map(String::from).ok_or_else(|| {
@@ -1689,10 +1709,22 @@ impl GitHub {
             }
             _ => first,
         };
-        match classify(resp.status, &resp.headers, &resp.body) {
-            None => Ok(true),
-            Some(e) => Err(e),
+        if let Some(e) = classify(resp.status, &resp.headers, &resp.body) {
+            return Err(e);
         }
+        // A small body that is the blob store's busy answer is a transient error, not a zip.
+        if let Ok(md) = std::fs::metadata(dest) {
+            if md.len() < 4096 {
+                let text = std::fs::read_to_string(dest).unwrap_or_default();
+                if text.contains("ServerBusy") || text.contains("over the account limit") {
+                    return Err(ApiError::new(
+                        ErrorKind::Unavailable,
+                        format!("the blob store is busy: {}", text.trim()),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn download_raw(&self, url: &str, dest: &Path, with_token: bool) -> Result<Response, ApiError> {

@@ -1121,6 +1121,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
         }
     }
     out.extend(crate::diagnose::alerts(d));
+    out.extend(crate::plugins::approval_alerts(d));
     out.extend(crate::redwatch::alerts(d));
     out.extend(crate::agentbin::alerts(d));
     out.extend(crate::command_schedule::alerts(d));

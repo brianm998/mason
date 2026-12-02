@@ -339,6 +339,16 @@ pub enum AgentEvent {
         used: u64,
         window: u64,
     },
+    /// What one main-conversation model turn read from the prompt cache and wrote to it, by
+    /// the lifetime of what was written, as the stream's usage says. `write_5m` and `write_1h`
+    /// are zero when the stream does not break the write down (`write_other` then holds it),
+    /// so a provider that reports no lifetime gives no lifetime.
+    CacheTurn {
+        read: u64,
+        write_5m: u64,
+        write_1h: u64,
+        write_other: u64,
+    },
     /// The CLI compacted the conversation. `subtype` is the `system` line's own, so a
     /// rename in a later CLI shows. The sizes are `None` when the stream did not say.
     Compacted {
