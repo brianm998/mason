@@ -1122,6 +1122,31 @@ fn a_run_that_cannot_be_cancelled_is_reported_after_the_others_are() {
     assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
 }
 
+/// A run dispatched again keeps its commit, so the cancelled run is listed beside the new one
+/// (s1470): once its branch is disowned it is neither a red verdict nor part of the detail.
+#[test]
+fn the_runs_of_a_disowned_branch_are_no_part_of_the_commits_state() {
+    let g = inline_gh(
+        r#"[
+        {"method": "GET", "url": "/actions/runs?head_sha=abc&per_page=20", "response": {"status": 200,
+          "body": {"workflow_runs": [
+            {"id": 1, "status": "completed", "conclusion": "cancelled", "head_branch": "mason/ci/p-b1-0"}]}}},
+        {"method": "GET", "url": "/actions/runs?head_sha=abc&per_page=20", "response": {"status": 200,
+          "body": {"workflow_runs": [
+            {"id": 1, "status": "completed", "conclusion": "cancelled", "head_branch": "mason/ci/p-b1-0"},
+            {"id": 2, "status": "completed", "conclusion": "success", "head_branch": "mason/ci/p-b1-1"}]}}}
+    ]"#,
+    );
+    g.gh.disown("abc", "mason/ci/p-b1-0");
+    // Only the old run is listed yet: the new one has not started.
+    assert_eq!(
+        g.gh.status_detail("abc").unwrap(),
+        (CiState::Pending, vec![])
+    );
+    assert_eq!(g.gh.status("abc").unwrap(), CiState::Green);
+    assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
+}
+
 // ---- the named jobs of a run (decision 1329) ----------------------------------------------------
 
 #[test]

@@ -10,6 +10,9 @@
 #                              that failed or ran no test prints `MASON-CARGO-ONLY sNNN FAILED (why)`
 #                              and the run exits 1. Does nothing unless MASON_CARGO_ONLY_EXTRAS=1 (the
 #                              daemon sets it when exit scripts run beside the cargo suite).
+#                              No script is started once MASON_CARGO_ONLY_BUDGET_S (600) seconds have
+#                              passed here (s1470): these lines share the cargo suite's time limit. One
+#                              left out is not reported as passed, so the exit scripts run it whole.
 #
 # What is allowed in a marked script's code (comments and blank lines are free): `set -euo pipefail`,
 # the `cd` to the repository root, `echo "plain text"`, and `cargo test ...` lines with plain words or
@@ -43,6 +46,7 @@ run() {
   [ -n "${MASON_CARGO_ONLY_EXTRAS:-}" ] || return 0
   cd "$(git rev-parse --show-toplevel)" || return 0
   local here base selected s id l out rc n bad all=0
+  local budget=${MASON_CARGO_ONLY_BUDGET_S:-600} start=$SECONDS
   here=$(cd "$(dirname "$0")" && pwd)
   # The same selection scripts/run-changed-exit-scripts.sh makes.
   if [ -n "${MASON_EXIT_ONLY:-}" ]; then
@@ -62,6 +66,10 @@ run() {
     is_marked "$s" || continue
     [ -z "$(problems "$s")" ] || continue
     id=$(basename "$s" .sh)
+    if [ $((SECONDS - start)) -ge "$budget" ]; then
+      echo "cargo-only: $id left to the exit scripts (${budget} s spent here)"
+      continue
+    fi
     bad=
     while IFS= read -r l; do
       [ -n "$l" ] || continue

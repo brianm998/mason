@@ -551,6 +551,9 @@ pub fn pass(
             named_sigs: &named_sigs,
         },
     );
+    for a in std::mem::take(&mut saved.state.attached) {
+        annotate_attached(d, &a);
+    }
     for f in &files {
         let mut f = f.clone();
         if f.auto && names_trust_file(&f, src) {
@@ -680,7 +683,16 @@ fn who_names(
 /// that is one, or a path in the log excerpt the ticket quotes.
 fn names_trust_file(f: &File, src: &dyn Source) -> bool {
     let (_, text) = failure_text(src, f.at.job);
-    let paths = f.signatures.iter().map(String::as_str).chain(
+    let sig_paths: Vec<&str> = f
+        .signatures
+        .iter()
+        .map(|s| match s.strip_prefix(rules::ERROR_SIG) {
+            // `error: <path>: <message>`: the path is what can be a trust file.
+            Some(rest) => rest.split(": ").next().unwrap_or(rest),
+            None => s.as_str(),
+        })
+        .collect();
+    let paths = sig_paths.iter().copied().chain(
         text.split(|c: char| c.is_whitespace() || "`'\"():,;".contains(c))
             .filter(|w| w.contains('/')),
     );
@@ -806,6 +818,23 @@ fn file_task(
     };
     let (heading, tail) = failure_text(src, f.at.job);
     let shorts: Vec<&str> = f.signatures.iter().map(|s| rules::short(s)).collect();
+    // The title names scripts and tests; a compiler error is too long for it.
+    let title_shorts: Vec<String> = f
+        .signatures
+        .iter()
+        .map(|s| match s.strip_prefix(rules::ERROR_SIG) {
+            Some(rest) => {
+                let path = rest.split(": ").next().unwrap_or(rest);
+                format!(
+                    "compile error in {}",
+                    path.rsplit('/').next().unwrap_or(path)
+                )
+            }
+            None => rules::short(s).to_string(),
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let failing = if shorts.is_empty() {
         String::new()
     } else {
@@ -823,6 +852,29 @@ fn file_task(
     } else {
         format!("\nAlso red in the same run: {}", f.also.join(", "))
     };
+    let others = if f.others.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = f
+            .others
+            .iter()
+            .map(|o| format!("{} ({})", rules::key(&o.workflow, &o.job), o.at.url))
+            .collect();
+        format!(
+            "\nAlso red (the same failure in another workflow): {}",
+            list.join(", ")
+        )
+    };
+    let see = if f.see.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nThis job has other failures that {} already name{}; this ticket is for the rest.",
+            f.see.join(" and "),
+            if f.see.len() == 1 { "s" } else { "" }
+        )
+    };
+    let same_line = same_error_line_text(d, pid, f, &tail);
     let repeats = if f.repeats.is_empty() {
         String::new()
     } else {
@@ -865,20 +917,20 @@ fn file_task(
         )
     };
     let body = format!(
-        "`{key}` is red on `{base}`: {why}.{failing}{shards}{repeats}\n\nRun: {}\nCommit: {}\n\n\
+        "`{key}` is red on `{base}`: {why}.{failing}{shards}{others}{see}{repeats}{same_line}\n\nRun: {}\nCommit: {}\n\n\
          {heading}:\n```\n{tail}\n```\n\nFound by the base-branch CI watch.",
         f.at.url, f.at.sha
     );
-    let what = if shorts.is_empty() {
+    let what = if title_shorts.is_empty() {
         String::new()
-    } else if shorts.len() > 6 {
+    } else if title_shorts.len() > 6 {
         format!(
             ": {}, and {} more",
-            shorts[..6].join(", "),
-            shorts.len() - 6
+            title_shorts[..6].join(", "),
+            title_shorts.len() - 6
         )
     } else {
-        format!(": {}", shorts.join(", "))
+        format!(": {}", title_shorts.join(", "))
     };
     let task = emit_task(
         d,
@@ -900,8 +952,127 @@ fn file_task(
             }
         }
     }
+    for o in &f.others {
+        red.push((rules::key(&o.workflow, &o.job), o.at.run, o.at.job));
+    }
     save_logs(d, pid, task, &red);
+    if let Some(t) = task {
+        note_shared_lines(d, pid, t, &tail);
+    }
     Ok(task)
+}
+
+/// Say on the task a job was attached to that the job stands for it too, and raise the task to
+/// urgent for a gate job (the freeze is already held by the job's own state).
+fn annotate_attached(d: &Arc<Daemon>, a: &rules::Attached) {
+    let Ok(w) = d.world() else { return };
+    let Some(t) = w.tasks.get(&TaskId(a.ticket)) else {
+        return;
+    };
+    if t.state.is_terminal() {
+        return;
+    }
+    let line = format!("{} ({})", rules::key(&a.workflow, &a.job), a.at.url);
+    let already = t.body.contains(&rules::key(&a.workflow, &a.job)) && t.body.contains(&a.at.url);
+    let raise = a.urgent && t.priority != Priority::Urgent;
+    if already && !raise {
+        return;
+    }
+    let body = if already {
+        t.body.clone()
+    } else {
+        let gate = if a.urgent {
+            " (a gate job: this ticket is the fix the freeze waits for)"
+        } else {
+            ""
+        };
+        format!("{}\n\nAlso red: {line}{gate}", t.body.trim_end())
+    };
+    let _ = d.emit(EventKind::TrackerEdited {
+        task: t.id,
+        title: t.title.clone(),
+        body,
+        priority: if a.urgent {
+            Priority::Urgent
+        } else {
+            t.priority
+        },
+    });
+}
+
+/// The lines of an excerpt that name an error and are long enough to be specific.
+fn error_lines(excerpt: &str) -> Vec<String> {
+    excerpt
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| l.len() >= 30 && l.contains("error") && !l.starts_with("##[error]"))
+        .collect()
+}
+
+/// Open tasks the watch filed (proposed ones too) whose excerpt quotes one of `lines`.
+fn sharing_tasks(d: &Daemon, pid: ProjectId, lines: &[String], not: Option<u64>) -> Vec<u64> {
+    let Ok(w) = d.world() else { return vec![] };
+    w.tasks
+        .values()
+        .filter(|t| t.project == pid && !t.state.is_terminal() && Some(t.id.0) != not)
+        .filter(|t| t.body.contains("Found by the base-branch CI watch."))
+        .filter(|t| lines.iter().any(|l| t.body.contains(l.as_str())))
+        .map(|t| t.id.0)
+        .collect()
+}
+
+/// For a red whose error gave no signature: the other open tasks that quote the same error
+/// line, for the new body.
+fn same_error_line_text(d: &Daemon, pid: ProjectId, f: &File, excerpt: &str) -> String {
+    if !f.signatures.is_empty() {
+        return String::new();
+    }
+    let others = sharing_tasks(d, pid, &error_lines(excerpt), None);
+    if others.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = others.iter().map(|t| format!("#{t}")).collect();
+    format!(
+        "\n\nSame error line as {}: probably one cause; fix it in one of them and close the others.",
+        list.join(", ")
+    )
+}
+
+/// Tell each earlier open ticket that quotes the same error line (no signature) that the new
+/// task does too, so a proposal listed for approval shows its twins.
+fn note_shared_lines(d: &Arc<Daemon>, pid: ProjectId, task: u64, excerpt: &str) {
+    let lines = error_lines(excerpt);
+    if lines.is_empty() {
+        return;
+    }
+    let Ok(w) = d.world() else { return };
+    let Some(me) = w.tasks.get(&TaskId(task)) else {
+        return;
+    };
+    if me.body.contains("Found by the base-branch CI watch.") && me.body.contains("\nFailing: ") {
+        return;
+    }
+    for t in sharing_tasks(d, pid, &lines, Some(task)) {
+        let Some(other) = w.tasks.get(&TaskId(t)) else {
+            continue;
+        };
+        let note = format!("#{task}");
+        if other.body.contains(&format!("Same error line as {note}"))
+            || other.body.contains(&format!(", {note}"))
+        {
+            continue;
+        }
+        let body = format!(
+            "{}\n\nSame error line as {note}: probably one cause; fix it in one of them and close the others.",
+            other.body.trim_end()
+        );
+        let _ = d.emit(EventKind::TrackerEdited {
+            task: other.id,
+            title: other.title.clone(),
+            body,
+            priority: other.priority,
+        });
+    }
 }
 
 /// Save the whole logs of a red's jobs into the new task's folder (task 1466): the prompt of

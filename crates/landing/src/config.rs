@@ -9,6 +9,7 @@
 //! window   = "20m"        # collect from the oldest ready task
 //! max_size = 0            # 0 means no cap
 //! parallel = 2            # extra batches only if files and suites don't overlap
+//! speculate = 4           # stack batches on running ones, window of up to 4 (0: off)
 //!
 //! [[tier]]  name = "batch";     suites = ["integration"]
 //! [[tier]]  name = "post-land"; suites = ["smoke"]; on_red = "freeze"
@@ -145,6 +146,9 @@ pub struct LandingConfig {
     pub max_size: usize,
     /// Batches running at once (they must not overlap in files or suites).
     pub parallel: usize,
+    /// The cap of the speculative window (task 1385): the most batches in verification at once
+    /// when a later one is stacked on the merge result of an earlier one. 0: off.
+    pub speculate: usize,
     pub tiers: Vec<Tier>,
     pub ladder: Vec<Rung>,
     /// A command that resolves a merge conflict in the integration worktree:
@@ -171,6 +175,7 @@ impl Default for LandingConfig {
             window: Duration::ZERO,
             max_size: 0,
             parallel: 1,
+            speculate: 0,
             tiers: vec![],
             ladder: vec![
                 Rung::RerunFailed,
@@ -237,6 +242,7 @@ const TOP: &[&str] = &[
     "window",
     "max_size",
     "parallel",
+    "speculate",
     "tier",
     "on_red",
     "resolver",
@@ -279,6 +285,10 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
             "parallel" => match v.as_integer() {
                 Some(n) if (1..=16).contains(&n) => c.parallel = n as usize,
                 _ => p.push("parallel: must be a whole number from 1 to 16".into()),
+            },
+            "speculate" => match v.as_integer() {
+                Some(n) if (0..=16).contains(&n) => c.speculate = n as usize,
+                _ => p.push("speculate: must be a whole number from 0 (off) to 16".into()),
             },
             "max_fold" => match v.as_integer() {
                 Some(n) if (1..=20).contains(&n) => c.max_fold = n as u32,
@@ -613,6 +623,7 @@ base = "develop"
 window = "20m"
 max_size = 5
 parallel = 2
+speculate = 3
 resolver = "true"
 
 [[tier]]
@@ -634,7 +645,7 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
         assert_eq!(c.mode, Mode::Direct);
         assert_eq!(c.base.as_deref(), Some("develop"));
         assert_eq!(c.window, Duration::from_secs(1200));
-        assert_eq!((c.max_size, c.parallel), (5, 2));
+        assert_eq!((c.max_size, c.parallel, c.speculate), (5, 2, 3));
         assert_eq!(c.batch_suites().unwrap(), ["integration"]);
         assert_eq!(c.post_land().unwrap().on_red.as_deref(), Some("freeze"));
         assert_eq!(c.ladder.len(), 4);
@@ -727,6 +738,8 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
             ("window = \"soon\"", "window:"),
             ("max_size = -1", "max_size:"),
             ("parallel = 0", "parallel:"),
+            ("speculate = 17", "speculate:"),
+            ("speculate = -1", "speculate:"),
             ("base = \"a b\"", "base:"),
             (
                 "modee = \"direct\"",
@@ -743,6 +756,36 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
                 "defined twice",
             ),
             ("not toml [", "not valid TOML"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(
+                e.iter().any(|m| m.contains(want)),
+                "{text:?} wanted `{want}` in {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ci_local_maps_jobs_to_suites_and_names_every_malformed_entry() {
+        let c = parse("[ci.local]\n\"static checks\" = [\"lint\", \"unit\"]\n").unwrap();
+        assert_eq!(c.ci_local["static checks"], ["lint", "unit"]);
+        assert_eq!(c.ci_local.len(), 1);
+        for (text, want) in [
+            ("ci = 3", "write the table [ci.local]"),
+            ("[ci]\nremote = {}", "only `local` is known"),
+            ("[ci]\nlocal = 3", "write job = [\"suite\"] pairs"),
+            (
+                "[ci.local]\nunit = \"unit\"",
+                "ci.local.unit: must be a non-empty list",
+            ),
+            (
+                "[ci.local]\nunit = []",
+                "ci.local.unit: must be a non-empty list",
+            ),
+            (
+                "[ci.local]\nunit = [1]",
+                "ci.local.unit: must be a non-empty list",
+            ),
         ] {
             let e = parse(text).unwrap_err();
             assert!(

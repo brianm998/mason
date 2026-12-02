@@ -31,8 +31,9 @@ workflow = "pr-gate.yml"
 poll_s = 60
 timeout_s = 14400
 # Alert (kind `landing`) when a pending run's jobs have not changed for this long: a job stuck
-# in a test, or jobs that never get a runner. "30m" is the default, 0 turns it off. It only
-# observes: nothing is cancelled and the verdict is unchanged.
+# in a test, or jobs that never get a runner. "30m" is the default, 0 turns it off. A landing
+# run with every job still queued for this long is first cancelled and dispatched again, once
+# per batch. A run with a job running is only reported. No verdict changes.
 stuck_after = "30m"
 
 # Importing GitHub issues. star is a public repository, so an outsider's issue must never start work:

@@ -96,6 +96,68 @@ pub fn may_run_alongside(running: &[Footprint], f: &Footprint, parallel: usize) 
     running.len() < parallel && running.iter().all(|r| !r.overlaps(f))
 }
 
+/// How many batches may be in verification at once when later ones are stacked on the merge
+/// result of earlier ones (task 1385), sized like Zuul's dependent pipeline: it starts at 2,
+/// grows by one after a merge, halves after a red and never falls below 1 (no speculation).
+/// `max` (at least 1) caps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeculativeWindow {
+    size: usize,
+    max: usize,
+}
+
+impl SpeculativeWindow {
+    /// The size a window starts at, when its cap allows it.
+    pub const START: usize = 2;
+
+    pub fn new(max: usize) -> Self {
+        let max = max.max(1);
+        SpeculativeWindow {
+            size: Self::START.min(max),
+            max,
+        }
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The cap changed (the configuration was edited): the size stays, within the new cap.
+    pub fn set_max(&mut self, max: usize) {
+        self.max = max.max(1);
+        self.size = self.size.min(self.max);
+    }
+
+    pub fn on_merge(&mut self) {
+        self.size = (self.size + 1).min(self.max);
+    }
+
+    pub fn on_red(&mut self) {
+        self.size = (self.size / 2).max(1);
+    }
+}
+
+/// How many recent batch outcomes [`batch_size`] is fed.
+pub const RECENT_BATCHES: usize = 20;
+
+/// The largest batch to form, following the recent red rate (task 1385, after Mergify's
+/// dynamic batch size): `max_size` shrunk by the share of `recent` batches that went red
+/// (`true`), never below 1. With no history it is `max_size`; a `max_size` of 0 (no cap)
+/// stays 0.
+pub fn batch_size(max_size: usize, recent: &[bool]) -> usize {
+    if max_size == 0 || recent.is_empty() {
+        return max_size;
+    }
+    let green = recent.iter().filter(|red| !**red).count();
+    (max_size.saturating_mul(green) / recent.len()).clamp(1, max_size)
+}
+
+/// May a verification result be used? Only for the exact commit it was built on: `result_base`
+/// is the base the batch ran on, `current_base` the commit it is about to land onto.
+pub fn usable_result(result_base: &str, current_base: &str) -> bool {
+    !result_base.is_empty() && result_base == current_base
+}
+
 /// The tasks a red points at: those whose changes impact a suite that failed.
 /// Empty if the failure cannot be pinned to anyone by impact.
 pub fn blame_by_impact(failed: &BTreeSet<String>, tasks: &[(u64, &Footprint)]) -> Vec<u64> {
@@ -164,21 +226,40 @@ pub enum Pin {
 /// 2026-11-18 one task failed `cargo fmt` and the other clippy), and calling that the base's
 /// blamed nobody and held both forever.
 pub fn pin(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool) -> Pin {
-    pin_with(ids, red, None)
+    pin_with(ids, red, None, &mut |_| {})
 }
 
 /// [`pin`] where the two halves of each split are asked together: `pair(a, b)` runs both at once
 /// and answers `(red(a), red(b))`. It finds what [`pin`] finds for the same answers (`pair` is
 /// asked the very questions `pin` asks one after the other); only when the answers come differs.
 pub fn pin_paired(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool, pair: PairFn) -> Pin {
-    pin_with(ids, red, Some(pair))
+    pin_with(ids, red, Some(pair), &mut |_| {})
+}
+
+/// [`pin`] / [`pin_paired`] that also says, as soon as a split shows it, which half passed while
+/// its sibling is red: `passed(half)` is called with the green half before the red one is
+/// searched further. Only a split with exactly one red half calls it: when neither half is red
+/// the red needs tasks from both and no half is offered, and when both are red there is no
+/// passing half to offer. The tasks found are the same as [`pin`] finds for the same answers.
+pub fn pin_early(
+    ids: &[u64],
+    red: &mut dyn FnMut(&[u64]) -> bool,
+    pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+) -> Pin {
+    pin_with(ids, red, pair, passed)
 }
 
 type PairFn<'a> = &'a mut dyn FnMut(&[u64], &[u64]) -> (bool, bool);
 
-fn pin_with(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool, mut pair: Option<PairFn>) -> Pin {
+fn pin_with(
+    ids: &[u64],
+    red: &mut dyn FnMut(&[u64]) -> bool,
+    mut pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+) -> Pin {
     let mut groups: Vec<Vec<u64>> = vec![];
-    pin_into(ids, red, &mut pair, &mut groups);
+    pin_into(ids, red, &mut pair, passed, &mut groups);
     if ids.len() > 1 && groups.len() == ids.len() && groups.iter().all(|g| g.len() == 1) && red(&[])
     {
         return Pin::Base;
@@ -190,6 +271,7 @@ fn pin_into(
     ids: &[u64],
     red: &mut dyn FnMut(&[u64]) -> bool,
     pair: &mut Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
     out: &mut Vec<Vec<u64>>,
 ) {
     match ids {
@@ -215,11 +297,18 @@ fn pin_into(
                 out.push(cur);
                 return;
             }
+            // One half green, the other red: the green half is offered before the search of
+            // the red one goes on.
+            if ra && !rb {
+                passed(b);
+            } else if rb && !ra {
+                passed(a);
+            }
             if ra {
-                pin_into(a, red, pair, out);
+                pin_into(a, red, pair, passed, out);
             }
             if rb {
-                pin_into(b, red, pair, out);
+                pin_into(b, red, pair, passed, out);
             }
         }
     }
@@ -321,6 +410,58 @@ mod tests {
     }
 
     #[test]
+    fn the_window_starts_at_two_grows_by_one_halves_on_a_red_and_keeps_its_bounds() {
+        let mut w = SpeculativeWindow::new(5);
+        assert_eq!(w.size(), 2);
+        w.on_merge();
+        assert_eq!(w.size(), 3);
+        for _ in 0..10 {
+            w.on_merge();
+        }
+        assert_eq!(w.size(), 5, "capped");
+        w.on_red();
+        assert_eq!(w.size(), 2, "halved, rounding down");
+        w.on_red();
+        assert_eq!(w.size(), 1);
+        w.on_red();
+        assert_eq!(w.size(), 1, "floor");
+        w.on_merge();
+        assert_eq!(w.size(), 2);
+        // A cap below the start holds from the beginning, and 0 counts as 1.
+        assert_eq!(SpeculativeWindow::new(1).size(), 1);
+        assert_eq!(SpeculativeWindow::new(0).size(), 1);
+        // A lowered cap pulls the size down; a raised one lets it grow again.
+        let mut w = SpeculativeWindow::new(4);
+        w.set_max(1);
+        assert_eq!(w.size(), 1);
+        w.set_max(3);
+        w.on_merge();
+        assert_eq!(w.size(), 2);
+    }
+
+    #[test]
+    fn the_batch_size_follows_the_recent_red_rate() {
+        assert_eq!(batch_size(10, &[]), 10);
+        assert_eq!(batch_size(10, &[false; 8]), 10);
+        let mut sizes = vec![];
+        for reds in 0..=10 {
+            let recent: Vec<bool> = (0..10).map(|i| i < reds).collect();
+            sizes.push(batch_size(10, &recent));
+        }
+        assert_eq!(sizes, [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1]);
+        assert_eq!(batch_size(1, &[true, true]), 1);
+        assert_eq!(batch_size(0, &[true]), 0, "no cap stays no cap");
+    }
+
+    #[test]
+    fn a_result_counts_only_for_the_base_it_ran_on() {
+        assert!(usable_result("abc123", "abc123"));
+        assert!(!usable_result("abc123", "def456"));
+        assert!(!usable_result("abc123", "abc1234"));
+        assert!(!usable_result("", ""));
+    }
+
+    #[test]
     fn blame_follows_impact() {
         let (a, b, c) = (
             Footprint::new([], ["unit"]),
@@ -396,6 +537,46 @@ mod tests {
         assert_eq!(r, Pin::Groups(vec![vec![1], vec![4]]));
     }
 
+    /// Run `pin_early` and return what it found and the halves it offered, in order.
+    fn early(ids: &[u64], red: impl Fn(&[u64]) -> bool) -> (Pin, Vec<Vec<u64>>) {
+        let mut offered = vec![];
+        let r = pin_early(ids, &mut |s| red(s), None, &mut |h| {
+            offered.push(h.to_vec())
+        });
+        (r, offered)
+    }
+
+    #[test]
+    fn the_half_that_passed_is_offered_while_the_red_half_is_searched() {
+        let (r, offered) = early(&[1, 2, 3, 4], |s| s.contains(&3));
+        assert_eq!(r, Pin::Groups(vec![vec![3]]));
+        // {1,2} passed beside the red {3,4}; then 4 passed beside the red 3.
+        assert_eq!(offered, vec![vec![1, 2], vec![4]]);
+    }
+
+    #[test]
+    fn a_red_that_needs_both_halves_offers_nothing() {
+        let (r, offered) = early(&[1, 2], |s| s.contains(&1) && s.contains(&2));
+        assert_eq!(r, Pin::Groups(vec![vec![1, 2]]));
+        assert!(offered.is_empty());
+        let (_, offered) = early(&[1, 2, 3, 4], |s| s.contains(&1) && s.contains(&4));
+        assert!(offered.is_empty());
+    }
+
+    #[test]
+    fn a_base_red_offers_nothing() {
+        let (r, offered) = early(&[1, 2, 3], |_| true);
+        assert_eq!(r, Pin::Base);
+        assert!(offered.is_empty());
+    }
+
+    #[test]
+    fn offering_halves_does_not_change_what_is_found() {
+        let red = |s: &[u64]| s.contains(&1) || s.contains(&4);
+        let (r, _) = early(&[1, 2, 3, 4], red);
+        assert_eq!(r, pin(&[1, 2, 3, 4], &mut |s| red(s)));
+    }
+
     #[test]
     fn a_red_every_task_reproduces_is_the_bases() {
         assert_eq!(pin(&[1, 2, 3], &mut |_| true), Pin::Base);
@@ -450,6 +631,21 @@ mod tests {
             let bad = (bad % n) as u64;
             let ids: Vec<u64> = (0..n as u64).collect();
             prop_assert_eq!(bisect(&ids, &mut |s| s.contains(&bad)), Bisect::Culprit(bad));
+        }
+
+        // Whatever the history, the window stays between 1 and its cap and the batch
+        // size between 1 and the largest size.
+        #[test]
+        fn the_window_and_the_batch_size_stay_in_bounds(
+            reds in proptest::collection::vec(proptest::bool::ANY, 0..40),
+            max in 1usize..16,
+        ) {
+            let mut w = SpeculativeWindow::new(max);
+            for r in &reds {
+                if *r { w.on_red() } else { w.on_merge() }
+                prop_assert!((1..=max).contains(&w.size()));
+            }
+            prop_assert!((1..=max).contains(&batch_size(max, &reds)));
         }
 
         // Footprint overlap is symmetric.

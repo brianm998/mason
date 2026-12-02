@@ -4838,7 +4838,14 @@ fn print_digest(r: &serde_json::Value) {
             n("interventions")
         ),
     }
-    println!("Tokens per landed task: not recorded");
+    match r["tokens_per_landed"].as_u64() {
+        Some(v) => println!(
+            "Tokens per landed task: {v} (input + output; recorded for {} of {} landed)",
+            n("tokens_tasks"),
+            n("landed")
+        ),
+        None => println!("Tokens per landed task: not recorded"),
+    }
     print_digest_projects(r);
     println!("Time by state:");
     if let Some(m) = r["time_by_state_ms"].as_object() {

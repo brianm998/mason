@@ -439,6 +439,7 @@ base     = "develop"
 window   = "20m"        # collect from the oldest ready task
 max_size = 0            # 0 means no cap
 parallel = 2            # extra batches only if files and suites don't overlap
+speculate = 4           # stack batches on running ones, window of up to 4 (0: off)
 
 [[tier]]  name = "task";      suites = ["lint", "unit"]
 [[tier]]  name = "batch";     suites = ["integration"]; ci = "github-actions"

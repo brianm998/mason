@@ -406,7 +406,8 @@ impl Daemon {
             crate::targets::spawn(&d);
             crate::update::spawn_checker(&d);
             d.progress_cleanup();
-            // Before anything is claimed or launched.
+            // Before anything is claimed or launched, so every event of this run is exported.
+            crate::telemetry::spawn(&d);
             crate::agentbin::check_all(&d);
             // A test's daemon measures nothing of the machine, so it does neither.
             if measures_machine {
