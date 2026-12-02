@@ -216,6 +216,7 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput) {
                 prompt: &prompt_b,
                 // The one-shot note is attempt A's to keep.
                 keep_note: &|| {},
+                parks: false,
                 ..*input
             };
             let done = run_session(&alt, &input, &other).map(|s| test(&alt, &other, s));
@@ -224,6 +225,7 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput) {
         });
         let input = SessionInput {
             prompt: &prompt_a,
+            parks: false,
             ..*input
         };
         let a = run_session(c, &input, &dir);
