@@ -741,6 +741,35 @@ pub struct ParseState {
     context: ContextTrack,
     /// Assistant messages seen so far, for the turn of a file edit.
     turns: u32,
+    /// The id of the message whose cache figures were last sent: one message is streamed as
+    /// several lines that repeat its usage.
+    last_cache_msg: Option<String>,
+}
+
+/// What a main-conversation message read from the prompt cache and wrote to it, once per
+/// message. The write is split by lifetime when the usage's `cache_creation` object says.
+fn cache_turn(message: &Value, last: &mut Option<String>) -> Option<AgentEvent> {
+    let u = &message["usage"];
+    let read = num(u, "cache_read_input_tokens").unwrap_or(0);
+    let wrote = num(u, "cache_creation_input_tokens").unwrap_or(0);
+    if read == 0 && wrote == 0 {
+        return None;
+    }
+    if let Some(id) = message["id"].as_str() {
+        if last.as_deref() == Some(id) {
+            return None;
+        }
+        *last = Some(id.to_string());
+    }
+    let by = &u["cache_creation"];
+    let write_5m = num(by, "ephemeral_5m_input_tokens").unwrap_or(0);
+    let write_1h = num(by, "ephemeral_1h_input_tokens").unwrap_or(0);
+    Some(AgentEvent::CacheTurn {
+        read,
+        write_5m,
+        write_1h,
+        write_other: wrote.saturating_sub(write_5m + write_1h),
+    })
 }
 
 /// What is known of the context window's fill.
@@ -1205,6 +1234,7 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
             // A subagent's messages fill its own window, not this session's.
             if v["parent_tool_use_id"].is_null() {
                 out.extend(st.context.message(&v["message"]["usage"]));
+                out.extend(cache_turn(&v["message"], &mut st.last_cache_msg));
             }
             st.turns += 1;
             for block in v["message"]["content"].as_array().into_iter().flatten() {
@@ -1427,6 +1457,25 @@ pub fn final_outcome(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_message_reports_its_cache_write_by_lifetime_once() {
+        let m = serde_json::json!({"id": "m1", "usage": {
+            "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 700,
+            "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 500}}});
+        let mut last = None;
+        assert_eq!(
+            cache_turn(&m, &mut last),
+            Some(AgentEvent::CacheTurn {
+                read: 1000,
+                write_5m: 100,
+                write_1h: 500,
+                write_other: 100
+            })
+        );
+        // The same message streamed again is not counted twice.
+        assert_eq!(cache_turn(&m, &mut last), None);
+    }
+
     use super::*;
     use mason_adapter_api::StepKind;
 

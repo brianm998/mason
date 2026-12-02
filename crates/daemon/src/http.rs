@@ -639,6 +639,16 @@ async fn proposals_list(
     Ok(Json(json!({"proposals": v})))
 }
 
+async fn proposals_held(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    let v = crate::proposals::held_json(&d);
+    Ok(Json(json!({"held": v})))
+}
+
+async fn proposals_held_drop(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let gone = d.store.drop_held_proposal(id).map_err(store_err)?;
+    Ok(Json(json!({"dropped": gone})))
+}
+
 async fn proposal_show(Shared(d): Shared<Arc<Daemon>>, Path(task): Path<u64>) -> Res {
     let d2 = d.clone();
     let v = d
@@ -4892,6 +4902,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/pending-issues", get(pending_issues))
         .route("/proposals", get(proposals_list).post(proposal_file))
         .route("/proposals/poll", post(proposals_poll))
+        .route("/proposals/held", get(proposals_held))
+        .route("/proposals/held/{id}/drop", post(proposals_held_drop))
         .route("/proposals/{task}", get(proposal_show))
         .route("/proposals/{task}/{act}", post(proposal_act))
         .route("/projects/{name}/improve", post(improve_start))

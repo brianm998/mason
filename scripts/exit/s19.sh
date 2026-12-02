@@ -157,10 +157,9 @@ m definition show | grep -q 'check'
 if out=$(m extension approve junit-parser 2>&1); then echo "a refused extension was approved" >&2; exit 1; fi
 echo "   $out"
 
-echo "== 2. before approval the step fails, naming the command, and the plugin does not run"
+echo "== 2. before approval the task waits (no round spent), and the plugin does not run"
 t0=$(add "first task")
-wait_state "$t0" failed 60
-m task show "$t0" | grep -q 'needs approval: mason extension approve migration-check'
+wait_for_task "$t0" 'extension migration-check [0-9a-f]* needs approval' 60
 m task show "$t0" | grep 'needs approval' | head -1
 [ ! -e "$root/ran.log" ] || { echo "the plugin ran without approval" >&2; exit 1; }
 [ ! -e "$root/c/trust/web.toml" ]
@@ -179,9 +178,12 @@ grep -q "$h1" "$root/c/trust/web.toml"
 grep -q "by = \"$owner\"" "$root/c/trust/web.toml"
 echo "   approved $h1, recorded in the config dir (outside the repository):"
 sed 's/^/     /' "$root/c/trust/web.toml"
+wait_for_task "$t0" 'sign-off' 60
+[ "$(lines)" = 1 ]
+echo "   the waiting task went on by itself once the approval was recorded"
 t1=$(add "second task")
 wait_for_task "$t1" 'sign-off' 60
-[ "$(lines)" = 1 ]
+[ "$(lines)" = 2 ]
 cat "$root/ran.log"
 [ -d "$root/c/extensions/$h1" ]
 echo "   it ran, from the approved copy in the config dir; the task went on to the next step"
@@ -212,14 +214,12 @@ echo "   old hash $h1"; echo "   new hash $h2"
 m extension list | grep -q '^migration-check  changed'
 before=$(lines)
 t3=$(add "fourth task")
-wait_state "$t3" failed 60
-m task show "$t3" | grep -q 'needs approval: mason extension approve migration-check'
+wait_for_task "$t3" 'extension migration-check [0-9a-f]* needs approval' 60
 m task show "$t3" | grep 'needs approval' | head -1
 [ "$(lines)" = "$before" ]
 echo "   (the old approval does not apply to the new hash; the plugin did not run)"
 m extension approve migration-check
-t4=$(add "fifth task")
-wait_for_task "$t4" 'sign-off' 60
+wait_for_task "$t3" 'sign-off' 60
 [ "$(lines)" = $((before + 1)) ]
 echo "   approved again: it runs"
 

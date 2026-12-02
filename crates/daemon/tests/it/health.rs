@@ -48,13 +48,24 @@ fn world_with(
     health_turns: Value,
     self_cfg: &str,
 ) -> (Scratch, Arc<Daemon>, mason_core::TaskId, tempfile::TempDir) {
+    world_cfg(health_turns, self_cfg, |_| {})
+}
+
+fn world_cfg(
+    health_turns: Value,
+    self_cfg: &str,
+    tune: impl FnOnce(&mut mason_daemon::config::DaemonConfig),
+) -> (Scratch, Arc<Daemon>, mason_core::TaskId, tempfile::TempDir) {
     let (g, gate) = gate_dir();
     let s = Scratch::new(
         "test -f hello.txt",
         json!({"steps": {"explore": [explore_turn()], "develop": [held(&gate)], "health": health_turns}}),
     );
     s.write_project("scratch", "test -f hello.txt", self_cfg);
-    let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
+    let d = s.start_with(|c| {
+        c.owner_names = vec!["brian".to_string()];
+        tune(c);
+    });
     let t = file_task_as(
         &d,
         "Slow",
@@ -605,4 +616,38 @@ fn a_failed_update_is_logged_with_its_target_and_error_and_its_recovery_with_the
             "{kind}: {h}"
         );
     }
+}
+
+#[test]
+fn a_health_proposal_refused_by_the_cap_is_held_and_counted_once_per_title() {
+    let (_s, d, _t, _g) = world_cfg(
+        json!([submit(json!({"summary": "x", "false_alarm": {"why": "w"}}))]),
+        "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
+        |c| c.health.health_proposals_per_week = 0,
+    );
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let id = d.project(pid).unwrap().id.clone();
+    let one = json!({"finding": "stuck:queue", "title": "Let the queue start work after a stall",
+        "body": "The queue held work while slots were free.",
+        "evidence": "README:1 shows the scratch repository the finding was seen in."});
+    let sid = d
+        .store
+        .add_owner_session(None, "health", "default", "health", 1)
+        .unwrap();
+    for _ in 0..2 {
+        health::apply(
+            &d,
+            sid,
+            pid,
+            &json!({"summary": "p", "proposed": [one.clone()]}),
+            later(),
+        );
+    }
+    assert!(d.store.proposals_in(&id).unwrap().is_empty());
+    let held = d.store.held_proposals().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].count, 2);
+    let p = mason_daemon::proposals::held_prompt(&d);
+    assert!(p.contains("Let the queue start work after a stall"), "{p}");
+    assert!(p.contains("seen 2 times"), "{p}");
 }

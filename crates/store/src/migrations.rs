@@ -1043,10 +1043,27 @@ const STEPS: &[&str] = &[
          at_ms        INTEGER NOT NULL,
          PRIMARY KEY (task, suite, round)
      );",
+    // (#1494) a proposal the weekly caps refused, kept so the owner sees it and later health
+    // sessions cite it instead of deriving it again; one row per duplicate group, with a count.
+    "CREATE TABLE held_proposals (
+         id        INTEGER PRIMARY KEY AUTOINCREMENT,
+         project   TEXT NOT NULL,
+         source    TEXT NOT NULL,
+         from_task INTEGER,
+         title     TEXT NOT NULL,
+         body      TEXT NOT NULL,
+         evidence  TEXT NOT NULL,
+         reason    TEXT NOT NULL,
+         count     INTEGER NOT NULL,
+         first_at  INTEGER NOT NULL,
+         last_at   INTEGER NOT NULL
+     );",
     // (#1549) the merge base the task's last green test step ran against, so a later step can
     // tell the task's own changes from base commits folded in since. Empty: not recorded.
     // Additive.
     "ALTER TABLE task_step_greens ADD COLUMN base TEXT NOT NULL DEFAULT '';",
+    // (#1499) exit scripts that never started ('not run: out of time') were logged as flakes.
+    "DELETE FROM flaky WHERE test LIKE '%(not run:%';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

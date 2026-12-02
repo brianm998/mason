@@ -178,6 +178,22 @@ pub fn hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
+/// Does the card ask the owner to approve an extension and offer "I have approved it" as an
+/// answer? That answer is taken on trust and nothing checks it (task 1496).
+fn claims_extension_approval(ask: &str, why: &str, options: &[CardOption]) -> bool {
+    let about = format!("{ask} {why}").to_lowercase();
+    if !about.contains("extension") || !about.contains("approv") {
+        return false;
+    }
+    options.iter().any(|o| {
+        let l = o.label.to_lowercase();
+        l.contains("i have approved")
+            || l.contains("i've approved")
+            || l.contains("i approved")
+            || l.contains("already approved")
+    })
+}
+
 fn sentences(s: &str) -> usize {
     let chars: Vec<char> = s.trim().chars().collect();
     let mut n = 1;
@@ -298,6 +314,12 @@ pub fn parse(a: &Value) -> Result<Card, Vec<String>> {
         }
         Some(o) => p.push(format!("options: need 2 to 4, found {}", o.len())),
         None => p.push("options: required, 2 to 4 complete answers".into()),
+    }
+    if claims_extension_approval(&ask, &why, &options) {
+        p.push(
+            "options: an extension is approved by the owner's Approve card or `mason extension approve`, never by an answer saying it was; do not offer \"I have approved it\", and point at the card"
+                .into(),
+        );
     }
     let evidence = evidence_lines(a.get("evidence"), &mut p);
     let links = match a.get("links") {
@@ -524,6 +546,18 @@ mod tests {
         let mut v = good();
         mutate(&mut v);
         parse(&v).unwrap_err()
+    }
+
+    #[test]
+    fn an_extension_approval_cannot_be_claimed_in_an_answer() {
+        let p = problems(|v| {
+            v["ask"] = json!("Please run mason extension approve horizon-corpus?");
+            v["options"] = json!([
+                {"label": "I have approved it: submit the branch", "recommended": true},
+                {"label": "Leave the task waiting for now"}
+            ]);
+        });
+        assert!(p.iter().any(|m| m.contains("never by an answer")), "{p:?}");
     }
 
     #[test]
