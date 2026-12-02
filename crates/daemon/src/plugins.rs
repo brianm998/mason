@@ -14,6 +14,7 @@
 
 use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
+use mason_core::{Activity, EventKind, WaitReason};
 use mason_definition::model::StepType;
 use mason_definition::Capabilities;
 use mason_landing::git;
@@ -665,7 +666,77 @@ fn request(c: &crate::jobs::Ctx) -> StepRequest {
     }
 }
 
-/// Run a plugin's step. The step fails, naming the command, unless the owner approved
+/// The wait reason of a step whose extension the owner has not approved.
+pub fn approval_wait_reason(name: &str, hash: &str) -> String {
+    format!(
+        "extension {name} {} needs approval",
+        &hash[..hash.len().min(12)]
+    )
+}
+
+/// Is `why` the reason [`approval_wait_reason`] makes?
+pub fn is_approval_wait(why: &str) -> bool {
+    why.starts_with("extension ") && why.ends_with(" needs approval")
+}
+
+/// A step on an extension the owner has not approved is not a red: the agent cannot fix it and
+/// no round is spent. The task waits, holding no slot, and the step goes on when exactly these
+/// bytes are approved (by the Approve action or `mason extension approve`). `false` when the
+/// task went away meanwhile (task 1496).
+fn wait_for_approval(c: &crate::jobs::Ctx, name: &str, hash: &str) -> bool {
+    c.release_lease();
+    let on = approval_wait_reason(name, hash);
+    if !c.emit(EventKind::WaitStarted {
+        task: c.task,
+        on: on.clone(),
+        class: Some("extension-approval".into()),
+    }) {
+        return false;
+    }
+    c.d.progress_report(c.run, |p, now| p.set_message(&on, now));
+    loop {
+        if approved(&c.d.cfg.config_dir, &c.project.id, name, hash).is_some() {
+            c.emit(EventKind::WaitEnded { task: c.task });
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        match c.d.world() {
+            Ok(w) if w.open_run(c.task) == Some(c.run) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// The alerts for tasks waiting on an unapproved extension: the owner's card, with the
+/// action that approves it (the same as `POST .../extensions/<name>/approve`).
+pub fn approval_alerts(d: &Daemon) -> Vec<(String, String, String)> {
+    let Ok(w) = d.world() else { return vec![] };
+    let mut out = vec![];
+    for t in w.tasks.values() {
+        let Activity::Waiting(WaitReason::On(why)) = &t.activity else {
+            continue;
+        };
+        if !is_approval_wait(why) {
+            continue;
+        }
+        let project = d
+            .project(t.project)
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
+        let name = why.split_whitespace().nth(1).unwrap_or_default();
+        out.push((
+            format!("extension-approval:{}", t.id.0),
+            "needs_you".into(),
+            format!(
+                "Task #{}: {why}. Approve: mason extension approve {name} --project {project}",
+                t.id.0
+            ),
+        ));
+    }
+    out
+}
+
+/// Run a plugin's step. The step waits for the owner's approval unless the owner approved
 /// exactly the bytes about to run.
 pub fn plugin_job(c: &crate::jobs::Ctx) {
     use mason_definition::graph::Outcome;
@@ -678,16 +749,10 @@ pub fn plugin_job(c: &crate::jobs::Ctx) {
         ));
     };
     let name = ext.dir.clone();
-    if approved(&c.d.cfg.config_dir, &c.project.id, &name, &ext.hash).is_none() {
-        let seen = approvals(&c.d.cfg.config_dir, &c.project.id)
-            .iter()
-            .any(|a| a.name == name);
-        return c.fail(format!(
-            "needs approval: mason extension approve {name} --project {} (extension `{name}` {} has not been approved{})",
-            c.project.id,
-            &ext.hash[..12],
-            if seen { "; it changed since it was last approved" } else { "" }
-        ));
+    if approved(&c.d.cfg.config_dir, &c.project.id, &name, &ext.hash).is_none()
+        && !wait_for_approval(c, &name, &ext.hash)
+    {
+        return; // the task went away while it waited
     }
     let dir = match materialize(&c.d.cfg.config_dir, ext) {
         Ok(d) => d,
@@ -774,5 +839,18 @@ pub fn plugin_job(c: &crate::jobs::Ctx) {
             )),
         ),
         Err(e) => c.fail(format!("plugin `{name}` failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod approval_wait_tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_reason_names_the_extension_and_twelve_hash_characters() {
+        let r = approval_wait_reason("horizon-corpus", "071613dfcc7c9999");
+        assert_eq!(r, "extension horizon-corpus 071613dfcc7c needs approval");
+        assert!(is_approval_wait(&r));
+        assert!(!is_approval_wait("environment problem: disk"));
     }
 }
