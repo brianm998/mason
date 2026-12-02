@@ -14,7 +14,7 @@
 use crate::glob;
 use crate::model::Narrow;
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One test unit: a whole test file, or one class of a file split by `narrow_split`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +65,143 @@ pub struct Change<'a> {
     pub paths: &'a [String],
     /// Lines added or changed, per changed test file (1-based, in the new file).
     pub added: &'a BTreeMap<String, Vec<u32>>,
+    /// Star's coverage map, when the suite has `narrow_map` and it could be read (#1522).
+    pub map: Option<&'a MapView<'a>>,
+}
+
+/// Star's per-test coverage map (`docs/test-impact-map.md` in star), schema 1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    /// The commit the map measured, without a `+changes` suffix.
+    pub commit: String,
+    /// The checkout the map measured was not clean: no file of it can be trusted.
+    pub dirty: bool,
+    /// The classes that were run, named as `narrow_each` takes them.
+    pub classes: Vec<String>,
+    /// Classes that failed or recorded nothing: always selected.
+    pub incomplete: Vec<String>,
+    sets: Vec<Vec<usize>>,
+    files: BTreeMap<String, Vec<(u32, u32, usize)>>,
+}
+
+impl Coverage {
+    /// The map in `text`, or why it is unusable (not JSON, another schema, indexes out of range).
+    pub fn parse(text: &str) -> Result<Coverage, String> {
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if v["schema"].as_u64() != Some(1) {
+            return Err("an unknown schema".into());
+        }
+        let strings = |k: &str| -> Result<Vec<String>, String> {
+            v[k].as_array()
+                .ok_or(format!("no `{k}`"))?
+                .iter()
+                .map(|x| x.as_str().map(str::to_string).ok_or(format!("bad `{k}`")))
+                .collect()
+        };
+        let classes = strings("classes")?;
+        let incomplete = strings("incomplete")?;
+        let sets: Vec<Vec<usize>> = v["sets"]
+            .as_array()
+            .ok_or("no `sets`")?
+            .iter()
+            .map(|s| {
+                s.as_array()
+                    .ok_or("bad `sets`")?
+                    .iter()
+                    .map(|i| {
+                        i.as_u64()
+                            .map(|i| i as usize)
+                            .filter(|i| *i < classes.len())
+                            .ok_or("a class index out of range")
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<_, _>>()?;
+        let mut files = BTreeMap::new();
+        for (path, ranges) in v["files"].as_object().ok_or("no `files`")? {
+            let mut out = vec![];
+            for r in ranges.as_array().ok_or("bad `files`")? {
+                let g = |i: usize| r[i].as_u64().map(|n| n as u32);
+                match (g(0), g(1), g(2)) {
+                    (Some(a), Some(b), Some(set)) if (set as usize) < sets.len() => {
+                        out.push((a, b, set as usize))
+                    }
+                    _ => return Err(format!("a bad range in {path}")),
+                }
+            }
+            files.insert(path.clone(), out);
+        }
+        let commit = v["commit"].as_str().ok_or("no `commit`")?;
+        Ok(Coverage {
+            commit: commit.split('+').next().unwrap_or("").to_string(),
+            dirty: commit.contains('+'),
+            classes,
+            incomplete,
+            sets,
+            files,
+        })
+    }
+}
+
+/// A [`Coverage`] and what the daemon found out about this change against it.
+pub struct MapView<'a> {
+    pub coverage: &'a Coverage,
+    /// Changed paths that differ between the map's commit and the change's base.
+    pub stale: &'a BTreeSet<String>,
+    /// Per changed path, the lines of its old side (the base's) the change touches.
+    pub old_lines: &'a BTreeMap<String, Vec<u32>>,
+}
+
+/// What the map says about one changed source file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MapUse {
+    /// The tests that run the changed lines.
+    Mapped(BTreeSet<String>),
+    /// The map cannot say; the name-based rule picks for this file.
+    Fallback(String),
+}
+
+/// Per changed path that is not a test file, what the map says (none without a map).
+pub fn map_uses(
+    n: &Narrow,
+    files: &BTreeMap<String, String>,
+    change: &Change,
+) -> BTreeMap<String, MapUse> {
+    let Some(view) = change.map else {
+        return BTreeMap::new();
+    };
+    let names: BTreeSet<String> = units(n, files).into_iter().map(|u| u.name).collect();
+    let cov = view.coverage;
+    let mut out = BTreeMap::new();
+    for p in change.paths.iter().filter(|p| !glob::matches(&n.tests, p)) {
+        let fall = |why: String| MapUse::Fallback(why);
+        let use_ = (|| {
+            let Some(ranges) = cov.files.get(p) else {
+                return fall("absent from the map".into());
+            };
+            if cov.dirty || view.stale.contains(p) {
+                return fall("stale: changed since the map's commit".into());
+            }
+            let lines = view.old_lines.get(p).map(Vec::as_slice).unwrap_or(&[]);
+            if lines.is_empty() {
+                return fall("no old line to look up".into());
+            }
+            let mut got = BTreeSet::new();
+            for l in lines {
+                let Some((_, _, set)) = ranges.iter().find(|(a, b, _)| (*a..=*b).contains(l))
+                else {
+                    return fall(format!("line {l} is not in the map"));
+                };
+                got.extend(cov.sets[*set].iter().map(|i| cov.classes[*i].clone()));
+            }
+            if let Some(c) = got.iter().find(|c| !names.contains(*c)) {
+                return fall(format!("the map's test {c} matches no test unit"));
+            }
+            MapUse::Mapped(got)
+        })();
+        out.insert(p.clone(), use_);
+    }
+    out
 }
 
 /// Why a pick is not a plain narrowing.
@@ -129,10 +266,29 @@ fn picked_units(
     change: &Change,
     all: &[Unit],
 ) -> Vec<Unit> {
+    let uses = map_uses(n, files, change);
+    let mut mapped: BTreeSet<String> = BTreeSet::new();
+    for u in uses.values() {
+        if let MapUse::Mapped(m) = u {
+            mapped.extend(m.iter().cloned());
+        }
+    }
+    let any_mapped = uses.values().any(|u| matches!(u, MapUse::Mapped(_)));
+    if let (true, Some(view)) = (any_mapped, change.map) {
+        // A class that failed, or one the map does not list, is not ruled out by it.
+        let cov = view.coverage;
+        mapped.extend(cov.incomplete.iter().cloned());
+        mapped.extend(
+            all.iter()
+                .filter(|u| !cov.classes.contains(&u.name))
+                .map(|u| u.name.clone()),
+        );
+    }
     let stems: Vec<Regex> = change
         .paths
         .iter()
         .filter(|p| !glob::matches(&n.tests, p))
+        .filter(|p| !matches!(uses.get(*p), Some(MapUse::Mapped(_))))
         .filter_map(|p| stem(p))
         .filter(|s| s.chars().count() >= 4)
         .filter_map(|s| Regex::new(&format!(r"\b{}\b", regex::escape(&s))).ok())
@@ -145,7 +301,7 @@ fn picked_units(
                         .added
                         .get(&u.file)
                         .is_some_and(|ls| ls.iter().any(|l| (u.lines.0..=u.lines.1).contains(l))));
-            edited || {
+            edited || mapped.contains(&u.name) || {
                 let text = files.get(&u.file).map(String::as_str).unwrap_or("");
                 let body: String = text
                     .lines()
@@ -264,6 +420,7 @@ mod tests {
             each: "--tests {}".into(),
             never: vec!["app/*.kts".into()],
             smoke: vec![],
+            map: None,
         }
     }
 
@@ -308,6 +465,7 @@ mod tests {
             &Change {
                 paths: &p,
                 added: &added,
+                map: None,
             },
         )
         .expect("narrowed");
@@ -339,6 +497,7 @@ mod tests {
                 &Change {
                     paths: &p,
                     added: &added,
+                    map: None,
                 },
             )
             .is_none()
@@ -368,6 +527,7 @@ mod tests {
             each: "-only-testing:starTests/{}".into(),
             never: vec![],
             smoke: vec![],
+            map: None,
         };
         let text = "import XCTest\nclass AlphaTests: XCTestCase {\n  func testA() {}\n}\nclass DropZoneTests: XCTestCase {\n  func testDrop() {}\n  func testNew() {}\n}\nclass GammaTests: XCTestCase {\n  func testG() {}\n}\nclass DeltaTests: XCTestCase {\n  func testD() { FinderStyleDropZone() }\n}\nclass EpsilonTests: XCTestCase {\n}\n";
         let f = files(&[("gui/starTests/starTests.swift", text)]);
@@ -382,6 +542,7 @@ mod tests {
             &Change {
                 paths: &p,
                 added: &added,
+                map: None,
             },
         )
         .expect("narrowed");
@@ -402,6 +563,7 @@ mod tests {
             each: each.into(),
             never: vec![],
             smoke: vec![],
+            map: None,
         }
     }
 
