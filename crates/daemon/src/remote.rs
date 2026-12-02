@@ -8136,6 +8136,39 @@ mod tests {
     }
 
     #[test]
+    fn a_prefixed_exit_check_splits_by_its_grant_and_waits_below_the_minimum() {
+        let mk = |shards: u32, granted: u32| {
+            let rs = spec_for(
+                "p",
+                "x",
+                None,
+                "MASON_EXIT_ONLY='a b' bash scripts/run-changed-exit-scripts.sh",
+                Duration::from_secs(60),
+                &[],
+                "ubuntu-latest",
+                "",
+            );
+            split_for_grant(rs, shards, "shard-cmd", Some(granted), false, |n| {
+                vec![vec![]; n as usize]
+            })
+        };
+        // exit-scripts, 4 shards: 4 units give 4 jobs; 2 is the least; 1 waits.
+        assert_eq!(mk(4, 4).shards, 4);
+        assert!(mk(4, 4).too_few_runners().is_none());
+        assert!(mk(4, 2).too_few_runners().is_none());
+        assert!(mk(4, 1).too_few_runners().is_some());
+        // cargo-workspace, 8 shards: 8 give 8 jobs; 4 is the least; 3 waits.
+        assert_eq!(mk(8, 8).shards, 8);
+        assert_eq!(min_shards(8), 4);
+        assert!(mk(8, 4).too_few_runners().is_none());
+        assert!(mk(8, 3).too_few_runners().is_some());
+        // A check narrowed to named tests has no shards: whole, never held back.
+        let whole = mk(0, 1);
+        assert_eq!(whole.shards_wanted, 0);
+        assert!(whole.too_few_runners().is_none());
+    }
+
+    #[test]
     fn a_sharded_run_says_how_many_shards_are_done() {
         let mut jobs: Vec<_> = (1..=8)
             .map(|k| {
