@@ -206,7 +206,9 @@ pub fn assemble(i: &Inputs, node_name: &dyn Fn(&str) -> String) -> Option<Wait> 
             ..Default::default()
         });
     }
-    let c = i.check.as_ref()?;
+    // A run out on GitHub or a node needs no record of the check to be named.
+    let fallback = Check::default();
+    let c = i.check.as_ref().unwrap_or(&fallback);
     // Queued: a broker wait, or the request for a runner unit.
     let queued: Option<Queue> = i.queue.clone().or_else(|| {
         i.waits_for_runner.then(|| Queue {
