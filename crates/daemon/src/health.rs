@@ -727,8 +727,10 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
              rounds, however busy it is): read the task's last check results and the agent's last \
              messages (the progress lines below, `mason task show <id>`), then either restart the \
              round with a note (`acted` with action `restart_round`: the task and the reason, \
-             which becomes the note; the same as `mason task retry <id> --from develop --restart \
-             --message ...`; when the red check says `0 failing` and an open run is on a node, \
+             which becomes the note; the same as `mason task retry <id> --from <step> --restart \
+             --message ...`; for a task stuck in its test step, restart from `test` (the \
+             default there, argument `from`); restart from `develop` only when the code needs \
+             another round; when the red check says `0 failing` and an open run is on a node, \
              say so in the note and recommend running on this Mac, since a restart re-dispatches \
              to the same node), or propose a fix, or ask the owner (`needs_owner`). The daemon \
              refuses `restart_round` and `release_holder` on a task that is in a running landing \
@@ -938,7 +940,7 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
             let action = x["action"].as_str().unwrap_or("");
             let task = x["task"].as_u64().unwrap_or(0);
             let reason = x["reason"].as_str().unwrap_or("");
-            let r = act(d, action, task, reason, false);
+            let r = act_from(d, action, task, reason, false, x["from"].as_str());
             crate::attention::intervene(
                 d,
                 &format!("health_{action}"),
@@ -1067,6 +1069,20 @@ fn file(d: &Arc<Daemon>, sid: u64, pid: ProjectId, key: &str, x: &Value) -> Stri
     }
 }
 
+/// The step a `restart_round` starts again from. A task stuck in its test step has finished,
+/// accepted code (it is only in `test` after its develop round was accepted), so it restarts
+/// there unless the caller asks for `develop`; any other task restarts develop.
+fn restart_target(state: State, from: Option<&str>) -> Result<&'static str, String> {
+    match from.map(str::trim).filter(|f| !f.is_empty()) {
+        Some("develop") => Ok("develop"),
+        Some("test") if state == State::Testing => Ok("test"),
+        Some("test") => Err("only a task in its test step restarts from `test`".into()),
+        Some(other) => Err(format!("restart from `develop` or `test`, not {other:?}")),
+        None if state == State::Testing => Ok("test"),
+        None => Ok("develop"),
+    }
+}
+
 /// One owner-safe action, as the owner could take it. `owner`: the owner chose it; otherwise it
 /// is held to what an automated actor may do to a task that is making progress (decision 1447).
 pub(crate) fn act(
@@ -1075,6 +1091,19 @@ pub(crate) fn act(
     task: u64,
     reason: &str,
     owner: bool,
+) -> Result<String, String> {
+    act_from(d, action, task, reason, owner, None)
+}
+
+/// [`act`] with the step `restart_round` starts from (`develop` or `test`; none: the step the
+/// task is in, when that is `test`, else `develop`).
+pub(crate) fn act_from(
+    d: &Arc<Daemon>,
+    action: &str,
+    task: u64,
+    reason: &str,
+    owner: bool,
+    from: Option<&str>,
 ) -> Result<String, String> {
     if !HEALTH_ACTIONS.contains(&action) {
         return Err(format!("{action:?} is not an allowed action"));
@@ -1114,12 +1143,13 @@ pub(crate) fn act(
             if reason.trim().is_empty() {
                 return Err("a restart needs a note for the next round".into());
             }
+            let to = restart_target(t.state, from)?;
             drop(w);
             crate::http::retry_task(
                 d,
                 task,
                 crate::http::RetryAsk {
-                    to: Some("develop".into()),
+                    to: Some(to.into()),
                     seen: Some(latest),
                     restart: true,
                     message: Some(reason.to_string()),
@@ -1418,5 +1448,23 @@ mod load_tests {
         std::fs::write(&f, "37\n").unwrap();
         assert_eq!(load_reading(None, Some(f.into())), (Some(37), Some("file")));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restart_round_starts_from_the_step_the_task_is_stuck_in() {
+        use super::restart_target;
+        assert_eq!(restart_target(State::Testing, None), Ok("test"));
+        assert_eq!(restart_target(State::Testing, Some("test")), Ok("test"));
+        assert_eq!(
+            restart_target(State::Testing, Some("develop")),
+            Ok("develop")
+        );
+        assert_eq!(restart_target(State::Developing, None), Ok("develop"));
+        assert_eq!(
+            restart_target(State::Developing, Some("develop")),
+            Ok("develop")
+        );
+        assert!(restart_target(State::Developing, Some("test")).is_err());
+        assert!(restart_target(State::Testing, Some("land")).is_err());
     }
 }
