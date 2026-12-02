@@ -148,6 +148,9 @@ pub struct TaskFact {
     /// Of `in_state_ms`, the time spent waiting for rationed capacity ([`capacity_wait_ms`]):
     /// `stuck:long` does not count it.
     pub capacity_wait_ms: u64,
+    /// The step is held for the owner's approval of a self-hosting change: a silent host
+    /// is waiting for a decision, not stuck.
+    pub held: bool,
     /// Of `in_state_ms`, a landing's CI time in which it completed jobs: `stuck:long` does not
     /// count it for a landing. Other states ignore it.
     pub ci_progress_ms: u64,
@@ -644,7 +647,11 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     }
     for (t, ms) in &x.silent_hosts {
         // A host waiting on a resource is reported by stuck:wait, not as silent.
-        let waiting = x.tasks.iter().any(|k| k.id == *t && k.waiting.is_some());
+        // A host held for the owner's approval waits for a decision, not a resource.
+        let waiting = x
+            .tasks
+            .iter()
+            .any(|k| k.id == *t && (k.waiting.is_some() || k.held));
         if *ms > l.host_silent_ms && !waiting {
             out.push(f(
                 format!("stuck:host:{t}"),
@@ -991,6 +998,7 @@ mod tests {
             holders: None,
             pool_wait: false,
             capacity_wait_ms: 0,
+            held: false,
             ci_progress_ms: 0,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
@@ -1043,6 +1051,7 @@ mod tests {
                 holders: None,
                 pool_wait,
                 capacity_wait_ms: capacity_min * MIN,
+                held: false,
                 ci_progress_ms: 0,
             }],
             rounds: vec![RoundFact {
@@ -1152,6 +1161,7 @@ mod tests {
                 holders: None,
                 pool_wait: false,
                 capacity_wait_ms: 0,
+                held: false,
                 ci_progress_ms: 0,
             }],
             rounds: vec![RoundFact {
@@ -1190,6 +1200,7 @@ mod tests {
                 holders: None,
                 pool_wait: false,
                 capacity_wait_ms: 0,
+                held: false,
                 ci_progress_ms: 0,
             }],
             load_pct: Some(40),
@@ -1211,6 +1222,7 @@ mod tests {
             holders: None,
             pool_wait: false,
             capacity_wait_ms: 0,
+            held: false,
             ci_progress_ms: 0,
         };
         let x = Facts {
@@ -1220,6 +1232,32 @@ mod tests {
         };
         assert!(!keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string()));
         t.waiting = None;
+        let x = Facts {
+            tasks: vec![t],
+            silent_hosts: vec![(9, 2 * H)],
+            ..Default::default()
+        };
+        assert!(keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string()));
+    }
+
+    #[test]
+    fn a_silent_host_held_for_approval_is_not_stuck() {
+        let mut t = TaskFact {
+            id: 9,
+            state: "landing".into(),
+            is_step: true,
+            in_state_ms: 2 * H,
+            silent_ms: 2 * H,
+            held: true,
+            ..Default::default()
+        };
+        let x = Facts {
+            tasks: vec![t.clone()],
+            silent_hosts: vec![(9, 2 * H)],
+            ..Default::default()
+        };
+        assert!(!keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string()));
+        t.held = false;
         let x = Facts {
             tasks: vec![t],
             silent_hosts: vec![(9, 2 * H)],
@@ -1241,6 +1279,7 @@ mod tests {
             holders: None,
             pool_wait: false,
             capacity_wait_ms: 0,
+            held: false,
             ci_progress_ms: 0,
         };
         let x = Facts {
@@ -1277,6 +1316,7 @@ mod tests {
             holders: None,
             pool_wait: true,
             capacity_wait_ms: 0,
+            held: false,
             ci_progress_ms: 0,
         };
         let x = |t: &TaskFact| Facts {
@@ -1365,6 +1405,7 @@ mod tests {
             holders: h,
             pool_wait: false,
             capacity_wait_ms: 0,
+            held: false,
             ci_progress_ms: 0,
         }
     }
