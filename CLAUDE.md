@@ -66,3 +66,9 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
   `MASON_TASK` an `xcodebuild` shim refuses any run that would execute a `*UITests` bundle
   (exit 69), and a `caffeinate` shim drops `-u`. Screenshot work renders offscreen
   (ImageRenderer / cacheDisplay).
+
+## Store
+
+Store migrations (`crates/store/src/migrations.rs`) are append-only: steps run by index from
+`user_version`. In a merge conflict there keep develop's steps first and put yours after them,
+then append your hash to `crates/store/migrations.lock` (the `migration_lock` test says what).
