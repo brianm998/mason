@@ -21,6 +21,9 @@ pub const KEEP_MS: u64 = 10 * 60 * 1000;
 /// the poll cancels it at the limit and then waits for its output.
 const LIMIT_MARGIN_MS: u64 = 10 * 60 * 1000;
 
+/// How long a node run may go unpolled before it counts as silent.
+const NODE_MISS_BUDGET_MS: u64 = 2 * 60 * 1000;
+
 #[derive(Clone, Debug, Default)]
 pub struct Job {
     pub name: String,
@@ -233,6 +236,19 @@ fn quiet_ms(
     }
 }
 
+/// How long a step waiting on a node run is silent: a run polled lately speaks from its last
+/// poll; one never polled, or whose last poll is older than the miss budget, is as silent as the
+/// step (#1492).
+fn node_quiet_ms(silent_ms: u64, since_ms: u64, polled_ms: Option<u64>, now: u64) -> u64 {
+    match polled_ms {
+        Some(p) if now.saturating_sub(p) < NODE_MISS_BUDGET_MS => {
+            silent_ms.min(now.saturating_sub(p))
+        }
+        Some(_) => silent_ms,
+        None => silent_ms.max(now.saturating_sub(since_ms)),
+    }
+}
+
 /// [`quiet_ms`] over the unfinished GitHub runs of `task` under `scope`: the least silent one
 /// speaks for the step.
 pub fn remote_quiet_ms(scope: &Path, task: u64, silent_ms: u64, now: u64) -> u64 {
@@ -240,8 +256,14 @@ pub fn remote_quiet_ms(scope: &Path, task: u64, silent_ms: u64, now: u64) -> u64
     reg()
         .iter()
         .filter(|e| e.scope == scope && e.task == task)
-        .filter(|e| e.finished_ms.is_none() && !e.waiting && !is_node_run(e))
-        .map(|e| quiet_ms(silent_ms, e.picked_ms, e.polled_ms, e.limit_ms, now))
+        .filter(|e| e.finished_ms.is_none() && !e.waiting)
+        .map(|e| {
+            if is_node_run(e) {
+                node_quiet_ms(silent_ms, e.since_ms, e.polled_ms, now)
+            } else {
+                quiet_ms(silent_ms, e.picked_ms, e.polled_ms, e.limit_ms, now)
+            }
+        })
         .fold(silent_ms, u64::min)
 }
 
@@ -560,6 +582,14 @@ mod tests {
         assert!(reported(quiet));
         // Just inside the margin it is excused.
         assert_eq!(remote_quiet_ms(&scope, 7, 100 * MIN, now - 1), MIN - 1);
+    }
+
+    #[test]
+    fn node_run_never_polled_past_the_budget_is_silent() {
+        let silent = 5 * MIN;
+        assert_eq!(node_quiet_ms(silent, 0, None, 30 * MIN), 30 * MIN);
+        assert_eq!(node_quiet_ms(silent, 0, Some(29 * MIN), 30 * MIN), MIN);
+        assert_eq!(node_quiet_ms(silent, 0, Some(10 * MIN), 30 * MIN), silent);
     }
 
     #[test]
