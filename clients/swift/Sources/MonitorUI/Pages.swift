@@ -669,6 +669,13 @@ struct TaskDetailPage: View {
             if !d.closing.isEmpty {
                 section("Tests", theme: theme) { LinkedText(model: model, text: d.closing).accessibilityIdentifier("detail:closing") }
             }
+            if !d.stepPhases.isEmpty {
+                section("Test step phases", theme: theme) {
+                    ForEach(Array(d.stepPhases.enumerated()), id: \.offset) { _, p in
+                        Text(stepPhaseText(p)).font(theme.small()).accessibilityIdentifier("detail:phase")
+                    }
+                }
+            }
             if !d.reviewFindings.isEmpty {
                 section("Review findings", theme: theme) {
                     ForEach(Array(d.reviewFindings.enumerated()), id: \.offset) { _, f in
@@ -1447,4 +1454,16 @@ struct RunningOnLine: View {
             }
         }
     }
+}
+
+
+/// One row of a test step's phase timeline: "run 5  cargo-workspace  run 45:50 on 1 of 8 runners" (#1587).
+func stepPhaseText(_ p: Mason_V1_StepPhase) -> String {
+    let s = Int(p.endMs >= p.startMs ? (p.endMs - p.startMs) / 1000 : 0)
+    let span = s >= 3600
+        ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+        : String(format: "%d:%02d", s / 60, s % 60)
+    let what = p.phase == "wait" ? "waited" : p.phase
+    let on = p.wanted > 0 ? " on \(p.granted) of \(p.wanted) runners" : ""
+    return "run \(p.run)  \(p.suite)  \(what) \(span)\(on)"
 }

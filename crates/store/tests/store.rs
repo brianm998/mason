@@ -1678,3 +1678,37 @@ fn a_diagnosis_added_with_its_card_is_never_read_without_it() {
     assert_eq!(rows[0].id, id);
     assert_eq!(rows[0].card, format!("{{\"id\":{id}}}"));
 }
+
+#[test]
+fn step_phases_are_read_back_in_order_and_a_repeat_replaces_its_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path().join("s.db")).unwrap();
+    let p = |run, suite: &str, phase: &str, start, end, granted| mason_store::StepPhase {
+        task: 7,
+        run,
+        suite: suite.into(),
+        phase: phase.into(),
+        start_ms: start,
+        end_ms: end,
+        granted,
+        wanted: granted.map(|_| 8),
+    };
+    let run = p(3, "cargo", "run", 200, 900, Some(1));
+    let wait = p(3, "cargo", "wait", 100, 200, None);
+    s.put_step_phase(&run).unwrap();
+    s.put_step_phase(&wait).unwrap();
+    s.put_step_phase(&p(4, "exit", "run", 50, 60, None))
+        .unwrap();
+    s.put_step_phase(&p(9, "x", "run", 1, 2, None)).unwrap();
+    // The same phase at the same start replaces its row.
+    let longer = mason_store::StepPhase {
+        end_ms: 950,
+        ..run.clone()
+    };
+    s.put_step_phase(&longer).unwrap();
+    let got = s.step_phases(7).unwrap();
+    assert_eq!(got.len(), 4);
+    assert_eq!(&got[..2], &[wait, longer]);
+    assert_eq!(got[2].run, 4);
+    assert!(s.step_phases(8).unwrap().is_empty());
+}

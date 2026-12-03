@@ -1349,6 +1349,20 @@ message TaskDetailView {
   repeated HostRun running_on = 25;
   // A diagnosis session of this failed task is running now. Unset otherwise. Additive (#1046).
   DiagnosisRunning diagnosis_running = 27;
+  // Where the test steps' time went, one entry per suite phase, oldest first (#1587). Additive.
+  repeated StepPhase step_phases = 28;
+}
+
+// One phase of a suite in a test step's run: "wait" (for a slot or runner), "fail-first",
+// "build", "run" or "rerun". Times are daemon unix ms. Runner counts are 0 when not known.
+message StepPhase {
+  uint64 run = 1;
+  string suite = 2;
+  string phase = 3;
+  uint64 start_ms = 4;
+  uint64 end_ms = 5;
+  uint32 granted = 6;
+  uint32 wanted = 7;
 }
 
 // A running diagnosis: when it started (daemon time, ms) and the model and effort it runs on.

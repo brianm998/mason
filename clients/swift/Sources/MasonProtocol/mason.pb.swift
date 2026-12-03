@@ -3761,11 +3761,43 @@ public nonisolated struct Mason_V1_TaskDetailView: @unchecked Sendable {
   /// Clears the value of `diagnosisRunning`. Subsequent reads from it will return its default value.
   public mutating func clearDiagnosisRunning() {_uniqueStorage()._diagnosisRunning = nil}
 
+  /// Where the test steps' time went, one entry per suite phase, oldest first (#1587). Additive.
+  public var stepPhases: [Mason_V1_StepPhase] {
+    get {_storage._stepPhases}
+    set {_uniqueStorage()._stepPhases = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// One phase of a suite in a test step's run: "wait" (for a slot or runner), "fail-first",
+/// "build", "run" or "rerun". Times are daemon unix ms. Runner counts are 0 when not known.
+public nonisolated struct Mason_V1_StepPhase: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var run: UInt64 = 0
+
+  public var suite: String = String()
+
+  public var phase: String = String()
+
+  public var startMs: UInt64 = 0
+
+  public var endMs: UInt64 = 0
+
+  public var granted: UInt32 = 0
+
+  public var wanted: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// A running diagnosis: when it started (daemon time, ms) and the model and effort it runs on.
@@ -10962,7 +10994,7 @@ nonisolated extension Mason_V1_DebtLine: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskDetailView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0")
 
   fileprivate class _StorageClass {
     var _row: Mason_V1_TaskRow? = nil
@@ -10991,6 +11023,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
     var _reviewFindings: [String] = []
     var _runningOn: [Mason_V1_HostRun] = []
     var _diagnosisRunning: Mason_V1_DiagnosisRunning? = nil
+    var _stepPhases: [Mason_V1_StepPhase] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -11027,6 +11060,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       _reviewFindings = source._reviewFindings
       _runningOn = source._runningOn
       _diagnosisRunning = source._diagnosisRunning
+      _stepPhases = source._stepPhases
     }
   }
 
@@ -11071,6 +11105,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         case 25: try { try decoder.decodeRepeatedMessageField(value: &_storage._runningOn) }()
         case 26: try { try decoder.decodeRepeatedStringField(value: &_storage._reviewFindings) }()
         case 27: try { try decoder.decodeSingularMessageField(value: &_storage._diagnosisRunning) }()
+        case 28: try { try decoder.decodeRepeatedMessageField(value: &_storage._stepPhases) }()
         default: break
         }
       }
@@ -11161,6 +11196,9 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       try { if let v = _storage._diagnosisRunning {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 27)
       } }()
+      if !_storage._stepPhases.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._stepPhases, fieldNumber: 28)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -11196,10 +11234,71 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         if _storage._reviewFindings != rhs_storage._reviewFindings {return false}
         if _storage._runningOn != rhs_storage._runningOn {return false}
         if _storage._diagnosisRunning != rhs_storage._diagnosisRunning {return false}
+        if _storage._stepPhases != rhs_storage._stepPhases {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_StepPhase: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".StepPhase"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}run\0\u{1}suite\0\u{1}phase\0\u{3}start_ms\0\u{3}end_ms\0\u{1}granted\0\u{1}wanted\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.run) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.suite) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.phase) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self.startMs) }()
+      case 5: try { try decoder.decodeSingularUInt64Field(value: &self.endMs) }()
+      case 6: try { try decoder.decodeSingularUInt32Field(value: &self.granted) }()
+      case 7: try { try decoder.decodeSingularUInt32Field(value: &self.wanted) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.run != 0 {
+      try visitor.visitSingularUInt64Field(value: self.run, fieldNumber: 1)
+    }
+    if !self.suite.isEmpty {
+      try visitor.visitSingularStringField(value: self.suite, fieldNumber: 2)
+    }
+    if !self.phase.isEmpty {
+      try visitor.visitSingularStringField(value: self.phase, fieldNumber: 3)
+    }
+    if self.startMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.startMs, fieldNumber: 4)
+    }
+    if self.endMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.endMs, fieldNumber: 5)
+    }
+    if self.granted != 0 {
+      try visitor.visitSingularUInt32Field(value: self.granted, fieldNumber: 6)
+    }
+    if self.wanted != 0 {
+      try visitor.visitSingularUInt32Field(value: self.wanted, fieldNumber: 7)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_StepPhase, rhs: Mason_V1_StepPhase) -> Bool {
+    if lhs.run != rhs.run {return false}
+    if lhs.suite != rhs.suite {return false}
+    if lhs.phase != rhs.phase {return false}
+    if lhs.startMs != rhs.startMs {return false}
+    if lhs.endMs != rhs.endMs {return false}
+    if lhs.granted != rhs.granted {return false}
+    if lhs.wanted != rhs.wanted {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
