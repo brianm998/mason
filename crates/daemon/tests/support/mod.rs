@@ -556,6 +556,12 @@ impl Scratch {
         // Tests file their tasks one after another and expect them in one batch: the window
         // stays whole unless a test is about the early formation (#731).
         c.landing_window_always = true;
+        // A push the remote's hook rejects counts as transient ("remote rejected", #772), and
+        // the landing tries it again after each wait of the production backoff (10 + 30 + 90 s).
+        // That wait, once per failure, was the ~131 s the tests that reject pushes spent
+        // (s1576). A short one keeps the retries and drops the clock; tests about the backoff
+        // set their own.
+        c.network_backoff = vec![Duration::from_millis(20); 3];
         c
     }
 
