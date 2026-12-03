@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package mason.monitor
+
+import mason.v1.BatchLine
+import mason.v1.DebtLine
+import mason.v1.PlannedGroup
+import mason.v1.ProjectLanding
+import mason.v1.TaskLanding
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class LandingCardsTest {
+    private fun queued(t: Long) = TaskLanding(task = t, status = "queued", position = 1)
+    private fun live(id: Long) = BatchLine(id = id, running = true, phase = "verifying", tasks = listOf(id))
+
+    /** The three-project fixture of the exit test: busy has a batch, a planned group and a debt; mid has queued tasks; quiet is idle. */
+    private fun fixture() = listOf(
+        ProjectLanding(project = "quiet"),
+        ProjectLanding(project = "mid", items = listOf(queued(5), queued(6)),
+            planned = listOf(PlannedGroup(ordinal = 1, tasks = listOf(5L, 6L)))),
+        ProjectLanding(project = "busy", batches = listOf(live(3)),
+            items = listOf(TaskLanding(task = 3, status = "in_batch", batch = 3), queued(4)),
+            planned = listOf(PlannedGroup(ordinal = 1, tasks = listOf(4L))),
+            debts = listOf(DebtLine(id = 1))),
+    )
+
+    @Test
+    fun cardsOrderMostContentFirstAndWaitingListsOnlyIdle() {
+        assertEquals(listOf("busy", "mid"), LandingCards.ordered(fixture()).map { it.project })
+        assertEquals(listOf("quiet"), LandingCards.waiting(fixture()))
+    }
+
+    @Test
+    fun tiesBreakByProjectName() {
+        val a = ProjectLanding(project = "b", items = listOf(queued(1)))
+        val b = ProjectLanding(project = "a", items = listOf(queued(2)))
+        assertEquals(listOf("a", "b"), LandingCards.ordered(listOf(a, b)).map { it.project })
+        assertEquals(listOf("a", "b"), LandingCards.ordered(listOf(b, a)).map { it.project })
+    }
+
+    @Test
+    fun aDebtOrFreezeOrFinishedBatchOnlyHandling() {
+        val debt = ProjectLanding(project = "d", debts = listOf(DebtLine(id = 2)))
+        val old = ProjectLanding(project = "o", batches = listOf(BatchLine(id = 1, phase = "landed")))
+        assertTrue(!LandingCards.isIdle(debt))
+        assertTrue(LandingCards.isIdle(old))
+        assertEquals(null, LandingCards.current(old))
+    }
+
+    @Test
+    fun widthIsClampedAndDragMovesTheRightEdgeWithThePointerAndTheLeftAgainst() {
+        assertEquals(LandingCards.MIN_WIDTH, LandingCards.clampWidth(10.0))
+        assertEquals(LandingCards.MAX_WIDTH, LandingCards.clampWidth(1e9))
+        assertEquals(LandingCards.MIN_WIDTH, LandingCards.clampWidth(Double.NaN))
+        assertEquals(360.0, LandingCards.defaultWidth(300.0))
+        assertEquals(400.0, LandingCards.dragged(360.0, 40.0, leftEdge = false))
+        assertEquals(400.0, LandingCards.dragged(360.0, -40.0, leftEdge = true))
+        assertEquals(LandingCards.MIN_WIDTH, LandingCards.dragged(300.0, -100.0, leftEdge = false))
+    }
+
+    @Test
+    fun aSplitBatchShowsLandedParkedAndTheRest() {
+        assertTrue(LandingCards.split(live(1)).isEmpty())
+        val b = BatchLine(id = 9, split_round = 2, tasks = listOf(1L, 2L, 3L, 4L), landed = listOf(1L), parked = listOf(2L))
+        val s = LandingCards.split(b)
+        assertEquals(listOf("Landed", "Parked", "Verifying (round 2)"), s.map { it.label })
+        assertEquals(listOf(3L, 4L), s[2].tasks)
+    }
+
+    @Test
+    fun plannedGroupsAreInLandingOrderFirstOnTop() {
+        val c = ProjectLanding(project = "p", planned = listOf(
+            PlannedGroup(ordinal = 2, tasks = listOf(3L), ends_text = "end of the queue"),
+            PlannedGroup(ordinal = 1, tasks = listOf(1L, 2L), ends_text = "full at 2 tasks", starts = "now"),
+        ))
+        val g = LandingCards.plannedOrdered(c)
+        assertEquals(listOf(1, 2), g.map { it.ordinal })
+        assertEquals("Next: #1 #2 · full at 2 tasks · starts now", LandingCards.plannedText(g[0], true))
+        assertEquals("Then: #3 · end of the queue", LandingCards.plannedText(g[1], false))
+    }
+
+    @Test
+    fun debtLineAndRoutes() {
+        assertEquals("1 unresolved debt", LandingCards.debtLine(1))
+        assertEquals("3 unresolved debts", LandingCards.debtLine(3))
+        assertEquals(Page.Section("landing-debts:p"), LandingCards.debtRoute("p"))
+    }
+}

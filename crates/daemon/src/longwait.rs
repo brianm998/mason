@@ -258,6 +258,8 @@ pub struct Pending {
     scope: String,
     /// When it began, by the injected clock.
     started_ms: u64,
+    /// The early-red watch's generation of this run (0: none, #1610).
+    gen: u64,
     result: Mutex<Option<CheckRun>>,
     cv: Condvar,
     taken: AtomicBool,
@@ -375,7 +377,21 @@ pub struct LongWait<H: CheckHandler + 'static> {
     pending: Mutex<Option<Arc<Pending>>>,
     /// The last reply was not a check's answer: the inner handler is not told it was written.
     interim: AtomicBool,
+    /// Failures seen while the check runs, told to the waiting call (#1610).
+    early: Option<crate::earlyred::Early>,
 }
+
+/// How a wait for a run ended.
+enum Waited {
+    Done,
+    News(String),
+    Timeout,
+}
+
+/// How often a wait looks for news of a failure.
+const NEWS_SLICE: Duration = Duration::from_millis(250);
+/// The longest an ended run is waited for before a new one starts.
+const END_GRACE: Duration = Duration::from_secs(30);
 
 impl<H: CheckHandler + 'static> LongWait<H> {
     pub fn new(
@@ -384,6 +400,7 @@ impl<H: CheckHandler + 'static> LongWait<H> {
         facts: Arc<Facts>,
         policy: Policy,
         time: Arc<dyn Time>,
+        early: Option<crate::earlyred::Early>,
     ) -> Self {
         LongWait {
             inner,
@@ -393,6 +410,68 @@ impl<H: CheckHandler + 'static> LongWait<H> {
             time,
             pending: Mutex::new(None),
             interim: AtomicBool::new(false),
+            early,
+        }
+    }
+
+    /// Wait for `p` for at most `limit`, looking for news of a failure on the way.
+    fn wait_news(&self, p: &Pending, limit: Duration) -> Waited {
+        let Some(e) = &self.early else {
+            return if self.time.wait(p, limit) {
+                Waited::Done
+            } else {
+                Waited::Timeout
+            };
+        };
+        let mut left = limit;
+        loop {
+            let slice = left.min(NEWS_SLICE);
+            if self.time.wait(p, slice) {
+                return Waited::Done;
+            }
+            if let Some(n) = e.watch.news(p.gen) {
+                return Waited::News(n);
+            }
+            left = left.saturating_sub(slice);
+            if left.is_zero() {
+                return Waited::Timeout;
+            }
+        }
+    }
+
+    /// The answer that tells the agent of a failure while the check goes on, when its session
+    /// slot can be had in time; `None` otherwise (the wait goes on).
+    fn news_reply(&self, news: &str, call_start: u64) -> Option<CheckRun> {
+        if !self.slot.retake_within(self.policy.retake_budget) {
+            return None;
+        }
+        let gap = self.time.now_ms().saturating_sub(call_start);
+        self.facts.mark_resume("interim", gap);
+        self.interim.store(true, Ordering::SeqCst);
+        Some(CheckRun::Running {
+            summary: format!(
+                "FAILED so far (the check is not over):\n{news}\nThe check is still running; \
+                 nothing is lost. Call `run_check` again with the same arguments to wait for its \
+                 end. To start fixing now, change the tree and call `run_check` again: this run \
+                 is then ended, red and unfinished (never green, never proof), and a new one \
+                 starts."
+            ),
+        })
+    }
+
+    /// Wait until the run is done, answering early with news of a failure when there is one.
+    /// `Err` is the early answer; `Ok` means the run is done.
+    fn wait_done(&self, p: &Pending, call_start: u64) -> Result<(), CheckRun> {
+        loop {
+            match self.wait_news(p, Duration::from_secs(3600)) {
+                Waited::Done => return Ok(()),
+                Waited::News(n) => {
+                    if let Some(r) = self.news_reply(&n, call_start) {
+                        return Err(r);
+                    }
+                }
+                Waited::Timeout => {}
+            }
         }
     }
 
@@ -402,14 +481,31 @@ impl<H: CheckHandler + 'static> LongWait<H> {
         let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = g.as_ref() {
             if p.key == key && !p.taken.load(Ordering::SeqCst) {
-                return (p.clone(), true);
+                // A run that has failed, on a tree the agent has since changed, is ended: the
+                // agent is fixing, and its answer would be about the old tree (#1610).
+                let stale = self.early.as_ref().filter(|_| p.gen != 0).filter(|e| {
+                    e.watch.red(p.gen) && e.watch.began_on(p.gen).is_some_and(|t| t != (e.tree)())
+                });
+                match stale {
+                    None => return (p.clone(), true),
+                    Some(e) => {
+                        e.watch.end(p.gen);
+                        // Its bookkeeping settles before the new run's begins.
+                        let r = p.result.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ =
+                            p.cv.wait_timeout_while(r, END_GRACE, |r| r.is_none())
+                                .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
             }
         }
+        let gen = self.early.as_ref().map_or(0, |e| e.watch.begin((e.tree)()));
         let p = Arc::new(Pending {
             key,
             name: name.to_string(),
             scope: scope_words(scope),
             started_ms: self.time.now_ms(),
+            gen,
             result: Mutex::new(None),
             cv: Condvar::new(),
             taken: AtomicBool::new(false),
@@ -454,11 +550,21 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
         }
         let Some(interval) = self.policy.interval(self.facts.ttl_s()) else {
             // No lifetime reported: as before, the call returns when the check is done.
-            while !self.time.wait(&p, Duration::from_secs(3600)) {}
-            return self.reply_of(&p, call_start);
+            return match self.wait_done(&p, call_start) {
+                Ok(()) => self.reply_of(&p, call_start),
+                Err(r) => r,
+            };
         };
-        if self.time.wait(&p, interval) {
-            return self.reply_of(&p, call_start);
+        loop {
+            match self.wait_news(&p, interval) {
+                Waited::Done => return self.reply_of(&p, call_start),
+                Waited::News(n) => {
+                    if let Some(r) = self.news_reply(&n, call_start) {
+                        return r;
+                    }
+                }
+                Waited::Timeout => break,
+            }
         }
         let now = self.time.now_ms();
         let elapsed = Duration::from_millis(now.saturating_sub(p.started_ms));
@@ -485,8 +591,10 @@ impl<H: CheckHandler + 'static> CheckHandler for LongWait<H> {
                     }
                 } else {
                     // No session in time: an answer now would renew nothing. Wait as before.
-                    while !self.time.wait(&p, Duration::from_secs(3600)) {}
-                    self.reply_of(&p, call_start)
+                    match self.wait_done(&p, call_start) {
+                        Ok(()) => self.reply_of(&p, call_start),
+                        Err(r) => r,
+                    }
                 }
             }
         }
@@ -642,6 +750,7 @@ mod tests {
             facts.clone(),
             Policy::default(),
             time.clone(),
+            None,
         );
         Rig {
             lw,
@@ -772,5 +881,146 @@ mod tests {
         };
         f.observe(&five);
         assert_eq!(f.ttl_s(), Some(300));
+    }
+
+    /// A check that reports a failure at once and then blocks on a marker file (#1610). Run 2,
+    /// when `second_green`, answers green at once.
+    struct Blocked {
+        watch: Arc<crate::earlyred::Watch>,
+        runs: AtomicU64,
+        marker: std::path::PathBuf,
+        saw_ended: AtomicBool,
+        line: &'static str,
+        second_green: bool,
+    }
+
+    impl CheckHandler for Blocked {
+        fn run(&self, _: &str) -> CheckRun {
+            let n = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+            let gen = self.watch.current();
+            if n >= 2 && self.second_green {
+                return CheckRun::Done {
+                    passed: true,
+                    summary: "all green".into(),
+                };
+            }
+            self.watch.note(gen, "test ok::fine ... ok");
+            self.watch.note(gen, self.line);
+            loop {
+                if self.marker.exists() {
+                    return CheckRun::Done {
+                        passed: self.line.is_empty(),
+                        summary: "final".into(),
+                    };
+                }
+                if self.watch.ended(gen) {
+                    self.saw_ended.store(true, Ordering::SeqCst);
+                    return CheckRun::Done {
+                        passed: false,
+                        summary: crate::earlyred::ENDED.into(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    struct EarlyRig {
+        lw: LongWait<Blocked>,
+        inner: Arc<Blocked>,
+        time: Arc<Fake>,
+        tree: Arc<AtomicU64>,
+    }
+
+    fn early_rig(tag: &str, line: &'static str, second_green: bool) -> EarlyRig {
+        let marker = std::env::temp_dir().join(format!("early-red-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let watch = Arc::new(crate::earlyred::Watch::default());
+        let inner = Arc::new(Blocked {
+            watch: watch.clone(),
+            runs: AtomicU64::new(0),
+            marker,
+            saw_ended: AtomicBool::new(false),
+            line,
+            second_green,
+        });
+        let slots = Arc::new(Slots::default());
+        slots.in_time.store(true, Ordering::SeqCst);
+        let time = Arc::new(Fake::default());
+        let tree = Arc::new(AtomicU64::new(1));
+        let t = tree.clone();
+        let lw = LongWait::new(
+            inner.clone(),
+            slots,
+            Arc::new(Facts::default()),
+            Policy::default(),
+            time.clone(),
+            Some(crate::earlyred::Early {
+                watch,
+                tree: Arc::new(move || t.load(Ordering::SeqCst).to_string()),
+            }),
+        );
+        EarlyRig {
+            lw,
+            inner,
+            time,
+            tree,
+        }
+    }
+
+    impl EarlyRig {
+        fn finish(&self) {
+            self.time.open.store(true, Ordering::SeqCst);
+            std::fs::write(&self.inner.marker, b"go").unwrap();
+        }
+    }
+
+    #[test]
+    fn early_red_failure_is_told_while_the_check_is_still_blocked() {
+        let r = early_rig("told", "test m::bad ... FAILED", false);
+        let first = r.lw.run("tests");
+        let CheckRun::Running { summary } = &first else {
+            panic!("expected STILL RUNNING, got {}", text_of(&first));
+        };
+        assert!(summary.contains("m::bad") && summary.contains("FAILED so far"));
+        // The inner run is blocked on the marker: it has not finished.
+        assert!(!r.inner.marker.exists());
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 1);
+        r.lw.answered("tests", &CheckScope::default());
+        // The same call, tree unchanged, attaches and gets the final answer.
+        r.finish();
+        let last = r.lw.run("tests");
+        assert!(matches!(&last, CheckRun::Done { passed: false, summary } if summary == "final"));
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(&r.inner.marker);
+    }
+
+    #[test]
+    fn early_red_a_run_without_a_failure_line_answers_once_at_its_end() {
+        let r = early_rig("green", "", false);
+        r.finish();
+        let out = r.lw.run("tests");
+        assert!(matches!(out, CheckRun::Done { passed: true, .. }));
+        let _ = std::fs::remove_file(&r.inner.marker);
+    }
+
+    #[test]
+    fn early_red_a_changed_tree_ends_the_unfinished_run_and_starts_a_new_one() {
+        let r = early_rig("ended", "test m::bad ... FAILED", true);
+        let first = r.lw.run("tests");
+        assert_eq!(text_of(&first), "running");
+        r.lw.answered("tests", &CheckScope::default());
+        // The agent fixes something and asks again.
+        r.tree.store(2, Ordering::SeqCst);
+        r.time.open.store(true, Ordering::SeqCst);
+        let second = r.lw.run("tests");
+        assert!(
+            r.inner.saw_ended.load(Ordering::SeqCst),
+            "the old run was ended"
+        );
+        assert!(matches!(second, CheckRun::Done { passed: true, .. }));
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 2);
+        // The ended run was never answered as a check result: the marker was never written.
+        assert!(!r.inner.marker.exists());
     }
 }

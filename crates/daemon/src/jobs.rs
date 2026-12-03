@@ -2355,6 +2355,7 @@ impl TestChecks {
         &self,
         name: &str,
         suite: Option<mason_testing::Suite>,
+        gen: u64,
     ) -> Option<crate::hostedcheck::CheckProgress> {
         let check = (*self.slots.check.lock().unwrap_or_else(|e| e.into_inner()))?;
         Some(crate::hostedcheck::CheckProgress {
@@ -2362,6 +2363,7 @@ impl TestChecks {
             check,
             name: name.to_string(),
             suite,
+            watch: (gen != 0).then(|| (self.slots.watch.clone(), gen)),
         })
     }
 
@@ -2409,6 +2411,8 @@ impl TestChecks {
             passed: false,
             summary: STEP_OVER.into(),
         };
+        // The run of the early-red watch this call is (#1610); the stop hooks below end it with it.
+        let gen = self.slots.watch.current();
         let def = self.slots.def.clone();
         let paths = crate::suites::worktree_paths(&self.wt, &dev.base_ref);
         let sels = crate::suites::plan_for(
@@ -2488,7 +2492,7 @@ impl TestChecks {
                 tree: crate::hostedcheck::tree_key(&self.wt),
                 holds: uses.clone(),
                 label: format!("#{} check", self.task),
-                stop: Some(self.slots.run_over()),
+                stop: Some(self.slots.run_over(gen)),
                 place: None,
                 global: false,
             }
@@ -2514,6 +2518,10 @@ impl TestChecks {
             // A newer call replaced this one: it starts no more suites (#1284).
             if superseded_now().is_some() {
                 return over();
+            }
+            // Ended early by the agent: no further suite starts (#1610).
+            if let Some(r) = self.ended_early(gen) {
+                return r;
             }
             any = true;
             let name = sel.suite.name.clone();
@@ -2988,6 +2996,9 @@ impl TestChecks {
                         drop(grant);
                         self.calls
                             .add_used(&name, began.elapsed().as_millis() as u64);
+                        if let Some(r) = self.ended_early(gen) {
+                            return r;
+                        }
                         if matches!(&res, Ok(o) if o.stopped.is_some()) {
                             if let Some(r) = self.skipped_run(&name) {
                                 return r;
@@ -3085,7 +3096,7 @@ impl TestChecks {
             self.phase(mason_core::checks::CheckPhase::Running);
             let usual = self.estimate(&name, "run").unwrap_or(0);
             self.edit_check(|c, _| c.usual_ms = usual);
-            let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()));
+            let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
             let grant = grant_of(lease);
             let began = Instant::now();
             let res = self.remote_credited(&rspec, || {
@@ -3094,6 +3105,10 @@ impl TestChecks {
             drop(grant);
             self.calls
                 .add_used(&name, began.elapsed().as_millis() as u64);
+            // Ended early by the agent: unfinished, so no green, no red sighting, no proof.
+            if let Some(r) = self.ended_early(gen) {
+                return r;
+            }
             // The owner skipped testing while it waited or ran: the same answer as a call made
             // after the skip (#873).
             if matches!(&res, Ok(o) if o.stopped.is_some()) {
@@ -3594,6 +3609,19 @@ impl TestChecks {
         })
     }
 
+    /// The answer of a run the agent ended early (#1610): red and unfinished. It is not
+    /// written as a green, a red sighting or a known red, and no further suite starts.
+    fn ended_early(&self, gen: u64) -> Option<CheckRun> {
+        if !self.slots.watch.ended(gen) {
+            return None;
+        }
+        self.slots.take_agent_slot_back();
+        Some(CheckRun::Done {
+            passed: false,
+            summary: crate::earlyred::ENDED.into(),
+        })
+    }
+
     /// The "Not run: skipped by the owner" answer when `suite` is skipped now, with the agent's
     /// slot given back as at the end of a check.
     fn skipped_run(&self, suite: &str) -> Option<CheckRun> {
@@ -3888,7 +3916,7 @@ impl TestChecks {
                 tree: crate::hostedcheck::tree_key(&self.wt),
                 holds: uses.clone(),
                 label: format!("#{} check", self.task),
-                stop: Some(self.slots.run_over()),
+                stop: Some(self.slots.run_over(0)),
                 place: None,
                 global: true,
             }
@@ -4008,7 +4036,7 @@ impl TestChecks {
             with_build(spec(self.id_prefix.clone(), &cmds.test, &uses))
         };
         self.phase(mason_core::checks::CheckPhase::Running);
-        let pr = self.check_progress("check tests", None);
+        let pr = self.check_progress("check tests", None, 0);
         let began = Instant::now();
         let res = self.remote_credited(&tspec, || {
             crate::hostedcheck::run_with(&self.slots.d, &tspec, pr.as_ref(), &grant)
@@ -4172,6 +4200,7 @@ fn credit_remote_wait<T>(
 }
 
 /// The stop note of a check that ran on a tree from before develop was folded in (#1023).
+const ENDED_STOP: &str = "stopped: ended early after a failure, by a call on a changed tree";
 const FOLDED_STOP: &str = "stopped: develop was merged into your branch while the check ran";
 
 /// Was this run stopped because the red-develop watch folded develop in under it?
@@ -4226,14 +4255,17 @@ struct CheckSlots {
     beside: bool,
     /// No agent waits for the check (an attempt's verdict): no session slot is taken back.
     no_agent: bool,
+    /// Failures seen while a check runs, and runs ended early (#1610).
+    watch: Arc<crate::earlyred::Watch>,
 }
 
 impl CheckSlots {
     /// A stop hook for the agent's checks (#823): fires once the task's open run is no longer
     /// this run (the step ended, or the task was skipped, cancelled or landed), so a check on
     /// GitHub is cancelled then and not left holding a runner until a restart.
-    fn run_over(&self) -> crate::hostedcheck::StopFn {
+    fn run_over(&self, gen: u64) -> crate::hostedcheck::StopFn {
         let (d, task, run) = (self.d.clone(), self.task, self.run);
+        let watch = self.watch.clone();
         // The folds of the red-develop watch when this run was set up: one more means develop was
         // merged into the tree under a run that started before it (#1023), so the run is stopped
         // and made again on the folded tree.
@@ -4247,6 +4279,7 @@ impl CheckSlots {
                 (d.store.red_folds(task.0).unwrap_or(folds) != folds)
                     .then(|| FOLDED_STOP.to_string())
             })
+            .or_else(|| watch.ended(gen).then(|| ENDED_STOP.to_string()))
         })
     }
 
@@ -4273,6 +4306,7 @@ impl CheckSlots {
             light: Default::default(),
             beside: c.alt,
             no_agent: false,
+            watch: Default::default(),
         }
     }
 
@@ -5713,12 +5747,18 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         Box::new(checks)
     } else {
         let checks = Arc::new(checks);
+        let wt = c.wt.clone();
+        let early = crate::earlyred::Early {
+            watch: checks.slots.watch.clone(),
+            tree: Arc::new(move || crate::hostedcheck::tree_key(&wt)),
+        };
         Box::new(crate::longwait::LongWait::new(
             checks.clone(),
             Arc::new(SlotHandle(checks)),
             crate::longwait::facts(c.run.0),
             crate::longwait::Policy::default(),
             Arc::new(crate::longwait::RealTime::default()),
+            Some(early),
         ))
     };
     let validator = (kind == StepKind::Develop && !review_task).then(|| {
@@ -7547,6 +7587,7 @@ fn run_placed(
         check: usize::MAX,
         name: c.step.name.clone(),
         suite: None,
+        watch: None,
     };
     let said = |t: &str| c.d.progress_report(c.run, |p, now| p.set_message(t, now));
     said(&format!(
