@@ -131,8 +131,8 @@ EOT
   cmd=$(with_args "cargo test $key")
   if [ $all -eq 0 ] && [ -n "$filters" ]; then cmd="$cmd --$filters"; fi
   out=$(mktemp)
-  set -f; eval "$cmd" > "$out" 2>&1; rc=$?; set +f
-  cat "$out"
+  # tee streams the output as it is printed, so a failure is seen while the call still runs.
+  set -f; eval "$cmd" 2>&1 | tee "$out"; rc=${PIPESTATUS[0]}; set +f
   if [ $rc -ne 0 ]; then ok=0; again=$recs; else
     local names n miss
     names=$(sed -n 's/^test \(.*\) \.\.\. ok\( <[0-9.]*s>\)\{0,1\}$/\1/p' "$out")
