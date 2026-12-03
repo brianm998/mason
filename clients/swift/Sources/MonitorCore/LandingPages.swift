@@ -34,6 +34,11 @@ public enum LandingPages {
         }
     }
 
+    /// "#7 landed": the row's heading.
+    public static func historyHead(_ h: Mason_V1_BatchHistoryLine) -> String { "#\(h.id) \(outcome(h))" }
+
+    public static func loadingText(_ id: UInt64) -> String { "Loading batch #\(id)…" }
+
     /// "5 tasks, landed 4, parked 1".
     public static func countsText(_ h: Mason_V1_BatchHistoryLine) -> String {
         var t = "\(h.taskCount) task\(h.taskCount == 1 ? "" : "s")"

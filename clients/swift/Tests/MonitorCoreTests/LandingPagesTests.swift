@@ -59,7 +59,7 @@ final class LandingPagesTests: XCTestCase {
     }
 
     func testSplitTreeKeepsRunsWithBadParents() {
-        let t = LandingPages.splitTree([node(1, [1], red: true, parent: 5), node(2, [2], red: false, parent: 1)])
+        let t = LandingPages.splitTree([node(1, [1], red: true, parent: 5), node(2, [2], red: false, parent: 0)])
         XCTAssertEqual(t.map(\.depth), [0, 1])
         let cyc = LandingPages.splitTree([node(1, [1], red: true, parent: 1), node(2, [2], red: true, parent: 0)])
         XCTAssertEqual(cyc.count, 2)

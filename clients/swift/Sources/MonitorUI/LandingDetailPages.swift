@@ -20,7 +20,7 @@ struct LandingBatchPage: View {
                 Button("Back") { model.goBack() }.accessibilityIdentifier("landing-batch-back")
                 if let d = detail { content(d) }
                 else if let e = model.landingPages.detailError { Text(e).font(theme.body()).foregroundStyle(theme.attention) }
-                else { Text("Loading batch #\(id)…").font(theme.body()).foregroundStyle(theme.muted) }
+                else { Text(LandingPages.loadingText(id)).font(theme.body()).foregroundStyle(theme.muted) }
             }
             .padding(theme.spacingLarge)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -57,7 +57,7 @@ struct LandingBatchPage: View {
         if !tree.isEmpty {
             section("Split") {
                 ForEach(tree, id: \.index) { r in
-                    Text(r.text).font(theme.body()).padding(.leading, CGFloat(r.depth) * theme.spacingLarge)
+                    LinkedText(model: model, text: r.text, font: theme.body()).padding(.leading, CGFloat(r.depth) * theme.spacingLarge)
                         .accessibilityIdentifier("split-row:\(r.index)")
                 }
             }
@@ -126,7 +126,7 @@ struct LandingHistoryPage: View {
                 ForEach(s.history, id: \.id) { h in
                     Button { model.go(.landingBatch(h.id)) } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("#\(h.id) \(LandingPages.outcome(h))").font(theme.body(.semibold)).foregroundStyle(color(h))
+                            Text(LandingPages.historyHead(h)).font(theme.body(.semibold)).foregroundStyle(color(h))
                             Text("\(LandingPages.countsText(h)) · started \(Format.duration(ms: now > h.startedMs ? now - h.startedMs : 0)) ago · \(LandingPages.durationText(h, now: now))")
                                 .font(theme.small()).foregroundStyle(theme.muted)
                         }
@@ -181,8 +181,8 @@ struct LandingDebtsPage: View {
     @ViewBuilder private func row(_ d: Mason_V1_DebtLine) -> some View {
         let actions = LandingPages.debtActions(canAct: model.canAct, isOwner: model.isOwner)
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
-            Text(LandingPages.debtRow(d, now: model.daemonNow())).font(theme.body())
-                .foregroundStyle(d.state == "failed last attempt" ? theme.attention : theme.text)
+            LinkedText(model: model, text: LandingPages.debtRow(d, now: model.daemonNow()), font: theme.body(),
+                       color: d.state == "failed last attempt" ? theme.attention : theme.text)
             TaskLink(title: "Task #\(d.task)", font: theme.small()) { model.go(.task(d.task)) }
             HStack(spacing: theme.spacing) {
                 if actions.contains("pay") {
