@@ -23,7 +23,7 @@
 
 use crate::cpu::CpuSource;
 use crate::daemon::{now_ms, Daemon};
-use mason_adapter_api::contract::{ContractHandle, NoChecks, HEALTH_ACTIONS};
+use mason_adapter_api::contract::HEALTH_ACTIONS;
 use mason_adapter_api::{AgentEvent, SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::health::{self, Facts, FailedFact, Finding, Limits, TaskFact};

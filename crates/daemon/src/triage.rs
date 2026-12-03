@@ -17,7 +17,6 @@
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::Card;
-use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::{SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::*;
