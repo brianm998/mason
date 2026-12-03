@@ -40,8 +40,9 @@ fn steps_match_the_lock_and_only_grow_at_the_end() {
 #[test]
 fn database_with_base_column_migrates_to_current() {
     let mut conn = Connection::open_in_memory().expect("open");
-    // 6283c0b43 had two fewer steps than now: held_proposals and the #1499 DELETE.
-    migrate_to(&mut conn, SCHEMA_VERSION - 2).expect("old steps");
+    // 6283c0b43 had three fewer steps than now: held_proposals, the #1499 DELETE and the #1568
+    // debt/split step. Each later step adds one here.
+    migrate_to(&mut conn, SCHEMA_VERSION - 3).expect("old steps");
     conn.prepare("SELECT base FROM task_step_greens")
         .expect("base column present");
     assert!(conn.prepare("SELECT id FROM held_proposals").is_err());
