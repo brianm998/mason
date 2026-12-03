@@ -750,7 +750,7 @@ fn run_extras_counting(scripts: &[(&str, &str)]) -> (String, i32, Vec<String>) {
     let log = bin.path().join("calls.log");
     let fake = format!(
         "#!/bin/sh\necho \"$*\" >> '{}'\nfor a in \"$@\"; do if [ \"$a\" = bad:: ]; then echo 'test bad::t ... FAILED'; exit 101; fi; done\n\
-         seen=0; after=0\nfor a in \"$@\"; do if [ $after = 1 ]; then echo \"test ${{a}}x ... ok\"; seen=1; fi; if [ \"$a\" = -- ]; then after=1; fi; done\n\
+         seen=0; after=0\nfor a in \"$@\"; do if [ $after = 1 ] && [ $a != gone ]; then echo \"test ${{a}}x ... ok\"; seen=1; fi; if [ \"$a\" = -- ]; then after=1; fi; done\n\
          [ $seen = 1 ] || echo 'test plain ... ok'\necho 'test result: ok. 1 passed; 0 failed'\n",
         log.display()
     );
@@ -825,4 +825,29 @@ fn a_red_grouped_run_is_repeated_per_line_to_name_the_failing_script() {
         out.lines().any(|l| l == "test cargo-only/s10 ... ok"),
         "{out}"
     );
+}
+
+#[test]
+fn a_filter_that_matches_nothing_repeats_only_its_own_line() {
+    let a = cargo_only("cargo test -q -p d --test it -- one::");
+    let b = cargo_only("cargo test -q -p d --test it -- gone two::");
+    let c = cargo_only("cargo test -q -p d --test it -- three::");
+    let (out, code, calls) = run_extras_counting(&[
+        ("s10", a.as_str()),
+        ("s11", b.as_str()),
+        ("s12", c.as_str()),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        calls.len(),
+        2,
+        "the grouped call, then s11's line: {calls:?}"
+    );
+    for id in ["s10", "s11", "s12"] {
+        assert!(
+            out.lines()
+                .any(|l| l == format!("test cargo-only/{id} ... ok")),
+            "{out}"
+        );
+    }
 }

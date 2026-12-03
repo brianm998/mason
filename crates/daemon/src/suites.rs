@@ -2141,9 +2141,9 @@ pub(crate) const CARGO_ONLY_DEFER_ENV: &str = "MASON_CARGO_ONLY_DEFER";
 pub(crate) const DEFERRED_SUFFIX: &str = "(deferred to cargo-workspace)";
 
 /// Settle the deferred lines of an exit-scripts run that went beside the cargo suite (#1582): each
-/// becomes `PASS sNNN (from cargo-workspace)` when the cargo run passed that script, and a failure
-/// otherwise. `passed` is [`cargo_only_passed`] over the cargo run's results. Returns the scripts
-/// the cargo run did not pass.
+/// the cargo run passed becomes `PASS sNNN (from cargo-workspace)`. `passed` is
+/// [`cargo_only_passed`] over the cargo run's results. Returns the scripts the cargo run did not
+/// pass (its extras ran out of their budget, or the suite was not run there): nothing has run them.
 pub(crate) fn settle_deferred(results: &mut Results, passed: &[String]) -> Vec<String> {
     let mut unpassed = vec![];
     for case in &mut results.cases {
@@ -2155,48 +2155,34 @@ pub(crate) fn settle_deferred(results: &mut Results, passed: &[String]) -> Vec<S
         if passed.contains(&id) {
             case.name = format!("{head} {FROM_CARGO_SUFFIX}");
         } else {
-            case.name = format!("{head} (not passed by the {CARGO_SUITE} run)");
-            case.status = mason_testing::Status::Fail(format!(
-                "its cargo tests did not pass in the {CARGO_SUITE} run, and it did not run here"
-            ));
             unpassed.push(id);
         }
     }
     unpassed
 }
 
+/// Is a script of this run still waiting for the cargo run's answer? Such a run proves nothing yet.
+fn has_deferred(results: &Results) -> bool {
+    results
+        .cases
+        .iter()
+        .any(|c| c.name.ends_with(DEFERRED_SUFFIX))
+}
+
 /// An exit-scripts run that went beside the cargo suite, settled against the cargo run's passes.
-/// A green run with a deferred script the cargo run did not pass is red (the cargo suite is red
-/// then too, or the script was left out of its run); a run that failed on its own stays as it was.
-fn settle_beside(ran: SuiteRun, passed: &[String]) -> SuiteRun {
-    match ran {
-        SuiteRun::Done {
-            outcome,
-            results: Some(mut r),
-            notes,
-        } => {
-            let unpassed = settle_deferred(&mut r, passed);
-            if unpassed.is_empty() {
-                return SuiteRun::Done {
-                    outcome,
-                    results: Some(r),
-                    notes,
-                };
-            }
-            SuiteRun::Product {
-                feedback: format!(
-                    "exit scripts left to the {CARGO_SUITE} run were not passed by it: {}\n",
-                    unpassed.join(", ")
-                ),
-                failing: unpassed
-                    .iter()
-                    .map(|id| format!("{id} (not passed by the {CARGO_SUITE} run)"))
-                    .collect(),
-                red: None,
-            }
+/// `Err` names the deferred scripts the cargo run did not answer: the suite has to be run again,
+/// after it, so that they run. A run that failed on its own stays as it was.
+fn settle_beside(mut ran: SuiteRun, passed: &[String]) -> Result<SuiteRun, Vec<String>> {
+    if let SuiteRun::Done {
+        results: Some(r), ..
+    } = &mut ran
+    {
+        let unpassed = settle_deferred(r, passed);
+        if !unpassed.is_empty() {
+            return Err(unpassed);
         }
-        other => other,
     }
+    Ok(ran)
 }
 
 /// Run `main` on this thread and `other` on a second one, both started before either is waited
@@ -2925,6 +2911,66 @@ fn failing_at_base(
     AtBase::Unknown
 }
 
+/// The record of a green run of `suite` on `tree`. A narrowed run proves only the tests it ran: no
+/// evidence for the tree, and no record that the suite is green at its base (s386).
+fn record_proof(who: &Who, def_hash: &str, suite: &Suite, tree: &Tree, results: &Results) {
+    if suite.narrowed {
+        return;
+    }
+    let d = &who.d;
+    let _ = d.store.put_suite_green(
+        &who.project,
+        &suite.name,
+        &tree.base,
+        results.executed(),
+        now_ms(),
+    );
+    // Only a run at the base itself sizes the suite for display (#959).
+    if who.task.is_none() {
+        let _ = d.store.put_suite_size(
+            &who.project,
+            &suite.name,
+            &tree.base,
+            results.executed(),
+            now_ms(),
+        );
+    }
+    let _ = d.store.put_evidence(
+        &tree.tree,
+        &suite.name,
+        results.executed(),
+        results.passed(),
+        who.task.map_or(0, |t| t.0 .0),
+        now_ms(),
+    );
+    if let Some((t, r)) = who.task {
+        let _ = d.store.put_task_green(
+            t.0,
+            &suite.name,
+            def_hash,
+            &tree.tree,
+            r.0,
+            results.executed(),
+            results.passed(),
+            now_ms(),
+        );
+    }
+}
+
+/// [`record_proof`] for a beside run whose deferred scripts the cargo run has all answered.
+fn record_settled(who: &Who, def: &Definition, suite: &Suite, tree: &Tree, ran: &SuiteRun) {
+    if let SuiteRun::Done {
+        outcome: SuiteOutcome::Proven,
+        results: Some(r),
+        ..
+    } = ran
+    {
+        if r.cases.iter().any(|c| c.name.ends_with(FROM_CARGO_SUFFIX)) {
+            record_proof(who, &suite_def_hash(def, suite), suite, tree, r);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_suite(
     who: &Who,
@@ -3267,46 +3313,9 @@ fn run_suite(
                         now_ms(),
                     );
                 }
-                // A narrowed run proves only the tests it ran: no evidence for the tree, and no
-                // record that the suite is green at its base (s386).
-                if !suite.narrowed {
-                    let _ = d.store.put_suite_green(
-                        &who.project,
-                        &suite.name,
-                        &tree.base,
-                        j.results.executed(),
-                        now_ms(),
-                    );
-                    // Only a run at the base itself sizes the suite for display (#959).
-                    if who.task.is_none() {
-                        let _ = d.store.put_suite_size(
-                            &who.project,
-                            &suite.name,
-                            &tree.base,
-                            j.results.executed(),
-                            now_ms(),
-                        );
-                    }
-                    let _ = d.store.put_evidence(
-                        &tree.tree,
-                        &suite.name,
-                        j.results.executed(),
-                        j.results.passed(),
-                        who.task.map_or(0, |t| t.0 .0),
-                        now_ms(),
-                    );
-                    if let Some((t, r)) = who.task {
-                        let _ = d.store.put_task_green(
-                            t.0,
-                            &suite.name,
-                            &def_hash,
-                            &tree.tree,
-                            r.0,
-                            j.results.executed(),
-                            j.results.passed(),
-                            now_ms(),
-                        );
-                    }
+                // A run with deferred scripts is recorded only once they are settled (#1582).
+                if !has_deferred(&j.results) {
+                    record_proof(who, def_hash.as_str(), suite, tree, &j.results);
                 }
                 SuiteRun::Done {
                     outcome: SuiteOutcome::Proven,
@@ -5424,13 +5433,28 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             )
         };
         // An exit-scripts run that went beside the cargo suite is settled against its result.
-        let ran_beside = side.remove(&name).map(|r| {
-            if runs_changed_exit_scripts(&suite) {
-                settle_beside(r, &cargo_passes())
-            } else {
-                r
+        let ran_beside = match side.remove(&name) {
+            Some(r) if runs_changed_exit_scripts(&suite) => {
+                match settle_beside(r, &cargo_passes()) {
+                    Ok(r) => {
+                        record_settled(&who, &c.def, &suite, &tree, &r);
+                        Some(r)
+                    }
+                    // Run after the cargo suite instead: it answers what it passed, and the
+                    // rest run here.
+                    Err(unpassed) => {
+                        let note = format!(
+                            "{name}: run again after {CARGO_SUITE}, which did not answer: {}",
+                            unpassed.join(", ")
+                        );
+                        details.push(note.clone());
+                        notes.push(note);
+                        None
+                    }
+                }
             }
-        });
+            r => r,
+        };
         let mut suite = suite;
         let mut reused_whole: Option<usize> = None;
         if per_suite && ran_beside.is_none() {
@@ -9386,27 +9410,23 @@ mod reuse_tests {
         };
         // Cargo passed s10: it is marked as answered from there, as MASON_CARGO_ONLY_PASSED does.
         match settle_beside(run(), &strs(&["s10"])) {
-            SuiteRun::Done {
+            Ok(SuiteRun::Done {
                 results: Some(r), ..
-            } => {
+            }) => {
+                assert!(!has_deferred(&r));
                 let names: Vec<&str> = r.cases.iter().map(|c| c.name.as_str()).collect();
                 assert_eq!(names, vec!["s10 (from cargo-workspace)", "s11"]);
                 assert_eq!(from_cargo_count(names.into_iter()), 1);
             }
             _ => panic!("not green"),
         }
-        // Cargo did not pass it: red, naming the script.
-        match settle_beside(run(), &[]) {
-            SuiteRun::Product { failing, .. } => {
-                assert_eq!(failing.len(), 1);
-                assert!(failing[0].starts_with("s10"));
-            }
-            _ => panic!("not red"),
-        }
+        // Cargo did not answer it: no verdict from this run, which has to be run again.
+        assert!(matches!(settle_beside(run(), &[]), Err(u) if u == strs(&["s10"])));
+        assert!(has_deferred(&exit_results(&[&deferred("s10")])));
         // A run that was red by itself stays as it was.
         assert!(matches!(
             settle_beside(product(&["s11"], None), &[]),
-            SuiteRun::Product { .. }
+            Ok(SuiteRun::Product { .. })
         ));
     }
 
