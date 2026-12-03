@@ -52,6 +52,7 @@ pub mod diagnose;
 pub mod disk;
 pub mod diskhistory;
 pub mod dnssd;
+pub mod drainfill;
 pub mod earlyred;
 pub mod editor;
 pub mod edits;

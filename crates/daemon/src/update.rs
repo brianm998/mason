@@ -2065,7 +2065,14 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             .unwrap_or_else(|e| e.into_inner())
             .wait = None;
     };
+    let mut window_at: Option<Instant> = None;
     loop {
+        // Landing may start a batch that ends before the checks do (#1601). The window is read
+        // every few seconds: it costs a pass over the step history.
+        if window_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            d.landing.set_drain_window(crate::drainfill::window_now(d));
+            window_at = Some(Instant::now());
+        }
         let checks = running_check_lines(d);
         if (d.landing.busy_projects().is_empty() && checks.is_empty())
             || d.update_replace.load(Ordering::SeqCst)

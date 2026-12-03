@@ -2166,7 +2166,12 @@ impl<'a> Ctx<'a> {
             };
         }
         if self.d.landing().draining() {
-            return "after the update".into();
+            let checks = crate::update::running_check_lines(self.d);
+            return if checks.is_empty() {
+                "held for the takeover".into()
+            } else {
+                format!("held for the takeover; waiting for: {}", checks.join(", "))
+            };
         }
         let running: Vec<u64> = self
             .d
