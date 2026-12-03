@@ -33,7 +33,7 @@ private fun BatchPage(model: MonitorModel, id: Long) {
     LaunchedEffect(id, model.landing) { model.loadBatch(id) }
     val d = model.batchDetail?.takeIf { it.batch?.id == id }
     Scrolling(model) {
-        Text("Batch #$id", style = theme.title())
+        LinkedText(model, "Batch #$id", theme.title())
         model.batchError?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("batch:error")) }
         if (d == null) {
             if (model.batchError == null) Text("Loading…", style = theme.body(color = theme.muted))
@@ -54,8 +54,8 @@ private fun BatchPage(model: MonitorModel, id: Long) {
             val standing = d.members.ifEmpty { emptyList() }
             if (standing.isEmpty()) b.members.forEach { Link(LandingPages.memberText(it.task, "", it.standing)) { model.go(Page.Task(it.task)) } }
             standing.forEach { m -> Link(LandingPages.memberText(m.task, m.title, m.standing)) { model.go(Page.Task(m.task)) } }
-            if (b.landed.isNotEmpty()) Text("Landed: ${b.landed.joinToString(" ") { "#$it" }}", style = theme.body(color = theme.muted))
-            if (b.parked.isNotEmpty()) Text("Parked: ${b.parked.joinToString(" ") { "#$it" }}", style = theme.body(color = theme.muted))
+            if (b.landed.isNotEmpty()) LinkedText(model, "Landed: ${b.landed.joinToString(" ") { "#$it" }}", theme.body(color = theme.muted))
+            if (b.parked.isNotEmpty()) LinkedText(model, "Parked: ${b.parked.joinToString(" ") { "#$it" }}", theme.body(color = theme.muted))
         }
         val tree = LandingPages.splitTree(d.splits)
         if (tree.isNotEmpty()) Section("Split") {
