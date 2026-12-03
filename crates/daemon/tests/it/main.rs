@@ -24,6 +24,7 @@ mod batch_remote_hold;
 mod blockers;
 mod bug_alerts;
 mod cancel_no_relaunch;
+mod cargo_only_reuse;
 mod ci_cancel;
 mod ci_fetch;
 mod ci_infra;
