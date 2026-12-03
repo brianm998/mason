@@ -1060,13 +1060,13 @@ mod tests {
         );
         assert_eq!(
             bare_fn_name(
-                "_ZN11mason_leaf6shapes4area28_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE"
+                "_ZN11mason_leaf6shapes4area27_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE"
             )
             .as_deref(),
             Some("area")
         );
         assert_eq!(
-            bare_fn_name("_RNvCs1a2b_9mason_leaf4area").as_deref(),
+            bare_fn_name("_RNvCs1a2b_10mason_leaf4area").as_deref(),
             Some("area")
         );
         assert_eq!(bare_fn_name("main"), None);

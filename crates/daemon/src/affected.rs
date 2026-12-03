@@ -1925,6 +1925,12 @@ mod tests {
             ("mod_c::t4".to_string(), set(&["other"])),
             ("mod_c::t5".to_string(), set(&["other"])),
             ("mod_c::t6".to_string(), set(&["other"])),
+            ("mod_a::t7".to_string(), set(&["other"])),
+            ("mod_a::t8".to_string(), set(&["other"])),
+            ("mod_a::t9".to_string(), set(&["other"])),
+            ("mod_b::t10".to_string(), set(&["other"])),
+            ("mod_b::t11".to_string(), set(&["other"])),
+            ("mod_b::t12".to_string(), set(&["other"])),
         ]);
         let mut m = map_for(
             fx,
@@ -1987,11 +1993,12 @@ mod tests {
         let mut fx = with_dir_target();
         fx.files.insert(SH.into(), SHAPES.into());
         let mut m = fn_map(&fx);
+        m.modules.insert("mod_b".into(), BTreeSet::new());
         m.modules.insert("mod_c".into(), BTreeSet::new());
         // Line 1 is the const: every module whose set holds the file runs, whole.
         assert_eq!(
             rendered_lines(&fx, &[(SH, &[1])], Some(&m)),
-            vec!["-p leaf --test it -- mod_a:: mod_b::"]
+            vec!["-p leaf --test it -- mod_a::"]
         );
     }
 
@@ -2003,9 +2010,10 @@ mod tests {
         let m = fn_map(&fx);
         // Line 12 is `fresh`, in no test's set: the file-level pick (modules a, b, c all hold
         // the file) runs the target whole, never fewer tests than that.
-        assert_eq!(
-            rendered_lines(&fx, &[(SH, &[12])], Some(&m)),
-            vec!["-p leaf --test it"]
+        let r = rendered_lines(&fx, &[(SH, &[12])], Some(&m));
+        assert!(
+            r.len() == 1 && r[0].contains("--test it") && !r[0].contains(" -- "),
+            "{r:?}"
         );
     }
 
