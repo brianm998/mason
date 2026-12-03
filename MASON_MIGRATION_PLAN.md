@@ -1,6 +1,6 @@
 # MASON migration plan
 
-You are building MASON (Multi-agent Automation and Session Orchestration Network), an automated development pipeline with a Rust daemon and SwiftUI and Kotlin Compose clients. This plan covers building MASON and then moving four of the owner's personal projects onto it, in 32 stages. Do them in order.
+You are building MASON (Multi Agent Session Orchestration Network), an automated development pipeline with a Rust daemon and SwiftUI and Kotlin Compose clients. This plan covers building MASON and then moving four of the owner's personal projects onto it, in 32 stages. Do them in order.
 
 Keep `DESIGN.md` open beside this file. It sits in the same folder. It is the approved design, and references such as "Part 7" point to it. Read all of `DESIGN.md` before Stage 0, then re-read the listed Parts at the start of each stage.
 
