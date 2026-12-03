@@ -3977,10 +3977,52 @@ fn package_step(
 /// The most tests the fail-first phase runs.
 const FAIL_FIRST_CAP: usize = 20;
 
+/// How far back a red or a flake makes a test likely to fail.
+const FAIL_FIRST_WINDOW_MS: u64 = 14 * 86_400_000;
+
 /// Whether a round's reds can all run in the first phase: each is known by name, and there are
 /// no more than it takes. A red with no names (a build, a hang) cannot be run by name.
 fn reds_fit_first_phase(reds: &[String]) -> bool {
     !reds.is_empty() && reds.len() <= FAIL_FIRST_CAP
+}
+
+/// The risk of each test of `suite` seen red lately: 2 for each task whose check last saw it
+/// red and for a test that failed on every run of a task's step, 1 for each flake.
+fn fail_risk(
+    suite: &str,
+    sightings: &[(u64, String, String, u64)],
+    flaky: &[(String, String, u64)],
+    persistent: &[(String, String, u64)],
+) -> std::collections::BTreeMap<String, u32> {
+    let seen = sightings.iter().map(|(_, s, t, _)| (s, t, 2));
+    let stayed = persistent.iter().map(|(s, t, _)| (s, t, 2));
+    let flaked = flaky.iter().map(|(s, t, _)| (s, t, 1));
+    let mut risk: std::collections::BTreeMap<String, u32> = Default::default();
+    for (s, t, by) in seen.chain(stayed).chain(flaked) {
+        if s == suite {
+            *risk.entry(t.clone()).or_default() += by;
+        }
+    }
+    risk
+}
+
+/// The tests of `risk` to run first: the riskiest, then by name, no known-red one, at most
+/// [`FAIL_FIRST_CAP`].
+fn rank_by_risk(
+    risk: &std::collections::BTreeMap<String, u32>,
+    quarantined: &[String],
+) -> Vec<String> {
+    let mut ranked: Vec<(&String, u32)> = risk
+        .iter()
+        .filter(|(t, r)| **r > 0 && !quarantined.contains(t))
+        .map(|(t, r)| (t, *r))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    ranked
+        .into_iter()
+        .take(FAIL_FIRST_CAP)
+        .map(|(t, _)| t.clone())
+        .collect()
 }
 
 /// What the first phase of a suite's round runs.
@@ -3995,20 +4037,52 @@ struct FirstPhase {
 
 /// The first phase for `suite` as this round runs it (`groups`: its narrowed target groups),
 /// or `None` to run it in one go. The task's own `reds` run by name with the suite's `rerun`
-/// template, wherever they are. Without own reds there is no first phase: tests picked from
-/// history only delayed the main run, which runs them all anyway.
-fn first_phase(suite: &Suite, reds: &[String], quarantined: &[String]) -> Option<FirstPhase> {
+/// template, wherever they are. Without them, the `history` tests run within the pick: the
+/// pick's targets filtered to those names, or by name when the suite runs whole.
+fn first_phase(
+    suite: &Suite,
+    groups: Option<&[String]>,
+    reds: &[String],
+    history: &std::collections::BTreeMap<String, u32>,
+    quarantined: &[String],
+) -> Option<FirstPhase> {
     suite.rerun.as_ref()?;
     let own: Vec<String> = reds
         .iter()
         .filter(|t| !quarantined.contains(t))
         .cloned()
         .collect();
-    if !reds_fit_first_phase(&own) {
+    let required = reds_fit_first_phase(&own);
+    let names = if required {
+        own
+    } else {
+        rank_by_risk(history, quarantined)
+    };
+    if names.is_empty() {
         return None;
     }
-    let names = own;
-    let command = rerun_command(suite, &names, false);
+    let command = match (groups, suite.dev_command.as_deref()) {
+        (Some(groups), Some(dc)) if !required => {
+            let exact: Vec<String> = names.iter().map(|n| quote(n)).collect();
+            let mut picked: Vec<String> = vec![];
+            for g in groups {
+                // The group's targets without its own module filter.
+                let cargo = g.split(" -- ").next().unwrap_or(g).trim_end();
+                let cargo = cargo.strip_suffix(" --").unwrap_or(cargo);
+                let g = format!("{cargo} -- --exact {}", exact.join(" "));
+                if !picked.contains(&g) {
+                    picked.push(g);
+                }
+            }
+            if picked.is_empty() {
+                return None;
+            }
+            crate::scope::expand(dc, &crate::scope::Narrow::Targets(picked), false)
+        }
+        // A narrowed pick this cannot filter: nothing outside the pick is run for history.
+        _ if !required && suite.narrowed => return None,
+        _ => rerun_command(suite, &names, false),
+    };
     let mut s = suite.clone();
     s.command = command;
     s.build = None;
@@ -4022,7 +4096,7 @@ fn first_phase(suite: &Suite, reds: &[String], quarantined: &[String]) -> Option
     Some(FirstPhase {
         suite: s,
         names,
-        required: true,
+        required,
     })
 }
 
@@ -4116,6 +4190,21 @@ fn run_phases(
         red_first: false,
         notes,
     }
+}
+
+/// The risk map of `suite` from the store, over [`FAIL_FIRST_WINDOW_MS`].
+fn fail_history(
+    store: &mason_store::Store,
+    suite: &str,
+    now: u64,
+) -> std::collections::BTreeMap<String, u32> {
+    let since = now.saturating_sub(FAIL_FIRST_WINDOW_MS);
+    fail_risk(
+        suite,
+        &store.red_sightings_since(since).unwrap_or_default(),
+        &store.flaky_since(since).unwrap_or_default(),
+        &store.persistent_reds_since(since).unwrap_or_default(),
+    )
 }
 
 /// The narrowed copy of `suite` for this task's test step (s386), with a note naming what it
@@ -5198,14 +5287,10 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     .into_iter()
                     .map(|k| k.test)
                     .collect();
-                first_phase(&suite, own_reds, &known)
+                let history = fail_history(&d.store, &name, now_ms());
+                first_phase(&suite, groups.as_deref(), own_reds, &history, &known)
             })
             .flatten();
-        if fail_first && runs_here && first.is_none() && own_reds.is_empty() {
-            let note = format!("{name}: fail-first: no own reds, ran in one go");
-            details.push(note.clone());
-            notes.push(note);
-        }
         let round_started = std::time::Instant::now();
         let mut first_ms = None;
         let mut red_first = false;
@@ -8808,23 +8893,44 @@ mod reuse_tests {
     }
 
     #[test]
-    fn only_the_tasks_own_reds_run_first_and_by_name() {
-        let s = cargo_suite();
-        // The task's own reds run with the rerun template, wherever they are.
-        let f = first_phase(&s, &strs(&["x::red"]), &[]).unwrap();
-        assert!(f.required);
-        assert_eq!(f.names, strs(&["x::red"]));
-        assert_eq!(f.suite.command, "cargo test -- --exact 'x::red'");
+    fn the_riskiest_tests_rank_first_without_known_reds_and_capped() {
+        let sight = |t: u64, test: &str| (t, "cargo".to_string(), test.to_string(), 1);
+        let row = |s: &str, test: &str| (s.to_string(), test.to_string(), 1);
+        let risk = fail_risk(
+            "cargo",
+            &[sight(1, "b"), sight(2, "b"), sight(1, "c"), sight(1, "q")],
+            &[row("cargo", "a"), row("other", "z")],
+            &[row("cargo", "c")],
+        );
+        assert_eq!(rank_by_risk(&risk, &strs(&["q"])), strs(&["b", "c", "a"]));
+        let many = (0..50).map(|i| (format!("t{i:02}"), 1)).collect();
+        assert_eq!(rank_by_risk(&many, &[]).len(), FAIL_FIRST_CAP);
+    }
+
+    #[test]
+    fn history_runs_first_within_the_pick_and_reds_by_name() {
+        let mut s = cargo_suite();
+        s.narrowed = true;
+        s.command = "cargo test -p a --lib".into();
+        let groups = strs(&["-p a --lib", "-p a --test it -- m::"]);
+        let history = [("m::fragile".to_string(), 2)].into_iter().collect();
+        let f = first_phase(&s, Some(&groups), &[], &history, &[]).unwrap();
+        assert!(!f.required);
+        assert_eq!(f.names, strs(&["m::fragile"]));
+        // Both targets of the pick, filtered to the name; the module filter is gone.
+        assert!(f.suite.command.contains("-p a --lib"));
+        assert!(f.suite.command.contains("-p a --test it "));
+        assert!(f.suite.command.contains("--exact 'm::fragile'"));
+        assert!(!f.suite.command.contains("m:: "));
         assert!(f.suite.narrowed && f.suite.dev_shard_command.is_none());
-        // No own reds (history alone never makes a phase), only known-red ones, or too many:
-        // one run.
-        assert!(first_phase(&s, &[], &[]).is_none());
-        assert!(first_phase(&s, &strs(&["q"]), &strs(&["q"])).is_none());
-        let many: Vec<String> = (0..=FAIL_FIRST_CAP).map(|i| i.to_string()).collect();
-        assert!(first_phase(&s, &many, &[]).is_none());
-        let mut s = s;
+        // The task's own reds run with the rerun template, wherever they are.
+        let f = first_phase(&s, Some(&groups), &strs(&["x::red"]), &history, &[]).unwrap();
+        assert!(f.required);
+        assert_eq!(f.suite.command, "cargo test -- --exact 'x::red'");
+        // Nothing risky, or no rerun template: one run, as before.
+        assert!(first_phase(&s, Some(&groups), &[], &Default::default(), &[]).is_none());
         s.rerun = None;
-        assert!(first_phase(&s, &strs(&["x"]), &[]).is_none());
+        assert!(first_phase(&s, Some(&groups), &strs(&["x"]), &history, &[]).is_none());
     }
 
     fn green() -> SuiteRun {
@@ -8844,9 +8950,11 @@ mod reuse_tests {
     }
 
     /// Runs the phases with a fake runner: what ran, in order, and the outcome.
-    fn phases(first: fn() -> SuiteRun) -> (Vec<String>, Phased) {
+    fn phases(required: bool, first: fn() -> SuiteRun) -> (Vec<String>, Phased) {
         let s = cargo_suite();
-        let f = first_phase(&s, &strs(&["fragile"]), &[]).unwrap();
+        let history = [("fragile".to_string(), 2)].into_iter().collect();
+        let reds = if required { strs(&["fragile"]) } else { vec![] };
+        let f = first_phase(&s, None, &reds, &history, &[]).unwrap();
         let mut ran = vec![];
         let p = run_phases(Some(&f), &mut |part| match part {
             Some(p1) => {
@@ -8863,7 +8971,7 @@ mod reuse_tests {
 
     #[test]
     fn a_red_in_the_first_phase_ends_the_round_before_the_rest() {
-        let (ran, p) = phases(|| product(&["fragile"], None));
+        let (ran, p) = phases(false, || product(&["fragile"], None));
         assert_eq!(ran, strs(&["cargo test -- --exact 'fragile'"]));
         assert!(p.red_first);
         match p.ran {
@@ -8876,7 +8984,7 @@ mod reuse_tests {
             _ => panic!("not red"),
         }
         // A red of the task's own tests with no names (a hang, a build) ends it too.
-        let (ran, p) = phases(|| product(&[], Some(RedKind::Nameless)));
+        let (ran, p) = phases(true, || product(&[], Some(RedKind::Nameless)));
         assert_eq!(ran.len(), 1);
         assert!(p.red_first);
     }
@@ -8889,14 +8997,19 @@ mod reuse_tests {
             notes: strs(&["flaked"]),
         };
         for first in [green as fn() -> SuiteRun, flaky] {
-            let (ran, p) = phases(first);
-            assert_eq!(ran.len(), 2);
-            assert_eq!(ran[1], "rest");
-            assert!(!p.red_first);
+            for required in [false, true] {
+                let (ran, p) = phases(required, first);
+                assert_eq!(ran.len(), 2);
+                assert_eq!(ran[1], "rest");
+                assert!(!p.red_first);
+            }
         }
         // A run that matched no test proves nothing either way: the pick runs.
         let none = || product(&[], Some(RedKind::Vacuous));
-        assert_eq!(phases(none).0.len(), 2);
+        assert_eq!(phases(true, none).0.len(), 2);
+        // A build that fails for history tests is left to the whole pick to report.
+        let build = || product(&[], Some(RedKind::Nameless));
+        assert_eq!(phases(false, build).0.len(), 2);
         // With no first phase the pick runs once.
         let mut ran = 0;
         run_phases(None, &mut |part| {
