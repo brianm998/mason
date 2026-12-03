@@ -185,3 +185,11 @@ fn rejecting_a_hold_cancels_the_task_with_the_reason() {
     });
     assert!(!w.landed(t));
 }
+
+#[test]
+fn only_the_owner_can_waive_a_weakening_finding() {
+    let (w, t) = held_world();
+    let (code, said) = mason_daemon::selfguard::waive_weakening(&w.d, t, "mallory").unwrap_err();
+    assert_eq!(code, 403, "{said}");
+    assert!(!mason_daemon::selfguard::waiver_covers(&w.d, t, "anything"));
+}

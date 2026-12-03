@@ -116,6 +116,85 @@ pub fn submission_scan(
     Ok((protect::scan_diff(&ch.diff), protect::scan_notes(&ch.diff)))
 }
 
+/// The hash of the diff `submit_change` judges, the one landing's gate hashes (#1600).
+pub fn submission_hash(
+    repo: &std::path::Path,
+    base_ref: &str,
+    base: &str,
+    branch: &str,
+) -> Result<String, String> {
+    Ok(protect::diff_hash(
+        &change_in(repo, base_ref, base, branch)?.diff,
+    ))
+}
+
+/// Is there an owner-approved hold for exactly this diff hash? That is the owner's waiver.
+pub fn waiver_covers(d: &Daemon, task: TaskId, hash: &str) -> bool {
+    d.store
+        .hold(task.0)
+        .ok()
+        .flatten()
+        .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash)
+}
+
+/// The owner waives the weakening findings of a task's branch as it stands now: an approved
+/// hold for this diff hash. Owner only; a further commit changes the hash and the refusal
+/// returns. Not the debt "waive" of the landing redesign.
+pub fn waive_weakening(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<String, (u16, String)> {
+    if !crate::attention::is_owner(d, who) {
+        crate::attention::intervene(
+            d,
+            "refused_answer",
+            Some(task),
+            who,
+            "not the owner's identity",
+            "",
+        );
+        return Err((
+            403,
+            format!(
+                "{who:?} is not the owner's identity; only the owner can waive a weakening finding"
+            ),
+        ));
+    }
+    let w = d.world().map_err(|e| (500, e.to_string()))?;
+    let t = w
+        .tasks
+        .get(&task)
+        .ok_or((404, format!("no task #{}", task.0)))?;
+    let p = d
+        .project(t.project)
+        .ok_or((404, "the task's project is gone".to_string()))?;
+    if p.self_cfg.is_none() {
+        return Err((409, "this project has no self-change rules to waive".into()));
+    }
+    let (found, _) = submission_scan(&p.path, &p.base_ref(), &p.base, &p.branch(task.0))
+        .map_err(|e| (409, format!("cannot read the branch: {e}")))?;
+    if found.is_empty() {
+        return Err((
+            409,
+            format!(
+                "task #{}'s branch has no weakening finding to waive",
+                task.0
+            ),
+        ));
+    }
+    let hash = submission_hash(&p.path, &p.base_ref(), &p.base, &p.branch(task.0))
+        .map_err(|e| (409, e))?;
+    let list: Vec<String> = found.iter().map(describe_finding).collect();
+    let why = format!("owner waived: {}", list.join("; "));
+    d.store
+        .put_hold(task.0, &hash, &why, now_ms())
+        .map_err(|e| (500, e.to_string()))?;
+    d.store
+        .approve_hold(task.0, who, now_ms())
+        .map_err(|e| (500, e.to_string()))?;
+    crate::attention::intervene(d, "weakening_waiver", Some(task), who, &why, "");
+    d.landing().wake();
+    d.poke();
+    Ok(hash)
+}
+
 /// One finding as the agent reads it: file, line and rule.
 pub fn describe_finding(f: &protect::Finding) -> String {
     match f.line {
@@ -166,7 +245,7 @@ pub fn gate(c: &Ctx) -> Gate {
     if owner_decides {
         return wait_for_owner(c, &why, &hash);
     }
-    if !found.weakening.is_empty() {
+    if !found.weakening.is_empty() && !waiver_covers(d, c.task, &hash) {
         let list: Vec<String> = found
             .weakening
             .iter()
