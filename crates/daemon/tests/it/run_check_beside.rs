@@ -79,12 +79,17 @@ echo exit-end >> "$G/events"
 "#;
 
 /// scripts/cargo-only.sh in the scratch repository: the cargo run answers `s9` when `answer` is set.
-const CARGO_ONLY: &str = r#"#!/bin/sh
-if [ "$1" = run ] && [ -n "${MASON_CARGO_ONLY_EXTRAS:-}" ] && [ -f "$MASON_G/answer" ]; then
+fn cargo_only(g: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ "$1" = run ] && [ -n "${{MASON_CARGO_ONLY_EXTRAS:-}}" ] && [ -f "{}/answer" ]; then
   echo "test cargo-only/s9 ... ok"
 fi
 exit 0
-"#;
+"#,
+        g.display()
+    )
+}
 
 fn definition(g: &Path) -> String {
     let g = g.display();
@@ -164,12 +169,13 @@ fn start(flags: &[&str]) -> Fx {
     ]);
     let s = Scratch::new("false", json!({"steps": {"develop": [turns]}}));
     let def = definition(g.path());
+    let only = cargo_only(g.path());
     s.push_files(
         &[
             (".mason/mason.toml", def.as_str()),
             ("cargo.sh", CARGO),
             ("run-changed-exit-scripts.sh", EXITS),
-            ("scripts/cargo-only.sh", CARGO_ONLY),
+            ("scripts/cargo-only.sh", only.as_str()),
         ],
         "project setup",
     );
