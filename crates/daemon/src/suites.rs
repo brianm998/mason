@@ -354,6 +354,43 @@ fn record_time(who: &Who, suite: &str, phase: &str, ran: &Ran) {
     }
 }
 
+/// Runner counts of a sharded suite's run, `(granted, wanted)`: `None` for a suite of one shard.
+fn runner_counts(who: &Who, suite: &Suite) -> Option<(u32, u32)> {
+    counts_of(suite.shards, who.cover.runners)
+}
+
+/// [`runner_counts`] from the suite's shard count and what its lease was granted (`None`: all).
+fn counts_of(shards: u32, granted: Option<u32>) -> Option<(u32, u32)> {
+    (shards > 1).then(|| (crate::remote::shards_granted(shards, granted), shards))
+}
+
+/// Record one phase of a suite in this test step's run (#1587): what the owner reads in
+/// `task show` to see where a long step went. Recording only; a run with no task (a debt run, a
+/// landing batch) records nothing, and so does a phase that ended before it began.
+fn note_phase(
+    who: &Who,
+    suite: &str,
+    phase: &str,
+    start_ms: u64,
+    end_ms: u64,
+    runners: Option<(u32, u32)>,
+) {
+    let Some((task, run)) = who.task else { return };
+    if end_ms < start_ms || (phase == "wait" && end_ms == start_ms) {
+        return;
+    }
+    let _ = who.d.store.put_step_phase(&mason_store::StepPhase {
+        task: task.0,
+        run: run.0,
+        suite: suite.to_string(),
+        phase: phase.to_string(),
+        start_ms,
+        end_ms,
+        granted: runners.map(|r| r.0),
+        wanted: runners.map(|r| r.1),
+    });
+}
+
 /// Record each test's own time from a finished run, whole or narrowed (s634). Tests whose
 /// output carried no time are left out.
 fn record_test_times(who: &Who, suite: &str, results: &Results) {
@@ -3069,6 +3106,7 @@ fn run_suite(
         } else {
             None
         };
+        let hosted_from = now_ms();
         let ran = match run_hosted_resuming(
             d,
             &who.project,
@@ -3088,6 +3126,7 @@ fn run_suite(
         ) {
             Ok(r) => r,
             Err(e) if crate::remote::environmental(&e).is_some() => {
+                note_phase(who, &suite.name, "wait", hosted_from, now_ms(), None);
                 // No runner, or GitHub is down: a wait charged to no task, as a missing device is.
                 env_down(who, def, suite, cwd, dev.as_ref());
                 environmental(
@@ -3133,6 +3172,24 @@ fn run_suite(
             }
         };
         remote_env_fails = 0;
+        {
+            // The time before the command ran is waiting (for a runner, a pickup); the rest is
+            // the run. The first phase of a fail-first round has its own name (#1587).
+            let end = now_ms();
+            let began = end
+                .saturating_sub(ran.ran_ms.unwrap_or(end.saturating_sub(hosted_from)))
+                .max(hosted_from);
+            note_phase(who, &suite.name, "wait", hosted_from, began, None);
+            let phase = if who.fail_first { "fail-first" } else { "run" };
+            note_phase(
+                who,
+                &suite.name,
+                phase,
+                began,
+                end,
+                runner_counts(who, suite),
+            );
+        }
         let ran = Ran {
             narrowed: suite.narrowed || ran.resumed.is_some(),
             ..ran
@@ -3304,7 +3361,10 @@ fn run_suite(
                 let rerun = if failures.is_empty() || yielding {
                     None
                 } else {
-                    rerun_failing(who, suite, cwd, failures, attempt, dev.as_ref())
+                    let from = now_ms();
+                    let r = rerun_failing(who, suite, cwd, failures, attempt, dev.as_ref());
+                    note_phase(who, &suite.name, "rerun", from, now_ms(), None);
+                    r
                 };
                 // Baseline only when something still fails after a rerun.
                 let persistent: Vec<String> = match &rerun {
@@ -4857,14 +4917,17 @@ fn run_exit_beside(
         Stop::No => {
             let wanted = || check() == Stop::No;
             let expected = estimate(&who, &suite.name, "run");
-            match crate::jobs::acquire_needs_expecting(
+            let wait_from = now_ms();
+            let got = crate::jobs::acquire_needs_expecting(
                 c,
                 needs,
                 &wanted,
                 true,
                 expected,
                 Some(suite),
-            ) {
+            );
+            note_phase(&who, &suite.name, "wait", wait_from, now_ms(), None);
+            match got {
                 Ok(l) => Some(l),
                 Err(_) if check() == Stop::Skipped => None,
                 Err(_) => return SuiteRun::Gone,
@@ -4917,14 +4980,17 @@ fn run_side_by_side(
                         Stop::No => {
                             let wanted = || check() == Stop::No;
                             let expected = estimate(&who, &suite.name, "run");
-                            match crate::jobs::acquire_needs_expecting(
+                            let wait_from = now_ms();
+                            let got = crate::jobs::acquire_needs_expecting(
                                 c,
                                 needs,
                                 &wanted,
                                 true,
                                 expected,
                                 Some(suite),
-                            ) {
+                            );
+                            note_phase(&who, &suite.name, "wait", wait_from, now_ms(), None);
+                            match got {
                                 Ok(l) => Some(l),
                                 Err(_) if check() == Stop::Skipped => None,
                                 Err(_) => return (suite.name.clone(), SuiteRun::Gone),
@@ -5382,19 +5448,24 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             {
                 let needs = needs_of(&crate::jobs::build_uses(), None);
                 who.env = held_env(c, &needs);
-                match lease_suite(
+                let wait_from = now_ms();
+                let leased = lease_suite(
                     c,
                     needs,
                     &who.check(&name),
                     estimate(&who, &name, "build"),
                     None,
                     &suite,
-                ) {
+                );
+                let build_from = now_ms();
+                note_phase(&who, &name, "wait", wait_from, build_from, None);
+                match leased {
                     Leased::Gone => return,
                     // Nothing is built; the suite's run below reports the skip.
                     Leased::Skipped => {}
                     Leased::Got => {
                         let ran = run_build(&who, &suite, b, built.len(), &c.wt);
+                        note_phase(&who, &name, "build", build_from, now_ms(), None);
                         c.release_lease();
                         match ran {
                             Built::Gone => return,
@@ -5484,14 +5555,17 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // one already green for this exact tree, which `run_suite` reuses without running
             // (s380): it must not wait in the queue to learn that.
             if !proven(d, &tree, &name) && reused_whole.is_none() {
-                if let Leased::Gone = lease_suite(
+                let wait_from = now_ms();
+                let leased = lease_suite(
                     c,
                     needs,
                     &who.check(&name),
                     estimate(&who, &name, "run"),
                     label.as_deref(),
                     &suite,
-                ) {
+                );
+                note_phase(&who, &name, "wait", wait_from, now_ms(), None);
+                if let Leased::Gone = leased {
                     return;
                 }
             }
@@ -9248,6 +9322,16 @@ mod reuse_tests {
                 .map(|l| mason_testing::Case::pass(l.to_string()))
                 .collect(),
         )
+    }
+
+    /// #1587: runner counts are for sharded suites only; a short grant is shown as granted of wanted.
+    #[test]
+    fn runner_counts_say_granted_of_wanted_for_a_sharded_suite_only() {
+        assert_eq!(counts_of(0, None), None);
+        assert_eq!(counts_of(1, Some(1)), None);
+        assert_eq!(counts_of(8, Some(1)), Some((1, 8)));
+        assert_eq!(counts_of(8, None), Some((8, 8)));
+        assert_eq!(counts_of(4, Some(9)), Some((4, 4)));
     }
 
     /// #1582: both runs are started before either ends. The barrier lets neither finish until

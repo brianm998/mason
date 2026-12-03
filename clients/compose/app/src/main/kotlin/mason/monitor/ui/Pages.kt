@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
 import mason.monitor.*
 import mason.v1.CellState
+import mason.v1.StepPhase
 import mason.v1.Compilation
 import mason.v1.TaskDetailView
 
@@ -540,6 +541,9 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         }
     }
     if (d.closing.isNotEmpty()) Section("Tests") { LinkedText(model, d.closing, theme.body(), Modifier.testTag("detail:closing")) }
+    if (d.step_phases.isNotEmpty()) Section("Test step phases") {
+        d.step_phases.forEach { Text(stepPhaseText(it), style = theme.small(), modifier = Modifier.testTag("detail:phase")) }
+    }
     if (d.review_findings.isNotEmpty()) Section("Review findings") {
         d.review_findings.forEach { LinkedText(model, it, theme.body()) }
     }
@@ -1346,4 +1350,14 @@ internal fun QueueHoldBanner(model: MonitorModel, h: mason.v1.QueueHold) {
         lines.drop(1).forEach { LinkedText(model, it, theme.small(color = theme.muted), Modifier.testTag("home:queue-hold:lease")) }
         if (h.kind == "red") h.tasks.take(8).forEach { t -> Link("#$t") { model.go(Page.Task(t)) } }
     }
+}
+
+
+/** One row of a test step's phase timeline: "run 5  cargo-workspace  run 45:50 on 1 of 8 runners" (#1587). */
+fun stepPhaseText(p: StepPhase): String {
+    val s = if (p.end_ms >= p.start_ms) (p.end_ms - p.start_ms) / 1000 else 0
+    val span = if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+    val what = if (p.phase == "wait") "waited" else p.phase
+    val on = if (p.wanted > 0) " on ${p.granted} of ${p.wanted} runners" else ""
+    return "run ${p.run}  ${p.suite}  $what $span$on"
 }
