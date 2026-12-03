@@ -45,6 +45,7 @@ max_rounds = 3
 next = "land"
 
 [suite.checks]
+build = "true"
 command = "sh checks.sh"
 parser = "tap"
 min_tests = 3
@@ -59,6 +60,14 @@ category = "landing"
         "command = \"sh checks.sh\"",
         &format!("command = \"sh {} && sh checks.sh\"", gate.display()),
     )
+}
+
+/// A host of the base probe's own build: `<prefix>-b<100 or more>-<suite>` (the task's is `-b0-`).
+fn is_base_build(name: &str) -> bool {
+    name.split("-b").skip(1).any(|rest| {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.len() >= 3 && rest[digits.len()..].starts_with('-')
+    })
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -148,7 +157,7 @@ fn on_a_remote_project_the_base_probe_goes_out_and_starts_no_local_host() {
     });
     let hosts = names(&d.cfg.hosts_dir());
     assert!(
-        !hosts.iter().any(|n| n.contains("-bp") || n.contains("-b1")),
+        !hosts.iter().any(|n| n.contains("-bp") || is_base_build(n)),
         "a local host for the base probe: {hosts:?}"
     );
 }
