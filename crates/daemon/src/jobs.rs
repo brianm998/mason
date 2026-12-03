@@ -3322,8 +3322,11 @@ impl TestChecks {
                         let left = crate::suites::unanswered_in_log(&text, &passes);
                         if !ran || !left.is_empty() {
                             again = Some(name.clone());
+                            // The run after takes a number of its own, not this run's result.
+                            crate::hostedcheck::release(&rspec, &o.id);
                             lines.push(format!(
-                            "{name}: ran beside {}; {} of its scripts were not answered by that                              run, so {name} runs again after {}. Nothing is carried or recorded                              from this run.",
+                            "{name}: ran beside {}; {} of its scripts were not answered by that run, so {name} \
+                             runs again after {}. Nothing is carried or recorded from this run.",
                             crate::suites::CARGO_SUITE,
                             if ran { left.len().to_string() } else { "some".into() },
                             crate::suites::CARGO_SUITE
