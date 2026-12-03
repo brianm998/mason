@@ -1245,6 +1245,31 @@ pub fn dev_shard_for_long(
     }
 }
 
+/// [`dev_shard_for_long`] for a pick `n` of `suite`, with the expected time from `medians` (the
+/// suite's recorded target times), and a note when a filtered pick was split for being long
+/// (#1580).
+pub fn dev_shard_noted(
+    suite: &Suite,
+    n: &crate::scope::Narrow,
+    medians: Option<&std::collections::BTreeMap<String, u64>>,
+) -> (Option<String>, Option<String>) {
+    let est = match (n, medians) {
+        (crate::scope::Narrow::Targets(g), Some(m)) => crate::targettimes::upper_estimate_ms(g, m),
+        _ => None,
+    };
+    let cmd = dev_shard_for_long(suite, n, est);
+    let note = match (&cmd, dev_shard_for(suite, n), est) {
+        (Some(_), None, Some(e)) => Some(format!(
+            "{}: the filtered pick is split across runners: estimated {} min, over {}",
+            suite.name,
+            e / 60_000,
+            crate::targettimes::LONG_RUN_MS / 60_000
+        )),
+        _ => None,
+    };
+    (cmd, note)
+}
+
 /// A finished remote run as the `Ran` a step host would have given.
 fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) -> Ran {
     // The shards' outputs are one output, judged by the suite's own parser; a shard that ran none
@@ -4517,7 +4542,9 @@ fn narrow_packages_for_step(
     };
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
-    s.dev_shard_command = dev_shard_for(suite, &n);
+    let medians = c.d.store.target_medians(&c.project.id, &suite.name).ok();
+    let (shard, split_note) = dev_shard_noted(suite, &n, medians.as_ref());
+    s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
     }
@@ -4534,6 +4561,10 @@ fn narrow_packages_for_step(
             format!(" ({left})")
         }
     );
+    let note = match split_note {
+        Some(x) => format!("{note}; {x}"),
+        None => note,
+    };
     let groups = match &n {
         crate::scope::Narrow::Targets(t) => Some(t.clone()),
         crate::scope::Narrow::Packages(_) => None,
@@ -4552,7 +4583,7 @@ pub fn narrow_for_batch(
     wt: &Path,
     base: &str,
 ) -> Result<(Suite, String), String> {
-    narrow_for_batch_plus(def, suite, wt, base, &[])
+    narrow_for_batch_plus(def, suite, wt, base, &[], None)
 }
 
 /// [`narrow_for_batch`], running the target groups `extra` too: the red tests of a ticketed
@@ -4564,6 +4595,7 @@ pub fn narrow_for_batch_plus(
     wt: &Path,
     base: &str,
     extra: &[String],
+    medians: Option<&std::collections::BTreeMap<String, u64>>,
 ) -> Result<(Suite, String), String> {
     let dc = suite
         .dev_command
@@ -4604,7 +4636,8 @@ pub fn narrow_for_batch_plus(
     }
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
-    s.dev_shard_command = dev_shard_for(suite, &n);
+    let (shard, split_note) = dev_shard_noted(suite, &n, medians);
+    s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
     }
@@ -4622,6 +4655,10 @@ pub fn narrow_for_batch_plus(
             format!(" ({left})")
         }
     );
+    let note = match split_note {
+        Some(x) => format!("{note}; {x}"),
+        None => note,
+    };
     Ok((s, note))
 }
 
@@ -9835,6 +9872,22 @@ mod narrowed_shard_tests {
         let mut s = suite();
         s.dev_shard_command = None;
         assert_eq!(dev_shard_for(&s, &targets(3)), None);
+    }
+
+    #[test]
+    fn a_step_pick_with_a_lib_filter_splits_and_says_so_only_when_long() {
+        let n = Narrow::Targets(vec!["-p a --lib -- a:: b::".into(), "-p b --lib".into()]);
+        let m = |a: u64, b: u64| {
+            std::collections::BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)])
+        };
+        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(20 * 60_000, 10 * 60_000)));
+        assert!(cmd.expect("split").contains("a:: b::"));
+        let note = note.expect("note");
+        assert!(note.contains("estimated 30 min, over 15"), "{note}");
+        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(60_000, 60_000)));
+        assert!((cmd, note) == (None, None));
+        let (cmd, note) = dev_shard_noted(&suite(), &n, None);
+        assert!((cmd, note) == (None, None));
     }
 
     #[test]
