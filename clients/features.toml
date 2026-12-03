@@ -315,6 +315,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.daemon-update-advice]
+description = "Next to the masond update banner a badge in words and colour (Not needed, Can wait for quiet, Update soon, Update now) from UpdateInfo.advice, and a circled i labelled 'Why this update matters' that opens the daemon's full reason (UpdateInfo.advice_why: the tasks that changed pipeline behaviour, whether schemas and the store changed, what a takeover would interrupt, and whether there is a regular update cycle)"
+swift = "done"
+compose = "done"
+ios = "todo"
+platform_reason = "The iPhone and iPad monitor shows the update banner text only; the badge and the i are not drawn there yet"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
 [feature.usage-page]
 description = "Provider status, limit windows, tokens by project, task, step and model"
 swift = "done"

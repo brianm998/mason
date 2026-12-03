@@ -1043,6 +1043,10 @@ const STEPS: &[&str] = &[
          at_ms        INTEGER NOT NULL,
          PRIMARY KEY (task, suite, round)
      );",
+    // (#1549) the merge base the task's last green test step ran against, so a later step can
+    // tell the task's own changes from base commits folded in since. Empty: not recorded.
+    // Additive.
+    "ALTER TABLE task_step_greens ADD COLUMN base TEXT NOT NULL DEFAULT '';",
     // (#1494) a proposal the weekly caps refused, kept so the owner sees it and later health
     // sessions cite it instead of deriving it again; one row per duplicate group, with a count.
     "CREATE TABLE held_proposals (
@@ -1058,10 +1062,6 @@ const STEPS: &[&str] = &[
          first_at  INTEGER NOT NULL,
          last_at   INTEGER NOT NULL
      );",
-    // (#1549) the merge base the task's last green test step ran against, so a later step can
-    // tell the task's own changes from base commits folded in since. Empty: not recorded.
-    // Additive.
-    "ALTER TABLE task_step_greens ADD COLUMN base TEXT NOT NULL DEFAULT '';",
     // (#1499) exit scripts that never started ('not run: out of time') were logged as flakes.
     "DELETE FROM flaky WHERE test LIKE '%(not run:%';",
     // (#1568) a debt's attempts and the last one's result (`red` or `green`; empty: none yet),
@@ -1084,6 +1084,22 @@ const STEPS: &[&str] = &[
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
+
+/// FNV-1a 64-bit hash of every step's text, in order: what `crates/store/migrations.lock`
+/// records, so a test can tell an edited, reordered or mid-list step from an appended one.
+pub fn step_fingerprints() -> Vec<String> {
+    STEPS
+        .iter()
+        .map(|s| {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in s.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            format!("{h:016x}")
+        })
+        .collect()
+}
 
 pub fn version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.query_row("PRAGMA user_version", [], |r| r.get(0))

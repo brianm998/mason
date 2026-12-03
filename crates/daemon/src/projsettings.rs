@@ -179,6 +179,14 @@ pub static KEYS: &[K] = &[
     ),
     k("network_hosts", "models", List, "null", Guard, Step),
     k("agent.user_skills", "models", Bool, "true", Guard, Step),
+    k(
+        "autocompact_window",
+        "models",
+        Int(0, NOLIM),
+        "400000",
+        Plain,
+        Step,
+    ),
     k("agent_env.*", "models", Str, "null", Guard, Step),
     k("step.*.model", "models", Str, "null", Plain, Step),
     k("step.*.effort", "models", Str, "null", Plain, Step),
@@ -264,6 +272,8 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    k("park_context", "limits", Int(0, NOLIM), "null", Plain, Live),
+    k("pace_urgent", "limits", Bool, "false", Plain, Live),
     k(
         "max_in_flight",
         "limits",

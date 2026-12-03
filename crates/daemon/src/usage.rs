@@ -629,7 +629,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                 tokens(&in_week, "last 7 days", now, title),
                 api,
             )),
-            doing: crate::holds::doing(d, &a.name),
+            doing: crate::holds::doing_with_pacing(d, &a.name),
         });
     }
     UsageView {

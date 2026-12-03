@@ -80,6 +80,7 @@ mod outside;
 mod own_wait;
 mod owner_notes;
 mod owner_session;
+mod pacing;
 mod panics;
 mod pause_banners;
 mod pause_record;

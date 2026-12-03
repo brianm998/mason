@@ -221,6 +221,8 @@ impl OwnWait {
                 let st = me.st();
                 !st.over && st.generation == generation
             };
+            // Many agents returning together take their slots a few at a time (#1526).
+            d.pace_resume(me.task, &wanted);
             let got = (me.reacquire)(&wanted);
             let mut st = me.st();
             let unused = if !st.over && st.generation == generation {

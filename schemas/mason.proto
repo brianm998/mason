@@ -842,6 +842,16 @@ message UpdateInfo {
   // "action" when the daemon text needs the owner (a button, or a failed update), "info" while
   // an update is only progressing (s929). Empty when daemon_text is empty. Additive.
   string daemon_level = 8;
+  // Whether the pending masond update matters: "none" (no takeover needed), "wait" (can wait
+  // for quiet), "soon" (update at the next quiet moment) or "now". Empty when masond is not
+  // behind. Additive.
+  string advice = 9;
+  // One line beside the badge, including whether there is a regular update cycle.
+  string advice_headline = 10;
+  // The full text for the (i) popover.
+  string advice_why = 11;
+  // When the regular update cycle next runs; empty when none is configured.
+  string next_cycle = 12;
 }
 
 message MonitorBuild {

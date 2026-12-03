@@ -1513,15 +1513,17 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
     } else {
         "pending"
     };
-    let Ok(id) = d
-        .store
-        .add_diagnosis(primary.0, &verdict, &a.to_string(), status, now, failed_at)
-    else {
+    let (card_args, card_task) = (a.clone(), primary.0);
+    let Ok(id) = d.store.add_diagnosis_with_card(
+        primary.0,
+        &verdict,
+        &a.to_string(),
+        status,
+        (now, failed_at),
+        move |id| crate::diagnose::build_card(id, card_task, &card_args).map(|c| c.to_string()),
+    ) else {
         return;
     };
-    if let Some(card) = crate::diagnose::build_card(id, primary.0, &a) {
-        let _ = d.store.set_diagnosis_card(id, &card.to_string());
-    }
     if action == crate::diagnose::Action::Apply {
         let _ = d.store.set_diagnosis_status(id, "applied", now);
         let row = d

@@ -1744,4 +1744,17 @@ fn batch_pages_run_newest_first_through_finished_batches() {
         .unwrap();
     let sp = s.batch_splits(ids[4]).unwrap();
     assert_eq!((sp[0].seq, sp[1].seq, sp[1].tasks.clone()), (0, 1, vec![4]));
+
+fn a_diagnosis_added_with_its_card_is_never_read_without_it() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let id = s
+        .add_diagnosis_with_card(7, "none", "{}", "pending", (1, 2), |id| {
+            Some(format!("{{\"id\":{id}}}"))
+        })
+        .unwrap();
+    let rows = s.diagnoses(Some(7)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].card, format!("{{\"id\":{id}}}"));
 }

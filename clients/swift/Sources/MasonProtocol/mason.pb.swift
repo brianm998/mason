@@ -2483,6 +2483,20 @@ public nonisolated struct Mason_V1_UpdateInfo: Sendable {
   /// an update is only progressing (s929). Empty when daemon_text is empty. Additive.
   public var daemonLevel: String = String()
 
+  /// Whether the pending masond update matters: "none" (no takeover needed), "wait" (can wait
+  /// for quiet), "soon" (update at the next quiet moment) or "now". Empty when masond is not
+  /// behind. Additive.
+  public var advice: String = String()
+
+  /// One line beside the badge, including whether there is a regular update cycle.
+  public var adviceHeadline: String = String()
+
+  /// The full text for the (i) popover.
+  public var adviceWhy: String = String()
+
+  /// When the regular update cycle next runs; empty when none is configured.
+  public var nextCycle: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -9146,7 +9160,7 @@ nonisolated extension Mason_V1_ActiveSession: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_UpdateInfo: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".UpdateInfo"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}daemon_text\0\u{3}daemon_can_update\0\u{1}monitors\0\u{3}release_version\0\u{3}download_url\0\u{3}daemon_button\0\u{3}daemon_confirm\0\u{3}daemon_level\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}daemon_text\0\u{3}daemon_can_update\0\u{1}monitors\0\u{3}release_version\0\u{3}download_url\0\u{3}daemon_button\0\u{3}daemon_confirm\0\u{3}daemon_level\0\u{1}advice\0\u{3}advice_headline\0\u{3}advice_why\0\u{3}next_cycle\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9162,6 +9176,10 @@ nonisolated extension Mason_V1_UpdateInfo: SwiftProtobuf.Message, SwiftProtobuf.
       case 6: try { try decoder.decodeSingularStringField(value: &self.daemonButton) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.daemonConfirm) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.daemonLevel) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.advice) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.adviceHeadline) }()
+      case 11: try { try decoder.decodeSingularStringField(value: &self.adviceWhy) }()
+      case 12: try { try decoder.decodeSingularStringField(value: &self.nextCycle) }()
       default: break
       }
     }
@@ -9192,6 +9210,18 @@ nonisolated extension Mason_V1_UpdateInfo: SwiftProtobuf.Message, SwiftProtobuf.
     if !self.daemonLevel.isEmpty {
       try visitor.visitSingularStringField(value: self.daemonLevel, fieldNumber: 8)
     }
+    if !self.advice.isEmpty {
+      try visitor.visitSingularStringField(value: self.advice, fieldNumber: 9)
+    }
+    if !self.adviceHeadline.isEmpty {
+      try visitor.visitSingularStringField(value: self.adviceHeadline, fieldNumber: 10)
+    }
+    if !self.adviceWhy.isEmpty {
+      try visitor.visitSingularStringField(value: self.adviceWhy, fieldNumber: 11)
+    }
+    if !self.nextCycle.isEmpty {
+      try visitor.visitSingularStringField(value: self.nextCycle, fieldNumber: 12)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -9204,6 +9234,10 @@ nonisolated extension Mason_V1_UpdateInfo: SwiftProtobuf.Message, SwiftProtobuf.
     if lhs.daemonButton != rhs.daemonButton {return false}
     if lhs.daemonConfirm != rhs.daemonConfirm {return false}
     if lhs.daemonLevel != rhs.daemonLevel {return false}
+    if lhs.advice != rhs.advice {return false}
+    if lhs.adviceHeadline != rhs.adviceHeadline {return false}
+    if lhs.adviceWhy != rhs.adviceWhy {return false}
+    if lhs.nextCycle != rhs.nextCycle {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
