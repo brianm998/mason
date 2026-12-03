@@ -250,8 +250,15 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             } else {
                 0
             };
+            // Queued behind another batch, or held by a takeover drain or the network: it
+            // posts no progress, and the landing findings judge the queue.
+            let queued_to_land = t.state == State::Landing
+                && (crate::restartguard::batch_of(d, t).id.is_none()
+                    || d.landing.draining()
+                    || d.landing.offline(t.project));
             x.tasks.push(TaskFact {
                 id: t.id.0,
+                queued_to_land,
                 state: mason_store::state_name(t.state).to_string(),
                 is_step: true,
                 in_state_ms: in_state,
@@ -288,6 +295,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     pool_wait: false,
                     capacity_wait_ms: 0,
                     held: false,
+                    queued_to_land: false,
                     ci_progress_ms: 0,
                 });
             }

@@ -349,6 +349,11 @@ impl Landing {
         self.lock().draining
     }
 
+    /// The project's batches are held back for the network.
+    pub fn offline(&self, p: ProjectId) -> bool {
+        self.lock().offline.contains_key(&p)
+    }
+
     /// Hold the project's batches back until, after `wait`, a fetch of the base works.
     fn hold_network(&self, p: ProjectId, wait: Duration) {
         self.lock().offline.insert(p, Instant::now() + wait);
