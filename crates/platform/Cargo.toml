@@ -18,3 +18,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[dependencies]
+mason-workspace-hack = { version = "0.1.0", path = "../workspace-hack" }

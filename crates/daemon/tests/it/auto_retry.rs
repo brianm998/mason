@@ -44,8 +44,15 @@ fn auto_retries(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {
 }
 
 /// A landing failure is diagnosed as a cause first (s1176) and its automatic retry waits for that
-/// session to end; the fake agent ends it at once, with no verdict. Wait for that before a pass.
-fn settled(d: &Arc<mason_daemon::Daemon>, t: TaskId) {
+/// session to end; the fake agent ends it at once, with no verdict. The failure shows a moment
+/// before the session is started, so look for the diagnosis row (`rows` in all, one per failure
+/// so far) for a few seconds (a budget may spare a failure its session, so this is not an
+/// assertion), then wait for the hold to go, before a pass.
+fn settled(d: &Arc<mason_daemon::Daemon>, t: TaskId, rows: usize) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while d.store.diagnoses(Some(t.0)).unwrap().len() < rows && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     wait_for("the cause diagnosis to end", 180, || {
         !mason_daemon::diagcause::held(d, t.0)
     });
@@ -64,7 +71,7 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
     let t = file_task(&d, "Push is rejected");
     wait_for("the first outside failure", 180, || failed_outside(&d, t));
     // First retry.
-    settled(&d, t);
+    settled(&d, t, 1);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 1);
     wait_for("the second outside failure", 180, || {
@@ -76,7 +83,7 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
                 >= 2
     });
     // Second retry.
-    settled(&d, t);
+    settled(&d, t, 2);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 2);
     wait_for("the third outside failure", 180, || {
@@ -88,7 +95,7 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
                 >= 3
     });
     // No retry is left in the window: it stays failed, and the usual alert is raised.
-    settled(&d, t);
+    settled(&d, t, 3);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 2);
     assert_eq!(state_of(&d, t), State::Failed);
@@ -111,7 +118,7 @@ fn an_outside_failure_that_clears_lands_after_one_automatic_retry() {
         .iter()
         .any(|a| a.0 == format!("failed:{}", t.0)));
     hook(&s, false);
-    settled(&d, t);
+    settled(&d, t, 1);
     mason_daemon::autoretry::pass(&d);
     wait_state(&d, t, State::Landed, 180);
     assert_eq!(auto_retries(&d, t), 1);

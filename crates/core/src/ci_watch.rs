@@ -1103,7 +1103,11 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
         }
         for (name, js) in &ws.jobs {
             let from = js.checked.unwrap_or(js.red_since);
-            if js.red && ctx.now_ms.saturating_sub(from) >= rules.red_ticket_after_ms && !held(js) {
+            if js.red
+                && ctx.now_ms.saturating_sub(from) >= rules.red_ticket_after_ms
+                && !held(js)
+                && !fixed_since(ctx, w, name, js.last_red.at_ms)
+            {
                 due.push((
                     w.clone(),
                     name.clone(),
@@ -1137,6 +1141,15 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
     // A job that went green clears its freeze with the rest of its state (above), and a
     // job that is red and checked is not looked at again until another threshold.
     out
+}
+
+/// A task that named this job landed a change after the red commit: the red may predate the
+/// fix, so wait for a run of a newer commit instead of filing (task 1577).
+fn fixed_since(ctx: &Ctx, workflow: &str, job: &str, red_ms: u64) -> bool {
+    ctx.recent.iter().any(|t| {
+        ctx.landed.get(&t.id).is_some_and(|l| *l > red_ms)
+            && (names_job(&t.title, workflow, job) || names_job(&t.body, workflow, job))
+    })
 }
 
 /// A red job whose latest red run is already covered by a ticket: no new evidence, so the
@@ -2079,6 +2092,33 @@ mod tests {
         assert_eq!(f[0].at.run, 3);
         filed(&mut s, &f[0], Some(6), 60 * H, "u");
         assert!(go_r(&mut s, &[], 90 * H, &recent, &landed).is_empty());
+    }
+
+    #[test]
+    fn a_job_a_task_landed_for_after_the_red_is_not_filed() {
+        let mut s = State::default();
+        go(
+            &mut s,
+            &[run(1, "CI", "success", &[("a", "success")])],
+            0,
+            &none(),
+            0,
+        );
+        go(
+            &mut s,
+            &[run(2, "CI", "failure", &[("a", "failure")])],
+            1000,
+            &none(),
+            0,
+        );
+        let t = RecentTask {
+            id: 9,
+            title: "CI/a red on develop".into(),
+            body: String::new(),
+        };
+        let landed: BTreeMap<u64, u64> = [(9, 2 * H)].into();
+        assert!(go_r(&mut s, &[], 4 * H, &[t], &landed).is_empty());
+        assert_eq!(go_r(&mut s, &[], 5 * H, &[], &BTreeMap::new()).len(), 1);
     }
 
     #[test]
