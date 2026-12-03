@@ -23,7 +23,7 @@ object SectionPages {
         "needs_attention" -> "Needs you"
         "proposed" -> "Proposed"
         "failed" -> "Failed"
-        else -> name
+        else -> LandingPages.title(name)
     }
 
     /** "12 of 40 suites" for a task whose running step counts, else "". */
