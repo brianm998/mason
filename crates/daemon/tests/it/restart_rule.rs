@@ -322,3 +322,21 @@ fn a_health_session_reads_state_through_the_contract_and_develop_is_refused() {
         }
     }
 }
+
+#[test]
+fn read_only_session_contracts_answer_state_calls() {
+    use mason_adapter_api::contract::StepKind;
+    let (_s, d, t, _gate) = developing(Some(0));
+    for kind in [
+        StepKind::Health,
+        StepKind::Triage,
+        StepKind::Explore,
+        StepKind::Diagnose,
+    ] {
+        assert!(kind.tools().contains(&"task_state"), "{kind:?}");
+        let c = mason_daemon::statetools::read_only_contract(kind, &d);
+        let r = c.call("task_state", &serde_json::json!({"id": t.0}));
+        assert!(r.ok, "{kind:?}: {}", r.text);
+        assert!(!r.text.contains("cannot read its state"), "{}", r.text);
+    }
+}
