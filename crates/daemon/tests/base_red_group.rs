@@ -36,6 +36,7 @@ fn red(d: &Arc<mason_daemon::Daemon>, base: &str, tests: &[&str]) -> Vec<(String
         base,
         cmd: "gradle test",
         log_tail: "tail",
+        run: None,
         follows: None,
     };
     let t: Vec<String> = tests.iter().map(|s| s.to_string()).collect();
@@ -107,4 +108,40 @@ fn a_fifth_red_of_the_class_joins_and_another_class_files_its_own() {
     // The same class on another commit is its own task.
     red(&d, "bbbbbbbbbbbbbb", &["MascotTest > z"]);
     assert_eq!(fix_tasks(&d).len(), 3);
+}
+
+#[test]
+fn a_repeated_name_is_one_test_with_a_singular_title() {
+    let (_s, d) = start();
+    let out = red(&d, "7d00abe88f00", &["a::b", "a::b", "a::b", "a::b"]);
+    assert_eq!(out.len(), 1, "one entry for one name");
+    let tasks = fix_tasks(&d);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].title,
+        "`a::b` fails on 7d00abe88f".replace('`', "")
+    );
+    assert!(!tasks[0].title.contains("tests fail"));
+}
+
+#[test]
+fn a_ledger_task_from_a_github_run_names_the_run() {
+    let (_s, d) = start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let run = "ran on GitHub (ubuntu-latest), run https://github.com/o/r/actions/runs/42";
+    let seen = Seen {
+        project: pid,
+        project_name: "scratch",
+        task: 0,
+        step: "tests",
+        base: "7d00abe88f00",
+        cmd: "cargo test",
+        log_tail: "tail",
+        run: Some(run),
+        follows: None,
+    };
+    record_red(&d, "tests", &seen, &["real::one".to_string()]);
+    let tasks = fix_tasks(&d);
+    assert!(tasks[0].body.contains("actions/runs/42"));
+    assert!(tasks[0].body.contains("fetch_ci"));
 }

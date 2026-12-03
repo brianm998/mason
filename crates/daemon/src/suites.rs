@@ -3465,7 +3465,14 @@ fn run_suite(
                         .collect(),
                     _ => vec![],
                 };
-                let fixes = record_known_red(who, suite, &tree.base, &known_red, &j.output);
+                let fixes = record_known_red(
+                    who,
+                    suite,
+                    &tree.base,
+                    &known_red,
+                    &j.output,
+                    ran.ran_on.as_deref(),
+                );
                 match class {
                     RedClass::Environmental { signature, advice } => {
                         env_down(who, def, suite, cwd, dev.as_ref());
@@ -3699,6 +3706,25 @@ fn requeue_units(
     }
 }
 
+/// The excerpt a ledger-filed task quotes: the captured output of the first failing test (its
+/// `---- name stdout ----` block), else the last lines. A sharded run's last lines may belong to
+/// a shard that passed (#1615).
+fn failure_tail(output: &str, tests: &[String]) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    for t in tests {
+        let head = format!("---- {t} stdout ----");
+        if let Some(at) = lines.iter().position(|l| l.trim() == head) {
+            return lines[at..]
+                .iter()
+                .take(30)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    tail(output, 30)
+}
+
 /// Add the tests seen red at the base to the ledger and file one fix task each (the first
 /// time only). Returns a note naming the fixes, or nothing.
 fn record_known_red(
@@ -3707,6 +3733,7 @@ fn record_known_red(
     base: &str,
     tests: &[String],
     output: &str,
+    ran_on: Option<&str>,
 ) -> String {
     if tests.is_empty() {
         return String::new();
@@ -3714,7 +3741,7 @@ fn record_known_red(
     let Some(pid) = who.d.project_id_by_name(&who.project) else {
         return String::new();
     };
-    let tail = tail(output, 30);
+    let tail = failure_tail(output, tests);
     let seen = crate::basecheck::Seen {
         project: pid,
         project_name: &who.project,
@@ -3723,6 +3750,7 @@ fn record_known_red(
         base,
         cmd: &suite.command,
         log_tail: &tail,
+        run: ran_on.filter(|r| r.contains("GitHub")),
         follows: None,
     };
     let fixes = crate::basecheck::record_red(&who.d, &suite.name, &seen, tests);
@@ -8382,6 +8410,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 base: &tip,
                 cmd: &suite.command,
                 log_tail: &seen_tail,
+                run: None,
                 follows: Some(task.0),
             };
             crate::basecheck::follow_up(d, &name, &seen, t);

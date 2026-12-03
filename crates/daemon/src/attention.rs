@@ -718,6 +718,7 @@ fn file_missing_fixes(d: &Arc<Daemon>, now: u64) {
             base: &r.first_base,
             cmd: &cmd,
             log_tail: "(none kept: filed because the known-red entry had no fix task)",
+            run: None,
             follows: None,
         };
         if let Some(n) = crate::basecheck::fix_entry(d, &r.suite, &seen, &r.test) {
