@@ -1055,12 +1055,12 @@ mod tests {
     #[test]
     fn mangled_names_give_the_bare_function() {
         assert_eq!(
-            bare_fn_name("_ZN11mason_leaf6shapes4area17h0123456789abcdefE").as_deref(),
+            bare_fn_name("_ZN10mason_leaf6shapes4area17h0123456789abcdefE").as_deref(),
             Some("area")
         );
         assert_eq!(
             bare_fn_name(
-                "_ZN11mason_leaf6shapes4area27_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE"
+                "_ZN10mason_leaf6shapes4area27_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE"
             )
             .as_deref(),
             Some("area")
