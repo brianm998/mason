@@ -310,7 +310,7 @@ pub struct DebtRow {
     pub owner: String,
     /// Run it again after landing.
     pub deferred: bool,
-    /// `open` or `paid`.
+    /// `open`, `paid` or `waived`.
     pub status: String,
     /// How it was paid: the proof text. Empty while open.
     pub how: String,
@@ -318,6 +318,16 @@ pub struct DebtRow {
     pub landed: String,
     /// When a run last tried it and found the suite red (0: never tried).
     pub tried_at: u64,
+    /// How many runs tried it (paid or red).
+    pub attempts: u64,
+    /// The last attempt's result: `red`, `green`, or empty when none.
+    pub last_result: String,
+    /// When it was waived (0: not), by whom and why. Status is then `waived`.
+    pub waived_at: u64,
+    pub waived_by: String,
+    pub waive_reason: String,
+    /// When it was paid (0: not).
+    pub paid_at: u64,
 }
 
 /// A batch the landing engine formed.
@@ -339,6 +349,17 @@ pub struct BatchRow {
     pub round: u64,
     /// The base tip the batch was promoted onto (empty: not recorded).
     pub base_tip: String,
+}
+
+/// One run of a batch's split search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSplitRow {
+    pub round: u64,
+    pub seq: u64,
+    pub tasks: Vec<u64>,
+    pub red: bool,
+    pub why: String,
+    pub at: u64,
 }
 
 /// What was done, or would be done, about a landed batch that turned the base red.
@@ -3549,7 +3570,8 @@ impl Store {
     pub fn debts(&self, task: Option<u64>, open_only: bool) -> Result<Vec<DebtRow>, StoreError> {
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at FROM debts
+                "SELECT id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
+                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0) FROM debts
                  WHERE (?1 IS NULL OR task = ?1) AND (?2 = 0 OR status = 'open') ORDER BY id",
             )?;
             let rows =
@@ -3567,6 +3589,12 @@ impl Store {
                         how: r.get(9)?,
                         landed: r.get(10)?,
                         tried_at: r.get::<_, i64>(11)? as u64,
+                        attempts: r.get::<_, i64>(12)? as u64,
+                        last_result: r.get(13)?,
+                        waived_at: r.get::<_, i64>(14)? as u64,
+                        waived_by: r.get(15)?,
+                        waive_reason: r.get(16)?,
+                        paid_at: r.get::<_, i64>(17)? as u64,
                     })
                 })?;
             rows.collect()
@@ -3752,6 +3780,114 @@ impl Store {
                     head: r.get(9)?,
                     round: r.get::<_, i64>(10)? as u64,
                     base_tip: r.get(11)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// One batch by id.
+    pub fn batch(&self, id: u64) -> Result<Option<BatchRow>, StoreError> {
+        self.batches_page(None, Some(id + 1), 1)
+            .map(|v| v.into_iter().find(|b| b.id == id))
+    }
+
+    /// A page of batches, newest first: those of `project` (all when `None`) with an id below
+    /// `before` (no bound when `None`), at most `limit`. Finished ones are included.
+    pub fn batches_page(
+        &self,
+        project: Option<&str>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<BatchRow>, StoreError> {
+        let p = project.map(String::from);
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT id, project, at, finished_at, phase, tasks, landed, parked, note, head, round,
+                 base_tip FROM batches WHERE (?1 IS NULL OR project = ?1) AND (?2 IS NULL OR id < ?2)
+                 ORDER BY id DESC LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![p, before.map(|b| b as i64), limit], |r| {
+                Ok(BatchRow {
+                    id: r.get::<_, i64>(0)? as u64,
+                    project: r.get(1)?,
+                    at: r.get::<_, i64>(2)? as u64,
+                    finished_at: r.get::<_, Option<i64>>(3)?.map(|t| t as u64),
+                    phase: r.get(4)?,
+                    tasks: r.get(5)?,
+                    landed: r.get(6)?,
+                    parked: r.get(7)?,
+                    note: r.get(8)?,
+                    head: r.get(9)?,
+                    round: r.get::<_, i64>(10)? as u64,
+                    base_tip: r.get(11)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Every phase one batch entered, in order.
+    pub fn batch_phase_rows(&self, batch: u64) -> Result<Vec<BatchPhaseRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT batch, phase, at FROM batch_phases WHERE batch = ?1 ORDER BY rowid",
+            )?;
+            let rows = st.query_map(params![batch as i64], |r| {
+                Ok(BatchPhaseRow {
+                    batch: r.get::<_, i64>(0)? as u64,
+                    phase: r.get(1)?,
+                    at: r.get::<_, i64>(2)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Record one run of a batch's split search: the tasks it held and whether it was red.
+    pub fn add_batch_split(
+        &self,
+        batch: u64,
+        round: u64,
+        tasks: &[u64],
+        red: bool,
+        why: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let t = tasks
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let why = why.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO batch_splits(batch, round, seq, tasks, red, why, at)
+                 VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6)",
+                params![batch as i64, round as i64, t, i64::from(red), why, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// A batch's split runs in the order they finished.
+    pub fn batch_splits(&self, batch: u64) -> Result<Vec<BatchSplitRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT round, seq, tasks, red, why, at FROM batch_splits WHERE batch = ?1 ORDER BY seq",
+            )?;
+            let rows = st.query_map(params![batch as i64], |r| {
+                Ok(BatchSplitRow {
+                    round: r.get::<_, i64>(0)? as u64,
+                    seq: r.get::<_, i64>(1)? as u64,
+                    tasks: r
+                        .get::<_, String>(2)?
+                        .split(',')
+                        .filter_map(|x| x.parse().ok())
+                        .collect(),
+                    red: r.get::<_, i64>(3)? != 0,
+                    why: r.get(4)?,
+                    at: r.get::<_, i64>(5)? as u64,
                 })
             })?;
             rows.collect()
@@ -5432,8 +5568,29 @@ impl Store {
         let how = how.to_string();
         self.write(move |c| {
             c.execute(
-                "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3 WHERE id = ?1 AND status = 'open'",
+                "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, attempts = attempts + 1,
+                 last_result = 'green' WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, how],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
+    /// Write an open debt off: the owner's decision, with the reason. A waived debt is
+    /// resolved like a paid one and is never listed as owed. `false`: it was not open.
+    pub fn waive_debt(
+        &self,
+        id: u64,
+        now_ms: u64,
+        by: &str,
+        reason: &str,
+    ) -> Result<bool, StoreError> {
+        let (by, reason) = (by.to_string(), reason.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE debts SET status = 'waived', waived_at = ?2, waived_by = ?3, waive_reason = ?4
+                 WHERE id = ?1 AND status = 'open'",
+                params![id as i64, now_ms as i64, by, reason],
             )
             .map(|n| n > 0)
         })
@@ -5455,7 +5612,7 @@ impl Store {
     pub fn debt_tried(&self, id: u64, now_ms: u64) -> Result<(), StoreError> {
         self.write(move |c| {
             c.execute(
-                "UPDATE debts SET tried_at = ?2 WHERE id = ?1",
+                "UPDATE debts SET tried_at = ?2, attempts = attempts + 1, last_result = 'red' WHERE id = ?1",
                 params![id as i64, now_ms as i64],
             )
             .map(|_| ())

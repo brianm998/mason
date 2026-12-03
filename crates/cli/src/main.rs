@@ -11,7 +11,7 @@
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
-//! mason debt list | run <id>
+//! mason debt list [--project P] | run <id> | waive <id> --reason R
 //! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
 //! mason test parse <parser> <file> [--min N]
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
@@ -136,7 +136,7 @@ mason: command-line client for the MASON pipeline
                                       --all is a fast track: the task skips the suites, but run_check
                                       and the landing floor still build the change and run the tests it
                                       adds (new #[test] fns, new exit scripts); a red there still stops it
-  mason debt list | run <id>          what was skipped and not yet proven; run one on the base branch
+  mason debt list | run <id> | waive <id> --reason R   what was skipped and not yet proven; run one on the base branch, or write it off (owner)
   mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
   mason test parse <parser> <file> [--min N]   read a results file the way a suite would, and judge it
   mason prompts eval [--project P] [--step review|diagnose|explore] [--against REV] [--candidate REV]
@@ -3120,8 +3120,13 @@ fn main() {
         "debt" => match a.pos().as_deref() {
             Some("list") | None => {
                 let all = a.flag("--all");
+                let project = a.opt("--project").unwrap_or_default();
                 finish(&a);
-                let r = or_die(d.call("GET", &format!("/debts?open={}", u8::from(!all)), None));
+                let r = or_die(d.call(
+                    "GET",
+                    &format!("/debts?open={}&project={project}", u8::from(!all)),
+                    None,
+                ));
                 if json_out {
                     return println!("{r:#}");
                 }
@@ -3162,6 +3167,36 @@ fn main() {
                 if r["paid"] != json!(true) {
                     exit(1);
                 }
+            }
+            Some("waive") => {
+                let id: u64 = a
+                    .pos()
+                    .and_then(|s| s.trim_start_matches('#').parse().ok())
+                    .unwrap_or_else(|| die("which debt? give its number"));
+                // `--reason` is global: it is already in the environment.
+                let reason = std::env::var("MASON_REASON")
+                    .ok()
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| die("a waiver needs a reason: --reason \"why\""));
+                finish(&a);
+                // Writing a debt off is the owner's act: say who.
+                if std::env::var("MASON_AS").is_err() {
+                    if let Ok(u) = std::env::var("USER") {
+                        std::env::set_var("MASON_AS", u);
+                    }
+                }
+                let r = or_die(d.call(
+                    "POST",
+                    &format!("/debts/{id}/waive"),
+                    Some(&json!({"reason": reason})),
+                ));
+                if json_out {
+                    return println!("{r:#}");
+                }
+                println!(
+                    "debt #{id} waived by {}",
+                    r["by"].as_str().unwrap_or("the owner")
+                );
             }
             Some(other) => die(&format!("unknown debt command {other:?}\n\n{HELP}")),
         },
