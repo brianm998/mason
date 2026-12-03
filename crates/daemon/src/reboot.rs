@@ -62,7 +62,7 @@ pub fn pause_until(boot_s: u64, now_ms: u64, unclean: bool, handled: Option<u64>
     (unclean && handled != Some(boot_s) && now_ms < until).then_some(until)
 }
 
-fn command(prog: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn command(prog: &str, args: &[&str]) -> Option<String> {
     let o = std::process::Command::new(prog).args(args).output().ok()?;
     o.status
         .success()
