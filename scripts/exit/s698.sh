@@ -7,10 +7,10 @@
 # of a landed task's failure is filed with that task named.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-core ci_watch::tests::a_ticket_citing_the_run_covers_only_the_job_it_names
-cargo test -q -p mason-core ci_watch::tests::two_shards_with_the_same_failing_script
-cargo test -q -p mason-core ci_watch::tests::a_failure_named_by_an_open_task
-cargo test -q -p mason-core ci_watch::tests::a_failure_a_landed_task_named
-cargo test -q -p mason-core ci_watch::tests::signatures_are_read
+cargo test -q -p mason-core ci_watch::tests::a_task_closed_citing_the_run_is_recorded_not_refiled
+cargo test -q -p mason-core ci_watch::tests::shards_of_one_job_fold_into_one_ticket
+cargo test -q -p mason-core ci_watch::tests::a_red_an_open_task_covers_files_nothing
+cargo test -q -p mason-core ci_watch::tests::a_job_still_red_after_the_ticket_landed_is_filed_again
+cargo test -q -p mason-core ci_watch::tests::one_swift_error_has_one_signature_whatever_the_checkout
 cargo test -q -p mason-core ci_watch
 echo "s698: ok"
