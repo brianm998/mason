@@ -1665,6 +1665,88 @@ fn context_runs_apply_on_the_step_before_and_merge_a_replayed_session() {
 }
 
 #[test]
+fn a_waived_debt_is_resolved_and_not_listed_as_open() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let a = s
+        .add_debt(1, "p", "suite:alpha", "why", "me", false, 10)
+        .unwrap();
+    let b = s
+        .add_debt(2, "p", "suite:beta", "why", "me", false, 11)
+        .unwrap();
+    assert_eq!(s.debts(None, true).unwrap().len(), 2);
+    assert!(s.waive_debt(a, 20, "owner", "retired").unwrap());
+    let open = s.debts(None, true).unwrap();
+    assert_eq!(open.iter().map(|x| x.id).collect::<Vec<_>>(), [b]);
+    // It stays on record, with who, when and why; it cannot be waived or paid again.
+    let all = s.debts(None, false).unwrap();
+    let w = all.iter().find(|x| x.id == a).unwrap();
+    assert_eq!(
+        (
+            w.status.as_str(),
+            w.waived_by.as_str(),
+            w.waive_reason.as_str(),
+            w.waived_at
+        ),
+        ("waived", "owner", "retired", 20)
+    );
+    assert!(!s.waive_debt(a, 30, "owner", "again").unwrap());
+    assert!(!s.pay_debt(a, 30, "proof").unwrap());
+    // Attempts: a red run counts, and so does the paying one.
+    s.debt_tried(b, 40).unwrap();
+    let x = &s.debts(None, true).unwrap()[0];
+    assert_eq!(
+        (x.attempts, x.last_result.as_str(), x.tried_at),
+        (1, "red", 40)
+    );
+    assert!(s.pay_debt(b, 50, "green").unwrap());
+    let x = s
+        .debts(None, false)
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == b)
+        .unwrap();
+    assert_eq!(
+        (x.attempts, x.last_result.as_str(), x.paid_at),
+        (2, "green", 50)
+    );
+}
+
+#[test]
+fn batch_pages_run_newest_first_through_finished_batches() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let mut ids = vec![];
+    for i in 0..5u64 {
+        let project = if i == 2 { "other" } else { "p" };
+        ids.push(s.add_batch(project, &format!("{i}"), 100 + i).unwrap());
+    }
+    // Finish the oldest two.
+    for id in &ids[..2] {
+        s.set_batch(*id, "landed", "", "", "", "", true, 500)
+            .unwrap();
+    }
+    let page = |before: Option<u64>, n: u32| -> Vec<u64> {
+        s.batches_page(Some("p"), before, n)
+            .unwrap()
+            .iter()
+            .map(|b| b.id)
+            .collect()
+    };
+    assert_eq!(page(None, 10), [ids[4], ids[3], ids[1], ids[0]]);
+    assert_eq!(page(None, 2), [ids[4], ids[3]]);
+    assert_eq!(page(Some(ids[3]), 2), [ids[1], ids[0]]);
+    assert!(page(Some(ids[0]), 2).is_empty());
+    assert_eq!(s.batch(ids[1]).unwrap().unwrap().phase, "landed");
+    s.add_batch_split(ids[4], 1, &[4, 5], true, "red (run): x", 1)
+        .unwrap();
+    s.add_batch_split(ids[4], 1, &[4], false, "green (run)", 2)
+        .unwrap();
+    let sp = s.batch_splits(ids[4]).unwrap();
+    assert_eq!((sp[0].seq, sp[1].seq, sp[1].tasks.clone()), (0, 1, vec![4]));
+}
+
+#[test]
 fn a_diagnosis_added_with_its_card_is_never_read_without_it() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();

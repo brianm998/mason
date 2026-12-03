@@ -250,6 +250,7 @@ fn a_check_feeds_the_develop_runs_counts_and_phases() {
         check: i,
         name: "check s".into(),
         suite: Some(Suite::new("s", "true", ParserKind::Tap)),
+        watch: None,
     };
     let r = run_with(&d, &sp, Some(&pr), &grant()).unwrap();
     assert!(!r.passed);
