@@ -690,6 +690,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "mason-platform",
+ "mason-workspace-hack",
  "ring",
  "serde_json",
  "tracing",
@@ -702,6 +703,7 @@ dependencies = [
  "mason-adapter-api",
  "mason-platform",
  "mason-step-host",
+ "mason-workspace-hack",
  "proptest",
  "serde_json",
  "tempfile",
@@ -714,6 +716,7 @@ dependencies = [
  "mason-core",
  "mason-plugins",
  "mason-protocol",
+ "mason-workspace-hack",
  "serde_json",
  "tempfile",
  "toml_edit",
@@ -722,6 +725,9 @@ dependencies = [
 [[package]]
 name = "mason-core"
 version = "0.1.0"
+dependencies = [
+ "mason-workspace-hack",
+]
 
 [[package]]
 name = "mason-daemon"
@@ -751,6 +757,7 @@ dependencies = [
  "mason-store",
  "mason-telemetry",
  "mason-testing",
+ "mason-workspace-hack",
  "mdns-sd",
  "nix",
  "rcgen",
@@ -780,6 +787,7 @@ dependencies = [
  "mason-engine",
  "mason-plugins",
  "mason-testing",
+ "mason-workspace-hack",
  "proptest",
  "serde_json",
  "toml_edit",
@@ -790,6 +798,7 @@ name = "mason-devices"
 version = "0.1.0"
 dependencies = [
  "mason-adapter-api",
+ "mason-workspace-hack",
  "serde_json",
  "tempfile",
 ]
@@ -799,6 +808,7 @@ name = "mason-engine"
 version = "0.1.0"
 dependencies = [
  "mason-core",
+ "mason-workspace-hack",
 ]
 
 [[package]]
@@ -806,6 +816,7 @@ name = "mason-landing"
 version = "0.1.0"
 dependencies = [
  "mason-platform",
+ "mason-workspace-hack",
  "proptest",
  "serde_json",
  "tempfile",
@@ -822,6 +833,7 @@ dependencies = [
  "mason-landing",
  "mason-platform",
  "mason-testing",
+ "mason-workspace-hack",
  "serde",
  "serde_json",
  "tempfile",
@@ -845,6 +857,7 @@ dependencies = [
  "mason-resources",
  "mason-step-host",
  "mason-testing",
+ "mason-workspace-hack",
  "serde_json",
  "tempfile",
  "toml_edit",
@@ -854,6 +867,7 @@ dependencies = [
 name = "mason-platform"
 version = "0.1.0"
 dependencies = [
+ "mason-workspace-hack",
  "nix",
  "tempfile",
  "windows-sys 0.61.2",
@@ -864,6 +878,7 @@ name = "mason-plugins"
 version = "0.1.0"
 dependencies = [
  "mason-adapter-api",
+ "mason-workspace-hack",
  "serde_json",
  "tempfile",
  "toml_edit",
@@ -873,6 +888,7 @@ dependencies = [
 name = "mason-protocol"
 version = "0.1.0"
 dependencies = [
+ "mason-workspace-hack",
  "pbjson",
  "pbjson-build",
  "prost",
@@ -887,6 +903,7 @@ dependencies = [
 name = "mason-resources"
 version = "0.1.0"
 dependencies = [
+ "mason-workspace-hack",
  "tempfile",
 ]
 
@@ -894,6 +911,7 @@ dependencies = [
 name = "mason-scheduler"
 version = "0.1.0"
 dependencies = [
+ "mason-workspace-hack",
  "proptest",
 ]
 
@@ -902,6 +920,7 @@ name = "mason-step-host"
 version = "0.1.0"
 dependencies = [
  "mason-platform",
+ "mason-workspace-hack",
  "nix",
  "tempfile",
 ]
@@ -912,6 +931,7 @@ version = "0.1.0"
 dependencies = [
  "mason-core",
  "mason-engine",
+ "mason-workspace-hack",
  "rusqlite",
  "tempfile",
 ]
@@ -922,6 +942,7 @@ version = "0.1.0"
 dependencies = [
  "mason-core",
  "mason-engine",
+ "mason-workspace-hack",
  "serde_json",
  "sha2",
 ]
@@ -930,9 +951,36 @@ dependencies = [
 name = "mason-testing"
 version = "0.1.0"
 dependencies = [
+ "mason-workspace-hack",
  "proptest",
  "regex",
  "serde_json",
+]
+
+[[package]]
+name = "mason-workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "getrandom 0.4.3",
+ "hashbrown 0.17.1",
+ "indexmap",
+ "libc",
+ "log",
+ "memchr",
+ "nix",
+ "once_cell",
+ "regex",
+ "regex-automata",
+ "serde_core",
+ "serde_json",
+ "smallvec",
+ "syn 2.0.119",
+ "syn 3.0.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-core",
 ]
 
 [[package]]
