@@ -557,6 +557,18 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         prefs.setDouble(KEY_SIDEBAR, c)
     }
 
+    private var cardWidths by mutableStateOf(mapOf<String, Double>())
+
+    /** A landing card's width: the project's own when it was dragged, else a bit wider than the panel. */
+    fun cardWidth(project: String): Double =
+        cardWidths[project] ?: prefs.double(LandingCards.widthKey(project))?.let(LandingCards::clampWidth) ?: LandingCards.defaultWidth(sidebarBase)
+
+    fun setCardWidth(project: String, w: Double) {
+        val c = LandingCards.clampWidth(w)
+        cardWidths = cardWidths + (project to c)
+        prefs.setDouble(LandingCards.widthKey(project), c)
+    }
+
     /** The stored width as drawn at this text zoom. */
     fun panelWidth(scale: Double): Double = sidebarBase * sidebarFactor(scale)
 
