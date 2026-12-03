@@ -24,16 +24,20 @@ final class LandingPagesTests: XCTestCase {
 
     /// 120 batches, newest (120) first, in pages of 20.
     static func historyPage(_ before: UInt64, limit: UInt32 = 20) -> Mason_V1_BatchHistory {
-        let top = before == 0 ? 120 : before - 1
-        let ids = stride(from: top, to: max(0, Int(top) - Int(limit)), by: -1).map { UInt64($0) }
-        return .with {
-            $0.project = "mason"
-            $0.batches = ids.map { id in
-                .with { $0.id = id; $0.project = "mason"; $0.phase = id % 2 == 0 ? "landed" : "parked"; $0.finished = true
-                    $0.taskCount = 3; $0.startedMs = 1000; $0.finishedMs = 61_000 }
-            }
-            $0.nextBefore = (ids.last ?? 1) > 1 ? ids.last! : 0
+        let top: Int = before == 0 ? 120 : Int(before) - 1
+        let low: Int = max(1, top - Int(limit) + 1)
+        var page = Mason_V1_BatchHistory()
+        page.project = "mason"
+        var id = top
+        while id >= low {
+            var h = Mason_V1_BatchHistoryLine()
+            h.id = UInt64(id); h.project = "mason"; h.phase = id % 2 == 0 ? "landed" : "parked"; h.finished = true
+            h.taskCount = 3; h.startedMs = 1000; h.finishedMs = 61_000
+            page.batches.append(h)
+            id -= 1
         }
+        page.nextBefore = low > 1 ? UInt64(low) : 0
+        return page
     }
 
     /// One debt in each state.
