@@ -1426,6 +1426,18 @@ fn a_node_that_goes_away_is_given_up_on_and_its_orphan_is_killed_when_its_lease_
         support::wait_for("the job to run on the node", 60, || {
             b.node.jobs.running() == 1
         });
+        // A node that has not yet answered the coordinator is "never answered", not "went
+        // away": wait for its first status answer before taking the listener away.
+        let hosts = p.a.cfg.hosts_dir();
+        support::wait_for(
+            "the coordinator to have the node's first answer",
+            60,
+            || {
+                mason_daemon::remote_runs::seen(&hosts, "run-lost")
+                    .iter()
+                    .any(|s| s.polled_ms.is_some())
+            },
+        );
         // The node's listener goes away (its machine slept, the network broke).
         p.rt_b.lock().unwrap().take().unwrap().shutdown_background();
         h.join().unwrap()
