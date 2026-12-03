@@ -1744,7 +1744,9 @@ fn batch_pages_run_newest_first_through_finished_batches() {
         .unwrap();
     let sp = s.batch_splits(ids[4]).unwrap();
     assert_eq!((sp[0].seq, sp[1].seq, sp[1].tasks.clone()), (0, 1, vec![4]));
+}
 
+#[test]
 fn a_diagnosis_added_with_its_card_is_never_read_without_it() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();
