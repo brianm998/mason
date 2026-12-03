@@ -10,6 +10,7 @@ pub mod abandon;
 pub mod affected;
 pub mod agentbin;
 pub mod agentshim;
+pub mod agentwait;
 pub mod attempts;
 pub mod attention;
 pub mod autoquarantine;

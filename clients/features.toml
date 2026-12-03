@@ -79,6 +79,16 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.agent-wait-detail]
+description = "The home page's agent list says, for each waiting agent, which check it waits for, where it runs (GitHub, a node by name, this Mac), how far it is, and the queue that holds it with its place in line, in one line made by the daemon; a run quiet for longer than its suite usually takes is marked as a fact to look at (#1524)"
+platform_reason = "The phone and iPad apps show the daemon's agent summary only once they pick it up, and the Android phone app has no screen for it yet (stage 469)"
+swift = "done"
+compose = "done"
+ios = "todo"
+ios_reason = "The phone and iPad apps list agents from the same ActiveSummary words only once they pick up the new summary field"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469)"
+
 [feature.sidebar-sections]
 description = "A section per state, needs-you first, collapsible, collapse choices remembered per device"
 swift = "done"
