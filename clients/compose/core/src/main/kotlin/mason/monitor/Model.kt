@@ -347,6 +347,17 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var skipNotice by mutableStateOf<String?>(null)
     /** What the last Land now for all click did, apart from [lastResult]. */
     var landNotice by mutableStateOf<String?>(null)
+    /** The batch, history and debt pages' data (#1572); see [LandingPageData]. */
+    var batchDetail by mutableStateOf<BatchDetail?>(null)
+    var batchError by mutableStateOf<String?>(null)
+    var batchHistory by mutableStateOf(HistoryPages())
+    var historyError by mutableStateOf<String?>(null)
+    var debtList by mutableStateOf<DebtList?>(null)
+    /** The project whose debts are shown. */
+    var debtProject by mutableStateOf("")
+    var debtError by mutableStateOf<String?>(null)
+    /** What the last Pay now or Waive said. */
+    var debtNotice by mutableStateOf<String?>(null)
     /** Commands sent and not yet settled, by id (task #522). */
     var pending by mutableStateOf<Map<String, PendingCommand>>(emptyMap())
         internal set
@@ -1195,6 +1206,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             if (r.id == "introspection" && r.ok) introspection = IntrospectionSnapshot.parse(r.json)
             if (r.id == "settings" && r.ok) settings = SettingsSnapshot.parse(r.json)
             if (r.id == "lan" && r.ok) lanStatus = LanStatus.parse(r.json)
+            LandingPageData.onResult(this, r)
             if (r.id == "devices" && r.ok) devices = DeviceList.parse(r.json)
             if (r.id == "pair-code") {
                 if (r.ok) {

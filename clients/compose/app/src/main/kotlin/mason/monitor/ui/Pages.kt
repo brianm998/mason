@@ -127,7 +127,7 @@ internal fun Modifier.pointingHand(): Modifier = pointerHoverIcon(PointerIcon.Ha
  * scrolled meanwhile; a page that has shrunk clamps. Later updates never move it again.
  */
 @Composable
-private fun Scrolling(model: MonitorModel, ready: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
+internal fun Scrolling(model: MonitorModel, ready: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
     val theme = LocalTheme.current
     val visit = model.history.visit
     val target = model.history.restore
@@ -1220,6 +1220,7 @@ private fun ScheduleRow(model: MonitorModel, job: SettingsSnapshot.Schedule) {
 @Composable
 fun SectionPage(model: MonitorModel, name: String) {
     val theme = LocalTheme.current
+    LandingPages.route(name)?.let { LandingDetailPage(model, it); return }
     Scrolling(model) {
         when (name) {
             "active_models" -> Section(SectionPages.title(name)) {

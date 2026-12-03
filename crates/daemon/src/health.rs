@@ -23,7 +23,7 @@
 
 use crate::cpu::CpuSource;
 use crate::daemon::{now_ms, Daemon};
-use mason_adapter_api::contract::{ContractHandle, NoChecks, HEALTH_ACTIONS};
+use mason_adapter_api::contract::HEALTH_ACTIONS;
 use mason_adapter_api::{AgentEvent, SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::health::{self, Facts, FailedFact, Finding, Limits, TaskFact};
@@ -904,7 +904,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
         .entry(tier, mason_definition::tiers::Level::default());
     let adapter = crate::jobs::adapter_for(d, &project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let contract = ContractHandle::new(StepKind::Health, Box::new(NoChecks));
+    let contract = crate::statetools::read_only_contract(StepKind::Health, d);
     let key = format!("health{sid}");
     if contract
         .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
