@@ -1,12 +1,12 @@
 # MASON design
 
-This is the approved design for MASON (Multi-agent Automation and Session Orchestration Network). The owner reviewed it part by part and approved all 24 parts, including the changes marked "Changed from your review". `MASON_MIGRATION_PLAN.md` says how to build it and move projects onto it, in stages.
+This is the approved design for MASON (Multi Agent Session Orchestration Network). The owner reviewed it part by part and approved all 24 parts, including the changes marked "Changed from your review". `MASON_MIGRATION_PLAN.md` says how to build it and move projects onto it, in stages.
 
 Where this text says "you", it means the owner. "I" is the design's author.
 
 # MASON: a pipeline that lives outside the projects it builds
 
-**Multi-agent Automation and Session Orchestration Network.** A from-scratch design for an automated development pipeline in its own public GPLv3 repository, with a Rust backend, serving any number of projects at once, configurable from a graphical monitor, and able to maintain itself.
+**Multi Agent Session Orchestration Network.** A from-scratch design for an automated development pipeline in its own public GPLv3 repository, with a Rust backend, serving any number of projects at once, configurable from a graphical monitor, and able to maintain itself.
 
 ### Already decided by you
 
@@ -20,7 +20,7 @@ Where this text says "you", it means the owner. "I" is the design's author.
 | Self-change | Lands freely, except changes that weaken its own gates | Part 13 |
 | Config home | Client repo plus a local overlay | Part 5 |
 | Distribution | Public, GPL-3.0-or-later with an App Store permission, DCO sign-off, outside contributions by GitHub PR | Parts 20, 22 |
-| Name | MASON: Multi-agent Automation and Session Orchestration Network | Throughout |
+| Name | MASON: Multi Agent Session Orchestration Network | Throughout |
 | Release pipelines | Left out | Part 24 |
 
 ### What the earlier pipelines measured
@@ -1012,7 +1012,7 @@ Remote workers, multi-user accounts, a hosted relay, Windows as a daemon platfor
 
 | Decision | Result |
 | --- | --- |
-| Name | MASON, for Multi-agent Automation and Session Orchestration Network. The commands are `mason` and `masond`, the crate is `mason-pipeline` (`mason` and `mason-cli` are taken on crates.io), the project config directory is `.mason/`, the URL scheme is `mason://`, the mDNS service is `_mason._tcp`. Dart's Mason CLI also installs a `mason` command, so the installer must detect that clash and say so. |
+| Name | MASON, for Multi Agent Session Orchestration Network. The commands are `mason` and `masond`, the crate is `mason-pipeline` (`mason` and `mason-cli` are taken on crates.io), the project config directory is `.mason/`, the URL scheme is `mason://`, the mDNS service is `_mason._tcp`. Dart's Mason CLI also installs a `mason` command, so the installer must detect that clash and say so. |
 | Licence | GPL-3.0-or-later |
 | iOS distribution | A GPLv3 section 7 additional permission from the first commit, allowing distribution through app stores whose terms would otherwise conflict. A lawyer should confirm the wording before store builds ship. |
 | Contributor agreement | DCO sign-off on each commit, checked in CI. No CLA. |
