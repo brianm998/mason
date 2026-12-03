@@ -47,6 +47,13 @@ pub struct CoverageMap {
     pub main_hash: u64,
     /// Module name -> workspace-relative `src` files with any covered line.
     pub modules: BTreeMap<String, BTreeSet<String>>,
+    /// Module name -> [`hash_text`] of the module's own source text when the map was made. A
+    /// module whose text still hashes so keeps its entries; a new or changed one runs whole.
+    /// Empty for a map made before #1585: then `main_hash` decides for the whole target.
+    pub mod_hashes: BTreeMap<String, u64>,
+    /// Full test name (`module::test`) -> the functions it ran, as `path::fn` keys
+    /// ([`fn_key`]). Empty for a map made before #1585.
+    pub tests: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// FNV-1a, enough to see a changed `main.rs`. Trailing whitespace is left out: the daemon reads
@@ -69,6 +76,13 @@ impl CoverageMap {
             let f: Vec<&str> = files.iter().map(String::as_str).collect();
             s.push_str(&format!("mod {m} {}\n", f.join(" ")));
         }
+        for (m, h) in &self.mod_hashes {
+            s.push_str(&format!("hash {m} {h}\n"));
+        }
+        for (t, fns) in &self.tests {
+            let f: Vec<&str> = fns.iter().map(String::as_str).collect();
+            s.push_str(&format!("test {t} {}\n", f.join(" ")));
+        }
         s
     }
 
@@ -80,6 +94,14 @@ impl CoverageMap {
                 let mut w = r.split_whitespace();
                 let name = w.next()?.to_string();
                 m.modules.insert(name, w.map(String::from).collect());
+            } else if let Some(r) = line.strip_prefix("hash ") {
+                let mut w = r.split_whitespace();
+                let name = w.next()?.to_string();
+                m.mod_hashes.insert(name, w.next()?.parse().ok()?);
+            } else if let Some(r) = line.strip_prefix("test ") {
+                let mut w = r.split_whitespace();
+                let name = w.next()?.to_string();
+                m.tests.insert(name, w.map(String::from).collect());
             } else if let Some((k, v)) = line.split_once('=') {
                 match k {
                     "commit" => m.commit = v.into(),
@@ -100,6 +122,45 @@ impl CoverageMap {
             .iter()
             .filter(move |(_, f)| f.contains(file))
             .map(|(m, _)| m.as_str())
+    }
+
+    /// Does the map's entry for module `m` (text `text` now) still stand? With per-module hashes
+    /// the module's own text decides; a map without them lists the module or does not.
+    pub fn module_fits(&self, m: &str, text: &str) -> bool {
+        if self.mod_hashes.is_empty() {
+            self.modules.contains_key(m)
+        } else {
+            self.mod_hashes.get(m) == Some(&hash_text(text))
+        }
+    }
+
+    /// Does the map hold per-test function sets?
+    pub fn has_tests(&self) -> bool {
+        !self.tests.is_empty()
+    }
+
+    /// Does any test's function set name `key` (see [`fn_key`])?
+    pub fn knows_fn(&self, key: &str) -> bool {
+        self.tests.values().any(|f| f.contains(key))
+    }
+
+    /// The tests of module `m` (`m::...`) whose function set holds any of `keys`.
+    pub fn tests_running<'a>(
+        &'a self,
+        m: &'a str,
+        keys: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        let prefix = format!("{m}::");
+        self.tests
+            .iter()
+            .filter(move |(t, f)| t.starts_with(&prefix) && keys.iter().any(|k| f.contains(k)))
+            .map(|(t, _)| t.as_str())
+    }
+
+    /// How many tests the map holds for module `m`.
+    pub fn tests_in(&self, m: &str) -> usize {
+        let prefix = format!("{m}::");
+        self.tests.keys().filter(|t| t.starts_with(&prefix)).count()
     }
 
     /// Does any module's set name `file`?
@@ -141,6 +202,113 @@ pub fn lcov_files(lcov: &str, root: &Path) -> BTreeSet<String> {
     }
     flush(&mut cur, &mut hit);
     out
+}
+
+/// The key a function has in the map: its file and its bare name. Two functions of a file with
+/// one name share a key, which only widens a selection.
+pub fn fn_key(file: &str, name: &str) -> String {
+    format!("{file}::{name}")
+}
+
+/// The bare function name in a mangled symbol (legacy `_ZN..E` or v0 `_R..`): the last
+/// length-prefixed identifier that is not the hash or a closure marker. `None` if there is none.
+pub fn bare_fn_name(sym: &str) -> Option<String> {
+    let b = sym.as_bytes();
+    let mut idents: Vec<String> = vec![];
+    let mut i;
+    if sym.starts_with("_ZN") {
+        i = 3;
+        while i < b.len() && b[i].is_ascii_digit() {
+            let mut n = 0usize;
+            while i < b.len() && b[i].is_ascii_digit() {
+                n = n * 10 + (b[i] - b'0') as usize;
+                i += 1;
+            }
+            idents.push(sym.get(i..i + n)?.to_string());
+            i += n;
+        }
+    } else if sym.starts_with("_R") {
+        i = 2;
+        while i < b.len() {
+            if b[i].is_ascii_digit() {
+                let mut n = 0usize;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    n = n * 10 + (b[i] - b'0') as usize;
+                    i += 1;
+                }
+                if b.get(i) == Some(&b'_') {
+                    i += 1;
+                }
+                match sym.get(i..i + n) {
+                    Some(id) => idents.push(id.to_string()),
+                    None => break,
+                }
+                i += n;
+            } else if b[i] == b's' {
+                // A disambiguator: `s<base62>_`.
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                i = if b.get(j) == Some(&b'_') {
+                    j + 1
+                } else {
+                    i + 1
+                };
+            } else {
+                i += 1;
+            }
+        }
+    } else {
+        return None;
+    }
+    idents.into_iter().rfind(|id| {
+        let hash =
+            id.len() == 17 && id.starts_with('h') && id[1..].bytes().all(|c| c.is_ascii_hexdigit());
+        !hash && !id.contains('$') && !id.contains("closure") && !id.is_empty()
+    })
+}
+
+/// What one `llvm-cov export` (JSON) says a run executed: the `path::fn` keys of every function
+/// with a nonzero count in a `crates/<name>/src/` file under `root`, and those files.
+pub fn covered_functions(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut fns = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return (fns, files);
+    };
+    for d in v["data"].as_array().into_iter().flatten() {
+        for f in d["functions"].as_array().into_iter().flatten() {
+            if f["count"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            let Some(file) = f["filenames"][0]
+                .as_str()
+                .and_then(|p| Path::new(p).strip_prefix(root).ok())
+                .map(|r| r.to_string_lossy().into_owned())
+                .filter(|r| {
+                    r.strip_prefix("crates/")
+                        .is_some_and(|x| x.contains("/src/"))
+                })
+            else {
+                continue;
+            };
+            files.insert(file.clone());
+            if let Some(n) = f["name"].as_str().and_then(bare_fn_name) {
+                fns.insert(fn_key(&file, &n));
+            }
+        }
+    }
+    (fns, files)
+}
+
+/// Full test names from `<test exe> --list` output (`mod::test_name: test`), modules only.
+pub fn tests_listed(list: &str) -> Vec<String> {
+    list.lines()
+        .filter_map(|l| l.strip_suffix(": test"))
+        .filter(|l| l.contains("::"))
+        .map(String::from)
+        .collect()
 }
 
 /// Module names from `<test exe> --list` output (`mod::test_name: test`).
@@ -243,25 +411,49 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         .map(|(_, e, _)| e.clone())
         .ok_or_else(|| JobError::Failed("no test executable in the build output".into()))?;
     let listed = sh(Command::new(&test_exe).arg("--list"), "list")?;
-    let mods = modules_listed(&String::from_utf8_lossy(&listed.stdout));
+    let tests = tests_listed(&String::from_utf8_lossy(&listed.stdout));
+    let files: Vec<String> = sh(
+        Command::new("git").args(["ls-files"]).current_dir(&root),
+        "git ls-files",
+    )
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default();
+    let target = crate::affected::TestTarget {
+        name: j.test.to_string(),
+        src: j.main_rs.to_string(),
+    };
+    let texts = crate::affected::module_texts(&target, &files, &|p| {
+        std::fs::read_to_string(root.join(p)).ok()
+    });
     let mut map = CoverageMap {
         commit: j.commit.to_string(),
         made_at: j.now_secs,
         target: j.main_rs.to_string(),
         main_hash: hash_text(&std::fs::read_to_string(j.wt.join(j.main_rs)).unwrap_or_default()),
         modules: BTreeMap::new(),
+        mod_hashes: texts
+            .iter()
+            .map(|(m, t)| (m.clone(), hash_text(t)))
+            .collect(),
+        tests: BTreeMap::new(),
     };
-    for m in mods {
+    for (n, t) in tests.iter().enumerate() {
         if !(j.go_on)() {
             return Err(JobError::Failed("stopped".into()));
         }
-        let dir = j.work_dir.join(&m);
+        let m = t.split("::").next().unwrap_or(t).to_string();
+        let dir = j.work_dir.join(format!("t{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| JobError::Failed(e.to_string()))?;
         // The run's own status does not matter: a red test still leaves its profile.
         sh(
             Command::new(&test_exe)
-                .arg(format!("{m}::"))
+                .args([t.as_str(), "--exact"])
                 .current_dir(root.join(j.pkg_dir))
                 .env("LLVM_PROFILE_FILE", dir.join("p-%p-%m.profraw")),
             "run",
@@ -272,8 +464,9 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "profraw"))
             .collect();
+        let entry = map.modules.entry(m.clone()).or_default();
         if raws.is_empty() {
-            map.modules.insert(m, BTreeSet::new());
+            map.tests.insert(t.clone(), BTreeSet::new());
             continue;
         }
         let merged = dir.join("merged.profdata");
@@ -286,11 +479,11 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         )?;
         if !st.status.success() {
             return Err(JobError::Failed(format!(
-                "llvm-profdata merge failed for {m}"
+                "llvm-profdata merge failed for {t}"
             )));
         }
         let mut c = Command::new(&cov);
-        c.args(["export", "--format=lcov", "-instr-profile"])
+        c.args(["export", "--format=text", "-instr-profile"])
             .arg(&merged)
             .arg(&test_exe);
         for (_, e, _) in exes.iter().filter(|(_, e, _)| *e != test_exe) {
@@ -298,10 +491,13 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         }
         let out = sh(&mut c, "llvm-cov")?;
         if !out.status.success() {
-            return Err(JobError::Failed(format!("llvm-cov export failed for {m}")));
+            return Err(JobError::Failed(format!("llvm-cov export failed for {t}")));
         }
-        map.modules
-            .insert(m, lcov_files(&String::from_utf8_lossy(&out.stdout), &root));
+        let (fns, covered) = covered_functions(&String::from_utf8_lossy(&out.stdout), &root);
+        entry.extend(covered);
+        map.tests.insert(t.clone(), fns);
+        // The profiles are large: keep none past their test.
+        let _ = std::fs::remove_dir_all(&dir);
     }
     Ok(map)
 }
@@ -795,6 +991,11 @@ mod tests {
                 ),
                 ("empty".to_string(), BTreeSet::new()),
             ]),
+            mod_hashes: BTreeMap::from([("holds".to_string(), 7)]),
+            tests: BTreeMap::from([(
+                "holds::t".to_string(),
+                BTreeSet::from(["c/src/holds.rs::run".to_string()]),
+            )]),
         }
     }
 
@@ -849,5 +1050,46 @@ mod tests {
         assert!(!due(Some(&m), 101, true, 5));
         assert!(due(Some(&m), 100 + 24 * 3600, true, 5));
         assert!(!due(Some(&m), 100 + 24 * 3600, false, 5));
+    }
+
+    #[test]
+    fn mangled_names_give_the_bare_function() {
+        assert_eq!(
+            bare_fn_name("_ZN10mason_leaf6shapes4area17h0123456789abcdefE").as_deref(),
+            Some("area")
+        );
+        assert_eq!(
+            bare_fn_name(
+                "_ZN10mason_leaf6shapes4area27_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE"
+            )
+            .as_deref(),
+            Some("area")
+        );
+        assert_eq!(
+            bare_fn_name("_RNvCs1a2b_10mason_leaf4area").as_deref(),
+            Some("area")
+        );
+        assert_eq!(bare_fn_name("main"), None);
+    }
+
+    #[test]
+    fn an_export_gives_the_functions_with_a_count() {
+        let json = r#"{"data":[{"functions":[
+            {"name":"_ZN1c1a3foo17h0123456789abcdefE","count":2,"filenames":["/w/crates/c/src/a.rs"]},
+            {"name":"_ZN1c1a3bar17h0123456789abcdefE","count":0,"filenames":["/w/crates/c/src/a.rs"]},
+            {"name":"_ZN1c1b3baz17h0123456789abcdefE","count":1,"filenames":["/w/crates/c/tests/b.rs"]}]}]}"#;
+        let (fns, files) = covered_functions(json, Path::new("/w"));
+        assert_eq!(fns, BTreeSet::from(["crates/c/src/a.rs::foo".to_string()]));
+        assert_eq!(files, BTreeSet::from(["crates/c/src/a.rs".to_string()]));
+    }
+
+    #[test]
+    fn a_module_fits_by_its_hash_or_by_being_listed() {
+        let m = map();
+        assert!(m.module_fits("holds", "x") == (hash_text("x") == 7));
+        let mut old = map();
+        old.mod_hashes.clear();
+        assert!(old.module_fits("empty", "anything"));
+        assert!(!old.module_fits("new", "anything"));
     }
 }

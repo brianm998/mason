@@ -85,6 +85,7 @@ impl Repo {
             "MASON_EXIT_ONLY",
             "MASON_CARGO_ONLY_PASSED",
             "MASON_CARGO_ONLY_EXTRAS",
+            "MASON_CARGO_ONLY_DEFER",
         ] {
             c.env_remove(k);
         }
@@ -547,6 +548,25 @@ fn a_cargo_only_script_the_cargo_run_passed_is_answered_from_it_and_not_run() {
             .any(|l| l == "exit-scripts: 1 script(s) answered from the cargo-workspace run"),
         "{out}"
     );
+}
+
+/// #1582: with the cargo suite still running, a marked script is deferred: it prints a deferred
+/// PASS and does not run; an unmarked script runs as usual.
+#[test]
+fn a_cargo_only_script_is_deferred_and_never_run_when_cargo_runs_beside() {
+    let ran = "cargo test -q -p nothing --test nothing";
+    let r = Repo::new(&[
+        ("s10", cargo_only(ran).as_str()),
+        ("s11", "# SPDX\necho plain\n"),
+    ]);
+    let (out, code) = r.run(&[("MASON_CARGO_ONLY_DEFER", "1")]);
+    assert!(
+        out.lines()
+            .any(|l| l == "PASS s10 (deferred to cargo-workspace)"),
+        "{out}"
+    );
+    assert!(out.lines().any(|l| l == "PASS s11"), "{out}");
+    assert_eq!(code, 0, "{out}");
 }
 
 #[test]

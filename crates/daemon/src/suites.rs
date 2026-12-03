@@ -1630,6 +1630,9 @@ struct Who {
     reuse: Option<Arc<crate::reuse::Plan>>,
     /// This run is a suite's fail-first phase (s1462): it ran only some of each target's tests.
     fail_first: bool,
+    /// Raised when this run is no longer wanted: its check then says `Gone`. Set for the
+    /// exit-scripts run that goes beside the cargo suite, when cargo ends red (#1582).
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// What a landing batch's lease holds of this machine for the suite now running (s911,
     /// s943); nothing for a task's or a debt's run.
     cover: Cover,
@@ -1934,7 +1937,14 @@ impl Who {
             suite.to_string(),
             self.members.clone(),
         );
+        let stop = self.stop.clone();
         Arc::new(move || {
+            if stop
+                .as_ref()
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                return Stop::Gone;
+            }
             let Some((t, run)) = task else {
                 // A batch's run: stopped by what the owner did to its members.
                 return if members.stop_running(&d, &suite).is_some() {
@@ -2045,6 +2055,93 @@ pub(crate) fn cargo_only_passed<'a>(names: impl Iterator<Item = &'a str>) -> Vec
     v.sort();
     v.dedup();
     v
+}
+
+/// Read by scripts/run-changed-exit-scripts.sh: the cargo suite runs at the same time (#1582), so
+/// the passed list does not exist yet. Each marked script prints a deferred PASS and does not run;
+/// [`settle_deferred`] rewrites that line when the cargo run ends.
+pub(crate) const CARGO_ONLY_DEFER_ENV: &str = "MASON_CARGO_ONLY_DEFER";
+
+/// What the exit runner prints after a deferred script's id.
+pub(crate) const DEFERRED_SUFFIX: &str = "(deferred to cargo-workspace)";
+
+/// Settle the deferred lines of an exit-scripts run that went beside the cargo suite (#1582): each
+/// becomes `PASS sNNN (from cargo-workspace)` when the cargo run passed that script, and a failure
+/// otherwise. `passed` is [`cargo_only_passed`] over the cargo run's results. Returns the scripts
+/// the cargo run did not pass.
+pub(crate) fn settle_deferred(results: &mut Results, passed: &[String]) -> Vec<String> {
+    let mut unpassed = vec![];
+    for case in &mut results.cases {
+        let Some(head) = case.name.strip_suffix(DEFERRED_SUFFIX) else {
+            continue;
+        };
+        let head = head.trim_end();
+        let id = head.strip_prefix("PASS ").unwrap_or(head).to_string();
+        if passed.contains(&id) {
+            case.name = format!("{head} {FROM_CARGO_SUFFIX}");
+        } else {
+            case.name = format!("{head} (not passed by the {CARGO_SUITE} run)");
+            case.status = mason_testing::Status::Fail(format!(
+                "its cargo tests did not pass in the {CARGO_SUITE} run, and it did not run here"
+            ));
+            unpassed.push(id);
+        }
+    }
+    unpassed
+}
+
+/// An exit-scripts run that went beside the cargo suite, settled against the cargo run's passes.
+/// A green run with a deferred script the cargo run did not pass is red (the cargo suite is red
+/// then too, or the script was left out of its run); a run that failed on its own stays as it was.
+fn settle_beside(ran: SuiteRun, passed: &[String]) -> SuiteRun {
+    match ran {
+        SuiteRun::Done {
+            outcome,
+            results: Some(mut r),
+            notes,
+        } => {
+            let unpassed = settle_deferred(&mut r, passed);
+            if unpassed.is_empty() {
+                return SuiteRun::Done {
+                    outcome,
+                    results: Some(r),
+                    notes,
+                };
+            }
+            SuiteRun::Product {
+                feedback: format!(
+                    "exit scripts left to the {CARGO_SUITE} run were not passed by it: {}\n",
+                    unpassed.join(", ")
+                ),
+                failing: unpassed
+                    .iter()
+                    .map(|id| format!("{id} (not passed by the {CARGO_SUITE} run)"))
+                    .collect(),
+                red: None,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Run `main` on this thread and `other` on a second one, both started before either is waited
+/// for (#1582). When `main`'s result ends the round (`ends`), `stop` is raised so that `other`
+/// stops waiting or running. Both results are returned.
+fn run_beside<A, B: Send>(
+    stop: &std::sync::atomic::AtomicBool,
+    main: impl FnOnce() -> A,
+    ends: impl Fn(&A) -> bool,
+    other: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    std::thread::scope(|sc| {
+        let h = sc.spawn(other);
+        let a = main();
+        if ends(&a) {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let b = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        (a, b)
+    })
 }
 
 /// The same, read from a whole log of the cargo suite's run (`test cargo-only/sNNN ... ok`).
@@ -3713,6 +3810,7 @@ pub fn run_alone(
         members: Members::default(),
         reuse: None,
         fail_first: false,
+        stop: None,
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -4647,6 +4745,101 @@ fn compile_only(def: &Definition, step: &Step, suite: &Suite) -> bool {
         && n.amounts.keys().all(|k| k == "compile")
 }
 
+/// The exit-scripts suite to start beside the cargo suite, as it will run in this step (#1582), or
+/// `None` when it is left to its turn in the loop: not selected, already settled, carried from the
+/// last green step, not run in a step, narrowed to groups, built first, or already proven.
+#[allow(clippy::too_many_arguments)]
+fn exit_beside(
+    c: &Ctx,
+    tree: &Tree,
+    sels: &[Sel],
+    project_test: Option<&str>,
+    since: Option<&Since>,
+    reds: &std::collections::BTreeMap<String, Vec<String>>,
+    done: &[(String, SuiteOutcome)],
+    side: &std::collections::HashMap<String, SuiteRun>,
+) -> Option<Suite> {
+    let sel = sels.iter().find(|s| {
+        s.selected
+            && runs_changed_exit_scripts(&s.suite)
+            && !done.iter().any(|(n, _)| *n == s.suite.name)
+            && !side.contains_key(&s.suite.name)
+    })?;
+    let name = &sel.suite.name;
+    let suite = with_project_test(&sel.suite, project_test).ok()?;
+    if suite.build.is_some() || suite.rerun.is_some() || proven(&c.d, tree, name) {
+        return None;
+    }
+    if let Some(s) = since {
+        if (!s.paths.is_empty() || s.base_only > 0)
+            && since_keeps_green(&c.def, &sel.suite, &s.paths, reds.contains_key(name))
+        {
+            return None;
+        }
+    }
+    let suite = match narrow_step(c, &suite, since, reds.get(name), false) {
+        StepNarrow::Whole => suite,
+        StepNarrow::Run(narrowed, _, None) => *narrowed,
+        StepNarrow::Run(_, _, Some(_)) | StepNarrow::NotRun(_) => return None,
+    };
+    Some(suite)
+}
+
+/// The exit-scripts run that goes beside the cargo suite: its own lease, `MASON_TESTS_ALREADY_RAN`
+/// from the start (the step is green only if the cargo suite is too), and the cargo-only scripts
+/// deferred to the cargo run (#1582).
+fn run_exit_beside(
+    c: &Ctx,
+    who: &Who,
+    lock: &crate::daemon::RepoLock,
+    suite: &Suite,
+    tree: &Tree,
+) -> SuiteRun {
+    let needs = run_needs(&c.def, &c.step, suite);
+    let mut who = who.clone();
+    who.env = held_env(c, &needs);
+    who.env.push((TESTS_ALREADY_RAN_ENV.into(), "1".into()));
+    who.env.push((CARGO_ONLY_DEFER_ENV.into(), "1".into()));
+    let check = who.check(&suite.name);
+    let lease = match check() {
+        Stop::Gone => return SuiteRun::Gone,
+        Stop::Skipped => None,
+        Stop::No => {
+            let wanted = || check() == Stop::No;
+            let expected = estimate(&who, &suite.name, "run");
+            match crate::jobs::acquire_needs_expecting(
+                c,
+                needs,
+                &wanted,
+                true,
+                expected,
+                Some(suite),
+            ) {
+                Ok(l) => Some(l),
+                Err(_) if check() == Stop::Skipped => None,
+                Err(_) => return SuiteRun::Gone,
+            }
+        }
+    };
+    who.cover.giver = lease.as_ref().map(|l| l.giver());
+    who.cover.runners = lease.as_ref().and_then(|l| l.granted_runners());
+    let ran = run_suite(
+        &who,
+        &c.project.path,
+        lock,
+        &c.def,
+        suite,
+        &c.wt,
+        tree,
+        &mut |_| {},
+    );
+    if lease.is_some() {
+        drop(lease);
+        c.d.admit();
+    }
+    ran
+}
+
 /// Run `suites` side by side, each in its own thread on its own lease, as [`lease_suite`]
 /// and the step's loop would one at a time. The broker decides how many run at once.
 fn run_side_by_side(
@@ -4890,6 +5083,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         members: Members::default(),
         reuse: None,
         fail_first: false,
+        stop: None,
         cover: Cover::default(),
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
@@ -5103,7 +5297,24 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             .as_deref()
             .filter(|_| !reds_first)
             .and_then(|g| small_run(&who, c, &suite, g));
-        let ran_beside = side.remove(&name);
+        let cargo_passes = || {
+            cargo_only_passed(
+                head_results
+                    .iter()
+                    .filter(|(s, _)| s.name == CARGO_SUITE)
+                    .flat_map(|(_, r)| r.cases.iter())
+                    .filter(|c| c.status == mason_testing::Status::Pass)
+                    .map(|c| c.name.as_str()),
+            )
+        };
+        // An exit-scripts run that went beside the cargo suite is settled against its result.
+        let ran_beside = side.remove(&name).map(|r| {
+            if runs_changed_exit_scripts(&suite) {
+                settle_beside(r, &cargo_passes())
+            } else {
+                r
+            }
+        });
         let mut suite = suite;
         let mut reused_whole: Option<usize> = None;
         if per_suite && ran_beside.is_none() {
@@ -5302,30 +5513,65 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 notes: vec![],
             },
             None => {
-                let phased = run_phases(first.as_ref(), &mut |part| {
-                    let own;
-                    let (as_who, part_suite) = match part {
-                        Some(p1) => {
-                            // Its own run ids, so neither phase takes the other's for its own.
-                            let mut w = who.clone();
-                            w.id_prefix.push('f');
-                            w.fail_first = true;
-                            own = w;
-                            (&own, p1)
-                        }
-                        None => (runner, run_suite_def),
-                    };
-                    run_suite(
-                        as_who,
-                        &c.project.path,
-                        &lock,
-                        &c.def,
-                        part_suite,
-                        &c.wt,
-                        &tree,
-                        &mut on_wait,
-                    )
-                });
+                // Exit scripts start now, on their own lease, while the cargo suite runs (#1582).
+                let beside = (suite.name == CARGO_SUITE && per_suite && !proven(d, &tree, &name))
+                    .then(|| {
+                        exit_beside(
+                            c,
+                            &tree,
+                            &sels,
+                            project_test.as_deref(),
+                            since.as_ref(),
+                            &reds,
+                            &outcomes,
+                            &side,
+                        )
+                    })
+                    .flatten();
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let mut run_cargo = || {
+                    run_phases(first.as_ref(), &mut |part| {
+                        let own;
+                        let (as_who, part_suite) = match part {
+                            Some(p1) => {
+                                // Its own run ids, so neither phase takes the other's for its own.
+                                let mut w = who.clone();
+                                w.id_prefix.push('f');
+                                w.fail_first = true;
+                                own = w;
+                                (&own, p1)
+                            }
+                            None => (runner, run_suite_def),
+                        };
+                        run_suite(
+                            as_who,
+                            &c.project.path,
+                            &lock,
+                            &c.def,
+                            part_suite,
+                            &c.wt,
+                            &tree,
+                            &mut on_wait,
+                        )
+                    })
+                };
+                let phased = match beside {
+                    Some(es) => {
+                        let (phased, exit_run) = run_beside(
+                            &stop,
+                            run_cargo,
+                            |p| !matches!(p.ran, SuiteRun::Done { .. }),
+                            || {
+                                let mut w = who.clone();
+                                w.stop = Some(stop.clone());
+                                run_exit_beside(c, &w, &lock, &es, &tree)
+                            },
+                        );
+                        side.insert(es.name.clone(), exit_run);
+                        phased
+                    }
+                    None => run_cargo(),
+                };
                 first_ms = phased.first_ms;
                 red_first = phased.red_first;
                 details.extend(phased.notes.iter().cloned());
@@ -7226,6 +7472,7 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         members: Members::default(),
         reuse: None,
         fail_first: false,
+        stop: None,
         cover: Cover {
             giver: _lease.as_ref().map(|l| l.giver()),
             runners: _lease.as_ref().and_then(|l| l.granted_runners()),
@@ -7551,6 +7798,7 @@ pub fn run_whole(
         members: Members::default(),
         reuse: None,
         fail_first: false,
+        stop: None,
         cover: Cover::default(),
     };
     let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])
@@ -7882,6 +8130,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         members: Members::default(),
         reuse: None,
         fail_first: false,
+        stop: None,
         cover: Cover::default(),
     };
     let tree = Tree {
@@ -8206,6 +8455,7 @@ pub fn run_over(
         members: members.clone(),
         reuse: None,
         fail_first: false,
+        stop: None,
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -8972,6 +9222,91 @@ mod reuse_tests {
             results: None,
             notes: vec![],
         }
+    }
+
+    fn exit_results(lines: &[&str]) -> Results {
+        Results::new(
+            lines
+                .iter()
+                .map(|l| mason_testing::Case::pass(l.to_string()))
+                .collect(),
+        )
+    }
+
+    /// #1582: both runs are started before either ends. The barrier lets neither finish until
+    /// the other has started, so a serial run would never get past it.
+    #[test]
+    fn exit_scripts_start_beside_the_cargo_run_not_after_it() {
+        let starts = std::sync::Mutex::new(vec![]);
+        let barrier = std::sync::Barrier::new(2);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (cargo, exit) = run_beside(
+            &stop,
+            || {
+                starts.lock().unwrap().push("cargo");
+                barrier.wait();
+                green()
+            },
+            |p| !matches!(p, SuiteRun::Done { .. }),
+            || {
+                starts.lock().unwrap().push("exit");
+                barrier.wait();
+                green()
+            },
+        );
+        let mut seen = starts.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, vec!["cargo", "exit"]);
+        assert!(matches!(cargo, SuiteRun::Done { .. }));
+        assert!(matches!(exit, SuiteRun::Done { .. }));
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_red_cargo_run_stops_the_exit_run_beside_it_and_stays_red() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (cargo, _) = run_beside(
+            &stop,
+            || product(&["t"], None),
+            |p| !matches!(p, SuiteRun::Done { .. }),
+            green,
+        );
+        assert!(matches!(cargo, SuiteRun::Product { .. }));
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn deferred_cargo_only_scripts_are_reported_from_the_cargo_result_and_never_run_here() {
+        let deferred = |id: &str| format!("{id} {DEFERRED_SUFFIX}");
+        let run = || SuiteRun::Done {
+            outcome: SuiteOutcome::Proven,
+            results: Some(exit_results(&[&deferred("s10"), "s11"])),
+            notes: vec![],
+        };
+        // Cargo passed s10: it is marked as answered from there, as MASON_CARGO_ONLY_PASSED does.
+        match settle_beside(run(), &strs(&["s10"])) {
+            SuiteRun::Done {
+                results: Some(r), ..
+            } => {
+                let names: Vec<&str> = r.cases.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(names, vec!["s10 (from cargo-workspace)", "s11"]);
+                assert_eq!(from_cargo_count(names.into_iter()), 1);
+            }
+            _ => panic!("not green"),
+        }
+        // Cargo did not pass it: red, naming the script.
+        match settle_beside(run(), &[]) {
+            SuiteRun::Product { failing, .. } => {
+                assert_eq!(failing.len(), 1);
+                assert!(failing[0].starts_with("s10"));
+            }
+            _ => panic!("not red"),
+        }
+        // A run that was red by itself stays as it was.
+        assert!(matches!(
+            settle_beside(product(&["s11"], None), &[]),
+            SuiteRun::Product { .. }
+        ));
     }
 
     fn product(failing: &[&str], red: Option<RedKind>) -> SuiteRun {

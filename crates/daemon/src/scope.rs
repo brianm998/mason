@@ -262,7 +262,9 @@ pub fn narrow_noted(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let cov = crate::covmap::load_fresh(now);
-    let picked = crate::affected::select_with(&pkgs, paths, &files, &read, named, cov.as_ref());
+    let lines = diff_lines(wt, paths);
+    let picked =
+        crate::affected::select_lines(&pkgs, paths, &files, &read, named, cov.as_ref(), &lines);
     let mut groups = match picked {
         crate::affected::Pick::Some(g) => g,
         crate::affected::Pick::All { because } => return Err(because),
@@ -280,6 +282,32 @@ pub fn narrow_noted(
         return Err("no test target reads what changed".to_string());
     }
     Ok((Narrow::Targets(runs), notes))
+}
+
+/// The new-side lines `paths` touch against the merge base with `origin/develop`, for the
+/// function-level pick (#1585). Empty when git cannot say; a path the diff does not show keeps
+/// the file-level pick, as does a diff that is not the change being narrowed.
+fn diff_lines(
+    wt: &Path,
+    paths: &[String],
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<u32>> {
+    let run = |args: &[&str]| mason_landing::git::run(wt, args).ok();
+    let Some(base) = run(&["merge-base", "HEAD", "origin/develop"]) else {
+        return Default::default();
+    };
+    let mut args = vec![
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        base.trim(),
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    let Some(diff) = run(&args) else {
+        return Default::default();
+    };
+    crate::affected::changed_lines(&diff)
 }
 
 /// The names of the workspace's packages in `wt`; `None` when cargo cannot say.

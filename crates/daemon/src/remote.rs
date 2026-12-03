@@ -5952,6 +5952,7 @@ mod tests {
                 ["crates/daemon/src/holds.rs".to_string()].into(),
             )]
             .into(),
+            ..Default::default()
         }
         .encode()
     }

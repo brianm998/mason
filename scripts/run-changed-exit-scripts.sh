@@ -39,6 +39,10 @@
 # `PASS sNNN (from cargo-workspace)` and does not run. One not listed (its tests failed or did not
 # run, the cargo suite was reused, or the run was elsewhere) runs whole, as before. The landing run
 # never gets the variable and runs every script whole.
+# MASON_CARGO_ONLY_DEFER=1 (a test step that started this run at the same time as the cargo suite,
+# #1582): the list of passed scripts does not exist yet, so each marked script prints
+# `PASS sNNN (deferred to cargo-workspace)` and does not run; the daemon rewrites that line when the
+# cargo run ends (PASS "(from cargo-workspace)", or FAIL when the cargo run did not pass it).
 # Each script that runs prints `MASON-EXIT-TIME sNNN <seconds>` (#1277); the daemon feeds these to
 # scripts/record-exit-weights.sh, which keeps the weights file the shard plan reads.
 # Scripts that need a real service, person or device (`sNN-real.sh`, `sNN-manual.sh`) are skipped,
@@ -150,7 +154,8 @@ cache_file() { # cache_file SCRIPT: the record that this script passed on this t
 # take them, or its inner run prints `MASON-EXIT-KEY` lines too (#1291).
 unset MASON_EXIT_CACHE MASON_EXIT_TREE_KEY MASON_EXIT_PASSES
 from_cargo=" ${MASON_CARGO_ONLY_PASSED:-} "
-unset MASON_CARGO_ONLY_PASSED MASON_CARGO_ONLY_EXTRAS
+defer_cargo_only=${MASON_CARGO_ONLY_DEFER:-}
+unset MASON_CARGO_ONLY_PASSED MASON_CARGO_ONLY_EXTRAS MASON_CARGO_ONLY_DEFER
 answered=0
 passed=0; failed=0; notrun=0; out_of_time=0
 left=
@@ -170,6 +175,13 @@ for s in $selected; do
         continue
       fi ;;
   esac
+  if [ "$defer_cargo_only" = 1 ] && bash "$here/cargo-only.sh" valid "$s"; then
+    # The cargo suite is still running beside this run (#1582): the daemon settles this line from
+    # the cargo run's `cargo-only/sNNN` result, or turns it into a FAIL.
+    echo "PASS $id (deferred to cargo-workspace)"
+    passed=$((passed + 1))
+    continue
+  fi
   ckey=
   rkey=
   if [ -n "$remote_passes" ]; then
