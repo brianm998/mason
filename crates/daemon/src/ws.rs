@@ -47,6 +47,8 @@ struct Sub {
     cpu_span_ms: u64,
     disk_span_ms: u64,
     row_bodies: bool,
+    /// The monitor's selected projects, for the landing cards (empty: all).
+    projects: Vec<String>,
 }
 
 impl Default for Sub {
@@ -59,6 +61,7 @@ impl Default for Sub {
             cpu_span_ms: 0,
             disk_span_ms: 0,
             row_bodies: false,
+            projects: vec![],
         }
     }
 }
@@ -160,6 +163,7 @@ fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     };
     let mut ctx = Ctx::new(d, &w);
     ctx.row_bodies = sub.row_bodies;
+    ctx.projects = sub.projects.clone();
     let views = sub
         .views
         .iter()
@@ -310,6 +314,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                     cpu_span_ms: sub.cpu_span_ms,
                     disk_span_ms: sub.disk_span_ms,
                     row_bodies: sub.row_bodies,
+                    projects: sub.projects.clone(),
                 },
             );
             // Never an empty snapshot: wait for room, and failing that close, so
@@ -458,6 +463,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                             cpu_span_ms: s.cpu_span_ms,
                             disk_span_ms: s.disk_span_ms,
                             row_bodies: s.row_bodies,
+                            projects: s.projects,
                         });
                         gen += 1;
                         // What the client did not have (or what follows the task it
@@ -470,7 +476,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                                 || (*k == ViewKind::DiskHistory && old.disk_span_ms != sub.disk_span_ms)
                         }).collect();
                         // A view asked for again, or for another project, goes out whole.
-                        if old.project != sub.project || !first.is_empty() {
+                        if old.project != sub.project || old.projects != sub.projects || !first.is_empty() {
                             shown.hash.clear();
                         }
                         if !first.is_empty() {
@@ -732,6 +738,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             cpu_span_ms: sub.cpu_span_ms,
             disk_span_ms: sub.disk_span_ms,
             row_bodies: sub.row_bodies,
+            projects: sub.projects.clone(),
         },
     );
     let Ok((seq, views)) = d.view_pool.run(move || compute(&d2, &s2)).await else {
@@ -762,6 +769,18 @@ struct Call {
     /// The action this is, if it acts on a task: it must be in the task's
     /// allowed actions.
     needs: Option<(u64, &'static str)>,
+}
+
+/// A query value with what a URL needs escaped.
+fn enc_q(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn call_for(c: &Command) -> Result<Call, String> {
@@ -912,6 +931,35 @@ fn call_for(c: &Command) -> Result<Call, String> {
             None,
             Some((t.task, "diagnose")),
         ),
+        Cmd::PayDebt(x) => post(format!("/debts/{}/run", x.debt), None, None),
+        Cmd::WaiveDebt(x) => post(
+            format!("/debts/{}/waive", x.debt),
+            Some(json!({"reason": c.reason, "as": c.actor})),
+            None,
+        ),
+        Cmd::BatchDetail(b) => Call {
+            method: "GET",
+            path: format!("/batches/{}", b.batch),
+            body: None,
+            needs: None,
+        },
+        Cmd::BatchHistory(h) => Call {
+            method: "GET",
+            path: format!(
+                "/batches?project={}&before={}&limit={}",
+                enc_q(&h.project),
+                h.before,
+                h.limit
+            ),
+            body: None,
+            needs: None,
+        },
+        Cmd::ListDebts(l) => Call {
+            method: "GET",
+            path: format!("/debts?unresolved=1&project={}", enc_q(&l.project)),
+            body: None,
+            needs: None,
+        },
         Cmd::Pause(p) => post(
             "/pause".into(),
             Some(
