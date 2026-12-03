@@ -90,6 +90,63 @@ pub fn form_batch(
     Formation::Form(v[..take].iter().map(|c| c.id).collect())
 }
 
+/// Why a planned group ends where it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupEnd {
+    /// `max_size` tasks: it goes as soon as it is full.
+    MaxSize,
+    /// Fewer than `max_size`, and the window has not elapsed: it waits this long for more.
+    Window(Duration),
+    /// The queue ends here; the window is over (or nobody else is on the way).
+    EndOfQueue,
+}
+
+/// A group of queued tasks that would form one batch if nothing changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedGroup {
+    pub tasks: Vec<u64>,
+    pub end: GroupEnd,
+}
+
+/// The batches the waiting tasks would form if nothing changed, in landing order: what
+/// [`form_batch`] says, asked again for what is left after each group, so the preview follows
+/// the real rules (`window`, `max_size`, `moving`) and cannot drift from them.
+pub fn plan_groups(
+    waiting: &[Candidate],
+    now: u64,
+    window: Duration,
+    max_size: usize,
+    moving: usize,
+) -> Vec<PlannedGroup> {
+    let mut left: Vec<Candidate> = waiting.to_vec();
+    let mut out = vec![];
+    // One group takes at least one task, so this ends.
+    while !left.is_empty() {
+        let (tasks, end) = match form_batch(&left, now, window, max_size, moving) {
+            Formation::Empty => break,
+            Formation::Wait(t) => {
+                let mut v: Vec<&Candidate> = left.iter().collect();
+                v.sort_by_key(|c| (c.rank, c.id));
+                (
+                    v.iter().map(|c| c.id).collect::<Vec<_>>(),
+                    GroupEnd::Window(t),
+                )
+            }
+            Formation::Form(ids) => {
+                let end = if max_size > 0 && ids.len() >= max_size {
+                    GroupEnd::MaxSize
+                } else {
+                    GroupEnd::EndOfQueue
+                };
+                (ids, end)
+            }
+        };
+        left.retain(|c| !tasks.contains(&c.id));
+        out.push(PlannedGroup { tasks, end });
+    }
+    out
+}
+
 /// May a batch with this footprint run while these are running? Only if it
 /// shares no file and no suite with any of them, and the cap allows it.
 pub fn may_run_alongside(running: &[Footprint], f: &Footprint, parallel: usize) -> bool {
@@ -367,6 +424,86 @@ mod tests {
             form_batch(&w, 10, Duration::ZERO, 0, 1),
             Formation::Form(vec![2, 3, 1])
         );
+    }
+
+    fn queued(n: u64) -> Vec<Candidate> {
+        (1..=n)
+            .map(|i| Candidate {
+                id: i,
+                rank: i,
+                ready_at: 100,
+                footprint: Footprint::default(),
+            })
+            .collect()
+    }
+
+    fn groups(n: u64, max: usize, window_s: u64, moving: usize) -> Vec<(Vec<u64>, GroupEnd)> {
+        plan_groups(&queued(n), 100, Duration::from_secs(window_s), max, moving)
+            .into_iter()
+            .map(|g| (g.tasks, g.end))
+            .collect()
+    }
+
+    #[test]
+    fn planned_groups_follow_max_size() {
+        // 0 tasks: nothing.
+        assert!(groups(0, 3, 0, 0).is_empty());
+        // 1 task, window over: one group at the end of the queue.
+        assert_eq!(groups(1, 3, 0, 0), [(vec![1], GroupEnd::EndOfQueue)]);
+        // Exactly max_size: one full group.
+        assert_eq!(groups(3, 3, 0, 0), [(vec![1, 2, 3], GroupEnd::MaxSize)]);
+        // max_size + 1.
+        assert_eq!(
+            groups(4, 3, 0, 0),
+            [
+                (vec![1, 2, 3], GroupEnd::MaxSize),
+                (vec![4], GroupEnd::EndOfQueue)
+            ]
+        );
+        // 2 * max_size + 1.
+        assert_eq!(
+            groups(7, 3, 0, 0),
+            [
+                (vec![1, 2, 3], GroupEnd::MaxSize),
+                (vec![4, 5, 6], GroupEnd::MaxSize),
+                (vec![7], GroupEnd::EndOfQueue)
+            ]
+        );
+        // No cap: everything in one group.
+        assert_eq!(
+            groups(5, 0, 0, 0),
+            [(vec![1, 2, 3, 4, 5], GroupEnd::EndOfQueue)]
+        );
+    }
+
+    #[test]
+    fn planned_groups_wait_out_the_window_only_when_not_full() {
+        // The window runs and others are on the way: the short group waits.
+        assert_eq!(
+            groups(4, 3, 40, 1),
+            [
+                (vec![1, 2, 3], GroupEnd::MaxSize),
+                (vec![4], GroupEnd::Window(Duration::from_secs(40)))
+            ]
+        );
+        // Nobody on the way: the window has nobody to wait for.
+        assert_eq!(groups(2, 3, 40, 0), [(vec![1, 2], GroupEnd::EndOfQueue)]);
+    }
+
+    #[test]
+    fn planned_groups_are_what_form_batch_forms() {
+        let w = queued(7);
+        let mut left = w.clone();
+        let mut real = vec![];
+        while let Formation::Form(ids) = form_batch(&left, 100, Duration::ZERO, 3, 0) {
+            left.retain(|c| !ids.contains(&c.id));
+            real.push(ids);
+        }
+        let planned: Vec<Vec<u64>> = plan_groups(&w, 100, Duration::ZERO, 3, 0)
+            .into_iter()
+            .map(|g| g.tasks)
+            .collect();
+        assert_eq!(planned, real);
     }
 
     #[test]

@@ -127,7 +127,7 @@ internal fun Modifier.pointingHand(): Modifier = pointerHoverIcon(PointerIcon.Ha
  * scrolled meanwhile; a page that has shrunk clamps. Later updates never move it again.
  */
 @Composable
-private fun Scrolling(model: MonitorModel, ready: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
+internal fun Scrolling(model: MonitorModel, ready: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
     val theme = LocalTheme.current
     val visit = model.history.visit
     val target = model.history.restore
@@ -590,8 +590,9 @@ fun LandingPage(model: MonitorModel) {
                 }
                 l.queue.forEach { r -> Link("${r.key} ${r.title}") { model.go(Page.Task(r.id)) } }
             }
-            if (l.items.isNotEmpty()) Section("Landing tasks") { LandingItems(model, l.items, l.batches) }
-            Section("Batches") {
+            if (l.cards.isNotEmpty()) LandingCardRow(model, l.cards)
+            else if (l.items.isNotEmpty()) Section("Landing tasks") { LandingItems(model, l.items, l.batches) }
+            if (l.cards.isEmpty()) Section("Batches") {
                 if (l.batches.isEmpty()) Text("No batch has formed yet.", style = theme.body(color = theme.muted))
                 l.batches.forEach { b ->
                     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
@@ -616,7 +617,7 @@ fun LandingPage(model: MonitorModel) {
                     )
                 }
             }
-            Section("Debts") {
+            if (l.cards.isEmpty()) Section("Debts") {
                 if (l.debts.isEmpty()) Text("Nothing is owed.", style = theme.body(color = theme.muted))
                 l.debts.forEach { x ->
                     Row {
@@ -1219,6 +1220,7 @@ private fun ScheduleRow(model: MonitorModel, job: SettingsSnapshot.Schedule) {
 @Composable
 fun SectionPage(model: MonitorModel, name: String) {
     val theme = LocalTheme.current
+    LandingPages.route(name)?.let { LandingDetailPage(model, it); return }
     Scrolling(model) {
         when (name) {
             "active_models" -> Section(SectionPages.title(name)) {
@@ -1261,7 +1263,9 @@ fun SectionPage(model: MonitorModel, name: String) {
                 if (c != null) CompilationSection(model, c)
                 else Section(SectionPages.title(name)) { Text("Nothing is compiling.", style = theme.body(color = theme.muted)) }
             }
-            else -> StageRows(model, name)
+            else -> if (name.startsWith("landing-")) {
+                Section("Landing") { Text("This page is not built yet.", style = theme.body(color = theme.muted)) }
+            } else StageRows(model, name)
         }
     }
 }

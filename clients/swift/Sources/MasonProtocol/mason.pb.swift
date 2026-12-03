@@ -391,6 +391,10 @@ public nonisolated struct Mason_V1_Subscribe: Sendable {
   /// Set only while the sidebar's body search is on. Additive (s561).
   public var rowBodies: Bool = false
 
+  /// Only these projects (#1568: the monitor's selected projects). With `project` empty and this
+  /// empty: all projects. `project` stays for older clients; when both are set, both apply.
+  public var projects: [String] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -614,6 +618,53 @@ public nonisolated struct Mason_V1_Command: Sendable {
     set {body = .diagnose(newValue)}
   }
 
+  /// #1568. Pay a debt now: run the skipped suite on the base. The answer's JSON is
+  /// {"paid": bool, "detail": text}.
+  public var payDebt: Mason_V1_DebtRef {
+    get {
+      if case .payDebt(let v)? = body {return v}
+      return Mason_V1_DebtRef()
+    }
+    set {body = .payDebt(newValue)}
+  }
+
+  /// Write a debt off. Owner only; `Command.reason` is required. The debt is then resolved
+  /// and never listed again; its history keeps who, when and why.
+  public var waiveDebt: Mason_V1_DebtRef {
+    get {
+      if case .waiveDebt(let v)? = body {return v}
+      return Mason_V1_DebtRef()
+    }
+    set {body = .waiveDebt(newValue)}
+  }
+
+  /// Everything known about one batch: the answer's JSON is a `BatchDetail`.
+  public var batchDetail: Mason_V1_BatchRef {
+    get {
+      if case .batchDetail(let v)? = body {return v}
+      return Mason_V1_BatchRef()
+    }
+    set {body = .batchDetail(newValue)}
+  }
+
+  /// A page of a project's batches, newest first: the answer's JSON is a `BatchHistory`.
+  public var batchHistory: Mason_V1_BatchHistoryRequest {
+    get {
+      if case .batchHistory(let v)? = body {return v}
+      return Mason_V1_BatchHistoryRequest()
+    }
+    set {body = .batchHistory(newValue)}
+  }
+
+  /// The unresolved debts (not paid, not waived): the answer's JSON is a `DebtList`.
+  public var listDebts: Mason_V1_DebtListRequest {
+    get {
+      if case .listDebts(let v)? = body {return v}
+      return Mason_V1_DebtListRequest()
+    }
+    set {body = .listDebts(newValue)}
+  }
+
   public var raw: Mason_V1_Raw {
     get {
       if case .raw(let v)? = body {return v}
@@ -663,6 +714,18 @@ public nonisolated struct Mason_V1_Command: Sendable {
     case setPlacement(Mason_V1_SetPlacement)
     /// Ask for a diagnosis of a failed task (#1046). Owner only.
     case diagnose(Mason_V1_TaskRef)
+    /// #1568. Pay a debt now: run the skipped suite on the base. The answer's JSON is
+    /// {"paid": bool, "detail": text}.
+    case payDebt(Mason_V1_DebtRef)
+    /// Write a debt off. Owner only; `Command.reason` is required. The debt is then resolved
+    /// and never listed again; its history keeps who, when and why.
+    case waiveDebt(Mason_V1_DebtRef)
+    /// Everything known about one batch: the answer's JSON is a `BatchDetail`.
+    case batchDetail(Mason_V1_BatchRef)
+    /// A page of a project's batches, newest first: the answer's JSON is a `BatchHistory`.
+    case batchHistory(Mason_V1_BatchHistoryRequest)
+    /// The unresolved debts (not paid, not waived): the answer's JSON is a `DebtList`.
+    case listDebts(Mason_V1_DebtListRequest)
     case raw(Mason_V1_Raw)
 
   }
@@ -754,6 +817,49 @@ public nonisolated struct Mason_V1_BatchRef: Sendable {
   // methods supported on all messages.
 
   public var batch: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_DebtRef: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var debt: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_BatchHistoryRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var project: String = String()
+
+  /// Only batches with an id below this (0: from the newest). Pass the last page's `next_before`.
+  public var before: UInt64 = 0
+
+  /// Page size (0: 20, at most 200).
+  public var limit: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_DebtListRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Only this project's debts (empty: all).
+  public var project: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -3571,11 +3677,46 @@ public nonisolated struct Mason_V1_DebtLine: Sendable {
 
   public var scope: String = String()
 
+  /// open, paid or waived. The landing view and the debt list carry open debts only.
   public var status: String = String()
 
   public var reason: String = String()
 
   public var deferred: Bool = false
+
+  /// Additive (#1568).
+  public var project: String = String()
+
+  public var createdMs: UInt64 = 0
+
+  /// "owed" | "queued for a runner" | "running" | "failed last attempt" | "deferred", and one
+  /// line of why. Empty on a paid or waived debt.
+  public var state: String = String()
+
+  public var stateWhy: String = String()
+
+  /// When a run last tried it (0: never) and how it came out ("red", "green" or empty).
+  public var lastAttemptMs: UInt64 = 0
+
+  public var lastResult: String = String()
+
+  public var attempts: UInt32 = 0
+
+  /// Its history, oldest first, one line each: filed, tried, paid or waived (who and why).
+  public var history: [String] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// The unresolved debts, for `DebtListRequest`.
+public nonisolated struct Mason_V1_DebtList: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var debts: [Mason_V1_DebtLine] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -4237,6 +4378,237 @@ public nonisolated struct Mason_V1_LandingView: Sendable {
 
   /// What each task in the landing queue is doing: queued, or in a batch and its phase.
   public var items: [Mason_V1_TaskLanding] = []
+
+  /// One card per project in scope (#1568), each with its own batches, tasks, freezes, mode and
+  /// debts. The flat fields above stay for older clients.
+  public var cards: [Mason_V1_ProjectLanding] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One project's landing state.
+public nonisolated struct Mason_V1_ProjectLanding: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var project: String = String()
+
+  /// How the project lands, in words: mode, window, size, batches at once.
+  public var mode: String = String()
+
+  public var tracker: String = String()
+
+  /// Landing batches: live ones and the latest finished.
+  public var batches: [Mason_V1_BatchLine] = []
+
+  /// Queued tasks and tasks in a running batch.
+  public var items: [Mason_V1_TaskLanding] = []
+
+  public var freezes: [Mason_V1_FreezeLine] = []
+
+  /// The open debts of this project.
+  public var debts: [Mason_V1_DebtLine] = []
+
+  /// The batches the queued tasks would form if nothing changed, in landing order.
+  public var planned: [Mason_V1_PlannedGroup] = []
+
+  public var queueIdleMs: UInt64 = 0
+
+  /// The landing settings the preview used (0: none), for showing "up to N".
+  public var maxSize: UInt32 = 0
+
+  public var windowS: UInt64 = 0
+
+  public var parallel: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// A group of queued tasks that would form one batch (#1568). Built by the same rules as the
+/// real batching (`max_size`, `window`, `parallel`, `speculate`), so it matches what forms.
+public nonisolated struct Mason_V1_PlannedGroup: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// 1-based, in landing order.
+  public var ordinal: UInt32 = 0
+
+  public var tasks: [UInt64] = []
+
+  /// Why the group ends here: "max_size" (it is full), "window" (fewer than max_size and the
+  /// window has not elapsed), "end_of_queue".
+  public var ends: String = String()
+
+  /// Words for `ends`: "full at 3 tasks", "window ends in 40 s", "end of the queue".
+  public var endsText: String = String()
+
+  /// For the first group only: when it is expected to start ("now", "after batch #12 lands",
+  /// "window ends in 40 s", "frozen until #9 lands", "after the update"). Empty on the others,
+  /// which start after the group before them.
+  public var starts: String = String()
+
+  /// Seconds until the window ends, when `ends` is "window".
+  public var windowLeftS: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One batch of a project, in the history list.
+public nonisolated struct Mason_V1_BatchHistoryLine: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var id: UInt64 = 0
+
+  public var project: String = String()
+
+  /// The phase; finished batches show their outcome: landed, parked, failed, abandoned.
+  public var phase: String = String()
+
+  public var finished: Bool = false
+
+  public var taskCount: UInt32 = 0
+
+  public var startedMs: UInt64 = 0
+
+  /// 0 while it runs.
+  public var finishedMs: UInt64 = 0
+
+  public var landedCount: UInt32 = 0
+
+  public var parkedCount: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_BatchHistory: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var project: String = String()
+
+  public var batches: [Mason_V1_BatchHistoryLine] = []
+
+  /// Pass as `before` to get the next (older) page; 0 when there is no more.
+  public var nextBefore: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// How long a batch spent in one phase.
+public nonisolated struct Mason_V1_PhaseTiming: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var phase: String = String()
+
+  public var enteredMs: UInt64 = 0
+
+  /// Until the next phase began, or until now / its end for the last (0: unknown).
+  public var durationMs: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One run of a split search: the tasks it held, and whether it was red.
+public nonisolated struct Mason_V1_SplitNode: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var round: UInt32 = 0
+
+  public var tasks: [UInt64] = []
+
+  public var red: Bool = false
+
+  public var why: String = String()
+
+  /// Index into `BatchDetail.splits` of the run this one is a half of (-1: top of the search).
+  public var parent: Int32 = 0
+
+  public var atMs: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Everything the daemon knows about one batch.
+public nonisolated struct Mason_V1_BatchDetail: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var batch: Mason_V1_BatchLine {
+    get {_batch ?? Mason_V1_BatchLine()}
+    set {_batch = newValue}
+  }
+  /// Returns true if `batch` has been explicitly set.
+  public var hasBatch: Bool {self._batch != nil}
+  /// Clears the value of `batch`. Subsequent reads from it will return its default value.
+  public mutating func clearBatch() {self._batch = nil}
+
+  public var startedMs: UInt64 = 0
+
+  public var finishedMs: UInt64 = 0
+
+  public var baseTip: String = String()
+
+  public var head: String = String()
+
+  /// The full closing note.
+  public var note: String = String()
+
+  public var phases: [Mason_V1_PhaseTiming] = []
+
+  /// The split search as a tree: each run names the run it is a half of.
+  public var splits: [Mason_V1_SplitNode] = []
+
+  /// What it waits on right now ("CI queued", "a runner", "the freeze"), and for how long.
+  public var waitingOn: String = String()
+
+  public var waitingMs: UInt64 = 0
+
+  /// Members' history: each task with its standing and title.
+  public var members: [Mason_V1_BatchMemberDetail] = []
+
+  public var found: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _batch: Mason_V1_BatchLine? = nil
+}
+
+public nonisolated struct Mason_V1_BatchMemberDetail: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var task: UInt64 = 0
+
+  public var title: String = String()
+
+  public var standing: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -5088,7 +5460,7 @@ nonisolated extension Mason_V1_Hello: SwiftProtobuf.Message, SwiftProtobuf._Mess
 
 nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Subscribe"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}views\0\u{1}project\0\u{1}task\0\u{3}editor_step\0\u{3}cpu_span_ms\0\u{3}disk_span_ms\0\u{3}row_bodies\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}views\0\u{1}project\0\u{1}task\0\u{3}editor_step\0\u{3}cpu_span_ms\0\u{3}disk_span_ms\0\u{3}row_bodies\0\u{1}projects\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5103,6 +5475,7 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
       case 5: try { try decoder.decodeSingularUInt64Field(value: &self.cpuSpanMs) }()
       case 6: try { try decoder.decodeSingularUInt64Field(value: &self.diskSpanMs) }()
       case 7: try { try decoder.decodeSingularBoolField(value: &self.rowBodies) }()
+      case 8: try { try decoder.decodeRepeatedStringField(value: &self.projects) }()
       default: break
       }
     }
@@ -5130,6 +5503,9 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
     if self.rowBodies != false {
       try visitor.visitSingularBoolField(value: self.rowBodies, fieldNumber: 7)
     }
+    if !self.projects.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.projects, fieldNumber: 8)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -5141,6 +5517,7 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.cpuSpanMs != rhs.cpuSpanMs {return false}
     if lhs.diskSpanMs != rhs.diskSpanMs {return false}
     if lhs.rowBodies != rhs.rowBodies {return false}
+    if lhs.projects != rhs.projects {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5178,7 +5555,7 @@ nonisolated extension Mason_V1_Ping: SwiftProtobuf.Message, SwiftProtobuf._Messa
 
 nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Command"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}add_task\0\u{1}cancel\0\u{1}retry\0\u{1}approve\0\u{1}reject\0\u{3}explore_anyway\0\u{1}answer\0\u{1}skip\0\u{3}land_now\0\u{1}force\0\u{1}pause\0\u{1}resume\0\u{3}set_limit\0\u{3}approve_hold\0\u{1}unblock\0\u{1}block\0\u{1}revive\0\u{3}set_gate\0\u{1}defer\0\u{1}undefer\0\u{3}land_now_batch\0\u{3}set_placement\0\u{1}diagnose\0\u{2}\u{6}raw\0\u{2}\u{a}actor\0\u{1}reason\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}add_task\0\u{1}cancel\0\u{1}retry\0\u{1}approve\0\u{1}reject\0\u{3}explore_anyway\0\u{1}answer\0\u{1}skip\0\u{3}land_now\0\u{1}force\0\u{1}pause\0\u{1}resume\0\u{3}set_limit\0\u{3}approve_hold\0\u{1}unblock\0\u{1}block\0\u{1}revive\0\u{3}set_gate\0\u{1}defer\0\u{1}undefer\0\u{3}land_now_batch\0\u{3}set_placement\0\u{1}diagnose\0\u{3}pay_debt\0\u{3}waive_debt\0\u{3}batch_detail\0\u{3}batch_history\0\u{3}list_debts\0\u{1}raw\0\u{2}\u{a}actor\0\u{1}reason\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5486,6 +5863,71 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
           self.body = .diagnose(v)
         }
       }()
+      case 25: try {
+        var v: Mason_V1_DebtRef?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .payDebt(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .payDebt(v)
+        }
+      }()
+      case 26: try {
+        var v: Mason_V1_DebtRef?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .waiveDebt(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .waiveDebt(v)
+        }
+      }()
+      case 27: try {
+        var v: Mason_V1_BatchRef?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .batchDetail(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .batchDetail(v)
+        }
+      }()
+      case 28: try {
+        var v: Mason_V1_BatchHistoryRequest?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .batchHistory(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .batchHistory(v)
+        }
+      }()
+      case 29: try {
+        var v: Mason_V1_DebtListRequest?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .listDebts(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .listDebts(v)
+        }
+      }()
       case 30: try {
         var v: Mason_V1_Raw?
         var hadOneofValue = false
@@ -5606,6 +6048,26 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
     case .diagnose?: try {
       guard case .diagnose(let v)? = self.body else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 24)
+    }()
+    case .payDebt?: try {
+      guard case .payDebt(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 25)
+    }()
+    case .waiveDebt?: try {
+      guard case .waiveDebt(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 26)
+    }()
+    case .batchDetail?: try {
+      guard case .batchDetail(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 27)
+    }()
+    case .batchHistory?: try {
+      guard case .batchHistory(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 28)
+    }()
+    case .listDebts?: try {
+      guard case .listDebts(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 29)
     }()
     case .raw?: try {
       guard case .raw(let v)? = self.body else { preconditionFailure() }
@@ -5816,6 +6278,106 @@ nonisolated extension Mason_V1_BatchRef: SwiftProtobuf.Message, SwiftProtobuf._M
 
   public static func ==(lhs: Mason_V1_BatchRef, rhs: Mason_V1_BatchRef) -> Bool {
     if lhs.batch != rhs.batch {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_DebtRef: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DebtRef"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}debt\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.debt) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.debt != 0 {
+      try visitor.visitSingularUInt64Field(value: self.debt, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_DebtRef, rhs: Mason_V1_DebtRef) -> Bool {
+    if lhs.debt != rhs.debt {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_BatchHistoryRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".BatchHistoryRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}before\0\u{1}limit\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.before) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.limit) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 1)
+    }
+    if self.before != 0 {
+      try visitor.visitSingularUInt64Field(value: self.before, fieldNumber: 2)
+    }
+    if self.limit != 0 {
+      try visitor.visitSingularUInt32Field(value: self.limit, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_BatchHistoryRequest, rhs: Mason_V1_BatchHistoryRequest) -> Bool {
+    if lhs.project != rhs.project {return false}
+    if lhs.before != rhs.before {return false}
+    if lhs.limit != rhs.limit {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_DebtListRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DebtListRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_DebtListRequest, rhs: Mason_V1_DebtListRequest) -> Bool {
+    if lhs.project != rhs.project {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -10939,7 +11501,7 @@ nonisolated extension Mason_V1_StepLine: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_DebtLine: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".DebtLine"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}task\0\u{1}scope\0\u{1}status\0\u{1}reason\0\u{1}deferred\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}task\0\u{1}scope\0\u{1}status\0\u{1}reason\0\u{1}deferred\0\u{1}project\0\u{3}created_ms\0\u{1}state\0\u{3}state_why\0\u{3}last_attempt_ms\0\u{3}last_result\0\u{1}attempts\0\u{1}history\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10953,6 +11515,14 @@ nonisolated extension Mason_V1_DebtLine: SwiftProtobuf.Message, SwiftProtobuf._M
       case 4: try { try decoder.decodeSingularStringField(value: &self.status) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self.reason) }()
       case 6: try { try decoder.decodeSingularBoolField(value: &self.deferred) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 8: try { try decoder.decodeSingularUInt64Field(value: &self.createdMs) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.state) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.stateWhy) }()
+      case 11: try { try decoder.decodeSingularUInt64Field(value: &self.lastAttemptMs) }()
+      case 12: try { try decoder.decodeSingularStringField(value: &self.lastResult) }()
+      case 13: try { try decoder.decodeSingularUInt32Field(value: &self.attempts) }()
+      case 14: try { try decoder.decodeRepeatedStringField(value: &self.history) }()
       default: break
       }
     }
@@ -10977,6 +11547,30 @@ nonisolated extension Mason_V1_DebtLine: SwiftProtobuf.Message, SwiftProtobuf._M
     if self.deferred != false {
       try visitor.visitSingularBoolField(value: self.deferred, fieldNumber: 6)
     }
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 7)
+    }
+    if self.createdMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.createdMs, fieldNumber: 8)
+    }
+    if !self.state.isEmpty {
+      try visitor.visitSingularStringField(value: self.state, fieldNumber: 9)
+    }
+    if !self.stateWhy.isEmpty {
+      try visitor.visitSingularStringField(value: self.stateWhy, fieldNumber: 10)
+    }
+    if self.lastAttemptMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.lastAttemptMs, fieldNumber: 11)
+    }
+    if !self.lastResult.isEmpty {
+      try visitor.visitSingularStringField(value: self.lastResult, fieldNumber: 12)
+    }
+    if self.attempts != 0 {
+      try visitor.visitSingularUInt32Field(value: self.attempts, fieldNumber: 13)
+    }
+    if !self.history.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.history, fieldNumber: 14)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -10987,6 +11581,44 @@ nonisolated extension Mason_V1_DebtLine: SwiftProtobuf.Message, SwiftProtobuf._M
     if lhs.status != rhs.status {return false}
     if lhs.reason != rhs.reason {return false}
     if lhs.deferred != rhs.deferred {return false}
+    if lhs.project != rhs.project {return false}
+    if lhs.createdMs != rhs.createdMs {return false}
+    if lhs.state != rhs.state {return false}
+    if lhs.stateWhy != rhs.stateWhy {return false}
+    if lhs.lastAttemptMs != rhs.lastAttemptMs {return false}
+    if lhs.lastResult != rhs.lastResult {return false}
+    if lhs.attempts != rhs.attempts {return false}
+    if lhs.history != rhs.history {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_DebtList: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DebtList"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}debts\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.debts) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.debts.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.debts, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_DebtList, rhs: Mason_V1_DebtList) -> Bool {
+    if lhs.debts != rhs.debts {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -12086,7 +12718,7 @@ nonisolated extension Mason_V1_FreezeLine: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".LandingView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}debts\0\u{1}frozen\0\u{1}note\0\u{1}queue\0\u{1}modes\0\u{1}batches\0\u{1}freezes\0\u{3}queue_idle_ms\0\u{1}trackers\0\u{1}project\0\u{1}items\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}debts\0\u{1}frozen\0\u{1}note\0\u{1}queue\0\u{1}modes\0\u{1}batches\0\u{1}freezes\0\u{3}queue_idle_ms\0\u{1}trackers\0\u{1}project\0\u{1}items\0\u{1}cards\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12105,6 +12737,7 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
       case 9: try { try decoder.decodeRepeatedStringField(value: &self.trackers) }()
       case 10: try { try decoder.decodeSingularStringField(value: &self.project) }()
       case 11: try { try decoder.decodeRepeatedMessageField(value: &self.items) }()
+      case 12: try { try decoder.decodeRepeatedMessageField(value: &self.cards) }()
       default: break
       }
     }
@@ -12144,6 +12777,9 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
     if !self.items.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.items, fieldNumber: 11)
     }
+    if !self.cards.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.cards, fieldNumber: 12)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -12159,6 +12795,481 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.trackers != rhs.trackers {return false}
     if lhs.project != rhs.project {return false}
     if lhs.items != rhs.items {return false}
+    if lhs.cards != rhs.cards {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProjectLanding"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.mode) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.tracker) }()
+      case 4: try { try decoder.decodeRepeatedMessageField(value: &self.batches) }()
+      case 5: try { try decoder.decodeRepeatedMessageField(value: &self.items) }()
+      case 6: try { try decoder.decodeRepeatedMessageField(value: &self.freezes) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.debts) }()
+      case 8: try { try decoder.decodeRepeatedMessageField(value: &self.planned) }()
+      case 9: try { try decoder.decodeSingularUInt64Field(value: &self.queueIdleMs) }()
+      case 10: try { try decoder.decodeSingularUInt32Field(value: &self.maxSize) }()
+      case 11: try { try decoder.decodeSingularUInt64Field(value: &self.windowS) }()
+      case 12: try { try decoder.decodeSingularUInt32Field(value: &self.parallel) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 1)
+    }
+    if !self.mode.isEmpty {
+      try visitor.visitSingularStringField(value: self.mode, fieldNumber: 2)
+    }
+    if !self.tracker.isEmpty {
+      try visitor.visitSingularStringField(value: self.tracker, fieldNumber: 3)
+    }
+    if !self.batches.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.batches, fieldNumber: 4)
+    }
+    if !self.items.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.items, fieldNumber: 5)
+    }
+    if !self.freezes.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.freezes, fieldNumber: 6)
+    }
+    if !self.debts.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.debts, fieldNumber: 7)
+    }
+    if !self.planned.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.planned, fieldNumber: 8)
+    }
+    if self.queueIdleMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.queueIdleMs, fieldNumber: 9)
+    }
+    if self.maxSize != 0 {
+      try visitor.visitSingularUInt32Field(value: self.maxSize, fieldNumber: 10)
+    }
+    if self.windowS != 0 {
+      try visitor.visitSingularUInt64Field(value: self.windowS, fieldNumber: 11)
+    }
+    if self.parallel != 0 {
+      try visitor.visitSingularUInt32Field(value: self.parallel, fieldNumber: 12)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProjectLanding, rhs: Mason_V1_ProjectLanding) -> Bool {
+    if lhs.project != rhs.project {return false}
+    if lhs.mode != rhs.mode {return false}
+    if lhs.tracker != rhs.tracker {return false}
+    if lhs.batches != rhs.batches {return false}
+    if lhs.items != rhs.items {return false}
+    if lhs.freezes != rhs.freezes {return false}
+    if lhs.debts != rhs.debts {return false}
+    if lhs.planned != rhs.planned {return false}
+    if lhs.queueIdleMs != rhs.queueIdleMs {return false}
+    if lhs.maxSize != rhs.maxSize {return false}
+    if lhs.windowS != rhs.windowS {return false}
+    if lhs.parallel != rhs.parallel {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_PlannedGroup: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".PlannedGroup"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ordinal\0\u{1}tasks\0\u{1}ends\0\u{3}ends_text\0\u{1}starts\0\u{3}window_left_s\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.ordinal) }()
+      case 2: try { try decoder.decodeRepeatedUInt64Field(value: &self.tasks) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.ends) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.endsText) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.starts) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self.windowLeftS) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.ordinal != 0 {
+      try visitor.visitSingularUInt32Field(value: self.ordinal, fieldNumber: 1)
+    }
+    if !self.tasks.isEmpty {
+      try visitor.visitPackedUInt64Field(value: self.tasks, fieldNumber: 2)
+    }
+    if !self.ends.isEmpty {
+      try visitor.visitSingularStringField(value: self.ends, fieldNumber: 3)
+    }
+    if !self.endsText.isEmpty {
+      try visitor.visitSingularStringField(value: self.endsText, fieldNumber: 4)
+    }
+    if !self.starts.isEmpty {
+      try visitor.visitSingularStringField(value: self.starts, fieldNumber: 5)
+    }
+    if self.windowLeftS != 0 {
+      try visitor.visitSingularUInt64Field(value: self.windowLeftS, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_PlannedGroup, rhs: Mason_V1_PlannedGroup) -> Bool {
+    if lhs.ordinal != rhs.ordinal {return false}
+    if lhs.tasks != rhs.tasks {return false}
+    if lhs.ends != rhs.ends {return false}
+    if lhs.endsText != rhs.endsText {return false}
+    if lhs.starts != rhs.starts {return false}
+    if lhs.windowLeftS != rhs.windowLeftS {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_BatchHistoryLine: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".BatchHistoryLine"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}project\0\u{1}phase\0\u{1}finished\0\u{3}task_count\0\u{3}started_ms\0\u{3}finished_ms\0\u{3}landed_count\0\u{3}parked_count\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.phase) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.finished) }()
+      case 5: try { try decoder.decodeSingularUInt32Field(value: &self.taskCount) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self.startedMs) }()
+      case 7: try { try decoder.decodeSingularUInt64Field(value: &self.finishedMs) }()
+      case 8: try { try decoder.decodeSingularUInt32Field(value: &self.landedCount) }()
+      case 9: try { try decoder.decodeSingularUInt32Field(value: &self.parkedCount) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.id != 0 {
+      try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 1)
+    }
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 2)
+    }
+    if !self.phase.isEmpty {
+      try visitor.visitSingularStringField(value: self.phase, fieldNumber: 3)
+    }
+    if self.finished != false {
+      try visitor.visitSingularBoolField(value: self.finished, fieldNumber: 4)
+    }
+    if self.taskCount != 0 {
+      try visitor.visitSingularUInt32Field(value: self.taskCount, fieldNumber: 5)
+    }
+    if self.startedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.startedMs, fieldNumber: 6)
+    }
+    if self.finishedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.finishedMs, fieldNumber: 7)
+    }
+    if self.landedCount != 0 {
+      try visitor.visitSingularUInt32Field(value: self.landedCount, fieldNumber: 8)
+    }
+    if self.parkedCount != 0 {
+      try visitor.visitSingularUInt32Field(value: self.parkedCount, fieldNumber: 9)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_BatchHistoryLine, rhs: Mason_V1_BatchHistoryLine) -> Bool {
+    if lhs.id != rhs.id {return false}
+    if lhs.project != rhs.project {return false}
+    if lhs.phase != rhs.phase {return false}
+    if lhs.finished != rhs.finished {return false}
+    if lhs.taskCount != rhs.taskCount {return false}
+    if lhs.startedMs != rhs.startedMs {return false}
+    if lhs.finishedMs != rhs.finishedMs {return false}
+    if lhs.landedCount != rhs.landedCount {return false}
+    if lhs.parkedCount != rhs.parkedCount {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_BatchHistory: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".BatchHistory"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}batches\0\u{3}next_before\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 2: try { try decoder.decodeRepeatedMessageField(value: &self.batches) }()
+      case 3: try { try decoder.decodeSingularUInt64Field(value: &self.nextBefore) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 1)
+    }
+    if !self.batches.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.batches, fieldNumber: 2)
+    }
+    if self.nextBefore != 0 {
+      try visitor.visitSingularUInt64Field(value: self.nextBefore, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_BatchHistory, rhs: Mason_V1_BatchHistory) -> Bool {
+    if lhs.project != rhs.project {return false}
+    if lhs.batches != rhs.batches {return false}
+    if lhs.nextBefore != rhs.nextBefore {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_PhaseTiming: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".PhaseTiming"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}phase\0\u{3}entered_ms\0\u{3}duration_ms\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.phase) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.enteredMs) }()
+      case 3: try { try decoder.decodeSingularUInt64Field(value: &self.durationMs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.phase.isEmpty {
+      try visitor.visitSingularStringField(value: self.phase, fieldNumber: 1)
+    }
+    if self.enteredMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.enteredMs, fieldNumber: 2)
+    }
+    if self.durationMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.durationMs, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_PhaseTiming, rhs: Mason_V1_PhaseTiming) -> Bool {
+    if lhs.phase != rhs.phase {return false}
+    if lhs.enteredMs != rhs.enteredMs {return false}
+    if lhs.durationMs != rhs.durationMs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_SplitNode: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SplitNode"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}round\0\u{1}tasks\0\u{1}red\0\u{1}why\0\u{1}parent\0\u{3}at_ms\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.round) }()
+      case 2: try { try decoder.decodeRepeatedUInt64Field(value: &self.tasks) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.red) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.why) }()
+      case 5: try { try decoder.decodeSingularInt32Field(value: &self.parent) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self.atMs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.round != 0 {
+      try visitor.visitSingularUInt32Field(value: self.round, fieldNumber: 1)
+    }
+    if !self.tasks.isEmpty {
+      try visitor.visitPackedUInt64Field(value: self.tasks, fieldNumber: 2)
+    }
+    if self.red != false {
+      try visitor.visitSingularBoolField(value: self.red, fieldNumber: 3)
+    }
+    if !self.why.isEmpty {
+      try visitor.visitSingularStringField(value: self.why, fieldNumber: 4)
+    }
+    if self.parent != 0 {
+      try visitor.visitSingularInt32Field(value: self.parent, fieldNumber: 5)
+    }
+    if self.atMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.atMs, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_SplitNode, rhs: Mason_V1_SplitNode) -> Bool {
+    if lhs.round != rhs.round {return false}
+    if lhs.tasks != rhs.tasks {return false}
+    if lhs.red != rhs.red {return false}
+    if lhs.why != rhs.why {return false}
+    if lhs.parent != rhs.parent {return false}
+    if lhs.atMs != rhs.atMs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_BatchDetail: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".BatchDetail"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}batch\0\u{3}started_ms\0\u{3}finished_ms\0\u{3}base_tip\0\u{1}head\0\u{1}note\0\u{1}phases\0\u{1}splits\0\u{3}waiting_on\0\u{3}waiting_ms\0\u{1}members\0\u{1}found\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._batch) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.startedMs) }()
+      case 3: try { try decoder.decodeSingularUInt64Field(value: &self.finishedMs) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.baseTip) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.head) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.note) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.phases) }()
+      case 8: try { try decoder.decodeRepeatedMessageField(value: &self.splits) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.waitingOn) }()
+      case 10: try { try decoder.decodeSingularUInt64Field(value: &self.waitingMs) }()
+      case 11: try { try decoder.decodeRepeatedMessageField(value: &self.members) }()
+      case 12: try { try decoder.decodeSingularBoolField(value: &self.found) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._batch {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if self.startedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.startedMs, fieldNumber: 2)
+    }
+    if self.finishedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.finishedMs, fieldNumber: 3)
+    }
+    if !self.baseTip.isEmpty {
+      try visitor.visitSingularStringField(value: self.baseTip, fieldNumber: 4)
+    }
+    if !self.head.isEmpty {
+      try visitor.visitSingularStringField(value: self.head, fieldNumber: 5)
+    }
+    if !self.note.isEmpty {
+      try visitor.visitSingularStringField(value: self.note, fieldNumber: 6)
+    }
+    if !self.phases.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.phases, fieldNumber: 7)
+    }
+    if !self.splits.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.splits, fieldNumber: 8)
+    }
+    if !self.waitingOn.isEmpty {
+      try visitor.visitSingularStringField(value: self.waitingOn, fieldNumber: 9)
+    }
+    if self.waitingMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.waitingMs, fieldNumber: 10)
+    }
+    if !self.members.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.members, fieldNumber: 11)
+    }
+    if self.found != false {
+      try visitor.visitSingularBoolField(value: self.found, fieldNumber: 12)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_BatchDetail, rhs: Mason_V1_BatchDetail) -> Bool {
+    if lhs._batch != rhs._batch {return false}
+    if lhs.startedMs != rhs.startedMs {return false}
+    if lhs.finishedMs != rhs.finishedMs {return false}
+    if lhs.baseTip != rhs.baseTip {return false}
+    if lhs.head != rhs.head {return false}
+    if lhs.note != rhs.note {return false}
+    if lhs.phases != rhs.phases {return false}
+    if lhs.splits != rhs.splits {return false}
+    if lhs.waitingOn != rhs.waitingOn {return false}
+    if lhs.waitingMs != rhs.waitingMs {return false}
+    if lhs.members != rhs.members {return false}
+    if lhs.found != rhs.found {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_BatchMemberDetail: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".BatchMemberDetail"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}title\0\u{1}standing\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.task) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.title) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.standing) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.task != 0 {
+      try visitor.visitSingularUInt64Field(value: self.task, fieldNumber: 1)
+    }
+    if !self.title.isEmpty {
+      try visitor.visitSingularStringField(value: self.title, fieldNumber: 2)
+    }
+    if !self.standing.isEmpty {
+      try visitor.visitSingularStringField(value: self.standing, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_BatchMemberDetail, rhs: Mason_V1_BatchMemberDetail) -> Bool {
+    if lhs.task != rhs.task {return false}
+    if lhs.title != rhs.title {return false}
+    if lhs.standing != rhs.standing {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

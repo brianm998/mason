@@ -198,6 +198,15 @@ pub fn narrow_gate(
         }
         if !unticketed.is_empty() {
             let why = format!("no open ticket for {}", unticketed.join(", "));
+            if now.saturating_sub(last.finished_ms) > max_age_ms
+                && commits_since(&last.commit) != Some(0)
+            {
+                return Gate::WholeUntilNewer(format!(
+                    "{}; it is also older than {} h and commits have landed since, so a newer full test is requested",
+                    whole(&why),
+                    max_age_ms / 3_600_000
+                ));
+            }
             return Gate::Whole(whole(&why));
         }
     }
@@ -676,6 +685,18 @@ mod tests {
             "{why}"
         );
         assert!(!why.contains("rest, 1"), "{why}");
+    }
+
+    #[test]
+    fn an_old_red_with_an_unticketed_job_and_commits_since_asks_for_a_newer_test() {
+        let now = DEFAULT_MAX_AGE_MS + 5000;
+        let red = [two_reds(None)];
+        assert!(matches!(
+            gate(&red, now, Some(1)),
+            Gate::WholeUntilNewer(w) if w.contains("no open ticket") && w.contains("older than 36 h")
+        ));
+        assert!(matches!(gate(&red, now, Some(0)), Gate::Whole(_)));
+        assert!(matches!(gate(&red, 2000, Some(1)), Gate::Whole(_)));
     }
 
     #[test]

@@ -5,6 +5,9 @@ import MasonProtocol
 import MasonTokens
 import MonitorCore
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#endif
 
 /// The main view: exactly one of Home, a task's detail, or another page.
 struct MainPane: View {
@@ -17,6 +20,7 @@ struct MainPane: View {
             case .home: HomePage(model: model)
             case .task(let id): TaskDetailPage(model: model, id: id)
             case .landing: LandingPage(model: model)
+            case .landingBatch, .landingHistory, .landingDebts: LandingStubPage(model: model, page: model.page)
             case .usage: UsagePage(model: model)
             case .pipeline: EditorPage(model: model)
             case .health: HealthPage(model: model)
@@ -711,68 +715,204 @@ struct LandingPage: View {
     let model: MonitorModel
 
     var body: some View {
-        RestoringScroll(model: model) {
-            VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                Text("Landing").font(theme.title())
-                if let l = model.landing {
-                    if !l.note.isEmpty {
-                        Text(l.note).font(theme.body()).foregroundStyle(l.frozen ? theme.attention : theme.muted)
-                    }
-                    ForEach(l.modes, id: \.self) { m in
-                        Text(m).font(theme.body()).foregroundStyle(theme.muted)
-                    }
-                    // One line per project: tracker off, polling with counts, or stopped with why.
-                    ForEach(l.trackers, id: \.self) { t in
-                        Text(t).font(theme.body()).foregroundStyle(t.contains("stopped") || t.contains(" off;") ? theme.attention : theme.muted)
-                    }
-                    ForEach(l.freezes, id: \.project) { f in
-                        LinkedText(model: model, text: "Frozen: \(f.project): \(f.reason)\(f.fixTask > 0 ? " (fix: task #\(f.fixTask))" : "")",
-                                   color: theme.attention)
-                    }
-                    section("Queue", theme: theme) {
-                        if l.queue.isEmpty {
-                            MascotPicture(id: "nothing_landing", points: MasonTokens.sizeMascotEmpty)
-                            Text("Nothing is landing.").font(theme.body()).foregroundStyle(theme.muted)
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text("Landing").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
+            if let l = model.landing {
+                if !l.note.isEmpty {
+                    Text(l.note).font(theme.body()).foregroundStyle(l.frozen ? theme.attention : theme.muted)
+                        .padding(.horizontal, theme.spacingLarge)
+                }
+                let lay = LandingCards.layout(l.cards)
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: theme.spacingLarge) {
+                        ForEach(lay.cards, id: \.project) { c in
+                            LandingCardFrame(model: model, key: c.project) { ProjectLandingCard(model: model, card: c) }
                         }
-                        ForEach(l.queue, id: \.id) { r in
-                            TaskLink(title: "\(r.key) \(r.title)") { model.go(.task(r.id)) }
-                        }
-                    }
-                    if !l.items.isEmpty {
-                        section("Landing tasks", theme: theme) { LandingItems(model: model, items: l.items, batches: l.batches) }
-                    }
-                    section("Batches", theme: theme) {
-                        if l.batches.isEmpty { Text("No batch has formed yet.").font(theme.body()).foregroundStyle(theme.muted) }
-                        ForEach(l.batches, id: \.id) { b in
-                            HStack(spacing: theme.spacing) {
-                                LinkedText(model: model, text: batchText(b))
-                                LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
-                            }
-                            if b.hasCi {
-                                HStack(spacing: theme.spacing) {
-                                    Text(batchCiText(b.ci)).font(theme.body())
-                                        .foregroundStyle(batchCiFailed(b.ci) ? theme.attention : theme.muted)
-                                    if let url = batchCiURL(b.ci) { WebLink(title: "CI run", url: url) }
-                                }
+                        if !lay.waiting.isEmpty || lay.cards.isEmpty {
+                            LandingCardFrame(model: model, key: LandingCards.waitingKey) {
+                                WaitingCard(model: model, projects: lay.waiting)
                             }
                         }
-                        if l.queueIdleMs > 0 {
-                            Text("Queue idle: \(l.queueIdleMs / 1000) s with tasks waiting and nothing landing.")
-                                .font(theme.body()).foregroundStyle(theme.muted)
-                        }
                     }
-                    section("Debts", theme: theme) {
-                        if l.debts.isEmpty { Text("Nothing is owed.").font(theme.body()).foregroundStyle(theme.muted) }
-                        ForEach(l.debts, id: \.id) { x in
-                            HStack(spacing: 0) {
-                                Text("#\(x.id) ").font(theme.body())
-                                LinkedText(model: model, text: "task #\(x.task) \(x.scope): \(x.reason.isEmpty ? "no reason given" : x.reason)")
-                            }
+                    .padding(theme.spacingLarge)
+                }
+            }
+        }
+    }
+}
+
+/// A card's column: its kept width, with a drag strip on the left and on the right edge.
+struct LandingCardFrame<Content: View>: View {
+    let model: MonitorModel
+    let key: String
+    @ViewBuilder let content: () -> Content
+    @Environment(\.theme) private var theme
+    @State private var width: Double? = nil
+    @State private var start: Double? = nil
+
+    var body: some View {
+        let w = width ?? model.landingCardWidth(key)
+        ScrollView {
+            content().padding(theme.spacing).frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .frame(width: CGFloat(w))
+        .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
+        .overlay(alignment: .leading) { edge(sign: -1, id: "left") }
+        .overlay(alignment: .trailing) { edge(sign: 1, id: "right") }
+        .accessibilityIdentifier("landing-card:\(key)")
+    }
+
+    private func edge(sign: Double, id: String) -> some View {
+        Color.clear.frame(width: 8).contentShape(Rectangle())
+            #if canImport(AppKit)
+            .onHover { over in if over { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+            #endif
+            .gesture(DragGesture(minimumDistance: 1)
+                .onChanged { v in
+                    let s = start ?? (width ?? model.landingCardWidth(key))
+                    start = s
+                    width = LandingCards.clampWidth(s + sign * Double(v.translation.width))
+                }
+                .onEnded { _ in
+                    if let w = width { model.setLandingCardWidth(w, for: key) }
+                    start = nil
+                })
+            .accessibilityIdentifier("landing-card:\(key):\(id)-edge")
+    }
+}
+
+/// Every idle project, by name, and nothing else.
+struct WaitingCard: View {
+    let model: MonitorModel
+    let projects: [String]
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text("Waiting").font(theme.title())
+            if projects.isEmpty { Text("No project is idle.").font(theme.body()).foregroundStyle(theme.muted) }
+            ForEach(projects, id: \.self) { Text($0).font(theme.body()).foregroundStyle(theme.muted) }
+        }
+        .accessibilityIdentifier("landing-waiting")
+    }
+}
+
+/// One project: freeze, mode, current batches, planned groups, history, debts.
+struct ProjectLandingCard: View {
+    let model: MonitorModel
+    let card: Mason_V1_ProjectLanding
+    @Environment(\.theme) private var theme
+
+    private func title(_ task: UInt64) -> String {
+        card.items.first { $0.task == task }.map { "\($0.key) \($0.title)" } ?? "#\(task)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text(card.project).font(theme.title())
+            ForEach(card.freezes, id: \.project) { f in
+                LinkedText(model: model, text: "Frozen: \(f.reason)\(f.fixTask > 0 ? " (fix: task #\(f.fixTask))" : "")",
+                           color: theme.attention)
+            }
+            if !card.mode.isEmpty && card.mode != "default" {
+                Text(card.mode).font(theme.small()).foregroundStyle(theme.muted)
+            }
+            ForEach(card.batches.filter { $0.running }, id: \.id) { b in batch(b) }
+            planned
+            Button("History") { model.go(.landingHistory(card.project)) }
+                .accessibilityIdentifier("landing-history:\(card.project)")
+            if !card.debts.isEmpty {
+                Divider()
+                Text("\(card.debts.count) unresolved debt\(card.debts.count == 1 ? "" : "s")")
+                    .font(theme.body()).foregroundStyle(theme.attention)
+                Button("Debts") { model.go(.landingDebts(card.project)) }
+                    .accessibilityIdentifier("landing-debts:\(card.project)")
+            }
+        }
+    }
+
+    @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            let color = batchSeverityColor(b.severity, theme)
+            Text("Batch #\(b.id)").font(theme.body(.semibold)).foregroundStyle(color)
+            Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
+            Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
+            if !b.severityReason.isEmpty && b.severity != "ok" {
+                Text(b.severityReason).font(theme.small()).foregroundStyle(color)
+            }
+            if b.lastProgressMs > 0 {
+                Text("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))").font(theme.small()).foregroundStyle(theme.muted)
+            }
+            ForEach(b.suites, id: \.name) { s in
+                Text(LandingCardText.suite(s)).font(theme.small()).foregroundStyle(theme.muted)
+            }
+            if b.hasCi {
+                HStack(spacing: theme.spacing) {
+                    Text(batchCiText(b.ci)).font(theme.small()).foregroundStyle(batchCiFailed(b.ci) ? theme.attention : theme.muted)
+                    if let url = batchCiURL(b.ci) { WebLink(title: "CI run", url: url) }
+                }
+            }
+            LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
+            let split = LandingCards.splitBranches(b)
+            if split.isEmpty {
+                ForEach(b.members, id: \.task) { m in
+                    TaskLink(title: "\(title(m.task)): \(m.standing)", font: theme.body()) { model.go(.task(m.task)) }
+                }
+            } else {
+                ForEach(split, id: \.label) { br in
+                    Text(br.label).font(theme.small(.semibold))
+                        .foregroundStyle(br.kind == "parked" ? theme.attention : theme.muted)
+                    ForEach(br.tasks, id: \.self) { t in
+                        TaskLink(title: "\(title(t))\(b.members.first { $0.task == t }.map { ": \($0.standing)" } ?? "")",
+                                 font: theme.body()) { model.go(.task(t)) }
+                            .padding(.leading, theme.spacingLarge)
+                    }
+                }
+            }
+            Button("Open batch") { model.go(.landingBatch(b.id)) }
+                .accessibilityIdentifier("landing-batch:\(b.id)")
+        }
+    }
+
+    @ViewBuilder private var planned: some View {
+        ForEach(LandingCards.plannedGroups(card), id: \.ordinal) { g in
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                Text("\(g.heading) · \(g.size) · \(g.why)").font(theme.body(.semibold))
+                if !g.starts.isEmpty { Text("Starts: \(g.starts)").font(theme.small()).foregroundStyle(theme.muted) }
+                ForEach(g.tasks, id: \.self) { t in
+                    HStack(spacing: theme.spacing) {
+                        TaskLink(title: title(t), font: theme.body()) { model.go(.task(t)) }
+                        if let i = card.items.first(where: { $0.task == t }) {
+                            LandNowButton(model: model, target: .task(t), shown: model.canLandNow(i))
                         }
                     }
                 }
-            }.padding(theme.spacingLarge)
+            }
         }
+        let rest = LandingCards.unplanned(card)
+        if !rest.isEmpty {
+            Text("Queued").font(theme.body(.semibold))
+            ForEach(rest, id: \.task) { i in
+                TaskLink(title: landingItemText(i), font: theme.body()) { model.go(.task(i.task)) }
+            }
+        }
+    }
+}
+
+/// The detail pages of the Landing cards are another ticket; their routes say so until then.
+struct LandingStubPage: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let page: Page
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Button("Back to Landing") { model.go(.landing) }
+            Text("Not built yet.").font(theme.body()).foregroundStyle(theme.muted)
+        }
+        .padding(theme.spacingLarge)
+        .accessibilityIdentifier("landing-stub")
     }
 }
 

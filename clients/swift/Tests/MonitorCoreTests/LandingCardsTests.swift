@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import MasonProtocol
+import XCTest
+
+@testable import MonitorCore
+
+/// The Landing cards' ordering, Waiting set, widths and planned groups: pure, nothing rendered.
+final class LandingCardsTests: XCTestCase {
+    private func item(_ t: UInt64, batch: UInt64 = 0, position: UInt32 = 0) -> Mason_V1_TaskLanding {
+        var i = Mason_V1_TaskLanding()
+        i.task = t; i.key = "#\(t)"; i.title = "t\(t)"
+        if batch > 0 { i.status = "in_batch"; i.batch = batch } else { i.status = "queued"; i.position = position }
+        return i
+    }
+
+    private func card(_ name: String, landing: Int = 0, queued: Int = 0, debts: Int = 0) -> Mason_V1_ProjectLanding {
+        var c = Mason_V1_ProjectLanding()
+        c.project = name
+        for n in 0..<landing { c.items.append(item(UInt64(100 + n), batch: 1)) }
+        for n in 0..<queued { c.items.append(item(UInt64(200 + n), position: UInt32(n + 1))) }
+        for n in 0..<debts { var d = Mason_V1_DebtLine(); d.id = UInt64(n + 1); c.debts.append(d) }
+        return c
+    }
+
+    /// The fixture of the exit test: a split batch, only queued tasks, an idle project.
+    static func fixture() -> [Mason_V1_ProjectLanding] {
+        var split = Mason_V1_ProjectLanding()
+        split.project = "star"
+        var b = Mason_V1_BatchLine()
+        b.id = 7; b.project = "star"; b.running = true; b.tasks = [1, 2, 3, 4]; b.splitRound = 1
+        b.landed = [1]; b.parked = [2]
+        split.batches = [b]
+        for t in [1, 2, 3, 4] as [UInt64] {
+            var i = Mason_V1_TaskLanding(); i.task = t; i.status = "in_batch"; i.batch = 7; split.items.append(i)
+        }
+        var queued = Mason_V1_ProjectLanding(); queued.project = "mason"
+        for t in [10, 11] as [UInt64] { var i = Mason_V1_TaskLanding(); i.task = t; i.status = "queued"; queued.items.append(i) }
+        var idle = Mason_V1_ProjectLanding(); idle.project = "disk_free"
+        return [idle, queued, split]
+    }
+
+    func testOrderIsMostContentFirstAndTiesByName() {
+        let l = LandingCards.layout([card("b", queued: 2), card("a", landing: 1, queued: 1), card("c", debts: 3), card("d", queued: 1)])
+        XCTAssertEqual(l.cards.map(\.project), ["a", "c", "b", "d"].sorted { x, y in
+            let w = ["a": 2, "b": 2, "c": 3, "d": 1]
+            return w[x]! != w[y]! ? w[x]! > w[y]! : x < y
+        })
+        XCTAssertEqual(l.cards.map(\.project), ["c", "a", "b", "d"])
+    }
+
+    func testWeightCountsLandingQueuedAndDebts() {
+        XCTAssertEqual(LandingCards.weight(card("x", landing: 2, queued: 3, debts: 4)), 9)
+    }
+
+    func testIdleProjectsGoToWaitingByNameAndGetNoCard() {
+        let l = LandingCards.layout([card("zed"), card("busy", queued: 1), card("amy")])
+        XCTAssertEqual(l.cards.map(\.project), ["busy"])
+        XCTAssertEqual(l.waiting, ["amy", "zed"])
+    }
+
+    func testFixtureOrderAndWaiting() {
+        let l = LandingCards.layout(Self.fixture())
+        XCTAssertEqual(l.cards.map(\.project), ["star", "mason"])
+        XCTAssertEqual(l.waiting, ["disk_free"])
+        let b = Self.fixture()[2].batches[0]
+        XCTAssertEqual(LandingCards.splitBranches(b).map(\.kind), ["landed", "parked", "verifying"])
+        XCTAssertEqual(LandingCards.splitBranches(b).last?.tasks, [3, 4])
+    }
+
+    func testUnsplitBatchHasNoBranches() {
+        var b = Mason_V1_BatchLine(); b.tasks = [1, 2]
+        XCTAssertTrue(LandingCards.splitBranches(b).isEmpty)
+    }
+
+    func testWidthClampsAndPersists() {
+        XCTAssertEqual(LandingCards.clampWidth(10), LandingCards.minWidth)
+        XCTAssertEqual(LandingCards.clampWidth(99_999), LandingCards.maxWidth)
+        XCTAssertEqual(LandingCards.clampWidth(.nan), LandingCards.initialWidth)
+        XCTAssertGreaterThan(LandingCards.initialWidth, 300)
+        let p = MemoryPreferences()
+        XCTAssertEqual(LandingCards.width("a", p), LandingCards.initialWidth)
+        LandingCards.setWidth(500, for: "a", p)
+        XCTAssertEqual(LandingCards.width("a", p), 500)
+        XCTAssertEqual(LandingCards.width("b", p), LandingCards.initialWidth, "kept per project")
+        p.setDouble(1, for: "landingCard.width:a")
+        XCTAssertEqual(LandingCards.width("a", p), LandingCards.minWidth, "a stored value is clamped on read")
+    }
+
+    func testPlannedGroupsHeadedAndOrdered() {
+        var c = card("p", queued: 3)
+        func g(_ o: UInt32, _ tasks: [UInt64], _ text: String, starts: String = "") -> Mason_V1_PlannedGroup {
+            var x = Mason_V1_PlannedGroup(); x.ordinal = o; x.tasks = tasks; x.endsText = text; x.starts = starts; return x
+        }
+        c.planned = [g(2, [202], "end of the queue"), g(1, [200, 201], "full at 2 tasks", starts: "now")]
+        let r = LandingCards.plannedGroups(c)
+        XCTAssertEqual(r.map(\.heading), ["Next batch", "Then"])
+        XCTAssertEqual(r.map(\.size), ["2 tasks", "1 task"])
+        XCTAssertEqual(r[0].why, "full at 2 tasks")
+        XCTAssertEqual(r[0].starts, "now")
+        XCTAssertEqual(r[1].starts, "")
+        XCTAssertTrue(LandingCards.unplanned(c).isEmpty)
+        c.planned = [g(1, [200], "x")]
+        XCTAssertEqual(LandingCards.unplanned(c).map(\.task), [201, 202])
+    }
+
+    func testStubRoutesRoundTripThroughUrls() {
+        for p in [Page.landingBatch(5), .landingHistory("star"), .landingDebts("disk_free")] {
+            XCTAssertEqual(Page.from(url: p.url), p)
+        }
+    }
+}

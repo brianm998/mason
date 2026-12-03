@@ -642,8 +642,8 @@ fn run_hosted_resuming(
 ) -> Result<Ran, String> {
     use crate::hostloss as hl;
     let covered = cover.covered;
-    // Where the run goes (#697, #698). Only a task's test step asks (`place`); a landing
-    // batch, a base run and a debt stay here until #702. A remote run is returned as the same
+    // Where the run goes (#697, #698). A task's test step asks (`place`), and so does its
+    // base probe (#1608); a landing batch and a debt follow the global switch (#702). A remote run is returned as the same
     // `Ran`, so it is judged by the code below this call, not by it. A suite whose build runs
     // as its own step here has none when it goes remote: the build comes first in the command.
     // Held until this function returns, so for the whole local run.
@@ -7490,6 +7490,35 @@ pub fn spawn_debts(d: &Arc<Daemon>) {
 
 /// Pay a debt by running the skipped suite on the base branch's tip. Green
 /// pays it; red leaves it open and says why.
+/// The debts a run is paying now, for the landing view's debt state (#1568).
+static PAYING: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a run is paying this debt now.
+pub fn debt_running(id: u64) -> bool {
+    PAYING.lock().is_ok_and(|g| g.contains(&id))
+}
+
+/// Marks a debt as being paid until dropped.
+struct Paying(u64);
+
+impl Paying {
+    fn mark(id: u64) -> Paying {
+        if let Ok(mut g) = PAYING.lock() {
+            g.insert(id);
+        }
+        Paying(id)
+    }
+}
+
+impl Drop for Paying {
+    fn drop(&mut self) {
+        if let Ok(mut g) = PAYING.lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
 pub fn pay(d: &Arc<Daemon>, debt: u64) -> Result<String, String> {
     pay_with(d, debt, None)
 }
@@ -7505,9 +7534,13 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         .into_iter()
         .find(|x| x.id == debt)
         .ok_or("no such debt")?;
+    if row.status == "waived" {
+        return Ok("already waived".into());
+    }
     if row.status != "open" {
         return Ok("already paid".into());
     }
+    let _paying = Paying::mark(row.id);
     let pid = d
         .project_id_by_name(&row.project)
         .ok_or("its project is gone")?;

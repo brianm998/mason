@@ -47,6 +47,18 @@ pub fn attach(contract: &mason_adapter_api::contract::ContractHandle, d: &Arc<Da
     contract.set_on_state(Arc::new(move |tool, args| answer(&d, tool, args)));
 }
 
+/// The contract for a read-only session kind: it offers the state tools, so every kind whose
+/// tool list holds them goes through here and gets the hook (task 1598).
+pub fn read_only_contract(
+    kind: mason_adapter_api::contract::StepKind,
+    d: &Arc<Daemon>,
+) -> mason_adapter_api::contract::ContractHandle {
+    use mason_adapter_api::contract::{ContractHandle, NoChecks};
+    let contract = ContractHandle::new(kind, Box::new(NoChecks));
+    attach(&contract, d);
+    contract
+}
+
 pub fn task_state(d: &Daemon, id: u64) -> Result<String, String> {
     let now = now_ms();
     let w = d.world().map_err(|e| e.to_string())?;

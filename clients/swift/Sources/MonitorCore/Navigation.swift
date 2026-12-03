@@ -11,6 +11,10 @@ public enum Page: Hashable, Sendable {
     case pipeline
     case health
     case settings
+    /// Stub routes of the Landing cards (#1569) until the detail pages land.
+    case landingBatch(UInt64)
+    case landingHistory(String)
+    case landingDebts(String)
     /// A detail page for one section of home: see `Page.sectionNames`.
     case section(String)
 
@@ -36,7 +40,17 @@ public enum Page: Hashable, Sendable {
         case .health: return URL(string: "mason://health")!
         case .settings: return URL(string: "mason://settings")!
         case .section(let name): return URL(string: "mason://section/\(name)")!
+        case .landingBatch(let id): return URL(string: "mason://landing/batch/\(id)")!
+        case .landingHistory(let p): return Self.landingURL("history", p)
+        case .landingDebts(let p): return Self.landingURL("debts", p)
         }
+    }
+
+    private static func landingURL(_ what: String, _ project: String) -> URL {
+        var c = URLComponents()
+        c.scheme = "mason"; c.host = "landing"
+        c.path = "/\(what)/\(project)"
+        return c.url ?? URL(string: "mason://landing")!
     }
 
     /// `mason://task/12`, `mason://landing`, ... `nil` for anything else.
@@ -47,6 +61,9 @@ public enum Page: Hashable, Sendable {
         case ("home", nil): return .home
         case ("task", let id?): return UInt64(id).map(Page.task)
         case ("landing", nil): return .landing
+        case ("landing", "batch"?) where rest.count == 2: return UInt64(rest[1]).map(Page.landingBatch)
+        case ("landing", "history"?) where rest.count == 2: return .landingHistory(rest[1])
+        case ("landing", "debts"?) where rest.count == 2: return .landingDebts(rest[1])
         case ("usage", nil): return .usage
         case ("pipeline", nil): return .pipeline
         case ("health", nil): return .health

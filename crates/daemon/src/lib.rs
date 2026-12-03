@@ -52,6 +52,8 @@ pub mod diagnose;
 pub mod disk;
 pub mod diskhistory;
 pub mod dnssd;
+pub mod downtime;
+pub mod earlyred;
 pub mod editor;
 pub mod edits;
 pub mod exhausted;

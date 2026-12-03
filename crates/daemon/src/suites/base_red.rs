@@ -83,8 +83,17 @@ fn profile(
         return None;
     }
     let mut who = who.clone();
+    // Placed as the task's own suite is (#1608): on GitHub or a node the build is the first part
+    // of the run's command, and no local compile or test slot is taken.
+    let off = crate::remote::executor_for(
+        &who.d,
+        &who.project,
+        crate::remote::Kind::Suite,
+        who.place(suite),
+    )
+    .is_off_machine();
     let result = (|| {
-        if let Some(b) = &suite.build {
+        if let Some(b) = suite.build.as_ref().filter(|_| !off) {
             let needs = needs_of(&crate::jobs::build_uses(), None);
             who.env = held_env(c, &needs);
             if !lease(c, needs) {
@@ -107,9 +116,11 @@ fn profile(
             }
         }
         let needs = run_needs(&c.def, &c.step, suite);
-        who.env = held_env(c, &needs);
-        if !lease(c, needs) {
-            return None;
+        if !off {
+            who.env = held_env(c, &needs);
+            if !lease(c, needs) {
+                return None;
+            }
         }
         let out = (|| {
             env_up(&who, &c.def, suite, &wt, dev.as_ref()).ok()?;
@@ -137,7 +148,7 @@ fn profile(
                 None,
                 who.thresholds(),
                 who.env.clone(),
-                None,
+                who.place(suite),
                 &who.cover,
             )
             .ok()?;
@@ -170,7 +181,9 @@ fn profile(
             })
         })();
         env_down(&who, &c.def, suite, &wt, dev.as_ref());
-        c.release_lease();
+        if !off {
+            c.release_lease();
+        }
         out
     })();
     {

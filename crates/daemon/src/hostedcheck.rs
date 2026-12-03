@@ -127,6 +127,8 @@ pub struct CheckProgress {
     /// "check cargo-workspace".
     pub name: String,
     pub suite: Option<mason_testing::Suite>,
+    /// Where a failure line goes while the run goes on (#1610), and the generation of the run.
+    pub watch: Option<(Arc<crate::earlyred::Watch>, u64)>,
 }
 
 impl CheckProgress {
@@ -141,6 +143,7 @@ impl CheckProgress {
         let (d, run, check, name) = (d.clone(), self.run, self.check, self.name.clone());
         let mut partial: Vec<u8> = vec![];
         let mut exe = String::new();
+        let watch = self.watch.clone();
         move |b: &[u8]| {
             if let Some((l, last)) = live.as_mut() {
                 l.feed(b);
@@ -158,6 +161,9 @@ impl CheckProgress {
             partial.extend_from_slice(b);
             while let Some(i) = partial.iter().position(|x| *x == b'\n') {
                 let line: Vec<u8> = partial.drain(..=i).collect();
+                if let Some((w, gen)) = &watch {
+                    w.note(*gen, &String::from_utf8_lossy(&line));
+                }
                 if let Some(e) = executable_of(&String::from_utf8_lossy(&line)) {
                     if e != exe {
                         exe = e.clone();

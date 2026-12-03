@@ -1139,6 +1139,11 @@ const SUITES_SCHEDULE: &str =
 
 /// A finished red full test of an older commit, with `red` as its red jobs ("" for none).
 fn old_red(d: &Arc<Daemon>, red: &str) {
+    old_red_aged(d, red, 0);
+}
+
+/// As [`old_red`], finished `age_ms` ago.
+fn old_red_aged(d: &Arc<Daemon>, red: &str, age_ms: u64) {
     let id = d
         .store
         .add_full_test(&mason_store::FullTestRow {
@@ -1157,7 +1162,9 @@ fn old_red(d: &Arc<Daemon>, red: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    d.store.finish_full_test(id, now, "red", "").unwrap();
+    d.store
+        .finish_full_test(id, now - age_ms, "red", "")
+        .unwrap();
 }
 
 fn asked_rows(d: &Arc<Daemon>) -> Vec<mason_store::FullTestRow> {
@@ -1212,6 +1219,25 @@ fn forming_a_batch_past_an_unrecorded_red_starts_a_full_test_and_says_so() {
         asked_rows(&w.d).iter().any(|r| r.finished_ms > 0)
     });
     assert_eq!(asked_rows(&w.d).len(), 1);
+}
+
+#[test]
+fn a_batch_past_an_old_unticketed_red_asks_for_a_full_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
+    old_red_aged(
+        &w.d,
+        r#"[{"workflow":"CI","job":"windows","group":"windows","signatures":[]}]"#,
+        40 * 3_600_000,
+    );
+    let t = w.task("one", &[("crates/a/src/lib.rs", "// changed\n")]);
+    wait_for("the task to land", 120, || w.landed(t));
+    wait_for("the batch note", 30, || {
+        batch_noted(&w, "requested a full test of the base tip")
+    });
+    wait_for("the requested full test", 120, || {
+        asked_rows(&w.d).iter().any(|r| r.finished_ms > 0)
+    });
 }
 
 #[test]

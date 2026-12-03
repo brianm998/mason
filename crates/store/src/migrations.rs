@@ -1077,6 +1077,23 @@ const STEPS: &[&str] = &[
          wanted   INTEGER,
          PRIMARY KEY (task, run, suite, phase, start_ms)
      );",
+    // (#1568) a debt's attempts and the last one's result (`red` or `green`; empty: none yet),
+    // and the owner's write-off: when, who and why (status `waived`). Additive.
+    "ALTER TABLE debts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE debts ADD COLUMN last_result TEXT NOT NULL DEFAULT '';
+     ALTER TABLE debts ADD COLUMN waived_at INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE debts ADD COLUMN waived_by TEXT NOT NULL DEFAULT '';
+     ALTER TABLE debts ADD COLUMN waive_reason TEXT NOT NULL DEFAULT '';
+     CREATE TABLE batch_splits (
+         batch INTEGER NOT NULL,
+         round INTEGER NOT NULL,
+         seq   INTEGER NOT NULL,
+         tasks TEXT NOT NULL,
+         red   INTEGER NOT NULL,
+         why   TEXT NOT NULL,
+         at    INTEGER NOT NULL
+     );
+     CREATE INDEX batch_splits_batch ON batch_splits(batch);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
