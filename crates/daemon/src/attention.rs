@@ -1177,6 +1177,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             .host_losses_since(now_ms().saturating_sub(HOST_LOSS_ALERT_MS))
             .unwrap_or_default(),
     ));
+    out.extend(crate::downtime::alerts(d));
     if let Some(text) = crate::update::Runtimes::new(&d.cfg.data_dir).alert() {
         out.push(("runtime".into(), "runtime".into(), text));
     }
