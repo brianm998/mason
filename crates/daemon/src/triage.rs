@@ -17,7 +17,6 @@
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::Card;
-use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::{SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::*;
@@ -269,7 +268,7 @@ fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Val
     };
     let wt = checkout.dir.as_deref().unwrap_or(&c.wt);
     let _ = &s.base;
-    let contract = ContractHandle::new(StepKind::Triage, Box::new(NoChecks));
+    let contract = crate::statetools::read_only_contract(StepKind::Triage, d);
     let key = format!("t{}r{}tri{}", c.task.0, c.run.0, n);
     contract
         .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
