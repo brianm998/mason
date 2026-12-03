@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import MasonProtocol
+import MasonTokens
+
+/// The pure layout rules of the Landing page's cards (#1569): which projects get a card, in
+/// what order, which are only listed in the Waiting card, how wide a card is, and how the
+/// queued tasks are grouped under the daemon's planned groups. No views.
+public enum LandingCards {
+    /// Tasks in a running batch.
+    public static func landingCount(_ c: Mason_V1_ProjectLanding) -> Int {
+        c.items.filter { $0.status == "in_batch" }.count
+    }
+
+    /// Tasks waiting in the queue.
+    public static func queuedCount(_ c: Mason_V1_ProjectLanding) -> Int {
+        c.items.filter { $0.status != "in_batch" }.count
+    }
+
+    /// The amount of content: landing tasks + queued tasks + unresolved debts.
+    public static func weight(_ c: Mason_V1_ProjectLanding) -> Int {
+        landingCount(c) + queuedCount(c) + c.debts.count
+    }
+
+    /// Nothing landing, nothing queued, no debt: the project is only listed in Waiting.
+    public static func isIdle(_ c: Mason_V1_ProjectLanding) -> Bool { weight(c) == 0 }
+
+    /// The cards to draw, most content first (ties by name, so the order is stable), and the
+    /// names of the idle projects (by name) for the Waiting card.
+    public static func layout(_ cards: [Mason_V1_ProjectLanding]) -> (cards: [Mason_V1_ProjectLanding], waiting: [String]) {
+        let busy = cards.filter { !isIdle($0) }.sorted {
+            let (a, b) = (weight($0), weight($1))
+            return a != b ? a > b : $0.project < $1.project
+        }
+        let waiting = cards.filter(isIdle).map(\.project).sorted()
+        return (busy, waiting)
+    }
+
+    // MARK: width
+
+    /// Initial width: slightly wider than the left panel.
+    public static let initialWidth = Double(MasonTokens.sizeSidebarWidth) * 1.15
+    public static let minWidth = Double(MasonTokens.sizeSidebarWidthMin)
+    public static let maxWidth = 900.0
+    /// The key the Waiting card's width is kept under (not a project name: it has a space).
+    public static let waitingKey = "waiting card"
+
+    public static func clampWidth(_ w: Double) -> Double {
+        guard w.isFinite else { return initialWidth }
+        return min(maxWidth, max(minWidth, w))
+    }
+
+    static func widthKey(_ project: String) -> String { "landingCard.width:\(project)" }
+
+    /// The width kept for a project across launches (clamped; the initial width when none).
+    public static func width(_ project: String, _ prefs: Preferences) -> Double {
+        clampWidth(prefs.double(widthKey(project)) ?? initialWidth)
+    }
+
+    /// Keeps a width, clamped, and returns what was kept.
+    @discardableResult
+    public static func setWidth(_ w: Double, for project: String, _ prefs: Preferences) -> Double {
+        let c = clampWidth(w)
+        prefs.setDouble(c, for: widthKey(project))
+        return c
+    }
+
+    // MARK: planned groups
+
+    /// One planned group with its tasks (rows from the project's items; a task the items do not
+    /// carry has no row and is shown by id).
+    public struct PlannedGroupRows: Equatable {
+        public let heading: String
+        public let ordinal: UInt32
+        public let tasks: [UInt64]
+        public let size: String
+        public let why: String
+        public let starts: String
+    }
+
+    /// "Next batch" for the first group, "Then" for the rest.
+    public static func heading(_ ordinal: UInt32) -> String { ordinal <= 1 ? "Next batch" : "Then" }
+
+    /// The planned groups first-to-land first, each with its heading, size ("3 tasks") and why
+    /// it ends there.
+    public static func plannedGroups(_ c: Mason_V1_ProjectLanding) -> [PlannedGroupRows] {
+        c.planned.sorted { $0.ordinal < $1.ordinal }.enumerated().map { (i, g) in
+            let n = g.tasks.count
+            return PlannedGroupRows(
+                heading: i == 0 ? "Next batch" : "Then", ordinal: g.ordinal, tasks: g.tasks,
+                size: "\(n) task\(n == 1 ? "" : "s")",
+                why: g.endsText.isEmpty ? g.ends : g.endsText,
+                starts: i == 0 ? g.starts : "")
+        }
+    }
+
+    /// Queued tasks the planned groups do not cover (an older daemon, or the plan lagging the
+    /// queue), in queue order.
+    public static func unplanned(_ c: Mason_V1_ProjectLanding) -> [Mason_V1_TaskLanding] {
+        let planned = Set(c.planned.flatMap(\.tasks))
+        return c.items.filter { $0.status != "in_batch" && !planned.contains($0.task) }.sorted { $0.position < $1.position }
+    }
+
+    // MARK: split batch
+
+    /// One branch of a split batch, drawn as an indented tree under the batch.
+    public struct SplitBranch: Equatable {
+        public let label: String
+        public let tasks: [UInt64]
+        /// "landed", "parked" or "verifying".
+        public let kind: String
+    }
+
+    /// The halves of a batch that has split: what landed, what was parked, and what is still
+    /// being verified (with the round). Empty for a batch that never split.
+    public static func splitBranches(_ b: Mason_V1_BatchLine) -> [SplitBranch] {
+        guard b.splitRound > 0 || !b.landed.isEmpty || !b.parked.isEmpty else { return [] }
+        let done = Set(b.landed).union(b.parked)
+        let rest = b.tasks.filter { !done.contains($0) }
+        var out: [SplitBranch] = []
+        if !b.landed.isEmpty { out.append(SplitBranch(label: "Landed", tasks: b.landed, kind: "landed")) }
+        if !b.parked.isEmpty { out.append(SplitBranch(label: "Parked", tasks: b.parked, kind: "parked")) }
+        if !rest.isEmpty {
+            out.append(SplitBranch(label: b.splitRound > 0 ? "Still verifying (round \(b.splitRound))" : "Still verifying",
+                                   tasks: rest, kind: "verifying"))
+        }
+        return out
+    }
+}
+
+extension MonitorModel {
+    /// A card's kept width (the Waiting card under `LandingCards.waitingKey`).
+    public func landingCardWidth(_ key: String) -> Double { LandingCards.width(key, prefs) }
+
+    @discardableResult
+    public func setLandingCardWidth(_ w: Double, for key: String) -> Double { LandingCards.setWidth(w, for: key, prefs) }
+}
+
+/// The words on a card's current batch.
+public enum LandingCardText {
+    /// "17 min", "45 s".
+    public static func duration(_ ms: UInt64) -> String {
+        ms >= 60_000 ? "\(ms / 60_000) min" : "\(ms / 1000) s"
+    }
+
+    /// "in this phase 17 min (usually ~6 min)".
+    public static func timing(_ b: Mason_V1_BatchLine) -> String {
+        var t = "In this phase \(duration(b.phaseMs))"
+        if b.typicalMs > 0 { t += " (usually ~\(max(1, b.typicalMs / 60_000)) min)" }
+        return t
+    }
+
+    /// "cargo-workspace on GitHub · step 4 of 7 (cargo test) · 1,212 of ~3,635 tests".
+    public static func suite(_ s: Mason_V1_BatchSuiteProgress) -> String {
+        var parts = ["\(s.name) on \(s.place)"]
+        if !s.activity.isEmpty { parts.append(s.activity) }
+        if s.done > 0 {
+            parts.append(s.total == 0 ? "\(s.done) tests" : "\(s.done) of \(s.totalExpected ? "~" : "")\(s.total) tests")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
