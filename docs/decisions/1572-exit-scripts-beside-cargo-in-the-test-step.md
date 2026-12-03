@@ -7,3 +7,14 @@ A test step that selects both `cargo-workspace` and an exit-scripts suite used t
 - Reds, notes, debts and the order of outcomes are unchanged: the beside result waits in `side` and the loop takes it at exit-scripts' turn.
 - Left to the serial path as before: exit-scripts that are carried, narrowed to groups, proven, built first, or have a rerun; a cargo suite that is proven or carried.
 - Difference from the serial run: a marked script the cargo run left out (its time budget) used to run whole in the exit run; it is now a failure, not a second run.
+
+## Amendment (2026-12-03): a script the cargo run did not answer
+
+A deferred script that the cargo run did not pass was counted as failed. When the cargo-only lines
+ran past their budget (#1470) the cargo run stayed green, nobody ran those scripts, and the task was
+sent back (#1568, 28 scripts). Now the exit suite is run again after the cargo suite, which runs
+them. A run with deferred scripts also records no proof for the tree until every one is answered:
+before, it did, so a later round on the same tree could reuse a green that never ran them.
+
+This changes how a gate reaches its verdict; the owner approved it. The cost is a second exit run in
+the rounds where it happens.

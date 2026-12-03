@@ -134,6 +134,18 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         v["blocked"] = json!(crate::jobs::blocked_connections(&d.task_dir(t.id)));
         v["send_backs"] = json!(crate::roundbudget::lines(&d.task_dir(t.id)));
         v["priority"] = json!(format!("{:?}", t.priority).to_lowercase());
+        // Where each test step's time went, per suite and phase (#1587).
+        v["step_phases"] = json!(d
+            .store
+            .step_phases(t.id.0)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| json!({
+                "run": p.run, "suite": p.suite, "phase": p.phase,
+                "start_ms": p.start_ms, "end_ms": p.end_ms,
+                "granted": p.granted, "wanted": p.wanted,
+            }))
+            .collect::<Vec<_>>());
         v["attempts"] = json!(t
             .attempts
             .iter()

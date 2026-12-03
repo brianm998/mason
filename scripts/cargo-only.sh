@@ -118,9 +118,10 @@ run_line() {
 
 # One cargo call for every line with the target selection `$2`, filters of all of them after `--`.
 # Records `$work/bad.ID` for a script with a bad line. A red grouped run, or a line whose filters
-# matched no passing test, is run again line by line so the failing script is named.
+# matched no passing test, is run again line by line so the failing script is named. After a green
+# call only the lines with an unmatched filter run again.
 run_group() {
-  local work=$1 key=$2 recs=$3 id raw filt f all=0 cmd filters= out rc ok=1
+  local work=$1 key=$2 recs=$3 id raw filt f all=0 cmd filters= out rc ok=1 again=
   while IFS="$(printf '\t')" read -r id raw filt; do
     [ -n "$filt" ] || all=1
     for f in $filt; do case " $filters " in *" $f "*) ;; *) filters="$filters $f" ;; esac; done
@@ -132,13 +133,17 @@ EOT
   out=$(mktemp)
   set -f; eval "$cmd" > "$out" 2>&1; rc=$?; set +f
   cat "$out"
-  if [ $rc -ne 0 ]; then ok=0; else
-    local names n
-    names=$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$out")
+  if [ $rc -ne 0 ]; then ok=0; again=$recs; else
+    local names n miss
+    names=$(sed -n 's/^test \(.*\) \.\.\. ok\( <[0-9.]*s>\)\{0,1\}$/\1/p' "$out")
     n=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$out" | awk '{t += $1} END {print t + 0}')
+    # A green call answers every line whose filters each matched; only the others run again.
     while IFS="$(printf '\t')" read -r id raw filt; do
-      if [ -z "$filt" ]; then [ "$n" -ne 0 ] || ok=0; continue; fi
-      for f in $filt; do printf '%s\n' "$names" | grep -qF -- "$f" || ok=0; done
+      miss=0
+      if [ -z "$filt" ]; then [ "$n" -ne 0 ] || miss=1; fi
+      for f in $filt; do case "$names" in *"$f"*) ;; *) miss=1 ;; esac; done
+      if [ $miss -eq 1 ]; then ok=0; again="$again$id$(printf '\t')$raw$(printf '\t')$filt
+"; fi
     done <<EOT
 $recs
 EOT
@@ -147,9 +152,10 @@ EOT
   [ $ok -eq 1 ] && return 0
   echo "cargo-only: grouped run was not green, running its lines one by one"
   while IFS="$(printf '\t')" read -r id raw filt; do
+    [ -n "$id" ] || continue
     run_line "$raw" "$work/bad.$id"
   done <<EOT
-$recs
+$again
 EOT
   return 0
 }

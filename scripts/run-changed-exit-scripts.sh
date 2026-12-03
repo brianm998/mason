@@ -42,7 +42,8 @@
 # MASON_CARGO_ONLY_DEFER=1 (a test step that started this run at the same time as the cargo suite,
 # #1582): the list of passed scripts does not exist yet, so each marked script prints
 # `PASS sNNN (deferred to cargo-workspace)` and does not run; the daemon rewrites that line when the
-# cargo run ends (PASS "(from cargo-workspace)", or FAIL when the cargo run did not pass it).
+# cargo run ends (PASS "(from cargo-workspace)"). When the cargo run did not pass one of them, the
+# daemon runs this suite again after it, with MASON_CARGO_ONLY_PASSED, so that script runs here.
 # Each script that runs prints `MASON-EXIT-TIME sNNN <seconds>` (#1277); the daemon feeds these to
 # scripts/record-exit-weights.sh, which keeps the weights file the shard plan reads.
 # Scripts that need a real service, person or device (`sNN-real.sh`, `sNN-manual.sh`) are skipped,

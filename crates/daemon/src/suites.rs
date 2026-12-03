@@ -354,6 +354,43 @@ fn record_time(who: &Who, suite: &str, phase: &str, ran: &Ran) {
     }
 }
 
+/// Runner counts of a sharded suite's run, `(granted, wanted)`: `None` for a suite of one shard.
+fn runner_counts(who: &Who, suite: &Suite) -> Option<(u32, u32)> {
+    counts_of(suite.shards, who.cover.runners)
+}
+
+/// [`runner_counts`] from the suite's shard count and what its lease was granted (`None`: all).
+fn counts_of(shards: u32, granted: Option<u32>) -> Option<(u32, u32)> {
+    (shards > 1).then(|| (crate::remote::shards_granted(shards, granted), shards))
+}
+
+/// Record one phase of a suite in this test step's run (#1587): what the owner reads in
+/// `task show` to see where a long step went. Recording only; a run with no task (a debt run, a
+/// landing batch) records nothing, and so does a phase that ended before it began.
+fn note_phase(
+    who: &Who,
+    suite: &str,
+    phase: &str,
+    start_ms: u64,
+    end_ms: u64,
+    runners: Option<(u32, u32)>,
+) {
+    let Some((task, run)) = who.task else { return };
+    if end_ms < start_ms || (phase == "wait" && end_ms == start_ms) {
+        return;
+    }
+    let _ = who.d.store.put_step_phase(&mason_store::StepPhase {
+        task: task.0,
+        run: run.0,
+        suite: suite.to_string(),
+        phase: phase.to_string(),
+        start_ms,
+        end_ms,
+        granted: runners.map(|r| r.0),
+        wanted: runners.map(|r| r.1),
+    });
+}
+
 /// Record each test's own time from a finished run, whole or narrowed (s634). Tests whose
 /// output carried no time are left out.
 fn record_test_times(who: &Who, suite: &str, results: &Results) {
@@ -1245,6 +1282,31 @@ pub fn dev_shard_for_long(
     }
 }
 
+/// [`dev_shard_for_long`] for a pick `n` of `suite`, with the expected time from `medians` (the
+/// suite's recorded target times), and a note when a filtered pick was split for being long
+/// (#1580).
+pub fn dev_shard_noted(
+    suite: &Suite,
+    n: &crate::scope::Narrow,
+    medians: Option<&std::collections::BTreeMap<String, u64>>,
+) -> (Option<String>, Option<String>) {
+    let est = match (n, medians) {
+        (crate::scope::Narrow::Targets(g), Some(m)) => crate::targettimes::upper_estimate_ms(g, m),
+        _ => None,
+    };
+    let cmd = dev_shard_for_long(suite, n, est);
+    let note = match (&cmd, dev_shard_for(suite, n), est) {
+        (Some(_), None, Some(e)) => Some(format!(
+            "{}: the filtered pick is split across runners: estimated {} min, over {}",
+            suite.name,
+            e / 60_000,
+            crate::targettimes::LONG_RUN_MS / 60_000
+        )),
+        _ => None,
+    };
+    (cmd, note)
+}
+
 /// A finished remote run as the `Ran` a step host would have given.
 fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) -> Ran {
     // The shards' outputs are one output, judged by the suite's own parser; a shard that ran none
@@ -2079,9 +2141,9 @@ pub(crate) const CARGO_ONLY_DEFER_ENV: &str = "MASON_CARGO_ONLY_DEFER";
 pub(crate) const DEFERRED_SUFFIX: &str = "(deferred to cargo-workspace)";
 
 /// Settle the deferred lines of an exit-scripts run that went beside the cargo suite (#1582): each
-/// becomes `PASS sNNN (from cargo-workspace)` when the cargo run passed that script, and a failure
-/// otherwise. `passed` is [`cargo_only_passed`] over the cargo run's results. Returns the scripts
-/// the cargo run did not pass.
+/// the cargo run passed becomes `PASS sNNN (from cargo-workspace)`. `passed` is
+/// [`cargo_only_passed`] over the cargo run's results. Returns the scripts the cargo run did not
+/// pass (its extras ran out of their budget, or the suite was not run there): nothing has run them.
 pub(crate) fn settle_deferred(results: &mut Results, passed: &[String]) -> Vec<String> {
     let mut unpassed = vec![];
     for case in &mut results.cases {
@@ -2093,48 +2155,34 @@ pub(crate) fn settle_deferred(results: &mut Results, passed: &[String]) -> Vec<S
         if passed.contains(&id) {
             case.name = format!("{head} {FROM_CARGO_SUFFIX}");
         } else {
-            case.name = format!("{head} (not passed by the {CARGO_SUITE} run)");
-            case.status = mason_testing::Status::Fail(format!(
-                "its cargo tests did not pass in the {CARGO_SUITE} run, and it did not run here"
-            ));
             unpassed.push(id);
         }
     }
     unpassed
 }
 
+/// Is a script of this run still waiting for the cargo run's answer? Such a run proves nothing yet.
+fn has_deferred(results: &Results) -> bool {
+    results
+        .cases
+        .iter()
+        .any(|c| c.name.ends_with(DEFERRED_SUFFIX))
+}
+
 /// An exit-scripts run that went beside the cargo suite, settled against the cargo run's passes.
-/// A green run with a deferred script the cargo run did not pass is red (the cargo suite is red
-/// then too, or the script was left out of its run); a run that failed on its own stays as it was.
-fn settle_beside(ran: SuiteRun, passed: &[String]) -> SuiteRun {
-    match ran {
-        SuiteRun::Done {
-            outcome,
-            results: Some(mut r),
-            notes,
-        } => {
-            let unpassed = settle_deferred(&mut r, passed);
-            if unpassed.is_empty() {
-                return SuiteRun::Done {
-                    outcome,
-                    results: Some(r),
-                    notes,
-                };
-            }
-            SuiteRun::Product {
-                feedback: format!(
-                    "exit scripts left to the {CARGO_SUITE} run were not passed by it: {}\n",
-                    unpassed.join(", ")
-                ),
-                failing: unpassed
-                    .iter()
-                    .map(|id| format!("{id} (not passed by the {CARGO_SUITE} run)"))
-                    .collect(),
-                red: None,
-            }
+/// `Err` names the deferred scripts the cargo run did not answer: the suite has to be run again,
+/// after it, so that they run. A run that failed on its own stays as it was.
+fn settle_beside(mut ran: SuiteRun, passed: &[String]) -> Result<SuiteRun, Vec<String>> {
+    if let SuiteRun::Done {
+        results: Some(r), ..
+    } = &mut ran
+    {
+        let unpassed = settle_deferred(r, passed);
+        if !unpassed.is_empty() {
+            return Err(unpassed);
         }
-        other => other,
     }
+    Ok(ran)
 }
 
 /// Run `main` on this thread and `other` on a second one, both started before either is waited
@@ -2863,6 +2911,66 @@ fn failing_at_base(
     AtBase::Unknown
 }
 
+/// The record of a green run of `suite` on `tree`. A narrowed run proves only the tests it ran: no
+/// evidence for the tree, and no record that the suite is green at its base (s386).
+fn record_proof(who: &Who, def_hash: &str, suite: &Suite, tree: &Tree, results: &Results) {
+    if suite.narrowed {
+        return;
+    }
+    let d = &who.d;
+    let _ = d.store.put_suite_green(
+        &who.project,
+        &suite.name,
+        &tree.base,
+        results.executed(),
+        now_ms(),
+    );
+    // Only a run at the base itself sizes the suite for display (#959).
+    if who.task.is_none() {
+        let _ = d.store.put_suite_size(
+            &who.project,
+            &suite.name,
+            &tree.base,
+            results.executed(),
+            now_ms(),
+        );
+    }
+    let _ = d.store.put_evidence(
+        &tree.tree,
+        &suite.name,
+        results.executed(),
+        results.passed(),
+        who.task.map_or(0, |t| t.0 .0),
+        now_ms(),
+    );
+    if let Some((t, r)) = who.task {
+        let _ = d.store.put_task_green(
+            t.0,
+            &suite.name,
+            def_hash,
+            &tree.tree,
+            r.0,
+            results.executed(),
+            results.passed(),
+            now_ms(),
+        );
+    }
+}
+
+/// [`record_proof`] for a beside run whose deferred scripts the cargo run has all answered.
+fn record_settled(who: &Who, def: &Definition, suite: &Suite, tree: &Tree, ran: &SuiteRun) {
+    if let SuiteRun::Done {
+        outcome: SuiteOutcome::Proven,
+        results: Some(r),
+        ..
+    } = ran
+    {
+        if r.cases.iter().any(|c| c.name.ends_with(FROM_CARGO_SUFFIX)) {
+            record_proof(who, &suite_def_hash(def, suite), suite, tree, r);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_suite(
     who: &Who,
@@ -3044,6 +3152,7 @@ fn run_suite(
         } else {
             None
         };
+        let hosted_from = now_ms();
         let ran = match run_hosted_resuming(
             d,
             &who.project,
@@ -3063,6 +3172,7 @@ fn run_suite(
         ) {
             Ok(r) => r,
             Err(e) if crate::remote::environmental(&e).is_some() => {
+                note_phase(who, &suite.name, "wait", hosted_from, now_ms(), None);
                 // No runner, or GitHub is down: a wait charged to no task, as a missing device is.
                 env_down(who, def, suite, cwd, dev.as_ref());
                 environmental(
@@ -3108,6 +3218,24 @@ fn run_suite(
             }
         };
         remote_env_fails = 0;
+        {
+            // The time before the command ran is waiting (for a runner, a pickup); the rest is
+            // the run. The first phase of a fail-first round has its own name (#1587).
+            let end = now_ms();
+            let began = end
+                .saturating_sub(ran.ran_ms.unwrap_or(end.saturating_sub(hosted_from)))
+                .max(hosted_from);
+            note_phase(who, &suite.name, "wait", hosted_from, began, None);
+            let phase = if who.fail_first { "fail-first" } else { "run" };
+            note_phase(
+                who,
+                &suite.name,
+                phase,
+                began,
+                end,
+                runner_counts(who, suite),
+            );
+        }
         let ran = Ran {
             narrowed: suite.narrowed || ran.resumed.is_some(),
             ..ran
@@ -3185,46 +3313,9 @@ fn run_suite(
                         now_ms(),
                     );
                 }
-                // A narrowed run proves only the tests it ran: no evidence for the tree, and no
-                // record that the suite is green at its base (s386).
-                if !suite.narrowed {
-                    let _ = d.store.put_suite_green(
-                        &who.project,
-                        &suite.name,
-                        &tree.base,
-                        j.results.executed(),
-                        now_ms(),
-                    );
-                    // Only a run at the base itself sizes the suite for display (#959).
-                    if who.task.is_none() {
-                        let _ = d.store.put_suite_size(
-                            &who.project,
-                            &suite.name,
-                            &tree.base,
-                            j.results.executed(),
-                            now_ms(),
-                        );
-                    }
-                    let _ = d.store.put_evidence(
-                        &tree.tree,
-                        &suite.name,
-                        j.results.executed(),
-                        j.results.passed(),
-                        who.task.map_or(0, |t| t.0 .0),
-                        now_ms(),
-                    );
-                    if let Some((t, r)) = who.task {
-                        let _ = d.store.put_task_green(
-                            t.0,
-                            &suite.name,
-                            &def_hash,
-                            &tree.tree,
-                            r.0,
-                            j.results.executed(),
-                            j.results.passed(),
-                            now_ms(),
-                        );
-                    }
+                // A run with deferred scripts is recorded only once they are settled (#1582).
+                if !has_deferred(&j.results) {
+                    record_proof(who, def_hash.as_str(), suite, tree, &j.results);
                 }
                 SuiteRun::Done {
                     outcome: SuiteOutcome::Proven,
@@ -3279,7 +3370,10 @@ fn run_suite(
                 let rerun = if failures.is_empty() || yielding {
                     None
                 } else {
-                    rerun_failing(who, suite, cwd, failures, attempt, dev.as_ref())
+                    let from = now_ms();
+                    let r = rerun_failing(who, suite, cwd, failures, attempt, dev.as_ref());
+                    note_phase(who, &suite.name, "rerun", from, now_ms(), None);
+                    r
                 };
                 // Baseline only when something still fails after a rerun.
                 let persistent: Vec<String> = match &rerun {
@@ -4517,7 +4611,9 @@ fn narrow_packages_for_step(
     };
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
-    s.dev_shard_command = dev_shard_for(suite, &n);
+    let medians = c.d.store.target_medians(&c.project.id, &suite.name).ok();
+    let (shard, split_note) = dev_shard_noted(suite, &n, medians.as_ref());
+    s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
     }
@@ -4534,6 +4630,10 @@ fn narrow_packages_for_step(
             format!(" ({left})")
         }
     );
+    let note = match split_note {
+        Some(x) => format!("{note}; {x}"),
+        None => note,
+    };
     let groups = match &n {
         crate::scope::Narrow::Targets(t) => Some(t.clone()),
         crate::scope::Narrow::Packages(_) => None,
@@ -4552,7 +4652,7 @@ pub fn narrow_for_batch(
     wt: &Path,
     base: &str,
 ) -> Result<(Suite, String), String> {
-    narrow_for_batch_plus(def, suite, wt, base, &[])
+    narrow_for_batch_plus(def, suite, wt, base, &[], None)
 }
 
 /// [`narrow_for_batch`], running the target groups `extra` too: the red tests of a ticketed
@@ -4564,6 +4664,7 @@ pub fn narrow_for_batch_plus(
     wt: &Path,
     base: &str,
     extra: &[String],
+    medians: Option<&std::collections::BTreeMap<String, u64>>,
 ) -> Result<(Suite, String), String> {
     let dc = suite
         .dev_command
@@ -4604,7 +4705,8 @@ pub fn narrow_for_batch_plus(
     }
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
-    s.dev_shard_command = dev_shard_for(suite, &n);
+    let (shard, split_note) = dev_shard_noted(suite, &n, medians);
+    s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
     }
@@ -4622,6 +4724,10 @@ pub fn narrow_for_batch_plus(
             format!(" ({left})")
         }
     );
+    let note = match split_note {
+        Some(x) => format!("{note}; {x}"),
+        None => note,
+    };
     Ok((s, note))
 }
 
@@ -4820,14 +4926,17 @@ fn run_exit_beside(
         Stop::No => {
             let wanted = || check() == Stop::No;
             let expected = estimate(&who, &suite.name, "run");
-            match crate::jobs::acquire_needs_expecting(
+            let wait_from = now_ms();
+            let got = crate::jobs::acquire_needs_expecting(
                 c,
                 needs,
                 &wanted,
                 true,
                 expected,
                 Some(suite),
-            ) {
+            );
+            note_phase(&who, &suite.name, "wait", wait_from, now_ms(), None);
+            match got {
                 Ok(l) => Some(l),
                 Err(_) if check() == Stop::Skipped => None,
                 Err(_) => return SuiteRun::Gone,
@@ -4880,14 +4989,17 @@ fn run_side_by_side(
                         Stop::No => {
                             let wanted = || check() == Stop::No;
                             let expected = estimate(&who, &suite.name, "run");
-                            match crate::jobs::acquire_needs_expecting(
+                            let wait_from = now_ms();
+                            let got = crate::jobs::acquire_needs_expecting(
                                 c,
                                 needs,
                                 &wanted,
                                 true,
                                 expected,
                                 Some(suite),
-                            ) {
+                            );
+                            note_phase(&who, &suite.name, "wait", wait_from, now_ms(), None);
+                            match got {
                                 Ok(l) => Some(l),
                                 Err(_) if check() == Stop::Skipped => None,
                                 Err(_) => return (suite.name.clone(), SuiteRun::Gone),
@@ -5321,13 +5433,28 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             )
         };
         // An exit-scripts run that went beside the cargo suite is settled against its result.
-        let ran_beside = side.remove(&name).map(|r| {
-            if runs_changed_exit_scripts(&suite) {
-                settle_beside(r, &cargo_passes())
-            } else {
-                r
+        let ran_beside = match side.remove(&name) {
+            Some(r) if runs_changed_exit_scripts(&suite) => {
+                match settle_beside(r, &cargo_passes()) {
+                    Ok(r) => {
+                        record_settled(&who, &c.def, &suite, &tree, &r);
+                        Some(r)
+                    }
+                    // Run after the cargo suite instead: it answers what it passed, and the
+                    // rest run here.
+                    Err(unpassed) => {
+                        let note = format!(
+                            "{name}: run again after {CARGO_SUITE}, which did not answer: {}",
+                            unpassed.join(", ")
+                        );
+                        details.push(note.clone());
+                        notes.push(note);
+                        None
+                    }
+                }
             }
-        });
+            r => r,
+        };
         let mut suite = suite;
         let mut reused_whole: Option<usize> = None;
         if per_suite && ran_beside.is_none() {
@@ -5345,19 +5472,24 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             {
                 let needs = needs_of(&crate::jobs::build_uses(), None);
                 who.env = held_env(c, &needs);
-                match lease_suite(
+                let wait_from = now_ms();
+                let leased = lease_suite(
                     c,
                     needs,
                     &who.check(&name),
                     estimate(&who, &name, "build"),
                     None,
                     &suite,
-                ) {
+                );
+                let build_from = now_ms();
+                note_phase(&who, &name, "wait", wait_from, build_from, None);
+                match leased {
                     Leased::Gone => return,
                     // Nothing is built; the suite's run below reports the skip.
                     Leased::Skipped => {}
                     Leased::Got => {
                         let ran = run_build(&who, &suite, b, built.len(), &c.wt);
+                        note_phase(&who, &name, "build", build_from, now_ms(), None);
                         c.release_lease();
                         match ran {
                             Built::Gone => return,
@@ -5447,14 +5579,17 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // one already green for this exact tree, which `run_suite` reuses without running
             // (s380): it must not wait in the queue to learn that.
             if !proven(d, &tree, &name) && reused_whole.is_none() {
-                if let Leased::Gone = lease_suite(
+                let wait_from = now_ms();
+                let leased = lease_suite(
                     c,
                     needs,
                     &who.check(&name),
                     estimate(&who, &name, "run"),
                     label.as_deref(),
                     &suite,
-                ) {
+                );
+                note_phase(&who, &name, "wait", wait_from, now_ms(), None);
+                if let Leased::Gone = leased {
                     return;
                 }
             }
@@ -9246,6 +9381,16 @@ mod reuse_tests {
         )
     }
 
+    /// #1587: runner counts are for sharded suites only; a short grant is shown as granted of wanted.
+    #[test]
+    fn runner_counts_say_granted_of_wanted_for_a_sharded_suite_only() {
+        assert_eq!(counts_of(0, None), None);
+        assert_eq!(counts_of(1, Some(1)), None);
+        assert_eq!(counts_of(8, Some(1)), Some((1, 8)));
+        assert_eq!(counts_of(8, None), Some((8, 8)));
+        assert_eq!(counts_of(4, Some(9)), Some((4, 4)));
+    }
+
     /// #1582: both runs are started before either ends. The barrier lets neither finish until
     /// the other has started, so a serial run would never get past it.
     #[test]
@@ -9298,27 +9443,23 @@ mod reuse_tests {
         };
         // Cargo passed s10: it is marked as answered from there, as MASON_CARGO_ONLY_PASSED does.
         match settle_beside(run(), &strs(&["s10"])) {
-            SuiteRun::Done {
+            Ok(SuiteRun::Done {
                 results: Some(r), ..
-            } => {
+            }) => {
+                assert!(!has_deferred(&r));
                 let names: Vec<&str> = r.cases.iter().map(|c| c.name.as_str()).collect();
                 assert_eq!(names, vec!["s10 (from cargo-workspace)", "s11"]);
                 assert_eq!(from_cargo_count(names.into_iter()), 1);
             }
             _ => panic!("not green"),
         }
-        // Cargo did not pass it: red, naming the script.
-        match settle_beside(run(), &[]) {
-            SuiteRun::Product { failing, .. } => {
-                assert_eq!(failing.len(), 1);
-                assert!(failing[0].starts_with("s10"));
-            }
-            _ => panic!("not red"),
-        }
+        // Cargo did not answer it: no verdict from this run, which has to be run again.
+        assert!(matches!(settle_beside(run(), &[]), Err(u) if u == strs(&["s10"])));
+        assert!(has_deferred(&exit_results(&[&deferred("s10")])));
         // A run that was red by itself stays as it was.
         assert!(matches!(
             settle_beside(product(&["s11"], None), &[]),
-            SuiteRun::Product { .. }
+            Ok(SuiteRun::Product { .. })
         ));
     }
 
@@ -9868,6 +10009,22 @@ mod narrowed_shard_tests {
         let mut s = suite();
         s.dev_shard_command = None;
         assert_eq!(dev_shard_for(&s, &targets(3)), None);
+    }
+
+    #[test]
+    fn a_step_pick_with_a_lib_filter_splits_and_says_so_only_when_long() {
+        let n = Narrow::Targets(vec!["-p a --lib -- a:: b::".into(), "-p b --lib".into()]);
+        let m = |a: u64, b: u64| {
+            std::collections::BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)])
+        };
+        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(20 * 60_000, 10 * 60_000)));
+        assert!(cmd.expect("split").contains("a:: b::"));
+        let note = note.expect("note");
+        assert!(note.contains("estimated 30 min, over 15"), "{note}");
+        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(60_000, 60_000)));
+        assert!((cmd, note) == (None, None));
+        let (cmd, note) = dev_shard_noted(&suite(), &n, None);
+        assert!((cmd, note) == (None, None));
     }
 
     #[test]

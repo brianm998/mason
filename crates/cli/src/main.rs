@@ -50,6 +50,7 @@ mod guard;
 mod hosts;
 mod init;
 mod node;
+mod phases;
 mod progress;
 mod prompts;
 mod remote;
@@ -3670,6 +3671,9 @@ fn main() {
                         }
                     }
                     for l in run_lines(&t) {
+                        println!("{l}");
+                    }
+                    for l in phases::lines(&t) {
                         println!("{l}");
                     }
                     if let Some(l) = t["run_on"]["line"].as_str() {

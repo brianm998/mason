@@ -283,6 +283,20 @@ pub struct RoundPhase {
     pub at_ms: u64,
 }
 
+/// One phase of a suite in a test-step run (#1587): `phase` is `wait`, `fail-first`, `build`,
+/// `run` or `rerun`. Times are unix ms; runner counts are `None` when not known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepPhase {
+    pub task: u64,
+    pub run: u64,
+    pub suite: String,
+    pub phase: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub granted: Option<u32>,
+    pub wanted: Option<u32>,
+}
+
 /// A debt: something skipped by force and not yet paid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebtRow {
@@ -1669,6 +1683,52 @@ impl Store {
                 ],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Record one phase of a suite in a test-step run (#1587). The same phase started at the
+    /// same time replaces its row.
+    pub fn put_step_phase(&self, p: &StepPhase) -> Result<(), StoreError> {
+        let p = p.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO step_phases(task, run, suite, phase, start_ms, end_ms, \
+                 granted, wanted) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    p.task as i64,
+                    p.run as i64,
+                    p.suite,
+                    p.phase,
+                    p.start_ms as i64,
+                    p.end_ms as i64,
+                    p.granted.map(i64::from),
+                    p.wanted.map(i64::from)
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The phases recorded for `task`'s test steps, oldest first.
+    pub fn step_phases(&self, task: u64) -> Result<Vec<StepPhase>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT task, run, suite, phase, start_ms, end_ms, granted, wanted \
+                 FROM step_phases WHERE task = ?1 ORDER BY run, start_ms, suite, end_ms",
+            )?;
+            let rows = st.query_map(params![task as i64], |r| {
+                Ok(StepPhase {
+                    task: r.get::<_, i64>(0)? as u64,
+                    run: r.get::<_, i64>(1)? as u64,
+                    suite: r.get(2)?,
+                    phase: r.get(3)?,
+                    start_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                    end_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                    granted: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+                    wanted: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u32),
+                })
+            })?;
+            rows.collect()
         })
     }
 

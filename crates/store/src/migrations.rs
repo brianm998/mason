@@ -1064,6 +1064,19 @@ const STEPS: &[&str] = &[
      );",
     // (#1499) exit scripts that never started ('not run: out of time') were logged as flakes.
     "DELETE FROM flaky WHERE test LIKE '%(not run:%';",
+    // (#1587) the phases of each test-step run, per suite: waiting for runners, fail-first, build,
+    // run, rerun. `granted`/`wanted` are runner counts, NULL when not known. Additive.
+    "CREATE TABLE step_phases (
+         task     INTEGER NOT NULL,
+         run      INTEGER NOT NULL,
+         suite    TEXT NOT NULL,
+         phase    TEXT NOT NULL,
+         start_ms INTEGER NOT NULL,
+         end_ms   INTEGER NOT NULL,
+         granted  INTEGER,
+         wanted   INTEGER,
+         PRIMARY KEY (task, run, suite, phase, start_ms)
+     );",
     // (#1568) a debt's attempts and the last one's result (`red` or `green`; empty: none yet),
     // and the owner's write-off: when, who and why (status `waived`). Additive.
     "ALTER TABLE debts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;

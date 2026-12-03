@@ -1674,6 +1674,22 @@ impl<'a> Ctx<'a> {
             plan_view,
             card: self.card(t),
             review_findings: crate::reviewfindings::lines(&self.d.cfg.task_dir(id)),
+            step_phases: self
+                .d
+                .store
+                .step_phases(id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| StepPhase {
+                    run: p.run,
+                    suite: p.suite,
+                    phase: p.phase,
+                    start_ms: p.start_ms,
+                    end_ms: p.end_ms,
+                    granted: p.granted.unwrap_or(0),
+                    wanted: p.wanted.unwrap_or(0),
+                })
+                .collect(),
             closing: self
                 .d
                 .store
