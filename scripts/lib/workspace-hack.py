@@ -9,8 +9,7 @@ The workspace-hack crate (every workspace crate depends on it) asks for the unio
   python3 -I scripts/lib/workspace-hack.py          rewrite the hack's dependency list
   python3 -I scripts/lib/workspace-hack.py --check  exit 1 if a crate's features still differ
 
-A rewrite only adds crates and features; it repeats until nothing differs. Needs cargo and the
-vendored/offline registry the build already uses.
+A rewrite only adds crates and features; it repeats until nothing differs. Needs cargo and the registry the build already uses.
 """
 import collections
 import json
@@ -23,7 +22,10 @@ HACK = "crates/workspace-hack/Cargo.toml"
 
 
 def cargo(*a):
-    return subprocess.run(["cargo", *a, "--offline"], capture_output=True, text=True, check=False)
+    r = subprocess.run(["cargo", *a], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        sys.exit(f"cargo {' '.join(a[:2])} failed:\n{r.stderr}")
+    return r
 
 
 def differing():

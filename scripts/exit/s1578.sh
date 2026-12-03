@@ -18,9 +18,9 @@ python3 -I scripts/lib/workspace-hack.py --check
 tgt=$(mktemp -d)
 trap 'rm -rf "$tgt"' EXIT
 export CARGO_TARGET_DIR="$tgt"
-cargo build --offline --tests -p mason-store --lib >/dev/null 2>&1
-cargo build --offline --tests -p mason-core --lib >/dev/null 2>&1
-first=$(cargo build --offline --tests -p mason-step-host --lib 2>&1 | grep -a '^ *Compiling' | grep -av 'mason-' || true)
+cargo build --tests -p mason-store --lib >/dev/null 2>&1
+cargo build --tests -p mason-core --lib >/dev/null 2>&1
+first=$(cargo build --tests -p mason-step-host --lib 2>&1 | grep -a '^ *Compiling' | grep -av 'mason-' || true)
 if [ -n "$first" ]; then
     echo "FAIL: a later group recompiled external crates:"; echo "$first"; exit 1
 fi
