@@ -5724,6 +5724,9 @@ impl Runner {
     /// Record one look at a pending run and raise or clear the "CI has not changed" alert.
     /// `at` is (CI branch, run id, run URL or empty).
     ///
+    /// A run that shows no job at all for the stretch (s1610) is treated the same way; `empty`
+    /// is told apart by the caller from `detail` for its note.
+    ///
     /// A run none of whose jobs has a runner (s1470) is told apart. While the batch has not
     /// re-dispatched, no alert is raised and the answer is `true`: the caller dispatches the
     /// run again. After that the alert is raised under a key no diagnosis reads
@@ -5738,7 +5741,7 @@ impl Runner {
         at: (&str, &str, &str),
         detail: &[CiRunJobs],
     ) -> bool {
-        use mason_core::ci_stuck::{no_runner, span, stuck_for, Look};
+        use mason_core::ci_stuck::{never_started, no_runner, span, stuck_for, Look};
         let mut sum = CiJobCounts::default();
         for w in detail {
             sum.merge(&w.jobs);
@@ -5778,7 +5781,8 @@ impl Runner {
             .iter()
             .map(|w| (w.jobs.total, w.jobs.queued))
             .collect();
-        let starved = no_runner(&workflows);
+        let empty = never_started(&workflows);
+        let starved = no_runner(&workflows) || empty;
         let again = self
             .redispatched
             .lock()
@@ -5819,9 +5823,15 @@ impl Runner {
             span(quiet - quiet % after_s)
         );
         let (key, other, text) = if starved {
-            let text = format!(
-                "{text}; already dispatched again once, so MASON leaves it to you: the cause is outside the code"
-            );
+            let text = if empty {
+                format!(
+                    "{text}; CI never started: already dispatched again once, so MASON leaves it to you: the cause is outside the code"
+                )
+            } else {
+                format!(
+                    "{text}; already dispatched again once, so MASON leaves it to you: the cause is outside the code"
+                )
+            };
             (outside_key.as_str(), key, text)
         } else {
             (key, outside_key.as_str(), text)
@@ -5852,6 +5862,8 @@ impl Runner {
         let skipped = std::cell::Cell::new(false);
         let looks = std::cell::RefCell::new(Vec::<mason_core::ci_stuck::Look>::new());
         let stuck_key = self.alert_key("ci-stuck");
+        // Why the last stall asked for a re-dispatch when it was no job at all (s1610).
+        let no_jobs = std::cell::RefCell::new(None::<&str>);
         // The commit until the trigger names the run.
         let mut run_id = sha.clone();
         let r = loop {
@@ -5886,15 +5898,28 @@ impl Runner {
                                 .unwrap_or_default();
                         }
                         // No verdict changes here: it alerts, or asks for the re-dispatch.
-                        self.watch_stuck(
+                        let again = self.watch_stuck(
                             &mut looks.borrow_mut(),
                             &stuck_key,
                             started.elapsed().as_secs(),
                             cfg.stuck_after_s,
                             (&name, &run, &url),
                             &detail,
-                        )
-                        .then_some(CiState::Pending)
+                        );
+                        if again {
+                            let jobs: Vec<(u64, u64)> = detail
+                                .iter()
+                                .map(|w| (w.jobs.total, w.jobs.queued))
+                                .collect();
+                            *no_jobs.borrow_mut() = if !mason_core::ci_stuck::never_started(&jobs) {
+                                None
+                            } else if detail.is_empty() {
+                                Some("no workflow run exists for it, so GitHub dropped the trigger")
+                            } else {
+                                Some("the workflow run lists no job")
+                            };
+                        }
+                        again.then_some(CiState::Pending)
                     }
                     done => Some(done),
                 })
@@ -5910,11 +5935,18 @@ impl Runner {
             match self.push_candidate(wt, "ci", &next) {
                 Ok((_, id)) => {
                     self.drop_candidate(&name, ref_id);
-                    let note = format!(
-                        "CI on {name} got no runner for {}: {}, re-dispatched once as {next} for want of a runner",
-                        mason_core::ci_stuck::span(cfg.stuck_after_s),
-                        runs_cancelled(cancelled)
-                    );
+                    let note = match no_jobs.borrow_mut().take() {
+                        Some(why) => format!(
+                            "CI on {name} showed no job for {} ({why}): {}, re-dispatched once as {next} for want of a job",
+                            mason_core::ci_stuck::span(cfg.stuck_after_s),
+                            runs_cancelled(cancelled)
+                        ),
+                        None => format!(
+                            "CI on {name} got no runner for {}: {}, re-dispatched once as {next} for want of a runner",
+                            mason_core::ci_stuck::span(cfg.stuck_after_s),
+                            runs_cancelled(cancelled)
+                        ),
+                    };
                     let _ = self.d.store.append_batch_note(batch, &note);
                     self.say(&note);
                     *self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
