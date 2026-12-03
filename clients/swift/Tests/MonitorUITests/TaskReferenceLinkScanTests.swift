@@ -15,6 +15,7 @@ final class TaskReferenceLinkScanTests: XCTestCase {
         ("Components.swift", "\"issue #", "a tracker issue number, not a task"),
         ("Pages.swift", "Loading task #", "the page of that task is already open"),
         ("Pages.swift", "Text(\"#\\(x.id) \")", "a debt or finding id, not a task"),
+        ("Pages.swift", "Text(\"Batch #\\(b.id)\")", "a batch number, not a task"),
         ("Pages.swift", "Event log at #", "the event-log sequence number"),
         ("Phone.swift", "Text(row.activity)", "the bare row without a model (previews, layout tests); the phone list passes the model"),
         ("Phone.swift", "Text(row.whyWaiting)", "the bare row without a model (previews, layout tests); the phone list passes the model"),

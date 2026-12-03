@@ -17,6 +17,8 @@ object Codec {
     )
 
     fun decode(text: String): ServerMessage? = runCatching { server.fromJson(text) }.getOrNull()
+    /** A protocol message from a command answer's JSON; null when it does not read. */
+    fun <T> message(json: String, type: Class<T>): T? = runCatching { moshi.adapter(type).fromJson(json) }.getOrNull()
     fun encode(m: ClientMessage): String = client.toJson(m)
     fun json(text: String): Map<String, Any?>? = runCatching { map.fromJson(text) }.getOrNull()
 

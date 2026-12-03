@@ -340,6 +340,7 @@ fn after_a_red_full_run_an_unscoped_check_reruns_only_the_failures_and_the_chang
         &[
             (".mason/mason.toml", def.as_str()),
             ("checks.sh", checks.as_str()),
+            (".gitignore", "Cargo.lock\n"),
             (
                 "Cargo.toml",
                 "[workspace]\nmembers = [\"crates/pk\"]\nresolver = \"2\"\n",
