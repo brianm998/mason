@@ -9530,10 +9530,7 @@ mod narrowed_shard_tests {
     fn a_step_pick_with_a_lib_filter_splits_and_says_so_only_when_long() {
         let n = Narrow::Targets(vec!["-p a --lib -- a:: b::".into(), "-p b --lib".into()]);
         let m = |a: u64, b: u64| {
-            std::collections::BTreeMap::from([
-                ("-p a --lib".to_string(), a),
-                ("-p b --lib".to_string(), b),
-            ])
+            std::collections::BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)])
         };
         let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(20 * 60_000, 10 * 60_000)));
         assert!(cmd.expect("split").contains("a:: b::"));
