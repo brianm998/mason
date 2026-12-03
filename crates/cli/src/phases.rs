@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "  run 5    cargo-workspace [0:00-42:05]: waited 0:10, fail-first 8:02, run 45:50 on 1 of 8 runners, rerun 5:03",
+                "  run 5    cargo-workspace [0:00-59:05]: waited 0:10, fail-first 8:02, run 45:50 on 1 of 8 runners, rerun 5:03",
                 "  run 5    exit-scripts [0:01-11:39]: waited 10:10, run 1:28",
             ]
         );
