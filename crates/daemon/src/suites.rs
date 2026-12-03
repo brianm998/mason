@@ -642,8 +642,8 @@ fn run_hosted_resuming(
 ) -> Result<Ran, String> {
     use crate::hostloss as hl;
     let covered = cover.covered;
-    // Where the run goes (#697, #698). Only a task's test step asks (`place`); a landing
-    // batch, a base run and a debt stay here until #702. A remote run is returned as the same
+    // Where the run goes (#697, #698). A task's test step asks (`place`), and so does its
+    // base probe (#1608); a landing batch and a debt follow the global switch (#702). A remote run is returned as the same
     // `Ran`, so it is judged by the code below this call, not by it. A suite whose build runs
     // as its own step here has none when it goes remote: the build comes first in the command.
     // Held until this function returns, so for the whole local run.
