@@ -419,6 +419,9 @@ impl Daemon {
             if measures_machine {
                 // Paused before any work is recovered, if the Mac has just reset itself.
                 crate::reboot::on_start(&d);
+                // Record a reboot that left masond down, then keep the liveness beat.
+                crate::downtime::on_start(&d);
+                crate::downtime::spawn(&d);
                 // Continue what an earlier daemon left stopped for heat, then watch the heat.
                 crate::shed::spawn(&d);
             }
