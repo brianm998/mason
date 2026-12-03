@@ -958,6 +958,34 @@ message ActiveModel {
   string run_url = 10;
   // For waiting_slot: the resource it waits for (`llm:claude`).
   string resource = 11;
+  // What the agent waits for (#1524). The check's number and scope, and each suite with its state.
+  uint32 check = 12;
+  string scope = 13;
+  repeated AgentSuite suites = 14;
+  // The queue it is in ("a GitHub runner", "a job slot on node marmot", "a local slot (compile)",
+  // "an LLM session"), its place in it (1 is next, 0 unknown) and who holds it. Empty when it is
+  // not queued.
+  string queue = 15;
+  uint32 queue_place = 16;
+  repeated string queue_holders = 17;
+  // How long it has waited, and how long since anything came from its run. `quiet_long`: longer
+  // than the suite usually takes, a fact to look at, not a verdict.
+  uint64 waited_s = 18;
+  uint64 quiet_s = 19;
+  bool quiet_long = 20;
+  // One line for the agent list, and the lines for the task page. Both monitors, `mason status`
+  // and `mason task show` print these.
+  string summary = 21;
+  repeated string detail = 22;
+}
+
+// One suite of a check an agent waits for: queued, running, passed or failed.
+message AgentSuite {
+  string name = 1;
+  string state = 2;
+  uint64 done = 3;
+  uint64 total = 4;
+  string place = 5;
 }
 
 // One pool of runner units (`gha`, `gha-macos`): held and the limit.

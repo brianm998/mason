@@ -1967,4 +1967,20 @@ final class MonitorCoreTests: XCTestCase {
         XCTAssertEqual(ActiveSummary.github(r), "13 of 16 runners: 7 checks, 4 test steps, 2 debts; macOS 2 of 4")
         XCTAssertNil(ActiveSummary.github(nil))
     }
+
+    func testAgentQueuedForARunnerIsNeverSaidToBeHere() {
+        var q = Mason_V1_ActiveModel()
+        q.task = 1; q.state = "waiting_check"; q.place = "github"; q.queue = "a GitHub runner"
+        q.summary = "check 2 (unit queued) queued for a GitHub runner, 3rd in line, 5 min"
+        var s = Mason_V1_ActiveModel()
+        s.task = 2; s.state = "waiting_slot"; s.queue = "an LLM session"
+        s.summary = "check 2 finished (green); waiting for an LLM session, 2nd in line, 31 min"
+        var h = Mason_V1_ActiveModel()
+        h.task = 3; h.state = "waiting_check"; h.place = "here"
+        XCTAssertEqual(ActiveSummary.state(q), q.summary)
+        XCTAssertEqual(ActiveSummary.state(s), s.summary)
+        XCTAssertEqual(
+            ActiveSummary.header([q, s, h]),
+            "3 agents: 1 waiting on checks here, 1 queued for a check, 1 waiting for a slot")
+    }
 }
