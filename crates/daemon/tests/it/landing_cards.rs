@@ -88,7 +88,11 @@ fn the_planned_groups_are_the_batches_that_then_form_and_a_waived_debt_leaves_th
         groups.iter().map(|g| g.ordinal).collect::<Vec<_>>(),
         [1, 2, 3]
     );
-    assert_eq!(groups[0].starts, "after the update", "held while draining");
+    assert!(
+        groups[0].starts.starts_with("held for the takeover"),
+        "held while draining: {}",
+        groups[0].starts
+    );
     // A card for a project that is not selected is not there.
     assert!(planned(&w, &["elsewhere"]).is_empty());
     assert_eq!(planned(&w, &["scratch"]).len(), 1);

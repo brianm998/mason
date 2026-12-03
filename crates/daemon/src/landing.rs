@@ -220,6 +220,12 @@ struct State {
     /// A self-update is waiting for the running batches to finish: no new batch starts and
     /// the queues keep what they hold. It only holds batches back; it never changes a verdict.
     draining: bool,
+    /// While draining for checks only: how long the longest of them is expected to run still
+    /// (#1601). `None`: unknown, so no batch is admitted.
+    drain_window: Option<Duration>,
+    /// Projects whose batch was admitted during the drain because it is expected to end before
+    /// the drain would; it runs to its end and the takeover waits for it.
+    admitted: HashSet<ProjectId>,
     /// Per project, the tasks the queue is collecting for: still moving toward landing while a
     /// batch waits out its window. Empty when nothing waits on anyone.
     collecting: HashMap<ProjectId, Vec<u64>>,
@@ -341,8 +347,67 @@ impl Landing {
 
     /// Hold new batches back (`true`) or let them start again. Queued tasks keep their place.
     pub fn set_draining(&self, on: bool) {
-        self.lock().draining = on;
+        {
+            let mut g = self.lock();
+            g.draining = on;
+            g.drain_window = None;
+            g.admitted.clear();
+        }
         self.wake();
+    }
+
+    /// The window of the checks the drain waits for (#1601); wakes landing when it changes.
+    pub fn set_drain_window(&self, w: Option<Duration>) {
+        let changed = {
+            let mut g = self.lock();
+            let changed = g.drain_window.is_some() != w.is_some();
+            g.drain_window = w;
+            changed
+        };
+        if changed {
+            self.wake();
+        }
+    }
+
+    /// While draining: may a batch start in `p` now? Only with no batch running there and one
+    /// of the `typical` length that fits the window. An admitted project's batch is no longer
+    /// held back; one that no longer fits is held again.
+    pub fn drain_admits(&self, p: ProjectId, typical: Option<Duration>) -> bool {
+        let mut g = self.lock();
+        if !g.draining {
+            return true;
+        }
+        if g.running.get(&p).is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+        let ok = crate::drainfill::admits(g.drain_window, typical);
+        if ok {
+            g.admitted.insert(p);
+        } else {
+            g.admitted.remove(&p);
+        }
+        ok
+    }
+
+    /// Does the drain hold back the batch work of project `p` (new batches, and the runs of a
+    /// batch between boundaries)? Not for a batch admitted by [`Landing::drain_admits`].
+    pub fn holds_batch_work(&self, p: ProjectId) -> bool {
+        let g = self.lock();
+        g.draining && !g.admitted.contains(&p)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_running(&self, p: ProjectId, on: bool) {
+        let mut g = self.lock();
+        let r = g.running.entry(p).or_default();
+        r.clear();
+        if on {
+            r.push(Running {
+                slot: 0,
+                footprint: Footprint::default(),
+                link: Arc::new(Link::default()),
+            });
+        }
     }
 
     pub fn draining(&self) -> bool {
@@ -1361,11 +1426,16 @@ fn form_and_start(
         return (0, None);
     }
     if d.landing.draining() {
-        // A self-update is waiting for the running batches: nothing new starts, and the
-        // queue is left as it is. `set_draining(false)` wakes this again. A deliberate hold
-        // is not idleness.
-        d.landing.lock().idle_ms.remove(&pid);
-        return (waiting.len(), Some(Duration::from_secs(1)));
+        // A self-update is waiting for the running batches and checks: nothing new starts,
+        // unless a batch is expected to end before the drain would (#1601). The queue is left
+        // as it is. `set_draining(false)` wakes this again. A deliberate hold is not idleness.
+        let typical = d
+            .project(pid)
+            .and_then(|p| crate::drainfill::typical_batch(d, &p.id));
+        if !d.landing.drain_admits(pid, typical) {
+            d.landing.lock().idle_ms.remove(&pid);
+            return (waiting.len(), Some(Duration::from_secs(1)));
+        }
     }
     if let Some(wait) = network_held(d, pid) {
         // A deliberate hold is not idleness.
@@ -1596,7 +1666,7 @@ fn start(
     link.set_ahead(ahead);
     let slot = {
         let mut g = d.landing.lock();
-        if g.draining {
+        if g.draining && !g.admitted.contains(&pid) {
             // A drain began after the look at the queue: put the tasks back, start nothing.
             let q = g.waiting.entry(pid).or_default();
             for w in members {
@@ -2217,7 +2287,7 @@ impl Runner {
                     }))
                 }
                 Tip::Assembling if !l.failed() => {
-                    if self.d.landing.draining() {
+                    if self.d.landing.holds_batch_work(self.pid) {
                         break None;
                     }
                     if beat.elapsed() >= Duration::from_secs(5) {
@@ -5368,7 +5438,7 @@ impl Runner {
     /// An update is waiting to take over: a batch between runs stops at the next boundary
     /// with its results kept (s705).
     fn yield_now(&self) -> bool {
-        if self.d.landing.draining() {
+        if self.d.landing.holds_batch_work(self.pid) {
             self.yielded
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             true

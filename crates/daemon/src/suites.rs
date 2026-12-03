@@ -1665,6 +1665,14 @@ fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginPa
 
 // ---- one suite -------------------------------------------------------------
 
+/// The project of a landing batch's own run (`task` is `None`), for the drain's door (#1601).
+fn batch_project(who: &Who) -> Option<ProjectId> {
+    who.task
+        .is_none()
+        .then(|| who.d.project_id_by_name(&who.project))
+        .flatten()
+}
+
 /// Who is running, for skips and cancellation.
 #[derive(Clone)]
 struct Who {
@@ -3366,7 +3374,9 @@ fn run_suite(
                 }
                 // A landing batch's run stops at the boundary for a waiting update (s705, s739):
                 // the immediate rerun is one more run, so it is left to the next batch.
-                let yielding = who.task.is_none() && d.landing.draining();
+                let yielding = who.task.is_none()
+                    && d.project_id_by_name(&who.project)
+                        .map_or_else(|| d.landing.draining(), |p| d.landing.holds_batch_work(p));
                 let rerun = if failures.is_empty() || yielding {
                     None
                 } else {
@@ -4055,6 +4065,7 @@ fn lease_suite(
     expected_ms: Option<u64>,
     label: Option<&str>,
     suite: &Suite,
+    batch: Option<ProjectId>,
 ) -> Leased {
     match check() {
         Stop::Skipped => return Leased::Skipped,
@@ -4063,7 +4074,12 @@ fn lease_suite(
     }
     // The door of a takeover (#1329): a suite that has not begun waits while one drains.
     let d = &c.d;
-    let open = crate::livework::Live::hold_new(&|| d.landing.draining(), &|| check() == Stop::No);
+    // A landing batch admitted during the drain (#1601) is not held at the door.
+    let held = || match batch {
+        Some(p) => d.landing.holds_batch_work(p),
+        None => d.landing.draining(),
+    };
+    let open = crate::livework::Live::hold_new(&held, &|| check() == Stop::No);
     if !open {
         return match check() {
             Stop::Skipped => Leased::Skipped,
@@ -5480,6 +5496,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     estimate(&who, &name, "build"),
                     None,
                     &suite,
+                    batch_project(&who),
                 );
                 let build_from = now_ms();
                 note_phase(&who, &name, "wait", wait_from, build_from, None);
@@ -5587,6 +5604,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     estimate(&who, &name, "run"),
                     label.as_deref(),
                     &suite,
+                    batch_project(&who),
                 );
                 note_phase(&who, &name, "wait", wait_from, now_ms(), None);
                 if let Leased::Gone = leased {
@@ -6218,7 +6236,15 @@ impl RepeatStep<'_> {
             self.c.release_lease();
             let needs = run_needs(&self.c.def, &self.c.step, suite);
             who.env = held_env(self.c, &needs);
-            match lease_suite(self.c, needs, &who.check(&suite.name), None, None, suite) {
+            match lease_suite(
+                self.c,
+                needs,
+                &who.check(&suite.name),
+                None,
+                None,
+                suite,
+                batch_project(&who),
+            ) {
                 Leased::Got => {}
                 other => return Err(other),
             }
