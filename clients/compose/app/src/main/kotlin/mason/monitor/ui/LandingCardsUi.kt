@@ -77,7 +77,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                     group.members.forEach { LandingTaskRow(model, it) }
                 } else {
                     split.forEach { s ->
-                        Text("${s.label}: ${s.tasks.joinToString(" ") { "#$it" }}", style = theme.body(color = theme.muted))
+                        LinkedText(model, "${s.label}: ${s.tasks.joinToString(" ") { "#$it" }}", theme.body(color = theme.muted))
                         s.tasks.forEach { t -> items.firstOrNull { it.task == t }?.let { LandingTaskRow(model, it) } }
                     }
                 }
@@ -88,7 +88,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             val planned = LandingCards.plannedOrdered(c)
             if (planned.isNotEmpty()) {
                 Text("Waiting to land", style = theme.body(FontWeight.SemiBold))
-                planned.forEachIndexed { i, g -> Text(LandingCards.plannedText(g, i == 0), style = theme.body(color = theme.muted)) }
+                planned.forEachIndexed { i, g -> LinkedText(model, LandingCards.plannedText(g, i == 0), theme.body(color = theme.muted)) }
             }
             Pill("History", modifier = Modifier.testTag("landing:history:${c.project}")) { model.go(LandingCards.historyRoute(c.project)) }
             if (c.debts.isNotEmpty()) {
