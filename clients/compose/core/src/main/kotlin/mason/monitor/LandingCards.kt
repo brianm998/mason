@@ -81,8 +81,8 @@ object LandingCards {
 
     fun debtLine(count: Int) = "$count unresolved debt${if (count == 1) "" else "s"}"
 
-    // ---- stub routes until the batch, history and debt pages exist ----
-    fun batchRoute(project: String) = Page.Section("landing-batch:$project")
-    fun historyRoute(project: String) = Page.Section("landing-history:$project")
-    fun debtRoute(project: String) = Page.Section("landing-debts:$project")
+    // ---- the pages the buttons open (#1572); see [LandingPages] ----
+    fun batchRoute(batch: Long) = LandingPages.batchRoute(batch)
+    fun historyRoute(project: String) = LandingPages.historyRoute(project)
+    fun debtRoute(project: String) = LandingPages.debtRoute(project)
 }

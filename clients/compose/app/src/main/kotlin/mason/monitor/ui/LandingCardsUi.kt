@@ -81,7 +81,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                         s.tasks.forEach { t -> items.firstOrNull { it.task == t }?.let { LandingTaskRow(model, it) } }
                     }
                 }
-                Pill("Batch view", modifier = Modifier.testTag("landing:batch:${c.project}")) { model.go(LandingCards.batchRoute(c.project)) }
+                Pill("Batch view", modifier = Modifier.testTag("landing:batch:${c.project}")) { model.go(LandingCards.batchRoute(cur.id)) }
             } else {
                 Text("No batch is running.", style = theme.body(color = theme.muted))
             }
