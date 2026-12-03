@@ -817,6 +817,22 @@ fn file_task(
         Why::Timeout => String::new(),
     };
     let (heading, tail) = failure_text(src, f.at.job);
+    // The same failure as an open ticket of this run: attach, file nothing (task 1577).
+    if f.signatures.is_empty() {
+        if let Some(t) = same_run_twin(d, pid, f, &tail) {
+            annotate_attached(
+                d,
+                &rules::Attached {
+                    ticket: t,
+                    workflow: f.workflow.clone(),
+                    job: f.job.clone(),
+                    at: f.at.clone(),
+                    urgent: f.urgent,
+                },
+            );
+            return Ok(Some(t));
+        }
+    }
     let shorts: Vec<&str> = f.signatures.iter().map(|s| rules::short(s)).collect();
     // The title names scripts and tests; a compiler error is too long for it.
     let title_shorts: Vec<String> = f
@@ -1019,6 +1035,66 @@ fn sharing_tasks(d: &Daemon, pid: ProjectId, lines: &[String], not: Option<u64>)
         .filter(|t| lines.iter().any(|l| t.body.contains(l.as_str())))
         .map(|t| t.id.0)
         .collect()
+}
+
+/// Strip what differs per job in a thread dump or log: bracketed pids, `#N` thread numbers,
+/// hex addresses, timestamps, other digits.
+pub(crate) fn normalise_excerpt(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| {
+            let mut out = String::new();
+            let mut depth = 0;
+            for c in l.trim().chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' if depth > 0 => depth -= 1,
+                    c if depth == 0 && !c.is_ascii_digit() => out.push(c),
+                    _ => {}
+                }
+            }
+            out.split_whitespace()
+                .filter(|w| !w.starts_with("0x") && !w.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// The ticket of `tasks` (id, body) filed from the same run for the same failure: it quotes one
+/// of the excerpt's error lines, or, with none, the same normalised last lines.
+pub(crate) fn twin_in_run(tasks: &[(u64, String)], run_url: &str, excerpt: &str) -> Option<u64> {
+    let lines = error_lines(excerpt);
+    let norm = normalise_excerpt(excerpt);
+    let last: Vec<&String> = norm.iter().rev().take(3).collect();
+    tasks
+        .iter()
+        .filter(|(_, b)| {
+            b.contains("Found by the base-branch CI watch.")
+                && b.contains(&format!("Run: {run_url}\n"))
+        })
+        .find(|(_, b)| {
+            if !lines.is_empty() {
+                return lines.iter().any(|l| b.contains(l.as_str()));
+            }
+            if last.is_empty() {
+                return false;
+            }
+            let body_norm = normalise_excerpt(b);
+            last.iter().all(|l| body_norm.contains(l))
+        })
+        .map(|(id, _)| *id)
+}
+
+fn same_run_twin(d: &Daemon, pid: ProjectId, f: &File, excerpt: &str) -> Option<u64> {
+    let w = d.world().ok()?;
+    let tasks: Vec<(u64, String)> = w
+        .tasks
+        .values()
+        .filter(|t| t.project == pid && !t.state.is_terminal())
+        .map(|t| (t.id.0, t.body.clone()))
+        .collect();
+    twin_in_run(&tasks, &f.at.url, excerpt)
 }
 
 /// For a red whose error gave no signature: the other open tasks that quote the same error
@@ -1304,6 +1380,32 @@ mod tests {
         fn log_long(&self, _: u64) -> Option<String> {
             Some(self.0.into())
         }
+    }
+
+    fn ticket(run: &str, excerpt: &str) -> String {
+        format!(
+            "`CI/x` is red.\n\nRun: {run}\nCommit: c\n\nFailed log tail:\n```\n{excerpt}\n```\n\nFound by the base-branch CI watch."
+        )
+    }
+
+    #[test]
+    fn a_second_job_with_the_same_error_line_attaches_within_one_run() {
+        let line = "error: linking with `lld-link` failed: exit code: 1181";
+        let tasks = vec![(1, ticket("https://x/runs/5", line))];
+        assert_eq!(twin_in_run(&tasks, "https://x/runs/5", line), Some(1));
+        assert_eq!(twin_in_run(&tasks, "https://x/runs/6", line), None);
+    }
+
+    #[test]
+    fn gradle_dumps_differing_only_in_pids_match() {
+        let a = "\"jar transforms Thread 3\" #48 [5471] prio=5 os_prio=0 tid=0x00007f1\n  at java.lang.Thread.sleep\nBuild timed out";
+        let b = "\"jar transforms Thread 7\" #52 [6120] prio=5 os_prio=0 tid=0x00007f9\n  at java.lang.Thread.sleep\nBuild timed out";
+        let tasks = vec![(1, ticket("https://x/runs/5", a))];
+        assert_eq!(twin_in_run(&tasks, "https://x/runs/5", b), Some(1));
+        assert_eq!(
+            twin_in_run(&tasks, "https://x/runs/5", "  at other\nsomething else"),
+            None
+        );
     }
 
     #[test]
