@@ -16,6 +16,12 @@
 #                              No cargo call is started once MASON_CARGO_ONLY_BUDGET_S (600) seconds have
 #                              passed here (s1470): these lines share the cargo suite's time limit. One
 #                              left out is not reported as passed, so the exit scripts run it whole.
+#                              A line whose filters each match a test that passed in this very run (the
+#                              daemon tees the run's stdout to MASON_CARGO_ONLY_RUN_LOG, #1584), and
+#                              match no test that failed or was ignored there, is answered from it and
+#                              not run: the same tree and the same test name answer the line. The
+#                              others run with MASON_CARGO_ONLY_CARGO_ARGS (the suite's runner
+#                              `--config`) right after `cargo test`, to reuse the suite's build.
 #
 # What is allowed in a marked script's code (comments and blank lines are free): `set -euo pipefail`,
 # the `cd` to the repository root, `echo "plain text"`, and `cargo test ...` lines with plain words or
@@ -26,6 +32,29 @@ set -uo pipefail
 mark='# mason: cargo-only'
 cargo_re='^cargo test( [A-Za-z0-9_:./=+@%,-]+| "[^"$`\\]*")*$'
 other_re='^(set -[euo]+( pipefail)?|cd "\$\(dirname "\$0"\)/\.\./\.\."|cd "\$\(git rev-parse --show-toplevel\)"|echo "[^"$`\\]*")$'
+
+# Does the main run's log answer this line? Needs filters, each matching a passing test name and no
+# test that did not pass. Prints nothing and returns 1 when it does not.
+covered_by_run() {
+  local filt=$1 f log=${MASON_CARGO_ONLY_RUN_LOG:-}
+  [ -n "$filt" ] && [ -n "$log" ] && [ -s "$log" ] || return 1
+  local okn badn
+  okn=$(sed -n -E 's/^test (.*) \.\.\. ok( <[0-9.]+s>)?$/\1/p' "$log")
+  badn=$(sed -n -E 's/^test (.*) \.\.\. (FAILED|ignored).*$/\1/p' "$log")
+  set -f
+  for f in $filt; do
+    printf '%s\n' "$okn" | grep -qF -- "$f" || { set +f; return 1; }
+    if [ -n "$badn" ] && printf '%s\n' "$badn" | grep -qF -- "$f"; then set +f; return 1; fi
+  done
+  set +f
+  return 0
+}
+
+# The line with the suite's cargo arguments after `cargo test`.
+with_args() {
+  local a=${MASON_CARGO_ONLY_CARGO_ARGS:-}
+  if [ -n "$a" ]; then printf 'cargo test %s%s\n' "$a" "${1#cargo test}"; else printf '%s\n' "$1"; fi
+}
 
 is_marked() { grep -qxF -- "$mark" "$1"; }
 code_of() { grep -vE '^[[:space:]]*(#|$)' "$1" || true; }
@@ -76,6 +105,7 @@ run_line() {
   local l=$1 bad=$2 out rc n
   out=$(mktemp)
   l=$(printf '%s\n' "$l" | sed -E 's/ (-q|--quiet)( |$)/ /g')
+  l=$(with_args "$l")
   eval "$l" > "$out" 2>&1; rc=$?
   cat "$out"
   if [ $rc -ne 0 ]; then echo "a cargo test line failed: $l" >> "$bad"
@@ -97,7 +127,7 @@ run_group() {
   done <<EOT
 $recs
 EOT
-  cmd="cargo test $key"
+  cmd=$(with_args "cargo test $key")
   if [ $all -eq 0 ] && [ -n "$filters" ]; then cmd="$cmd --$filters"; fi
   out=$(mktemp)
   set -f; eval "$cmd" > "$out" 2>&1; rc=$?; set +f
@@ -156,6 +186,10 @@ run() {
       [ -n "$l" ] || continue
       n=$((n + 1))
       sp=$(split_line "$l")
+      if [ -n "$sp" ] && covered_by_run "${sp#*"$tab"}"; then
+        echo "cargo-only: $id: already passed in this run: $l"
+        continue
+      fi
       if [ -n "$sp" ]; then k=${sp%%"$tab"*}; else k="alone $n"; fi
       # key, script, raw line, filters
       printf '%s\t%s\t%s\t%s\n' "$k" "$id" "$l" "${sp#*"$tab"}" >> "$work/recs"
