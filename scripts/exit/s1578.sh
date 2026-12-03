@@ -12,7 +12,7 @@ for f in crates/*/Cargo.toml; do
     grep -q '^mason-workspace-hack = ' "$f" || { echo "FAIL: $f lacks mason-workspace-hack"; exit 1; }
 done
 # No shared crate resolves different features for different packages.
-python3 -I scripts/workspace-hack.py --check
+python3 -I scripts/lib/workspace-hack.py --check
 
 # A group built after another compiles no external crate again.
 tgt=$(mktemp -d)
