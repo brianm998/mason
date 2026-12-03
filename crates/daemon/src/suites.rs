@@ -2069,12 +2069,25 @@ pub(crate) const CARGO_ONLY_PASSED_ENV: &str = "MASON_CARGO_ONLY_PASSED";
 /// filters go to the end of the template, so the addition cannot live in the template. The helper
 /// is optional: a project without scripts/cargo-only.sh gets nothing added to its status.
 pub(crate) fn with_cargo_only(cmd: &str) -> String {
+    // The run's stdout is copied to a file for cargo-only.sh, which answers a line from the tests
+    // that passed in this run (#1584); the status is kept through a file, as a pipe loses it. A
+    // run that ends without writing it counts as red.
+    let args = CARGO_ONLY_CARGO_ARGS.replace('"', "\\\"");
     format!(
-        "mason_co=0; {{ {cmd}\n}} || mason_co=$?; \
-         if [ -f scripts/cargo-only.sh ]; then bash scripts/cargo-only.sh run || mason_co=$?; fi; \
-         exit $mason_co"
+        "mason_log=$(mktemp); mason_rc=$(mktemp); echo 1 > \"$mason_rc\"; \
+         {{ {{ {cmd}\n}}; echo $? > \"$mason_rc\"; }} | tee \"$mason_log\"; \
+         mason_co=$(cat \"$mason_rc\"); \
+         if [ -f scripts/cargo-only.sh ]; then \
+         MASON_CARGO_ONLY_RUN_LOG=\"$mason_log\" MASON_CARGO_ONLY_CARGO_ARGS=\"{args}\" \
+         bash scripts/cargo-only.sh run || mason_co=$?; fi; \
+         rm -f \"$mason_log\" \"$mason_rc\"; exit $mason_co"
     )
 }
+
+/// The runner `--config` the cargo suite's command carries (.mason/mason.toml), given to the
+/// cargo-only lines so their cargo calls share its build (#1584).
+const CARGO_ONLY_CARGO_ARGS: &str =
+    r#"--config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]'"#;
 
 /// The name a cargo-only script's result has in the cargo suite's output.
 const CARGO_ONLY_PREFIX: &str = "cargo-only/";
