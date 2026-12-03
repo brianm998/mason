@@ -61,6 +61,7 @@ mod hostarchive;
 mod hosted_check;
 mod idle;
 mod introspection_policy;
+mod known_red_output;
 mod landing;
 mod landing_cards;
 mod landing_collect;

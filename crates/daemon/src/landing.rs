@@ -220,6 +220,12 @@ struct State {
     /// A self-update is waiting for the running batches to finish: no new batch starts and
     /// the queues keep what they hold. It only holds batches back; it never changes a verdict.
     draining: bool,
+    /// While draining for checks only: how long the longest of them is expected to run still
+    /// (#1601). `None`: unknown, so no batch is admitted.
+    drain_window: Option<Duration>,
+    /// Projects whose batch was admitted during the drain because it is expected to end before
+    /// the drain would; it runs to its end and the takeover waits for it.
+    admitted: HashSet<ProjectId>,
     /// Per project, the tasks the queue is collecting for: still moving toward landing while a
     /// batch waits out its window. Empty when nothing waits on anyone.
     collecting: HashMap<ProjectId, Vec<u64>>,
@@ -341,12 +347,76 @@ impl Landing {
 
     /// Hold new batches back (`true`) or let them start again. Queued tasks keep their place.
     pub fn set_draining(&self, on: bool) {
-        self.lock().draining = on;
+        {
+            let mut g = self.lock();
+            g.draining = on;
+            g.drain_window = None;
+            g.admitted.clear();
+        }
         self.wake();
+    }
+
+    /// The window of the checks the drain waits for (#1601); wakes landing when it changes.
+    pub fn set_drain_window(&self, w: Option<Duration>) {
+        let changed = {
+            let mut g = self.lock();
+            let changed = g.drain_window.is_some() != w.is_some();
+            g.drain_window = w;
+            changed
+        };
+        if changed {
+            self.wake();
+        }
+    }
+
+    /// While draining: may a batch start in `p` now? Only with no batch running there and one
+    /// of the `typical` length that fits the window. An admitted project's batch is no longer
+    /// held back; one that no longer fits is held again.
+    pub fn drain_admits(&self, p: ProjectId, typical: Option<Duration>) -> bool {
+        let mut g = self.lock();
+        if !g.draining {
+            return true;
+        }
+        if g.running.get(&p).is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+        let ok = crate::drainfill::admits(g.drain_window, typical);
+        if ok {
+            g.admitted.insert(p);
+        } else {
+            g.admitted.remove(&p);
+        }
+        ok
+    }
+
+    /// Does the drain hold back the batch work of project `p` (new batches, and the runs of a
+    /// batch between boundaries)? Not for a batch admitted by [`Landing::drain_admits`].
+    pub fn holds_batch_work(&self, p: ProjectId) -> bool {
+        let g = self.lock();
+        g.draining && !g.admitted.contains(&p)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_running(&self, p: ProjectId, on: bool) {
+        let mut g = self.lock();
+        let r = g.running.entry(p).or_default();
+        r.clear();
+        if on {
+            r.push(Running {
+                slot: 0,
+                footprint: Footprint::default(),
+                link: Arc::new(Link::default()),
+            });
+        }
     }
 
     pub fn draining(&self) -> bool {
         self.lock().draining
+    }
+
+    /// The project's batches are held back for the network.
+    pub fn offline(&self, p: ProjectId) -> bool {
+        self.lock().offline.contains_key(&p)
     }
 
     /// Hold the project's batches back until, after `wait`, a fetch of the base works.
@@ -1356,11 +1426,16 @@ fn form_and_start(
         return (0, None);
     }
     if d.landing.draining() {
-        // A self-update is waiting for the running batches: nothing new starts, and the
-        // queue is left as it is. `set_draining(false)` wakes this again. A deliberate hold
-        // is not idleness.
-        d.landing.lock().idle_ms.remove(&pid);
-        return (waiting.len(), Some(Duration::from_secs(1)));
+        // A self-update is waiting for the running batches and checks: nothing new starts,
+        // unless a batch is expected to end before the drain would (#1601). The queue is left
+        // as it is. `set_draining(false)` wakes this again. A deliberate hold is not idleness.
+        let typical = d
+            .project(pid)
+            .and_then(|p| crate::drainfill::typical_batch(d, &p.id));
+        if !d.landing.drain_admits(pid, typical) {
+            d.landing.lock().idle_ms.remove(&pid);
+            return (waiting.len(), Some(Duration::from_secs(1)));
+        }
     }
     if let Some(wait) = network_held(d, pid) {
         // A deliberate hold is not idleness.
@@ -1591,7 +1666,7 @@ fn start(
     link.set_ahead(ahead);
     let slot = {
         let mut g = d.landing.lock();
-        if g.draining {
+        if g.draining && !g.admitted.contains(&pid) {
             // A drain began after the look at the queue: put the tasks back, start nothing.
             let q = g.waiting.entry(pid).or_default();
             for w in members {
@@ -2212,7 +2287,7 @@ impl Runner {
                     }))
                 }
                 Tip::Assembling if !l.failed() => {
-                    if self.d.landing.draining() {
+                    if self.d.landing.holds_batch_work(self.pid) {
                         break None;
                     }
                     if beat.elapsed() >= Duration::from_secs(5) {
@@ -5363,7 +5438,7 @@ impl Runner {
     /// An update is waiting to take over: a batch between runs stops at the next boundary
     /// with its results kept (s705).
     fn yield_now(&self) -> bool {
-        if self.d.landing.draining() {
+        if self.d.landing.holds_batch_work(self.pid) {
             self.yielded
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             true
@@ -5724,6 +5799,9 @@ impl Runner {
     /// Record one look at a pending run and raise or clear the "CI has not changed" alert.
     /// `at` is (CI branch, run id, run URL or empty).
     ///
+    /// A run that shows no job at all for the stretch (s1610) is treated the same way; `empty`
+    /// is told apart by the caller from `detail` for its note.
+    ///
     /// A run none of whose jobs has a runner (s1470) is told apart. While the batch has not
     /// re-dispatched, no alert is raised and the answer is `true`: the caller dispatches the
     /// run again. After that the alert is raised under a key no diagnosis reads
@@ -5738,7 +5816,7 @@ impl Runner {
         at: (&str, &str, &str),
         detail: &[CiRunJobs],
     ) -> bool {
-        use mason_core::ci_stuck::{no_runner, span, stuck_for, Look};
+        use mason_core::ci_stuck::{never_started, no_runner, span, stuck_for, Look};
         let mut sum = CiJobCounts::default();
         for w in detail {
             sum.merge(&w.jobs);
@@ -5778,7 +5856,8 @@ impl Runner {
             .iter()
             .map(|w| (w.jobs.total, w.jobs.queued))
             .collect();
-        let starved = no_runner(&workflows);
+        let empty = never_started(&workflows);
+        let starved = no_runner(&workflows) || empty;
         let again = self
             .redispatched
             .lock()
@@ -5819,9 +5898,15 @@ impl Runner {
             span(quiet - quiet % after_s)
         );
         let (key, other, text) = if starved {
-            let text = format!(
-                "{text}; already dispatched again once, so MASON leaves it to you: the cause is outside the code"
-            );
+            let text = if empty {
+                format!(
+                    "{text}; CI never started: already dispatched again once, so MASON leaves it to you: the cause is outside the code"
+                )
+            } else {
+                format!(
+                    "{text}; already dispatched again once, so MASON leaves it to you: the cause is outside the code"
+                )
+            };
             (outside_key.as_str(), key, text)
         } else {
             (key, outside_key.as_str(), text)
@@ -5852,6 +5937,8 @@ impl Runner {
         let skipped = std::cell::Cell::new(false);
         let looks = std::cell::RefCell::new(Vec::<mason_core::ci_stuck::Look>::new());
         let stuck_key = self.alert_key("ci-stuck");
+        // Why the last stall asked for a re-dispatch when it was no job at all (s1610).
+        let no_jobs = std::cell::RefCell::new(None::<&str>);
         // The commit until the trigger names the run.
         let mut run_id = sha.clone();
         let r = loop {
@@ -5886,15 +5973,28 @@ impl Runner {
                                 .unwrap_or_default();
                         }
                         // No verdict changes here: it alerts, or asks for the re-dispatch.
-                        self.watch_stuck(
+                        let again = self.watch_stuck(
                             &mut looks.borrow_mut(),
                             &stuck_key,
                             started.elapsed().as_secs(),
                             cfg.stuck_after_s,
                             (&name, &run, &url),
                             &detail,
-                        )
-                        .then_some(CiState::Pending)
+                        );
+                        if again {
+                            let jobs: Vec<(u64, u64)> = detail
+                                .iter()
+                                .map(|w| (w.jobs.total, w.jobs.queued))
+                                .collect();
+                            *no_jobs.borrow_mut() = if !mason_core::ci_stuck::never_started(&jobs) {
+                                None
+                            } else if detail.is_empty() {
+                                Some("no workflow run exists for it, so GitHub dropped the trigger")
+                            } else {
+                                Some("the workflow run lists no job")
+                            };
+                        }
+                        again.then_some(CiState::Pending)
                     }
                     done => Some(done),
                 })
@@ -5910,11 +6010,18 @@ impl Runner {
             match self.push_candidate(wt, "ci", &next) {
                 Ok((_, id)) => {
                     self.drop_candidate(&name, ref_id);
-                    let note = format!(
-                        "CI on {name} got no runner for {}: {}, re-dispatched once as {next} for want of a runner",
-                        mason_core::ci_stuck::span(cfg.stuck_after_s),
-                        runs_cancelled(cancelled)
-                    );
+                    let note = match no_jobs.borrow_mut().take() {
+                        Some(why) => format!(
+                            "CI on {name} showed no job for {} ({why}): {}, re-dispatched once as {next} for want of a job",
+                            mason_core::ci_stuck::span(cfg.stuck_after_s),
+                            runs_cancelled(cancelled)
+                        ),
+                        None => format!(
+                            "CI on {name} got no runner for {}: {}, re-dispatched once as {next} for want of a runner",
+                            mason_core::ci_stuck::span(cfg.stuck_after_s),
+                            runs_cancelled(cancelled)
+                        ),
+                    };
                     let _ = self.d.store.append_batch_note(batch, &note);
                     self.say(&note);
                     *self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);

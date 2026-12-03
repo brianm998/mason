@@ -191,3 +191,33 @@ fn running_jobs_that_say_nothing_are_not_cancelled() {
     wait_for("the task to land", 90, || w.landed(t));
     assert!(!finished_note(&w).contains("re-dispatched"));
 }
+
+/// s1610 (decision 1600): a run that shows no job at all is dispatched again once; a second
+/// one raises the outside alert, which no diagnosis reads.
+#[test]
+fn a_run_with_no_job_is_dispatched_again_once_then_left_to_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = counted(dir.path(), "echo pending");
+    let t = w.task("never started", &[("x/ok.txt", "1")]);
+    let mut alert = (String::new(), String::new());
+    wait_for("the outside alert", 90, || {
+        mason_daemon::attention::alerts_now(&w.d)
+            .into_iter()
+            .find(|(k, _, _)| k.contains("ci-stuck"))
+            .is_some_and(|(k, _, text)| {
+                alert = (k, text);
+                true
+            })
+    });
+    assert!(alert.0.ends_with(":ci-stuck-outside:b1"), "{alert:?}");
+    assert!(alert.1.contains("CI never started"), "{alert:?}");
+    assert_eq!(lines(&dir.path().join("triggers")).len(), 2);
+    std::fs::write(dir.path().join("release"), "green\n").unwrap();
+    wait_for("the task to land", 90, || w.landed(t));
+    let note = finished_note(&w);
+    assert!(
+        note.contains("re-dispatched once as mason/ci/scratch-b1-")
+            && note.contains("for want of a job"),
+        "{note}"
+    );
+}

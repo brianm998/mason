@@ -58,8 +58,22 @@ fn strip_stamp(line: &str) -> &str {
 pub fn failing_tests(log: &str) -> BTreeMap<String, String> {
     let lines: Vec<&str> = log.lines().map(|l| strip_stamp(l).trim_end()).collect();
     let mut out = BTreeMap::new();
+    // Result lines inside a failing test's `---- name stdout ----` block are its output, not
+    // results (#1615).
+    let mut in_block = false;
     for l in &lines {
         let t = l.trim_start();
+        if t.starts_with("---- ") && t.ends_with(" stdout ----") {
+            in_block = true;
+            continue;
+        }
+        if in_block {
+            if t == "failures:" || t.starts_with("---- ") || t.starts_with("test result:") {
+                in_block = false;
+            } else {
+                continue;
+            }
+        }
         if let Some(rest) = t.strip_prefix("FAILED: scripts/exit/") {
             if let Some(n) = rest
                 .split_whitespace()
@@ -158,6 +172,15 @@ pub fn feedback_lines(log: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fake_failed_line_in_a_captured_block_is_not_a_failing_test() {
+        let log = "test real::one ... FAILED\n\nfailures:\n\n---- real::one stdout ----\n\
+                   test x::y ... FAILED\nthread panicked\n\nfailures:\n    real::one\n\n\
+                   test result: FAILED. 0 passed; 1 failed\ntest later::two ... FAILED\n";
+        let got: Vec<String> = failing_tests(log).into_keys().collect();
+        assert_eq!(got, ["later::two", "real::one"]);
+    }
 
     const PY_BASE: &str = "2026-11-11T10:00:00.1234567Z FAILED pipeline/tests/test_impact.py::test_no_top_level_source_directory_is_unmapped - AssertionError: ['.mason']\n2026-11-11T10:00:01.0000000Z 1 failed, 40 passed";
     const PY_BATCH: &str = "FAILED pipeline/tests/test_impact.py::test_no_top_level_source_directory_is_unmapped - AssertionError: ['.mason', 'scripts']";

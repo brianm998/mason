@@ -48,6 +48,13 @@ pub fn no_runner(workflows: &[(u64, u64)]) -> bool {
             .all(|&(total, queued)| total > 0 && queued == total)
 }
 
+/// The CI shows no job at all: no workflow run exists, or none lists a job (s1610, decision
+/// 1600). Told apart from [`no_runner`]: nothing is queued, nothing started.
+/// `workflows` is `(jobs listed, jobs queued)` per workflow run, as for [`no_runner`].
+pub fn never_started(workflows: &[(u64, u64)]) -> bool {
+    workflows.iter().all(|&(total, _)| total == 0)
+}
+
 /// "45 min", "2 h 5 min", "30 s".
 pub fn span(secs: u64) -> String {
     match secs {
@@ -126,6 +133,16 @@ mod tests {
         assert!(!no_runner(&[(2, 2), (4, 0)]));
         // A finished workflow lists no job in the pending detail.
         assert!(!no_runner(&[(2, 2), (0, 0)]));
+    }
+
+    #[test]
+    fn a_run_with_no_job_at_all_never_started() {
+        assert!(never_started(&[]));
+        assert!(never_started(&[(0, 0)]));
+        assert!(never_started(&[(0, 0), (0, 0)]));
+        assert!(!never_started(&[(3, 3)]));
+        assert!(!never_started(&[(0, 0), (2, 0)]));
+        assert!(!no_runner(&[]) && !no_runner(&[(0, 0)]));
     }
 
     #[test]

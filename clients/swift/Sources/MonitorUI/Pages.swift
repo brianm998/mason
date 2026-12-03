@@ -20,7 +20,9 @@ struct MainPane: View {
             case .home: HomePage(model: model)
             case .task(let id): TaskDetailPage(model: model, id: id)
             case .landing: LandingPage(model: model)
-            case .landingBatch, .landingHistory, .landingDebts: LandingStubPage(model: model, page: model.page)
+            case .landingBatch(let id): LandingBatchPage(model: model, id: id)
+            case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
+            case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
             case .usage: UsagePage(model: model)
             case .pipeline: EditorPage(model: model)
             case .health: HealthPage(model: model)
@@ -897,22 +899,6 @@ struct ProjectLandingCard: View {
                 TaskLink(title: landingItemText(i), font: theme.body()) { model.go(.task(i.task)) }
             }
         }
-    }
-}
-
-/// The detail pages of the Landing cards are another ticket; their routes say so until then.
-struct LandingStubPage: View {
-    @Environment(\.theme) var theme
-    let model: MonitorModel
-    let page: Page
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing) {
-            Button("Back to Landing") { model.go(.landing) }
-            Text("Not built yet.").font(theme.body()).foregroundStyle(theme.muted)
-        }
-        .padding(theme.spacingLarge)
-        .accessibilityIdentifier("landing-stub")
     }
 }
 

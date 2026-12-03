@@ -151,6 +151,9 @@ pub struct TaskFact {
     /// The step is held for the owner's approval of a self-hosting change: a silent host
     /// is waiting for a decision, not stuck.
     pub held: bool,
+    /// A land-step task that only waits its turn: queued behind another batch, or held by a
+    /// takeover drain or the network. It posts no progress; the landing findings judge the queue.
+    pub queued_to_land: bool,
     /// Of `in_state_ms`, a landing's CI time in which it completed jobs: `stuck:long` does not
     /// count it for a landing. Other states ignore it.
     pub ci_progress_ms: u64,
@@ -648,10 +651,11 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     for (t, ms) in &x.silent_hosts {
         // A host waiting on a resource is reported by stuck:wait, not as silent.
         // A host held for the owner's approval waits for a decision, not a resource.
+        // A land step queued to land waits its turn (s1611).
         let waiting = x
             .tasks
             .iter()
-            .any(|k| k.id == *t && (k.waiting.is_some() || k.held));
+            .any(|k| k.id == *t && (k.waiting.is_some() || k.held || k.queued_to_land));
         if *ms > l.host_silent_ms && !waiting {
             out.push(f(
                 format!("stuck:host:{t}"),
@@ -999,6 +1003,7 @@ mod tests {
             pool_wait: false,
             capacity_wait_ms: 0,
             held: false,
+            queued_to_land: false,
             ci_progress_ms: 0,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
@@ -1052,6 +1057,7 @@ mod tests {
                 pool_wait,
                 capacity_wait_ms: capacity_min * MIN,
                 held: false,
+                queued_to_land: false,
                 ci_progress_ms: 0,
             }],
             rounds: vec![RoundFact {
@@ -1162,6 +1168,7 @@ mod tests {
                 pool_wait: false,
                 capacity_wait_ms: 0,
                 held: false,
+                queued_to_land: false,
                 ci_progress_ms: 0,
             }],
             rounds: vec![RoundFact {
@@ -1201,6 +1208,7 @@ mod tests {
                 pool_wait: false,
                 capacity_wait_ms: 0,
                 held: false,
+                queued_to_land: false,
                 ci_progress_ms: 0,
             }],
             load_pct: Some(40),
@@ -1223,6 +1231,7 @@ mod tests {
             pool_wait: false,
             capacity_wait_ms: 0,
             held: false,
+            queued_to_land: false,
             ci_progress_ms: 0,
         };
         let x = Facts {
@@ -1267,6 +1276,33 @@ mod tests {
     }
 
     #[test]
+    fn a_land_step_queued_to_land_is_not_a_silent_host() {
+        let mut t = TaskFact {
+            id: 9,
+            state: "landing".into(),
+            is_step: true,
+            in_state_ms: 2 * H,
+            silent_ms: 2 * H,
+            queued_to_land: true,
+            ..Default::default()
+        };
+        let x = Facts {
+            tasks: vec![t.clone()],
+            silent_hosts: vec![(9, 2 * H)],
+            ..Default::default()
+        };
+        assert!(!keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string()));
+        // In a running batch whose log is silent, it is still reported.
+        t.queued_to_land = false;
+        let x = Facts {
+            tasks: vec![t],
+            silent_hosts: vec![(9, 2 * H)],
+            ..Default::default()
+        };
+        assert!(keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string()));
+    }
+
+    #[test]
     fn a_task_far_past_its_usual_time_without_progress_is_stuck() {
         let mut t = TaskFact {
             id: 7,
@@ -1280,6 +1316,7 @@ mod tests {
             pool_wait: false,
             capacity_wait_ms: 0,
             held: false,
+            queued_to_land: false,
             ci_progress_ms: 0,
         };
         let x = Facts {
@@ -1317,6 +1354,7 @@ mod tests {
             pool_wait: true,
             capacity_wait_ms: 0,
             held: false,
+            queued_to_land: false,
             ci_progress_ms: 0,
         };
         let x = |t: &TaskFact| Facts {
@@ -1406,6 +1444,7 @@ mod tests {
             pool_wait: false,
             capacity_wait_ms: 0,
             held: false,
+            queued_to_land: false,
             ci_progress_ms: 0,
         }
     }

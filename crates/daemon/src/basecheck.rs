@@ -298,6 +298,9 @@ pub struct Seen<'a> {
     pub base: &'a str,
     pub cmd: &'a str,
     pub log_tail: &'a str,
+    /// Where a GitHub run found it ("ran on GitHub (...), run <url>"), when it ran there: the
+    /// task names the run so the agent can fetch its logs with `fetch_ci` (decision 1450).
+    pub run: Option<&'a str>,
     /// A fix task that landed with the test still red: the new task links it.
     pub follows: Option<u64>,
 }
@@ -321,6 +324,29 @@ fn existing_group(d: &std::sync::Arc<crate::daemon::Daemon>, s: &Seen, class: &s
     open.first().map(|t| Fix::Task(t.id.0))
 }
 
+/// The names once each, in order: a test seen twice is one test (#1615).
+fn distinct(tests: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for t in tests {
+        if !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+/// The line of a task body that names the GitHub run a failure was seen in.
+fn run_note(run: Option<&str>) -> String {
+    match run {
+        Some(r) if !r.is_empty() => format!(
+            "\n\nSeen in a GitHub run: {r}. Its job logs are not in this task's folder yet: \
+             ask `fetch_ci` for that run (by its number, from the address above) to list the \
+             jobs and download the failed job's whole log before you read the tail below."
+        ),
+        _ => String::new(),
+    }
+}
+
 /// One fix for `tests`, which failed together at one base (s512): a task already open for
 /// any of them, or for their class at this base, or one new urgent task naming all of them.
 /// Tests of different classes are filed separately by the caller.
@@ -330,6 +356,8 @@ fn file_group(
     tests: &[String],
 ) -> Option<Fix> {
     let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
+    let tests = distinct(tests);
+    let tests = tests.as_slice();
     for t in tests {
         if let Some(f) = existing_fix_in(d, s.project, s.project_name, t) {
             return Some(f);
@@ -379,11 +407,12 @@ fn file_group(
         format!("\n\n{}", class_marker(c, s.base))
     });
     let all = tests.join(" ");
+    let run = run_note(s.run);
     let body = format!(
         "{names} {verb} on `{}` ({found}), so {} for every \
          task that runs `{}` there. Tasks that hit it are excused (it fails without their \
          change) until this lands. This task's own test step is not excused for {}: \
-         {} must pass.{list}{marker}\n\nCommand at the base:\n```\n{}\n```\n\nOutput tail:\n```\n{}\n```\n\n\
+         {} must pass.{list}{marker}{run}\n\nCommand at the base:\n```\n{}\n```\n\nOutput tail:\n```\n{}\n```\n\n\
          Filed by the known-red ledger (decision 0225). Reds of the same class at this base \
          are added to this task rather than filed again (decision 0505).{}{}",
         s.base,
@@ -426,6 +455,7 @@ pub(crate) fn fix_for(c: &Ctx, test: &str, base: &str, cmd: &str, log_tail: &str
         base,
         cmd,
         log_tail,
+        run: None,
         follows: None,
     };
     file_fix(&c.d, &s, test)
@@ -499,7 +529,7 @@ pub fn record_red(
     let mut out: Vec<(String, Option<Fix>)> = vec![];
     // Tests with no fix yet, in order; grouped by class below.
     let mut todo: Vec<String> = vec![];
-    for t in tests {
+    for t in &distinct(tests) {
         if !mason_testing::gates::is_test_name(t) {
             continue;
         }
@@ -824,6 +854,7 @@ pub fn excuse(
         base: &base,
         cmd: base_cmd,
         log_tail: &tail,
+        run: None,
         follows: None,
     };
     let fixes = record_red(&c.d, &c.step.name, &seen, &tests);

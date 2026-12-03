@@ -1665,6 +1665,14 @@ fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginPa
 
 // ---- one suite -------------------------------------------------------------
 
+/// The project of a landing batch's own run (`task` is `None`), for the drain's door (#1601).
+fn batch_project(who: &Who) -> Option<ProjectId> {
+    who.task
+        .is_none()
+        .then(|| who.d.project_id_by_name(&who.project))
+        .flatten()
+}
+
 /// Who is running, for skips and cancellation.
 #[derive(Clone)]
 struct Who {
@@ -3384,7 +3392,9 @@ fn run_suite(
                 }
                 // A landing batch's run stops at the boundary for a waiting update (s705, s739):
                 // the immediate rerun is one more run, so it is left to the next batch.
-                let yielding = who.task.is_none() && d.landing.draining();
+                let yielding = who.task.is_none()
+                    && d.project_id_by_name(&who.project)
+                        .map_or_else(|| d.landing.draining(), |p| d.landing.holds_batch_work(p));
                 let rerun = if failures.is_empty() || yielding {
                     None
                 } else {
@@ -3483,7 +3493,14 @@ fn run_suite(
                         .collect(),
                     _ => vec![],
                 };
-                let fixes = record_known_red(who, suite, &tree.base, &known_red, &j.output);
+                let fixes = record_known_red(
+                    who,
+                    suite,
+                    &tree.base,
+                    &known_red,
+                    &j.output,
+                    ran.ran_on.as_deref(),
+                );
                 match class {
                     RedClass::Environmental { signature, advice } => {
                         env_down(who, def, suite, cwd, dev.as_ref());
@@ -3717,6 +3734,25 @@ fn requeue_units(
     }
 }
 
+/// The excerpt a ledger-filed task quotes: the captured output of the first failing test (its
+/// `---- name stdout ----` block), else the last lines. A sharded run's last lines may belong to
+/// a shard that passed (#1615).
+fn failure_tail(output: &str, tests: &[String]) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    for t in tests {
+        let head = format!("---- {t} stdout ----");
+        if let Some(at) = lines.iter().position(|l| l.trim() == head) {
+            return lines[at..]
+                .iter()
+                .take(30)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    tail(output, 30)
+}
+
 /// Add the tests seen red at the base to the ledger and file one fix task each (the first
 /// time only). Returns a note naming the fixes, or nothing.
 fn record_known_red(
@@ -3725,6 +3761,7 @@ fn record_known_red(
     base: &str,
     tests: &[String],
     output: &str,
+    ran_on: Option<&str>,
 ) -> String {
     if tests.is_empty() {
         return String::new();
@@ -3732,7 +3769,7 @@ fn record_known_red(
     let Some(pid) = who.d.project_id_by_name(&who.project) else {
         return String::new();
     };
-    let tail = tail(output, 30);
+    let tail = failure_tail(output, tests);
     let seen = crate::basecheck::Seen {
         project: pid,
         project_name: &who.project,
@@ -3741,6 +3778,7 @@ fn record_known_red(
         base,
         cmd: &suite.command,
         log_tail: &tail,
+        run: ran_on.filter(|r| r.contains("GitHub")),
         follows: None,
     };
     let fixes = crate::basecheck::record_red(&who.d, &suite.name, &seen, tests);
@@ -4073,6 +4111,7 @@ fn lease_suite(
     expected_ms: Option<u64>,
     label: Option<&str>,
     suite: &Suite,
+    batch: Option<ProjectId>,
 ) -> Leased {
     match check() {
         Stop::Skipped => return Leased::Skipped,
@@ -4081,7 +4120,12 @@ fn lease_suite(
     }
     // The door of a takeover (#1329): a suite that has not begun waits while one drains.
     let d = &c.d;
-    let open = crate::livework::Live::hold_new(&|| d.landing.draining(), &|| check() == Stop::No);
+    // A landing batch admitted during the drain (#1601) is not held at the door.
+    let held = || match batch {
+        Some(p) => d.landing.holds_batch_work(p),
+        None => d.landing.draining(),
+    };
+    let open = crate::livework::Live::hold_new(&held, &|| check() == Stop::No);
     if !open {
         return match check() {
             Stop::Skipped => Leased::Skipped,
@@ -5498,6 +5542,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     estimate(&who, &name, "build"),
                     None,
                     &suite,
+                    batch_project(&who),
                 );
                 let build_from = now_ms();
                 note_phase(&who, &name, "wait", wait_from, build_from, None);
@@ -5605,6 +5650,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     estimate(&who, &name, "run"),
                     label.as_deref(),
                     &suite,
+                    batch_project(&who),
                 );
                 note_phase(&who, &name, "wait", wait_from, now_ms(), None);
                 if let Leased::Gone = leased {
@@ -6236,7 +6282,15 @@ impl RepeatStep<'_> {
             self.c.release_lease();
             let needs = run_needs(&self.c.def, &self.c.step, suite);
             who.env = held_env(self.c, &needs);
-            match lease_suite(self.c, needs, &who.check(&suite.name), None, None, suite) {
+            match lease_suite(
+                self.c,
+                needs,
+                &who.check(&suite.name),
+                None,
+                None,
+                suite,
+                batch_project(&who),
+            ) {
                 Leased::Got => {}
                 other => return Err(other),
             }
@@ -8400,6 +8454,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 base: &tip,
                 cmd: &suite.command,
                 log_tail: &seen_tail,
+                run: None,
                 follows: Some(task.0),
             };
             crate::basecheck::follow_up(d, &name, &seen, t);
