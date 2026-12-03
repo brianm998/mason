@@ -508,9 +508,39 @@ fn regex_line(r: &RegexPair, l: &str) -> Option<Case> {
     Some(case)
 }
 
+/// Tracks libtest's `---- NAME stdout ----` blocks: what a failing test printed is that test's
+/// own output, so a `test x::y ... FAILED` line inside it is text, not a result. A block runs
+/// until `failures:`, the next `---- ` header or `test result:`.
+#[derive(Default)]
+pub(crate) struct CapturedBlock {
+    open: bool,
+}
+
+impl CapturedBlock {
+    /// True when `l` is inside a captured block (or is its header) and so is not a result.
+    pub(crate) fn inside(&mut self, l: &str) -> bool {
+        let t = l.trim();
+        if t.starts_with("---- ") && t.ends_with(" stdout ----") {
+            self.open = true;
+            return true;
+        }
+        if self.open
+            && (t == "failures:" || t.starts_with("---- ") || t.starts_with("test result:"))
+        {
+            self.open = false;
+        }
+        self.open
+    }
+}
+
 fn regex_lines(text: &str, suite: &Suite) -> Result<Vec<Case>, String> {
     let r = regex_pair(suite)?;
-    Ok(text.lines().filter_map(|l| regex_line(&r, l)).collect())
+    let mut block = CapturedBlock::default();
+    Ok(text
+        .lines()
+        .filter(|l| !block.inside(l))
+        .filter_map(|l| regex_line(&r, l))
+        .collect())
 }
 
 // ---- one line at a time ----------------------------------------------------
@@ -525,7 +555,7 @@ pub(crate) enum LineParser {
     Nextest(Regex),
     Pytest((Regex, Regex)),
     Gradle(Regex),
-    Regex(RegexPair),
+    Regex(RegexPair, std::cell::RefCell<CapturedBlock>),
 }
 
 impl LineParser {
@@ -538,7 +568,7 @@ impl LineParser {
             ParserKind::Nextest => LineParser::Nextest(nextest_re()),
             ParserKind::Pytest => LineParser::Pytest(pytest_re()),
             ParserKind::Gradle => LineParser::Gradle(gradle_re()),
-            ParserKind::Regex => LineParser::Regex(regex_pair(suite).ok()?),
+            ParserKind::Regex => LineParser::Regex(regex_pair(suite).ok()?, Default::default()),
             ParserKind::Junit | ParserKind::Playwright | ParserKind::Cucumber => return None,
         })
     }
@@ -556,7 +586,13 @@ impl LineParser {
             LineParser::Nextest(r) => nextest_line(r, l),
             LineParser::Pytest(r) => pytest_line(r, l),
             LineParser::Gradle(r) => gradle_line(r, l),
-            LineParser::Regex(r) => regex_line(r, l),
+            LineParser::Regex(r, b) => {
+                if b.borrow_mut().inside(l) {
+                    None
+                } else {
+                    regex_line(r, l)
+                }
+            }
         }
     }
 }
@@ -586,6 +622,44 @@ mod build_failure_names {
             a.iter().all(|c| matches!(c.status, Status::Fail(_))),
             "counts and verdicts unchanged"
         );
+    }
+}
+
+#[cfg(test)]
+mod captured_output {
+    use super::*;
+
+    fn suite() -> Suite {
+        let mut s = Suite::new("s", "x", ParserKind::Regex);
+        s.pass_regex = Some(r"^test (.+) \.\.\. ok$".into());
+        s.fail_regex = Some(r"^test (.+) \.\.\. FAILED$".into());
+        s
+    }
+
+    const LOG: &str = "test real::one ... FAILED\ntest real::two ... ok\n\nfailures:\n\n\
+        ---- real::one stdout ----\ntest x::y ... FAILED\ntest x::y ... FAILED\n\
+        thread 'real::one' panicked\n\nfailures:\n    real::one\n\n\
+        test result: FAILED. 1 passed; 1 failed\n";
+
+    #[test]
+    fn a_fake_failed_line_in_a_captured_block_is_not_a_result() {
+        let r = regex_lines(LOG, &suite()).unwrap();
+        let got: Vec<_> = r.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(got, ["real::one", "real::two"]);
+    }
+
+    #[test]
+    fn a_real_failure_after_a_block_is_still_counted() {
+        let log = format!("{LOG}test later::fail ... FAILED\n");
+        let r = regex_lines(&log, &suite()).unwrap();
+        assert!(r.iter().any(|c| c.name == "later::fail"));
+    }
+
+    #[test]
+    fn the_live_parser_skips_the_block_too() {
+        let p = LineParser::new(ParserKind::Regex, &suite()).unwrap();
+        let n = LOG.lines().filter_map(|l| p.line(l)).count();
+        assert_eq!(n, 2);
     }
 }
 
