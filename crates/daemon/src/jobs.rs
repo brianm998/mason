@@ -1745,6 +1745,7 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
             note_file: c
                 .task_dir()
                 .join(format!("weakening-note-repair-r{}.txt", c.run.0)),
+            waived: Some(waiver_of(&c.d, c.task)),
         }),
         None,
         crate::contentscan::Source::new(&c.d.cfg.config_dir, &c.project.id),
@@ -4902,12 +4903,31 @@ fn change_validator(
             if let Ok((found, notes)) =
                 crate::selfguard::submission_scan(&wt, &base_ref, &w.base, "HEAD")
             {
-                if !found.is_empty() {
+                let waived = !found.is_empty()
+                    && w.holds == crate::config::Holds::Review
+                    && w.waived.as_ref().is_some_and(|f| {
+                        crate::selfguard::submission_hash(&wt, &base_ref, &w.base, "HEAD")
+                            .is_ok_and(|h| f(&h))
+                    });
+                if waived {
+                    // The owner waived exactly this diff (#1600): accepted, findings kept.
+                    let list: Vec<String> = found
+                        .iter()
+                        .map(crate::selfguard::describe_finding)
+                        .collect();
+                    let _ = std::fs::write(
+                        &w.note_file,
+                        format!(
+                            "Findings the owner waived for this exact diff:\n{}\n",
+                            list.join("\n")
+                        ),
+                    );
+                } else if !found.is_empty() {
                     match w.holds {
                         crate::config::Holds::Review => {
                             for f in &found {
                                 problems.push(format!(
-                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it",
+                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive this exact diff (any later commit needs a new waiver)",
                                     crate::selfguard::describe_finding(f)
                                 ));
                             }
@@ -5051,6 +5071,17 @@ struct WeakeningCheck {
     base: String,
     holds: crate::config::Holds,
     note_file: PathBuf,
+    /// Has the owner waived the weakening findings of the diff with this hash (#1600)?
+    waived: Option<Waived>,
+}
+
+/// Asked with the hash of the submitted diff: is there an owner-approved waiver for exactly it?
+type Waived = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The waiver lookup for a task: the owner-approved hold for the same diff hash.
+fn waiver_of(d: &Arc<Daemon>, task: TaskId) -> Waived {
+    let d = d.clone();
+    Arc::new(move |hash| crate::selfguard::waiver_covers(&d, task, hash))
 }
 
 /// The agent CLI for this project's provider, under the step host and, if the
@@ -5772,6 +5803,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 base: c.project.base.clone(),
                 holds: s.holds,
                 note_file: dir.join(format!("weakening-note-r{}.txt", c.run.0)),
+                waived: Some(waiver_of(&c.d, c.task)),
             }),
             Some(PlannedChange {
                 plan: {
@@ -8676,6 +8708,7 @@ mod tests {
                 base: "main".into(),
                 holds,
                 note_file: note.clone(),
+                waived: None,
             }),
             None,
             Default::default(),
@@ -8799,6 +8832,62 @@ mod tests {
         // A project that is not self-hosting is not scanned.
         let (r, _) = submit_with("cargo test @OT@", None);
         assert!(r.is_ok());
+    }
+
+    #[test]
+    fn an_owner_waiver_clears_the_refusal_for_that_diff_only() {
+        let dir = tempfile::tempdir().unwrap().keep();
+        sh(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("scripts/run.sh"), "echo hi\n").unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-qm", "init"]);
+        sh(&dir, &["checkout", "-q", "-b", "work"]);
+        let weaker = |n: u32| {
+            std::fs::write(
+                dir.join("scripts/run.sh"),
+                format!("echo hi\ncargo test @OT@\necho {n}\n")
+                    .replace("@OT@", concat!("|", "| true")),
+            )
+            .unwrap();
+            sh(&dir, &["commit", "-qam", "work"]);
+            git::rev_parse(&dir, "HEAD").unwrap()
+        };
+        let waived: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+        let note = dir.join("note.txt");
+        let w = waived.clone();
+        let v = change_validator(
+            dir.clone(),
+            "main".into(),
+            "work".into(),
+            mason_definition::Capabilities::now(),
+            Some(WeakeningCheck {
+                base: "main".into(),
+                holds: crate::config::Holds::Review,
+                note_file: note.clone(),
+                waived: Some(Arc::new(move |h| w.lock().unwrap().as_deref() == Some(h))),
+            }),
+            None,
+            Default::default(),
+            Box::new(|| false),
+        );
+        let head = weaker(1);
+        assert!(v("submit_change", &serde_json::json!({"head": head})).is_err());
+        // The owner waives this diff.
+        *waived.lock().unwrap() =
+            Some(crate::selfguard::submission_hash(&dir, "main", "main", "work").unwrap());
+        assert_eq!(
+            v("submit_change", &serde_json::json!({"head": head})),
+            Ok(())
+        );
+        let text = std::fs::read_to_string(&note).unwrap();
+        assert!(
+            text.contains("waived") && text.contains("scripts/run.sh:2"),
+            "{text}"
+        );
+        // One more commit is a new diff: refused again.
+        let head = weaker(2);
+        assert!(v("submit_change", &serde_json::json!({"head": head})).is_err());
     }
 
     #[test]

@@ -91,6 +91,8 @@ mason: command-line client for the MASON pipeline
   mason task brief <id>               the recovery brief a hand-off left on a failed or stuck task (what failed, what was tried, how to resume)
   mason task diagnosis <id> [apply|dismiss N]   what the diagnosis agent said about a failed task;
                                       apply (its recommended option) or dismiss a pending one
+  mason task waive-weakening <id>           owner only: accept the branch's weakening findings for
+                                      its current diff (a later commit needs a new waiver)
   mason task approve <id> [--priority P]   let a proposed or deferred task start (queued at P: urgent,
                                       high, normal or low), or an approval step go on
   mason task defer <id>               put a proposed task aside (state deferred); it comes back only
@@ -4275,6 +4277,20 @@ fn main() {
                         Some(p) => println!("Approved task #{id} at priority {p}"),
                         None => println!("Approved task #{id}"),
                     }
+                }
+                "waive-weakening" => {
+                    let id = task_id(&mut a);
+                    finish(&a);
+                    if std::env::var("MASON_AS").is_err() {
+                        if let Ok(u) = std::env::var("USER") {
+                            std::env::set_var("MASON_AS", u);
+                        }
+                    }
+                    let r = or_die(d.call("POST", &format!("/tasks/{id}/waive-weakening"), None));
+                    println!(
+                        "Waived the weakening findings of task #{id} for diff {}; any further commit needs a new waiver",
+                        r["diff_hash"].as_str().unwrap_or("")
+                    );
                 }
                 "unblock" | "block" | "revive" => {
                     let id = task_id(&mut a);

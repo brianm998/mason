@@ -1204,6 +1204,29 @@ async fn decide_diagnosis(
     Ok(Json(json!({"ok": true, "said": said})))
 }
 
+/// The owner waives the weakening refusal for the branch's current diff (#1600).
+async fn waive_weakening(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = headers
+        .get("x-mason-as")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let d2 = d.clone();
+    let hash = d
+        .pool
+        .run(move || {
+            crate::selfguard::waive_weakening(&d2, TaskId(id), &who)
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"ok": true, "diff_hash": hash})))
+}
+
 async fn approve(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
@@ -4914,6 +4937,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/diagnoses", get(diagnoses))
         .route("/tasks/{id}/diagnoses/{did}/{what}", post(decide_diagnosis))
         .route("/tasks/{id}/approve", post(approve))
+        .route("/tasks/{id}/waive-weakening", post(waive_weakening))
         .route("/tasks/{id}/reject", post(reject))
         .route("/tasks/{id}/defer", post(defer_task))
         .route("/tasks/{id}/undefer", post(undefer_task))
