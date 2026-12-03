@@ -1,0 +1,6 @@
+.mason/run.json
+crates/daemon/src/landing.rs
+crates/daemon/src/suites.rs
+docs/decisions/1564-split-long-filtered-step-picks.md
+docs/stages/s1574.md
+scripts/exit/s1574.sh
