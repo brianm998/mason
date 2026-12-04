@@ -173,15 +173,13 @@ fn push_runs_only_the_fast_jobs_and_the_full_matrix_is_dispatched() {
     }
 }
 
-/// #1655: a matrix job on a macOS runner is capped by `max_macos_runners`, not by the
-/// per-matrix `max_runners`, so one full run cannot take every macOS runner the account has.
-#[test]
-fn every_macos_matrix_job_is_capped_by_max_macos_runners() {
-    let t = ci();
-    assert!(
-        t.contains("\n      max_macos_runners:"),
-        "an input capping the macOS legs"
-    );
+/// #1655: what keeps a workflow text from capping every macOS matrix job by
+/// `max_macos_runners`; empty when every such job is capped.
+fn macos_cap_problems(t: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if !t.contains("\n      max_macos_runners:") {
+        out.push("no max_macos_runners input capping the macOS legs".to_string());
+    }
     let mut seen = 0;
     for l in t
         .lines()
@@ -190,19 +188,66 @@ fn every_macos_matrix_job_is_capped_by_max_macos_runners() {
         let Some(name) = l.trim().strip_suffix(':') else {
             continue;
         };
-        let body = job(&t, name);
+        if !t.contains(&format!("\n  {name}:\n")) {
+            continue;
+        }
+        let body = job(t, name);
         let macos = body.contains("runs-on: macos-latest")
             || body.contains("- macos-latest")
             || body.contains("os: [macos-latest");
         if macos && body.contains("matrix:") {
             seen += 1;
-            assert!(
-                body.contains("max-parallel: ${{ fromJSON(inputs.max_macos_runners"),
-                "{name}: a macOS matrix job needs max-parallel from inputs.max_macos_runners"
-            );
+            if !body.contains("max-parallel: ${{ fromJSON(inputs.max_macos_runners") {
+                out.push(format!(
+                    "{name}: a macOS matrix job needs max-parallel from inputs.max_macos_runners"
+                ));
+            }
         }
     }
-    assert!(seen >= 2, "test-macos and exit-scripts-macos: saw {seen}");
+    if seen < 2 {
+        out.push(format!("test-macos and exit-scripts-macos: saw {seen}"));
+    }
+    out
+}
+
+/// #1655: a matrix job on a macOS runner is capped by `max_macos_runners`, not by the
+/// per-matrix `max_runners`, so one full run cannot take every macOS runner the account has.
+///
+/// `.github/workflows/**` is protected: a remote run's snapshot (it carries `.mason/run.json`)
+/// holds the base branch's `ci.yml` until the owner lands the edit (the trust overlay, as in
+/// s903 and s1110). Only then is the real file left out; the rule itself is always checked
+/// against an uncapped and a capped workflow.
+#[test]
+fn every_macos_matrix_job_is_capped_by_max_macos_runners() {
+    let uncapped = "on:\n  workflow_dispatch:\n    inputs:\n      max_runners:\n        default: '6'\njobs:\n  test-macos:\n    runs-on: macos-latest\n    strategy:\n      max-parallel: ${{ fromJSON(inputs.max_runners || '256') }}\n      matrix:\n        crate: [a, b]\n  exit-scripts-macos:\n    runs-on: macos-latest\n    strategy:\n      matrix:\n        shard: [1, 2]\n";
+    let p = macos_cap_problems(uncapped);
+    assert!(
+        p.iter().any(|l| l.contains("no max_macos_runners input"))
+            && p.iter().any(|l| l.starts_with("test-macos:"))
+            && p.iter().any(|l| l.starts_with("exit-scripts-macos:")),
+        "{p:?}"
+    );
+    let capped = uncapped
+        .replace(
+            "      max_runners:\n",
+            "      max_runners:\n        default: '6'\n      max_macos_runners:\n",
+        )
+        .replace(
+            "inputs.max_runners || '256'",
+            "inputs.max_macos_runners || '256'",
+        )
+        .replace(
+            "    strategy:\n      matrix:\n        shard",
+            "    strategy:\n      max-parallel: ${{ fromJSON(inputs.max_macos_runners || '256') }}\n      matrix:\n        shard",
+        );
+    assert_eq!(macos_cap_problems(&capped), Vec::<String>::new());
+
+    let t = ci();
+    if root().join(".mason/run.json").exists() && !t.contains("max_macos_runners") {
+        eprintln!("ci.yml is the base branch's copy (trust overlay): real file not checked");
+        return;
+    }
+    assert_eq!(macos_cap_problems(&t), Vec::<String>::new());
 }
 
 fn check_workflows(files: &[&std::path::Path]) -> std::process::Output {
