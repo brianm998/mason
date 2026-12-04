@@ -113,6 +113,17 @@ pub fn lift_proven_by_baselines(
             for (b, at, p, c) in store.baseline_profiles(n).unwrap_or_default() {
                 recorded.push((n.clone(), b, at, p, c));
             }
+            // A whole green run of the suite (`suite_green`, never written by a narrowed run)
+            // proves a pseudo-test entry; a named test needs a baseline that lists it.
+            if is_pseudo(&row.test) {
+                for (b, at, executed) in store.suite_green_all(n).unwrap_or_default() {
+                    let p = BaseProfile {
+                        executed,
+                        ..Default::default()
+                    };
+                    recorded.push((n.clone(), b, at, p, false));
+                }
+            }
         }
         let Some(proof) = proof_for(&row, &recorded, descends) else {
             continue;
@@ -206,6 +217,27 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].2.base, "6");
         assert!(s.ledger().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_later_whole_green_run_lifts_a_pseudo_entry_but_not_a_named_one() {
+        let (_d, s) = store();
+        seen(&s, "build-x", "build", "5", 1_000);
+        seen(&s, "build-x", "a::was_red", "5", 1_000);
+        // Before the entry was last seen, and at a base that does not descend from it: no proof.
+        s.put_suite_green("p", "build-x", "9", 10, 500).unwrap();
+        s.put_suite_green("p", "build-x", "3", 10, 2_000).unwrap();
+        assert!(lift_proven_by_baselines(&s, &by_number).is_empty());
+        // A run that executed nothing proves nothing.
+        s.put_suite_green("p", "build-x", "8", 0, 2_000).unwrap();
+        assert!(lift_proven_by_baselines(&s, &by_number).is_empty());
+        // A whole green run later, at a descendant base: the pseudo entry goes, the named stays.
+        s.put_suite_green("p", "build-x", "7", 10, 3_000).unwrap();
+        let l = lift_proven_by_baselines(&s, &by_number);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0].1, "build");
+        let left: Vec<String> = s.ledger().unwrap().into_iter().map(|r| r.test).collect();
+        assert_eq!(left, ["a::was_red"]);
     }
 
     #[test]
