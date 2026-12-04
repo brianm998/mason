@@ -475,6 +475,9 @@ impl AgentAdapter for ClaudeAdapter {
             effort_levels: EFFORT_LEVELS.map(String::from).to_vec(),
             usage_reports: true,
             plan_reports: true,
+            reads_instructions: vec!["CLAUDE.md".into()],
+            skills: true,
+            guard_hook: true,
         }
     }
 
@@ -530,6 +533,10 @@ impl AgentAdapter for ClaudeAdapter {
 
 /// Start the CLI described by `cmd`, directly or under a step host, and follow
 /// its output as `dialect`.
+/// A `SessionSpec::env` entry naming a file the raw stdout lines are appended to. A
+/// recording aid: the CLI under test never sees the entry's meaning, only the variable.
+pub const RECORD_STREAM_ENV: &str = "MASON_RECORD_STREAM";
+
 pub(crate) fn launch_process(
     host: Option<&crate::hosted::HostLaunch>,
     cmd: AgentCommand,
@@ -609,6 +616,18 @@ pub(crate) fn launch_process(
 
     let accepted = spec.accepted.clone();
     let on_tokens = spec.on_tokens.clone();
+    // `mason provider test --record` asks for every raw stdout line to be kept (task 1633).
+    let mut tee = spec
+        .env
+        .iter()
+        .find(|(k, _)| k == RECORD_STREAM_ENV)
+        .and_then(|(_, p)| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .ok()
+        });
     {
         let (sid, cancelled, timed_out, done) = (
             session_id.clone(),
@@ -620,6 +639,9 @@ pub(crate) fn launch_process(
             let mut st = ParseState::new(dialect);
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
+                if let Some(f) = tee.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
                 let evs = parse_line(&line, &mut st);
                 if let (Some(f), Some(t)) = (&on_tokens, st.take_live()) {
                     f("", &t);

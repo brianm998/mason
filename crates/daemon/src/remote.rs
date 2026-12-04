@@ -9247,7 +9247,7 @@ mod tests {
             "o/r",
             TokenRef::Env("MASON_TEST_REMOTE_TOKEN".into()),
         );
-        let narrowed = "mason_rc=0; ( python3 -I scripts/test-shard.py -- cargo test -p a --lib ) || mason_rc=1; ( python3 -I scripts/test-shard.py -- cargo test -p b --test it ) || mason_rc=1; ( python3 -I scripts/test-shard.py -- cargo test -p c --lib ) || mason_rc=1; [ $mason_rc -eq 0 ]";
+        let narrowed = "mason_narrow_rc=0; ( python3 -I scripts/test-shard.py -- cargo test -p a --lib ) || mason_narrow_rc=1; ( python3 -I scripts/test-shard.py -- cargo test -p b --test it ) || mason_narrow_rc=1; ( python3 -I scripts/test-shard.py -- cargo test -p c --lib ) || mason_narrow_rc=1; [ $mason_narrow_rc -eq 0 ]";
         let mut sp = sharded_spec("nr1", &[&["a", "b"], &["c"]]);
         sp.shard_command = Some(narrowed.into());
         sp.partial_lists = true;
