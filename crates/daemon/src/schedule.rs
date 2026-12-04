@@ -106,6 +106,9 @@ pub struct CiSpec {
     /// The most runners the dispatched full run's matrices use at once (`max-parallel`), sent to
     /// the workflow as the `max_runners` input (#1280).
     pub max_runners: u32,
+    /// The most macOS runners the dispatched full run uses at once, sent as `max_macos_runners`
+    /// (#1655). `None`: half of the account's `gha-macos` ceiling, at least 1.
+    pub max_macos_runners: Option<u32>,
 }
 
 impl Default for CiSpec {
@@ -124,6 +127,7 @@ impl Default for CiSpec {
             group_by: Default::default(),
             max_tickets: 6,
             max_runners: 6,
+            max_macos_runners: None,
         }
     }
 }
@@ -385,6 +389,18 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         .ok_or_else(|| {
                             format!("{at} `max_runners` must be a whole number from 1 to 256")
                         })? as u32;
+                }
+                "max_macos_runners" => {
+                    ci_keys.push(k);
+                    ci.max_macos_runners = Some(
+                        v.as_integer()
+                            .filter(|n| (1..=256).contains(n))
+                            .ok_or_else(|| {
+                                format!(
+                                    "{at} `max_macos_runners` must be a whole number from 1 to 256"
+                                )
+                            })? as u32,
+                    );
                 }
                 "min_age" => {
                     deps_key = Some(k);
