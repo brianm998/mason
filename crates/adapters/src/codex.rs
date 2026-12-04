@@ -175,6 +175,9 @@ impl AgentAdapter for CodexAdapter {
             usage_reports: true,
             plan_reports: false,
             text_deltas: false,
+            reads_instructions: vec!["AGENTS.md".into()],
+            skills: false,
+            guard_hook: false,
         }
     }
 

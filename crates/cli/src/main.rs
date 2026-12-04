@@ -53,6 +53,7 @@ mod node;
 mod phases;
 mod progress;
 mod prompts;
+mod provider_test;
 mod remote;
 mod remove;
 mod resources;
@@ -215,6 +216,7 @@ mason: command-line client for the MASON pipeline
   mason lan status                    whether LAN access is on, its port and certificate fingerprint
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
+  mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
   mason self                          MASON on its own repository: limits, and changes held for you
@@ -700,6 +702,13 @@ fn main() {
                 remote::COMMANDS
             )),
         }
+    }
+    if cmd == "provider" {
+        exit(provider_test::run(
+            std::mem::take(&mut a.rest),
+            &config_dir,
+            &data_dir,
+        ));
     }
     if cmd == "prompts" {
         exit(prompts::run(

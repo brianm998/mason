@@ -55,6 +55,7 @@ mod fallback_lease;
 mod fdlimit;
 mod fetch_alert;
 mod fetch_stall;
+mod foreign_instructions;
 mod gates;
 mod health;
 mod history_cap;
