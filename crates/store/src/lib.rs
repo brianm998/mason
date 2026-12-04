@@ -17,6 +17,7 @@ pub mod migrations;
 pub mod nodes;
 pub mod notify;
 pub mod owner_sessions;
+pub mod owner_steps;
 
 use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};

@@ -840,10 +840,12 @@ mod tests {
                 CardOption {
                     label: "A".into(),
                     recommended: true,
+                    ..Default::default()
                 },
                 CardOption {
                     label: "B".into(),
                     recommended: false,
+                    ..Default::default()
                 },
             ],
             evidence: vec![],

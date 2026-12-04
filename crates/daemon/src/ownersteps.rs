@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Owner steps on decision-card options (task 1622). An option that needs the owner to run
+//! something on one of MASON's machines carries the steps as data (`{host, dir?, run, why,
+//! expect?}`); a steps chat can revise them while the owner carries them out, and the answer says
+//! what was actually run. MASON never runs a command from `owner_steps`.
+//!
+//! The card keeps the steps as the agent wrote them (version 0). Each revision is stored as the
+//! next version (`owner_step_versions`), keyed by the card's hash, so the card's hash, and with it
+//! a waiting answer, is unchanged.
+
+use crate::daemon::{now_ms, Daemon};
+use crate::usersession::session_json;
+use mason_adapter_api::card::{self, Card, OwnerStep};
+use mason_core::*;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+/// The session kind of a chat about an option's steps.
+pub const KIND: &str = "steps";
+
+/// The first line of a steps session's transcript; the option and card are read back from it.
+const OPENED: &str = "steps chat: option ";
+
+/// The longest note the owner may leave on one step.
+pub const NOTE_MAX: usize = 500;
+
+/// An option's steps as they stand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Current {
+    pub version: u32,
+    pub steps: Vec<OwnerStep>,
+}
+
+/// The names of the registered nodes: what a step's `host` may be besides `coordinator` and `any`.
+pub fn node_names(d: &Daemon) -> Vec<String> {
+    d.store
+        .list_nodes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| n.name)
+        .collect()
+}
+
+fn parse_stored(text: &str) -> Vec<OwnerStep> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(OwnerStep::from_json)
+        .collect()
+}
+
+/// Have `contract` check each `owner_steps` host against the registered nodes.
+pub fn attach_hosts(contract: &mason_adapter_api::ContractHandle, d: &Arc<Daemon>) {
+    let weak = Arc::downgrade(d);
+    contract.set_host_lister(Arc::new(move || {
+        weak.upgrade().map(|d| node_names(&d)).unwrap_or_default()
+    }));
+}
+
+/// Steps of version `version` of option `option` (1-based): 0 is the card's own.
+pub fn at_version(
+    d: &Daemon,
+    task: TaskId,
+    hash: &str,
+    card: &Card,
+    option: usize,
+    version: u32,
+) -> Option<Vec<OwnerStep>> {
+    if version == 0 {
+        return Some(
+            card.options
+                .get(option.checked_sub(1)?)?
+                .owner_steps
+                .clone(),
+        );
+    }
+    d.store
+        .step_versions(task.0, hash)
+        .ok()?
+        .into_iter()
+        .find(|r| r.option as usize == option && r.version == version)
+        .map(|r| parse_stored(&r.steps))
+}
+
+/// The newest version of an option's steps; `None` for an option with no steps.
+pub fn current(
+    d: &Daemon,
+    task: TaskId,
+    hash: &str,
+    card: &Card,
+    option: usize,
+) -> Option<Current> {
+    let own = card.options.get(option.checked_sub(1)?)?;
+    let latest = d
+        .store
+        .step_versions(task.0, hash)
+        .unwrap_or_default()
+        .into_iter()
+        .rfind(|r| r.option as usize == option);
+    match latest {
+        Some(r) => Some(Current {
+            version: r.version,
+            steps: parse_stored(&r.steps),
+        }),
+        None if own.owner_steps.is_empty() => None,
+        None => Some(Current {
+            version: 0,
+            steps: own.owner_steps.clone(),
+        }),
+    }
+}
+
+/// Put each option's newest steps (and `steps_version`) into a card's JSON.
+pub fn overlay(d: &Daemon, task: TaskId, hash: &str, v: &mut Value) {
+    let Some(card) = Card::from_json(v) else {
+        return;
+    };
+    for i in 0..card.options.len() {
+        if let Some(c) = current(d, task, hash, &card, i + 1) {
+            v["options"][i]["owner_steps"] =
+                json!(c.steps.iter().map(OwnerStep::to_json).collect::<Vec<_>>());
+            v["options"][i]["steps_version"] = json!(c.version);
+        }
+    }
+}
+
+/// A step as the monitor protocol carries it.
+pub fn proto_step(s: &OwnerStep) -> mason_protocol::OwnerStep {
+    mason_protocol::OwnerStep {
+        host: s.host.clone(),
+        dir: s.dir.clone(),
+        run: s.run.clone(),
+        why: s.why.clone(),
+        expect: s.expect.clone(),
+    }
+}
+
+/// One step as a line or two of text.
+pub fn step_text(i: usize, s: &OwnerStep) -> String {
+    let mut t = format!("{}. on {}", i + 1, s.host);
+    if !s.dir.is_empty() {
+        t.push_str(&format!(" in {}", s.dir));
+    }
+    t.push_str(&format!(": {}\n   why: {}", s.run, s.why));
+    if !s.expect.is_empty() {
+        t.push_str(&format!("\n   expect: {}", s.expect));
+    }
+    t
+}
+
+/// The first message of a steps chat: the card, the option and its steps, and what the agent may
+/// do. Pure over its inputs.
+pub fn seed_prompt(
+    task: u64,
+    card: &Card,
+    option: usize,
+    version: u32,
+    steps: &[OwnerStep],
+) -> String {
+    let options: Vec<String> = card
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+        .collect();
+    let label = card
+        .options
+        .get(option.wrapping_sub(1))
+        .map_or("", |o| o.label.as_str());
+    let steps: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| step_text(i, s))
+        .collect();
+    format!(
+        "MASON asked the owner a question about task #{task}, and the owner picked an option \
+         whose answer needs them to do something on one of MASON's machines.\n\n\
+         # The card\nAsk: {}\nWhy: {}\nOptions:\n{}\n\n\
+         # The option the owner chose\nOption {option}: {label}\n\n\
+         # Its steps (version {version})\n{}\n\n\
+         # What I expect of you\nThe owner is carrying these steps out on the machines named and \
+         will report what happens. You advise only: never run a command on the coordinator or a \
+         node, and change no files. If a step is not quite right, or what the owner reports means \
+         it must change, answer briefly and call revise_steps with option {option} and the whole \
+         corrected list (hosts are `coordinator`, `any` or a registered node's name).",
+        card.ask,
+        card.why,
+        options.join("\n"),
+        steps.join("\n"),
+    )
+}
+
+/// The option and card hash a steps session was opened for.
+pub fn session_target(d: &Daemon, session: u64) -> Option<(usize, String)> {
+    let first = d
+        .store
+        .owner_messages(session, 0)
+        .ok()?
+        .into_iter()
+        .next()?;
+    let rest = first.text.strip_prefix(OPENED)?;
+    let (n, hash) = rest.split_once(", card ")?;
+    let hash = hash.split(',').next()?.trim();
+    Some((n.parse().ok()?, hash.to_string()))
+}
+
+/// The seed for a steps session's first turn, from the card as it stands.
+pub fn seed_for_session(d: &Daemon, session: u64) -> Option<String> {
+    let s = d.store.owner_session(session).ok()??;
+    let task = TaskId(s.task?);
+    let (option, hash) = session_target(d, session)?;
+    let w = d.world().ok()?;
+    let (card, now) = crate::attention::card_of(d, w.tasks.get(&task)?)?;
+    if now != hash {
+        return None;
+    }
+    let cur = current(d, task, &hash, &card, option)?;
+    Some(seed_prompt(task.0, &card, option, cur.version, &cur.steps))
+}
+
+/// Open the steps chat for option `option` (1-based) of the card `task` waits on, or return the
+/// one that is open.
+pub fn open_session(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    option: usize,
+    who: &str,
+) -> Result<Value, (u16, String)> {
+    let w = d.world().map_err(|e| (500, e.to_string()))?;
+    let t = w
+        .tasks
+        .get(&task)
+        .ok_or((404, format!("no task #{}", task.0)))?;
+    let (card, hash) = crate::attention::card_of(d, t)
+        .ok_or((409, format!("task #{} has no open question", task.0)))?;
+    if option == 0 || option > card.options.len() {
+        return Err((404, format!("the card has no option {option}")));
+    }
+    let cur = current(d, task, &hash, &card, option)
+        .ok_or((409, format!("option {option} has no owner steps")))?;
+    let existing = d
+        .store
+        .open_owner_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| {
+            s.kind == KIND
+                && s.task == Some(task.0)
+                && session_target(d, s.id) == Some((option, hash.clone()))
+        });
+    let (session, created) = match existing {
+        Some(s) => (s, false),
+        None => {
+            let account = d.account_of(t.project).to_string();
+            let id = d
+                .store
+                .add_owner_session(Some(task.0), KIND, &account, who, now_ms())
+                .map_err(|e| (500, e.to_string()))?;
+            let _ = d.store.add_owner_message(
+                id,
+                "tool",
+                &format!(
+                    "{OPENED}{option}, card {hash}, steps version {}",
+                    cur.version
+                ),
+                now_ms(),
+            );
+            crate::attention::intervene(
+                d,
+                "open_steps_session",
+                Some(task),
+                who,
+                &option.to_string(),
+                "",
+            );
+            d.poke();
+            let s = d
+                .store
+                .owner_session(id)
+                .ok()
+                .flatten()
+                .ok_or((500, "the session was not stored".to_string()))?;
+            (s, true)
+        }
+    };
+    let mut v = session_json(&session);
+    v["option"] = json!(option);
+    v["created"] = json!(created);
+    v["version"] = json!(cur.version);
+    v["steps"] = json!(cur.steps.iter().map(OwnerStep::to_json).collect::<Vec<_>>());
+    Ok(json!({"session": v}))
+}
+
+/// `revise_steps` from a steps session's agent: validate, store the next version, and say so in
+/// the transcript. The card's hash is not touched.
+pub fn revise(d: &Arc<Daemon>, session: u64, args: &Value) -> Result<String, String> {
+    let s = d
+        .store
+        .owner_session(session)
+        .map_err(|e| e.to_string())?
+        .ok_or("no such session")?;
+    if s.kind != KIND || s.state == "ended" {
+        return Err("this session is not an open steps chat".into());
+    }
+    let task = TaskId(s.task.ok_or("the session has no task")?);
+    let (target, hash) = session_target(d, session).ok_or("the session does not name an option")?;
+    let option = args["option"].as_u64().unwrap_or(0) as usize;
+    if option != target {
+        return Err(format!(
+            "this chat is about option {target}; revise_steps names option {option}"
+        ));
+    }
+    let w = d.world().map_err(|e| e.to_string())?;
+    let t = w.tasks.get(&task).ok_or("the task is gone")?;
+    let (_, now) = crate::attention::card_of(d, t).ok_or("the task has no open question now")?;
+    if now != hash {
+        return Err("the card has changed since this chat opened; open a new one".into());
+    }
+    let mut problems = vec![];
+    let steps = card::parse_steps(args.get("steps"), "steps", &mut problems);
+    problems.extend(card::unknown_hosts(&steps, &node_names(d), "steps"));
+    if steps.is_empty() {
+        problems.push("steps: at least one step".into());
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    let why = args["why"].as_str().unwrap_or("").trim().to_string();
+    let json_steps = json!(steps.iter().map(OwnerStep::to_json).collect::<Vec<_>>()).to_string();
+    let version = d
+        .store
+        .add_step_version(
+            task.0,
+            &hash,
+            option as u32,
+            &json_steps,
+            &why,
+            Some(session),
+            now_ms(),
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = d.store.add_owner_message(
+        session,
+        "tool",
+        &format!("steps revised: option {option} is now version {version}: {why}"),
+        now_ms(),
+    );
+    d.poke();
+    Ok(format!(
+        "stored as version {version} of option {option}'s steps; the owner sees it now"
+    ))
+}
+
+/// End the steps chats of a task whose card was answered.
+pub fn end_for_task(d: &Arc<Daemon>, task: TaskId) {
+    for s in d.store.open_owner_sessions().unwrap_or_default() {
+        if s.kind == KIND && s.task == Some(task.0) {
+            let _ = d
+                .store
+                .add_owner_message(s.id, "tool", "the question was answered", now_ms());
+            let _ = crate::usersession::end(d, s.id, "");
+        }
+    }
+}
+
+/// The note for the waiting agent: what the owner did with the picked option's steps. `run` is
+/// `{version, session?, steps: [{status, note?}]}`; `picked` is the option's 0-based index.
+/// `Err` says what is wrong with it.
+pub fn steps_run_note(
+    d: &Daemon,
+    task: TaskId,
+    hash: &str,
+    card: &Card,
+    picked: usize,
+    run: &Value,
+) -> Result<String, String> {
+    let option = picked + 1;
+    let latest = current(d, task, hash, card, option).map_or(0, |c| c.version);
+    let version = run["version"]
+        .as_u64()
+        .ok_or("steps_run.version: the version of the steps the owner followed")?
+        as u32;
+    if version > latest {
+        return Err(format!(
+            "steps_run.version: {version}, but option {option} is at version {latest}"
+        ));
+    }
+    let steps = at_version(d, task, hash, card, option, version)
+        .filter(|s| !s.is_empty())
+        .ok_or(format!("option {option} has no owner steps"))?;
+    let done = run["steps"]
+        .as_array()
+        .ok_or("steps_run.steps: a list with one {status, note?} per step")?;
+    if done.len() > steps.len() {
+        return Err(format!(
+            "steps_run.steps: {} entries for {} steps",
+            done.len(),
+            steps.len()
+        ));
+    }
+    let session = run["session"].as_u64().or_else(|| {
+        d.store
+            .step_versions(task.0, hash)
+            .ok()?
+            .into_iter()
+            .rfind(|r| r.option as usize == option)
+            .and_then(|r| r.session)
+    });
+    let mut lines = vec![format!(
+        "Owner steps run (option {option}, version {version}{}):",
+        match session {
+            Some(s) => format!(", revised in steps session #{s}"),
+            None => String::new(),
+        }
+    )];
+    for (i, step) in steps.iter().enumerate() {
+        let (status, note) = match done.get(i) {
+            None => ("not reported".to_string(), String::new()),
+            Some(x) => {
+                let status = x["status"].as_str().unwrap_or_default();
+                if !["done", "skipped", "changed"].contains(&status) {
+                    return Err(format!(
+                        "steps_run.steps[{i}].status: {status:?} is not done, skipped or changed"
+                    ));
+                }
+                let note = x["note"].as_str().unwrap_or_default().trim().to_string();
+                if note.chars().count() > NOTE_MAX {
+                    return Err(format!(
+                        "steps_run.steps[{i}].note: at most {NOTE_MAX} characters"
+                    ));
+                }
+                (status.to_string(), note)
+            }
+        };
+        let dir = if step.dir.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", step.dir)
+        };
+        let note = if note.is_empty() {
+            String::new()
+        } else {
+            format!(" Owner's note: {note}")
+        };
+        lines.push(format!(
+            "{}. on {}{dir}: {} - {status}.{note}",
+            i + 1,
+            step.host,
+            step.run
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_seed_names_the_card_the_option_its_steps_and_the_rule() {
+        let card = Card::from_json(&json!({
+            "ask": "Fix the relay?", "why": "it is down",
+            "options": [
+                {"label": "Restart the relay on marmot", "recommended": true},
+                {"label": "Leave it"}]
+        }))
+        .unwrap();
+        let step = OwnerStep {
+            host: "marmot".into(),
+            dir: String::new(),
+            run: "launchctl kickstart x".into(),
+            why: "because".into(),
+            expect: String::new(),
+        };
+        let t = seed_prompt(7, &card, 1, 2, &[step]);
+        assert!(t.contains("task #7") && t.contains("Fix the relay?"));
+        assert!(t.contains("Option 1: Restart the relay on marmot"));
+        assert!(t.contains("version 2") && t.contains("1. on marmot: launchctl kickstart x"));
+        assert!(t.contains("advise only") && t.contains("revise_steps"));
+    }
+}

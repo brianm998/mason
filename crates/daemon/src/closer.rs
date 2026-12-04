@@ -62,10 +62,12 @@ pub fn card(task: u64, c: &ExploreClose, hours: u64) -> Card {
             CardOption {
                 label: CLOSE_NOW.into(),
                 recommended: true,
+                owner_steps: vec![],
             },
             CardOption {
                 label: REOPEN.into(),
                 recommended: false,
+                owner_steps: vec![],
             },
         ],
         evidence: vec![evidence.chars().take(300).collect()],
