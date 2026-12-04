@@ -54,6 +54,10 @@ pub struct CoverageMap {
     /// Full test name (`module::test`) -> the functions it ran, as `path::fn` keys
     /// ([`fn_key`]). Empty for a map made before #1585.
     pub tests: BTreeMap<String, BTreeSet<String>>,
+    /// Module name -> text hash, for modules a stopped run did not finish (#1618). They have no
+    /// entry in `modules`, `mod_hashes` or `tests`, so selection runs them whole; the hash lets a
+    /// later pass carry the module over from an older map when nothing it ran has changed.
+    pub pending: BTreeMap<String, u64>,
 }
 
 /// FNV-1a, enough to see a changed `main.rs`. Trailing whitespace is left out: the daemon reads
@@ -83,6 +87,9 @@ impl CoverageMap {
             let f: Vec<&str> = fns.iter().map(String::as_str).collect();
             s.push_str(&format!("test {t} {}\n", f.join(" ")));
         }
+        for (m, h) in &self.pending {
+            s.push_str(&format!("pending {m} {h}\n"));
+        }
         s
     }
 
@@ -98,6 +105,10 @@ impl CoverageMap {
                 let mut w = r.split_whitespace();
                 let name = w.next()?.to_string();
                 m.mod_hashes.insert(name, w.next()?.parse().ok()?);
+            } else if let Some(r) = line.strip_prefix("pending ") {
+                let mut w = r.split_whitespace();
+                let name = w.next()?.to_string();
+                m.pending.insert(name, w.next()?.parse().ok()?);
             } else if let Some(r) = line.strip_prefix("test ") {
                 let mut w = r.split_whitespace();
                 let name = w.next()?.to_string();
@@ -132,6 +143,11 @@ impl CoverageMap {
         } else {
             self.mod_hashes.get(m) == Some(&hash_text(text))
         }
+    }
+
+    /// Did a run stop before every module was measured?
+    pub fn partial(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     /// Does the map hold per-test function sets?
@@ -366,11 +382,19 @@ pub struct Job<'a> {
     pub commit: &'a str,
     /// Its own `CARGO_TARGET_DIR`; never the pipeline's.
     pub target_dir: &'a Path,
-    /// Where each module's profiles go.
+    /// Where each test's profiles go.
     pub work_dir: &'a Path,
     pub now_secs: u64,
-    /// `false` ends the job between modules.
-    pub go_on: &'a dyn Fn() -> bool,
+    /// `false` ends the job between tests; what finished is kept (a partial map).
+    pub go_on: &'a (dyn Fn() -> bool + Sync),
+    /// Tests run at once, each with its own profile directory (0: one per core).
+    pub workers: usize,
+    /// An older map and the files changed since its commit: a module it measured whose text and
+    /// covered files are unchanged is carried over, not run again.
+    pub prior: Option<&'a CoverageMap>,
+    pub changed: &'a BTreeSet<String>,
+    /// Progress lines ("120/950 tests, 300 s").
+    pub say: &'a (dyn Fn(&str) + Sync),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -385,8 +409,156 @@ fn sh(c: &mut Command, what: &str) -> Result<std::process::Output, JobError> {
         .map_err(|e| JobError::Failed(format!("{what}: {e}")))
 }
 
-/// Build with coverage and run each module of the target alone; merge each module's profiles
-/// and read the `src` files it ran.
+/// What one test ran: the functions, and the `src` files holding them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ran {
+    pub fns: BTreeSet<String>,
+    pub files: BTreeSet<String>,
+}
+
+/// Run `one` for every test on `workers` threads, until all are done, `go_on` says stop, or all
+/// that remain fail. A test whose `one` fails is left out (its module stays unmeasured) and the
+/// first reason is kept. `say` gets a progress line every few tests and at the end.
+pub fn collect(
+    tests: &[String],
+    workers: usize,
+    go_on: &(dyn Fn() -> bool + Sync),
+    say: &(dyn Fn(&str) + Sync),
+    one: &(dyn Fn(usize, &str) -> Result<Ran, String> + Sync),
+) -> (BTreeMap<String, Ran>, Option<String>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+    let out = std::sync::Mutex::new((BTreeMap::new(), None::<String>));
+    let started = std::time::Instant::now();
+    let workers = if workers == 0 {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    } else {
+        workers
+    }
+    .min(tests.len().max(1));
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| loop {
+                if !go_on() {
+                    return;
+                }
+                let n = next.fetch_add(1, Ordering::SeqCst);
+                let Some(t) = tests.get(n) else { return };
+                let r = one(n, t);
+                let done = finished.fetch_add(1, Ordering::SeqCst) + 1;
+                {
+                    let mut g = out.lock().unwrap_or_else(|e| e.into_inner());
+                    match r {
+                        Ok(ran) => {
+                            g.0.insert(t.clone(), ran);
+                        }
+                        Err(e) => {
+                            g.1.get_or_insert(format!("{t}: {e}"));
+                        }
+                    }
+                }
+                if done.is_multiple_of(25) {
+                    say(&format!(
+                        "{done}/{} tests, {} s",
+                        tests.len(),
+                        started.elapsed().as_secs()
+                    ));
+                }
+            });
+        }
+    });
+    let (done, err) = out.into_inner().unwrap_or_else(|e| e.into_inner());
+    say(&format!(
+        "{}/{} tests measured, {} s{}",
+        done.len(),
+        tests.len(),
+        started.elapsed().as_secs(),
+        err.as_ref()
+            .map_or(String::new(), |e| format!("; first failure {e}"))
+    ));
+    (done, err)
+}
+
+/// Carry module `m` over from `prior` into `map` when its text hash is `hash` there too and none
+/// of the `src` files it covered changed since. Gives whether it did.
+pub fn carry(
+    map: &mut CoverageMap,
+    prior: &CoverageMap,
+    changed: &BTreeSet<String>,
+    m: &str,
+    hash: u64,
+) -> bool {
+    let fits = prior.mod_hashes.get(m) == Some(&hash);
+    let files = prior.modules.get(m);
+    let (true, Some(files)) = (fits, files) else {
+        return false;
+    };
+    if files.iter().any(|f| changed.contains(f)) {
+        return false;
+    }
+    let prefix = format!("{m}::");
+    map.modules.insert(m.to_string(), files.clone());
+    map.mod_hashes.insert(m.to_string(), hash);
+    map.pending.remove(m);
+    for (t, f) in prior.tests.iter().filter(|(t, _)| t.starts_with(&prefix)) {
+        map.tests.insert(t.clone(), f.clone());
+    }
+    true
+}
+
+/// Fill a (possibly partial) map's unmeasured modules from `prior` where [`carry`] allows.
+pub fn merge_prior(map: &mut CoverageMap, prior: &CoverageMap, changed: &BTreeSet<String>) {
+    let pending: Vec<(String, u64)> = map.pending.iter().map(|(m, h)| (m.clone(), *h)).collect();
+    for (m, h) in pending {
+        carry(map, prior, changed, &m, h);
+    }
+}
+
+/// Put the measured tests into `map`: a module whose tests all finished gets its entry; any
+/// other is `pending` with its text hash (kept out of `mod_hashes`, so selection runs it whole).
+pub fn assemble(
+    map: &mut CoverageMap,
+    tests: &[String],
+    done: &BTreeMap<String, Ran>,
+    hashes: &BTreeMap<String, u64>,
+) {
+    let mut by_mod: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    for t in tests {
+        by_mod
+            .entry(t.split("::").next().unwrap_or(t))
+            .or_default()
+            .push(t);
+    }
+    for (m, ts) in by_mod {
+        if map.modules.contains_key(m) {
+            continue; // carried over
+        }
+        if ts.iter().all(|t| done.contains_key(*t)) {
+            let entry = map.modules.entry(m.to_string()).or_default();
+            for t in ts {
+                let r = &done[t];
+                entry.extend(r.files.iter().cloned());
+                map.tests.insert(t.clone(), r.fns.clone());
+            }
+            if let Some(h) = hashes.get(m) {
+                map.mod_hashes.insert(m.to_string(), *h);
+            }
+        } else if let Some(h) = hashes.get(m) {
+            map.pending.insert(m.to_string(), *h);
+        } else {
+            map.pending.insert(m.to_string(), 0);
+        }
+    }
+    for (m, h) in hashes {
+        if !map.modules.contains_key(m) && !map.pending.contains_key(m) {
+            map.mod_hashes.insert(m.clone(), *h);
+        }
+    }
+}
+
+/// Build with coverage and run the target's tests, several at once and each alone; merge each
+/// test's profiles and read the functions it ran. Stops early (`go_on`) with a partial map.
 pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     let (profdata, cov) = llvm_tools().ok_or(JobError::NoLlvmTools)?;
     // The profiles carry the paths the compiler saw: use the canonical root throughout.
@@ -411,7 +583,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         .map(|(_, e, _)| e.clone())
         .ok_or_else(|| JobError::Failed("no test executable in the build output".into()))?;
     let listed = sh(Command::new(&test_exe).arg("--list"), "list")?;
-    let tests = tests_listed(&String::from_utf8_lossy(&listed.stdout));
+    let all_tests = tests_listed(&String::from_utf8_lossy(&listed.stdout));
     let files: Vec<String> = sh(
         Command::new("git").args(["ls-files"]).current_dir(&root),
         "git ls-files",
@@ -430,57 +602,64 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     let texts = crate::affected::module_texts(&target, &files, &|p| {
         std::fs::read_to_string(root.join(p)).ok()
     });
+    let hashes: BTreeMap<String, u64> = texts
+        .iter()
+        .map(|(m, t)| (m.clone(), hash_text(t)))
+        .collect();
     let mut map = CoverageMap {
         commit: j.commit.to_string(),
         made_at: j.now_secs,
         target: j.main_rs.to_string(),
         main_hash: hash_text(&std::fs::read_to_string(j.wt.join(j.main_rs)).unwrap_or_default()),
-        modules: BTreeMap::new(),
-        mod_hashes: texts
-            .iter()
-            .map(|(m, t)| (m.clone(), hash_text(t)))
-            .collect(),
-        tests: BTreeMap::new(),
+        ..Default::default()
     };
-    for (n, t) in tests.iter().enumerate() {
-        if !(j.go_on)() {
-            return Err(JobError::Failed("stopped".into()));
+    // Modules the prior map still answers for are not run again.
+    let mut tests = Vec::new();
+    for t in all_tests {
+        let m = t.split("::").next().unwrap_or(&t).to_string();
+        let reused = map.modules.contains_key(&m)
+            || match (j.prior, hashes.get(&m)) {
+                (Some(p), Some(h)) => carry(&mut map, p, j.changed, &m, *h),
+                _ => false,
+            };
+        if !reused {
+            tests.push(t);
         }
-        let m = t.split("::").next().unwrap_or(t).to_string();
+    }
+    (j.say)(&format!(
+        "{} tests to run, {} modules carried over",
+        tests.len(),
+        map.modules.len()
+    ));
+    let one = |n: usize, t: &str| -> Result<Ran, String> {
         let dir = j.work_dir.join(format!("t{n}"));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| JobError::Failed(e.to_string()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         // The run's own status does not matter: a red test still leaves its profile.
-        sh(
-            Command::new(&test_exe)
-                .args([t.as_str(), "--exact"])
-                .current_dir(root.join(j.pkg_dir))
-                .env("LLVM_PROFILE_FILE", dir.join("p-%p-%m.profraw")),
-            "run",
-        )?;
+        Command::new(&test_exe)
+            .args([t, "--exact"])
+            .current_dir(root.join(j.pkg_dir))
+            .env("LLVM_PROFILE_FILE", dir.join("p-%p-%m.profraw"))
+            .output()
+            .map_err(|e| format!("run: {e}"))?;
         let raws: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map_err(|e| JobError::Failed(e.to_string()))?
+            .map_err(|e| e.to_string())?
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "profraw"))
             .collect();
-        let entry = map.modules.entry(m.clone()).or_default();
         if raws.is_empty() {
-            map.tests.insert(t.clone(), BTreeSet::new());
-            continue;
+            return Ok(Ran::default());
         }
         let merged = dir.join("merged.profdata");
-        let st = sh(
-            Command::new(&profdata)
-                .args(["merge", "-sparse", "-o"])
-                .arg(&merged)
-                .args(&raws),
-            "llvm-profdata",
-        )?;
+        let st = Command::new(&profdata)
+            .args(["merge", "-sparse", "-o"])
+            .arg(&merged)
+            .args(&raws)
+            .output()
+            .map_err(|e| format!("llvm-profdata: {e}"))?;
         if !st.status.success() {
-            return Err(JobError::Failed(format!(
-                "llvm-profdata merge failed for {t}"
-            )));
+            return Err("llvm-profdata merge failed".into());
         }
         let mut c = Command::new(&cov);
         c.args(["export", "--format=text", "-instr-profile"])
@@ -489,16 +668,22 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         for (_, e, _) in exes.iter().filter(|(_, e, _)| *e != test_exe) {
             c.arg(format!("-object={e}"));
         }
-        let out = sh(&mut c, "llvm-cov")?;
-        if !out.status.success() {
-            return Err(JobError::Failed(format!("llvm-cov export failed for {t}")));
-        }
-        let (fns, covered) = covered_functions(&String::from_utf8_lossy(&out.stdout), &root);
-        entry.extend(covered);
-        map.tests.insert(t.clone(), fns);
+        let out = c.output().map_err(|e| format!("llvm-cov: {e}"))?;
         // The profiles are large: keep none past their test.
         let _ = std::fs::remove_dir_all(&dir);
+        if !out.status.success() {
+            return Err("llvm-cov export failed".into());
+        }
+        let (fns, files) = covered_functions(&String::from_utf8_lossy(&out.stdout), &root);
+        Ok(Ran { fns, files })
+    };
+    let (done, err) = collect(&tests, j.workers, j.go_on, j.say, &one);
+    if done.is_empty() && !tests.is_empty() {
+        return Err(JobError::Failed(
+            err.unwrap_or_else(|| "stopped before any test finished".into()),
+        ));
     }
+    assemble(&mut map, &tests, &done, &hashes);
     Ok(map)
 }
 
@@ -528,6 +713,15 @@ cargo run -q -p mason-daemon --bin masond -- covmap-job";
 /// The results file the remote run leaves in the checkout's root.
 pub const RESULTS: &str = "covmap.kv";
 
+/// Files the daemon may leave in the checkout for the job (#1618): the map to reuse, and the
+/// paths changed since its commit, one per line.
+pub const PRIOR: &str = "covmap-prior.kv";
+pub const CHANGED: &str = "covmap-changed.txt";
+
+/// How long the job measures before it stops and returns a partial map (seconds): inside
+/// [`REMOTE_LIMIT`], which also covers the build of masond and the upload.
+const BUDGET_SECS: u64 = 85 * 60;
+
 /// `masond covmap-job`: make the map of the checkout in the current directory and write it to
 /// [`RESULTS`]. The commit comes from `MASON_COVMAP_COMMIT` (the runner's checkout is a snapshot
 /// commit, not the base tip). Returns the exit code.
@@ -539,6 +733,19 @@ pub fn job_main() -> i32 {
         eprintln!("covmap-job: MASON_COVMAP_COMMIT is not set");
         return 2;
     };
+    // The runner's limit is 2 h and the build of masond came first: stop measuring well inside it
+    // and hand back what is finished.
+    let budget = std::env::var("MASON_COVMAP_BUDGET_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(BUDGET_SECS);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(budget);
+    let prior = std::fs::read_to_string(cwd.join(PRIOR))
+        .ok()
+        .and_then(|t| CoverageMap::decode(&t));
+    let changed: BTreeSet<String> = std::fs::read_to_string(cwd.join(CHANGED))
+        .map(|t| t.lines().map(String::from).collect())
+        .unwrap_or_default();
     let r = run_job(&Job {
         wt: &cwd,
         pkg_dir: PKG_DIR,
@@ -549,7 +756,11 @@ pub fn job_main() -> i32 {
         target_dir: &cwd.join("target/covmap"),
         work_dir: &cwd.join("target/covmap-prof"),
         now_secs: now_secs(),
-        go_on: &|| true,
+        go_on: &|| std::time::Instant::now() < deadline,
+        workers: 0,
+        prior: prior.as_ref(),
+        changed: &changed,
+        say: &|l| eprintln!("covmap-job: {l}"),
     });
     match r {
         Ok(m) => match std::fs::write(cwd.join(RESULTS), m.encode()) {
@@ -654,6 +865,162 @@ fn read_map(
     accept(&text, tip, hash)
 }
 
+/// What the daemon remembers about map runs between passes and restarts (#1618): a run that is
+/// out, and how often runs failed in a row. Kept in `covmap/state.kv`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunState {
+    /// Failed runs in a row.
+    pub failures: u32,
+    /// Unix seconds of the last failure.
+    pub last_fail: u64,
+    /// Unix seconds a run was started, 0 when none is out.
+    pub out_since: u64,
+    pub last_error: String,
+}
+
+/// Failures in a row that raise an alert.
+pub const ALERT_AFTER: u32 = 3;
+
+impl RunState {
+    pub fn encode(&self) -> String {
+        format!(
+            "failures={}\nlast_fail={}\nout_since={}\nlast_error={}\n",
+            self.failures,
+            self.last_fail,
+            self.out_since,
+            self.last_error.replace('\n', " ")
+        )
+    }
+
+    pub fn decode(text: &str) -> RunState {
+        let mut s = RunState::default();
+        for l in text.lines() {
+            match l.split_once('=') {
+                Some(("failures", v)) => s.failures = v.parse().unwrap_or(0),
+                Some(("last_fail", v)) => s.last_fail = v.parse().unwrap_or(0),
+                Some(("out_since", v)) => s.out_since = v.parse().unwrap_or(0),
+                Some(("last_error", v)) => s.last_error = v.into(),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// Seconds to wait after the last failure: an hour, doubling, at most a day.
+    pub fn backoff_secs(&self) -> u64 {
+        if self.failures == 0 {
+            return 0;
+        }
+        (3600u64 << (self.failures - 1).min(5)).min(24 * 3600)
+    }
+
+    /// May a run start now? `Err` says why not: one is still out (a run that has had its limit
+    /// and a margin is taken as lost), or the last one failed too recently.
+    pub fn may_start(&self, now: u64) -> Result<(), String> {
+        let limit = REMOTE_LIMIT.as_secs() + 600;
+        if self.out_since > 0 && now.saturating_sub(self.out_since) < limit {
+            return Err("a run is still out".into());
+        }
+        let until = self.last_fail + self.backoff_secs();
+        if self.failures > 0 && now < until {
+            return Err(format!("backing off for {} s", until - now));
+        }
+        Ok(())
+    }
+
+    pub fn started(&mut self, now: u64) {
+        self.out_since = now;
+    }
+
+    /// A run ended: `Ok` (a whole or partial map) clears the failures; `Err` counts one.
+    pub fn ended(&mut self, now: u64, r: Result<(), String>) {
+        self.out_since = 0;
+        match r {
+            Ok(()) => {
+                self.failures = 0;
+                self.last_error.clear();
+            }
+            Err(e) => {
+                self.failures += 1;
+                self.last_fail = now;
+                self.last_error = e;
+            }
+        }
+    }
+
+    /// The alert text once [`ALERT_AFTER`] runs failed in a row; `made_at` is the age base of the
+    /// map on disk.
+    pub fn alert(&self, made_at: Option<u64>, now: u64) -> Option<String> {
+        if self.failures < ALERT_AFTER {
+            return None;
+        }
+        let age = match made_at {
+            Some(t) => format!(
+                "the map on disk is {} old",
+                mason_core::progress_text::duration(now.saturating_sub(t) * 1000)
+            ),
+            None => "there is no map on disk".to_string(),
+        };
+        Some(format!(
+            "The coverage map could not be made {} times in a row ({}); {age}, so test selection \
+             uses the name scan where the map has no answer. The next try is in {} s.",
+            self.failures,
+            self.last_error,
+            (self.last_fail + self.backoff_secs()).saturating_sub(now)
+        ))
+    }
+}
+
+fn state_file(dir: &Path) -> PathBuf {
+    dir.join("state.kv")
+}
+
+pub fn load_state(dir: &Path) -> RunState {
+    std::fs::read_to_string(state_file(dir))
+        .map(|t| RunState::decode(&t))
+        .unwrap_or_default()
+}
+
+fn save_state(dir: &Path, s: &RunState) {
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join("state.kv.tmp");
+    let _ = std::fs::write(&tmp, s.encode()).and_then(|()| std::fs::rename(&tmp, state_file(dir)));
+}
+
+/// The covmap alert, if runs keep failing: (key, kind, text).
+pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
+    let dir = d.cfg.data_dir.join("covmap");
+    let made = std::fs::read_to_string(file_in(&dir))
+        .ok()
+        .and_then(|t| CoverageMap::decode(&t))
+        .map(|m| m.made_at);
+    load_state(&dir)
+        .alert(made, now_secs())
+        .map(|t| ("covmap".to_string(), "covmap".to_string(), t))
+        .into_iter()
+        .collect()
+}
+
+/// How a try at a map ended.
+enum Made {
+    /// Nothing was run (not due, no tools): not a failure.
+    NotRun,
+    Whole,
+    Partial,
+    Failed(String),
+}
+
+/// Record how a run ended in the state file.
+fn note(dir: &Path, made: &Made) {
+    let mut st = load_state(dir);
+    match made {
+        Made::NotRun => st.out_since = 0,
+        Made::Whole | Made::Partial => st.ended(now_secs(), Ok(())),
+        Made::Failed(e) => st.ended(now_secs(), Err(e.clone())),
+    }
+    save_state(dir, &st);
+}
+
 /// The package the map is made for. The job is about the daemon's `it` executable.
 const PACKAGE: &str = "mason-daemon";
 const PKG_DIR: &str = "crates/daemon";
@@ -730,6 +1097,11 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         if !due(old.as_ref(), now_secs(), changed_src, hash_text(&main_text)) {
             continue;
         }
+        // One run at a time, and not again at once after a failure (#1618).
+        if let Err(why) = load_state(&dir).may_start(now_secs()) {
+            tracing::debug!("coverage map: not started: {why}");
+            continue;
+        }
         // A nodes-only project (#1150) has a node make it, holding nothing here. One that may
         // never run here waits for a later pass while no node has room.
         if crate::place::nodes_only(d, &p.id) {
@@ -792,6 +1164,11 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
                 }
             }
         };
+        if granted {
+            let mut st = load_state(&dir);
+            st.started(now_secs());
+            save_state(&dir, &st);
+        }
         if granted && remote {
             let want = Want {
                 old: old.as_ref(),
@@ -803,6 +1180,14 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             make_away(d, pid, &p.id, &p.path, &dir, &want, None);
         } else if granted {
             make(d, pid, &p.path, &dir, &tip);
+        }
+        if granted {
+            // Whatever the run did not record, it is no longer out.
+            let mut st = load_state(&dir);
+            if st.out_since > 0 {
+                st.out_since = 0;
+                save_state(&dir, &st);
+            }
         }
         d.broker.lease_close(id);
     }
@@ -837,8 +1222,23 @@ fn make_away(
             ],
         ) {
             tracing::warn!("coverage map: cannot make a checkout: {e}");
+            note(dir, &Made::Failed(format!("cannot make a checkout: {e}")));
             return;
         }
+    }
+    // The older map and what changed since it go with the checkout, so the job runs only the
+    // modules that need it.
+    let changed: BTreeSet<String> = want.old.map_or_else(BTreeSet::new, |old| {
+        git::run(repo, &["diff", "--name-only", &old.commit, want.tip])
+            .map(|o| o.lines().map(String::from).collect())
+            .unwrap_or_default()
+    });
+    if let Some(old) = want.old {
+        let _ = std::fs::write(wt.join(PRIOR), old.encode());
+        let _ = std::fs::write(
+            wt.join(CHANGED),
+            changed.iter().cloned().collect::<Vec<_>>().join("\n"),
+        );
     }
     let stop = || d.is_shutting_down().then_some(crate::remote::StopWhy::Gone);
     let r = match node {
@@ -895,9 +1295,23 @@ fn make_away(
         git::remove_worktree(repo, &wt);
     }
     match r {
-        Ok(Some(m)) => store(dir, &m, want.tip),
-        Ok(None) => {}
-        Err(e) => tracing::warn!("coverage map (away from this machine): {e}"),
+        Ok(Some(mut m)) => {
+            if let Some(old) = want.old {
+                merge_prior(&mut m, old, &changed);
+            }
+            let made = if m.partial() {
+                Made::Partial
+            } else {
+                Made::Whole
+            };
+            store(dir, &m, want.tip);
+            note(dir, &made);
+        }
+        Ok(None) => note(dir, &Made::NotRun),
+        Err(e) => {
+            tracing::warn!("coverage map (away from this machine): {e}");
+            note(dir, &Made::Failed(e));
+        }
     }
 }
 
@@ -936,6 +1350,7 @@ fn make(
             &["worktree", "add", "--detach", &wt.to_string_lossy(), tip],
         ) {
             tracing::warn!("coverage map: cannot make a checkout: {e}");
+            note(dir, &Made::Failed(format!("cannot make a checkout: {e}")));
             return;
         }
     }
@@ -954,6 +1369,10 @@ fn make(
                 work_dir: &dir.join("prof"),
                 now_secs: now_secs(),
                 go_on: &|| !d.is_shutting_down(),
+                workers: 0,
+                prior: None,
+                changed: &BTreeSet::new(),
+                say: &|l| tracing::info!("coverage map: {l}"),
             })
         });
     {
@@ -961,8 +1380,17 @@ fn make(
         git::remove_worktree(repo, &wt);
     }
     match r {
-        Ok(m) => store(dir, &m, tip),
+        Ok(m) => {
+            let made = if m.partial() {
+                Made::Partial
+            } else {
+                Made::Whole
+            };
+            store(dir, &m, tip);
+            note(dir, &made);
+        }
         Err(JobError::NoLlvmTools) => {
+            note(dir, &Made::NotRun);
             if !SAID_NO_TOOLS.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 tracing::warn!(
                     "coverage map: the llvm-tools component is not installed \
@@ -970,7 +1398,10 @@ fn make(
                 );
             }
         }
-        Err(JobError::Failed(e)) => tracing::warn!("coverage map: {e}"),
+        Err(JobError::Failed(e)) => {
+            tracing::warn!("coverage map: {e}");
+            note(dir, &Made::Failed(e));
+        }
     }
 }
 
@@ -996,6 +1427,7 @@ mod tests {
                 "holds::t".to_string(),
                 BTreeSet::from(["c/src/holds.rs::run".to_string()]),
             )]),
+            pending: BTreeMap::from([("late".to_string(), 9)]),
         }
     }
 
@@ -1091,5 +1523,206 @@ mod tests {
         old.mod_hashes.clear();
         assert!(old.module_fits("empty", "anything"));
         assert!(!old.module_fits("new", "anything"));
+    }
+
+    // ---- #1618: partial maps, reuse, back-off, alert (a fake test runner stands in for the
+    // instrumented executable; nothing is timed) ----
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn ran(f: &str) -> Ran {
+        Ran {
+            fns: BTreeSet::from([format!("{f}::run")]),
+            files: BTreeSet::from([f.to_string()]),
+        }
+    }
+
+    fn fresh() -> CoverageMap {
+        CoverageMap {
+            commit: "new".into(),
+            made_at: 5,
+            target: "t/main.rs".into(),
+            main_hash: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_job_stopped_part_way_leaves_a_usable_partial_map() {
+        let tests = names(&["a::t1", "a::t2", "b::t1", "c::t1"]);
+        let hashes = BTreeMap::from([
+            ("a".to_string(), 1),
+            ("b".to_string(), 2),
+            ("c".to_string(), 3),
+        ]);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lines = std::sync::Mutex::new(Vec::new());
+        // One worker; the fake stops the job after module `a` is measured.
+        let (done, err) = collect(
+            &tests,
+            1,
+            &|| !stop.load(std::sync::atomic::Ordering::SeqCst),
+            &|l| lines.lock().unwrap().push(l.to_string()),
+            &|_, t| {
+                if t == "a::t2" {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(ran("src/a.rs"))
+            },
+        );
+        assert_eq!(err, None);
+        assert_eq!(done.len(), 2);
+        assert!(lines
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .starts_with("2/4 tests measured"));
+        let mut m = fresh();
+        assemble(&mut m, &tests, &done, &hashes);
+        assert!(m.partial());
+        assert_eq!(
+            m.pending,
+            BTreeMap::from([("b".to_string(), 2), ("c".to_string(), 3)])
+        );
+        assert!(m.module_fits("a", "") == (hash_text("") == 1));
+        assert_eq!(m.tests_in("a"), 2);
+        assert_eq!(m.tests_in("b"), 0);
+        assert!(
+            !m.mod_hashes.contains_key("b"),
+            "an unfinished module is not trusted"
+        );
+        // It survives the file.
+        assert_eq!(CoverageMap::decode(&m.encode()), Some(m));
+    }
+
+    #[test]
+    fn a_test_that_fails_leaves_its_module_pending_not_the_whole_job() {
+        let tests = names(&["a::t1", "b::t1"]);
+        let hashes = BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
+        let (done, err) = collect(&tests, 2, &|| true, &|_| {}, &|_, t| {
+            if t == "b::t1" {
+                Err("export failed".into())
+            } else {
+                Ok(ran("src/a.rs"))
+            }
+        });
+        assert_eq!(err.as_deref(), Some("b::t1: export failed"));
+        let mut m = fresh();
+        assemble(&mut m, &tests, &done, &hashes);
+        assert!(m.modules.contains_key("a") && m.pending.contains_key("b"));
+    }
+
+    #[test]
+    fn a_second_pass_reuses_the_entries_that_did_not_change() {
+        let tests = names(&["a::t1", "b::t1"]);
+        let hashes = BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
+        let (done, _) = collect(&tests, 2, &|| true, &|_| {}, &|_, _| Ok(ran("src/x.rs")));
+        let mut old = fresh();
+        assemble(&mut old, &tests, &done, &hashes);
+        assert!(!old.partial());
+
+        // Nothing changed: both carry over and nothing is left to run.
+        let mut m = fresh();
+        assert!(carry(&mut m, &old, &BTreeSet::new(), "a", 1));
+        assert!(carry(&mut m, &old, &BTreeSet::new(), "b", 2));
+        assert_eq!(m.tests, old.tests);
+        // A module's own text changed, or a file it covered did: it runs again.
+        let mut m = fresh();
+        assert!(!carry(&mut m, &old, &BTreeSet::new(), "a", 99));
+        let changed = BTreeSet::from(["src/x.rs".to_string()]);
+        assert!(!carry(&mut m, &old, &changed, "b", 2));
+        assert!(m.modules.is_empty());
+
+        // A partial map is filled from the older one for what is unchanged.
+        let mut part = fresh();
+        part.pending = BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 7)]);
+        merge_prior(&mut part, &old, &BTreeSet::new());
+        assert_eq!(part.pending, BTreeMap::from([("b".to_string(), 7)]));
+        assert!(part.modules.contains_key("a") && part.mod_hashes.contains_key("a"));
+    }
+
+    #[test]
+    fn progress_lines_name_done_total_and_seconds() {
+        let tests: Vec<String> = (0..30).map(|i| format!("m::t{i}")).collect();
+        let lines = std::sync::Mutex::new(Vec::new());
+        collect(
+            &tests,
+            3,
+            &|| true,
+            &|l| lines.lock().unwrap().push(l.to_string()),
+            &|_, _| Ok(Ran::default()),
+        );
+        let l = lines.lock().unwrap();
+        assert!(l.iter().any(|x| x.starts_with("25/30 tests, ")), "{l:?}");
+        assert!(l.last().unwrap().starts_with("30/30 tests measured, "));
+    }
+
+    #[test]
+    fn a_failed_run_is_not_restarted_at_once_and_none_starts_while_one_is_out() {
+        let mut s = RunState::default();
+        assert!(s.may_start(1000).is_ok());
+        s.started(1000);
+        assert!(s.may_start(1001).is_err(), "one is out");
+        // A run lost for good (past its limit and margin) does not block for ever.
+        assert!(s.may_start(1000 + REMOTE_LIMIT.as_secs() + 601).is_ok());
+        s.ended(2000, Err("timed out".into()));
+        assert_eq!(s.out_since, 0);
+        assert!(s.may_start(2001).unwrap_err().starts_with("backing off"));
+        assert!(s.may_start(2000 + 3600).is_ok());
+        s.ended(9000, Err("timed out".into()));
+        assert!(s.may_start(9000 + 3600).is_err(), "the wait doubles");
+        assert!(s.may_start(9000 + 7200).is_ok());
+        for _ in 0..10 {
+            s.ended(9000, Err("x".into()));
+        }
+        assert_eq!(s.backoff_secs(), 24 * 3600);
+        // A success clears it, and the state survives the file.
+        let mut t = s.clone();
+        assert_eq!(RunState::decode(&t.encode()), t);
+        t.ended(10_000, Ok(()));
+        assert!(t.may_start(10_001).is_ok());
+    }
+
+    #[test]
+    fn repeated_failures_raise_an_alert_that_says_how_old_the_map_is() {
+        let mut s = RunState::default();
+        for i in 0..(ALERT_AFTER - 1) {
+            s.ended(
+                1000 + u64::from(i),
+                Err("timed out after 118 minutes".into()),
+            );
+            assert_eq!(s.alert(Some(0), 2000), None);
+        }
+        s.ended(1002, Err("timed out after 118 minutes".into()));
+        let t = s.alert(Some(1002 - 3 * 86_400), 1002).unwrap();
+        assert!(
+            t.contains("3 times in a row") && t.contains("timed out after 118"),
+            "{t}"
+        );
+        assert!(t.contains("3d"), "{t}");
+        assert!(s.alert(None, 1002).unwrap().contains("no map on disk"));
+        s.ended(1003, Ok(()));
+        assert_eq!(s.alert(None, 1003), None);
+    }
+
+    #[test]
+    fn state_is_kept_in_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(load_state(d.path()), RunState::default());
+        let mut s = RunState::default();
+        s.started(7);
+        save_state(d.path(), &s);
+        assert_eq!(load_state(d.path()).out_since, 7);
+        note(d.path(), &Made::Failed("boom".into()));
+        let s = load_state(d.path());
+        assert_eq!(
+            (s.failures, s.out_since, s.last_error.as_str()),
+            (1, 0, "boom")
+        );
+        note(d.path(), &Made::Partial);
+        assert_eq!(load_state(d.path()).failures, 0);
     }
 }
