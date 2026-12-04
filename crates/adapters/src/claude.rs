@@ -526,6 +526,9 @@ impl AgentAdapter for ClaudeAdapter {
             effort_levels: EFFORT_LEVELS.map(String::from).to_vec(),
             usage_reports: true,
             plan_reports: true,
+            reads_instructions: vec!["CLAUDE.md".into()],
+            skills: true,
+            guard_hook: true,
         }
     }
 
