@@ -208,7 +208,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
     },
 ];
 
-/// The registered names, in the form an error text lists them: `` `claude` or `codex` ``.
+/// The registered names, in the form an error text lists them: `` `claude`, `codex` or `agy` ``.
 pub fn names_text() -> String {
     let v: Vec<String> = ADAPTERS.iter().map(|a| format!("`{}`", a.name)).collect();
     match v.split_last() {

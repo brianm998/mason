@@ -2934,7 +2934,7 @@ mod tests {
         );
         assert_eq!(a.sandbox, mason_adapters::sandbox::SandboxKind::Bubblewrap);
         for (extra, want) in [
-            ("provider=\"gemini\"", "`claude` or `codex`"),
+            ("provider=\"gemini\"", "`claude`, `codex` or `agy`"),
             ("ladder=\"a\"", "list of model names"),
             (
                 "sandbox=\"docker\"",

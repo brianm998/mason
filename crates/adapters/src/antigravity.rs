@@ -362,15 +362,34 @@ fn failure(msg: &str) -> ResultInfo {
     }
 }
 
-/// A quota refusal is the only usage signal in the stream: no figures, only that
-/// work was refused and the text it came with.
+/// A refusal is the only usage signal in the stream: no figures, only that work was
+/// refused and the text it came with. A refusal that names the quota is the free
+/// plan's one window (the week) being used up, with no utilization or reset time
+/// beyond what the text says; any other refusal is reported as it was said.
 fn limit_snapshot(st: &mut ParseState, msg: &str) -> Option<AgentEvent> {
     if failure(msg).api_error_status != Some(429) {
         return None;
     }
+    let quota = msg.to_lowercase().contains("quota");
     let snap = UsageSnapshot {
+        windows: if quota {
+            vec![Window {
+                id: WEEKLY.into(),
+                label: "Week".into(),
+                length_secs: Some(WEEK_SECS),
+                utilization: None,
+                resets_at: None,
+                state: WindowState::Blocked,
+            }]
+        } else {
+            vec![]
+        },
         blocked: Some(Blocked {
-            why: BlockedWhy::Unreported(clip(msg, 300)),
+            why: if quota {
+                BlockedWhy::Window(WEEKLY.into())
+            } else {
+                BlockedWhy::Unreported(clip(msg, 300))
+            },
             until: None,
         }),
         session_id: st.session_id.clone(),
@@ -492,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn a_weekly_quota_refusal_is_a_hold_with_the_reset_and_no_invented_window() {
+    fn a_quota_refusal_is_a_hold_with_the_reset_and_blocks_the_week_with_no_invented_figure() {
         let (ev, st) = parse("quota_exhausted.jsonl");
         assert_eq!(
             final_outcome(&st, false, Some(1), ""),
@@ -508,11 +527,15 @@ mod tests {
             })
             .collect();
         assert_eq!(snaps.len(), 1, "the repeated message is one snapshot");
-        assert!(snaps[0].windows.is_empty());
-        assert!(matches!(
-            &snaps[0].blocked.as_ref().unwrap().why,
-            BlockedWhy::Unreported(m) if m.contains("quota")
-        ));
+        let w = snaps[0].window(WEEKLY).unwrap();
+        assert_eq!(
+            (w.state, w.utilization, w.resets_at),
+            (WindowState::Blocked, None, None)
+        );
+        assert_eq!(
+            snaps[0].blocked.as_ref().unwrap().why,
+            BlockedWhy::Window(WEEKLY.into())
+        );
     }
 
     #[test]
