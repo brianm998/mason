@@ -3538,7 +3538,7 @@ fn run_suite(
                         outcome: SuiteOutcome::Excused,
                         results: None,
                         notes: std::iter::once(format!(
-                            "{}: excused, also failing at the merge base ({}): {}{}",
+                            "{}: {BASE_EXCUSED_MARK}{}): {}{}",
                             suite.name,
                             &tree.base[..tree.base.len().min(10)],
                             tests.join(", "),
@@ -8252,6 +8252,9 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
         });
 }
 
+/// What the note of a failure excused as also failing at the base says before its commit.
+const BASE_EXCUSED_MARK: &str = "excused, also failing at the merge base (";
+
 /// The ledger tests a not-green `~ledger` re-run shows to be still red. A named test is red
 /// only when the parsed results (or the run's failing list) name it; a pseudo-test (`build`, a
 /// banner) only when the run really failed with no test named. A run that could not tell (setup
@@ -8267,6 +8270,18 @@ fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
             .iter()
             .filter(|c| matches!(c.status, mason_testing::Status::Fail(_)))
             .map(|c| c.name.as_str())
+            .collect(),
+        // A re-run is on the base itself, so its failing tests come back as "also failing at
+        // the merge base" and are named only in that note.
+        SuiteRun::Done {
+            outcome: SuiteOutcome::Excused,
+            results: None,
+            notes,
+        } => notes
+            .iter()
+            .filter_map(|n| n.split_once(BASE_EXCUSED_MARK))
+            .filter_map(|(_, rest)| rest.split_once("): "))
+            .flat_map(|(_, list)| list.split(" Fix: ").next().unwrap_or("").split(", "))
             .collect(),
         _ => vec![],
     };
@@ -10587,5 +10602,11 @@ mod ledger_reopen_tests {
             notes: vec![],
         };
         assert_eq!(reopened(&t(&["a::b", "a::c"]), &done), t(&["a::c"]));
+        let excused = SuiteRun::Done {
+            outcome: SuiteOutcome::Excused,
+            results: None,
+            notes: t(&["s: excused, also failing at the merge base (abc): a::c, a::d Fix: #5."]),
+        };
+        assert_eq!(reopened(&t(&["a::b", "a::c"]), &excused), t(&["a::c"]));
     }
 }
