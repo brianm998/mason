@@ -5509,18 +5509,7 @@ pub(crate) fn adapter_for(
 
 /// The adapter name and capabilities a project's agent has, without starting anything.
 pub(crate) fn provider_caps(project: &ProjectCfg) -> (&'static str, mason_adapter_api::AgentCaps) {
-    let a: Box<dyn AgentAdapter> = match project.agent().provider {
-        Provider::Claude => Box::new(ClaudeAdapter::new(
-            PathBuf::from("claude"),
-            PathBuf::new(),
-            PathBuf::new(),
-        )),
-        Provider::Codex => Box::new(CodexAdapter::new(
-            PathBuf::from("codex"),
-            PathBuf::new(),
-            PathBuf::new(),
-        )),
-    };
+    let a: Box<dyn AgentAdapter> = (crate::adapter_registry::desc(project.agent().provider).bare)();
     (a.name(), a.capabilities())
 }
 
