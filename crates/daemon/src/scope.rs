@@ -193,11 +193,18 @@ pub fn expand(template: &str, n: &Narrow, build: bool) -> String {
             .collect::<Vec<_>>()
             .join(" && "),
         Narrow::Targets(t) => {
+            // Not `mason_rc`: `with_cargo_only` (suites.rs) keeps its status file in that name, and
+            // this command runs inside its pipe, so a clash made every multi-group run red.
             let runs: String = t
                 .iter()
-                .map(|g| format!("( {} ) || mason_rc=1; ", run_group(template, g, &both)))
+                .map(|g| {
+                    format!(
+                        "( {} ) || mason_narrow_rc=1; ",
+                        run_group(template, g, &both)
+                    )
+                })
                 .collect();
-            format!("mason_rc=0; {runs}[ $mason_rc -eq 0 ]")
+            format!("mason_narrow_rc=0; {runs}[ $mason_narrow_rc -eq 0 ]")
         }
     }
 }
@@ -483,7 +490,7 @@ mod tests {
         let run = expand("X {tests_for_change}", &n, false);
         assert_eq!(
             run,
-            "mason_rc=0; ( X -p a --lib --doc ) || mason_rc=1; ( X -p b --test t ) || mason_rc=1; [ $mason_rc -eq 0 ]"
+            "mason_narrow_rc=0; ( X -p a --lib --doc ) || mason_narrow_rc=1; ( X -p b --test t ) || mason_narrow_rc=1; [ $mason_narrow_rc -eq 0 ]"
         );
         let build = expand("X {tests_for_change} --no-run", &n, true);
         assert_eq!(
@@ -519,7 +526,8 @@ mod tests {
             "-p mason-core --lib".into(),
         ]);
         let out = expand(DEV, &n, false);
-        assert!(out.starts_with("mason_rc=0; ( "), "{out}");
+        assert!(out.starts_with("mason_narrow_rc=0; ( "), "{out}");
+        assert!(!out.contains("mason_rc"), "{out}");
         assert!(
             out.contains("--test it --config") && out.contains("--report-time limits:: ) ||"),
             "{out}"
