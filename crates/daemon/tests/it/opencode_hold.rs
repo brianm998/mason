@@ -34,6 +34,11 @@ fn a_429_from_opencode_is_an_account_hold_with_its_reset_and_the_task_still_land
         .unwrap()
         .replace("FAKE_CLAUDE_SCRIPT", "FAKE_OPENCODE_SCRIPT");
     std::fs::write(&file, text).unwrap();
+    std::fs::write(
+        s.config_dir.join("providers.toml"),
+        "[provider.oc]\nadapter = \"opencode\"\nbilling = \"free\"\n",
+    )
+    .unwrap();
     let d = s.start();
     let t = file_task(&d, "Hit the free tier's limit");
     let before = now_ms();
