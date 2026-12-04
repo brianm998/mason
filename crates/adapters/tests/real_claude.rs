@@ -10,8 +10,9 @@
 
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::{SessionSpec, StepKind};
-use mason_adapters::claude::ClaudeAdapter;
+use mason_adapters::claude::{ClaudeAdapter, Dialect};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+use mason_adapters::smoke;
 use std::path::PathBuf;
 
 fn find_claude() -> PathBuf {
@@ -32,44 +33,30 @@ fn find_claude() -> PathBuf {
     found.pop().expect("no claude binary found; set CLAUDE_BIN")
 }
 
+/// The same code as `mason provider test`: one explore session in a scratch repository.
+/// `RECORD_DIR`, if set, receives the scrubbed raw stream (`<dir>/claude/real_*.jsonl`).
 #[test]
 #[ignore = "spends real tokens; run by hand"]
 fn a_real_explore_step_submits_a_plan_through_the_real_bridge() {
-    let d = tempfile::tempdir_in("/tmp").unwrap();
-    let work = d.path().join("repo");
-    std::fs::create_dir_all(&work).unwrap();
-    std::fs::write(work.join("hello.txt"), "hello\n").unwrap();
-    let _ = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&work)
-        .status();
-
+    let state = tempfile::tempdir_in("/tmp").unwrap();
     let adapter = ClaudeAdapter::new(
         find_claude(),
         env!("CARGO_BIN_EXE_mason-mcp"),
-        d.path().join("state"),
+        state.path().join("state"),
     );
-    let contract = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
-    contract.serve(&d.path().join("c.sock")).unwrap();
-    let mut spec = SessionSpec::new(
-        StepKind::Explore,
-        "Task: add a file goodbye.txt next to hello.txt containing the word goodbye. \
-         Read hello.txt, then submit your plan.",
-        &work,
-    );
-    spec.model = Some("haiku".into());
-    spec.deadline = Some(std::time::Duration::from_secs(180));
-    let r = StepRunner::new(&adapter, RunnerConfig::default()).run(spec, &contract);
-    println!("end: {:?}", r.end);
-    println!("tools: {:?}", r.tool_calls);
-    println!("tokens: {:?}", r.tokens);
-    println!("usage: {:?}", r.usage);
-    println!("nudges {} rejections {}", r.nudges, r.rejections);
+    let mut opts = smoke::Options::new(Dialect::Claude);
+    opts.model = Some("haiku".into());
+    opts.deadline = std::time::Duration::from_secs(180);
+    opts.record = std::env::var_os("RECORD_DIR").map(PathBuf::from);
+    opts.keep = true; // to look at the tree afterwards
+    let r = smoke::run(&adapter, &opts, state.path()).unwrap();
+    println!("{}", r.render());
     assert!(
         matches!(&r.end, StepEnd::Accepted { tool, .. } if tool == "submit_plan"),
         "{:?}",
         r.end
     );
+    let work = r.scratch.clone().unwrap().join("repo");
     assert!(
         !work.join("goodbye.txt").exists(),
         "an explore step must not change the tree"
