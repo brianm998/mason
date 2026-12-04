@@ -8,8 +8,7 @@
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::{
-    AgentAdapter, BillingKind, Blocked, BlockedWhy, Overage, OverageState, UsageSnapshot, Window,
-    WindowState,
+    BillingKind, Blocked, BlockedWhy, Overage, OverageState, UsageSnapshot, Window, WindowState,
 };
 use mason_core::usage_text as words;
 use mason_protocol::v1::{
@@ -306,14 +305,7 @@ fn without_notional_cost(mut t: UsageTokens, api: bool) -> UsageTokens {
 /// The adapter's own model of what it can report, for an account.
 fn model_of(a: &crate::providers::Account) -> mason_adapter_api::UsageModel {
     let billing = billing_kind(a);
-    match a.adapter {
-        crate::config::Provider::Claude => {
-            mason_adapters::claude::ClaudeAdapter::new("claude", "", "").usage_model(billing)
-        }
-        crate::config::Provider::Codex => {
-            mason_adapters::codex::CodexAdapter::new("codex", "", "").usage_model(billing)
-        }
-    }
+    (crate::adapter_registry::desc(a.adapter).bare)().usage_model(billing)
 }
 
 pub fn billing_kind(a: &crate::providers::Account) -> BillingKind {
@@ -679,14 +671,7 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(300);
 pub fn probe_once(d: &Daemon) {
     for a in &d.accounts {
         let billing = billing_kind(a);
-        let got = match a.adapter {
-            crate::config::Provider::Claude => {
-                mason_adapters::claude::ClaudeAdapter::new("claude", "", "").probe_usage(billing)
-            }
-            crate::config::Provider::Codex => {
-                mason_adapters::codex::CodexAdapter::new("codex", "", "").probe_usage(billing)
-            }
-        };
+        let got = (crate::adapter_registry::desc(a.adapter).bare)().probe_usage(billing);
         match got {
             Ok(Some(s)) => record_snapshot(d, &a.name, &s),
             Ok(None) => {}

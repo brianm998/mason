@@ -84,10 +84,9 @@ fn at_text(min: u32) -> String {
 }
 
 fn effort_known(e: &str) -> bool {
-    use crate::config::Provider;
-    [Provider::Claude, Provider::Codex]
-        .into_iter()
-        .any(|p| crate::tiermap::effort_levels(p).iter().any(|x| x == e))
+    crate::adapter_registry::ADAPTERS
+        .iter()
+        .any(|a| (a.effort_levels)().iter().any(|x| x == e))
 }
 
 /// `review.toml`. An unknown key or a bad value is an error.

@@ -60,17 +60,12 @@ impl Overage {
 }
 
 pub fn adapter_name(p: Provider) -> &'static str {
-    match p {
-        Provider::Claude => "claude",
-        Provider::Codex => "codex",
-    }
+    p.name()
 }
 
 /// The billing kinds an adapter understands.
 pub fn billing_kinds(p: Provider) -> &'static [Billing] {
-    match p {
-        Provider::Claude | Provider::Codex => &[Billing::Subscription, Billing::Api],
-    }
+    crate::adapter_registry::desc(p).billing
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,16 +156,11 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         .ok_or_else(|| err(name, format!("`{k}` must be a number"))),
                 }
             };
+            let names = crate::adapter_registry::names_text();
             let adapter = match text_of("adapter")?.as_deref() {
-                Some("claude") => Provider::Claude,
-                Some("codex") => Provider::Codex,
-                Some(o) => {
-                    return Err(err(
-                        name,
-                        format!("`adapter` is `claude` or `codex`, not {o:?}"),
-                    ))
-                }
-                None => return Err(err(name, "`adapter` is required (`claude` or `codex`)")),
+                Some(o) => crate::adapter_registry::lookup(o)
+                    .ok_or_else(|| err(name, format!("`adapter` is {names}, not {o:?}")))?,
+                None => return Err(err(name, format!("`adapter` is required ({names})"))),
             };
             let kinds = billing_kinds(adapter);
             let choices = kinds

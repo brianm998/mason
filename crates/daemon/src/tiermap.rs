@@ -13,22 +13,12 @@ use std::path::Path;
 use toml_edit::DocumentMut;
 
 pub fn name(p: Provider) -> &'static str {
-    match p {
-        Provider::Claude => "claude",
-        Provider::Codex => "codex",
-    }
+    p.name()
 }
 
 /// The efforts the provider's CLI accepts.
 pub fn effort_levels(p: Provider) -> Vec<String> {
-    match p {
-        Provider::Claude => mason_adapters::claude::EFFORT_LEVELS
-            .map(String::from)
-            .to_vec(),
-        Provider::Codex => mason_adapters::codex::EFFORT_LEVELS
-            .map(String::from)
-            .to_vec(),
-    }
+    (crate::adapter_registry::desc(p).effort_levels)()
 }
 
 /// A provider's mapping as it is in force, and what was wrong in the files.

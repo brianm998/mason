@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The one list of agent adapters (task 1630, decision 1614).
+//!
+//! Everything that used to `match` on the provider (the project file's `provider =`, the
+//! `adapter =` of `providers.toml`, the binary key, the network allowlist's default API host,
+//! the billing kinds, the constructor, the effort levels, the usage model) reads an
+//! [`AdapterDesc`] from [`ADAPTERS`]. To add an adapter: write `crates/adapters/src/<name>.rs`
+//! and its stand-in CLI under `crates/adapters/src/bin/`, then add one entry to [`ADAPTERS`]
+//! (see `docs/adapters.md`).
+
+use crate::config::{ProjectCfg, Provider};
+use crate::providers::Billing;
+use mason_adapter_api::editcheck::EditCheck;
+use mason_adapter_api::AgentAdapter;
+use mason_adapters::{hosted::HostLaunch, sandbox::SandboxPolicy, skills::Skills};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// What a constructor gets: the project, the account's name and the machine's paths, and the
+/// optional layers a daemon session adds (the step host, the sandbox, the egress proxy).
+pub struct Build<'a> {
+    pub project: &'a ProjectCfg,
+    /// The provider account this session bills to.
+    pub account: &'a str,
+    pub mcp_bin: PathBuf,
+    pub state_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub host: Option<HostLaunch>,
+    pub sandbox: Option<SandboxPolicy>,
+    pub egress: Option<Arc<mason_adapters::egress::Proxy>>,
+    /// Skills from the base commit (`None`: the adapter's default).
+    pub skills: Option<Skills>,
+    pub edit_checks: Vec<EditCheck>,
+}
+
+/// One adapter's description.
+pub struct AdapterDesc {
+    /// The name in `provider =` and `adapter =`, and the CLI looked up on `PATH`.
+    pub name: &'static str,
+    /// The setting that names the CLI's path (`claude_bin`).
+    pub bin_key: &'static str,
+    /// The model API host the network allowlist starts with.
+    pub default_host: &'static str,
+    /// The billing kinds the adapter understands.
+    pub billing: &'static [Billing],
+    /// Does the adapter load skills (so the daemon reads them from the base commit for it)?
+    pub skills: bool,
+    /// The CLI path the project sets, if it does.
+    pub bin: fn(&ProjectCfg) -> Option<PathBuf>,
+    /// The efforts the CLI accepts.
+    pub effort_levels: fn() -> Vec<String>,
+    /// A bare adapter for asking its usage model, which starts no session.
+    pub bare: fn() -> Box<dyn AgentAdapter>,
+    pub build: fn(&Build) -> Box<dyn AgentAdapter>,
+    /// What `mason doctor` says about login for an account on this adapter.
+    pub login_note: &'static str,
+}
+
+fn claude_bin(p: &ProjectCfg) -> Option<PathBuf> {
+    p.claude_bin.clone()
+}
+
+fn codex_bin(p: &ProjectCfg) -> Option<PathBuf> {
+    p.agent().codex_bin
+}
+
+fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
+    use mason_adapters::claude::ClaudeAdapter;
+    let bin = claude_bin(b.project).unwrap_or_else(|| PathBuf::from("claude"));
+    let mut a = ClaudeAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
+    if let Some(h) = b.host.clone() {
+        a = a.with_host(h);
+    }
+    a.env_file = Some(b.config_dir.join("claude.env"));
+    a.sandbox = b.sandbox.clone();
+    a.egress = b.egress.clone();
+    if let Some(s) = b.skills.clone() {
+        a.skills = s;
+    }
+    a.edit_checks = b.edit_checks.clone();
+    Box::new(a)
+}
+
+fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
+    use mason_adapters::codex::CodexAdapter;
+    let bin = codex_bin(b.project).unwrap_or_else(|| PathBuf::from("codex"));
+    let mut a = CodexAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
+    if let Some(h) = b.host.clone() {
+        a = a.with_host(h);
+    }
+    a.sandbox = b.sandbox.clone();
+    a.egress = b.egress.clone();
+    Box::new(a)
+}
+
+/// Every adapter, the default (`claude`) first. Add a new one here.
+pub static ADAPTERS: &[AdapterDesc] = &[
+    AdapterDesc {
+        name: "claude",
+        bin_key: "claude_bin",
+        default_host: "api.anthropic.com",
+        billing: &[Billing::Subscription, Billing::Api],
+        skills: true,
+        bin: claude_bin,
+        effort_levels: || {
+            mason_adapters::claude::EFFORT_LEVELS
+                .map(String::from)
+                .to_vec()
+        },
+        bare: || Box::new(mason_adapters::claude::ClaudeAdapter::new("claude", "", "")),
+        build: build_claude,
+        login_note: "a step that finds the claude CLI logged out stops with \"Not logged in\"",
+    },
+    AdapterDesc {
+        name: "codex",
+        bin_key: "codex_bin",
+        default_host: "api.openai.com",
+        billing: &[Billing::Subscription, Billing::Api],
+        skills: false,
+        bin: codex_bin,
+        effort_levels: || {
+            mason_adapters::codex::EFFORT_LEVELS
+                .map(String::from)
+                .to_vec()
+        },
+        bare: || Box::new(mason_adapters::codex::CodexAdapter::new("codex", "", "")),
+        build: build_codex,
+        login_note: "a step that finds the codex CLI logged out stops with \"Not logged in\"",
+    },
+];
+
+/// The registered names, in the form an error text lists them: `` `claude` or `codex` ``.
+pub fn names_text() -> String {
+    let v: Vec<String> = ADAPTERS.iter().map(|a| format!("`{}`", a.name)).collect();
+    match v.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => v.join(""),
+    }
+}
+
+pub fn names() -> Vec<&'static str> {
+    ADAPTERS.iter().map(|a| a.name).collect()
+}
+
+/// The provider a name stands for, or `None`.
+pub fn lookup(name: &str) -> Option<Provider> {
+    ADAPTERS
+        .iter()
+        .find(|a| a.name == name)
+        .map(|a| Provider::from_registered(a.name))
+}
+
+/// The description of a provider. A `Provider` is only made from a registered name.
+pub fn desc(p: Provider) -> &'static AdapterDesc {
+    ADAPTERS
+        .iter()
+        .find(|a| a.name == p.name())
+        .unwrap_or(&ADAPTERS[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_is_complete() {
+        for a in ADAPTERS {
+            assert!(!a.name.is_empty());
+            assert!(!a.default_host.is_empty(), "{} has no network host", a.name);
+            assert!(!a.bin_key.is_empty(), "{} has no binary key", a.name);
+            assert!(!a.billing.is_empty(), "{} has no billing kind", a.name);
+            assert!(!(a.effort_levels)().is_empty(), "{} has no efforts", a.name);
+            assert!(!a.login_note.is_empty());
+            let p = lookup(a.name).unwrap();
+            assert_eq!(desc(p).name, a.name);
+        }
+        let mut n = names();
+        n.sort_unstable();
+        n.dedup();
+        assert_eq!(n.len(), ADAPTERS.len(), "names are unique");
+    }
+
+    #[test]
+    fn unknown_name_lists_the_registered_ones() {
+        assert!(lookup("nope").is_none());
+        let t = names_text();
+        for a in ADAPTERS {
+            assert!(t.contains(&format!("`{}`", a.name)), "{t}");
+        }
+        let e = crate::providers::parse_providers(
+            "[provider.x]\nadapter = \"nope\"\nbilling = \"api\"\n",
+        )
+        .unwrap_err();
+        assert!(e.contains(&names_text()), "{e}");
+        let doc: toml_edit::DocumentMut = "provider = \"nope\"\n".parse().unwrap();
+        let e = crate::config::parse_agent("p", &doc).unwrap_err();
+        assert!(e.contains(&names_text()), "{e}");
+    }
+}
