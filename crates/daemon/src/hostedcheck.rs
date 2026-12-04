@@ -443,6 +443,13 @@ pub fn answered(task: u64, run: u64) {
     }
 }
 
+/// The run `id` of `spec` has been answered for: a run of the same tree and command made after
+/// this takes a new number, instead of attaching to this one's result. For a check that runs a
+/// suite again within one call (#1609).
+pub fn release(spec: &CheckSpec, id: &str) {
+    mark_delivered(spec, id, &run_key(spec));
+}
+
 fn mark_delivered(spec: &CheckSpec, id: &str, key: &str) {
     let _ = write_kv(
         &record_path(spec, id),
