@@ -3556,7 +3556,7 @@ fn run_suite(
                         outcome: SuiteOutcome::Excused,
                         results: None,
                         notes: std::iter::once(format!(
-                            "{}: excused, also failing at the merge base ({}): {}{}",
+                            "{}: {BASE_EXCUSED_MARK}{}): {}{}",
                             suite.name,
                             &tree.base[..tree.base.len().min(10)],
                             tests.join(", "),
@@ -7047,6 +7047,45 @@ fn suite_gone(def: &Definition, name: &str) -> bool {
     !def.testing.suites.is_empty() && def.testing.suite(name).is_none()
 }
 
+/// Why an open debt can never matter, or `None` (s1619). Nothing is proven by it: the debt is
+/// closed with a `how` that starts `moot:`, apart from the proofs `settle_debts` writes.
+/// - A `step:` skip of a step other than the Test step has no effect (`skip_has_no_effect`).
+/// - The task was canceled and its commit was never seen on the base (`landed` empty, and the
+///   branch is neither an ancestor of the base tip nor named by a merge on it). A revived task
+///   is not canceled, so it is not moot; a skip acts only while its debt is open, so once this
+///   closes the debt a revived task is tested in full. A debt ever proven landed stays.
+fn moot_reason(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+) -> Option<String> {
+    if skip_has_no_effect(d, row) {
+        let name = row.scope.strip_prefix("step:").unwrap_or(&row.scope);
+        return Some(format!(
+            "moot: `{name}` is not the test step, so skipping it had no effect"
+        ));
+    }
+    if !row.landed.is_empty() {
+        return None;
+    }
+    let canceled = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| t.state))
+        == Some(State::Canceled);
+    if !canceled {
+        return None;
+    }
+    let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).ok()?;
+    if debt_landed(d, p, row, tip.trim()).is_some() {
+        return None;
+    }
+    Some(format!(
+        "moot: task #{} was canceled and its branch never merged into {}",
+        row.task, p.base
+    ))
+}
+
 /// Close every open debt whose suites (all of its step's, for a step) have been recorded
 /// green at a base that contains the commit its task landed. A green with known-red tests
 /// skipped counts too, unless the debt's own task touched a skipped test; the skipped tests
@@ -7063,6 +7102,12 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
         let Some(p) = d.project(pid).cloned() else {
             continue;
         };
+        if let Some(how) = moot_reason(d, &p, &row) {
+            if d.store.moot_debt(row.id, now_ms(), &how).unwrap_or(false) {
+                closed += 1;
+            }
+            continue;
+        }
         let def = d.current_def(pid);
         if let Some(name) = row.scope.strip_prefix("suite:") {
             if suite_gone(&def, name) {
@@ -7330,7 +7375,11 @@ fn next_pick(d: &Arc<Daemon>, ran: &[(String, String, String)]) -> Option<Result
         };
         if row.scope.starts_with("ci:") {
             let key = (row.project.clone(), tip.clone(), row.scope.clone());
-            if row.tried_at == 0 && !ran.contains(&key) {
+            // A CI debt that was tried and failed is tried again after the backoff, as a
+            // suite debt is (s1619).
+            let backoff = d.cfg.debt_red_backoff.as_millis() as u64;
+            let due = row.tried_at == 0 || now.saturating_sub(row.tried_at) >= backoff;
+            if due && !ran.contains(&key) {
                 return Some(Ok(Pick {
                     row,
                     suite: None,
@@ -7367,6 +7416,15 @@ fn next_pick(d: &Arc<Daemon>, ran: &[(String, String, String)]) -> Option<Result
         }
     }
     None
+}
+
+/// The id of the debt the idle pass would run next (and which suite of its scope, `None` for a
+/// CI debt), without running it. For tests of what is due and what waits out the backoff.
+pub fn next_due_debt(d: &Arc<Daemon>) -> Option<(u64, Option<String>)> {
+    match next_pick(d, &[])? {
+        Ok(p) => Some((p.row.id, p.suite)),
+        Err(()) => None,
+    }
 }
 
 /// Run the suites that open debts need, one at a time, as work below every task: only while the
@@ -8118,6 +8176,15 @@ fn pay_ci(
     let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).map_err(|e| e.to_string())?;
     let tip = tip.trim().to_string();
     let name = format!("mason/ci/{}-debt{}", p.id, row.id);
+    // The runs already on this ref (an earlier attempt's) are no part of this attempt; read
+    // before the push, which starts the first of the new ones.
+    let floor = match ci.runs_floor(&name) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = d.store.debt_tried(row.id, now_ms());
+            return Err(format!("still owed: {e}"));
+        }
+    };
     git::run(
         &p.path,
         &[
@@ -8135,7 +8202,12 @@ fn pay_ci(
         let run = ci.trigger(&name, &tip).map_err(|e| e.to_string())?;
         run_id.clone_from(&run);
         loop {
-            match ci.status(&run).map_err(|e| e.to_string())? {
+            // Only the runs of this debt's own ref and attempt count: the commit is the
+            // base tip, which other branches and workflows have run (s1619).
+            match ci
+                .status_own(&run, &name, floor)
+                .map_err(|e| e.to_string())?
+            {
                 mason_adapter_api::service::CiState::Pending => {
                     if started.elapsed().as_secs() > cfg.timeout_s {
                         return Err(format!("CI still not finished after {} s", cfg.timeout_s));
@@ -8268,6 +8340,59 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
                 settle_debts(&d);
             }
         });
+}
+
+/// What the note of a failure excused as also failing at the base says before its commit.
+const BASE_EXCUSED_MARK: &str = "excused, also failing at the merge base (";
+
+/// The ledger tests a not-green `~ledger` re-run shows to be still red. A named test is red
+/// only when the parsed results (or the run's failing list) name it; a pseudo-test (`build`, a
+/// banner) only when the run really failed with no test named. A run that could not tell (setup
+/// failure, vacuous, stopped, network) reopens nothing: no substring match on the output, since
+/// a suite called `build-x` contains `build`.
+fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
+    let named: Vec<&str> = match run {
+        SuiteRun::Product { failing, .. } => failing.iter().map(String::as_str).collect(),
+        SuiteRun::Done {
+            results: Some(res), ..
+        } => res
+            .cases
+            .iter()
+            .filter(|c| matches!(c.status, mason_testing::Status::Fail(_)))
+            .map(|c| c.name.as_str())
+            .collect(),
+        // A re-run is on the base itself, so its failing tests come back as "also failing at
+        // the merge base" and are named only in that note.
+        SuiteRun::Done {
+            outcome: SuiteOutcome::Excused,
+            results: None,
+            notes,
+        } => notes
+            .iter()
+            .filter_map(|n| n.split_once(BASE_EXCUSED_MARK))
+            .filter_map(|(_, rest)| rest.split_once("): "))
+            .flat_map(|(_, list)| list.split(" Fix: ").next().unwrap_or("").split(", "))
+            .collect(),
+        _ => vec![],
+    };
+    let whole_failure = matches!(
+        run,
+        SuiteRun::Product {
+            red: Some((RedKind::Build | RedKind::Nameless, _)),
+            ..
+        }
+    ) || (matches!(run, SuiteRun::Product { .. }) && !named.is_empty());
+    tests
+        .iter()
+        .filter(|t| {
+            if crate::baselift::is_pseudo(t) {
+                whole_failure
+            } else {
+                named.contains(&t.as_str())
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// The test-wait floor, in seconds, of a `~ledger` re-run (#1380): its tests are expected to
@@ -8410,6 +8535,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 tracing::warn!(task = task.0, "ledger run time not recorded: {e}");
             }
         }
+        let reopen = reopened(&tests, &r);
         let red = match r {
             SuiteRun::Done {
                 outcome: SuiteOutcome::Proven,
@@ -8432,7 +8558,21 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
             }
         };
         let seen_tail = tail(&red, 30);
-        for t in tests.iter().filter(|t| red.contains(t.as_str())) {
+        // Kept so a reopen (or a re-run that settled nothing) can be checked afterwards.
+        let _ = std::fs::write(
+            d.cfg.task_dir(task.0).join(format!(
+                "ledger-rerun-{}.txt",
+                name.replace(['/', ':'], "_")
+            )),
+            &seen_tail,
+        );
+        if reopen.is_empty() {
+            report.push(format!(
+                "{name}: not green, but no test named as failing; left in place"
+            ));
+            continue;
+        }
+        for t in tests.iter().filter(|t| reopen.contains(t)) {
             let note = format!(
                 "task #{} landed but this test is still red at {}",
                 task.0,
@@ -10511,5 +10651,69 @@ mod not_run_tests {
         assert_eq!(nr.len(), 1);
         assert!(nr[0].starts_with("s3"));
         assert_eq!(flaky, vec!["s4".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod ledger_reopen_tests {
+    use super::*;
+
+    fn product(failing: &[&str], red: Option<RedKind>) -> SuiteRun {
+        SuiteRun::Product {
+            feedback: "output mentioning build".into(),
+            failing: failing.iter().map(|s| s.to_string()).collect(),
+            red: red.map(|k| (k, String::new())),
+        }
+    }
+
+    fn t(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_setup_failure_does_not_reopen_build_for_a_suite_named_build_x() {
+        let setup = SuiteRun::Done {
+            outcome: SuiteOutcome::Environmental,
+            results: None,
+            notes: t(&["build-x: setup failed: build-x could not start"]),
+        };
+        assert!(reopened(&t(&["build"]), &setup).is_empty());
+        let vacuous = product(&[], Some(RedKind::Vacuous));
+        assert!(reopened(&t(&["build"]), &vacuous).is_empty());
+        let net = SuiteRun::Network {
+            line: "build".into(),
+            feedback: "build".into(),
+        };
+        assert!(reopened(&t(&["build"]), &net).is_empty());
+        assert!(reopened(&t(&["build"]), &SuiteRun::Gone).is_empty());
+    }
+
+    #[test]
+    fn a_real_build_failure_reopens_build() {
+        let r = product(&[], Some(RedKind::Build));
+        assert_eq!(reopened(&t(&["build"]), &r), t(&["build"]));
+        let r = product(&[], Some(RedKind::Nameless));
+        assert_eq!(reopened(&t(&["build"]), &r), t(&["build"]));
+    }
+
+    #[test]
+    fn a_named_test_reopens_only_when_the_run_names_it_failing() {
+        let r = product(&["a::b"], None);
+        assert_eq!(reopened(&t(&["a::b", "a::c"]), &r), t(&["a::b"]));
+        let done = SuiteRun::Done {
+            outcome: SuiteOutcome::Excused,
+            results: Some(Results::new(vec![
+                mason_testing::Case::fail("a::c", "x"),
+                mason_testing::Case::pass("a::b"),
+            ])),
+            notes: vec![],
+        };
+        assert_eq!(reopened(&t(&["a::b", "a::c"]), &done), t(&["a::c"]));
+        let excused = SuiteRun::Done {
+            outcome: SuiteOutcome::Excused,
+            results: None,
+            notes: t(&["s: excused, also failing at the merge base (abc): a::c, a::d Fix: #5."]),
+        };
+        assert_eq!(reopened(&t(&["a::b", "a::c"]), &excused), t(&["a::c"]));
     }
 }

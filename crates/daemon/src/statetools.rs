@@ -43,6 +43,7 @@ pub fn answer(d: &Daemon, tool: &str, args: &Value) -> Result<String, String> {
 
 /// Let a session call the state tools.
 pub fn attach(contract: &mason_adapter_api::contract::ContractHandle, d: &Arc<Daemon>) {
+    crate::ownersteps::attach_hosts(contract, d);
     let d = d.clone();
     contract.set_on_state(Arc::new(move |tool, args| answer(&d, tool, args)));
 }
