@@ -17,5 +17,7 @@ pub mod plain;
 pub mod runner;
 pub mod runref;
 pub mod sandbox;
+pub mod scrub;
 pub mod sentry;
 pub mod skills;
+pub mod smoke;
