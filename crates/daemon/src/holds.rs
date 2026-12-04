@@ -181,7 +181,7 @@ pub fn describe_with(h: &AccountHold, now_ms: u64, probe_owner: Option<u64>) -> 
             h.account
         ),
         None if h.kind == "manual" => {
-            format!("{why}; `mason account release {}` lifts it", h.account)
+            format!("{why}; `mason provider resume {}` lifts it", h.account)
         }
         None => {
             let next = h.probe_ms.saturating_sub(now_ms) / 1000;
@@ -598,12 +598,40 @@ pub fn hold(
     for_secs: Option<u64>,
     reason: &str,
 ) -> Result<(), String> {
+    put_manual(d, account, who, for_secs, reason, false)
+}
+
+/// Pause a provider by hand (`mason provider pause`, `POST /providers/{name}/pause`): the same
+/// `manual` hold, worded as a pause with who and since; `for_secs` ends it by itself.
+pub fn pause(
+    d: &Daemon,
+    account: &str,
+    who: &str,
+    for_secs: Option<u64>,
+    reason: &str,
+) -> Result<(), String> {
+    put_manual(d, account, who, for_secs, reason, true)
+}
+
+fn put_manual(
+    d: &Daemon,
+    account: &str,
+    who: &str,
+    for_secs: Option<u64>,
+    reason: &str,
+    paused: bool,
+) -> Result<(), String> {
     account_of(d, account).ok_or_else(|| format!("no account {account:?}"))?;
     let now = now_ms();
-    let why = if reason.is_empty() {
-        format!("held by {who}")
+    let head = if paused {
+        format!("paused by {who} since {}", when(now / 1000))
     } else {
-        format!("held by {who}: {reason}")
+        format!("held by {who}")
+    };
+    let why = if reason.is_empty() {
+        head
+    } else {
+        format!("{head}: {reason}")
     };
     d.store
         .put_account_hold(AccountHold {

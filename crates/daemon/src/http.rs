@@ -3723,6 +3723,41 @@ async fn account_hold(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> R
     Ok(Json(json!({"ok": true})))
 }
 
+/// Pause a provider by hand: no new session starts on it; running ones finish.
+async fn provider_pause(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    let reason = b["reason"].as_str().unwrap_or_default().to_string();
+    let for_s = b["for_s"].as_u64();
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::holds::pause(&d2, &name, &who, for_s, &reason))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Resume a paused provider now.
+async fn provider_resume(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let was = d
+        .pool
+        .run(move || crate::holds::release(&d2, &name, &who))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"resumed": was})))
+}
+
 /// Release a hold now: try again at once (`mason account release`).
 async fn account_release(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
     let account = b["account"].as_str().unwrap_or_default().to_string();
@@ -5050,6 +5085,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/{kind}", post(land_override))
         .route("/account/hold", post(account_hold))
         .route("/account/release", post(account_release))
+        .route("/providers/{name}/pause", post(provider_pause))
+        .route("/providers/{name}/resume", post(provider_resume))
         .route("/projects/{name}/ssh-keys", get(ssh_keys_list))
         .route("/projects/{name}/ssh-key", post(ssh_key_choose))
         .route("/pause", post(pause_set))
