@@ -18,6 +18,7 @@ mod attention;
 mod audit_e2e;
 mod auto_quarantine;
 mod auto_retry;
+mod availability;
 mod base_probe_placement;
 mod base_red;
 mod batch_jobs;
