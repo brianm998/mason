@@ -80,6 +80,7 @@ pub mod lan;
 pub mod landing;
 pub mod launchview;
 pub mod livework;
+pub mod localmodel;
 pub mod logfmt;
 pub mod longwait;
 pub mod markers;
