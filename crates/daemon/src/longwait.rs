@@ -390,6 +390,9 @@ enum Waited {
 
 /// How often a wait looks for news of a failure.
 const NEWS_SLICE: Duration = Duration::from_millis(250);
+/// A check that ends soon answers its verdict; news of a failure is for checks still going
+/// after this long.
+const NEWS_AFTER: Duration = Duration::from_secs(30);
 /// The longest an ended run is waited for before a new one starts.
 const END_GRACE: Duration = Duration::from_secs(30);
 
@@ -429,8 +432,12 @@ impl<H: CheckHandler + 'static> LongWait<H> {
             if self.time.wait(p, slice) {
                 return Waited::Done;
             }
-            if let Some(n) = e.watch.news(p.gen) {
-                return Waited::News(n);
+            // `news` marks the news told, so it is asked for only once the check is old enough.
+            let age = self.time.now_ms().saturating_sub(p.started_ms);
+            if age >= NEWS_AFTER.as_millis() as u64 {
+                if let Some(n) = e.watch.news(p.gen) {
+                    return Waited::News(n);
+                }
             }
             left = left.saturating_sub(slice);
             if left.is_zero() {
@@ -991,6 +998,16 @@ mod tests {
         r.finish();
         let last = r.lw.run("tests");
         assert!(matches!(&last, CheckRun::Done { passed: false, summary } if summary == "final"));
+        assert_eq!(r.inner.runs.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(&r.inner.marker);
+    }
+
+    #[test]
+    fn early_red_a_check_that_ends_soon_answers_its_verdict_not_news() {
+        let r = early_rig("soon", "test m::bad ... FAILED", false);
+        r.finish();
+        let out = r.lw.run("tests");
+        assert!(matches!(&out, CheckRun::Done { passed: false, summary } if summary == "final"));
         assert_eq!(r.inner.runs.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_file(&r.inner.marker);
     }
