@@ -211,6 +211,9 @@ impl AgentAdapter for FakeAdapter {
                 .iter()
                 .flatten()
                 .any(|a| matches!(a, FakeAction::Plan(_))),
+            reads_instructions: vec![],
+            skills: false,
+            guard_hook: false,
         }
     }
 

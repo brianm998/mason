@@ -397,6 +397,15 @@ pub struct AgentCaps {
     pub usage_reports: bool,
     /// The adapter emits [`AgentEvent::Plan`] when the CLI exposes a todo list.
     pub plan_reports: bool,
+    /// Project instruction files the CLI reads by itself (`CLAUDE.md`, `AGENTS.md`). The
+    /// project's file that is not among them goes into the prompt (decision 1617).
+    pub reads_instructions: Vec<String>,
+    /// The CLI loads the project's skills (a plugin, say). Without it the prompt carries
+    /// an index and the session directory a read-only copy.
+    pub skills: bool,
+    /// The CLI runs MASON's command guard as a pre-tool hook. Without it the sandbox and
+    /// the egress proxy are the guard.
+    pub guard_hook: bool,
 }
 
 #[derive(Debug)]

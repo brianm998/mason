@@ -174,6 +174,9 @@ impl AgentAdapter for CodexAdapter {
             effort_levels: EFFORT_LEVELS.map(String::from).to_vec(),
             usage_reports: true,
             plan_reports: false,
+            reads_instructions: vec!["AGENTS.md".into()],
+            skills: false,
+            guard_hook: false,
         }
     }
 

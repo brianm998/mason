@@ -783,6 +783,29 @@ fn check_accounts(
             a.name,
             desc(a.adapter).login_note
         )));
+        let caps = (desc(a.adapter).bare)().capabilities();
+        out.push(ok(format!(
+            "account {}: protections: {}; {}; {}",
+            a.name,
+            if caps.guard_hook {
+                "command guard hook"
+            } else {
+                "no command hook (the sandbox and egress proxy are the guard)"
+            },
+            if caps.reads_instructions.is_empty() {
+                "project instructions come in the prompt".to_string()
+            } else {
+                format!(
+                    "reads {} itself, the other file comes in the prompt",
+                    caps.reads_instructions.join(", ")
+                )
+            },
+            if caps.skills {
+                "skills as a plugin"
+            } else {
+                "skills as a prompt index"
+            }
+        )));
     }
     if mason_daemon::providers::credits_unclaimed(accounts) {
         out.push(ok(format!(
