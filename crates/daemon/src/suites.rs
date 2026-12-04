@@ -2169,6 +2169,24 @@ pub(crate) fn settle_deferred(results: &mut Results, passed: &[String]) -> Vec<S
     unpassed
 }
 
+/// The deferred scripts in the text of an exit-scripts run that the cargo run's passes do not cover
+/// (the rule of [`settle_deferred`], read from a log: `PASS sNNN (deferred to cargo-workspace)`).
+/// `run_check` settles a run that went beside the cargo suite with it.
+pub(crate) fn unanswered_in_log(log: &str, passed: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = log
+        .lines()
+        .filter_map(|l| {
+            let head = l.trim_end().strip_suffix(DEFERRED_SUFFIX)?.trim_end();
+            let id = head.rsplit(' ').next().filter(|id| !id.is_empty())?;
+            Some(id.to_string())
+        })
+        .filter(|id| !passed.contains(id))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// Is a script of this run still waiting for the cargo run's answer? Such a run proves nothing yet.
 fn has_deferred(results: &Results) -> bool {
     results
@@ -9584,6 +9602,23 @@ mod reuse_tests {
             settle_beside(product(&["s11"], None), &[]),
             Ok(SuiteRun::Product { .. })
         ));
+    }
+
+    #[test]
+    fn the_unanswered_scripts_of_a_log_follow_the_rule_of_settle_deferred() {
+        let log = format!(
+            "PASS s1\nPASS s10 {DEFERRED_SUFFIX}\nPASS s11 {DEFERRED_SUFFIX}\nPASS s12 (from cargo-workspace)\n"
+        );
+        assert_eq!(unanswered_in_log(&log, &[]), strs(&["s10", "s11"]));
+        assert_eq!(unanswered_in_log(&log, &strs(&["s10"])), strs(&["s11"]));
+        assert!(unanswered_in_log(&log, &strs(&["s10", "s11"])).is_empty());
+        assert!(unanswered_in_log("PASS s1\n", &[]).is_empty());
+        // The same answer as settle_deferred gives over the cases of the run.
+        let mut r = exit_results(&[
+            &format!("s10 {DEFERRED_SUFFIX}"),
+            &format!("s11 {DEFERRED_SUFFIX}"),
+        ]);
+        assert_eq!(settle_deferred(&mut r, &strs(&["s10"])), strs(&["s11"]));
     }
 
     fn product(failing: &[&str], red: Option<RedKind>) -> SuiteRun {
