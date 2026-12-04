@@ -4789,7 +4789,7 @@ public nonisolated struct Mason_V1_ProviderStatus: @unchecked Sendable {
     set {_uniqueStorage()._adapter = newValue}
   }
 
-  /// "subscription" | "api"
+  /// "free" | "subscription" | "credits" | "api"
   public var billing: String {
     get {_storage._billing}
     set {_uniqueStorage()._billing = newValue}
@@ -4891,6 +4891,74 @@ public nonisolated struct Mason_V1_ProviderStatus: @unchecked Sendable {
   public var adapterName: String {
     get {_storage._adapterName}
     set {_uniqueStorage()._adapterName = newValue}
+  }
+
+  /// Task 1631: the account's model, endpoint, env file (a path, never its contents), order and
+  /// description. Empty / 0 when not set; `defaulted` lists the keys among "tier", "context" and
+  /// "where" the adapter's registry default stands for.
+  public var model: String {
+    get {_storage._model}
+    set {_uniqueStorage()._model = newValue}
+  }
+
+  public var endpoint: String {
+    get {_storage._endpoint}
+    set {_uniqueStorage()._endpoint = newValue}
+  }
+
+  public var envFile: String {
+    get {_storage._envFile}
+    set {_uniqueStorage()._envFile = newValue}
+  }
+
+  public var hasPriority_p: Bool {
+    get {_storage._hasPriority_p}
+    set {_uniqueStorage()._hasPriority_p = newValue}
+  }
+
+  public var priority: Int64 {
+    get {_storage._priority}
+    set {_uniqueStorage()._priority = newValue}
+  }
+
+  /// "frontier" | "strong" | "basic" | "local"
+  public var tier: String {
+    get {_storage._tier}
+    set {_uniqueStorage()._tier = newValue}
+  }
+
+  /// decode tokens per second; 0 when unknown
+  public var speedTps: Double {
+    get {_storage._speedTps}
+    set {_uniqueStorage()._speedTps = newValue}
+  }
+
+  public var contextTokens: UInt64 {
+    get {_storage._contextTokens}
+    set {_uniqueStorage()._contextTokens = newValue}
+  }
+
+  /// "remote" | "local"
+  public var location: String {
+    get {_storage._location}
+    set {_uniqueStorage()._location = newValue}
+  }
+
+  /// credits accounts
+  public var monthlyCreditUsd: Double {
+    get {_storage._monthlyCreditUsd}
+    set {_uniqueStorage()._monthlyCreditUsd = newValue}
+  }
+
+  /// credits accounts, 1-28
+  public var cycleDay: UInt32 {
+    get {_storage._cycleDay}
+    set {_uniqueStorage()._cycleDay = newValue}
+  }
+
+  public var defaulted: [String] {
+    get {_storage._defaulted}
+    set {_uniqueStorage()._defaulted = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -13658,7 +13726,7 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProviderStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}status\0\u{3}sessions_used\0\u{3}sessions_limit\0\u{1}adapter\0\u{1}billing\0\u{3}warn_at\0\u{1}overage\0\u{3}monthly_budget_usd\0\u{1}windows\0\u{3}overage_text\0\u{3}blocked_text\0\u{3}has_snapshot\0\u{3}as_of\0\u{1}age\0\u{1}spend\0\u{3}tokens_window\0\u{3}tokens_week\0\u{1}doing\0\u{3}adapter_name\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}status\0\u{3}sessions_used\0\u{3}sessions_limit\0\u{1}adapter\0\u{1}billing\0\u{3}warn_at\0\u{1}overage\0\u{3}monthly_budget_usd\0\u{1}windows\0\u{3}overage_text\0\u{3}blocked_text\0\u{3}has_snapshot\0\u{3}as_of\0\u{1}age\0\u{1}spend\0\u{3}tokens_window\0\u{3}tokens_week\0\u{1}doing\0\u{3}adapter_name\0\u{1}model\0\u{1}endpoint\0\u{3}env_file\0\u{3}has_priority\0\u{1}priority\0\u{1}tier\0\u{3}speed_tps\0\u{3}context_tokens\0\u{1}location\0\u{3}monthly_credit_usd\0\u{3}cycle_day\0\u{1}defaulted\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -13681,6 +13749,18 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
     var _tokensWeek: Mason_V1_UsageTokens? = nil
     var _doing: String = String()
     var _adapterName: String = String()
+    var _model: String = String()
+    var _endpoint: String = String()
+    var _envFile: String = String()
+    var _hasPriority_p: Bool = false
+    var _priority: Int64 = 0
+    var _tier: String = String()
+    var _speedTps: Double = 0
+    var _contextTokens: UInt64 = 0
+    var _location: String = String()
+    var _monthlyCreditUsd: Double = 0
+    var _cycleDay: UInt32 = 0
+    var _defaulted: [String] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -13711,6 +13791,18 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
       _tokensWeek = source._tokensWeek
       _doing = source._doing
       _adapterName = source._adapterName
+      _model = source._model
+      _endpoint = source._endpoint
+      _envFile = source._envFile
+      _hasPriority_p = source._hasPriority_p
+      _priority = source._priority
+      _tier = source._tier
+      _speedTps = source._speedTps
+      _contextTokens = source._contextTokens
+      _location = source._location
+      _monthlyCreditUsd = source._monthlyCreditUsd
+      _cycleDay = source._cycleDay
+      _defaulted = source._defaulted
     }
   }
 
@@ -13749,6 +13841,18 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
         case 18: try { try decoder.decodeSingularMessageField(value: &_storage._tokensWeek) }()
         case 19: try { try decoder.decodeSingularStringField(value: &_storage._doing) }()
         case 20: try { try decoder.decodeSingularStringField(value: &_storage._adapterName) }()
+        case 21: try { try decoder.decodeSingularStringField(value: &_storage._model) }()
+        case 22: try { try decoder.decodeSingularStringField(value: &_storage._endpoint) }()
+        case 23: try { try decoder.decodeSingularStringField(value: &_storage._envFile) }()
+        case 24: try { try decoder.decodeSingularBoolField(value: &_storage._hasPriority_p) }()
+        case 25: try { try decoder.decodeSingularInt64Field(value: &_storage._priority) }()
+        case 26: try { try decoder.decodeSingularStringField(value: &_storage._tier) }()
+        case 27: try { try decoder.decodeSingularDoubleField(value: &_storage._speedTps) }()
+        case 28: try { try decoder.decodeSingularUInt64Field(value: &_storage._contextTokens) }()
+        case 29: try { try decoder.decodeSingularStringField(value: &_storage._location) }()
+        case 30: try { try decoder.decodeSingularDoubleField(value: &_storage._monthlyCreditUsd) }()
+        case 31: try { try decoder.decodeSingularUInt32Field(value: &_storage._cycleDay) }()
+        case 32: try { try decoder.decodeRepeatedStringField(value: &_storage._defaulted) }()
         default: break
         }
       }
@@ -13821,6 +13925,42 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
       if !_storage._adapterName.isEmpty {
         try visitor.visitSingularStringField(value: _storage._adapterName, fieldNumber: 20)
       }
+      if !_storage._model.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._model, fieldNumber: 21)
+      }
+      if !_storage._endpoint.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._endpoint, fieldNumber: 22)
+      }
+      if !_storage._envFile.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._envFile, fieldNumber: 23)
+      }
+      if _storage._hasPriority_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasPriority_p, fieldNumber: 24)
+      }
+      if _storage._priority != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._priority, fieldNumber: 25)
+      }
+      if !_storage._tier.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._tier, fieldNumber: 26)
+      }
+      if _storage._speedTps.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._speedTps, fieldNumber: 27)
+      }
+      if _storage._contextTokens != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._contextTokens, fieldNumber: 28)
+      }
+      if !_storage._location.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._location, fieldNumber: 29)
+      }
+      if _storage._monthlyCreditUsd.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._monthlyCreditUsd, fieldNumber: 30)
+      }
+      if _storage._cycleDay != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._cycleDay, fieldNumber: 31)
+      }
+      if !_storage._defaulted.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._defaulted, fieldNumber: 32)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -13850,6 +13990,18 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
         if _storage._tokensWeek != rhs_storage._tokensWeek {return false}
         if _storage._doing != rhs_storage._doing {return false}
         if _storage._adapterName != rhs_storage._adapterName {return false}
+        if _storage._model != rhs_storage._model {return false}
+        if _storage._endpoint != rhs_storage._endpoint {return false}
+        if _storage._envFile != rhs_storage._envFile {return false}
+        if _storage._hasPriority_p != rhs_storage._hasPriority_p {return false}
+        if _storage._priority != rhs_storage._priority {return false}
+        if _storage._tier != rhs_storage._tier {return false}
+        if _storage._speedTps != rhs_storage._speedTps {return false}
+        if _storage._contextTokens != rhs_storage._contextTokens {return false}
+        if _storage._location != rhs_storage._location {return false}
+        if _storage._monthlyCreditUsd != rhs_storage._monthlyCreditUsd {return false}
+        if _storage._cycleDay != rhs_storage._cycleDay {return false}
+        if _storage._defaulted != rhs_storage._defaulted {return false}
         return true
       }
       if !storagesAreEqual {return false}

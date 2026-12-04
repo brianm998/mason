@@ -1799,7 +1799,7 @@ message ProviderStatus {
   uint32 sessions_limit = 4;
   // The account's configuration (providers.toml).
   string adapter = 5;            // a registered adapter name ("claude", "codex", ...)
-  string billing = 6;            // "subscription" | "api"
+  string billing = 6;            // "free" | "subscription" | "credits" | "api"
   double warn_at = 7;            // fraction of a limit at which to warn
   string overage = 8;            // "allow" | "hold"
   double monthly_budget_usd = 9; // api accounts; 0 when none is set
@@ -1818,6 +1818,21 @@ message ProviderStatus {
   // The same as `adapter` (5). Wire's Kotlin classes already have a member called
   // `adapter`, so a client there cannot read a field of that name; it reads this one.
   string adapter_name = 20;
+  // Task 1631: the account's model, endpoint, env file (a path, never its contents), order and
+  // description. Empty / 0 when not set; `defaulted` lists the keys among "tier", "context" and
+  // "where" the adapter's registry default stands for.
+  string model = 21;
+  string endpoint = 22;
+  string env_file = 23;
+  bool has_priority = 24;
+  int64 priority = 25;
+  string tier = 26;          // "frontier" | "strong" | "basic" | "local"
+  double speed_tps = 27;     // decode tokens per second; 0 when unknown
+  uint64 context_tokens = 28;
+  string location = 29;      // "remote" | "local"
+  double monthly_credit_usd = 30; // credits accounts
+  uint32 cycle_day = 31;          // credits accounts, 1-28
+  repeated string defaulted = 32;
 }
 
 // One limit window. A window reported without a percentage has
