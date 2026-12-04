@@ -1493,6 +1493,29 @@ impl Broker {
             .count()
     }
 
+    /// The `gha-macos` pool for a full-CI dispatch (#1655): units in use (MASON's and other
+    /// workflows'), the pool's limit, the account's macOS ceiling, and how many task requests
+    /// wait for it (not debts, not the scheduled full test).
+    pub fn gha_macos_use(&self) -> (u32, u32, u32, u32) {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        let waiting = snap
+            .waiting
+            .iter()
+            .filter(|r| r.needs.amounts.contains_key(GHA_MACOS))
+            .filter(|r| {
+                let (label, _) = mason_scheduler::label_parts(&r.label);
+                !label.starts_with("debt") && !label.contains("scheduled full test")
+            })
+            .count() as u32;
+        (
+            snap.used.get(GHA_MACOS).copied().unwrap_or(0),
+            st.ledger.capacity(GHA_MACOS).map_or(0, |c| c.units),
+            st.gha_macos_ceiling,
+            waiting,
+        )
+    }
+
     /// Units of the `gha` pool in use (MASON's and other workflows'), the pool's limit, and the
     /// percent share a full-CI run may start under.
     pub fn gha_use(&self) -> (u32, u32, u32) {

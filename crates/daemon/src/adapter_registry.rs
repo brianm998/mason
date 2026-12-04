@@ -34,6 +34,9 @@ pub struct Build<'a> {
     pub edit_checks: Vec<EditCheck>,
     /// The account's own env file (task 1631); `None`: the adapter's default one.
     pub env_file: Option<PathBuf>,
+    /// A local model account's base URL (task 1635): the Claude adapter points at it, gives
+    /// a placeholder token and reads no default env file.
+    pub local_endpoint: Option<String>,
 }
 
 /// One adapter's description.
@@ -98,11 +101,13 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
     }
-    a.env_file = Some(
-        b.env_file
-            .clone()
-            .unwrap_or_else(|| b.config_dir.join("claude.env")),
-    );
+    a.local_base_url = b.local_endpoint.clone();
+    // A local model never reads the owner's default `claude.env` (their Anthropic login).
+    a.env_file = match (&b.env_file, &b.local_endpoint) {
+        (Some(f), _) => Some(f.clone()),
+        (None, Some(_)) => None,
+        (None, None) => Some(b.config_dir.join("claude.env")),
+    };
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
     if let Some(s) = b.skills.clone() {

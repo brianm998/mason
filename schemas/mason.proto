@@ -1802,6 +1802,13 @@ message ProviderStatus {
   double monthly_credit_usd = 30; // credits accounts
   uint32 cycle_day = 31;          // credits accounts, 1-28
   repeated string defaulted = 32;
+  // Task 1643: one availability answer per account (`status` above stays for old clients).
+  // "accepting" | "full" | "waiting" | "paused" | "not_logged_in" | "down".
+  string availability = 33;
+  bool has_available_until = 34;
+  uint64 available_until_ms = 35;  // epoch ms the wait ends, when has_available_until
+  string availability_reason = 36; // why not accepting; "" when accepting
+  bool costs_extra_now = 37;       // work started now is billed beyond the plan
 }
 
 // One limit window. A window reported without a percentage has

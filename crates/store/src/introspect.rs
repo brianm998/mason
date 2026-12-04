@@ -88,6 +88,8 @@ pub struct FullTestRow {
     /// The red jobs of a red run, as the daemon wrote them (s1323); empty when not recorded.
     /// Written by [`Store::set_full_test_red`], not when the row is added.
     pub red: String,
+    /// What the run left out and why (#1655), e.g. the macOS legs; empty when nothing.
+    pub note: String,
 }
 
 /// One suggestion of the triage agent, kept for the owner's review.
@@ -326,15 +328,16 @@ impl Store {
         let r = r.clone();
         self.write(move |c| {
             c.execute(
-                "INSERT INTO full_tests(project, schedule, commit_sha, trigger, started_ms, link)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO full_tests(project, schedule, commit_sha, trigger, started_ms, link, note)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     r.project,
                     r.schedule,
                     r.commit,
                     r.trigger,
                     r.started_ms as i64,
-                    r.link
+                    r.link,
+                    r.note
                 ],
             )?;
             Ok(c.last_insert_rowid() as u64)
@@ -382,7 +385,7 @@ impl Store {
         let (p, s) = (project.to_string(), schedule.to_string());
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT id, project, schedule, commit_sha, trigger, started_ms, finished_ms, verdict, link, red
+                "SELECT id, project, schedule, commit_sha, trigger, started_ms, finished_ms, verdict, link, red, note
                  FROM full_tests WHERE project = ?1 AND schedule = ?2 ORDER BY id DESC LIMIT 200",
             )?;
             let rows = st.query_map(params![p, s], |r| {
@@ -397,6 +400,7 @@ impl Store {
                     verdict: r.get(7)?,
                     link: r.get(8)?,
                     red: r.get(9)?,
+                    note: r.get(10)?,
                 })
             })?;
             rows.collect()

@@ -1108,6 +1108,9 @@ const STEPS: &[&str] = &[
          at_ms    INTEGER NOT NULL
      );
      CREATE UNIQUE INDEX owner_step_versions_key ON owner_step_versions(task, card, option, version);",
+    // (#1655) what a full test left out and why, e.g. the macOS legs; empty when nothing.
+    // Additive.
+    "ALTER TABLE full_tests ADD COLUMN note TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
