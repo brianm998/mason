@@ -65,6 +65,10 @@ pub struct AdapterDesc {
     pub env_file: bool,
     /// The environment variable that points the CLI at another endpoint.
     pub endpoint_env: &'static str,
+    /// Can the adapter resume a session it started (the proxy keeps such a step on its account)?
+    pub can_resume: bool,
+    /// Can the adapter run a read-only session (the proxy's capability check)?
+    pub can_read_only: bool,
 }
 
 fn claude_bin(p: &ProjectCfg) -> Option<PathBuf> {
@@ -135,6 +139,8 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: true,
         endpoint_env: "ANTHROPIC_BASE_URL",
+        can_resume: true,
+        can_read_only: true,
     },
     AdapterDesc {
         name: "codex",
@@ -161,6 +167,8 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: false,
         endpoint_env: "OPENAI_BASE_URL",
+        can_resume: true,
+        can_read_only: true,
     },
 ];
 

@@ -54,7 +54,7 @@ impl Probes {
         }
     }
 
-    fn owner(&self, account: &str) -> Option<u64> {
+    pub(crate) fn owner(&self, account: &str) -> Option<u64> {
         let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         m.get(account)
             .filter(|(_, at)| at.elapsed() < PROBE_STALE)
