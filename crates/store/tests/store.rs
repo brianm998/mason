@@ -1794,3 +1794,27 @@ fn step_phases_are_read_back_in_order_and_a_repeat_replaces_its_row() {
     assert_eq!(got[2].run, 4);
     assert!(s.step_phases(8).unwrap().is_empty());
 }
+
+#[test]
+fn persistent_reds_since_for_lists_only_the_given_tasks_and_caps_after_the_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = mason_store::Store::open(dir.path().join("s.db")).unwrap();
+    store.record_persistent_red("unit", "mine", 1, 10).unwrap();
+    for t in 100..130u64 {
+        store
+            .record_persistent_red("other", &format!("t{t}"), t, 1000 + t)
+            .unwrap();
+    }
+    let mine = store.persistent_reds_since_for(0, &[1]).unwrap();
+    assert_eq!(mine, vec![("unit".to_string(), "mine".to_string(), 1, 10)]);
+    let theirs: Vec<u64> = (100..130).collect();
+    assert_eq!(
+        store.persistent_reds_since_for(0, &theirs).unwrap().len(),
+        20
+    );
+    assert!(store
+        .persistent_reds_since_for(11, &[1])
+        .unwrap()
+        .is_empty());
+    assert!(store.persistent_reds_since_for(0, &[]).unwrap().is_empty());
+}
