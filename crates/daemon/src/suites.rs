@@ -8252,6 +8252,44 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
         });
 }
 
+/// The ledger tests a not-green `~ledger` re-run shows to be still red. A named test is red
+/// only when the parsed results (or the run's failing list) name it; a pseudo-test (`build`, a
+/// banner) only when the run really failed with no test named. A run that could not tell (setup
+/// failure, vacuous, stopped, network) reopens nothing: no substring match on the output, since
+/// a suite called `build-x` contains `build`.
+fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
+    let named: Vec<&str> = match run {
+        SuiteRun::Product { failing, .. } => failing.iter().map(String::as_str).collect(),
+        SuiteRun::Done {
+            results: Some(res), ..
+        } => res
+            .cases
+            .iter()
+            .filter(|c| matches!(c.status, mason_testing::Status::Fail(_)))
+            .map(|c| c.name.as_str())
+            .collect(),
+        _ => vec![],
+    };
+    let whole_failure = matches!(
+        run,
+        SuiteRun::Product {
+            red: Some((RedKind::Build | RedKind::Nameless, _)),
+            ..
+        }
+    ) || (matches!(run, SuiteRun::Product { .. }) && !named.is_empty());
+    tests
+        .iter()
+        .filter(|t| {
+            if crate::baselift::is_pseudo(t) {
+                whole_failure
+            } else {
+                named.contains(&t.as_str())
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 /// The test-wait floor, in seconds, of a `~ledger` re-run (#1380): its tests are expected to
 /// fail, and one that waits for something that never comes would sit out the whole floor of an
 /// ordinary run. `MASON_LEDGER_MIN_WAIT_S` in the daemon's environment overrides it.
@@ -8392,6 +8430,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 tracing::warn!(task = task.0, "ledger run time not recorded: {e}");
             }
         }
+        let reopen = reopened(&tests, &r);
         let red = match r {
             SuiteRun::Done {
                 outcome: SuiteOutcome::Proven,
@@ -8414,7 +8453,21 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
             }
         };
         let seen_tail = tail(&red, 30);
-        for t in tests.iter().filter(|t| red.contains(t.as_str())) {
+        // Kept so a reopen (or a re-run that settled nothing) can be checked afterwards.
+        let _ = std::fs::write(
+            d.cfg.task_dir(task.0).join(format!(
+                "ledger-rerun-{}.txt",
+                name.replace(['/', ':'], "_")
+            )),
+            &seen_tail,
+        );
+        if reopen.is_empty() {
+            report.push(format!(
+                "{name}: not green, but no test named as failing; left in place"
+            ));
+            continue;
+        }
+        for t in tests.iter().filter(|t| reopen.contains(t)) {
             let note = format!(
                 "task #{} landed but this test is still red at {}",
                 task.0,
@@ -10476,5 +10529,63 @@ mod not_run_tests {
         assert_eq!(nr.len(), 1);
         assert!(nr[0].starts_with("s3"));
         assert_eq!(flaky, vec!["s4".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod ledger_reopen_tests {
+    use super::*;
+
+    fn product(failing: &[&str], red: Option<RedKind>) -> SuiteRun {
+        SuiteRun::Product {
+            feedback: "output mentioning build".into(),
+            failing: failing.iter().map(|s| s.to_string()).collect(),
+            red: red.map(|k| (k, String::new())),
+        }
+    }
+
+    fn t(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_setup_failure_does_not_reopen_build_for_a_suite_named_build_x() {
+        let setup = SuiteRun::Done {
+            outcome: SuiteOutcome::Environmental,
+            results: None,
+            notes: t(&["build-x: setup failed: build-x could not start"]),
+        };
+        assert!(reopened(&t(&["build"]), &setup).is_empty());
+        let vacuous = product(&[], Some(RedKind::Vacuous));
+        assert!(reopened(&t(&["build"]), &vacuous).is_empty());
+        let net = SuiteRun::Network {
+            line: "build".into(),
+            feedback: "build".into(),
+        };
+        assert!(reopened(&t(&["build"]), &net).is_empty());
+        assert!(reopened(&t(&["build"]), &SuiteRun::Gone).is_empty());
+    }
+
+    #[test]
+    fn a_real_build_failure_reopens_build() {
+        let r = product(&[], Some(RedKind::Build));
+        assert_eq!(reopened(&t(&["build"]), &r), t(&["build"]));
+        let r = product(&[], Some(RedKind::Nameless));
+        assert_eq!(reopened(&t(&["build"]), &r), t(&["build"]));
+    }
+
+    #[test]
+    fn a_named_test_reopens_only_when_the_run_names_it_failing() {
+        let r = product(&["a::b"], None);
+        assert_eq!(reopened(&t(&["a::b", "a::c"]), &r), t(&["a::b"]));
+        let done = SuiteRun::Done {
+            outcome: SuiteOutcome::Excused,
+            results: Some(Results::new(vec![
+                mason_testing::Case::fail("a::c", "x"),
+                mason_testing::Case::pass("a::b"),
+            ])),
+            notes: vec![],
+        };
+        assert_eq!(reopened(&t(&["a::b", "a::c"]), &done), t(&["a::c"]));
     }
 }
