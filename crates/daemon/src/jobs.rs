@@ -5940,6 +5940,23 @@ fn agent_job(c: &Ctx) {
         prompt
     };
 
+    // An adapter whose CLI reads neither the project's instruction file nor its skills gets
+    // them in the prompt (decision 1617).
+    let prompt = if matches!(
+        kind,
+        StepKind::Develop | StepKind::Review | StepKind::Explore
+    ) {
+        let caps =
+            (crate::adapter_registry::desc(c.project.agent().provider).bare)().capabilities();
+        let skills = crate::skills::load(&c.project);
+        match crate::prompts::foreign_blocks(&c.project, &caps, &skills, &dir.join("skills")) {
+            Some(b) => format!("{prompt}\n\n{b}"),
+            None => prompt,
+        }
+    } else {
+        prompt
+    };
+
     // With the task's checks on GitHub, the agent's own shell refuses test runs (#704).
     // The shims are POSIX sh scripts: never on Windows (#704, #743).
     let remote_shims = cfg!(unix)
