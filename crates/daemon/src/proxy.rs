@@ -118,6 +118,71 @@ pub fn wait_sentence(skipped: &[(String, String)]) -> String {
     )
 }
 
+/// Why an account cannot serve the request whatever its state: the project's choice of
+/// accounts, the adapter, the resumed session, a capability, the tier floor.
+fn structural_skip(a: &Account, req: &Request) -> Option<String> {
+    if let Some(p) = &req.pin {
+        if &a.name != p {
+            return Some(format!("the project is pinned to {p}"));
+        }
+    } else if !req.allowed.is_empty() && !req.allowed.contains(&a.name) {
+        return Some("not in the project's accounts".into());
+    }
+    if a.adapter != req.adapter {
+        return Some(format!(
+            "its adapter is {}, the project's agent is {}",
+            a.adapter.name(),
+            req.adapter.name()
+        ));
+    }
+    if let Some(on) = &req.resume_on {
+        if &a.name != on {
+            return Some(format!("the session being resumed lives on {on}"));
+        }
+    }
+    let d = crate::adapter_registry::desc(a.adapter);
+    if req.resume_on.is_some() && !d.can_resume {
+        return Some("its adapter cannot resume a session".into());
+    }
+    if req.read_only && !d.can_read_only {
+        return Some("its adapter cannot run read-only".into());
+    }
+    if let Some(floor) = req.min_tier {
+        if rank(a.tier) > rank(floor) {
+            return Some(format!(
+                "tier {} is below the {} floor of {}",
+                a.tier.name(),
+                floor.name(),
+                req.step
+            ));
+        }
+    }
+    None
+}
+
+/// The account to queue on when every account the request may use is held and one of them has a
+/// free session: the task is admitted and waits at the hold's gate with its text, as it did
+/// before the proxy. `None` when any usable account is not held (the proxy waits for that one
+/// or sends the task elsewhere instead).
+pub fn held_fallback(
+    accounts: &[Account],
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+) -> Option<String> {
+    let usable: Vec<&Account> = by_priority(accounts)
+        .into_iter()
+        .filter(|a| structural_skip(a, req).is_none())
+        .collect();
+    let st = |a: &Account| states.get(&a.name).cloned().unwrap_or_default();
+    if usable.is_empty() || usable.iter().any(|a| st(a).held.is_none()) {
+        return None;
+    }
+    usable
+        .into_iter()
+        .find(|a| st(a).paused.is_none() && st(a).free > 0)
+        .map(|a| a.name.clone())
+}
+
 pub fn select(
     accounts: &[Account],
     states: &BTreeMap<String, AccountState>,
@@ -126,48 +191,9 @@ pub fn select(
     let mut skipped: Vec<(String, String)> = vec![];
     for a in by_priority(accounts) {
         let mut skip = |why: String| skipped.push((a.name.clone(), why));
-        if let Some(p) = &req.pin {
-            if &a.name != p {
-                skip(format!("the project is pinned to {p}"));
-                continue;
-            }
-        } else if !req.allowed.is_empty() && !req.allowed.contains(&a.name) {
-            skip("not in the project's accounts".into());
+        if let Some(why) = structural_skip(a, req) {
+            skip(why);
             continue;
-        }
-        if a.adapter != req.adapter {
-            skip(format!(
-                "its adapter is {}, the project's agent is {}",
-                a.adapter.name(),
-                req.adapter.name()
-            ));
-            continue;
-        }
-        if let Some(on) = &req.resume_on {
-            if &a.name != on {
-                skip(format!("the session being resumed lives on {on}"));
-                continue;
-            }
-        }
-        let d = crate::adapter_registry::desc(a.adapter);
-        if req.resume_on.is_some() && !d.can_resume {
-            skip("its adapter cannot resume a session".into());
-            continue;
-        }
-        if req.read_only && !d.can_read_only {
-            skip("its adapter cannot run read-only".into());
-            continue;
-        }
-        if let Some(floor) = req.min_tier {
-            if rank(a.tier) > rank(floor) {
-                skip(format!(
-                    "tier {} is below the {} floor of {}",
-                    a.tier.name(),
-                    floor.name(),
-                    req.step
-                ));
-                continue;
-            }
         }
         let st = states.get(&a.name).cloned().unwrap_or_default();
         if let Some(h) = st.held {
@@ -353,6 +379,29 @@ mod tests {
         ]);
         assert!(t.contains("a: held: limit") && t.contains("b: full"), "{t}");
         assert!(!t.contains("c:"), "{t}");
+    }
+
+    #[test]
+    fn when_every_usable_account_is_held_the_task_queues_on_the_first_with_a_session() {
+        let mut s = free(&["late", "second", "first"]);
+        let held = |s: &mut BTreeMap<String, AccountState>, n: &str| {
+            s.get_mut(n).unwrap().held = Some("limit".into())
+        };
+        for n in ["first", "second", "late"] {
+            held(&mut s, n);
+        }
+        assert_eq!(
+            held_fallback(&three(), &s, &req()).as_deref(),
+            Some("first")
+        );
+        // One usable account that is not held: no fallback, the proxy picks it.
+        s.get_mut("late").unwrap().held = None;
+        assert_eq!(held_fallback(&three(), &s, &req()), None);
+        // A pinned project's only usable account is held: it queues there.
+        let mut r = req();
+        r.pin = Some("second".into());
+        held(&mut s, "late");
+        assert_eq!(held_fallback(&three(), &s, &r).as_deref(), Some("second"));
     }
 
     #[test]

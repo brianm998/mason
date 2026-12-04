@@ -1502,12 +1502,23 @@ impl Daemon {
             .filter(|t| {
                 let st =
                     self.proxy_states(t, &free, &holds, now_s, &mut pace_cache.borrow_mut(), w);
-                match crate::proxy::select(&self.accounts, &st, &self.proxy_request(t)) {
+                let req = self.proxy_request(t);
+                match crate::proxy::select(&self.accounts, &st, &req) {
                     crate::proxy::Choice::Use { account, .. } => {
                         chosen.borrow_mut().insert(t.id, account);
                         true
                     }
-                    crate::proxy::Choice::Wait { .. } => false,
+                    // Every account it may use is held: it is admitted and waits at the hold's
+                    // gate, with the hold's text.
+                    crate::proxy::Choice::Wait { .. } => {
+                        match crate::proxy::held_fallback(&self.accounts, &st, &req) {
+                            Some(account) => {
+                                chosen.borrow_mut().insert(t.id, account);
+                                true
+                            }
+                            None => false,
+                        }
+                    }
                 }
             })
             // A pause on claims (or on everything) holds a project's queue back.
