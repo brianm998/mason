@@ -43,6 +43,28 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WARN_AT: f64 = 0.8;
 
+/// What a Claude subscription account without a credits account is told: Max, Ultra and
+/// Team plans include monthly API credits that expire each billing cycle (task 1640).
+pub const CREDITS_NOTE: &str = "Claude Max, Ultra and Team plans include monthly API credits \
+(Max $100, Ultra $200, Team per seat) that expire every billing cycle; claim them by linking a \
+Claude Console organization in claude.ai billing, put that organization's ANTHROPIC_API_KEY in an \
+env file, and add `[provider.<name>]` with adapter = \"claude\", billing = \"credits\", \
+monthly_credit_usd, cycle_day and env_file to providers.toml. Set a Console workspace spend limit \
+equal to the amount so nothing is charged by accident";
+
+/// Does a Claude subscription account lack a Claude credits account beside it?
+pub fn credits_unclaimed(accounts: &[Account]) -> bool {
+    let claude = |a: &&Account| a.adapter == Provider::Claude;
+    accounts
+        .iter()
+        .filter(claude)
+        .any(|a| a.billing == Billing::Subscription)
+        && !accounts
+            .iter()
+            .filter(claude)
+            .any(|a| a.billing == Billing::Credits)
+}
+
 /// How an account is charged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Billing {

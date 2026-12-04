@@ -41,6 +41,10 @@ pub enum HoldReason {
     NotLoggedIn {
         detail: String,
     },
+    /// The account's prepaid credits are used up.
+    CreditsExhausted {
+        detail: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -478,6 +482,10 @@ impl<'a> StepRunner<'a> {
                 }
                 Outcome::NotLoggedIn { detail } => {
                     r.end = StepEnd::Hold(HoldReason::NotLoggedIn { detail });
+                    return r;
+                }
+                Outcome::CreditsExhausted { detail } => {
+                    r.end = StepEnd::Hold(HoldReason::CreditsExhausted { detail });
                     return r;
                 }
                 Outcome::Crash { detail } => return self.fail(r, FailReason::Crash { detail }),

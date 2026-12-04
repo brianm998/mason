@@ -34,6 +34,8 @@ pub struct Build<'a> {
     pub edit_checks: Vec<EditCheck>,
     /// The account's own env file (task 1631); `None`: the adapter's default one.
     pub env_file: Option<PathBuf>,
+    /// A credits account: the API key only, never the plan's login (task 1640).
+    pub api_key_only: bool,
 }
 
 /// One adapter's description.
@@ -87,6 +89,7 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
             .clone()
             .unwrap_or_else(|| b.config_dir.join("claude.env")),
     );
+    a.api_key_only = b.api_key_only;
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
     if let Some(s) = b.skills.clone() {

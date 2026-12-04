@@ -193,8 +193,9 @@ pub fn record_tokens(d: &Daemon, who: &Attempt, t: &mason_adapters::runner::Toke
     if let Err(e) = d.store.record_usage_run(row) {
         tracing::warn!(task = who.task, "cannot store the step's tokens: {e}");
     }
-    // An api account's spend may have reached its budget.
+    // An api account's spend may have reached its budget, a credits account's its amount.
     crate::holds::check_budget(d, who.account);
+    crate::holds::check_credits(d, who.account);
 }
 
 // ---- the view ----
@@ -329,6 +330,41 @@ fn civil(days: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     ((yoe + era * 400) + i64::from(m <= 2), m, d)
+}
+
+/// (year, month, day) to days since 1970-01-01, proleptic Gregorian.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Epoch seconds of 00:00 UTC on `day` (1 to 28) of the cycle that holds `now`: the
+/// latest such date at or before `now`. `cycle_day` is capped at 28, so every month has it.
+pub fn cycle_start(now: u64, cycle_day: u8) -> u64 {
+    let day = u32::from(cycle_day.clamp(1, 28));
+    let (y, m, d) = civil((now / DAY) as i64);
+    let (y, m) = if d >= day {
+        (y, m)
+    } else if m == 1 {
+        (y - 1, 12)
+    } else {
+        (y, m - 1)
+    };
+    days_from_civil(y, m, day) as u64 * DAY
+}
+
+/// Epoch seconds of the day the next cycle starts after `now`.
+pub fn next_cycle(now: u64, cycle_day: u8) -> u64 {
+    let day = u32::from(cycle_day.clamp(1, 28));
+    let start = cycle_start(now, cycle_day);
+    let (y, m, _) = civil((start / DAY) as i64);
+    let (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    days_from_civil(y, m, day) as u64 * DAY
 }
 
 /// Epoch seconds of 00:00 UTC on the first of `now`'s month.
@@ -712,6 +748,34 @@ pub fn spawn_probe(d: &Arc<Daemon>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credit_cycles_start_on_the_cycle_day_and_handle_month_ends() {
+        use super::{cycle_start, next_cycle};
+        // (now, cycle_day, start of its cycle, start of the next), all 00:00 UTC dates.
+        let cases: [(u64, u8, u64, u64); 8] = [
+            // day 1 on 2027-01-31 12:00: Jan 1 .. Feb 1
+            (1801396800, 1, 1798761600, 1801440000),
+            // day 28 on 2027-01-31: Jan 28 .. Feb 28
+            (1801396800, 28, 1801094400, 1803772800),
+            // day 28 on the day itself (2027-02-28 12:00): Feb 28 .. Mar 28
+            (1803816000, 28, 1803772800, 1806192000),
+            // day 28 on 2027-03-01: still the cycle of Feb 28
+            (1803902400, 28, 1803772800, 1806192000),
+            // day 15 on 2027-01-14 12:00: Dec 15 .. Jan 15 (across the year)
+            (1799928000, 15, 1797292800, 1799971200),
+            // day 28 on 2027-01-01 12:00: Dec 28 .. Jan 28
+            (1798804800, 28, 1798416000, 1801094400),
+            // a leap day, 2028-02-29 12:00: Feb 28 .. Mar 28
+            (1835438400, 28, 1835308800, 1837814400),
+            // midnight exactly on the cycle day starts the new cycle
+            (1801094400, 28, 1801094400, 1803772800),
+        ];
+        for (now, day, start, next) in cases {
+            assert_eq!(cycle_start(now, day), start, "start for {now} day {day}");
+            assert_eq!(next_cycle(now, day), next, "next for {now} day {day}");
+        }
+    }
+
     use super::*;
 
     #[test]

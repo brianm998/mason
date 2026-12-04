@@ -5565,6 +5565,11 @@ fn adapter_logged(
             .iter()
             .find(|a| a.name == project.account)
             .and_then(|a| a.env_file.clone()),
+        api_key_only: d.accounts.iter().any(|a| {
+            a.name == project.account
+                && a.billing == crate::providers::Billing::Credits
+                && a.adapter == crate::config::Provider::Claude
+        }),
     })
 }
 
