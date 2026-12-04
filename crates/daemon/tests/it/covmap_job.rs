@@ -74,6 +74,10 @@ fn the_job_attributes_a_spawned_binarys_files_to_the_module_that_spawned_it() {
         work_dir: &d.path().join("prof"),
         now_secs: 1,
         go_on: &|| true,
+        workers: 2,
+        prior: None,
+        changed: &std::collections::BTreeSet::new(),
+        say: &|_| {},
     };
     if llvm_tools().is_none() {
         assert_eq!(run_job(&job).unwrap_err(), JobError::NoLlvmTools);
