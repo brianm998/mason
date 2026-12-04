@@ -1,6 +1,6 @@
 # 0605: stuck:wait is bounded by the work ahead of the waiter
 
-Status: accepted (s612). Amends 0547.
+Status: accepted (s612). Amends 0547. Amended by 1620 (fresh-grant bound).
 
 Context: 0547 bounded a wait with holders by queue depth x longest holder run, for every waiter. A task 2nd in line (#516, 9-deep queue) was judged against the whole queue and flagged only after 259 min, though one holder run was ahead of it.
 

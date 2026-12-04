@@ -3506,6 +3506,37 @@ impl Store {
         })
     }
 
+    /// `(suite, test, task, at_ms)` for the persistent reds since `since_ms` recorded by one of
+    /// `tasks`, newest first; `task` is the latest recording one. The 20-row cap applies after
+    /// the filter, so other projects' rows cannot push these out.
+    pub fn persistent_reds_since_for(
+        &self,
+        since_ms: u64,
+        tasks: &[u64],
+    ) -> Result<Vec<(String, String, u64, u64)>, StoreError> {
+        if tasks.is_empty() {
+            return Ok(vec![]);
+        }
+        // Task ids are integers, so the list is safe to write into the statement.
+        let list: Vec<String> = tasks.iter().map(u64::to_string).collect();
+        let sql = format!(
+            "SELECT suite, test, task, MAX(at) FROM persistent_red WHERE at >= ?1 AND task IN ({}) GROUP BY suite, test ORDER BY MAX(at) DESC LIMIT 20",
+            list.join(",")
+        );
+        self.read(move |c| {
+            let mut st = c.prepare(&sql)?;
+            let rows = st.query_map(params![since_ms as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// `(suite, test, at_ms)` for every flake since `since_ms`.
     pub fn flaky_since(&self, since_ms: u64) -> Result<Vec<(String, String, u64)>, StoreError> {
         self.read(move |c| {

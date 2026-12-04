@@ -758,6 +758,26 @@ fn check_accounts(
             Ok(b) => out.push(ok(format!("{head}; CLI {}", b.display()))),
             Err(e) => out.push(warn(format!("{head}; CLI not found: {e}"))),
         }
+        let mut more = vec![a.describe()];
+        if let Some(m) = &a.model {
+            more.push(format!("model {m}"));
+        }
+        if let Some(e) = &a.endpoint {
+            more.push(format!("endpoint {e}"));
+        }
+        if let Some(f) = &a.env_file {
+            more.push(format!("env file {}", f.display()));
+        }
+        if let Some(p) = a.priority {
+            more.push(format!("priority {p}"));
+        }
+        if let Some(c) = a.monthly_credit_usd {
+            more.push(format!(
+                "credits ${c} a month from day {}",
+                a.cycle_day.unwrap_or(1)
+            ));
+        }
+        out.push(ok(format!("account {}: {}", a.name, more.join(", "))));
         out.push(ok(format!(
             "account {}: login is not checked here; {}",
             a.name,

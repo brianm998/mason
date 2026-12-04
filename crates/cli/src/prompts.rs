@@ -112,6 +112,7 @@ fn adapter(p: &ProjectCfg, data_dir: &Path) -> Box<dyn AgentAdapter> {
             egress: None,
             skills: None,
             edit_checks: vec![],
+            env_file: None,
         },
     )
 }
