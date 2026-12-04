@@ -10,7 +10,7 @@
 //! (see `docs/adapters.md`).
 
 use crate::config::{ProjectCfg, Provider};
-use crate::providers::Billing;
+use crate::providers::{Billing, Tier, Where};
 use mason_adapter_api::editcheck::EditCheck;
 use mason_adapter_api::AgentAdapter;
 use mason_adapters::{hosted::HostLaunch, sandbox::SandboxPolicy, skills::Skills};
@@ -32,6 +32,8 @@ pub struct Build<'a> {
     /// Skills from the base commit (`None`: the adapter's default).
     pub skills: Option<Skills>,
     pub edit_checks: Vec<EditCheck>,
+    /// The account's own env file (task 1631); `None`: the adapter's default one.
+    pub env_file: Option<PathBuf>,
 }
 
 /// One adapter's description.
@@ -55,6 +57,14 @@ pub struct AdapterDesc {
     pub build: fn(&Build) -> Box<dyn AgentAdapter>,
     /// What `mason doctor` says about login for an account on this adapter.
     pub login_note: &'static str,
+    /// How capable, how large a context and where, for an account that says nothing.
+    pub default_tier: Tier,
+    pub default_context: u64,
+    pub default_where: Where,
+    /// Does the adapter read an env file of environment lines?
+    pub env_file: bool,
+    /// The environment variable that points the CLI at another endpoint.
+    pub endpoint_env: &'static str,
 }
 
 fn claude_bin(p: &ProjectCfg) -> Option<PathBuf> {
@@ -72,7 +82,11 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
     }
-    a.env_file = Some(b.config_dir.join("claude.env"));
+    a.env_file = Some(
+        b.env_file
+            .clone()
+            .unwrap_or_else(|| b.config_dir.join("claude.env")),
+    );
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
     if let Some(s) = b.skills.clone() {
@@ -100,7 +114,12 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         name: "claude",
         bin_key: "claude_bin",
         default_host: "api.anthropic.com",
-        billing: &[Billing::Subscription, Billing::Api],
+        billing: &[
+            Billing::Free,
+            Billing::Subscription,
+            Billing::Credits,
+            Billing::Api,
+        ],
         skills: true,
         bin: claude_bin,
         effort_levels: || {
@@ -111,12 +130,22 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         bare: || Box::new(mason_adapters::claude::ClaudeAdapter::new("claude", "", "")),
         build: build_claude,
         login_note: "a step that finds the claude CLI logged out stops with \"Not logged in\"",
+        default_tier: Tier::Frontier,
+        default_context: 200_000,
+        default_where: Where::Remote,
+        env_file: true,
+        endpoint_env: "ANTHROPIC_BASE_URL",
     },
     AdapterDesc {
         name: "codex",
         bin_key: "codex_bin",
         default_host: "api.openai.com",
-        billing: &[Billing::Subscription, Billing::Api],
+        billing: &[
+            Billing::Free,
+            Billing::Subscription,
+            Billing::Credits,
+            Billing::Api,
+        ],
         skills: false,
         bin: codex_bin,
         effort_levels: || {
@@ -127,6 +156,11 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         bare: || Box::new(mason_adapters::codex::CodexAdapter::new("codex", "", "")),
         build: build_codex,
         login_note: "a step that finds the codex CLI logged out stops with \"Not logged in\"",
+        default_tier: Tier::Strong,
+        default_context: 200_000,
+        default_where: Where::Remote,
+        env_file: false,
+        endpoint_env: "OPENAI_BASE_URL",
     },
 ];
 

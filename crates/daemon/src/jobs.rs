@@ -5560,6 +5560,11 @@ fn adapter_logged(
         egress,
         skills,
         edit_checks,
+        env_file: d
+            .accounts
+            .iter()
+            .find(|a| a.name == project.account)
+            .and_then(|a| a.env_file.clone()),
     })
 }
 
@@ -6300,6 +6305,20 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         escalated: std::cell::Cell::new(false),
     };
     spec.model = launched.model.clone();
+    // The account's own model and endpoint (task 1631): the model unless something
+    // (a step, the project, the task) names one outright.
+    if let Some(a) = c.d.accounts.iter().find(|a| a.name == c.project.account) {
+        if c.res.model.is_none() {
+            if let Some(m) = &a.model {
+                spec.model = Some(m.clone());
+            }
+        }
+        if let Some(e) = &a.endpoint {
+            let var = crate::adapter_registry::desc(agent.provider).endpoint_env;
+            spec.env.retain(|(k, _)| k != var);
+            spec.env.push((var.to_string(), e.clone()));
+        }
+    }
     if let Some(m) = escalate_to.filter(|m| spec.model.as_deref() != Some(*m)) {
         *rec.moved_from.borrow_mut() = spec.model.clone().unwrap_or_default();
         rec.escalated.set(true);
