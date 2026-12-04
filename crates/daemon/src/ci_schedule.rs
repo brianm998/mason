@@ -855,9 +855,9 @@ pub fn full_start_deferred(
 }
 
 /// Why a full run goes without its macOS legs (#1655): a task request waits for `gha-macos`,
-/// or the pool is already at the account's macOS ceiling. `None`: the legs may run.
-pub fn macos_left_out(used: u32, ceiling: u32, task_waiting: u32) -> Option<String> {
-    if task_waiting > 0 || used >= ceiling {
+/// or the pool is already full (`cap`: its limit or the account's macOS ceiling, the lower). `None`: the legs may run.
+pub fn macos_left_out(used: u32, cap: u32, task_waiting: u32) -> Option<String> {
+    if task_waiting > 0 || used >= cap {
         return Some("macOS legs left out: a task waits for a macOS runner".to_string());
     }
     None
@@ -933,8 +933,8 @@ pub fn dispatch_as(
                 return Ok(format!("{DEFERRED}{why}"));
             }
         }
-        let (m_used, m_ceiling, m_waiting) = d.broker.gha_macos_use();
-        let left_out = macos_left_out(m_used, m_ceiling, m_waiting);
+        let (m_used, m_limit, m_ceiling, m_waiting) = d.broker.gha_macos_use();
+        let left_out = macos_left_out(m_used, m_limit.min(m_ceiling), m_waiting);
         host.dispatch(
             &ci.workflow,
             &branch,

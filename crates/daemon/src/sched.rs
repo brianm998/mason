@@ -1494,9 +1494,9 @@ impl Broker {
     }
 
     /// The `gha-macos` pool for a full-CI dispatch (#1655): units in use (MASON's and other
-    /// workflows'), the account's macOS ceiling, and how many task requests wait for it (not
-    /// debts, not the scheduled full test).
-    pub fn gha_macos_use(&self) -> (u32, u32, u32) {
+    /// workflows'), the pool's limit, the account's macOS ceiling, and how many task requests
+    /// wait for it (not debts, not the scheduled full test).
+    pub fn gha_macos_use(&self) -> (u32, u32, u32, u32) {
         let st = lock(&self.st);
         let snap = st.ledger.snapshot();
         let waiting = snap
@@ -1510,6 +1510,7 @@ impl Broker {
             .count() as u32;
         (
             snap.used.get(GHA_MACOS).copied().unwrap_or(0),
+            st.ledger.capacity(GHA_MACOS).map_or(0, |c| c.units),
             st.gha_macos_ceiling,
             waiting,
         )
