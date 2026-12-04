@@ -1697,12 +1697,12 @@ mod tests {
             assert_eq!(s.alert(Some(0), 2000), None);
         }
         s.ended(1002, Err("timed out after 118 minutes".into()));
-        let t = s.alert(Some(1002 - 3 * 86_400), 1002).unwrap();
+        let t = s.alert(Some(1), 1 + 3 * 86_400).unwrap();
         assert!(
             t.contains("3 times in a row") && t.contains("timed out after 118"),
             "{t}"
         );
-        assert!(t.contains("3d"), "{t}");
+        assert!(t.contains("72h"), "{t}");
         assert!(s.alert(None, 1002).unwrap().contains("no map on disk"));
         s.ended(1003, Ok(()));
         assert_eq!(s.alert(None, 1003), None);
