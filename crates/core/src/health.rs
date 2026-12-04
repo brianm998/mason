@@ -482,7 +482,9 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                     .holders
                     .as_ref()
                     .is_none_or(|h| h.last_grant_ms >= l.wait_ms);
-                if quiet || bound.is_some_and(|b| *ms > b) {
+                // A fresh grant means the queue is moving: however long the cumulative wait,
+                // it is an aged-wait note (decision 1620), not a warning.
+                if quiet {
                     let mut ev = vec![format!("#{} is {}; the wait is `{what}`", t.id, t.state)];
                     if let Some(h) = &t.holders {
                         let bound_text = match bound {
@@ -1470,9 +1472,10 @@ mod tests {
     fn waiters_behind_progressing_holders_are_not_stuck() {
         assert!(crowd(3 * H, 10 * MIN).is_empty());
         assert_eq!(crowd(3 * H, 3 * H).len(), 23);
-        // Past queue_depth * run (23 * 20 min = 460 min).
+        // A fresh grant keeps it a note, however long the wait (decision 1620).
         let f = crowd(9 * H, 10 * MIN);
-        assert!(f.iter().all(|x| x.key.starts_with("stuck:wait:")));
+        assert!(f.iter().all(|x| x.key.starts_with("stuck:aged-wait:")));
+        assert!(f.iter().all(|x| x.severity == Severity::Note));
         assert_eq!(f.len(), 23);
     }
 
@@ -1492,14 +1495,33 @@ mod tests {
             };
             keys(&judge(&x, &l()))
         };
-        // Position 2 x 90 min = 180 min.
-        assert_eq!(at(2, 200 * MIN), ["stuck:wait:7"]);
+        // Fresh grant: past the old position x run bound, still no stuck:wait.
+        assert!(at(2, 200 * MIN).is_empty());
         // Under the wait_ms floor.
         assert!(at(2, 100 * MIN).is_empty());
         // Position 9 x 90 min = 810 min.
         assert!(!at(9, 200 * MIN)
             .iter()
             .any(|k| k.starts_with("stuck:wait:")));
+    }
+
+    #[test]
+    fn a_long_cumulative_wait_with_a_fresh_grant_is_a_note() {
+        // #1620: waited 453 min, newest grant 0 min ago, position 1, run 0.
+        let at = |grant: u64| {
+            let h = holder_fact(&[100 * H - grant], 100 * H, 1, 1, false);
+            let x = Facts {
+                tasks: vec![waiter(7, 453 * MIN, h)],
+                ..Default::default()
+            };
+            judge(&x, &l())
+        };
+        let f = at(0);
+        assert_eq!(keys(&f), ["stuck:aged-wait:7"]);
+        assert_eq!(f[0].severity, Severity::Note);
+        assert_eq!(keys(&at(MIN)), ["stuck:aged-wait:7"]);
+        // A quiet holder still raises stuck:wait.
+        assert_eq!(keys(&at(3 * H)), ["stuck:wait:7"]);
     }
 
     #[test]
