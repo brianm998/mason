@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn unknown_adapter_and_billing_are_refused_with_the_choices() {
         let e = one("adapter=\"gemini\"\nbilling=\"api\"\n").unwrap_err();
-        assert!(e.contains("`claude` or `codex`"), "{e}");
+        assert!(e.contains(&crate::adapter_registry::names_text()), "{e}");
         let e = one("adapter=\"claude\"\nbilling=\"paid\"\n").unwrap_err();
         assert!(
             e.contains("`subscription`") && e.contains("`credits`") && e.contains("provider.a"),
