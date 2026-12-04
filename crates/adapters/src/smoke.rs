@@ -139,7 +139,7 @@ pub fn count_events(raw: &str, dialect: Dialect) -> BTreeMap<&'static str, u32> 
     m
 }
 
-fn scratch_repo(base: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+pub(crate) fn scratch_repo(base: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())

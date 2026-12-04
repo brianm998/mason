@@ -542,7 +542,7 @@ pub fn gate(d: &Daemon, account: &str, task: u64) -> Gate {
 /// the ordinary gate carries on.
 fn local_model_gate(d: &Daemon, account: &str) -> Option<Gate> {
     let a = account_of(d, account)?;
-    let (endpoint, model, server) = a.local_model()?;
+    let place = crate::localmodel::place(d, a)?;
     let old = hold_of(d, account);
     let now = now_ms();
     if let Some(h) = &old {
@@ -551,7 +551,8 @@ fn local_model_gate(d: &Daemon, account: &str) -> Option<Gate> {
             return None;
         }
     }
-    match crate::localmodel::probe(endpoint, server, model) {
+    let asked = place.and_then(|p| crate::localmodel::probe(&p.endpoint, p.server, &p.model));
+    match asked {
         Ok(()) => {
             if old.is_some() && d.store.clear_account_hold(account).unwrap_or(false) {
                 d.probes.clear(account);

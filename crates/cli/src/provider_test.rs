@@ -9,13 +9,17 @@ use mason_daemon::{adapter_registry, config, providers};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const COMMANDS: &str = "  mason provider test <account> [--keep] [--record DIR] [--bin PATH] [--model M]\n\
+pub const COMMANDS: &str = "  mason provider bench <account> [--bin PATH] [--deadline SECS] [--prompt-tokens N] [--server-only]\n\
+\x20     measure a model account: decode speed, time to first token at a 30K-token prompt, and a\n\
+\x20     fixed set of explore and develop tasks on a scratch repository (contract submissions\n\
+\x20     accepted, checks passed). Records `speed_tps` and a history that `mason doctor` shows.\n\
+\x20 mason provider test <account> [--keep] [--record DIR] [--bin PATH] [--model M]\n\
 \x20                             [--deadline SECS] [--env K=V]...\n\
 \x20     one real explore session on the account in a scratch repository: CLI, login, MCP, events,\n\
 \x20     submit_plan, tokens and usage. Exit 0 only if the plan was accepted. --record DIR writes the\n\
 \x20     scrubbed raw stream to DIR/<adapter>/real_*.jsonl (use crates/adapters/fixtures)";
 
-fn opt(rest: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
+pub(crate) fn opt(rest: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
     let Some(i) = rest.iter().position(|a| a == name) else {
         return Ok(None);
     };
@@ -27,7 +31,7 @@ fn opt(rest: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn flag(rest: &mut Vec<String>, name: &str) -> bool {
+pub(crate) fn flag(rest: &mut Vec<String>, name: &str) -> bool {
     rest.iter()
         .position(|a| a == name)
         .map(|i| rest.remove(i))
@@ -35,8 +39,18 @@ fn flag(rest: &mut Vec<String>, name: &str) -> bool {
 }
 
 pub fn run(mut rest: Vec<String>, config_dir: &Path, data_dir: &Path) -> i32 {
+    if rest.first().map(String::as_str) == Some("bench") {
+        rest.remove(0);
+        return match crate::provider_bench::go(&mut rest, config_dir, data_dir) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {e}\n\n{COMMANDS}");
+                1
+            }
+        };
+    }
     if rest.first().map(String::as_str) != Some("test") {
-        eprintln!("error: provider what? test\n\n{COMMANDS}");
+        eprintln!("error: provider what? test or bench\n\n{COMMANDS}");
         return 1;
     }
     rest.remove(0);
@@ -49,8 +63,73 @@ pub fn run(mut rest: Vec<String>, config_dir: &Path, data_dir: &Path) -> i32 {
     }
 }
 
+/// The adapter of `acct` for a session run by hand: `cli` is the agent's binary, `place` where
+/// a model account's server is.
+pub(crate) fn build(
+    acct: &providers::Account,
+    cli: &Path,
+    place: Option<&mason_daemon::localmodel::Place>,
+    config_dir: &Path,
+    data_dir: &Path,
+) -> Result<Box<dyn mason_adapter_api::AgentAdapter>, String> {
+    let desc = adapter_registry::desc(acct.adapter);
+    let mcp = std::env::current_exe()
+        .map(|e| e.with_file_name("mason-mcp"))
+        .unwrap_or_else(|_| PathBuf::from("mason-mcp"));
+    // A project made only to carry the CLI path into the adapter's constructor.
+    let text = format!(
+        "path = \"/tmp\"\nbase = \"main\"\ntest = \"true\"\nprovider = \"{}\"\n{} = \"{}\"\n",
+        desc.name,
+        desc.bin_key,
+        cli.display()
+    );
+    let mut project = config::parse_project("provider-test", &text)?;
+    project.config_dir = config_dir.to_path_buf();
+    Ok((desc.build)(&adapter_registry::Build {
+        project: &project,
+        account: &acct.name,
+        mcp_bin: mcp,
+        state_dir: data_dir.join("provider-test"),
+        config_dir: config_dir.to_path_buf(),
+        host: None,
+        sandbox: None,
+        egress: None,
+        skills: None,
+        edit_checks: vec![],
+        env_file: None,
+        local_endpoint: place.map(|p| mason_daemon::localmodel::base_url(&p.endpoint)),
+    }))
+}
+
+/// Where a model account's server is. For an account with `node`, the node's address comes from
+/// the running daemon (`GET /nodes`) and the rest from `[nodes.<name>.llm]` in `daemon.toml`.
+pub fn place(
+    acct: &providers::Account,
+    config_dir: &Path,
+    data_dir: &Path,
+) -> Option<Result<mason_daemon::localmodel::Place, String>> {
+    let nodes = config::load_nodes(config_dir);
+    let host = acct.node.as_deref().and_then(|n| {
+        let v = crate::client::find(data_dir)
+            .ok()?
+            .call("GET", "/nodes", None)
+            .ok()?;
+        v["nodes"]
+            .as_array()?
+            .iter()
+            .find(|r| r["name"].as_str() == Some(n) && r["paired"] == true)
+            .and_then(|r| r["host"].as_str().map(String::from))
+    });
+    let nodes = match (&acct.node, nodes) {
+        (Some(_), Err(e)) => return Some(Err(e)),
+        (_, n) => n.unwrap_or_default(),
+    };
+    let llm = acct.node.as_deref().and_then(|n| nodes.llm.get(n));
+    mason_daemon::localmodel::place_of(acct, host.as_deref(), llm)
+}
+
 /// The CLI to run: `--bin`, else `<ADAPTER>_BIN` in the environment, else its name on `PATH`.
-fn cli_path(adapter: &str, given: Option<String>) -> PathBuf {
+pub(crate) fn cli_path(adapter: &str, given: Option<String>) -> PathBuf {
     given
         .map(PathBuf::from)
         .or_else(|| std::env::var_os(format!("{}_BIN", adapter.to_uppercase())).map(PathBuf::from))
@@ -88,36 +167,11 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
             have.join(", ")
         ));
     };
+    let place = place(acct, config_dir, data_dir).transpose()?;
+    let model = model.or_else(|| place.as_ref().map(|p| p.model.clone()));
     let desc = adapter_registry::desc(acct.adapter);
     let cli = cli_path(desc.name, bin);
-    let mcp = std::env::current_exe()
-        .map(|e| e.with_file_name("mason-mcp"))
-        .unwrap_or_else(|_| PathBuf::from("mason-mcp"));
-    // A project made only to carry the CLI path into the adapter's constructor.
-    let text = format!(
-        "path = \"/tmp\"\nbase = \"main\"\ntest = \"true\"\nprovider = \"{}\"\n{} = \"{}\"\n",
-        desc.name,
-        desc.bin_key,
-        cli.display()
-    );
-    let mut project = config::parse_project("provider-test", &text)?;
-    project.config_dir = config_dir.to_path_buf();
-    let adapter = (desc.build)(&adapter_registry::Build {
-        project: &project,
-        account: &acct.name,
-        mcp_bin: mcp,
-        state_dir: data_dir.join("provider-test"),
-        config_dir: config_dir.to_path_buf(),
-        host: None,
-        sandbox: None,
-        egress: None,
-        skills: None,
-        edit_checks: vec![],
-        env_file: None,
-        local_endpoint: acct
-            .local_model()
-            .map(|(e, _, _)| mason_daemon::localmodel::base_url(e)),
-    });
+    let adapter = build(acct, &cli, place.as_ref(), config_dir, data_dir)?;
     let dialect = if desc.name == "codex" {
         Dialect::Codex
     } else {
