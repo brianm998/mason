@@ -193,10 +193,11 @@ fn the_usage_probe_reads_the_weekly_window_through_the_standin() {
         env!("CARGO_BIN_EXE_mason-mcp"),
         h.dir.path().join("state"),
     );
-    a.parent_env = Some(vec![(
-        "PATH".into(),
-        std::env::var("PATH").unwrap_or_default(),
-    )]);
+    a.parent_env = Some(vec![
+        ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+        // Test mode wants the endpoint named, and on loopback.
+        ("GOOGLE_GEMINI_BASE_URL".into(), "http://127.0.0.1:9".into()),
+    ]);
     // No usage file: the stand-in fails, which is no reading and not an error.
     assert_eq!(a.probe_usage(BillingKind::Subscription).unwrap(), None);
     let f = h.dir.path().join("usage.json");

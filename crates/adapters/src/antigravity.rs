@@ -29,7 +29,7 @@ use mason_adapter_api::{
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-const PREFIXES: &[&str] = &["LC_", "AGY_", "ANTIGRAVITY_", "GEMINI_"];
+const PREFIXES: &[&str] = &["LC_", "AGY_", "ANTIGRAVITY_", "GEMINI_", "GOOGLE_GEMINI_"];
 
 /// The CLI has no effort setting that was seen.
 pub const EFFORT_LEVELS: [&str; 0] = [];
