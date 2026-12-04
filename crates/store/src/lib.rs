@@ -5577,6 +5577,21 @@ impl Store {
         })
     }
 
+    /// Close an open debt as moot: what it skipped can no longer matter (its task was canceled
+    /// and never merged, or the skip had no effect). Nothing was proven, so `last_result` says
+    /// `moot` and `how` says why. Listed as resolved, like a paid one. `false`: it was not open.
+    pub fn moot_debt(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
+        let how = how.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, last_result = 'moot'
+                 WHERE id = ?1 AND status = 'open'",
+                params![id as i64, now_ms as i64, how],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
     /// Write an open debt off: the owner's decision, with the reason. A waived debt is
     /// resolved like a paid one and is never listed as owed. `false`: it was not open.
     pub fn waive_debt(

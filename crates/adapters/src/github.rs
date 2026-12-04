@@ -1040,6 +1040,47 @@ impl BuildSystemAdapter for GitHub {
         *self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    fn runs_floor(&self, git_ref: &str) -> Result<u64, ApiError> {
+        let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        let v = self.json(Request::get(
+            &self.url(&format!("/actions/runs?branch={branch}&per_page=100")),
+        ))?;
+        Ok(v["workflow_runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["head_branch"].as_str() == Some(branch))
+            .filter_map(|r| r["id"].as_u64())
+            .max()
+            .unwrap_or(0))
+    }
+
+    /// Only the runs on exactly `git_ref` with an id above `floor`; the verdict is made of
+    /// them as `status` makes it of all the commit's runs.
+    fn status_own(&self, run: &str, git_ref: &str, floor: u64) -> Result<CiState, ApiError> {
+        let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        let v = self.json(Request::get(
+            &self.url(&format!("/actions/runs?head_sha={run}&per_page=100")),
+        ))?;
+        let runs: Vec<Value> = v["workflow_runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r["head_branch"].as_str() == Some(branch) && r["id"].as_u64().unwrap_or(0) > floor
+            })
+            .cloned()
+            .collect();
+        if runs.is_empty() {
+            return Ok(CiState::Pending); // not started yet
+        }
+        if runs.iter().any(|r| r["status"] != "completed") {
+            let mut read = std::collections::HashMap::new();
+            return self.pending_or_red_early(&runs, &mut read);
+        }
+        self.finished(&runs)
+    }
+
     /// While a run is unfinished the jobs of every run of the commit are read (one request
     /// each, no logs) and told apart by state, one entry per workflow run. A failed read of
     /// the jobs only leaves the detail out; the verdict never depends on it.
