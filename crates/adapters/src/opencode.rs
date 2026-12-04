@@ -336,7 +336,7 @@ fn reset_epoch(headers: &Value, text: &str, now: u64) -> Option<u64> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
         .collect();
-    duration_secs(&d).map(|s| now + s)
+    duration_secs(d.trim_end_matches('.')).map(|s| now + s)
 }
 
 /// What an `error` event says, in the terms the shared classifier knows: a status code, and a
