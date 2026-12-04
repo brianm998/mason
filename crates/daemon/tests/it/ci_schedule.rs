@@ -930,6 +930,75 @@ fn a_full_run_is_deferred_while_the_pool_is_over_its_share_and_a_forced_run_is_n
     assert_eq!(d.store.full_tests("scratch", "nightly").unwrap().len(), 1);
 }
 
+#[test]
+fn a_full_run_goes_without_its_macos_legs_while_the_macos_pool_is_taken_and_says_why() {
+    use mason_daemon::ci_schedule::dispatch_as;
+    let (_s, d, pid) = start();
+    let f = Fake::default();
+    let ci = spec(6);
+    let mut r = row();
+    // No macOS runner is free: the run still goes, without its macOS legs.
+    d.broker.set_other_jobs(mason_daemon::sched::OtherJobs {
+        macos_running: 5,
+        ..Default::default()
+    });
+    let say = dispatch_as(
+        &d,
+        pid,
+        &ci,
+        &f,
+        &repo_at("tip1", None),
+        &mut r,
+        100,
+        &asked("nightly", false),
+    );
+    assert!(say.contains("dispatched"), "{say}");
+    let call = f
+        .calls()
+        .into_iter()
+        .find(|c| c.starts_with("dispatch"))
+        .unwrap();
+    assert!(call.contains("\"macos\", \"false\""), "{call}");
+    assert!(call.contains("\"max_macos_runners\", \"2\""), "{call}");
+    let rows = d.store.full_tests("scratch", "nightly").unwrap();
+    assert!(
+        rows[0]
+            .note
+            .contains("macOS legs left out: a task waits for a macOS runner"),
+        "{}",
+        rows[0].note
+    );
+}
+
+#[test]
+fn a_full_run_keeps_its_macos_legs_when_the_macos_pool_is_free() {
+    use mason_daemon::ci_schedule::dispatch_as;
+    let (_s, d, pid) = start();
+    let f = Fake::default();
+    let mut r = row();
+    let say = dispatch_as(
+        &d,
+        pid,
+        &spec(6),
+        &f,
+        &repo_at("tip1", None),
+        &mut r,
+        100,
+        &asked("nightly", false),
+    );
+    assert!(say.contains("dispatched"), "{say}");
+    let call = f
+        .calls()
+        .into_iter()
+        .find(|c| c.starts_with("dispatch"))
+        .unwrap();
+    assert!(call.contains("\"macos\", \"true\""), "{call}");
+    assert!(call.contains("\"max_macos_runners\", \"2\""), "{call}");
+    assert!(d.store.full_tests("scratch", "nightly").unwrap()[0]
+        .note
+        .is_empty());
+}
+
 // ---- narrowing past a ticketed red (s1323) -------------------------------------------------
 
 /// Echoes the cargo words it is run with into the log named by `$1`.

@@ -28,6 +28,10 @@ on:
         description: "Most runners each matrix of the full run uses at once (max-parallel)"
         type: string
         default: "6"
+      max_macos_runners:
+        description: "Most macOS runners each macOS matrix of the full run uses at once (max-parallel)"
+        type: string
+        default: "2"
 
 # A newer push to the same ref cancels the older run, except on develop. The
 # full run has its own group, so a landing never cancels it (decision 0447).
@@ -93,7 +97,46 @@ jobs:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_runners || '256') }}
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
+        # Two legs: the daemon's `it` binary alone is about 27 minutes on a fast Mac, and
+        # the whole workspace was cut off at 40 minutes on both systems in 13-14 of 16
+        # runs (2026-11-18/19). Each leg gets 45 minutes; the limit still catches a hung test.
+        scope: [rest, daemon]
+        # Task 720 (decision 0714): the daemon leg still hit 45 minutes on a 4-vCPU runner,
+        # where world_limit() allows only 2 scratch daemons at once. The daemon scope is
+        # split into 3 shards by test-name checksum (scripts/daemon-shard.sh); the rest leg
+        # ignores `dshard`. check-daemon-shards.sh proves every test is in exactly one.
+        dshard: [1, 2, 3]
+        exclude:
+          - { scope: rest, dshard: 2 }
+          - { scope: rest, dshard: 3 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # A runner runs this one job, so its scratch-world slots are shared with nothing: allow
+      # as many worlds as cores (one per libtest thread). The default, cores/4, is 2 on a
+      # 4-vCPU runner and queued the other tests for a slot.
+      - run: echo "MASON_TEST_WORLDS=$(getconf _NPROCESSORS_ONLN)" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --exclude mason-daemon
+        if: matrix.scope == 'rest'
+      - run: bash scripts/check-daemon-shards.sh 3
+        if: matrix.scope == 'daemon' && matrix.dshard == 1
+      - run: |
+          cargo test -p mason-daemon --no-run
+          cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3)
+        if: matrix.scope == 'daemon'
+
+  # The macOS rows of `test` (#1655): their own job, so `max_macos_runners` caps them apart
+  # from the Linux legs. On a dispatch they run only when `macos` is true.
+  test-macos:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.macos)
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_macos_runners || '256') }}
+      matrix:
+        os: [macos-latest]
         # Two legs: the daemon's `it` binary alone is about 27 minutes on a fast Mac, and
         # the whole workspace was cut off at 40 minutes on both systems in 13-14 of 16
         # runs (2026-11-18/19). Each leg gets 45 minutes; the limit still catches a hung test.
@@ -187,7 +230,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.macos
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(inputs.max_runners || '256') }}
+      max-parallel: ${{ fromJSON(inputs.max_macos_runners || '256') }}
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     runs-on: macos-latest
