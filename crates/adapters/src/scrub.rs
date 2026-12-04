@@ -38,11 +38,11 @@ const MIN_PREFIXED: usize = 12;
 const MIN_OPAQUE: usize = 32;
 
 fn word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '=')
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')
 }
 
 fn looks_like_key(word: &str) -> bool {
-    let w = word.trim_matches(|c| matches!(c, '.' | '=' | '-'));
+    let w = word.trim_matches(|c| matches!(c, '.' | '-'));
     if w.len() >= MIN_PREFIXED && KEY_PREFIXES.iter().any(|p| w.starts_with(p)) {
         return true;
     }
