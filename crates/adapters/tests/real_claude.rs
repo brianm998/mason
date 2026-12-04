@@ -48,9 +48,19 @@ fn a_real_explore_step_submits_a_plan_through_the_real_bridge() {
     opts.model = Some("haiku".into());
     opts.deadline = std::time::Duration::from_secs(180);
     opts.record = std::env::var_os("RECORD_DIR").map(PathBuf::from);
+    opts.keep = true; // to look at the tree afterwards
     let r = smoke::run(&adapter, &opts, state.path()).unwrap();
     println!("{}", r.render());
-    assert!(r.accepted, "{}", r.render());
+    assert!(
+        matches!(&r.end, StepEnd::Accepted { tool, .. } if tool == "submit_plan"),
+        "{:?}",
+        r.end
+    );
+    let work = r.scratch.clone().unwrap().join("repo");
+    assert!(
+        !work.join("goodbye.txt").exists(),
+        "an explore step must not change the tree"
+    );
 }
 
 #[test]

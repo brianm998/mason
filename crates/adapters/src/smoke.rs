@@ -63,6 +63,8 @@ pub struct Report {
     /// What to do about each failure.
     pub advice: Vec<String>,
     pub accepted: bool,
+    /// How the session ended, as the runner saw it.
+    pub end: StepEnd,
     pub scratch: Option<PathBuf>,
     pub recorded: Option<PathBuf>,
 }
@@ -423,6 +425,7 @@ pub fn run(
         elapsed,
         advice,
         accepted,
+        end: r.end.clone(),
         scratch: kept,
         recorded,
     })
