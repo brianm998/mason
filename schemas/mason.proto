@@ -936,9 +936,23 @@ message SidebarView {
   string project = 3;
 }
 
+// One thing an option needs the owner to do on a machine (task 1622). MASON never runs it.
+message OwnerStep {
+  // `coordinator`, `any` or a registered node's name.
+  string host = 1;
+  string dir = 2;
+  string run = 3;
+  string why = 4;
+  string expect = 5;
+}
+
 message CardOption {
   string label = 1;
   bool recommended = 2;
+  // The option's owner steps at their current version; empty for most options.
+  repeated OwnerStep steps = 3;
+  // 0: the steps as the agent wrote them; each revision in a steps chat adds one.
+  uint32 steps_version = 4;
 }
 
 message DecisionCard {

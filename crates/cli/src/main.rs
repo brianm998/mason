@@ -103,10 +103,12 @@ mason: command-line client for the MASON pipeline
   mason task override <id> <key> <value>
   mason task priority <id> urgent|high|normal|low   owner only; re-ranks its waiting requests
   mason task update-priority <id> urgent|normal   owner only; urgent: its landing takes the daemon's own update over at once
-  mason task answer <id> <option number | 1,3 | text> [--context TEXT] [--card HASH] [--as NAME]
+  mason task answer <id> <option number | 1,3 | text> [--context TEXT] [--steps-file F] [--card HASH] [--as NAME]
                                       answer the open question or a failed task's diagnosis card (a multi-select card takes 1,3);
                                       the options are listed with the recommended one first; free text (Other) comes last, below the options;
-                                      --context adds your words to the answer; the card's hash guards against a stale one
+                                      --context adds your words to the answer; the card's hash guards against a stale one;
+                                      --steps-file F: JSON, version N and steps [status done|skipped|changed, note],
+                                      what you ran of the option's owner steps (shown under it by `task show`)
   mason task refresh <id>             ask the tracker now (what opening a task does)
   mason task land-now <id> | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
@@ -3932,6 +3934,9 @@ fn main() {
                                     ""
                                 }
                             );
+                            for l in owner_steps_lines(o) {
+                                println!("{l}");
+                            }
                         }
                         println!("  other     any other text");
                         for l in c
@@ -4188,6 +4193,7 @@ fn main() {
                         .unwrap_or_default();
                     let card = a.opt("--card");
                     let context = a.opt("--context");
+                    let steps_file = a.opt("--steps-file");
                     let answer: Vec<String> = std::mem::take(&mut a.rest);
                     if answer.is_empty() {
                         die("give the answer: an option number, or text for \"Other\"");
@@ -4203,6 +4209,13 @@ fn main() {
                     let mut body = json!({"answer": answer_text(&answer), "hash": hash, "as": who});
                     if let Some(c) = context {
                         body["context"] = json!(c);
+                    }
+                    if let Some(f) = steps_file {
+                        let text = std::fs::read_to_string(&f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")));
+                        let v: Value = serde_json::from_str(&text)
+                            .unwrap_or_else(|e| die(&format!("{f} is not JSON: {e}")));
+                        body["steps_run"] = v;
                     }
                     let r = or_die(d.call("POST", &format!("/tasks/{id}/answer"), Some(&body)));
                     println!(
@@ -4888,6 +4901,41 @@ fn print_digest_projects(r: &serde_json::Value) {
         println!("    run time per suite: not recorded");
         println!("    run_check calls per task: not recorded");
     }
+}
+
+/// An option's owner steps as the lines `task show` prints under it: each step's machine,
+/// directory, command, why and what to expect. Empty for an option with none.
+fn owner_steps_lines(option: &Value) -> Vec<String> {
+    let steps = option["owner_steps"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if steps.is_empty() {
+        return vec![];
+    }
+    let version = option["steps_version"].as_u64().unwrap_or(0);
+    let mut out = vec![format!(
+        "     steps (version {version}), run by you, never by MASON:"
+    )];
+    for (i, s) in steps.iter().enumerate() {
+        let get = |k: &str| s[k].as_str().unwrap_or("");
+        let dir = if get("dir").is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", get("dir"))
+        };
+        out.push(format!(
+            "     {}) on {}{dir}: {}",
+            i + 1,
+            get("host"),
+            get("run")
+        ));
+        out.push(format!("        why: {}", get("why")));
+        if !get("expect").is_empty() {
+            out.push(format!("        expect: {}", get("expect")));
+        }
+    }
+    out
 }
 
 /// The step runs `task show` lists: each launch, and under its run what the agent said it
@@ -5578,5 +5626,31 @@ mod triage_did_tests {
         assert_eq!(triage_did("escalate"), "would escalate");
         assert_eq!(triage_did("answered"), "triage answered");
         assert_eq!(triage_did("escalated"), "triage escalated");
+    }
+}
+
+#[cfg(test)]
+mod owner_steps_tests {
+    use super::owner_steps_lines;
+    use serde_json::json;
+
+    #[test]
+    fn task_show_prints_an_options_owner_steps_under_it() {
+        let none = json!({"label": "Leave it", "recommended": false});
+        assert!(owner_steps_lines(&none).is_empty());
+        let o = json!({"label": "Fix", "steps_version": 2, "owner_steps": [
+            {"host": "marmot", "dir": "~/x", "run": "launchctl kickstart -k x", "why": "down", "expect": "ok"},
+            {"host": "coordinator", "run": "mason update", "why": "pick it up"}]});
+        let text = owner_steps_lines(&o).join("\n");
+        assert!(text.contains("version 2"), "{text}");
+        assert!(
+            text.contains("1) on marmot in ~/x: launchctl kickstart -k x"),
+            "{text}"
+        );
+        assert!(
+            text.contains("why: down") && text.contains("expect: ok"),
+            "{text}"
+        );
+        assert!(text.contains("2) on coordinator: mason update"), "{text}");
     }
 }

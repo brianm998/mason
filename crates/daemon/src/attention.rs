@@ -78,6 +78,13 @@ pub fn card_of(d: &Daemon, t: &Task) -> Option<(Card, String)> {
 }
 
 /// What the owner sees of a task's open question.
+pub fn card_json_for(d: &Daemon, task: TaskId, card: &Card, hash: &str) -> Value {
+    let mut v = card_json(card, hash);
+    crate::ownersteps::overlay(d, task, hash, &mut v);
+    v
+}
+
+/// What the owner sees of a card, without any revised steps.
 pub fn card_json(card: &Card, hash: &str) -> Value {
     let mut v = card.to_json();
     v["hash"] = json!(hash);
@@ -122,7 +129,22 @@ pub fn answer_with(
     who: &str,
     context: Option<&str>,
 ) -> Result<String, Refusal> {
-    answer_by(d, task, answer, hash, who, context, Actor::Owner)
+    answer_by(d, task, answer, hash, who, context, None, Actor::Owner)
+}
+
+/// [`answer_with`] that also says what the owner did with the picked option's owner steps
+/// (task 1622): `steps_run` is `{version, session?, steps: [{status, note?}]}`, where a status is
+/// `done`, `skipped` or `changed`. The note for the waiting agent lists them.
+pub fn answer_with_steps(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    answer: &str,
+    hash: &str,
+    who: &str,
+    context: Option<&str>,
+    steps_run: Option<&Value>,
+) -> Result<String, Refusal> {
+    answer_by(d, task, answer, hash, who, context, steps_run, Actor::Owner)
 }
 
 /// Who is answering. Only the owner's identity answers as the owner; triage (task 1271) is an
@@ -151,9 +173,10 @@ pub fn answer_as_triage(
     answer: &str,
     hash: &str,
 ) -> Result<String, Refusal> {
-    answer_by(d, task, answer, hash, TRIAGE, None, Actor::Triage)
+    answer_by(d, task, answer, hash, TRIAGE, None, None, Actor::Triage)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn answer_by(
     d: &Arc<Daemon>,
     task: TaskId,
@@ -161,6 +184,26 @@ fn answer_by(
     hash: &str,
     who: &str,
     context: Option<&str>,
+    steps_run: Option<&Value>,
+    actor: Actor,
+) -> Result<String, Refusal> {
+    let r = answer_inner(d, task, answer, hash, who, context, steps_run, actor);
+    if r.is_ok() {
+        // The question is settled: a chat about its steps has nothing left to advise on.
+        crate::ownersteps::end_for_task(d, task);
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn answer_inner(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    answer: &str,
+    hash: &str,
+    who: &str,
+    context: Option<&str>,
+    steps_run: Option<&Value>,
     actor: Actor,
 ) -> Result<String, Refusal> {
     // Held until a diagnosis' status is written: two answers cannot both act.
@@ -207,6 +250,32 @@ fn answer_by(
             format!("the context is at most {CONTEXT_MAX} characters"),
         ));
     }
+    // What the owner did with the picked option's steps, for the agent that waits.
+    let steps_note = match steps_run.filter(|v| !v.is_null()) {
+        None => None,
+        Some(run) => {
+            if card.multi_select {
+                return Err((400, "steps_run is for a card that picks one option".into()));
+            }
+            let n = card
+                .pick(answer)
+                .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)))
+                .ok_or((
+                    400,
+                    "steps_run needs an answer that picks an option".to_string(),
+                ))?;
+            Some(
+                crate::ownersteps::steps_run_note(d, task, &current, &card, n, run)
+                    .map_err(|e| (400, e))?,
+            )
+        }
+    };
+    let context_with_steps = match (context, &steps_note) {
+        (Some(c), Some(n)) => Some(format!("{c}\n{n}")),
+        (None, Some(n)) => Some(n.clone()),
+        (c, None) => c.map(String::from),
+    };
+    let context = context_with_steps.as_deref();
     let multi = if card.multi_select {
         let a = answer.trim();
         let is_list = !a.is_empty()

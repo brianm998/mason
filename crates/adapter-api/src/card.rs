@@ -23,10 +23,211 @@ pub const OPTION_MAX: usize = 160;
 pub const EVIDENCE_LINES: usize = 10;
 pub const EVIDENCE_LINE_MAX: usize = 300;
 
+/// The most steps one option may carry.
+pub const STEPS_MAX: usize = 8;
+/// The longest `run` of a step, shown verbatim.
+pub const STEP_RUN_MAX: usize = 2000;
+/// The longest `why` or `expect` of a step.
+pub const STEP_TEXT_MAX: usize = 300;
+/// The longest `host` or `dir` of a step.
+pub const STEP_WHERE_MAX: usize = 200;
+/// Hosts that need no registration: the coordinator, and whichever machine is handy.
+pub const STEP_HOSTS: [&str; 2] = ["coordinator", "any"];
+
+/// One thing an option needs the owner to do on one of MASON's machines. MASON never runs it:
+/// the owner does, and reports what happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerStep {
+    /// `coordinator`, `any`, or a registered node's name.
+    pub host: String,
+    /// The directory to run it in; empty: anywhere.
+    pub dir: String,
+    /// The command text, shown verbatim.
+    pub run: String,
+    /// Why this step is needed.
+    pub why: String,
+    /// What the owner should see when it worked; empty: nothing in particular.
+    pub expect: String,
+}
+
+impl OwnerStep {
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({"host": self.host, "run": self.run, "why": self.why});
+        if !self.dir.is_empty() {
+            v["dir"] = json!(self.dir);
+        }
+        if !self.expect.is_empty() {
+            v["expect"] = json!(self.expect);
+        }
+        v
+    }
+
+    pub fn from_json(v: &Value) -> Option<OwnerStep> {
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Some(OwnerStep {
+            host: v.get("host")?.as_str()?.to_string(),
+            dir: s("dir"),
+            run: v.get("run")?.as_str()?.to_string(),
+            why: s("why"),
+            expect: s("expect"),
+        })
+    }
+}
+
+/// Read and check an `owner_steps` array. `at` names it in the problems ("options[1].owner_steps").
+/// Absent or null is no steps.
+pub fn parse_steps(v: Option<&Value>, at: &str, p: &mut Vec<String>) -> Vec<OwnerStep> {
+    let list = match v {
+        None | Some(Value::Null) => return vec![],
+        Some(Value::Array(l)) => l,
+        Some(_) => {
+            p.push(format!("{at}: must be a list of steps"));
+            return vec![];
+        }
+    };
+    if list.len() > STEPS_MAX {
+        p.push(format!(
+            "{at}: {} steps, the limit is {STEPS_MAX}",
+            list.len()
+        ));
+    }
+    let mut out = vec![];
+    for (i, x) in list.iter().enumerate() {
+        let at = format!("{at}[{i}]");
+        if !x.is_object() {
+            p.push(format!(
+                "{at}: must be an object {{host, dir?, run, why, expect?}}"
+            ));
+            continue;
+        }
+        let field = |key: &str, max: usize, required: bool, p: &mut Vec<String>| -> String {
+            match x.get(key) {
+                None | Some(Value::Null) if !required => String::new(),
+                None | Some(Value::Null) => {
+                    p.push(format!("{at}.{key}: required"));
+                    String::new()
+                }
+                Some(Value::String(s)) if s.trim().is_empty() => {
+                    if required {
+                        p.push(format!("{at}.{key}: must not be empty"));
+                    }
+                    String::new()
+                }
+                Some(Value::String(s)) if s.chars().count() > max => {
+                    p.push(format!(
+                        "{at}.{key}: {} characters, the limit is {max}",
+                        s.chars().count()
+                    ));
+                    s.clone()
+                }
+                // `run` is shown verbatim; the rest is a line of prose.
+                Some(Value::String(s)) if key == "run" => s.clone(),
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(_) => {
+                    p.push(format!("{at}.{key}: must be a string"));
+                    String::new()
+                }
+            }
+        };
+        let host = field("host", STEP_WHERE_MAX, true, p);
+        if host.chars().any(char::is_whitespace) {
+            p.push(format!(
+                "{at}.host: {host:?} must be `coordinator`, `any` or a node's name, with no spaces"
+            ));
+        }
+        out.push(OwnerStep {
+            host,
+            dir: field("dir", STEP_WHERE_MAX, false, p),
+            run: field("run", STEP_RUN_MAX, true, p),
+            why: field("why", STEP_TEXT_MAX, true, p),
+            expect: field("expect", STEP_TEXT_MAX, false, p),
+        });
+    }
+    out
+}
+
+/// The steps whose host is neither `coordinator`, `any` nor one of `nodes`, as problems that name
+/// the host. `at` is as for [`parse_steps`].
+pub fn unknown_hosts(steps: &[OwnerStep], nodes: &[String], at: &str) -> Vec<String> {
+    steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !STEP_HOSTS.contains(&s.host.as_str()) && !nodes.contains(&s.host))
+        .map(|(i, s)| {
+            format!(
+                "{at}[{i}].host: unknown host {:?}; use `coordinator`, `any` or a registered node ({})",
+                s.host,
+                if nodes.is_empty() {
+                    "none are registered".to_string()
+                } else {
+                    nodes.join(", ")
+                }
+            )
+        })
+        .collect()
+}
+
+/// Steps from whatever the agent gave, for the fallback: what can be kept is kept, cut to the
+/// limits, so the card that results is itself valid.
+fn lenient_steps(v: Option<&Value>) -> Vec<OwnerStep> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|x| {
+            let s = |k: &str| x.get(k).and_then(Value::as_str).unwrap_or("").trim();
+            let run = x.get("run").and_then(Value::as_str).unwrap_or("");
+            if run.trim().is_empty() {
+                return None;
+            }
+            let host: String = s("host").split_whitespace().collect();
+            let or = |t: &str, d: &str| {
+                if t.is_empty() {
+                    d.to_string()
+                } else {
+                    truncate(t, STEP_TEXT_MAX)
+                }
+            };
+            Some(OwnerStep {
+                host: if host.is_empty() {
+                    "any".into()
+                } else {
+                    host.chars().take(STEP_WHERE_MAX).collect()
+                },
+                dir: s("dir").chars().take(STEP_WHERE_MAX).collect(),
+                run: run.chars().take(STEP_RUN_MAX).collect(),
+                why: or(s("why"), "(the agent gave no reason)"),
+                expect: truncate(s("expect"), STEP_TEXT_MAX),
+            })
+        })
+        .take(STEPS_MAX)
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CardOption {
     pub label: String,
     pub recommended: bool,
+    /// What the owner must do on a machine to carry this option out; empty for most options.
+    pub owner_steps: Vec<OwnerStep>,
+}
+
+impl CardOption {
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({"label": self.label, "recommended": self.recommended});
+        if !self.owner_steps.is_empty() {
+            v["owner_steps"] = json!(self
+                .owner_steps
+                .iter()
+                .map(OwnerStep::to_json)
+                .collect::<Vec<_>>());
+        }
+        v
+    }
 }
 
 /// Where the card on the owner's screen came from.
@@ -73,7 +274,7 @@ impl Card {
         let mut v = json!({
             "ask": self.ask,
             "why": self.why,
-            "options": self.options.iter().map(|o| json!({"label": o.label, "recommended": o.recommended})).collect::<Vec<_>>(),
+            "options": self.options.iter().map(CardOption::to_json).collect::<Vec<_>>(),
             "evidence": self.evidence,
             "links": self.links,
             "key": self.key,
@@ -111,6 +312,11 @@ impl Card {
                     Some(CardOption {
                         label: o.get("label")?.as_str()?.to_string(),
                         recommended: o.get("recommended").and_then(Value::as_bool) == Some(true),
+                        owner_steps: o
+                            .get("owner_steps")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(OwnerStep::from_json).collect())
+                            .unwrap_or_default(),
                     })
                 })
                 .collect(),
@@ -300,9 +506,15 @@ pub fn parse(a: &Value) -> Result<Card, Vec<String>> {
                         "options[{i}].label: {label:?} is not a complete answer; say what would happen"
                     ));
                 }
+                let owner_steps = parse_steps(
+                    x.get("owner_steps"),
+                    &format!("options[{i}].owner_steps"),
+                    &mut p,
+                );
                 options.push(CardOption {
                     label: label.to_string(),
                     recommended: x.get("recommended").and_then(Value::as_bool) == Some(true),
+                    owner_steps,
                 });
             }
             let rec = options.iter().filter(|o| o.recommended).count();
@@ -430,6 +642,7 @@ pub fn fallback(a: &Value, problems: &[String]) -> Card {
                 options.push(CardOption {
                     label: truncate(&label, OPTION_MAX),
                     recommended: x.get("recommended").and_then(Value::as_bool) == Some(true),
+                    owner_steps: lenient_steps(x.get("owner_steps")),
                 });
             }
         }
@@ -443,6 +656,7 @@ pub fn fallback(a: &Value, problems: &[String]) -> Card {
         options.push(CardOption {
             label: label.into(),
             recommended: false,
+            owner_steps: vec![],
         });
     }
     // Exactly one recommended: the first the agent marked, else the first.
@@ -765,5 +979,96 @@ mod tests {
         for bad in ["", " , ", "0", "4", "1,1", "a", "1,-2"] {
             assert!(labels(bad).is_err(), "{bad:?} should be refused");
         }
+    }
+
+    fn with_steps(steps: Value) -> Value {
+        let mut v = good();
+        v["options"][0]["owner_steps"] = steps;
+        v
+    }
+
+    fn one() -> Value {
+        json!({"host": "marmot", "dir": "~/git/x", "run": "launchctl kickstart -k gui/501/relay",
+               "why": "the relay is down", "expect": "prints nothing"})
+    }
+
+    #[test]
+    fn owner_steps_are_read_stored_and_part_of_the_hash() {
+        let plain = parse(&good()).unwrap();
+        assert!(plain.to_json()["options"][0].get("owner_steps").is_none());
+        let c = parse(&with_steps(json!([one()]))).unwrap();
+        assert_eq!(c.options[0].owner_steps[0].host, "marmot");
+        assert_eq!(c.options[0].owner_steps[0].dir, "~/git/x");
+        assert_eq!(Card::from_json(&c.to_json()).unwrap(), c);
+        assert_ne!(hash(&plain.to_text()), hash(&c.to_text()));
+        // A card whose steps change has a new hash.
+        let mut other = c.clone();
+        other.options[0].owner_steps[0].run.push_str(" --now");
+        assert_ne!(hash(&c.to_text()), hash(&other.to_text()));
+        // `dir` and `expect` are optional.
+        let min = json!({"host": "any", "run": "ls", "why": "look"});
+        assert!(parse(&with_steps(json!([min]))).is_ok());
+    }
+
+    #[test]
+    fn owner_steps_that_do_not_fit_are_refused_with_their_place() {
+        let has = |steps: Value, s: &str| {
+            let p = parse(&with_steps(steps)).unwrap_err();
+            assert!(p.iter().any(|m| m.contains(s)), "{s} in {p:?}");
+        };
+        has(
+            json!((0..9).map(|_| one()).collect::<Vec<_>>()),
+            "9 steps, the limit is 8",
+        );
+        let mut s = one();
+        s["run"] = json!("  ");
+        has(
+            json!([s]),
+            "options[0].owner_steps[0].run: must not be empty",
+        );
+        let mut s = one();
+        s["run"] = json!("x".repeat(2001));
+        has(json!([s]), "run: 2001 characters, the limit is 2000");
+        let mut s = one();
+        s["why"] = json!("y".repeat(301));
+        has(json!([s]), "why: 301 characters");
+        let mut s = one();
+        s["expect"] = json!("y".repeat(301));
+        has(json!([s]), "expect: 301 characters");
+        let mut s = one();
+        s.as_object_mut().unwrap().remove("host");
+        has(json!([s]), "host: required");
+        let mut s = one();
+        s.as_object_mut().unwrap().remove("why");
+        has(json!([s]), "why: required");
+        has(json!("run it"), "must be a list of steps");
+        has(json!(["ls"]), "must be an object");
+    }
+
+    #[test]
+    fn hosts_are_checked_against_the_registered_nodes() {
+        let c = parse(&with_steps(
+            json!([one(), {"host": "coordinator", "run": "ls", "why": "w"},
+                                          {"host": "ghost", "run": "ls", "why": "w"}]),
+        ))
+        .unwrap();
+        let nodes = vec!["marmot".to_string()];
+        let bad = unknown_hosts(&c.options[0].owner_steps, &nodes, "owner_steps");
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(
+            bad[0].contains("\"ghost\"") && bad[0].contains("marmot"),
+            "{bad:?}"
+        );
+        assert!(unknown_hosts(&c.options[0].owner_steps[..2], &nodes, "x").is_empty());
+    }
+
+    #[test]
+    fn the_fallback_keeps_owner_steps() {
+        let bad = json!({"ask": "x?", "options": [
+            {"label": "Restart it now", "recommended": true, "owner_steps": [one(), {"run": ""}]},
+            {"label": "b"}]});
+        let c = fallback(&bad, &[]);
+        assert_eq!(c.options[0].owner_steps.len(), 1);
+        assert!(parse(&c.to_json()).is_ok(), "{c:?}");
     }
 }

@@ -1094,6 +1094,20 @@ const STEPS: &[&str] = &[
          at    INTEGER NOT NULL
      );
      CREATE INDEX batch_splits_batch ON batch_splits(batch);",
+    // Revisions of a decision card option's owner steps, made in a steps chat (task 1622).
+    // Version 0 is the card's own and is not stored here. Additive.
+    "CREATE TABLE owner_step_versions (
+         id       INTEGER PRIMARY KEY AUTOINCREMENT,
+         task     INTEGER NOT NULL,
+         card     TEXT NOT NULL,
+         option   INTEGER NOT NULL,
+         version  INTEGER NOT NULL,
+         steps    TEXT NOT NULL,
+         why      TEXT NOT NULL DEFAULT '',
+         session  INTEGER,
+         at_ms    INTEGER NOT NULL
+     );
+     CREATE UNIQUE INDEX owner_step_versions_key ON owner_step_versions(task, card, option, version);",
     // The owner chat's one message model (task 1620): a kind and JSON meta beside the role.
     // Rows from before read as their role (kind '').
     "ALTER TABLE owner_messages ADD COLUMN kind TEXT NOT NULL DEFAULT '';

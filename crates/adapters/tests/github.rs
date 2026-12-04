@@ -1206,3 +1206,70 @@ fn a_run_not_started_has_no_verdict_for_its_jobs() {
             .unwrap();
     assert_eq!(v, JobVerdict::Pending);
 }
+
+// ---- a debt's CI run is judged by its own runs (s1619) ------------------------------------------
+
+/// The base tip a debt runs CI on already has runs: a failed one on the base branch and a
+/// cancelled one on an earlier debt's ref. Neither is this debt's: only the runs on its own
+/// ref after the floor count.
+#[test]
+fn a_debts_own_green_run_is_not_spoiled_by_other_refs_or_an_earlier_attempt() {
+    use serde_json::json;
+    let g = judged_gh(
+        json!([
+            {"method": "GET", "url": "/actions/runs?head_sha=sha1&per_page=100", "response": ok(json!({"workflow_runs": [
+                {"id": 30, "name": "ci", "status": "completed", "conclusion": "success", "head_branch": "mason/ci/p-debt7"},
+                {"id": 20, "name": "ci", "status": "completed", "conclusion": "failure", "head_branch": "develop"},
+                {"id": 15, "name": "ci", "status": "completed", "conclusion": "cancelled", "head_branch": "mason/ci/p-debt6"},
+                {"id": 10, "name": "ci", "status": "completed", "conclusion": "cancelled", "head_branch": "mason/ci/p-debt7"}]}))}
+        ]),
+        false,
+    );
+    // Run 10 is an earlier attempt on the same ref (at or below the floor).
+    assert_eq!(
+        g.gh.status_own("sha1", "mason/ci/p-debt7", 10).unwrap(),
+        CiState::Green
+    );
+    assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
+}
+
+#[test]
+fn a_debts_own_red_run_is_red_and_a_run_not_started_yet_is_pending() {
+    use serde_json::json;
+    let g = judged_gh(
+        json!([
+            {"method": "GET", "url": "/actions/runs?head_sha=sha1&per_page=100", "response": ok(json!({"workflow_runs": [
+                {"id": 31, "name": "ci", "status": "completed", "conclusion": "failure", "head_branch": "mason/ci/p-debt7"},
+                {"id": 20, "name": "ci", "status": "completed", "conclusion": "success", "head_branch": "develop"}]}))},
+            {"method": "GET", "url": "/actions/runs/31/jobs", "response": ok(json!({"jobs": [
+                {"id": 1, "name": "build", "conclusion": "failure", "steps": [{"name": "b", "conclusion": "failure"}]}]}))},
+            {"method": "GET", "url": "/actions/runs?head_sha=sha1&per_page=100", "response": ok(json!({"workflow_runs": [
+                {"id": 20, "name": "ci", "status": "completed", "conclusion": "success", "head_branch": "develop"}]}))}
+        ]),
+        false,
+    );
+    let s = g.gh.status_own("sha1", "mason/ci/p-debt7", 0).unwrap();
+    assert!(matches!(s, CiState::Red { .. }), "{s:?}");
+    assert_eq!(
+        g.gh.status_own("sha1", "mason/ci/p-debt7", 0).unwrap(),
+        CiState::Pending
+    );
+    assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
+}
+
+#[test]
+fn the_floor_is_the_newest_run_on_the_ref() {
+    use serde_json::json;
+    let g = judged_gh(
+        json!([
+            {"method": "GET", "url": "/actions/runs?branch=mason/ci/p-debt7&per_page=100", "response": ok(json!({"workflow_runs": [
+                {"id": 12, "head_branch": "mason/ci/p-debt7"},
+                {"id": 40, "head_branch": "mason/ci/p-debt7"},
+                {"id": 99, "head_branch": "other"}]}))},
+            {"method": "GET", "url": "/actions/runs?branch=mason/ci/p-debt8&per_page=100", "response": ok(json!({"workflow_runs": []}))}
+        ]),
+        false,
+    );
+    assert_eq!(g.gh.runs_floor("mason/ci/p-debt7").unwrap(), 40);
+    assert_eq!(g.gh.runs_floor("mason/ci/p-debt8").unwrap(), 0);
+}

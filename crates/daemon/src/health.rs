@@ -1040,10 +1040,15 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
     }
     if let Some(n) = a.get("needs_owner").filter(|v| v.is_object()) {
         kinds.push("needs_owner");
-        needs = Some((
-            n["question"].as_str().unwrap_or("").to_string(),
-            n["recommendation"].as_str().unwrap_or("").to_string(),
-        ));
+        // Steps the owner is to carry out on a machine, as data (task 1622); shown with the
+        // recommendation, never run by MASON.
+        let steps =
+            mason_adapter_api::card::parse_steps(n.get("owner_steps"), "owner_steps", &mut vec![]);
+        let mut rec = n["recommendation"].as_str().unwrap_or("").to_string();
+        for (i, st) in steps.iter().enumerate() {
+            rec.push_str(&format!("\n{}", crate::ownersteps::step_text(i, st)));
+        }
+        needs = Some((n["question"].as_str().unwrap_or("").to_string(), rec));
     }
     if let Some(f) = a.get("direct_fix").filter(|v| v.is_object()) {
         kinds.push("direct_fix");

@@ -332,6 +332,7 @@ fn card(task: u64, rounds: u32, findings: &[Finding]) -> Card {
     let option = |label: &str, recommended| CardOption {
         label: label.into(),
         recommended,
+        owner_steps: vec![],
     };
     Card {
         ask: format!(

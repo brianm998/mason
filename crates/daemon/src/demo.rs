@@ -32,6 +32,7 @@ fn card(ask: &str, why: &str, options: &[(&str, bool)], evidence: &[&str]) -> St
             .map(|(l, r)| CardOption {
                 label: (*l).into(),
                 recommended: *r,
+                owner_steps: vec![],
             })
             .collect(),
         evidence: evidence.iter().map(|e| (*e).into()).collect(),

@@ -5741,6 +5741,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Health => "health",
         StepKind::Triage => "triage",
         StepKind::Critique => "critique",
+        StepKind::Steps => "chat",
     };
     // Only while the feedback it was written with is still there.
     let round_reason = if conflicts.is_some() {
@@ -5839,7 +5840,8 @@ fn agent_job(c: &Ctx) {
             | StepKind::Chat
             | StepKind::Health
             | StepKind::Triage
-            | StepKind::Critique => String::new(),
+            | StepKind::Critique
+            | StepKind::Steps => String::new(),
         }
     };
 
@@ -6235,6 +6237,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         v => v,
     };
     let contract = ContractHandle::with_validator(kind, checks, validator);
+    crate::ownersteps::attach_hosts(&contract, &c.d);
     if let Some(tools) = &c.step.tools {
         contract.restrict_tools(tools.clone());
     }

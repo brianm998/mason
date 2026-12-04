@@ -278,8 +278,9 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             }))
             .collect::<Vec<_>>());
         v["question"] = crate::attention::card_of(d, t).map_or(Value::Null, |(c, _)| json!(c.ask));
-        v["card"] = crate::attention::card_of(d, t)
-            .map_or(Value::Null, |(c, h)| crate::attention::card_json(&c, &h));
+        v["card"] = crate::attention::card_of(d, t).map_or(Value::Null, |(c, h)| {
+            crate::attention::card_json_for(d, t.id, &c, &h)
+        });
         let context = crate::context::of_task(d, t.id.0);
         v["steps"] = json!(w
             .step_runs
@@ -3165,12 +3166,25 @@ async fn answer_task(
         Value::String(s) => Some(s.clone()),
         _ => return Err(fail(StatusCode::BAD_REQUEST, "context is a string")),
     };
+    let steps_run = match &b["steps_run"] {
+        Value::Null => None,
+        v @ Value::Object(_) => Some(v.clone()),
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "steps_run is an object")),
+    };
     let d2 = d.clone();
     let r = d
         .pool
         .run(move || {
             let context = context.as_deref();
-            crate::attention::answer_with(&d2, TaskId(id), &answer, &hash, &who, context)
+            crate::attention::answer_with_steps(
+                &d2,
+                TaskId(id),
+                &answer,
+                &hash,
+                &who,
+                context,
+                steps_run.as_ref(),
+            )
         })
         .await
         .map_err(pool_err)?;
@@ -3418,6 +3432,30 @@ async fn owner_session_open(
             })),
         )),
         Err(crate::usersession::OpenError::Other(e)) => Err(fail(StatusCode::NOT_FOUND, e)),
+    }
+}
+
+/// Open an owner session about one option's owner steps (task 1622), or return the one open.
+/// The agent in it advises only; its `revise_steps` stores a new version of the steps.
+async fn steps_session_open(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path((task, option)): Path<(u64, usize)>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "open a steps session")?;
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::ownersteps::open_session(&d2, TaskId(task), option, &who))
+        .await
+        .map_err(pool_err)?;
+    match r {
+        Ok(v) => Ok(Json(v)),
+        Err((code, msg)) => Err(fail(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            msg,
+        )),
     }
 }
 
@@ -5030,6 +5068,10 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/answer", post(answer_task))
         .route("/tasks/{id}/session", get(open_session))
         .route("/tasks/{id}/owner-session", post(owner_session_open))
+        .route(
+            "/cards/{task}/{option}/steps-session",
+            post(steps_session_open),
+        )
         .route("/sessions", get(owner_sessions_list))
         .route("/sessions/{id}", get(owner_session_show))
         .route("/sessions/{id}/messages", post(owner_session_post))

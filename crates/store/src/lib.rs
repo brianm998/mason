@@ -17,6 +17,7 @@ pub mod migrations;
 pub mod nodes;
 pub mod notify;
 pub mod owner_sessions;
+pub mod owner_steps;
 
 use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};
@@ -5570,6 +5571,21 @@ impl Store {
             c.execute(
                 "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, attempts = attempts + 1,
                  last_result = 'green' WHERE id = ?1 AND status = 'open'",
+                params![id as i64, now_ms as i64, how],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
+    /// Close an open debt as moot: what it skipped can no longer matter (its task was canceled
+    /// and never merged, or the skip had no effect). Nothing was proven, so `last_result` says
+    /// `moot` and `how` says why. Listed as resolved, like a paid one. `false`: it was not open.
+    pub fn moot_debt(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
+        let how = how.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, last_result = 'moot'
+                 WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, how],
             )
             .map(|n| n > 0)

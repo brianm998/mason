@@ -158,7 +158,7 @@ pub fn open_of(d: &Daemon, task: TaskId) -> Option<OwnerSessionRow> {
         .open_owner_sessions()
         .unwrap_or_default()
         .into_iter()
-        .find(|s| s.task == Some(task.0))
+        .find(|s| s.task == Some(task.0) && s.kind == KIND_TASK)
 }
 
 /// What opening a session answers.
@@ -646,7 +646,10 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 tracing::warn!(task = task.0, "the worktree could not be added again: {e}");
             }
             let wt = p.worktree(&d.cfg, task.0);
-            let before = if s.adapter_session.is_empty() {
+            let before = if s.kind == crate::ownersteps::KIND {
+                // A steps chat has its own agent session, never the task agent's.
+                Some(s.adapter_session.clone()).filter(|a| !a.is_empty())
+            } else if s.adapter_session.is_empty() {
                 crate::attention::session_for(d, task)
                     .ok()
                     .and_then(|v| v["session"].as_str().map(String::from))
@@ -672,7 +675,30 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         return None;
     };
     let adapter = crate::jobs::adapter_for(d, &project, &wt);
-    let mut spec = SessionSpec::new(StepKind::Chat, text, &wt);
+    // A steps chat: the agent advises, and its one tool stores revised steps.
+    let steps_chat = s.kind == crate::ownersteps::KIND;
+    let mut owned_text = text.to_string();
+    let contract = if steps_chat {
+        if s.adapter_session.is_empty() {
+            if let Some(seed) = crate::ownersteps::seed_for_session(d, id) {
+                owned_text = format!("{seed}\n\n# The owner writes\n{text}");
+            }
+        }
+        steps_contract(d, id, s.turns)
+    } else {
+        None
+    };
+    let text = owned_text.as_str();
+    let mut spec = SessionSpec::new(
+        if steps_chat {
+            StepKind::Steps
+        } else {
+            StepKind::Chat
+        },
+        text,
+        &wt,
+    );
+    spec.contract = contract.clone();
     spec.env = project.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     if let Some(task) = task {
@@ -694,6 +720,9 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         Ok(h) => h,
         Err(e) => {
             say(&format!("the agent could not be started: {e}"));
+            if let Some(c) = &contract {
+                c.shutdown();
+            }
             return None;
         }
     };
@@ -763,7 +792,35 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             push(d, id, at, vec![r], true);
         }
     }
+    if let Some(c) = &contract {
+        c.shutdown();
+    }
     handle.session_id().or(sid)
+}
+
+/// The contract a steps chat's agent talks to: `revise_steps` stores a new version of the steps.
+/// `None` if its socket could not be made.
+fn steps_contract(
+    d: &Arc<Daemon>,
+    id: u64,
+    turns: u32,
+) -> Option<mason_adapter_api::ContractHandle> {
+    use mason_adapter_api::contract::NoChecks;
+    let contract = mason_adapter_api::ContractHandle::new(StepKind::Steps, Box::new(NoChecks));
+    let weak = Arc::downgrade(d);
+    contract.set_on_state(Arc::new(move |tool, args| {
+        let d = weak.upgrade().ok_or("MASON is shutting down")?;
+        if tool == "revise_steps" {
+            crate::ownersteps::revise(&d, id, args)
+        } else {
+            Err(format!("{tool} is not available in a steps chat"))
+        }
+    }));
+    crate::ownersteps::attach_hosts(&contract, d);
+    contract
+        .serve(&d.cfg.sockets_dir().join(format!("steps{id}x{turns}.sock")))
+        .ok()?;
+    Some(contract)
 }
 
 /// A tool call as one line.
