@@ -1112,18 +1112,27 @@ impl<'a> Ctx<'a> {
     fn card(&self, t: &Task) -> Option<DecisionCard> {
         let (c, hash) = crate::attention::card_of(self.d, t)?;
         Some(DecisionCard {
-            ask: c.ask,
-            why: c.why,
+            ask: c.ask.clone(),
+            why: c.why.clone(),
             options: c
                 .options
-                .into_iter()
-                .map(|o| CardOption {
-                    label: o.label,
-                    recommended: o.recommended,
+                .iter()
+                .enumerate()
+                .map(|(i, o)| {
+                    let cur = crate::ownersteps::current(self.d, t.id, &hash, &c, i + 1);
+                    CardOption {
+                        label: o.label.clone(),
+                        recommended: o.recommended,
+                        steps: cur
+                            .as_ref()
+                            .map(|c| c.steps.iter().map(crate::ownersteps::proto_step).collect())
+                            .unwrap_or_default(),
+                        steps_version: cur.map_or(0, |c| c.version),
+                    }
                 })
                 .collect(),
-            evidence: c.evidence,
-            hash,
+            evidence: c.evidence.clone(),
+            hash: hash.clone(),
             origin: c.origin.name().into(),
             multi_select: c.multi_select,
         })

@@ -293,6 +293,12 @@ pub fn build_card(id: u64, task: u64, a: &Value) -> Option<Value> {
             .map(|o| CardOption {
                 label: truncate(o["label"].as_str().unwrap_or("").trim(), OPTION_MAX),
                 recommended: o["recommended"].as_bool() == Some(true),
+                owner_steps: o["owner_steps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(mason_adapter_api::card::OwnerStep::from_json)
+                    .collect(),
             })
             .collect(),
         evidence: a["evidence_lines"]
@@ -758,6 +764,7 @@ fn diagnose(
     });
     let contract =
         ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+    crate::ownersteps::attach_hosts(&contract, d);
     let key = format!("t{}r{}diag{}", task.0, run.0, so_far);
     if contract
         .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))

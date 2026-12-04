@@ -262,6 +262,7 @@ mod tests {
                 .map(|l| CardOption {
                     label: (*l).into(),
                     recommended: false,
+                    owner_steps: vec![],
                 })
                 .collect(),
             evidence: vec![],

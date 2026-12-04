@@ -2604,6 +2604,28 @@ public nonisolated struct Mason_V1_SidebarView: Sendable {
   public init() {}
 }
 
+/// One thing an option needs the owner to do on a machine (task 1622). MASON never runs it.
+public nonisolated struct Mason_V1_OwnerStep: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// `coordinator`, `any` or a registered node's name.
+  public var host: String = String()
+
+  public var dir: String = String()
+
+  public var run: String = String()
+
+  public var why: String = String()
+
+  public var expect: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct Mason_V1_CardOption: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -2612,6 +2634,12 @@ public nonisolated struct Mason_V1_CardOption: Sendable {
   public var label: String = String()
 
   public var recommended: Bool = false
+
+  /// The option's owner steps at their current version; empty for most options.
+  public var steps: [Mason_V1_OwnerStep] = []
+
+  /// 0: the steps as the agent wrote them; each revision in a steps chat adds one.
+  public var stepsVersion: UInt32 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -9574,9 +9602,59 @@ nonisolated extension Mason_V1_SidebarView: SwiftProtobuf.Message, SwiftProtobuf
   }
 }
 
+nonisolated extension Mason_V1_OwnerStep: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".OwnerStep"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}host\0\u{1}dir\0\u{1}run\0\u{1}why\0\u{1}expect\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.host) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.dir) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.run) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.why) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.expect) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.host.isEmpty {
+      try visitor.visitSingularStringField(value: self.host, fieldNumber: 1)
+    }
+    if !self.dir.isEmpty {
+      try visitor.visitSingularStringField(value: self.dir, fieldNumber: 2)
+    }
+    if !self.run.isEmpty {
+      try visitor.visitSingularStringField(value: self.run, fieldNumber: 3)
+    }
+    if !self.why.isEmpty {
+      try visitor.visitSingularStringField(value: self.why, fieldNumber: 4)
+    }
+    if !self.expect.isEmpty {
+      try visitor.visitSingularStringField(value: self.expect, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_OwnerStep, rhs: Mason_V1_OwnerStep) -> Bool {
+    if lhs.host != rhs.host {return false}
+    if lhs.dir != rhs.dir {return false}
+    if lhs.run != rhs.run {return false}
+    if lhs.why != rhs.why {return false}
+    if lhs.expect != rhs.expect {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Mason_V1_CardOption: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CardOption"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}label\0\u{1}recommended\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}label\0\u{1}recommended\0\u{1}steps\0\u{3}steps_version\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9586,6 +9664,8 @@ nonisolated extension Mason_V1_CardOption: SwiftProtobuf.Message, SwiftProtobuf.
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.label) }()
       case 2: try { try decoder.decodeSingularBoolField(value: &self.recommended) }()
+      case 3: try { try decoder.decodeRepeatedMessageField(value: &self.steps) }()
+      case 4: try { try decoder.decodeSingularUInt32Field(value: &self.stepsVersion) }()
       default: break
       }
     }
@@ -9598,12 +9678,20 @@ nonisolated extension Mason_V1_CardOption: SwiftProtobuf.Message, SwiftProtobuf.
     if self.recommended != false {
       try visitor.visitSingularBoolField(value: self.recommended, fieldNumber: 2)
     }
+    if !self.steps.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.steps, fieldNumber: 3)
+    }
+    if self.stepsVersion != 0 {
+      try visitor.visitSingularUInt32Field(value: self.stepsVersion, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Mason_V1_CardOption, rhs: Mason_V1_CardOption) -> Bool {
     if lhs.label != rhs.label {return false}
     if lhs.recommended != rhs.recommended {return false}
+    if lhs.steps != rhs.steps {return false}
+    if lhs.stepsVersion != rhs.stepsVersion {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

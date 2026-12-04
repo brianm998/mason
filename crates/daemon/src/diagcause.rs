@@ -1338,6 +1338,7 @@ fn run_cause(
         });
     let contract =
         ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+    crate::ownersteps::attach_hosts(&contract, d);
     let sock = format!("t{primary}r{}cause{so_far}", run.0);
     if contract
         .serve(&d.cfg.sockets_dir().join(format!("{sock}.sock")))
