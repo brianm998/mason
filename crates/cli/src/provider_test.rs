@@ -115,10 +115,10 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
         edit_checks: vec![],
         env_file: None,
     });
-    let dialect = if desc.name == "codex" {
-        Dialect::Codex
-    } else {
-        Dialect::Claude
+    let dialect = match desc.name {
+        "codex" => Dialect::Codex,
+        "agy" => Dialect::Antigravity,
+        _ => Dialect::Claude,
     };
     let mut opts = smoke::Options::new(dialect);
     opts.env = env;

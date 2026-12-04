@@ -740,6 +740,7 @@ pub enum Dialect {
     #[default]
     Claude,
     Codex,
+    Antigravity,
 }
 
 /// What the parser has learned so far from one invocation's stream.
@@ -1209,8 +1210,10 @@ pub fn usage_from_limit_info(i: &Value) -> UsageSnapshot {
 
 /// Parse one `stream-json` line. Unknown or malformed lines yield nothing.
 pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
-    if st.dialect == Dialect::Codex {
-        return crate::codex::parse_line(line, st);
+    match st.dialect {
+        Dialect::Codex => return crate::codex::parse_line(line, st),
+        Dialect::Antigravity => return crate::antigravity::parse_line(line, st),
+        Dialect::Claude => {}
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
