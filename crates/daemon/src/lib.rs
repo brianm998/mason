@@ -16,6 +16,7 @@ pub mod attempts;
 pub mod attention;
 pub mod autoquarantine;
 pub mod autoretry;
+pub mod availability;
 pub mod basecheck;
 pub mod basefold;
 pub mod baselift;
