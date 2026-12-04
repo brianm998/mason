@@ -442,13 +442,10 @@ pub fn accounts() -> Vec<crate::providers::Account> {
     use crate::config::Provider;
     use crate::providers::{Account, Billing, Overage};
     let acct = |name: &str, adapter, billing, sessions, budget| Account {
-        name: name.into(),
-        adapter,
-        billing,
         sessions: Some(sessions),
-        warn_at: crate::providers::DEFAULT_WARN_AT,
         monthly_budget_usd: budget,
         overage: Overage::Hold,
+        ..Account::plain(name, adapter, billing)
     };
     vec![
         acct(

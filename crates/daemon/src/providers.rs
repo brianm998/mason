@@ -9,36 +9,106 @@
 //! # <config dir>/providers.toml
 //! [provider.work]
 //! adapter = "claude"          # claude | codex
-//! billing = "subscription"    # subscription | api
+//! billing = "subscription"    # free | subscription | credits | api
 //! sessions = 2                # optional; else --max-concurrent
 //! warn_at = 0.8               # optional, in (0, 1]
-//! overage = "hold"            # optional, allow | hold
+//! overage = "hold"            # optional, allow | hold; subscription only
 //!
 //! [provider.metered]
 //! adapter = "codex"
 //! billing = "api"
 //! monthly_budget_usd = 200    # api accounts only
+//!
+//! [provider.prepaid]
+//! adapter = "claude"
+//! billing = "credits"
+//! monthly_credit_usd = 100    # required for credits
+//! cycle_day = 15              # optional, 1-28, default 1
+//!
+//! [provider.local]
+//! adapter = "claude"
+//! billing = "free"
+//! model = "qwen3-coder"       # optional; used unless a step sets a model
+//! endpoint = "http://127.0.0.1:8080"   # optional; the adapter is pointed at it
+//! env_file = "local.env"      # optional; must exist; secrets stay in that file
+//! priority = 5                # optional; lower first (the proxy)
+//! tier = "local"              # frontier | strong | basic | local
+//! speed_tps = 40              # optional, decode tokens per second
+//! context = 128000            # optional, tokens
+//! where = "local"             # remote | local
 //! ```
 
 use crate::config::Provider;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WARN_AT: f64 = 0.8;
 
 /// How an account is charged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Billing {
+    /// No money; the provider may refuse a session when it is rate limited.
+    Free,
     /// A plan with its own limit windows (and maybe extra usage beyond them).
     Subscription,
     /// An API key, billed per token, with no windows.
     Api,
+    /// Prepaid credits, a fixed amount a month; the account stops when they are used up.
+    Credits,
 }
 
 impl Billing {
     pub fn name(self) -> &'static str {
         match self {
+            Billing::Free => "free",
             Billing::Subscription => "subscription",
+            Billing::Credits => "credits",
             Billing::Api => "api",
+        }
+    }
+
+    /// Charged per token, so tokens carry a cost and there are no limit windows.
+    pub fn metered(self) -> bool {
+        matches!(self, Billing::Api | Billing::Credits)
+    }
+}
+
+/// How capable the owner (or the adapter's default) says an account's model is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    Frontier,
+    Strong,
+    Basic,
+    Local,
+}
+
+impl Tier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Frontier => "frontier",
+            Tier::Strong => "strong",
+            Tier::Basic => "basic",
+            Tier::Local => "local",
+        }
+    }
+    fn parse(s: &str) -> Option<Tier> {
+        [Tier::Frontier, Tier::Strong, Tier::Basic, Tier::Local]
+            .into_iter()
+            .find(|t| t.name() == s)
+    }
+}
+
+/// Where the model runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Where {
+    Remote,
+    Local,
+}
+
+impl Where {
+    pub fn name(self) -> &'static str {
+        match self {
+            Where::Remote => "remote",
+            Where::Local => "local",
         }
     }
 }
@@ -78,19 +148,79 @@ pub struct Account {
     pub warn_at: f64,
     pub monthly_budget_usd: Option<f64>,
     pub overage: Overage,
+    /// `credits`: the prepaid amount a month, and the day (1-28) the cycle starts.
+    pub monthly_credit_usd: Option<f64>,
+    pub cycle_day: Option<u8>,
+    /// Passed as `SessionSpec.model` unless a step sets one.
+    pub model: Option<String>,
+    /// A URL the adapter is pointed at (a local model server).
+    pub endpoint: Option<String>,
+    /// A file of environment lines the adapter reads; as written in the file (`load`
+    /// makes a relative path absolute against the config directory).
+    pub env_file: Option<PathBuf>,
+    /// Lower first (the provider proxy).
+    pub priority: Option<i64>,
+    pub tier: Tier,
+    pub speed_tps: Option<f64>,
+    pub context: Option<u64>,
+    pub location: Where,
+    /// The keys among `tier`, `context` and `where` the owner gave none for, so the
+    /// adapter's registry default stands; views mark them.
+    pub defaulted: Vec<&'static str>,
+}
+
+impl Account {
+    /// An account with no optional setting; the description comes from the registry.
+    pub fn plain(name: &str, adapter: Provider, billing: Billing) -> Account {
+        let d = crate::adapter_registry::desc(adapter);
+        Account {
+            name: name.into(),
+            adapter,
+            billing,
+            sessions: None,
+            warn_at: DEFAULT_WARN_AT,
+            monthly_budget_usd: None,
+            overage: Overage::Hold,
+            monthly_credit_usd: None,
+            cycle_day: None,
+            model: None,
+            endpoint: None,
+            env_file: None,
+            priority: None,
+            tier: d.default_tier,
+            speed_tps: None,
+            context: Some(d.default_context),
+            location: d.default_where,
+            defaulted: vec!["tier", "context", "where"],
+        }
+    }
+
+    pub fn is_default(&self, key: &str) -> bool {
+        self.defaulted.contains(&key)
+    }
+
+    /// One line of what the account is: `tier frontier (default), 40 tok/s, context 128000, remote`.
+    pub fn describe(&self) -> String {
+        let mark = |k: &str| if self.is_default(k) { " (default)" } else { "" };
+        let mut v = vec![format!("tier {}{}", self.tier.name(), mark("tier"))];
+        if let Some(t) = self.speed_tps {
+            v.push(format!("speed {t} tok/s"));
+        }
+        if let Some(c) = self.context {
+            v.push(format!("context {c}{}", mark("context")));
+        }
+        v.push(format!("{}{}", self.location.name(), mark("where")));
+        v.join(", ")
+    }
 }
 
 /// The one account of an installation with no `providers.toml`.
 pub fn default_accounts() -> Vec<Account> {
-    vec![Account {
-        name: crate::sched::DEFAULT_ACCOUNT.into(),
-        adapter: Provider::Claude,
-        billing: Billing::Subscription,
-        sessions: None,
-        warn_at: DEFAULT_WARN_AT,
-        monthly_budget_usd: None,
-        overage: Overage::Hold,
-    }]
+    vec![Account::plain(
+        crate::sched::DEFAULT_ACCOUNT,
+        Provider::Claude,
+        Billing::Subscription,
+    )]
 }
 
 fn err(name: &str, what: impl std::fmt::Display) -> String {
@@ -128,11 +258,21 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         | "warn_at"
                         | "monthly_budget_usd"
                         | "overage"
+                        | "monthly_credit_usd"
+                        | "cycle_day"
+                        | "model"
+                        | "endpoint"
+                        | "env_file"
+                        | "priority"
+                        | "tier"
+                        | "speed_tps"
+                        | "context"
+                        | "where"
                 ) {
                     return Err(err(
                         name,
                         format!(
-                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage; credentials never go in this file)"
+                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, model, endpoint, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
                     ),
                     ));
                 }
@@ -214,12 +354,130 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 }
             }
             let overage = match text_of("overage")?.as_deref() {
-                None | Some("hold") => Overage::Hold,
+                None => Overage::Hold,
+                Some(_) if billing != Billing::Subscription => {
+                    return Err(err(
+                        name,
+                        "`overage` applies to `subscription` accounts only; other kinds have no plan limit to go past",
+                    ));
+                }
+                Some("hold") => Overage::Hold,
                 Some("allow") => Overage::Allow,
                 Some(o) => {
                     return Err(err(
                         name,
                         format!("`overage` is `allow` or `hold`, not {o:?}"),
+                    ))
+                }
+            };
+            let monthly_credit_usd = num_of("monthly_credit_usd")?;
+            match (billing, monthly_credit_usd) {
+                (Billing::Credits, None) => {
+                    return Err(err(
+                        name,
+                        "`monthly_credit_usd` is required for `credits` accounts (the prepaid amount a month)",
+                    ))
+                }
+                (Billing::Credits, Some(c)) if !(c > 0.0 && c.is_finite()) => {
+                    return Err(err(name, "`monthly_credit_usd` must be more than 0"))
+                }
+                (Billing::Credits, _) => {}
+                (_, Some(_)) => {
+                    return Err(err(
+                        name,
+                        "`monthly_credit_usd` applies to `credits` accounts only",
+                    ))
+                }
+                _ => {}
+            }
+            let cycle_day = match a.get("cycle_day") {
+                None => None,
+                Some(_) if billing != Billing::Credits => {
+                    return Err(err(name, "`cycle_day` applies to `credits` accounts only"))
+                }
+                Some(v) => Some(
+                    v.as_integer()
+                        .filter(|n| (1..=28).contains(n))
+                        .ok_or_else(|| err(name, "`cycle_day` must be a whole number, 1 to 28"))?
+                        as u8,
+                ),
+            }
+            .or((billing == Billing::Credits).then_some(1));
+            let model = text_of("model")?;
+            if model.as_deref().is_some_and(|m| m.trim().is_empty()) {
+                return Err(err(name, "`model` must not be empty"));
+            }
+            let endpoint = text_of("endpoint")?;
+            if let Some(e) = &endpoint {
+                check_endpoint(e).map_err(|w| err(name, w))?;
+            }
+            let desc = crate::adapter_registry::desc(adapter);
+            let env_file = text_of("env_file")?;
+            if let Some(f) = &env_file {
+                if f.trim().is_empty() {
+                    return Err(err(name, "`env_file` must not be empty"));
+                }
+                if !desc.env_file {
+                    return Err(err(
+                        name,
+                        format!(
+                            "the {} adapter does not read an env file; drop `env_file`",
+                            adapter_name(adapter)
+                        ),
+                    ));
+                }
+            }
+            let priority = match a.get("priority") {
+                None => None,
+                Some(v) => Some(
+                    v.as_integer()
+                        .ok_or_else(|| err(name, "`priority` must be a whole number"))?,
+                ),
+            };
+            let mut defaulted = vec![];
+            let tier = match text_of("tier")?.as_deref() {
+                None => {
+                    defaulted.push("tier");
+                    desc.default_tier
+                }
+                Some(t) => Tier::parse(t).ok_or_else(|| {
+                    err(
+                        name,
+                        format!("`tier` is `frontier`, `strong`, `basic` or `local`, not {t:?}"),
+                    )
+                })?,
+            };
+            let speed_tps = num_of("speed_tps")?;
+            if speed_tps.is_some_and(|t| !(t > 0.0 && t.is_finite())) {
+                return Err(err(name, "`speed_tps` must be more than 0"));
+            }
+            let context = match a.get("context") {
+                None => {
+                    defaulted.push("context");
+                    Some(desc.default_context)
+                }
+                Some(v) => Some(v.as_integer().filter(|n| *n > 0).ok_or_else(|| {
+                    err(
+                        name,
+                        "`context` must be a whole number of tokens, 1 or more",
+                    )
+                })? as u64),
+            };
+            let location = match text_of("where")?.as_deref() {
+                None => {
+                    defaulted.push("where");
+                    if tier == Tier::Local {
+                        Where::Local
+                    } else {
+                        desc.default_where
+                    }
+                }
+                Some("remote") => Where::Remote,
+                Some("local") => Where::Local,
+                Some(w) => {
+                    return Err(err(
+                        name,
+                        format!("`where` is `remote` or `local`, not {w:?}"),
                     ))
                 }
             };
@@ -231,6 +489,17 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 warn_at,
                 monthly_budget_usd,
                 overage,
+                monthly_credit_usd,
+                cycle_day,
+                model,
+                endpoint,
+                env_file: env_file.map(PathBuf::from),
+                priority,
+                tier,
+                speed_tps,
+                context,
+                location,
+                defaulted,
             });
         }
     }
@@ -240,11 +509,53 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
     Ok(out)
 }
 
+/// An endpoint is an http(s) URL with a host and no login in it.
+fn check_endpoint(e: &str) -> Result<(), String> {
+    let rest = e
+        .strip_prefix("http://")
+        .or_else(|| e.strip_prefix("https://"))
+        .ok_or_else(|| format!("`endpoint` must be an http:// or https:// URL, not {e:?}"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || e.contains(char::is_whitespace) {
+        return Err(format!("`endpoint` {e:?} has no host"));
+    }
+    if authority.contains('@') {
+        return Err("`endpoint` must not hold a login; credentials go in the env_file".into());
+    }
+    Ok(())
+}
+
+/// Make each `env_file` absolute (a relative one is under the config directory) and
+/// require that it exists.
+pub fn resolve_files(accounts: &mut [Account], config_dir: &Path) -> Result<(), String> {
+    for a in accounts {
+        if let Some(f) = &a.env_file {
+            let full = if f.is_absolute() {
+                f.clone()
+            } else {
+                config_dir.join(f)
+            };
+            if !full.is_file() {
+                return Err(err(
+                    &a.name,
+                    format!("`env_file` {} does not exist", full.display()),
+                ));
+            }
+            a.env_file = Some(full);
+        }
+    }
+    Ok(())
+}
+
 /// The accounts of the config directory, in file order; the default one if
 /// there is no file.
 pub fn load(config_dir: &Path) -> Result<Vec<Account>, String> {
     match std::fs::read_to_string(config_dir.join("providers.toml")) {
-        Ok(t) => parse_providers(&t),
+        Ok(t) => {
+            let mut v = parse_providers(&t)?;
+            resolve_files(&mut v, config_dir)?;
+            Ok(v)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_accounts()),
         Err(e) => Err(format!("providers.toml: {e}")),
     }
@@ -315,7 +626,7 @@ mod tests {
     #[test]
     fn each_billing_kind_of_each_adapter_parses_with_defaults() {
         for ad in ["claude", "codex"] {
-            for b in ["subscription", "api"] {
+            for b in ["free", "subscription", "api"] {
                 let a = one(&format!("adapter=\"{ad}\"\nbilling=\"{b}\"\n")).unwrap();
                 assert_eq!(adapter_name(a.adapter), ad);
                 assert_eq!(a.billing.name(), b);
@@ -331,9 +642,9 @@ mod tests {
     fn unknown_adapter_and_billing_are_refused_with_the_choices() {
         let e = one("adapter=\"gemini\"\nbilling=\"api\"\n").unwrap_err();
         assert!(e.contains("`claude` or `codex`"), "{e}");
-        let e = one("adapter=\"claude\"\nbilling=\"free\"\n").unwrap_err();
+        let e = one("adapter=\"claude\"\nbilling=\"paid\"\n").unwrap_err();
         assert!(
-            e.contains("`subscription` or `api`") && e.contains("provider.a"),
+            e.contains("`subscription`") && e.contains("`credits`") && e.contains("provider.a"),
             "{e}"
         );
         assert!(one("adapter=\"claude\"\n").unwrap_err().contains("billing"));
@@ -341,11 +652,16 @@ mod tests {
 
     #[test]
     fn owner_settings_are_validated() {
-        let ok = one("adapter=\"codex\"\nbilling=\"api\"\nsessions=3\nwarn_at=0.5\nmonthly_budget_usd=120\noverage=\"allow\"\n").unwrap();
+        let ok = one(
+            "adapter=\"codex\"\nbilling=\"api\"\nsessions=3\nwarn_at=0.5\nmonthly_budget_usd=120\n",
+        )
+        .unwrap();
         assert_eq!(
             (ok.sessions, ok.warn_at, ok.monthly_budget_usd, ok.overage),
-            (Some(3), 0.5, Some(120.0), Overage::Allow)
+            (Some(3), 0.5, Some(120.0), Overage::Hold)
         );
+        let ok = one("adapter=\"codex\"\nbilling=\"subscription\"\noverage=\"allow\"\n").unwrap();
+        assert_eq!(ok.overage, Overage::Allow);
         let base = "adapter=\"claude\"\nbilling=\"subscription\"\n";
         for bad in [
             "warn_at=0\n",
@@ -416,5 +732,141 @@ mod tests {
         assert!(check_llm_conflict(&v, &llm).is_ok());
         llm.insert("a".to_string(), 1);
         assert!(check_llm_conflict(&v, &llm).unwrap_err().contains("\"a\""));
+    }
+
+    #[test]
+    fn overage_is_refused_outside_subscription() {
+        for b in ["free", "api"] {
+            let e = one(&format!(
+                "adapter=\"claude\"\nbilling=\"{b}\"\noverage=\"hold\"\n"
+            ))
+            .unwrap_err();
+            assert!(e.contains("overage") && e.contains("subscription"), "{e}");
+        }
+        let e = one(
+            "adapter=\"claude\"\nbilling=\"credits\"\nmonthly_credit_usd=5\noverage=\"allow\"\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("overage"), "{e}");
+    }
+
+    #[test]
+    fn credits_need_a_monthly_amount_and_a_cycle_day_in_range() {
+        let e = one("adapter=\"claude\"\nbilling=\"credits\"\n").unwrap_err();
+        assert!(
+            e.contains("monthly_credit_usd") && e.contains("required"),
+            "{e}"
+        );
+        let a = one("adapter=\"claude\"\nbilling=\"credits\"\nmonthly_credit_usd=100\n").unwrap();
+        assert_eq!((a.monthly_credit_usd, a.cycle_day), (Some(100.0), Some(1)));
+        let a =
+            one("adapter=\"claude\"\nbilling=\"credits\"\nmonthly_credit_usd=100\ncycle_day=28\n")
+                .unwrap();
+        assert_eq!(a.cycle_day, Some(28));
+        for bad in ["cycle_day=0", "cycle_day=29", "cycle_day=\"x\""] {
+            let e = one(&format!(
+                "adapter=\"claude\"\nbilling=\"credits\"\nmonthly_credit_usd=1\n{bad}\n"
+            ))
+            .unwrap_err();
+            assert!(e.contains("cycle_day"), "{bad}: {e}");
+        }
+        assert!(one("adapter=\"claude\"\nbilling=\"credits\"\nmonthly_credit_usd=0\n").is_err());
+        // Neither belongs to another kind.
+        assert!(one("adapter=\"claude\"\nbilling=\"api\"\nmonthly_credit_usd=5\n").is_err());
+        assert!(one("adapter=\"claude\"\nbilling=\"api\"\ncycle_day=3\n").is_err());
+        // monthly_budget_usd stays api only.
+        assert!(one(
+            "adapter=\"claude\"\nbilling=\"credits\"\nmonthly_credit_usd=5\nmonthly_budget_usd=5\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn every_new_key_parses() {
+        let a = one(
+            "adapter=\"claude\"\nbilling=\"free\"\nmodel=\"qwen\"\nendpoint=\"http://127.0.0.1:8080/v1\"\nenv_file=\"x.env\"\npriority=-2\ntier=\"local\"\nspeed_tps=42.5\ncontext=128000\nwhere=\"local\"\n",
+        )
+        .unwrap();
+        assert_eq!(a.model.as_deref(), Some("qwen"));
+        assert_eq!(a.endpoint.as_deref(), Some("http://127.0.0.1:8080/v1"));
+        assert_eq!(a.env_file, Some(PathBuf::from("x.env")));
+        assert_eq!(
+            (a.priority, a.tier, a.speed_tps, a.context, a.location),
+            (
+                Some(-2),
+                Tier::Local,
+                Some(42.5),
+                Some(128000),
+                Where::Local
+            )
+        );
+        assert!(a.defaulted.is_empty(), "{:?}", a.defaulted);
+        for t in ["frontier", "strong", "basic", "local"] {
+            assert_eq!(
+                one(&format!(
+                    "adapter=\"claude\"\nbilling=\"free\"\ntier=\"{t}\"\n"
+                ))
+                .unwrap()
+                .tier
+                .name(),
+                t
+            );
+        }
+        for bad in [
+            "tier=\"huge\"",
+            "where=\"moon\"",
+            "speed_tps=0",
+            "context=0",
+            "priority=1.5",
+            "model=\"\"",
+            "endpoint=\"ftp://x\"",
+            "endpoint=\"http://u:p@host\"",
+            "endpoint=\"http://\"",
+        ] {
+            assert!(
+                one(&format!("adapter=\"claude\"\nbilling=\"free\"\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_registry_fills_what_the_owner_left_out_and_says_so() {
+        let a = one("adapter=\"claude\"\nbilling=\"subscription\"\n").unwrap();
+        let d = crate::adapter_registry::desc(Provider::Claude);
+        assert_eq!(
+            (a.tier, a.context, a.location),
+            (d.default_tier, Some(d.default_context), d.default_where)
+        );
+        assert_eq!(a.defaulted, vec!["tier", "context", "where"]);
+        assert!(a.describe().contains("(default)"), "{}", a.describe());
+        let a = one("adapter=\"claude\"\nbilling=\"subscription\"\ntier=\"basic\"\n").unwrap();
+        assert!(!a.is_default("tier") && a.is_default("context"));
+        // A local tier means the model runs here, unless said otherwise.
+        let a = one("adapter=\"claude\"\nbilling=\"free\"\ntier=\"local\"\n").unwrap();
+        assert_eq!(a.location, Where::Local);
+    }
+
+    #[test]
+    fn env_file_must_exist_at_load() {
+        let dir = std::env::temp_dir().join(format!("mason-prov-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("providers.toml"),
+            "[provider.a]\nadapter=\"claude\"\nbilling=\"free\"\nenv_file=\"a.env\"\n",
+        )
+        .unwrap();
+        let e = load(&dir).unwrap_err();
+        assert!(e.contains("a.env") && e.contains("does not exist"), "{e}");
+        std::fs::write(dir.join("a.env"), "ANTHROPIC_API_KEY=x\n").unwrap();
+        let v = load(&dir).unwrap();
+        assert_eq!(v[0].env_file, Some(dir.join("a.env")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_adapter_without_env_file_support_refuses_the_key() {
+        let e = one("adapter=\"codex\"\nbilling=\"free\"\nenv_file=\"x\"\n").unwrap_err();
+        assert!(e.contains("env file"), "{e}");
     }
 }

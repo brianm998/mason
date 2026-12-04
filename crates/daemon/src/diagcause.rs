@@ -529,6 +529,29 @@ pub fn prompt(
 }
 
 /// Read the facts for the tasks of a cause. Reads the store, git and, through `src`, the CI.
+/// The base_red and persistent_red rows of the tasks in `own_tasks` only: another project's reds
+/// are not this project's, and the 20-row cap applies after the filter.
+pub fn project_reds(store: &mason_store::Store, own_tasks: &[u64], since_ms: u64) -> Vec<String> {
+    let mut out = vec![];
+    for r in store.base_reds().unwrap_or_default() {
+        if own_tasks.contains(&r.task) {
+            out.push(format!(
+                "base_red: task #{} waits on `{}` ({}) {}",
+                r.task, r.suite, r.kind, r.first_error
+            ));
+        }
+    }
+    for (suite, test, task, at) in store
+        .persistent_reds_since_for(since_ms, own_tasks)
+        .unwrap_or_default()
+    {
+        out.push(format!(
+            "persistent_red: {suite}::{test} (task #{task}) at {at} ms"
+        ));
+    }
+    out
+}
+
 pub fn gather(
     d: &Arc<Daemon>,
     pid: ProjectId,
@@ -647,20 +670,13 @@ pub fn gather(
         .into_iter()
         .filter(|s| s.task.is_some())
         .collect();
-    for r in d.store.base_reds().unwrap_or_default() {
-        g.project_red.push(format!(
-            "base_red: task #{} waits on `{}` ({}) {}",
-            r.task, r.suite, r.kind, r.first_error
-        ));
-    }
-    for (suite, test, at) in d
-        .store
-        .persistent_reds_since(now_ms().saturating_sub(7 * DAY_MS))
-        .unwrap_or_default()
-    {
-        g.project_red
-            .push(format!("persistent_red: {suite}::{test} at {at} ms"));
-    }
+    let own_tasks: Vec<u64> = w
+        .tasks
+        .values()
+        .filter(|t| t.project == pid)
+        .map(|t| t.id.0)
+        .collect();
+    g.project_red = project_reds(&d.store, &own_tasks, now_ms().saturating_sub(7 * DAY_MS));
     g.alerts = crate::attention::alerts_now(d)
         .into_iter()
         .filter(|a| a.2.contains(&format!("{}:", p.id)) || a.0.contains(&format!(":{}:", pid.0)))
@@ -1904,6 +1920,45 @@ mod tests {
             )
         );
         assert_eq!(key_for_batch("trd", 9), "batch:trd:9");
+    }
+
+    #[test]
+    fn red_rows_are_the_projects_own_and_the_cap_applies_after_the_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = mason_store::Store::open(dir.path().join("s.db")).unwrap();
+        // Project A owns tasks 1 and 2; project B owns 100..125, all newer.
+        store
+            .record_persistent_red("unit", "a_red", 1, 1000)
+            .unwrap();
+        for t in 100..125u64 {
+            let name = format!("b_red_{t}");
+            store
+                .record_persistent_red("exit-scripts", &name, t, 2000 + t)
+                .unwrap();
+        }
+        let wait = |task: u64, suite: &str| mason_store::BaseRedWait {
+            task,
+            suite: suite.into(),
+            kind: "build".into(),
+            first_error: "boom".into(),
+            base: "abc".into(),
+            text: String::new(),
+            at_ms: 5,
+        };
+        store.put_base_red(&wait(2, "unit")).unwrap();
+        store.put_base_red(&wait(100, "exit-scripts")).unwrap();
+        let a = project_reds(&store, &[1, 2], 0);
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(a.iter().any(|l| l.contains("task #2 waits on `unit`")));
+        assert!(a.iter().any(|l| l.contains("unit::a_red (task #1)")));
+        assert!(!a.iter().any(|l| l.contains("exit-scripts")), "{a:?}");
+        let tasks: Vec<u64> = (100..125).collect();
+        let b = project_reds(&store, &tasks, 0);
+        assert_eq!(b.len(), 21, "one base_red and the 20-row cap: {b:?}");
+        assert!(!b
+            .iter()
+            .any(|l| l.contains("a_red") || l.contains("`unit`")));
+        assert!(project_reds(&store, &[], 0).is_empty());
     }
 
     #[test]
