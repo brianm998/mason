@@ -207,7 +207,27 @@ pub struct ClaudeAdapter {
     pub skills: Skills,
     /// The project's `[edit_check]` (s1427): empty, the sessions get no such hooks.
     pub edit_checks: Vec<EditCheck>,
+    /// A local model's base URL (task 1635, no `/v1`): the session is pointed at it with a
+    /// placeholder token, and inherited Anthropic credentials are removed.
+    pub local_base_url: Option<String>,
 }
+
+/// Settings of the owner's own Anthropic login that a local model session must not see.
+fn is_anthropic_login(k: &str) -> bool {
+    matches!(
+        k,
+        "ANTHROPIC_API_KEY"
+            | "ANTHROPIC_AUTH_TOKEN"
+            | "ANTHROPIC_BASE_URL"
+            | "ANTHROPIC_MODEL"
+            | "ANTHROPIC_SMALL_FAST_MODEL"
+            | "CLAUDE_CODE_OAUTH_TOKEN"
+    ) || k.starts_with("CLAUDE_CODE_USE_")
+        || k.starts_with("ANTHROPIC_DEFAULT_")
+}
+
+/// The token a local server is given when its env file names none.
+pub const LOCAL_PLACEHOLDER_TOKEN: &str = "mason-local";
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -228,6 +248,7 @@ impl ClaudeAdapter {
             egress: None,
             skills: Skills::default(),
             edit_checks: vec![],
+            local_base_url: None,
         }
     }
 
@@ -249,10 +270,40 @@ impl ClaudeAdapter {
     ) -> Result<AgentCommand, AdapterError> {
         let sock = spec.contract.as_ref().and_then(|c| c.sock());
         let mut parent = self.parent();
+        if self.local_base_url.is_some() {
+            parent.retain(|(k, _)| !is_anthropic_login(k));
+        }
         if let Some(f) = &self.env_file {
             parent = with_env_file(parent, f)?;
         }
         let mut env = sanitized_env(spec, parent, sock.as_deref());
+        if let Some(url) = &self.local_base_url {
+            fn put(env: &mut Vec<(String, String)>, k: &str, v: &str) {
+                env.retain(|(ek, _)| ek != k);
+                env.push((k.to_string(), v.to_string()));
+            }
+            put(&mut env, "ANTHROPIC_BASE_URL", url);
+            // A login the account's own env file gave stands; else a placeholder.
+            if !env
+                .iter()
+                .any(|(k, _)| k == "ANTHROPIC_AUTH_TOKEN" || k == "ANTHROPIC_API_KEY")
+            {
+                put(&mut env, "ANTHROPIC_AUTH_TOKEN", LOCAL_PLACEHOLDER_TOKEN);
+            }
+            // Every model alias the CLI might reach for is the local one, so it never asks
+            // the server for a Claude model name.
+            if let Some(m) = &spec.model {
+                for k in [
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "ANTHROPIC_SMALL_FAST_MODEL",
+                ] {
+                    put(&mut env, k, m);
+                }
+            }
+            put(&mut env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        }
         // What the command guard lets a recursive `rm` reach (s1107). Set last, so a
         // project's agent_env cannot widen it.
         for (k, dir) in [
@@ -2347,5 +2398,45 @@ mod tests {
         assert_eq!(again.stdin, "Check finished: green.");
         let at = again.args.iter().position(|x| x == "--resume").unwrap();
         assert_eq!(again.args[at + 1], "sess-1");
+    }
+
+    #[test]
+    fn a_local_model_session_gets_its_endpoint_token_and_model_and_no_login() {
+        let mut a = adapter(&[
+            ("PATH", "/usr/bin"),
+            ("ANTHROPIC_API_KEY", "inherited"),
+            ("ANTHROPIC_AUTH_TOKEN", "inherited"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "inherited"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+        ]);
+        a.local_base_url = Some("http://127.0.0.1:11434".into());
+        let mut sp = spec(StepKind::Develop);
+        sp.model = Some("qwen3-coder:30b".into());
+        let c = a.build_command(&sp, None).unwrap();
+        let get = |k: &str| {
+            c.env
+                .iter()
+                .find(|(ek, _)| ek == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("ANTHROPIC_BASE_URL"), Some("http://127.0.0.1:11434"));
+        assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some(LOCAL_PLACEHOLDER_TOKEN));
+        assert_eq!(get("ANTHROPIC_API_KEY"), None);
+        assert_eq!(get("CLAUDE_CODE_OAUTH_TOKEN"), None);
+        assert_eq!(get("CLAUDE_CODE_USE_BEDROCK"), None);
+        assert_eq!(get("ANTHROPIC_SMALL_FAST_MODEL"), Some("qwen3-coder:30b"));
+        let at = c.args.iter().position(|x| x == "--model").unwrap();
+        assert_eq!(c.args[at + 1], "qwen3-coder:30b");
+        // Without it set, the login stays as it was.
+        let b = adapter(&[
+            ("ANTHROPIC_API_KEY", "inherited"),
+            ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1"),
+        ]);
+        let c = b.build_command(&spec(StepKind::Develop), None).unwrap();
+        assert!(c
+            .env
+            .iter()
+            .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v == "inherited"));
     }
 }

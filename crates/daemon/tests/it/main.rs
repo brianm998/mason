@@ -76,6 +76,7 @@ mod landing_yield;
 mod lease_pid;
 mod limits;
 mod live_tokens;
+mod local_model;
 mod log_plain;
 mod net_outage;
 mod notify;
