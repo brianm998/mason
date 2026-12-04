@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A real run of the real `codex` CLI through the real MCP bridge, with the same code as
-//! `mason provider test`. Ignored by default (it needs a logged-in CLI and spends the
+//! `mason provider test`. Opt-in by `MASON_REAL_CODEX=1` (it needs a logged-in CLI and spends the
 //! account's quota), and never part of the automatic suite. Run it by hand:
 //!
-//!     cargo test -p mason-adapters --test real_codex -- --ignored --nocapture
+//!     MASON_REAL_CODEX=1 cargo test -p mason-adapters --test real_codex -- --nocapture
 //!
 //! `CODEX_BIN` overrides where the CLI is found (default: `codex` on `PATH`); `RECORD_DIR`
 //! receives the scrubbed raw stream as `<dir>/codex/real_*.jsonl`.
@@ -15,8 +15,12 @@ use mason_adapters::smoke;
 use std::path::PathBuf;
 
 #[test]
-#[ignore = "spends real quota; run by hand"]
 fn a_real_codex_explore_step_submits_a_plan_through_the_real_bridge() {
+    // Opt-in at run time: it needs a logged-in CLI and spends quota.
+    if std::env::var_os("MASON_REAL_CODEX").is_none() {
+        eprintln!("skipped: set MASON_REAL_CODEX=1 to run against the real codex CLI");
+        return;
+    }
     let state = tempfile::tempdir_in("/tmp").unwrap();
     let bin = std::env::var_os("CODEX_BIN").map_or_else(|| PathBuf::from("codex"), PathBuf::from);
     let adapter = CodexAdapter::new(
