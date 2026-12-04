@@ -39,7 +39,8 @@ fn free_and_credits_accounts_show_their_description() {
         (true, 1, 40.0, 128000)
     );
     assert_eq!(l.location, "local");
-    assert!(l.defaulted.is_empty(), "{:?}", l.defaulted);
+    // `where` was left out; a local tier implies it, and the view says it was not given.
+    assert_eq!(l.defaulted, vec!["where"]);
     let c = by("prepaid");
     assert_eq!(c.billing, "credits");
     assert_eq!((c.monthly_credit_usd, c.cycle_day), (100.0, 15));
