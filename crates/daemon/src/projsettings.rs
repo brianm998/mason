@@ -30,6 +30,8 @@ pub enum Ty {
     Bool,
     List,
     Choice(&'static [&'static str]),
+    /// One of the registered adapters (`adapter_registry`).
+    Adapter,
     Ref,
 }
 
@@ -121,7 +123,6 @@ const fn k(
 
 const MODES: &[&str] = &["local", "remote", "favor-local", "favor-remote"];
 const DISP: &[&str] = &["proposed", "queued"];
-const PROVIDERS: &[&str] = &["claude", "codex"];
 const SANDBOXES: &[&str] = &["none", "sandbox-exec", "bubblewrap"];
 const NETWORKS: &[&str] = &["none", "allowlist"];
 const NOLIM: i64 = i64::MAX;
@@ -140,14 +141,7 @@ pub static KEYS: &[K] = &[
     k("test", "project", Str, "null", Program, Step),
     k("build", "project", Str, "null", Program, Step),
     // -- Models and agents
-    k(
-        "provider",
-        "models",
-        Choice(PROVIDERS),
-        "\"claude\"",
-        Plain,
-        Step,
-    ),
+    k("provider", "models", Ty::Adapter, "\"claude\"", Plain, Step),
     k("account", "models", Str, "null", Plain, Step),
     k("claude_bin", "models", Str, "null", Program, Step),
     k("codex_bin", "models", Str, "null", Program, Step),
@@ -866,6 +860,7 @@ fn type_json(ty: Ty) -> Value {
         Ty::Bool => json!({"kind": "boolean"}),
         Ty::List => json!({"kind": "list"}),
         Ty::Choice(c) => json!({"kind": "choice", "choices": c}),
+        Ty::Adapter => json!({"kind": "choice", "choices": crate::adapter_registry::names()}),
         Ty::Ref => json!({"kind": "reference", "hint": "env:NAME or file:/path"}),
     }
 }
@@ -1215,6 +1210,16 @@ fn to_item(k: &K, path: &str, v: &Value) -> Result<Item, Refused> {
             }
             Ok(value(arr))
         }
+        Ty::Adapter => {
+            let s = v.as_str().unwrap_or_default();
+            if crate::adapter_registry::lookup(s).is_none() {
+                return Err(bad(format!(
+                    "`{path}` is one of {}",
+                    crate::adapter_registry::names().join(", ")
+                )));
+            }
+            Ok(value(s))
+        }
         Ty::Choice(c) => {
             let s = v.as_str().unwrap_or_default();
             if !c.contains(&s) {
@@ -1373,11 +1378,14 @@ pub fn apply_set(
         }
         if path.starts_with("provider.") && path != "provider" {
             let segs: Vec<&str> = path.split('.').collect();
-            let ok = ["claude", "codex"].contains(&segs[1])
+            let ok = crate::adapter_registry::lookup(segs[1]).is_some()
                 && mason_definition::tiers::Tier::parse(segs[2]).is_some_and(|_| segs[2] != "fast")
                 && mason_definition::tiers::Level::parse(segs[3]).is_some();
             if !ok {
-                return Err(bad(format!("`{path}`: use provider.<claude|codex>.<deep|light>.<low|medium|high>.<model|effort>")));
+                return Err(bad(format!(
+                    "`{path}`: use provider.<{}>.<deep|light>.<low|medium|high>.<model|effort>",
+                    crate::adapter_registry::names().join("|")
+                )));
             }
         }
         if path.starts_with("agent_env.") || path.starts_with("remote_runs.test_env.") {

@@ -14,7 +14,7 @@
 //! A file that looks executable can still fail that way, so that hold is not lifted by looking
 //! again: it takes a reload, or a binary that has changed since the failure.
 
-use crate::config::{ProjectCfg, Provider};
+use crate::config::ProjectCfg;
 use crate::daemon::Daemon;
 use mason_core::{Activity, ProjectId, State, Task, WaitReason};
 use serde_json::{json, Value};
@@ -37,10 +37,8 @@ pub struct Wanted {
 
 pub fn wanted(p: &ProjectCfg) -> Wanted {
     let agent = p.agent();
-    let (cli, key, set) = match agent.provider {
-        Provider::Claude => ("claude", "claude_bin", p.claude_bin.clone()),
-        Provider::Codex => ("codex", "codex_bin", agent.codex_bin),
-    };
+    let d = crate::adapter_registry::desc(agent.provider);
+    let (cli, key, set) = (d.name, d.bin_key, (d.bin)(p));
     Wanted {
         cli,
         key,

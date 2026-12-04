@@ -1592,10 +1592,8 @@ pub fn session_for(d: &Daemon, task: TaskId) -> Result<Value, String> {
     });
     let running = w.open_run(task).is_some_and(|r| d.has_job(r));
     let agent = p.agent();
-    let (provider, bin) = match agent.provider {
-        crate::config::Provider::Claude => ("claude", p.claude_bin.clone()),
-        crate::config::Provider::Codex => ("codex", agent.codex_bin.clone()),
-    };
+    let desc = crate::adapter_registry::desc(agent.provider);
+    let (provider, bin) = (desc.name, (desc.bin)(p));
     let bin = bin.unwrap_or_else(|| std::path::PathBuf::from(provider));
     let argv = resume_argv(provider, &bin.display().to_string(), session.as_deref());
     Ok(json!({

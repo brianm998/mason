@@ -1437,11 +1437,33 @@ pub struct ProjectCfg {
 }
 
 /// Which agent CLI runs a project's agent steps.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Provider {
-    #[default]
-    Claude,
-    Codex,
+///
+/// A name looked up in [`crate::adapter_registry::ADAPTERS`]; it can only be made from a
+/// registered name. `Claude` and `Codex` stay as constants for the code and tests that
+/// mean those two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provider(&'static str);
+
+#[allow(non_upper_case_globals)]
+impl Provider {
+    pub const Claude: Provider = Provider("claude");
+    pub const Codex: Provider = Provider("codex");
+
+    /// The registered name.
+    pub fn name(self) -> &'static str {
+        self.0
+    }
+
+    /// For the registry, whose names are its own.
+    pub(crate) fn from_registered(name: &'static str) -> Provider {
+        Provider(name)
+    }
+}
+
+impl Default for Provider {
+    fn default() -> Self {
+        Provider::Claude
+    }
 }
 
 /// The agent keys of the project file: provider, the retry ladder and the
@@ -1475,10 +1497,7 @@ pub struct AgentCfg {
 
 /// The allowlist of a project that names no `network_hosts`: the model API and GitHub.
 pub fn default_network_hosts(provider: Provider) -> Vec<String> {
-    let api = match provider {
-        Provider::Claude => "api.anthropic.com",
-        Provider::Codex => "api.openai.com",
-    };
+    let api = crate::adapter_registry::desc(provider).default_host;
     vec![api.into(), "github.com".into()]
 }
 
@@ -1557,13 +1576,13 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
             .map(String::from)
     });
     let provider = match chosen.as_deref() {
-        None | Some("claude") => Provider::Claude,
-        Some("codex") => Provider::Codex,
-        Some(o) => {
-            return Err(format!(
-                "{id}: `provider` is `claude` or `codex`, not {o:?}"
-            ))
-        }
+        None => Provider::Claude,
+        Some(o) => crate::adapter_registry::lookup(o).ok_or_else(|| {
+            format!(
+                "{id}: `provider` is {}, not {o:?}",
+                crate::adapter_registry::names_text()
+            )
+        })?,
     };
     let account = match doc.get("account") {
         None => None,

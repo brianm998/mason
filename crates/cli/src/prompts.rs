@@ -95,31 +95,25 @@ fn render(rest: &mut Vec<String>, config_dir: &Path) -> Result<i32, String> {
 }
 
 fn adapter(p: &ProjectCfg, data_dir: &Path) -> Box<dyn AgentAdapter> {
-    use mason_adapters::{claude::ClaudeAdapter, codex::CodexAdapter};
     let mcp = std::env::current_exe()
         .map(|e| e.with_file_name("mason-mcp"))
         .unwrap_or_else(|_| PathBuf::from("mason-mcp"));
     let state = data_dir.join("a");
     let agent = p.agent();
-    match agent.provider {
-        config::Provider::Claude => {
-            let bin = p
-                .claude_bin
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("claude"));
-            let mut a = ClaudeAdapter::new(bin, mcp, state);
-            a.env_file = Some(config_env(p));
-            Box::new(a)
-        }
-        config::Provider::Codex => {
-            let bin = agent.codex_bin.unwrap_or_else(|| PathBuf::from("codex"));
-            Box::new(CodexAdapter::new(bin, mcp, state))
-        }
-    }
-}
-
-fn config_env(p: &ProjectCfg) -> PathBuf {
-    p.config_dir.join("claude.env")
+    (mason_daemon::adapter_registry::desc(agent.provider).build)(
+        &mason_daemon::adapter_registry::Build {
+            project: p,
+            account: &p.account,
+            mcp_bin: mcp,
+            state_dir: state,
+            config_dir: p.config_dir.clone(),
+            host: None,
+            sandbox: None,
+            egress: None,
+            skills: None,
+            edit_checks: vec![],
+        },
+    )
 }
 
 fn eval(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32, String> {
