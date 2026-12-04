@@ -1798,7 +1798,7 @@ message ProviderStatus {
   uint32 sessions_used = 3;
   uint32 sessions_limit = 4;
   // The account's configuration (providers.toml).
-  string adapter = 5;            // "claude" | "codex"
+  string adapter = 5;            // a registered adapter name ("claude", "codex", ...)
   string billing = 6;            // "subscription" | "api"
   double warn_at = 7;            // fraction of a limit at which to warn
   string overage = 8;            // "allow" | "hold"

@@ -18,8 +18,6 @@ use crate::config::Provider;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope, ContractHandle, Validator};
 use mason_adapter_api::{AgentAdapter, SessionSpec, StepKind};
-use mason_adapters::claude::ClaudeAdapter;
-use mason_adapters::codex::CodexAdapter;
 use mason_adapters::egress::Proxy;
 use mason_adapters::hosted::HostLaunch;
 use mason_adapters::runner::{
@@ -5555,39 +5553,31 @@ fn adapter_logged(
         .network_allow
         .zip(sandbox.as_mut())
         .and_then(|(hosts, p)| open_egress(hosts, log, d.cfg.sockets_dir(), p));
-    match agent.provider {
-        Provider::Claude => {
-            let bin = project
-                .claude_bin
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("claude"));
-            let mut a = ClaudeAdapter::new(bin, d.cfg.mcp_bin.clone(), d.cfg.agent_state_dir())
-                .with_host(host);
-            a.env_file = Some(d.cfg.config_dir.join("claude.env"));
-            a.sandbox = sandbox;
-            a.egress = egress;
+    let skills = crate::adapter_registry::desc(agent.provider)
+        .skills
+        .then(|| mason_adapters::skills::Skills {
             // From the base commit, never the worktree (s1153).
-            a.skills = mason_adapters::skills::Skills {
-                project: crate::skills::load(project),
-                user: !agent.user_skills_off,
-            };
-            // The definition is the base commit's too, so a task cannot change what
-            // its own edits are checked with (s1427).
-            a.edit_checks = d
-                .project_id_by_name(&project.id)
-                .map(|p| d.current_def(p).edit_check.clone())
-                .unwrap_or_default();
-            Box::new(a)
-        }
-        Provider::Codex => {
-            let bin = agent.codex_bin.unwrap_or_else(|| PathBuf::from("codex"));
-            let mut a = CodexAdapter::new(bin, d.cfg.mcp_bin.clone(), d.cfg.agent_state_dir())
-                .with_host(host);
-            a.sandbox = sandbox;
-            a.egress = egress;
-            Box::new(a)
-        }
-    }
+            project: crate::skills::load(project),
+            user: !agent.user_skills_off,
+        });
+    // The definition is the base commit's too, so a task cannot change what its own edits
+    // are checked with (s1427).
+    let edit_checks = d
+        .project_id_by_name(&project.id)
+        .map(|p| d.current_def(p).edit_check.clone())
+        .unwrap_or_default();
+    (crate::adapter_registry::desc(agent.provider).build)(&crate::adapter_registry::Build {
+        project,
+        account: &project.account,
+        mcp_bin: d.cfg.mcp_bin.clone(),
+        state_dir: d.cfg.agent_state_dir(),
+        config_dir: d.cfg.config_dir.clone(),
+        host: Some(host),
+        sandbox,
+        egress,
+        skills,
+        edit_checks,
+    })
 }
 
 /// The pack files to try, in order, for an agent step: its own `prompt` file (no fallback

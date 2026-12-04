@@ -7,6 +7,7 @@
 //! events. Nothing blocks the async event loop.
 
 pub mod abandon;
+pub mod adapter_registry;
 pub mod affected;
 pub mod agentbin;
 pub mod agentshim;

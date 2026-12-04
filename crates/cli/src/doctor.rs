@@ -723,15 +723,12 @@ fn check_accounts(
     projects: &[ProjectCfg],
     out: &mut Vec<Finding>,
 ) {
-    use mason_daemon::config::Provider;
+    use mason_daemon::adapter_registry::desc;
     use mason_daemon::providers::adapter_name;
     for a in accounts {
         let users: Vec<&ProjectCfg> = projects.iter().filter(|p| p.account == a.name).collect();
         let cli = adapter_name(a.adapter);
-        let set = users.iter().find_map(|p| match a.adapter {
-            Provider::Claude => p.claude_bin.clone(),
-            Provider::Codex => p.agent().codex_bin,
-        });
+        let set = users.iter().find_map(|p| (desc(a.adapter).bin)(p));
         let found = match set {
             Some(b) if b.is_file() => Ok(b),
             Some(b) => Err(format!(
@@ -762,8 +759,9 @@ fn check_accounts(
             Err(e) => out.push(warn(format!("{head}; CLI not found: {e}"))),
         }
         out.push(ok(format!(
-            "account {}: login is not checked here; a step that finds the {cli} CLI logged out stops with \"Not logged in\"",
-            a.name
+            "account {}: login is not checked here; {}",
+            a.name,
+            desc(a.adapter).login_note
         )));
     }
 }
