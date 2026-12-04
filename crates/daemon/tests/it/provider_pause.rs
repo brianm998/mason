@@ -44,10 +44,7 @@ fn the_cli_and_http_pause_and_resume_a_provider() {
     assert!(out.contains("Paused claude"), "{out}");
     let p = usage_of(&s, "claude");
     assert_eq!(p["availability"], "paused", "{p}");
-    let why = p["availabilityReason"]
-        .as_str()
-        .or_else(|| p["availability_reason"].as_str())
-        .unwrap_or_default();
+    let why = p["availabilityReason"].as_str().unwrap_or_default();
     assert!(
         why.contains("paused by") && why.contains("since") && why.contains("maintenance"),
         "{p}"
