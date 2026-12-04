@@ -1732,6 +1732,7 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         last_red: std::sync::Mutex::new(None),
         check_failing: Default::default(),
         replay: Default::default(),
+        splitting: Default::default(),
         calls: Arc::new(Calls::at(&c.task_dir(), c.run.0)),
     });
     let validator = change_validator(
@@ -2228,6 +2229,9 @@ struct TestChecks {
     check_failing: std::sync::Mutex<Vec<String>>,
     /// The call in hand is the replay of one a restart cut off (#1051).
     replay: std::sync::atomic::AtomicBool,
+    /// The cargo suite and `exit-scripts` of a check are running side by side (#1609): the base is
+    /// not merged in under them.
+    splitting: std::sync::atomic::AtomicBool,
     /// The calls in flight and the runner time of this round's checks (#1284).
     calls: Arc<Calls>,
 }
@@ -2289,6 +2293,9 @@ impl TestChecks {
 
     /// Merge the base into the worktree if a test the last check failed has left the ledger.
     fn sync_fixed(&self) {
+        if self.splitting.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let Some((pid, base)) = &self.base_fold else {
             return;
         };
@@ -2380,6 +2387,80 @@ impl TestChecks {
     }
 }
 
+/// Which suites one pass of `run_suites` owns.
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    /// All of them, one after the other.
+    All,
+    /// The ones that are not `exit-scripts`, beside it (#1609).
+    Cargo,
+    /// `exit-scripts`, beside the cargo suite.
+    Exit,
+    /// `exit-scripts` run again after the cargo suite, for the scripts that run left unanswered.
+    Again,
+}
+
+/// What one pass of `run_suites` found.
+#[derive(Default)]
+struct PartOut {
+    /// The check ends with this answer (superseded, cancelled, skipped).
+    early: Option<CheckRun>,
+    /// Develop was folded in: the check is made again on the new tree.
+    restart: bool,
+    lines: Vec<String>,
+    failed: bool,
+    failing: Vec<String>,
+    narrowed: Vec<String>,
+    auto_narrowed: bool,
+    any: bool,
+    greens: crate::greenreuse::Greens,
+    ran_builds: Vec<String>,
+    ran_tests: Vec<String>,
+    cargo_ran: bool,
+    cargo_passed: Vec<String>,
+    /// The `exit-scripts` run that went beside the cargo suite was not answered by it: it runs
+    /// again after.
+    again: Option<String>,
+}
+
+/// What the cargo suite ended with, for the `exit-scripts` run beside it: whether it covered the
+/// scripts' cargo tests, and the cargo-only scripts whose tests passed.
+#[derive(Default)]
+struct CargoGate {
+    done: std::sync::Mutex<Option<(bool, Vec<String>)>>,
+    cv: std::sync::Condvar,
+}
+
+impl CargoGate {
+    /// The first answer stays.
+    fn publish(&self, ran: bool, passed: Vec<String>) {
+        let mut d = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if d.is_none() {
+            *d = Some((ran, passed));
+        }
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> (bool, Vec<String>) {
+        let mut d = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(v) = d.as_ref() {
+                return v.clone();
+            }
+            d = self.cv.wait(d).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Opens the gate with "not covered" if the cargo part ends without an answer (a panic).
+struct GateGuard<'a>(&'a CargoGate);
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        self.0.publish(false, vec![]);
+    }
+}
+
 /// What `run_check` needs to pick suites: the test step, and where the base is.
 struct DevSuites {
     step: mason_definition::Step,
@@ -2424,13 +2505,6 @@ impl TestChecks {
         );
         let added: Option<crate::newtests::Added> = light
             .then(|| crate::newtests::in_worktree(&self.wt, &dev.base_ref).unwrap_or_default());
-        let mut ran_builds: Vec<String> = vec![];
-        let mut ran_tests: Vec<String> = vec![];
-        // What the diff touches (whole packages, or test targets for `{tests_for_change}`),
-        // found once for each kind and only if a suite asks for it.
-        let mut touched: BTreeMap<(bool, String), Result<crate::scope::Narrow, String>> =
-            BTreeMap::new();
-        let mut narrowed: Vec<String> = vec![];
         // After a red full run, an unscoped check re-runs the failures and the changed crates.
         let red = self
             .last_red
@@ -2463,8 +2537,6 @@ impl TestChecks {
             ..scope.clone()
         };
         let scope: &CheckScope = if by_default { &defaulted } else { scope };
-        let mut failing: Vec<String> = vec![];
-        let mut auto_narrowed = false;
         let project_test = self.cmd.as_ref().map(|c| c.test.as_str());
         // The tree is read when a spec is made: a merge while a check waited changes it.
         let spec = |prefix: String, cmd: &str, uses: &BTreeMap<String, u32>, limit: Duration| {
@@ -2498,88 +2570,125 @@ impl TestChecks {
                 global: false,
             }
         };
-        let mut lines: Vec<String> = vec![];
-        let mut failed = false;
-        let mut built: Vec<(String, bool)> = vec![];
-        let mut any = false;
-        // Set once the cargo suite has run in this check: the exit scripts after it leave out
-        // their own cargo-test parts (#1291). Not for a run of named tests only, nor a fast
-        // track: neither runs what those parts would.
-        let mut cargo_ran = false;
-        // The cargo-only exit scripts whose cargo tests passed in that run (#1281).
-        let mut cargo_passed: Vec<String> = vec![];
         let exit_runs = sels
             .iter()
             .any(|s| s.selected && crate::suites::runs_changed_exit_scripts(&s.suite));
-        for sel in &sels {
-            if !sel.selected {
-                lines.push(format!("{}: not run, {}", sel.suite.name, sel.why));
-                continue;
-            }
-            // A newer call replaced this one: it starts no more suites (#1284).
-            if superseded_now().is_some() {
-                return over();
-            }
-            // Ended early by the agent: no further suite starts (#1610).
-            if let Some(r) = self.ended_early(gen) {
-                return r;
-            }
-            any = true;
-            let name = sel.suite.name.clone();
-            let mut suite = match crate::suites::with_project_test(&sel.suite, project_test) {
-                Ok(s) => s,
-                Err(why) => {
-                    failed = true;
-                    lines.push(format!("{name}: FAILED, {why}"));
+        // One pass over the suites a part owns: all of them, or the cargo side or the exit side
+        // when `run_check` runs the two at the same time (#1609).
+        let part = |which: Which,
+                    beside: bool,
+                    record: bool,
+                    init: (bool, Vec<String>),
+                    gate: Option<&CargoGate>|
+         -> PartOut {
+            let mut lines: Vec<String> = vec![];
+            let mut failed = false;
+            let mut built: Vec<(String, bool)> = vec![];
+            let mut any = false;
+            let mut ran_builds: Vec<String> = vec![];
+            let mut ran_tests: Vec<String> = vec![];
+            let mut touched: BTreeMap<(bool, String), Result<crate::scope::Narrow, String>> =
+                BTreeMap::new();
+            let mut narrowed: Vec<String> = vec![];
+            let mut failing: Vec<String> = vec![];
+            let mut auto_narrowed = false;
+            let mut greens = greens_before.clone();
+            let mut again: Option<String> = None;
+            // Set once the cargo suite has run in this check: the exit scripts after it leave out
+            // their own cargo-test parts (#1291). Not for a run of named tests only, nor a fast
+            // track: neither runs what those parts would.
+            let (mut cargo_ran, mut cargo_passed) = init;
+            for sel in &sels {
+                let is_exit = crate::suites::runs_changed_exit_scripts(&sel.suite);
+                let owns = match which {
+                    Which::All => true,
+                    Which::Cargo => !is_exit,
+                    Which::Exit => is_exit,
+                    Which::Again => is_exit && sel.selected,
+                };
+                if !owns {
                     continue;
                 }
-            };
-            // The suite's last green (#1283): what changed since its tree, and what failed since.
-            let green = greens.get(&name).cloned();
-            let delta: Option<Vec<String>> = match (apply_delta, &green, &now_tree, &paths) {
-                (true, Some(g), Some(now), Some(branch)) => {
-                    crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch)
-                }
-                _ => None,
-            };
-            let from_green = green.clone().filter(|_| delta.is_some());
-            let exit_suite = crate::suites::runs_changed_exit_scripts(&suite);
-            let mut exit_handled = false;
-            let mut exit_picked: Option<Vec<String>> = None;
-            if let (Some(g), Some(d), Some(branch)) = (&from_green, &delta, &paths) {
-                let selected = crate::suites::plan_for(
-                    &def,
-                    &dev.step,
-                    Some(d.clone()),
-                    mason_testing::When::Development,
-                )
-                .iter()
-                .any(|s| s.suite.name == name && s.selected);
-                let own =
-                    exit_suite && !crate::greenreuse::own_exit_scripts(&self.wt, branch).is_empty();
-                let mut carry = crate::greenreuse::plan(selected, &g.failed, own)
-                    == crate::greenreuse::Plan::Carry;
-                if !carry && exit_suite {
-                    // The scripts the changed files select, the branch's own and the failed.
-                    match crate::greenreuse::exit_scripts_to_run(&self.wt, d, branch, &g.failed) {
-                        Some(v) if v.is_empty() => carry = true,
-                        Some(v) => exit_picked = Some(v),
-                        None => {}
-                    }
-                }
-                if carry {
-                    lines.push(crate::greenreuse::carried_line(
-                        &name,
-                        g,
-                        &format!("{} file(s) changed since, none selects it", d.len()),
-                    ));
-                    if let (Some(now), Some(m)) = (&now_tree, greens.get_mut(&name)) {
-                        m.tree = now.clone();
-                    }
+
+                if !sel.selected {
+                    lines.push(format!("{}: not run, {}", sel.suite.name, sel.why));
                     continue;
                 }
-                if !exit_suite || exit_picked.is_some() {
-                    lines.push(format!(
+                // A newer call replaced this one: it starts no more suites (#1284).
+                if superseded_now().is_some() {
+                    return PartOut {
+                        early: Some(over()),
+                        cargo_ran,
+                        cargo_passed,
+                        ..PartOut::default()
+                    };
+                }
+                // Ended early by the agent: no further suite starts (#1610).
+                if let Some(r) = self.ended_early(gen) {
+                    return PartOut {
+                        early: Some(r),
+                        cargo_ran,
+                        cargo_passed,
+                        ..PartOut::default()
+                    };
+                }
+                any = true;
+                let name = sel.suite.name.clone();
+                let mut suite = match crate::suites::with_project_test(&sel.suite, project_test) {
+                    Ok(s) => s,
+                    Err(why) => {
+                        failed = true;
+                        lines.push(format!("{name}: FAILED, {why}"));
+                        continue;
+                    }
+                };
+                // The suite's last green (#1283): what changed since its tree, and what failed since.
+                let green = greens.get(&name).cloned();
+                let delta: Option<Vec<String>> = match (apply_delta, &green, &now_tree, &paths) {
+                    (true, Some(g), Some(now), Some(branch)) => {
+                        crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch)
+                    }
+                    _ => None,
+                };
+                let from_green = green.clone().filter(|_| delta.is_some());
+                let exit_suite = crate::suites::runs_changed_exit_scripts(&suite);
+                let mut exit_handled = false;
+                let mut exit_picked: Option<Vec<String>> = None;
+                if let (Some(g), Some(d), Some(branch)) = (&from_green, &delta, &paths) {
+                    let selected = crate::suites::plan_for(
+                        &def,
+                        &dev.step,
+                        Some(d.clone()),
+                        mason_testing::When::Development,
+                    )
+                    .iter()
+                    .any(|s| s.suite.name == name && s.selected);
+                    let own = exit_suite
+                        && !crate::greenreuse::own_exit_scripts(&self.wt, branch).is_empty();
+                    let mut carry = crate::greenreuse::plan(selected, &g.failed, own)
+                        == crate::greenreuse::Plan::Carry;
+                    if !carry && exit_suite {
+                        // The scripts the changed files select, the branch's own and the failed.
+                        match crate::greenreuse::exit_scripts_to_run(&self.wt, d, branch, &g.failed)
+                        {
+                            Some(v) if v.is_empty() => carry = true,
+                            Some(v) => exit_picked = Some(v),
+                            None => {}
+                        }
+                    }
+                    if carry {
+                        lines.push(crate::greenreuse::carried_line(
+                            &name,
+                            g,
+                            &format!("{} file(s) changed since, none selects it", d.len()),
+                        ));
+                        if let (Some(now), Some(m)) = (&now_tree, greens.get_mut(&name)) {
+                            m.tree = now.clone();
+                        }
+                        continue;
+                    }
+                    if !exit_suite || exit_picked.is_some() {
+                        lines.push(format!(
                         "{name}: green since {} carried; this ran what {} file(s) changed since                          it select{}",
                         g.from,
                         d.len(),
@@ -2589,394 +2698,383 @@ impl TestChecks {
                             format!(", and {} that failed since", g.failed.len())
                         }
                     ));
-                }
-            }
-            // Only the paths this suite may read narrow it; the rest go to other suites.
-            let kept: Option<Vec<String>> = delta
-                .as_ref()
-                .or(paths.as_ref())
-                .map(|p| crate::suites::split_for_suite(&def, &sel.suite, p).0);
-            // With a green, the failed names since it are what the suite re-runs; without one,
-            // the last red run's.
-            let red: Option<Vec<String>> = match &from_green {
-                Some(g) => (!g.failed.is_empty()).then(|| g.failed.clone()),
-                None => red.clone(),
-            };
-            let scope: &CheckScope = if from_green.is_some()
-                && red.is_none()
-                && orig_scope.is_empty()
-                && !orig_scope.full
-            {
-                &defaulted
-            } else if from_green.is_some() {
-                orig_scope
-            } else {
-                scope
-            };
-            let limit = suite.timeout.unwrap_or(self.timeout).min(self.timeout);
-            // The one function that decides where runs go (#698) is asked for this suite.
-            let tests_ran = cargo_ran;
-            let passed_here = cargo_passed.join(" ");
-            let feeds_scripts = !light && exit_runs && name == crate::suites::CARGO_SUITE;
-            let placed = |mut s: crate::hostedcheck::CheckSpec, suite: &mason_testing::Suite| {
-                // Under a skip the check is the only run of the added scripts: a script too
-                // slow for it stays a failure.
-                if !light && crate::suites::runs_changed_exit_scripts(suite) {
-                    s.env
-                        .push((crate::suites::EXIT_IN_CHECK_ENV.into(), "1".into()));
-                    if tests_ran {
-                        s.env
-                            .push((crate::suites::TESTS_ALREADY_RAN_ENV.into(), "1".into()));
-                        if !passed_here.is_empty() {
-                            s.env.push((
-                                crate::suites::CARGO_ONLY_PASSED_ENV.into(),
-                                passed_here.clone(),
-                            ));
-                        }
                     }
                 }
-                if feeds_scripts {
-                    s.env
-                        .push((crate::suites::CARGO_ONLY_EXTRAS_ENV.into(), "1".into()));
-                }
-                s.place = Some((Some(TaskId(self.task)), Box::new(suite.clone())));
-                // A skip while it waits or runs ends it (#873).
-                // Not for a call made under a skip: that one runs the build and the new tests
-                // by design (#812) and must not be ended by the skip it started under.
-                if !light {
-                    s.stop = Some(self.skip_stop(&suite.name));
-                }
-                s
-            };
-            let before = suite.command.clone();
-            let mut split_kept = false;
-            // What a changed path can be named in: the commands that run and build the suite.
-            let named = [
-                Some(suite.command.as_str()),
-                suite.build.as_deref(),
-                suite.dev_command.as_deref(),
-                suite.dev_build.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n");
-            // Only a run filtered to named tests is reliably short. Narrowing by change or by
-            // package, and the re-run after a red (which adds the changed crates), can select a
-            // whole integration binary: on 2026-11-18 two such runs of the daemon's `it` held
-            // the small lane for 80 minutes beside the one test-suite slot the owner allowed.
-            let mut small = false;
-            if let Some(v) = &exit_picked {
-                suite.command = light_exit_command(&suite.command, v);
-                split_kept = keep_exit_split(&mut suite, v);
-                exit_handled = true;
-                narrowed.push(format!(
+                // Only the paths this suite may read narrow it; the rest go to other suites.
+                let kept: Option<Vec<String>> = delta
+                    .as_ref()
+                    .or(paths.as_ref())
+                    .map(|p| crate::suites::split_for_suite(&def, &sel.suite, p).0);
+                // With a green, the failed names since it are what the suite re-runs; without one,
+                // the last red run's.
+                let red: Option<Vec<String>> = match &from_green {
+                    Some(g) => (!g.failed.is_empty()).then(|| g.failed.clone()),
+                    None => red.clone(),
+                };
+                let scope: &CheckScope = if from_green.is_some()
+                    && red.is_none()
+                    && orig_scope.is_empty()
+                    && !orig_scope.full
+                {
+                    &defaulted
+                } else if from_green.is_some() {
+                    orig_scope
+                } else {
+                    scope
+                };
+                let limit = suite.timeout.unwrap_or(self.timeout).min(self.timeout);
+                // The one function that decides where runs go (#698) is asked for this suite.
+                // A run beside the cargo suite starts with its answer still to come: the cargo-only
+                // scripts are deferred to that run (#1582).
+                let tests_ran = cargo_ran || (beside && is_exit);
+                let defers = beside && is_exit;
+                let passed_here = cargo_passed.join(" ");
+                let feeds_scripts = !light && exit_runs && name == crate::suites::CARGO_SUITE;
+                let placed = |mut s: crate::hostedcheck::CheckSpec,
+                              suite: &mason_testing::Suite| {
+                    // Under a skip the check is the only run of the added scripts: a script too
+                    // slow for it stays a failure.
+                    if !light && crate::suites::runs_changed_exit_scripts(suite) {
+                        s.env
+                            .push((crate::suites::EXIT_IN_CHECK_ENV.into(), "1".into()));
+                        if tests_ran {
+                            s.env
+                                .push((crate::suites::TESTS_ALREADY_RAN_ENV.into(), "1".into()));
+                            if !passed_here.is_empty() {
+                                s.env.push((
+                                    crate::suites::CARGO_ONLY_PASSED_ENV.into(),
+                                    passed_here.clone(),
+                                ));
+                            }
+                            if defers {
+                                s.env
+                                    .push((crate::suites::CARGO_ONLY_DEFER_ENV.into(), "1".into()));
+                            }
+                        }
+                    }
+                    if feeds_scripts {
+                        s.env
+                            .push((crate::suites::CARGO_ONLY_EXTRAS_ENV.into(), "1".into()));
+                    }
+                    s.place = Some((Some(TaskId(self.task)), Box::new(suite.clone())));
+                    // A skip while it waits or runs ends it (#873).
+                    // Not for a call made under a skip: that one runs the build and the new tests
+                    // by design (#812) and must not be ended by the skip it started under.
+                    if !light {
+                        s.stop = Some(self.skip_stop(&suite.name));
+                    }
+                    s
+                };
+                let before = suite.command.clone();
+                let mut split_kept = false;
+                // What a changed path can be named in: the commands that run and build the suite.
+                let named = [
+                    Some(suite.command.as_str()),
+                    suite.build.as_deref(),
+                    suite.dev_command.as_deref(),
+                    suite.dev_build.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n");
+                // Only a run filtered to named tests is reliably short. Narrowing by change or by
+                // package, and the re-run after a red (which adds the changed crates), can select a
+                // whole integration binary: on 2026-11-18 two such runs of the daemon's `it` held
+                // the small lane for 80 minutes beside the one test-suite slot the owner allowed.
+                let mut small = false;
+                if let Some(v) = &exit_picked {
+                    suite.command = light_exit_command(&suite.command, v);
+                    split_kept = keep_exit_split(&mut suite, v);
+                    exit_handled = true;
+                    narrowed.push(format!(
                     "{name}: {} script(s): those the changes since the green select, your own and \
                      the ones that failed",
                     v.len()
                 ));
-            }
-            // Only this develop-phase check narrows. The test step runs `command` whole.
-            if exit_handled {
-            } else if let Some(names) = &red {
-                if let (Some(t), Some(dc)) = (suite.rerun.clone(), suite.dev_command.clone()) {
-                    let tests_mode = crate::scope::wants_tests(&dc);
-                    let pk = touched
-                        .entry((tests_mode, name.clone()))
-                        .or_insert_with(|| {
-                            kept.as_deref().map_or(Err("no paths".to_string()), |p| {
-                                crate::scope::narrow_for(&self.wt, p, tests_mode, false, &named)
-                            })
-                        })
-                        .clone();
-                    if let Ok(pk) = pk {
-                        let tests = names
-                            .iter()
-                            .map(|n| shell_word(n))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        suite.command = both_commands(
-                            &t.replace("{tests}", &tests),
-                            &crate::scope::expand(&dc, &pk, false),
-                        );
-                        if let Some(db) = &suite.dev_build {
-                            suite.build = Some(crate::scope::expand(db, &pk, true));
-                        }
-                        auto_narrowed = true;
-                    } else if from_green.is_some() && kept.as_deref().is_some_and(|k| k.is_empty())
-                    {
-                        // Nothing changed since the green that this suite reads: only what
-                        // failed since runs again.
-                        let tests = names
-                            .iter()
-                            .map(|n| shell_word(n))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        suite.command = t.replace("{tests}", &tests);
-                        small = true;
-                        narrowed.push(format!(
-                            "{name}: only the {} test(s) that failed since its green",
-                            names.len()
-                        ));
-                    }
                 }
-            } else if !scope.is_empty() {
-                let mut narrow = |scope: &CheckScope,
-                                  tests_mode: bool|
-                 -> Result<crate::scope::Narrow, String> {
-                    use crate::scope::Narrow;
-                    let changed = if scope.changed || scope.packages.is_empty() {
-                        touched
+                // Only this develop-phase check narrows. The test step runs `command` whole.
+                if exit_handled {
+                } else if let Some(names) = &red {
+                    if let (Some(t), Some(dc)) = (suite.rerun.clone(), suite.dev_command.clone()) {
+                        let tests_mode = crate::scope::wants_tests(&dc);
+                        let pk = touched
                             .entry((tests_mode, name.clone()))
                             .or_insert_with(|| {
                                 kept.as_deref().map_or(Err("no paths".to_string()), |p| {
                                     crate::scope::narrow_for(&self.wt, p, tests_mode, false, &named)
                                 })
                             })
-                            .clone()
-                    } else {
-                        Err("no change to narrow by".to_string())
-                    };
-                    if scope.packages.is_empty() {
-                        return changed;
-                    }
-                    // Packages the agent names run whole, beside what the change affects.
-                    if !tests_mode {
-                        return Ok(Narrow::Packages(scope.packages.clone()));
-                    }
-                    let mut groups = match changed {
-                        Ok(Narrow::Targets(t)) => t,
-                        _ => vec![],
-                    };
-                    for p in &scope.packages {
-                        let own = format!("-p {p}");
-                        if !groups.contains(&own) {
-                            groups.push(own);
-                        }
-                    }
-                    Ok(Narrow::Targets(groups))
-                };
-                // A change no test of this suite reads (docs, markdown, exit scripts) runs none
-                // of it here; the test step still runs it whole.
-                if scope.changed
-                    && scope.tests.is_empty()
-                    && scope.packages.is_empty()
-                    && suite
-                        .dev_command
-                        .as_deref()
-                        .is_some_and(crate::scope::wants_tests)
-                    && kept
-                        .as_deref()
-                        .is_some_and(|k| k.is_empty() || crate::affected::reads_none(k))
-                {
-                    lines.push(format!(
-                        "{name}: not run, none of its tests reads what you changed (docs, \
-                         markdown, exit scripts); the test step runs it whole"
-                    ));
-                    continue;
-                }
-                if let (false, Some(t)) = (scope.tests.is_empty(), &suite.rerun) {
-                    small = true;
-                    suite.command = t.replace(
-                        "{tests}",
-                        &scope
-                            .tests
-                            .iter()
-                            .map(|n| shell_word(n))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    );
-                    narrowed.push(format!(
-                        "{name}: only tests matching {}",
-                        scope.tests.join(", ")
-                    ));
-                } else if let (true, Some(dc)) = (
-                    scope.changed || !scope.packages.is_empty(),
-                    suite.dev_command.clone(),
-                ) {
-                    match narrow(scope, crate::scope::wants_tests(&dc)) {
-                        Ok(n) => {
-                            suite.command = crate::scope::expand(&dc, &n, false);
-                            // A pick with name filters splits too when its recorded time is
-                            // long (#1278).
-                            let est = match &n {
-                                crate::scope::Narrow::Targets(g) => self
-                                    .slots
-                                    .d
-                                    .store
-                                    .target_medians(&self.project, &suite.name)
-                                    .ok()
-                                    .and_then(|m| crate::targettimes::upper_estimate_ms(g, &m)),
-                                _ => None,
-                            };
-                            suite.dev_shard_command =
-                                crate::suites::dev_shard_for_long(&suite, &n, est);
-                            // Split across the suite's runners on GitHub (#880, #873).
-                            if suite.dev_shard_command.is_some() && suite.shards > 1 {
-                                suite.narrowed = true;
-                                split_kept = true;
-                                narrowed
-                                    .push(format!("{name}: split across {} runners", suite.shards));
-                            }
+                            .clone();
+                        if let Ok(pk) = pk {
+                            let tests = names
+                                .iter()
+                                .map(|n| shell_word(n))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            suite.command = both_commands(
+                                &t.replace("{tests}", &tests),
+                                &crate::scope::expand(&dc, &pk, false),
+                            );
                             if let Some(db) = &suite.dev_build {
-                                suite.build = Some(crate::scope::expand(db, &n, true));
+                                suite.build = Some(crate::scope::expand(db, &pk, true));
                             }
-                            narrowed.push(format!("{name}: {}", n.describe()));
-                            // How a directory target's modules were picked (#656).
-                            if crate::scope::wants_tests(&dc) {
-                                if let Some((_, notes)) = kept.as_deref().and_then(|p| {
-                                    crate::scope::narrow_noted(&self.wt, p, true, false, &named)
-                                        .ok()
-                                }) {
-                                    narrowed
-                                        .extend(notes.into_iter().map(|n| format!("{name}: {n}")));
-                                }
+                            auto_narrowed = true;
+                        } else if from_green.is_some()
+                            && kept.as_deref().is_some_and(|k| k.is_empty())
+                        {
+                            // Nothing changed since the green that this suite reads: only what
+                            // failed since runs again.
+                            let tests = names
+                                .iter()
+                                .map(|n| shell_word(n))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            suite.command = t.replace("{tests}", &tests);
+                            small = true;
+                            narrowed.push(format!(
+                                "{name}: only the {} test(s) that failed since its green",
+                                names.len()
+                            ));
+                        }
+                    }
+                } else if !scope.is_empty() {
+                    let mut narrow = |scope: &CheckScope,
+                                      tests_mode: bool|
+                     -> Result<crate::scope::Narrow, String> {
+                        use crate::scope::Narrow;
+                        let changed = if scope.changed || scope.packages.is_empty() {
+                            touched
+                                .entry((tests_mode, name.clone()))
+                                .or_insert_with(|| {
+                                    kept.as_deref().map_or(Err("no paths".to_string()), |p| {
+                                        crate::scope::narrow_for(
+                                            &self.wt, p, tests_mode, false, &named,
+                                        )
+                                    })
+                                })
+                                .clone()
+                        } else {
+                            Err("no change to narrow by".to_string())
+                        };
+                        if scope.packages.is_empty() {
+                            return changed;
+                        }
+                        // Packages the agent names run whole, beside what the change affects.
+                        if !tests_mode {
+                            return Ok(Narrow::Packages(scope.packages.clone()));
+                        }
+                        let mut groups = match changed {
+                            Ok(Narrow::Targets(t)) => t,
+                            _ => vec![],
+                        };
+                        for p in &scope.packages {
+                            let own = format!("-p {p}");
+                            if !groups.contains(&own) {
+                                groups.push(own);
                             }
                         }
-                        Err(why) => lines.push(format!("{name}: runs whole because {why}")),
+                        Ok(Narrow::Targets(groups))
+                    };
+                    // A change no test of this suite reads (docs, markdown, exit scripts) runs none
+                    // of it here; the test step still runs it whole.
+                    if scope.changed
+                        && scope.tests.is_empty()
+                        && scope.packages.is_empty()
+                        && suite
+                            .dev_command
+                            .as_deref()
+                            .is_some_and(crate::scope::wants_tests)
+                        && kept
+                            .as_deref()
+                            .is_some_and(|k| k.is_empty() || crate::affected::reads_none(k))
+                    {
+                        lines.push(format!(
+                            "{name}: not run, none of its tests reads what you changed (docs, \
+                         markdown, exit scripts); the test step runs it whole"
+                        ));
+                        continue;
                     }
-                } else {
-                    lines.push(format!(
-                        "{name}: cannot be narrowed that way, so it runs whole"
-                    ));
-                }
-            }
-            // A fast track runs the build, and then only the tests the change adds, by name.
-            let mut build_only = false;
-            if let Some(a) = &added {
-                let names = a.names();
-                let named_run = suite
-                    .rerun
-                    .as_deref()
-                    .filter(|t| !names.is_empty() && t.contains("{tests}"))
-                    .map(|t| {
-                        // Names from a diff are bare fn names, not full test paths.
-                        t.replace("--exact ", "").replace(
+                    if let (false, Some(t)) = (scope.tests.is_empty(), &suite.rerun) {
+                        small = true;
+                        suite.command = t.replace(
                             "{tests}",
-                            &names
+                            &scope
+                                .tests
                                 .iter()
                                 .map(|n| shell_word(n))
                                 .collect::<Vec<_>>()
                                 .join(" "),
-                        )
-                    });
-                if let Some(cmd) = named_run {
-                    suite.command = cmd;
-                    small = true;
-                    ran_tests.extend(names.iter().map(|n| format!("test {n}")));
-                } else if !a.exits.is_empty() && suite.command.contains("run-changed-exit-scripts")
-                {
-                    // Only the scripts the change adds or edits: left alone, the runner's selector
-                    // also picks every script that names a changed path (about 160 for #1234's
-                    // one-script change on 2026-11-27, 70 minutes on four runners).
-                    suite.command = light_exit_command(&suite.command, &a.exits);
-                    split_kept = keep_exit_split(&mut suite, &a.exits);
-                    ran_tests.extend(a.exits.iter().map(|e| format!("exit script {e}")));
-                } else if suite.build.is_some() {
-                    build_only = true;
-                } else {
-                    lines.push(format!(
-                        "{name}: not run, the fast track runs only a build and the tests \
-                         your change adds"
-                    ));
-                    continue;
-                }
-            }
-            // A command that is not the suite's own is not what its `shard_command` runs: one
-            // runner, unless the narrowing above split it for itself (#873).
-            if suite.command != before && !split_kept {
-                if suite.shards > 1 {
-                    narrowed.push(format!(
-                        "{name}: runs whole because its command is narrowed to named tests, \
-                         not the suite's own selection"
-                    ));
-                }
-                suite.shards = 0;
-            }
-            let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
-            // The cargo-only exit scripts' cargo tests run with this suite's (#1281).
-            if feeds_scripts && !small {
-                suite.command = crate::suites::with_cargo_only(&suite.command);
-            }
-            let mut uses = if suite.build.is_some() {
-                tests_uses(&self.slots.test_uses)
-            } else {
-                self.slots.test_uses.clone()
-            };
-            for (k, v) in &suite.uses {
-                if !k.starts_with("device:") && !k.starts_with("llm:") {
-                    let have = uses.entry(k.clone()).or_insert(0);
-                    *have = (*have).max(*v);
-                }
-            }
-            // A run filtered to named tests is short: it takes the small lane when the definition
-            // declares one, so it does not queue behind a full run.
-            if small && suite.command != before {
-                uses = small_lane(&def, uses);
-            }
-            // On GitHub or a node the build is the first part of the suite's own run: a second
-            // runner shares no target directory and would compile everything again (#1276).
-            let mut folded: Option<String> = None;
-            if let Some(b) = &suite.build {
-                let known = built.iter().find(|(c, _)| c == b).map(|(_, ok)| *ok);
-                let ok = match known {
-                    Some(ok) => {
-                        if !ok {
-                            lines.push(format!("{name}: FAILED, the build it shares failed"));
+                        );
+                        narrowed.push(format!(
+                            "{name}: only tests matching {}",
+                            scope.tests.join(", ")
+                        ));
+                    } else if let (true, Some(dc)) = (
+                        scope.changed || !scope.packages.is_empty(),
+                        suite.dev_command.clone(),
+                    ) {
+                        match narrow(scope, crate::scope::wants_tests(&dc)) {
+                            Ok(n) => {
+                                suite.command = crate::scope::expand(&dc, &n, false);
+                                // A pick with name filters splits too when its recorded time is
+                                // long (#1278).
+                                let est = match &n {
+                                    crate::scope::Narrow::Targets(g) => self
+                                        .slots
+                                        .d
+                                        .store
+                                        .target_medians(&self.project, &suite.name)
+                                        .ok()
+                                        .and_then(|m| crate::targettimes::upper_estimate_ms(g, &m)),
+                                    _ => None,
+                                };
+                                suite.dev_shard_command =
+                                    crate::suites::dev_shard_for_long(&suite, &n, est);
+                                // Split across the suite's runners on GitHub (#880, #873).
+                                if suite.dev_shard_command.is_some() && suite.shards > 1 {
+                                    suite.narrowed = true;
+                                    split_kept = true;
+                                    narrowed.push(format!(
+                                        "{name}: split across {} runners",
+                                        suite.shards
+                                    ));
+                                }
+                                if let Some(db) = &suite.dev_build {
+                                    suite.build = Some(crate::scope::expand(db, &n, true));
+                                }
+                                narrowed.push(format!("{name}: {}", n.describe()));
+                                // How a directory target's modules were picked (#656).
+                                if crate::scope::wants_tests(&dc) {
+                                    if let Some((_, notes)) = kept.as_deref().and_then(|p| {
+                                        crate::scope::narrow_noted(&self.wt, p, true, false, &named)
+                                            .ok()
+                                    }) {
+                                        narrowed.extend(
+                                            notes.into_iter().map(|n| format!("{name}: {n}")),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(why) => lines.push(format!("{name}: runs whole because {why}")),
                         }
-                        ok
+                    } else {
+                        lines.push(format!(
+                            "{name}: cannot be narrowed that way, so it runs whole"
+                        ));
                     }
-                    None if !build_only && {
-                        let probe = placed(
-                            spec(
-                                format!("{}-{name}", self.id_prefix),
-                                &suite.command,
-                                &uses,
-                                limit,
-                            ),
-                            &suite,
-                        );
-                        let b0 = spec(
-                            format!("{}-{name}-build", self.id_prefix),
-                            b,
-                            &build_uses(),
-                            limit,
-                        );
-                        !crate::hostedcheck::pending(&self.slots.d, &placed(b0, &suite))
-                            && crate::hostedcheck::goes_remote(&self.slots.d, &probe)
-                    } =>
+                }
+                // A fast track runs the build, and then only the tests the change adds, by name.
+                let mut build_only = false;
+                if let Some(a) = &added {
+                    let names = a.names();
+                    let named_run = suite
+                        .rerun
+                        .as_deref()
+                        .filter(|t| !names.is_empty() && t.contains("{tests}"))
+                        .map(|t| {
+                            // Names from a diff are bare fn names, not full test paths.
+                            t.replace("--exact ", "").replace(
+                                "{tests}",
+                                &names
+                                    .iter()
+                                    .map(|n| shell_word(n))
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            )
+                        });
+                    if let Some(cmd) = named_run {
+                        suite.command = cmd;
+                        small = true;
+                        ran_tests.extend(names.iter().map(|n| format!("test {n}")));
+                    } else if !a.exits.is_empty()
+                        && suite.command.contains("run-changed-exit-scripts")
                     {
-                        folded = Some(b.clone());
-                        true
+                        // Only the scripts the change adds or edits: left alone, the runner's selector
+                        // also picks every script that names a changed path (about 160 for #1234's
+                        // one-script change on 2026-11-27, 70 minutes on four runners).
+                        suite.command = light_exit_command(&suite.command, &a.exits);
+                        split_kept = keep_exit_split(&mut suite, &a.exits);
+                        ran_tests.extend(a.exits.iter().map(|e| format!("exit script {e}")));
+                    } else if suite.build.is_some() {
+                        build_only = true;
+                    } else {
+                        lines.push(format!(
+                            "{name}: not run, the fast track runs only a build and the tests \
+                         your change adds"
+                        ));
+                        continue;
                     }
-                    None => {
-                        let bspec = placed(
-                            spec(
+                }
+                // A command that is not the suite's own is not what its `shard_command` runs: one
+                // runner, unless the narrowing above split it for itself (#873).
+                if suite.command != before && !split_kept {
+                    if suite.shards > 1 {
+                        narrowed.push(format!(
+                            "{name}: runs whole because its command is narrowed to named tests, \
+                         not the suite's own selection"
+                        ));
+                    }
+                    suite.shards = 0;
+                }
+                let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
+                // The cargo-only exit scripts' cargo tests run with this suite's (#1281).
+                if feeds_scripts && !small {
+                    suite.command = crate::suites::with_cargo_only(&suite.command);
+                }
+                let mut uses = if suite.build.is_some() {
+                    tests_uses(&self.slots.test_uses)
+                } else {
+                    self.slots.test_uses.clone()
+                };
+                for (k, v) in &suite.uses {
+                    if !k.starts_with("device:") && !k.starts_with("llm:") {
+                        let have = uses.entry(k.clone()).or_insert(0);
+                        *have = (*have).max(*v);
+                    }
+                }
+                // A run filtered to named tests is short: it takes the small lane when the definition
+                // declares one, so it does not queue behind a full run.
+                if small && suite.command != before {
+                    uses = small_lane(&def, uses);
+                }
+                // On GitHub or a node the build is the first part of the suite's own run: a second
+                // runner shares no target directory and would compile everything again (#1276).
+                let mut folded: Option<String> = None;
+                if let Some(b) = &suite.build {
+                    let known = built.iter().find(|(c, _)| c == b).map(|(_, ok)| *ok);
+                    let ok = match known {
+                        Some(ok) => {
+                            if !ok {
+                                lines.push(format!("{name}: FAILED, the build it shares failed"));
+                            }
+                            ok
+                        }
+                        None if !build_only && {
+                            let probe = placed(
+                                spec(
+                                    format!("{}-{name}", self.id_prefix),
+                                    &suite.command,
+                                    &uses,
+                                    limit,
+                                ),
+                                &suite,
+                            );
+                            let b0 = spec(
                                 format!("{}-{name}-build", self.id_prefix),
                                 b,
                                 &build_uses(),
                                 limit,
-                            ),
-                            &suite,
-                        );
-                        let want = want_of(&self.slots.d, &bspec);
-                        self.phase(mason_core::checks::CheckPhase::Waiting);
-                        let merges = self.merges();
-                        let swapped = self.queued(|| {
-                            self.slots.swap_for(
-                                want,
-                                &bspec.id_prefix,
-                                &build_uses(),
-                                self.estimate(&name, "build"),
-                            )
-                        });
-                        let Ok(lease) = swapped else {
-                            return over();
-                        };
-                        let bspec = if self.merges() == merges {
-                            bspec
-                        } else {
-                            placed(
+                            );
+                            !crate::hostedcheck::pending(&self.slots.d, &placed(b0, &suite))
+                                && crate::hostedcheck::goes_remote(&self.slots.d, &probe)
+                        } =>
+                        {
+                            folded = Some(b.clone());
+                            true
+                        }
+                        None => {
+                            let bspec = placed(
                                 spec(
                                     format!("{}-{name}-build", self.id_prefix),
                                     b,
@@ -2984,107 +3082,115 @@ impl TestChecks {
                                     limit,
                                 ),
                                 &suite,
-                            )
-                        };
-                        self.phase(mason_core::checks::CheckPhase::Building);
-                        self.phase(mason_core::checks::CheckPhase::Building);
-                        let grant = grant_of(lease);
-                        let began = Instant::now();
-                        // A run that waits again at its place (#822) waits inside this call.
-                        let res = self.remote_credited(&bspec, || {
-                            crate::hostedcheck::run(&self.slots.d, &bspec, &grant)
-                        });
-                        drop(grant);
-                        self.calls
-                            .add_used(&name, began.elapsed().as_millis() as u64);
-                        if let Some(r) = self.ended_early(gen) {
-                            return r;
-                        }
-                        if matches!(&res, Ok(o) if o.stopped.is_some()) {
-                            if let Some(r) = self.skipped_run(&name) {
-                                return r;
-                            }
-                        }
-                        // develop was folded in under the build: made again on the new tree.
-                        if stopped_by_fold(&res) {
-                            return self.run_suites(dev, scope, light);
-                        }
-                        let ok = matches!(&res, Ok(o) if o.passed);
-                        if !ok {
-                            lines.push(match &res {
-                                Ok(o) => format!(
-                                    "{name}: FAILED, its build {}. Last output:\n{}",
-                                    if o.timed_out { "timed out" } else { "failed" },
-                                    o.output
-                                ),
-                                Err(e) => format!("{name}: FAILED, its build gave no result: {e}"),
+                            );
+                            let want = want_of(&self.slots.d, &bspec);
+                            self.phase(mason_core::checks::CheckPhase::Waiting);
+                            let merges = self.merges();
+                            let swapped = self.queued(|| {
+                                self.slots.swap_for(
+                                    want,
+                                    &bspec.id_prefix,
+                                    &build_uses(),
+                                    self.estimate(&name, "build"),
+                                )
                             });
+                            let Ok(lease) = swapped else {
+                                return PartOut {
+                                    early: Some(over()),
+                                    cargo_ran,
+                                    cargo_passed,
+                                    ..PartOut::default()
+                                };
+                            };
+                            let bspec = if self.merges() == merges {
+                                bspec
+                            } else {
+                                placed(
+                                    spec(
+                                        format!("{}-{name}-build", self.id_prefix),
+                                        b,
+                                        &build_uses(),
+                                        limit,
+                                    ),
+                                    &suite,
+                                )
+                            };
+                            self.phase(mason_core::checks::CheckPhase::Building);
+                            self.phase(mason_core::checks::CheckPhase::Building);
+                            let grant = grant_of(lease);
+                            let began = Instant::now();
+                            // A run that waits again at its place (#822) waits inside this call.
+                            let res = self.remote_credited(&bspec, || {
+                                crate::hostedcheck::run(&self.slots.d, &bspec, &grant)
+                            });
+                            drop(grant);
+                            self.calls
+                                .add_used(&name, began.elapsed().as_millis() as u64);
+                            if let Some(r) = self.ended_early(gen) {
+                                return PartOut {
+                                    early: Some(r),
+                                    cargo_ran,
+                                    cargo_passed,
+                                    ..PartOut::default()
+                                };
+                            }
+                            if matches!(&res, Ok(o) if o.stopped.is_some()) {
+                                if let Some(r) = self.skipped_run(&name) {
+                                    return PartOut {
+                                        early: Some(r),
+                                        cargo_ran,
+                                        cargo_passed,
+                                        ..PartOut::default()
+                                    };
+                                }
+                            }
+                            // develop was folded in under the build: made again on the new tree.
+                            if stopped_by_fold(&res) {
+                                return PartOut {
+                                    restart: true,
+                                    cargo_ran,
+                                    cargo_passed,
+                                    ..PartOut::default()
+                                };
+                            }
+                            let ok = matches!(&res, Ok(o) if o.passed);
+                            if !ok {
+                                lines.push(match &res {
+                                    Ok(o) => format!(
+                                        "{name}: FAILED, its build {}. Last output:\n{}",
+                                        if o.timed_out { "timed out" } else { "failed" },
+                                        o.output
+                                    ),
+                                    Err(e) => {
+                                        format!("{name}: FAILED, its build gave no result: {e}")
+                                    }
+                                });
+                            }
+                            built.push((b.clone(), ok));
+                            ok
                         }
-                        built.push((b.clone(), ok));
-                        ok
+                    };
+                    if !ok {
+                        failed = true;
+                        // Its red is reported here.
+                        cargo_ran |= covers_scripts;
+                        continue;
                     }
-                };
-                if !ok {
-                    failed = true;
-                    // Its red is reported here.
-                    cargo_ran |= covers_scripts;
+                    if light && folded.is_none() {
+                        ran_builds.push(format!("build of {name}"));
+                    }
+                }
+                if build_only {
+                    lines.push(format!(
+                        "{name}: built; your change adds no test of this suite to run"
+                    ));
                     continue;
                 }
-                if light && folded.is_none() {
-                    ran_builds.push(format!("build of {name}"));
-                }
-            }
-            if build_only {
-                lines.push(format!(
-                    "{name}: built; your change adds no test of this suite to run"
-                ));
-                continue;
-            }
-            let with_build = |mut s: crate::hostedcheck::CheckSpec| {
-                s.build = folded.clone();
-                s
-            };
-            let rspec = with_build(placed(
-                spec(
-                    format!("{}-{name}", self.id_prefix),
-                    &suite.command,
-                    &uses,
-                    limit,
-                ),
-                &suite,
-            ));
-            // Older runs of this suite that are not this run are cancelled before this one
-            // queues, so their units are free for it (#1284).
-            {
-                // The second attempt's runs are listed apart (`alt-<suite>`, from their ids),
-                // so neither attempt cancels the other's.
-                let live = if self.slots.beside {
-                    format!("alt-{name}")
-                } else {
-                    name.clone()
+                let with_build = |mut s: crate::hostedcheck::CheckSpec| {
+                    s.build = folded.clone();
+                    s
                 };
-                let ids =
-                    crate::hostedcheck::cancel_superseded(&self.slots.d, self.task, &live, &rspec);
-                self.calls
-                    .cancelled
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(ids);
-            }
-            let want = want_of(&self.slots.d, &rspec);
-            self.phase(mason_core::checks::CheckPhase::Waiting);
-            let merges = self.merges();
-            let swapped = self.queued(|| {
-                self.slots
-                    .swap_for(want, &rspec.id_prefix, &uses, self.estimate(&name, "run"))
-            });
-            let Ok(lease) = swapped else {
-                return over();
-            };
-            let rspec = if self.merges() == merges {
-                rspec
-            } else {
-                with_build(placed(
+                let rspec = with_build(placed(
                     spec(
                         format!("{}-{name}", self.id_prefix),
                         &suite.command,
@@ -3092,181 +3198,410 @@ impl TestChecks {
                         limit,
                     ),
                     &suite,
-                ))
-            };
-            self.phase(mason_core::checks::CheckPhase::Running);
-            let usual = self.estimate(&name, "run").unwrap_or(0);
-            self.edit_check(|c, _| c.usual_ms = usual);
-            let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
-            let grant = grant_of(lease);
-            let began = Instant::now();
-            let res = self.remote_credited(&rspec, || {
-                crate::hostedcheck::run_with(&self.slots.d, &rspec, pr.as_ref(), &grant)
-            });
-            drop(grant);
-            self.calls
-                .add_used(&name, began.elapsed().as_millis() as u64);
-            // Ended early by the agent: unfinished, so no green, no red sighting, no proof.
-            if let Some(r) = self.ended_early(gen) {
-                return r;
-            }
-            // The owner skipped testing while it waited or ran: the same answer as a call made
-            // after the skip (#873).
-            if matches!(&res, Ok(o) if o.stopped.is_some()) {
-                if let Some(r) = self.skipped_run(&name) {
-                    return r;
+                ));
+                // Older runs of this suite that are not this run are cancelled before this one
+                // queues, so their units are free for it (#1284).
+                {
+                    // The second attempt's runs are listed apart (`alt-<suite>`, from their ids),
+                    // so neither attempt cancels the other's.
+                    let live = if self.slots.beside {
+                        format!("alt-{name}")
+                    } else {
+                        name.clone()
+                    };
+                    let ids = crate::hostedcheck::cancel_superseded(
+                        &self.slots.d,
+                        self.task,
+                        &live,
+                        &rspec,
+                    );
+                    self.calls
+                        .cancelled
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(ids);
                 }
-            }
-            // develop was folded in under a run that began before it: that answer is about the
-            // old tree, so it is dropped and the check is made again on the new one (#1023). The
-            // agent sees one result.
-            if stopped_by_fold(&res) {
-                return self.run_suites(dev, scope, light);
-            }
-            // A red build inside the run reads as the separate build did.
-            if let (Some(_), Ok(o)) = (&folded, &res) {
-                if !o.passed && o.phase.as_deref() == Some("build") {
+                let want = want_of(&self.slots.d, &rspec);
+                self.phase(mason_core::checks::CheckPhase::Waiting);
+                let merges = self.merges();
+                let swapped = self.queued(|| {
+                    self.slots
+                        .swap_for(want, &rspec.id_prefix, &uses, self.estimate(&name, "run"))
+                });
+                let Ok(lease) = swapped else {
+                    return PartOut {
+                        early: Some(over()),
+                        cargo_ran,
+                        cargo_passed,
+                        ..PartOut::default()
+                    };
+                };
+                let rspec = if self.merges() == merges {
+                    rspec
+                } else {
+                    with_build(placed(
+                        spec(
+                            format!("{}-{name}", self.id_prefix),
+                            &suite.command,
+                            &uses,
+                            limit,
+                        ),
+                        &suite,
+                    ))
+                };
+                self.phase(mason_core::checks::CheckPhase::Running);
+                let usual = self.estimate(&name, "run").unwrap_or(0);
+                self.edit_check(|c, _| c.usual_ms = usual);
+                let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
+                let grant = grant_of(lease);
+                let began = Instant::now();
+                let res = self.remote_credited(&rspec, || {
+                    crate::hostedcheck::run_with(&self.slots.d, &rspec, pr.as_ref(), &grant)
+                });
+                drop(grant);
+                self.calls
+                    .add_used(&name, began.elapsed().as_millis() as u64);
+                // Ended early by the agent: unfinished, so no green, no red sighting, no proof.
+                if let Some(r) = self.ended_early(gen) {
+                    return PartOut {
+                        early: Some(r),
+                        cargo_ran,
+                        cargo_passed,
+                        ..PartOut::default()
+                    };
+                }
+                // The owner skipped testing while it waited or ran: the same answer as a call made
+                // after the skip (#873).
+                if matches!(&res, Ok(o) if o.stopped.is_some()) {
+                    if let Some(r) = self.skipped_run(&name) {
+                        return PartOut {
+                            early: Some(r),
+                            cargo_ran,
+                            cargo_passed,
+                            ..PartOut::default()
+                        };
+                    }
+                }
+                // develop was folded in under a run that began before it: that answer is about the
+                // old tree, so it is dropped and the check is made again on the new one (#1023). The
+                // agent sees one result.
+                if stopped_by_fold(&res) {
+                    return PartOut {
+                        restart: true,
+                        cargo_ran,
+                        cargo_passed,
+                        ..PartOut::default()
+                    };
+                }
+                // A red build inside the run reads as the separate build did.
+                if let (Some(_), Ok(o)) = (&folded, &res) {
+                    if !o.passed && o.phase.as_deref() == Some("build") {
+                        failed = true;
+                        cargo_ran |= covers_scripts;
+                        lines.push(format!(
+                            "{name}: FAILED, its build {}. Last output:\n{}",
+                            if o.timed_out { "timed out" } else { "failed" },
+                            o.output
+                        ));
+                        continue;
+                    }
+                }
+                // A scoped run in which the suite ran no test proves nothing (#1258).
+                let ran_nothing = matches!(&res, Ok(o) if o.passed)
+                    && narrowed.iter().any(|n| n.starts_with(&format!("{name}:")))
+                    && matches!(&res, Ok(o) if crate::rerun::ran_no_tests(
+                    &read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                        .unwrap_or_else(|| o.full.clone())));
+                if ran_nothing {
                     failed = true;
-                    cargo_ran |= covers_scripts;
                     lines.push(format!(
-                        "{name}: FAILED, its build {}. Last output:\n{}",
-                        if o.timed_out { "timed out" } else { "failed" },
-                        o.output
+                        "{name}: NOT GREEN: the scope matched no test, so the suite ran 0 tests. \
+                     Name a test or package that exists."
                     ));
                     continue;
                 }
-            }
-            // A scoped run in which the suite ran no test proves nothing (#1258).
-            let ran_nothing = matches!(&res, Ok(o) if o.passed)
-                && narrowed.iter().any(|n| n.starts_with(&format!("{name}:")))
-                && matches!(&res, Ok(o) if crate::rerun::ran_no_tests(
-                    &read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
-                        .unwrap_or_else(|| o.full.clone())));
-            if ran_nothing {
-                failed = true;
-                lines.push(format!(
-                    "{name}: NOT GREEN: the scope matched no test, so the suite ran 0 tests. \
-                     Name a test or package that exists."
-                ));
-                continue;
-            }
-            cargo_ran |= covers_scripts && res.is_ok();
-            if let (true, Ok(o)) = (covers_scripts, &res) {
-                let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
-                    .unwrap_or_else(|| o.full.clone());
-                cargo_passed = crate::suites::cargo_only_passed_in(&text);
-            }
-            let too_slow = res
-                .as_ref()
-                .ok()
-                .filter(|_| crate::suites::runs_changed_exit_scripts(&suite))
-                .and_then(|o| {
+                cargo_ran |= covers_scripts && res.is_ok();
+                if let (true, Ok(o)) = (covers_scripts, &res) {
                     let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
                         .unwrap_or_else(|| o.full.clone());
-                    crate::suites::too_slow_note(&name, &text)
-                });
-            if let (true, Ok(o)) = (crate::suites::runs_changed_exit_scripts(&suite), &res) {
-                let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
-                    .unwrap_or_else(|| o.full.clone());
-                let n = crate::suites::from_cargo_count(text.lines());
-                lines.extend(crate::suites::from_cargo_note(&name, n));
-            }
-            match &res {
-                Ok(o) if o.passed => {
-                    // A pass over what changed since the green (or over the branch's whole
-                    // selection) is a green of the whole tree; a re-run after a red with no
-                    // green behind it is not (#1283).
-                    if let (true, Some(now)) = (use_greens, &now_tree) {
-                        if from_green.is_some() || red.is_none() {
-                            greens.insert(
-                                name.clone(),
-                                crate::greenreuse::Green {
-                                    tree: now.clone(),
-                                    from: o.id.clone(),
-                                    failed: vec![],
-                                },
-                            );
-                        }
-                    }
-                    self.reds.passed(&name);
-                    let _ = self
-                        .slots
-                        .d
-                        .store
-                        .clear_red_sightings(self.task, &name, None);
+                    cargo_passed = crate::suites::cargo_only_passed_in(&text);
                 }
-                Ok(o) => {
-                    self.remember_red(&name, &o.id);
-                    // The names that failed stay with the green until a run passes them. A
-                    // failure with no name to keep drops the green: the next run starts from the
-                    // base again.
-                    if use_greens && greens.contains_key(&name) {
+                let too_slow = res
+                    .as_ref()
+                    .ok()
+                    .filter(|_| crate::suites::runs_changed_exit_scripts(&suite))
+                    .and_then(|o| {
                         let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
                             .unwrap_or_else(|| o.full.clone());
-                        let names = if exit_suite {
-                            crate::greenreuse::failed_exit_names(&text)
-                        } else {
-                            crate::rerun::failing_names(&text)
-                        };
-                        if names.is_empty() {
-                            greens.remove(&name);
-                        } else if let Some(g) = greens.get_mut(&name) {
-                            g.failed.extend(names);
-                            g.failed.sort();
-                            g.failed.dedup();
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
-            match res {
-                Ok(o) if o.passed => lines.push(format!(
-                    "{name}: passed ({}){}",
-                    crate::hostedcheck::where_ran(&self.slots.d, &rspec),
-                    waited_again_note(&o.output)
-                )),
-                Ok(o) => {
-                    failed = true;
-                    {
-                        let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
-                            .unwrap_or_else(|| o.full.clone());
-                        failing.extend(crate::rerun::failing_names(&text));
-                    }
-                    if let Some(a) = &added {
-                        let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
-                            .unwrap_or_else(|| o.full.clone());
-                        let bad = crate::newtests::failing_among(a, &text);
-                        if !bad.is_empty() {
-                            lines.push(format!(
-                                "{name}: the test(s) your change adds failed: {}",
-                                bad.join(", ")
-                            ));
-                        }
-                    }
-                    let whole_text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                        crate::suites::too_slow_note(&name, &text)
+                    });
+                if let (true, Ok(o)) = (crate::suites::runs_changed_exit_scripts(&suite), &res) {
+                    let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
                         .unwrap_or_else(|| o.full.clone());
-                    lines.push(format!(
-                        "{name}: FAILED{}.\n{}Last output:\n{}",
-                        if o.timed_out { " (timed out)" } else { "" },
-                        crate::rerun::failure_digest(&whole_text),
-                        o.output
-                    ));
-                    if let Some(h) = known_header(&self.slots.d, &self.log_dir, &o.id, &name) {
-                        lines.push(format!("{name}: {h}"));
+                    let n = crate::suites::from_cargo_count(text.lines());
+                    lines.extend(crate::suites::from_cargo_note(&name, n));
+                }
+                // A run beside the cargo suite is settled against that run's answer. Scripts it
+                // deferred that the cargo run did not pass, or a cargo run that did not cover them,
+                // leave it unanswered: it is run again after the cargo suite, and it is neither a
+                // pass nor a green until then (#1609).
+                if let (true, Some(g), Ok(o)) = (defers, gate, &res) {
+                    if o.passed {
+                        let (ran, passes) = g.wait();
+                        let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                            .unwrap_or_else(|| o.full.clone());
+                        let left = crate::suites::unanswered_in_log(&text, &passes);
+                        if !ran || !left.is_empty() {
+                            again = Some(name.clone());
+                            // The run after takes a number of its own, not this run's result.
+                            crate::hostedcheck::release(&rspec, &o.id);
+                            lines.push(format!(
+                            "{name}: ran beside {}; {} of its scripts were not answered by that run, so {name} \
+                             runs again after {}. Nothing is carried or recorded from this run.",
+                            crate::suites::CARGO_SUITE,
+                            if ran { left.len().to_string() } else { "some".into() },
+                            crate::suites::CARGO_SUITE
+                        ));
+                            lines.extend(too_slow);
+                            continue;
+                        }
                     }
                 }
-                Err(e) => {
-                    failed = true;
-                    if crate::hostedcheck::is_outage(&e) {
-                        // Two runs on GitHub gave no result: this says nothing about the code
-                        // (#873), so it is not "FAILED".
-                        lines.push(format!("{name}: {e}. Run the check again."));
-                    } else {
-                        lines.push(format!("{name}: FAILED, no result: {e}"));
+                match &res {
+                    Ok(o) if o.passed => {
+                        // A pass over what changed since the green (or over the branch's whole
+                        // selection) is a green of the whole tree; a re-run after a red with no
+                        // green behind it is not (#1283).
+                        if let (true, Some(now)) = (use_greens && record, &now_tree) {
+                            if from_green.is_some() || red.is_none() {
+                                greens.insert(
+                                    name.clone(),
+                                    crate::greenreuse::Green {
+                                        tree: now.clone(),
+                                        from: o.id.clone(),
+                                        failed: vec![],
+                                    },
+                                );
+                            }
+                        }
+                        self.reds.passed(&name);
+                        let _ = self
+                            .slots
+                            .d
+                            .store
+                            .clear_red_sightings(self.task, &name, None);
+                    }
+                    Ok(o) => {
+                        self.remember_red(&name, &o.id);
+                        // The names that failed stay with the green until a run passes them. A
+                        // failure with no name to keep drops the green: the next run starts from the
+                        // base again.
+                        if use_greens && greens.contains_key(&name) {
+                            let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                                .unwrap_or_else(|| o.full.clone());
+                            let names = if exit_suite {
+                                crate::greenreuse::failed_exit_names(&text)
+                            } else {
+                                crate::rerun::failing_names(&text)
+                            };
+                            if names.is_empty() {
+                                greens.remove(&name);
+                            } else if let Some(g) = greens.get_mut(&name) {
+                                g.failed.extend(names);
+                                g.failed.sort();
+                                g.failed.dedup();
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                match res {
+                    Ok(o) if o.passed => lines.push(format!(
+                        "{name}: passed ({}){}",
+                        crate::hostedcheck::where_ran(&self.slots.d, &rspec),
+                        waited_again_note(&o.output)
+                    )),
+                    Ok(o) => {
+                        failed = true;
+                        {
+                            let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                                .unwrap_or_else(|| o.full.clone());
+                            failing.extend(crate::rerun::failing_names(&text));
+                        }
+                        if let Some(a) = &added {
+                            let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                                .unwrap_or_else(|| o.full.clone());
+                            let bad = crate::newtests::failing_among(a, &text);
+                            if !bad.is_empty() {
+                                lines.push(format!(
+                                    "{name}: the test(s) your change adds failed: {}",
+                                    bad.join(", ")
+                                ));
+                            }
+                        }
+                        let whole_text =
+                            read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                                .unwrap_or_else(|| o.full.clone());
+                        lines.push(format!(
+                            "{name}: FAILED{}.\n{}Last output:\n{}",
+                            if o.timed_out { " (timed out)" } else { "" },
+                            crate::rerun::failure_digest(&whole_text),
+                            o.output
+                        ));
+                        if let Some(h) = known_header(&self.slots.d, &self.log_dir, &o.id, &name) {
+                            lines.push(format!("{name}: {h}"));
+                        }
+                    }
+                    Err(e) => {
+                        failed = true;
+                        if crate::hostedcheck::is_outage(&e) {
+                            // Two runs on GitHub gave no result: this says nothing about the code
+                            // (#873), so it is not "FAILED".
+                            lines.push(format!("{name}: {e}. Run the check again."));
+                        } else {
+                            lines.push(format!("{name}: FAILED, no result: {e}"));
+                        }
+                    }
+                }
+                lines.extend(too_slow);
+            }
+            PartOut {
+                early: None,
+                restart: false,
+                lines,
+                failed,
+                failing,
+                narrowed,
+                auto_narrowed,
+                any,
+                greens,
+                ran_builds,
+                ran_tests,
+                cargo_ran,
+                cargo_passed,
+                again,
+            }
+        };
+        // `exit-scripts` goes beside the cargo suite in an unscoped or full check, as in the test
+        // step (#1582); named tests, packages and the fast track do not split. A cargo suite that
+        // this check carries from its green does not run, so there is nothing to go beside.
+        let cargo_carried = || -> bool {
+            let name = crate::suites::CARGO_SUITE;
+            let (true, Some(g), Some(now), Some(branch)) =
+                (apply_delta, greens.get(name), &now_tree, &paths)
+            else {
+                return false;
+            };
+            let Some(d) = crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch) else {
+                return false;
+            };
+            let selected =
+                crate::suites::plan_for(&def, &dev.step, Some(d), mason_testing::When::Development)
+                    .iter()
+                    .any(|s| s.suite.name == name && s.selected);
+            crate::greenreuse::plan(selected, &g.failed, false) == crate::greenreuse::Plan::Carry
+        };
+        let split = !light
+            && (orig_scope.is_empty() || orig_scope.full)
+            && exit_runs
+            && sels
+                .iter()
+                .any(|s| s.selected && s.suite.name == crate::suites::CARGO_SUITE)
+            && !cargo_carried();
+        let mut outs: Vec<PartOut> = vec![];
+        if split {
+            let gate = CargoGate::default();
+            let call = MY_CALL.with(|c| c.borrow().clone());
+            // No merge of the base while one part waits and the other runs.
+            self.splitting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (c, e) = std::thread::scope(|sc| {
+                let h = sc.spawn(|| {
+                    // Superseded is read per thread: this one answers the same call.
+                    MY_CALL.with(|m| *m.borrow_mut() = call.clone());
+                    let guard = GateGuard(&gate);
+                    let o = part(Which::Cargo, false, true, (false, vec![]), None);
+                    gate.publish(o.cargo_ran, o.cargo_passed.clone());
+                    drop(guard);
+                    o
+                });
+                let e = part(Which::Exit, true, true, (false, vec![]), Some(&gate));
+                (h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), e)
+            });
+            self.splitting
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let (mut c, mut e) = (c, e);
+            if let Some(r) = c.early.take().or_else(|| e.early.take()) {
+                return r;
+            }
+            if c.restart || e.restart {
+                return self.run_suites(dev, scope, light);
+            }
+            let again = e.again.is_some().then(|| {
+                part(
+                    Which::Again,
+                    false,
+                    false,
+                    (c.cargo_ran, c.cargo_passed.clone()),
+                    None,
+                )
+            });
+            outs.push(c);
+            outs.push(e);
+            if let Some(mut a) = again {
+                if let Some(r) = a.early.take() {
+                    return r;
+                }
+                if a.restart {
+                    return self.run_suites(dev, scope, light);
+                }
+                outs.push(a);
+            }
+        } else {
+            let mut o = part(Which::All, false, true, (false, vec![]), None);
+            if let Some(r) = o.early.take() {
+                return r;
+            }
+            if o.restart {
+                return self.run_suites(dev, scope, light);
+            }
+            outs.push(o);
+        }
+        let mut lines: Vec<String> = vec![];
+        let mut failed = false;
+        let mut failing: Vec<String> = vec![];
+        let mut narrowed: Vec<String> = vec![];
+        let mut auto_narrowed = false;
+        let mut any = false;
+        let mut ran_builds: Vec<String> = vec![];
+        let mut ran_tests: Vec<String> = vec![];
+        for o in outs {
+            lines.extend(o.lines);
+            failed |= o.failed;
+            failing.extend(o.failing);
+            narrowed.extend(o.narrowed);
+            auto_narrowed |= o.auto_narrowed;
+            any |= o.any;
+            ran_builds.extend(o.ran_builds);
+            ran_tests.extend(o.ran_tests);
+            // Each part changes only its own suites' greens: apply what differs from the start.
+            let keys: std::collections::BTreeSet<String> = greens_before
+                .keys()
+                .chain(o.greens.keys())
+                .cloned()
+                .collect();
+            for k in keys {
+                if o.greens.get(&k) != greens_before.get(&k) {
+                    match o.greens.get(&k) {
+                        Some(g) => {
+                            greens.insert(k, g.clone());
+                        }
+                        None => {
+                            greens.remove(&k);
+                        }
                     }
                 }
             }
-            lines.extend(too_slow);
         }
         self.slots.take_agent_slot_back();
         if use_greens && greens != greens_before {
@@ -5733,6 +6068,7 @@ fn test_checks(c: &Ctx, dir: &Path, extra: mason_adapter_api::DeadlineExtra) -> 
         last_red: std::sync::Mutex::new(load_last_red(dir, c.task.0, c.run.0)),
         check_failing: Default::default(),
         replay: Default::default(),
+        splitting: Default::default(),
         calls: Arc::new(Calls::at(dir, c.run.0)),
     }
 }
