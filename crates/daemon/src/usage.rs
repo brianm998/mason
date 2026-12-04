@@ -310,8 +310,11 @@ fn model_of(a: &crate::providers::Account) -> mason_adapter_api::UsageModel {
 
 pub fn billing_kind(a: &crate::providers::Account) -> BillingKind {
     match a.billing {
-        crate::providers::Billing::Subscription => BillingKind::Subscription,
-        crate::providers::Billing::Api => BillingKind::Api,
+        // A free account may be rate limited like a plan; credits are charged per token.
+        crate::providers::Billing::Free | crate::providers::Billing::Subscription => {
+            BillingKind::Subscription
+        }
+        crate::providers::Billing::Credits | crate::providers::Billing::Api => BillingKind::Api,
     }
 }
 
@@ -431,7 +434,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
     let mut top_bar = vec![];
     for a in &d.accounts {
         let llm = crate::sched::llm_resource(&a.name);
-        let api = matches!(a.billing, crate::providers::Billing::Api);
+        let api = a.billing.metered();
         let snap = latest.get(&a.name);
         let model = model_of(a);
         let mut windows: Vec<UsageWindow> = vec![];
@@ -592,6 +595,22 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             warn_at: a.warn_at,
             overage: a.overage.name().into(),
             monthly_budget_usd: a.monthly_budget_usd.unwrap_or(0.0),
+            model: a.model.clone().unwrap_or_default(),
+            endpoint: a.endpoint.clone().unwrap_or_default(),
+            env_file: a
+                .env_file
+                .as_ref()
+                .map(|f| f.display().to_string())
+                .unwrap_or_default(),
+            has_priority: a.priority.is_some(),
+            priority: a.priority.unwrap_or(0),
+            tier: a.tier.name().into(),
+            speed_tps: a.speed_tps.unwrap_or(0.0),
+            context_tokens: a.context.unwrap_or(0),
+            location: a.location.name().into(),
+            monthly_credit_usd: a.monthly_credit_usd.unwrap_or(0.0),
+            cycle_day: u32::from(a.cycle_day.unwrap_or(0)),
+            defaulted: a.defaulted.iter().map(|s| s.to_string()).collect(),
             windows,
             overage_text: snap.map_or(String::new(), |s| {
                 let mut t = overage_text(&s.1.overage, now);
@@ -636,7 +655,7 @@ pub fn step_tokens(d: &Daemon, task: u64, now: u64) -> Vec<TokenLine> {
     let api = |account: &str| {
         d.accounts
             .iter()
-            .any(|a| a.name == account && matches!(a.billing, crate::providers::Billing::Api))
+            .any(|a| a.name == account && a.billing.metered())
     };
     let mut by: BTreeMap<String, Agg> = BTreeMap::new();
     let mut order: Vec<String> = vec![];
