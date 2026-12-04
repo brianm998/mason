@@ -114,6 +114,7 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
         skills: None,
         edit_checks: vec![],
         env_file: None,
+        api_key_only: false,
     });
     let dialect = if desc.name == "codex" {
         Dialect::Codex
