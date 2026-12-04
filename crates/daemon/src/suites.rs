@@ -7029,6 +7029,45 @@ fn suite_gone(def: &Definition, name: &str) -> bool {
     !def.testing.suites.is_empty() && def.testing.suite(name).is_none()
 }
 
+/// Why an open debt can never matter, or `None` (s1619). Nothing is proven by it: the debt is
+/// closed with a `how` that starts `moot:`, apart from the proofs `settle_debts` writes.
+/// - A `step:` skip of a step other than the Test step has no effect (`skip_has_no_effect`).
+/// - The task was canceled and its commit was never seen on the base (`landed` empty, and the
+///   branch is neither an ancestor of the base tip nor named by a merge on it). A revived task
+///   is not canceled, so it is not moot; a skip acts only while its debt is open, so once this
+///   closes the debt a revived task is tested in full. A debt ever proven landed stays.
+fn moot_reason(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+) -> Option<String> {
+    if skip_has_no_effect(d, row) {
+        let name = row.scope.strip_prefix("step:").unwrap_or(&row.scope);
+        return Some(format!(
+            "moot: `{name}` is not the test step, so skipping it had no effect"
+        ));
+    }
+    if !row.landed.is_empty() {
+        return None;
+    }
+    let canceled = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| t.state))
+        == Some(State::Canceled);
+    if !canceled {
+        return None;
+    }
+    let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).ok()?;
+    if debt_landed(d, p, row, tip.trim()).is_some() {
+        return None;
+    }
+    Some(format!(
+        "moot: task #{} was canceled and its branch never merged into {}",
+        row.task, p.base
+    ))
+}
+
 /// Close every open debt whose suites (all of its step's, for a step) have been recorded
 /// green at a base that contains the commit its task landed. A green with known-red tests
 /// skipped counts too, unless the debt's own task touched a skipped test; the skipped tests
@@ -7045,6 +7084,12 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
         let Some(p) = d.project(pid).cloned() else {
             continue;
         };
+        if let Some(how) = moot_reason(d, &p, &row) {
+            if d.store.moot_debt(row.id, now_ms(), &how).unwrap_or(false) {
+                closed += 1;
+            }
+            continue;
+        }
         let def = d.current_def(pid);
         if let Some(name) = row.scope.strip_prefix("suite:") {
             if suite_gone(&def, name) {
@@ -7312,7 +7357,11 @@ fn next_pick(d: &Arc<Daemon>, ran: &[(String, String, String)]) -> Option<Result
         };
         if row.scope.starts_with("ci:") {
             let key = (row.project.clone(), tip.clone(), row.scope.clone());
-            if row.tried_at == 0 && !ran.contains(&key) {
+            // A CI debt that was tried and failed is tried again after the backoff, as a
+            // suite debt is (s1619).
+            let backoff = d.cfg.debt_red_backoff.as_millis() as u64;
+            let due = row.tried_at == 0 || now.saturating_sub(row.tried_at) >= backoff;
+            if due && !ran.contains(&key) {
                 return Some(Ok(Pick {
                     row,
                     suite: None,
@@ -7349,6 +7398,15 @@ fn next_pick(d: &Arc<Daemon>, ran: &[(String, String, String)]) -> Option<Result
         }
     }
     None
+}
+
+/// The id of the debt the idle pass would run next (and which suite of its scope, `None` for a
+/// CI debt), without running it. For tests of what is due and what waits out the backoff.
+pub fn next_due_debt(d: &Arc<Daemon>) -> Option<(u64, Option<String>)> {
+    match next_pick(d, &[])? {
+        Ok(p) => Some((p.row.id, p.suite)),
+        Err(()) => None,
+    }
 }
 
 /// Run the suites that open debts need, one at a time, as work below every task: only while the
@@ -8100,6 +8158,15 @@ fn pay_ci(
     let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).map_err(|e| e.to_string())?;
     let tip = tip.trim().to_string();
     let name = format!("mason/ci/{}-debt{}", p.id, row.id);
+    // The runs already on this ref (an earlier attempt's) are no part of this attempt; read
+    // before the push, which starts the first of the new ones.
+    let floor = match ci.runs_floor(&name) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = d.store.debt_tried(row.id, now_ms());
+            return Err(format!("still owed: {e}"));
+        }
+    };
     git::run(
         &p.path,
         &[
@@ -8117,7 +8184,12 @@ fn pay_ci(
         let run = ci.trigger(&name, &tip).map_err(|e| e.to_string())?;
         run_id.clone_from(&run);
         loop {
-            match ci.status(&run).map_err(|e| e.to_string())? {
+            // Only the runs of this debt's own ref and attempt count: the commit is the
+            // base tip, which other branches and workflows have run (s1619).
+            match ci
+                .status_own(&run, &name, floor)
+                .map_err(|e| e.to_string())?
+            {
                 mason_adapter_api::service::CiState::Pending => {
                     if started.elapsed().as_secs() > cfg.timeout_s {
                         return Err(format!("CI still not finished after {} s", cfg.timeout_s));

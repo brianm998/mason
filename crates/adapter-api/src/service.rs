@@ -526,6 +526,19 @@ pub trait BuildSystemAdapter: Send + Sync {
             }
         })
     }
+    /// The newest run id on `git_ref` now, read before a run is started on it, so that
+    /// `status_own` can leave an earlier attempt's runs out. Systems whose runs have no shared
+    /// ref answer 0.
+    fn runs_floor(&self, _git_ref: &str) -> Result<u64, ApiError> {
+        Ok(0)
+    }
+    /// The state of the runs of `run` that were started on `git_ref` after `floor` (what
+    /// `runs_floor` gave): another branch's or workflow's run of the same commit, or an earlier
+    /// attempt on the same ref, is no part of it. For a debt's CI run, whose commit is a base
+    /// tip that has runs of its own. The default is `status`.
+    fn status_own(&self, run: &str, _git_ref: &str, _floor: u64) -> Result<CiState, ApiError> {
+        self.status(run)
+    }
     /// Job counts per workflow, for display. Systems that cannot say answer empty.
     fn progress(&self, _run: &str) -> Result<CiProgress, ApiError> {
         Ok(CiProgress::default())

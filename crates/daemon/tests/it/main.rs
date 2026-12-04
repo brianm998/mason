@@ -39,6 +39,7 @@ mod crash_intake;
 mod credentials;
 mod critic;
 mod deadline_extension;
+mod debt_moot;
 mod definitions;
 mod deps_schedule;
 mod diagnose_answer;
