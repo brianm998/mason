@@ -143,7 +143,7 @@ fn push_runs_only_the_fast_jobs_and_the_full_matrix_is_dispatched() {
     assert!(
         t.matches("max-parallel: ${{ fromJSON(inputs.max_runners")
             .count()
-            >= 3
+            >= 2
     );
     assert!(t.contains("run-name:") && t.contains("'CI: full'"));
     for name in ["lint", "windows", "dco"] {
@@ -171,6 +171,38 @@ fn push_runs_only_the_fast_jobs_and_the_full_matrix_is_dispatched() {
             "{name} runs only on a full run with macOS"
         );
     }
+}
+
+/// #1655: a matrix job on a macOS runner is capped by `max_macos_runners`, not by the
+/// per-matrix `max_runners`, so one full run cannot take every macOS runner the account has.
+#[test]
+fn every_macos_matrix_job_is_capped_by_max_macos_runners() {
+    let t = ci();
+    assert!(
+        t.contains("\n      max_macos_runners:"),
+        "an input capping the macOS legs"
+    );
+    let mut seen = 0;
+    for l in t
+        .lines()
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+    {
+        let Some(name) = l.trim().strip_suffix(':') else {
+            continue;
+        };
+        let body = job(&t, name);
+        let macos = body.contains("runs-on: macos-latest")
+            || body.contains("- macos-latest")
+            || body.contains("os: [macos-latest");
+        if macos && body.contains("matrix:") {
+            seen += 1;
+            assert!(
+                body.contains("max-parallel: ${{ fromJSON(inputs.max_macos_runners"),
+                "{name}: a macOS matrix job needs max-parallel from inputs.max_macos_runners"
+            );
+        }
+    }
+    assert!(seen >= 2, "test-macos and exit-scripts-macos: saw {seen}");
 }
 
 fn check_workflows(files: &[&std::path::Path]) -> std::process::Output {

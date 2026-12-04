@@ -854,12 +854,32 @@ pub fn full_start_deferred(
     None
 }
 
+/// Why a full run goes without its macOS legs (#1655): a task request waits for `gha-macos`,
+/// or the pool is already at the account's macOS ceiling. `None`: the legs may run.
+pub fn macos_left_out(used: u32, ceiling: u32, task_waiting: u32) -> Option<String> {
+    if task_waiting > 0 || used >= ceiling {
+        return Some("macOS legs left out: a task waits for a macOS runner".to_string());
+    }
+    None
+}
+
 /// The inputs a full run is dispatched with: the configured ones, plus `max_runners` (#1280)
-/// unless the schedule sets that input itself.
-fn dispatch_inputs(ci: &CiSpec) -> Vec<(String, String)> {
+/// unless the schedule sets that input itself, plus `max_macos_runners` (#1655): the schedule's
+/// own, else half of the account's macOS ceiling (at least 1). `macos_off` sends `macos=false`.
+fn dispatch_inputs(ci: &CiSpec, macos_ceiling: u32, macos_off: bool) -> Vec<(String, String)> {
     let mut v = ci.inputs.clone();
     if !v.iter().any(|(k, _)| k == "max_runners") {
         v.push(("max_runners".to_string(), ci.max_runners.to_string()));
+    }
+    if !v.iter().any(|(k, _)| k == "max_macos_runners") {
+        let n = ci.max_macos_runners.unwrap_or((macos_ceiling / 2).max(1));
+        v.push(("max_macos_runners".to_string(), n.to_string()));
+    }
+    if macos_off {
+        v.retain(|(k, _)| k != "macos");
+        v.push(("macos".to_string(), "false".to_string()));
+    } else if !v.iter().any(|(k, _)| k == "macos") {
+        v.push(("macos".to_string(), "true".to_string()));
     }
     v
 }
@@ -913,13 +933,20 @@ pub fn dispatch_as(
                 return Ok(format!("{DEFERRED}{why}"));
             }
         }
-        host.dispatch(&ci.workflow, &branch, &dispatch_inputs(ci))?;
+        let (m_used, m_ceiling, m_waiting) = d.broker.gha_macos_use();
+        let left_out = macos_left_out(m_used, m_ceiling, m_waiting);
+        host.dispatch(
+            &ci.workflow,
+            &branch,
+            &dispatch_inputs(ci, m_ceiling, left_out.is_some()),
+        )?;
         let _ = d.store.add_full_test(&FullTestRow {
             project: project_name(d, pid),
             schedule: asked.schedule.to_string(),
             commit: tip.clone(),
             trigger: asked.trigger.to_string(),
             started_ms: now,
+            note: left_out.clone().unwrap_or_default(),
             ..Default::default()
         });
         row.follow = encode(&Follow {
@@ -1576,16 +1603,73 @@ mod max_runners_tests {
             ..Default::default()
         };
         assert_eq!(
-            dispatch_inputs(&ci),
-            vec![("max_runners".to_string(), "4".to_string())]
+            dispatch_inputs(&ci, 4, false),
+            vec![
+                ("max_runners".to_string(), "4".to_string()),
+                ("max_macos_runners".to_string(), "2".to_string()),
+                ("macos".to_string(), "true".to_string())
+            ]
         );
         let own = CiSpec {
             inputs: vec![("max_runners".into(), "9".into())],
             ..Default::default()
         };
         assert_eq!(
-            dispatch_inputs(&own),
-            vec![("max_runners".to_string(), "9".to_string())]
+            dispatch_inputs(&own, 4, false),
+            vec![
+                ("max_runners".to_string(), "9".to_string()),
+                ("max_macos_runners".to_string(), "2".to_string()),
+                ("macos".to_string(), "true".to_string())
+            ]
         );
+    }
+
+    fn get<'a>(v: &'a [(String, String)], k: &str) -> Option<&'a str> {
+        v.iter().find(|(n, _)| n == k).map(|(_, x)| x.as_str())
+    }
+
+    #[test]
+    fn max_macos_runners_comes_from_the_schedule_else_half_the_ceiling() {
+        let set = CiSpec {
+            max_macos_runners: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            get(&dispatch_inputs(&set, 4, false), "max_macos_runners"),
+            Some("3")
+        );
+        let unset = CiSpec::default();
+        assert_eq!(
+            get(&dispatch_inputs(&unset, 4, false), "max_macos_runners"),
+            Some("2")
+        );
+        assert_eq!(
+            get(&dispatch_inputs(&unset, 5, false), "max_macos_runners"),
+            Some("2")
+        );
+        assert_eq!(
+            get(&dispatch_inputs(&unset, 1, false), "max_macos_runners"),
+            Some("1")
+        );
+        assert_eq!(
+            get(&dispatch_inputs(&unset, 0, false), "max_macos_runners"),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn a_waiting_macos_request_or_a_full_pool_sends_macos_false() {
+        let ci = CiSpec {
+            inputs: vec![("macos".into(), "true".into())],
+            ..Default::default()
+        };
+        assert!(macos_left_out(0, 4, 1).is_some_and(|w| w.contains("a task waits")));
+        assert!(macos_left_out(4, 4, 0).is_some());
+        assert!(macos_left_out(1, 4, 0).is_none());
+        let off = dispatch_inputs(&ci, 4, true);
+        assert_eq!(get(&off, "macos"), Some("false"));
+        assert_eq!(off.iter().filter(|(k, _)| k == "macos").count(), 1);
+        let on = dispatch_inputs(&CiSpec::default(), 4, false);
+        assert_eq!(get(&on, "macos"), Some("true"));
     }
 }
