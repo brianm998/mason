@@ -181,6 +181,18 @@ impl Client {
                 disk_span_ms,
                 row_bodies,
                 projects: vec![],
+                session: 0,
+            })),
+        })
+    }
+
+    /// Subscribe to views and to the pushed updates of one owner chat session.
+    pub fn subscribe_session(&mut self, views: &[ViewKind], session: u64) -> Result<(), String> {
+        self.send(&ClientMessage {
+            body: Some(client_message::Body::Subscribe(Subscribe {
+                views: views.iter().map(|v| *v as i32).collect(),
+                session,
+                ..Default::default()
             })),
         })
     }

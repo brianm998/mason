@@ -296,6 +296,9 @@ pub const FILE_EDIT_TEXT_MAX: usize = 8 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
     Text(String),
+    /// A piece of the text the agent is writing now, before its [`AgentEvent::Text`] arrives
+    /// whole (which stays what is kept). Only from adapters with `AgentCaps::text_deltas`.
+    TextDelta(String),
     ToolCall {
         name: String,
         summary: String,
@@ -392,6 +395,8 @@ pub struct AgentCaps {
     pub usage_reports: bool,
     /// The adapter emits [`AgentEvent::Plan`] when the CLI exposes a todo list.
     pub plan_reports: bool,
+    /// The adapter emits [`AgentEvent::TextDelta`] while the agent writes.
+    pub text_deltas: bool,
 }
 
 #[derive(Debug)]

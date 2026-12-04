@@ -475,6 +475,7 @@ impl AgentAdapter for ClaudeAdapter {
             effort_levels: EFFORT_LEVELS.map(String::from).to_vec(),
             usage_reports: true,
             plan_reports: true,
+            text_deltas: true,
         }
     }
 
@@ -1277,6 +1278,16 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
                     st.publish(None);
                     if v["parent_tool_use_id"].is_null() {
                         out.extend(st.context.message(&e["message"]["usage"]));
+                    }
+                }
+                Some("content_block_delta") => {
+                    // Only the main conversation's text; a subagent's is not the owner's chat.
+                    if v["parent_tool_use_id"].is_null()
+                        && e["delta"]["type"].as_str() == Some("text_delta")
+                    {
+                        if let Some(t) = e["delta"]["text"].as_str().filter(|t| !t.is_empty()) {
+                            out.push(AgentEvent::TextDelta(t.to_string()));
+                        }
                     }
                 }
                 Some("message_delta") => {
@@ -2313,6 +2324,49 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn text_deltas_of_the_captured_partial_stream_precede_the_whole_text() {
+        let (ev, _) = parse("real_partial_messages.jsonl");
+        let deltas: Vec<&str> = ev
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, ["Reading the file.", "The file ", "says hello."]);
+        // The whole texts still arrive, and they are what is kept.
+        let texts: Vec<&str> = ev
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Reading the file.", "The file says hello."]);
+        // A delta comes before the text it belongs to.
+        let first_delta = ev
+            .iter()
+            .position(|e| matches!(e, AgentEvent::TextDelta(_)));
+        let first_text = ev.iter().position(|e| matches!(e, AgentEvent::Text(_)));
+        assert!(first_delta < first_text);
+    }
+
+    #[test]
+    fn a_subagents_deltas_and_other_deltas_are_not_the_chats_text() {
+        let mut st = ParseState::default();
+        let sub = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"inner"}},"parent_tool_use_id":"toolu_1"}"#;
+        let json = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}},"parent_tool_use_id":null}"#;
+        assert!(parse_line(sub, &mut st).is_empty());
+        assert!(parse_line(json, &mut st).is_empty());
+    }
+
+    #[test]
+    fn the_claude_adapter_says_it_streams_text() {
+        let a = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
+        assert!(a.capabilities().text_deltas);
     }
 
     #[test]

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub enum FakeAction {
     Say(String),
+    /// A piece of the text being written, before its `Say` (configurable for tests).
+    Delta(String),
     /// Call a contract tool directly, as the agent would over MCP.
     Call {
         tool: String,
@@ -122,6 +124,9 @@ impl FakeAdapter {
                     FakeAction::Say(t) => {
                         let _ = tx.send(AgentEvent::Text(t));
                     }
+                    FakeAction::Delta(t) => {
+                        let _ = tx.send(AgentEvent::TextDelta(t));
+                    }
                     FakeAction::Call { tool, args } => {
                         let _ = tx.send(AgentEvent::ToolCall {
                             name: format!("mcp__mason__{tool}"),
@@ -211,6 +216,11 @@ impl AgentAdapter for FakeAdapter {
                 .iter()
                 .flatten()
                 .any(|a| matches!(a, FakeAction::Plan(_))),
+            text_deltas: self
+                .turns
+                .iter()
+                .flatten()
+                .any(|a| matches!(a, FakeAction::Delta(_))),
         }
     }
 
@@ -267,5 +277,38 @@ impl SessionHandle for FakeSession {
     fn canceller(&self) -> Canceller {
         let c = self.cancelled.clone();
         Arc::new(move || c.store(true, Ordering::SeqCst))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mason_adapter_api::StepKind;
+
+    #[test]
+    fn deltas_come_before_the_whole_text_and_the_caps_say_so() {
+        let a = FakeAdapter::new(vec![vec![
+            FakeAction::Delta("Hel".into()),
+            FakeAction::Delta("lo".into()),
+            FakeAction::Say("Hello".into()),
+        ]]);
+        assert!(a.capabilities().text_deltas);
+        let spec = SessionSpec::new(StepKind::Chat, "hi", std::env::temp_dir());
+        let mut h = a.start(spec).unwrap();
+        let mut seen = vec![];
+        while let Some(ev) = h.next_event() {
+            if let AgentEvent::Finished(_) = ev {
+                break;
+            }
+            seen.push(ev);
+        }
+        assert!(matches!(&seen[0], AgentEvent::TextDelta(t) if t == "Hel"));
+        assert!(matches!(&seen[1], AgentEvent::TextDelta(t) if t == "lo"));
+        assert!(matches!(&seen[2], AgentEvent::Text(t) if t == "Hello"));
+        assert!(
+            !FakeAdapter::new(vec![vec![FakeAction::Say("x".into())]])
+                .capabilities()
+                .text_deltas
+        );
     }
 }

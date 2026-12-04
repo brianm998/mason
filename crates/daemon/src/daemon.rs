@@ -142,6 +142,12 @@ pub struct Daemon {
     pub update_fetch: Mutex<()>,
     /// The cancellers of the owner-session turns in flight, by session id (s364).
     pub owner_turns: Mutex<std::collections::HashMap<u64, mason_adapter_api::Canceller>>,
+    /// The text each owner session's agent is writing now, not stored (task 1620).
+    pub owner_partial: Mutex<std::collections::HashMap<u64, String>>,
+    /// Owner sessions whose turn the owner asked to stop.
+    pub owner_stops: Mutex<std::collections::HashSet<u64>>,
+    /// Owner chat changes, for the clients' sockets that subscribed to a session.
+    pub session_bus: tokio::sync::broadcast::Sender<Arc<crate::usersession::SessionPush>>,
     /// Monitor builds, by kind.
     pub monitor_builds: Mutex<std::collections::HashMap<String, crate::update::MonitorState>>,
     pub(crate) drafts: crate::editor::Drafts,
@@ -402,6 +408,9 @@ impl Daemon {
             update_replace: AtomicBool::new(false),
             update_fetch: Mutex::new(()),
             owner_turns: Default::default(),
+            owner_partial: Default::default(),
+            owner_stops: Default::default(),
+            session_bus: tokio::sync::broadcast::channel(256).0,
             monitor_builds: Default::default(),
             cfg,
         });

@@ -31,6 +31,11 @@ pub struct OwnerMessageRow {
     pub role: String,
     pub text: String,
     pub at_ms: u64,
+    /// `owner`, `agent`, `tool`, `edit`, `plan`, `status` or `notice`. A row stored before kinds
+    /// existed reads as its role.
+    pub kind: String,
+    /// The kind's own fields, as JSON text ("" when it has none).
+    pub meta: String,
 }
 
 const COLS: &str = "id, task, kind, account, adapter_session, opened_by, opened_ms, last_ms, \
@@ -139,13 +144,44 @@ impl Store {
         text: &str,
         now_ms: u64,
     ) -> Result<u64, StoreError> {
-        let (r, t) = (role.to_string(), text.to_string());
+        self.add_owner_message_kind(session, role, "", text, "", now_ms)
+    }
+
+    /// Append a message of a kind, with its meta (JSON text). Returns its id.
+    pub fn add_owner_message_kind(
+        &self,
+        session: u64,
+        role: &str,
+        kind: &str,
+        text: &str,
+        meta: &str,
+        now_ms: u64,
+    ) -> Result<u64, StoreError> {
+        let (r, k, t, m) = (
+            role.to_string(),
+            kind.to_string(),
+            text.to_string(),
+            meta.to_string(),
+        );
         self.write(move |c| {
             c.execute(
-                "INSERT INTO owner_messages(session, role, text, at_ms) VALUES (?1,?2,?3,?4)",
-                params![session as i64, r, t, now_ms as i64],
+                "INSERT INTO owner_messages(session, role, text, at_ms, kind, meta) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![session as i64, r, t, now_ms as i64, k, m],
             )?;
             Ok(c.last_insert_rowid() as u64)
+        })
+    }
+
+    /// Replace a message's text and meta (a plan or a status row, updated in its turn).
+    pub fn update_owner_message(&self, id: u64, text: &str, meta: &str) -> Result<(), StoreError> {
+        let (t, m) = (text.to_string(), meta.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE owner_messages SET text = ?2, meta = ?3 WHERE id = ?1",
+                params![id as i64, t, m],
+            )
+            .map(|_| ())
         })
     }
 
@@ -157,16 +193,20 @@ impl Store {
     ) -> Result<Vec<OwnerMessageRow>, StoreError> {
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT id, session, role, text, at_ms FROM owner_messages \
+                "SELECT id, session, role, text, at_ms, kind, meta FROM owner_messages \
                  WHERE session = ?1 AND id > ?2 ORDER BY id",
             )?;
             let rows = st.query_map(params![session as i64, after as i64], |r| {
+                let role: String = r.get(2)?;
+                let kind: String = r.get(5)?;
                 Ok(OwnerMessageRow {
                     id: r.get::<_, i64>(0)? as u64,
                     session: r.get::<_, i64>(1)? as u64,
-                    role: r.get(2)?,
+                    kind: if kind.is_empty() { role.clone() } else { kind },
+                    role,
                     text: r.get(3)?,
                     at_ms: r.get::<_, i64>(4)? as u64,
+                    meta: r.get(6)?,
                 })
             })?;
             rows.collect()
@@ -184,8 +224,13 @@ impl Store {
             };
             for id in &ids {
                 c.execute(
-                    "INSERT INTO owner_messages(session, role, text, at_ms) VALUES (?1,'tool',?2,?3)",
-                    params![id, "the reply was interrupted by a restart; send again", now_ms as i64],
+                    "INSERT INTO owner_messages(session, role, text, at_ms, kind, meta) \
+                     VALUES (?1,'tool',?2,?3,'notice','{\"what\":\"interrupted\"}')",
+                    params![
+                        id,
+                        "the reply was interrupted by a restart; send again",
+                        now_ms as i64
+                    ],
                 )?;
                 c.execute(
                     "UPDATE owner_sessions SET state = 'open', last_ms = ?2 WHERE id = ?1",

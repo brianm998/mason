@@ -83,6 +83,8 @@ message Subscribe {
   // Only these projects (#1568: the monitor's selected projects). With `project` empty and this
   // empty: all projects. `project` stays for older clients; when both are set, both apply.
   repeated string projects = 8;
+  // The owner chat session to push `SessionUpdate`s for (0: none). Additive (task 1620).
+  uint64 session = 9;
 }
 
 message Ping {
@@ -319,6 +321,8 @@ message ServerMessage {
     Error error = 7;
     // A running step's progress moved (additive; older clients skip it).
     StepProgress step_progress = 8;
+    // The owner chat session the client subscribed to changed (additive, task 1620).
+    SessionUpdate session_update = 9;
   }
 }
 
@@ -370,6 +374,33 @@ message StepProgress {
   // Whole output lines that arrived since the last push, oldest first (at most 40):
   // the live log follows these instead of being read again.
   repeated string log = 7;
+}
+
+// One message of an owner chat session, in the one model every provider shares.
+message OwnerMessage {
+  uint64 id = 1;
+  // owner | agent | tool (the older roles, kept for older clients).
+  string role = 2;
+  string text = 3;
+  uint64 at_ms = 4;
+  // owner | agent | tool | edit | plan | status | notice.
+  string kind = 5;
+  // The kind's own fields, as JSON text (docs/stages/s1617.md).
+  string meta = 6;
+}
+
+// An owner chat session changed: the messages stored or changed since the last update (a client
+// replaces a message it already has by its id), the text the agent is writing now, and whether a
+// turn is in flight. Sent to a connection whose Subscribe names the session; partial updates are
+// coalesced by the daemon.
+message SessionUpdate {
+  uint64 session = 1;
+  // The id of the newest message the daemon had before the first of `messages`.
+  uint64 after = 2;
+  repeated OwnerMessage messages = 3;
+  // The agent's text so far in the turn ("" when none).
+  string partial = 4;
+  bool working = 5;
 }
 
 message Snapshot {

@@ -1094,6 +1094,10 @@ const STEPS: &[&str] = &[
          at    INTEGER NOT NULL
      );
      CREATE INDEX batch_splits_batch ON batch_splits(batch);",
+    // The owner chat's one message model (task 1620): a kind and JSON meta beside the role.
+    // Rows from before read as their role (kind '').
+    "ALTER TABLE owner_messages ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+     ALTER TABLE owner_messages ADD COLUMN meta TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
