@@ -5693,6 +5693,23 @@ impl Store {
         })
     }
 
+    /// Every `(base, at_ms, executed)` a suite was recorded green at, in any project.
+    pub fn suite_green_all(&self, suite: &str) -> Result<Vec<(String, u64, usize)>, StoreError> {
+        let s = suite.to_string();
+        self.read(move |c| {
+            let mut st =
+                c.prepare("SELECT base, at_ms, executed FROM suite_green WHERE suite = ?1")?;
+            let rows = st.query_map(params![s], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as usize,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// Every base a suite was recorded green at, newest first.
     pub fn suite_green_bases(
         &self,
