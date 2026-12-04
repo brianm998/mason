@@ -1,0 +1,16 @@
+.mason/run.json
+crates/adapters/src/claude.rs
+crates/cli/src/prompts.rs
+crates/cli/src/provider_test.rs
+crates/daemon/src/adapter_registry.rs
+crates/daemon/src/holds.rs
+crates/daemon/src/jobs.rs
+crates/daemon/src/lib.rs
+crates/daemon/src/localmodel.rs
+crates/daemon/src/providers.rs
+crates/daemon/tests/it/local_model.rs
+crates/daemon/tests/it/main.rs
+docs/decisions/1626-local-models-via-claude-adapter.md
+docs/local-models.md
+docs/stages/s1636.md
+scripts/exit/s1636.sh
