@@ -64,6 +64,7 @@ pub mod fdlimit;
 pub mod file_hold;
 pub mod fixsync;
 pub mod greenreuse;
+pub mod hangs;
 pub mod health;
 pub mod holds;
 pub mod hostarchive;
