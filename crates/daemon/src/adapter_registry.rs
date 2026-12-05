@@ -34,6 +34,8 @@ pub struct Build<'a> {
     pub edit_checks: Vec<EditCheck>,
     /// The account's own env file (task 1631); `None`: the adapter's default one.
     pub env_file: Option<PathBuf>,
+    /// A credits account: the API key only, never the plan's login (task 1640).
+    pub api_key_only: bool,
     /// A local model account's base URL (task 1635): the Claude adapter points at it, gives
     /// a placeholder token and reads no default env file.
     pub local_endpoint: Option<String>,
@@ -112,6 +114,7 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
         (None, Some(_)) => None,
         (None, None) => Some(b.config_dir.join("claude.env")),
     };
+    a.api_key_only = b.api_key_only;
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
     if let Some(s) = b.skills.clone() {

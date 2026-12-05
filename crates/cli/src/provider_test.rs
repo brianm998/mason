@@ -97,6 +97,7 @@ pub(crate) fn build(
         skills: None,
         edit_checks: vec![],
         env_file: None,
+        api_key_only: false,
         local_endpoint: place.map(|p| mason_daemon::localmodel::base_url(&p.endpoint)),
     }))
 }
