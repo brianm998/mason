@@ -2405,6 +2405,7 @@ impl Runner {
             remote,
             resolver: self.cfg.resolver.as_deref(),
             json_union: &self.cfg.json_union,
+            known: &self.cfg.resolve,
             max_fold: self.cfg.max_fold,
             push_backoff: &d.cfg.network_backoff,
         };
@@ -6437,8 +6438,13 @@ impl Runner {
                     if folds > self.cfg.max_fold {
                         return Ok(PrEnd::BaseKeptMoving);
                     }
-                    if let git::CatchUp::Conflict(_) =
-                        git::catch_up(int_wt, &base_ref).map_err(|e| e.to_string())?
+                    if let git::CatchUp::Conflict(_) = git::catch_up_with(
+                        int_wt,
+                        &base_ref,
+                        &self.cfg.json_union,
+                        &self.cfg.resolve,
+                    )
+                    .map_err(|e| e.to_string())?
                     {
                         return Ok(PrEnd::Conflict);
                     }
