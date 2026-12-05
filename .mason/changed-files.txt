@@ -1,0 +1,15 @@
+.mason/run.json
+crates/adapter-api/src/contract.rs
+crates/daemon/src/affected.rs
+crates/daemon/src/jobs.rs
+crates/daemon/src/prompts.rs
+crates/daemon/src/scope.rs
+crates/daemon/tests/it/main.rs
+crates/daemon/tests/it/run_check_kinds.rs
+crates/definition/src/testing_parse.rs
+crates/testing/src/lib.rs
+crates/testing/src/model.rs
+docs/decisions/1636-run-check-build-and-unit.md
+docs/stages/s1646.md
+scripts/build-suite.sh
+scripts/exit/s1646.sh
