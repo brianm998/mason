@@ -1136,6 +1136,28 @@ pub fn snapshot(
                 ],
                 None,
             )?;
+            // The exit scripts the coverage map selects for this change (decision 1658): the
+            // runner cannot read the map, so the daemon decides here, where the history is.
+            if run_json.contains("run-changed-exit-scripts") {
+                let tree = g(&["write-tree"], None)?;
+                let map = crate::exitcov::load_fresh(crate::exitcov::now_secs());
+                if let Ok((sel, _)) = crate::exitcov::decide(&g, map.as_ref(), &mb, &tree, None) {
+                    tracing::info!("{}", sel.summary());
+                    let sel_blob = g(
+                        &["hash-object", "-w", "--stdin"],
+                        Some(sel.render().as_bytes()),
+                    )?;
+                    g(
+                        &[
+                            "update-index",
+                            "--add",
+                            "--cacheinfo",
+                            &format!("100644,{sel_blob},{}", crate::exitcov::SELECTION_FILE),
+                        ],
+                        None,
+                    )?;
+                }
+            }
         }
         let tree = g(&["write-tree"], None)?;
         g(&["commit-tree", &tree, "-p", "HEAD", "-m", message], None)
@@ -5679,6 +5701,27 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_for_the_exit_scripts_runner_carries_the_daemons_selection() {
+        let r = repo();
+        let other = run_json(&spec("x1"));
+        let sha = snapshot(&r.wt, "origin/main", Some("mason-run.yml"), &other, "m").unwrap();
+        let listed = |sha: &str| git_ok(&r.wt, &["ls-tree", "-r", "--name-only", sha]);
+        // A run of anything else gets no selection.
+        assert!(!listed(&sha)
+            .lines()
+            .any(|l| l == crate::exitcov::SELECTION_FILE));
+        // The exit-scripts runner gets the daemon's choice; with no map yet that is every script.
+        let json = r#"{"command":"bash scripts/run-changed-exit-scripts.sh"}"#;
+        let sha = snapshot(&r.wt, "origin/main", Some("mason-run.yml"), json, "m").unwrap();
+        let text = git_ok(
+            &r.wt,
+            &["show", &format!("{sha}:{}", crate::exitcov::SELECTION_FILE)],
+        );
+        assert!(text.contains("no coverage map yet; running all"), "{text}");
+        assert!(text.lines().any(|l| l == "all"), "{text}");
+    }
+
+    #[test]
     fn a_base_workflow_that_runs_on_run_refs_refuses_the_snapshot() {
         let r = repo();
         git_ok(&r.wt, &["checkout", "-q", "main"]);
@@ -5941,20 +5984,19 @@ mod tests {
         assert_eq!(refs(&r.bare), "");
     }
 
-    fn map_text(commit: &str, main_text: &str, made_at: u64) -> String {
-        crate::covmap::CoverageMap {
-            commit: commit.into(),
-            made_at,
-            target: "crates/daemon/tests/it/main.rs".into(),
-            main_hash: crate::covmap::hash_text(main_text),
-            modules: [(
-                "holds".to_string(),
-                ["crates/daemon/src/holds.rs".to_string()].into(),
-            )]
-            .into(),
-            ..Default::default()
-        }
-        .encode()
+    fn map_text(commit: &str, made_at: u64) -> String {
+        let mut m = crate::covmap::CoverageMap::new(commit, made_at);
+        m.bins.insert(
+            "mason-daemon/it".to_string(),
+            "crates/daemon/tests/it/main.rs".to_string(),
+        );
+        m.insert_test(
+            "mason-daemon/it",
+            "holds::t",
+            &["crates/daemon/src/holds.rs::run".to_string()].into(),
+            &Default::default(),
+        );
+        m.encode()
     }
 
     #[test]
@@ -5964,18 +6006,19 @@ mod tests {
         token();
         let r = repo();
         let t = tempfile::tempdir().unwrap();
-        let (tip, main_text) = ("0123456789abcdef0123", "mod holds;\n");
-        let text = map_text(tip, main_text, 5_000);
-        let zip = artifact(t.path(), "built\n", 0, Some(("covmap.kv", &text)));
+        let tip = "0123456789abcdef0123";
+        let text = map_text(tip, 5_000);
+        let zip = artifact(t.path(), "built\n", 0, Some(("covmap-shard-1.kv", &text)));
         let gh = FakeGh::new(&r, &zip, Mode::Normal);
         let s = site(&r, gh.clone(), clock(), false);
         let logs = tempfile::tempdir().unwrap();
         let want = Want {
             old: None,
             tip,
-            main_text,
             changed_src: true,
             now_secs: 5_000,
+            forced: false,
+            shards: 1,
         };
         let m = make_remote(
             &s,
@@ -5988,7 +6031,9 @@ mod tests {
         .unwrap()
         .expect("a map was due");
         assert_eq!(m.commit, tip);
-        assert!(m.knows("crates/daemon/src/holds.rs"));
+        assert!(m
+            .fns_of("mason-daemon/it/holds::t")
+            .any(|k| k.ends_with("holds.rs::run")));
         assert_eq!(gh.runs_seen.lock().unwrap().len(), 1, "one run was pushed");
         // The runner was told what to run, and that it is a covmap run.
         let rec = read_kv(&record_path(logs.path(), "covmap-0123456789ab")).unwrap();
@@ -6000,7 +6045,7 @@ mod tests {
         let j: serde_json::Value = serde_json::from_str(&run_json).unwrap();
         assert_eq!(j["suite"], "covmap");
         assert_eq!(j["command"], REMOTE_COMMAND);
-        assert_eq!(j["results_file"], "covmap.kv");
+        assert_eq!(j["results_file"], "covmap-shard-*.kv");
         assert_eq!(j["env"]["MASON_COVMAP_COMMIT"], tip);
 
         // A fresh map for the same main.rs: nothing is pushed.
@@ -6009,9 +6054,10 @@ mod tests {
         let fresh = Want {
             old: Some(&m),
             tip: "fedcba9876543210fedc",
-            main_text,
             changed_src: true,
             now_secs: 5_000 + 3600,
+            forced: false,
+            shards: 1,
         };
         let none = make_remote(
             &s2,
@@ -6037,7 +6083,7 @@ mod tests {
             t.path(),
             "built\n",
             0,
-            Some(("covmap.kv", &map_text("other", "mod x;\n", 1))),
+            Some(("covmap-shard-1.kv", &map_text("other", 1))),
         );
         let gh = FakeGh::new(&r, &zip, Mode::Normal);
         let s = site(&r, gh, clock(), false);
@@ -6045,9 +6091,10 @@ mod tests {
         let want = Want {
             old: None,
             tip: "0123456789abcdef0123",
-            main_text: "mod x;\n",
             changed_src: true,
             now_secs: 1,
+            forced: false,
+            shards: 1,
         };
         let e = make_remote(
             &s,
