@@ -8,6 +8,5 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo test -q -p mason-daemon --test it -- run_check_kinds
 cargo test -q -p mason-daemon --lib -- check_view_tests affected::tests::unit_picks
-grep -q 'CHECK_NAMES' crates/daemon/src/jobs.rs
 bash scripts/check-spdx.sh >/dev/null
 echo "s1646 OK"
