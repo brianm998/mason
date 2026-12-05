@@ -140,11 +140,10 @@ fn structural_skip(a: &Account, req: &Request) -> Option<String> {
             return Some(format!("the session being resumed lives on {on}"));
         }
     }
-    let d = crate::adapter_registry::desc(a.adapter);
-    if req.resume_on.is_some() && !d.can_resume {
+    if req.resume_on.is_some() && !crate::adapter_registry::can_resume(a.adapter) {
         return Some("its adapter cannot resume a session".into());
     }
-    if req.read_only && !d.can_read_only {
+    if req.read_only && !crate::adapter_registry::can_read_only(a.adapter) {
         return Some("its adapter cannot run read-only".into());
     }
     if let Some(floor) = req.min_tier {
