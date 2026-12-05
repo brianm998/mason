@@ -137,6 +137,18 @@ fn run(def: &str, edit: &str, names: &[&str]) -> String {
     render_logs(&d, t.0)
 }
 
+/// The blocks of the logs that belong to the agent's own `run_check` calls: its turn and the runs
+/// the checks made (`...-check-...`), not the test step that follows its submission.
+fn checks_only(logs: &str) -> String {
+    logs.split("=== step run")
+        .filter(|b| {
+            let head = b.lines().next().unwrap_or_default();
+            head.contains("(agent)") || head.contains("-check-")
+        })
+        .collect::<Vec<_>>()
+        .join("=== step run")
+}
+
 fn mapped() -> String {
     DEF.replace("CHECK_SUITES\n", CHECK_SUITES)
 }
@@ -146,10 +158,12 @@ fn build_on_one_crate_builds_that_crate_only_and_runs_no_test() {
     let logs = run(&mapped(), "echo '// x' >> crates/pk/src/lib.rs", &["build"]);
     assert!(logs.contains("RAN-BUILD -p pk"), "{logs}");
     assert!(!logs.contains("-p other"), "{logs}");
-    for not in ["RAN-UNIT", "RAN-FULL-DEV", "RAN-EXIT-SCRIPTS"] {
-        // The test step runs RAN-FULL and RAN-EXIT-SCRIPTS later; only the check's lines count.
-        let check_part = logs.split("RAN-FULL\n").next().unwrap_or(&logs);
-        assert!(!check_part.contains(not), "{not} in {logs}");
+    // The test step runs the exit scripts later; only the check's own lines count. The check
+    // reports a verdict.
+    let only = checks_only(&logs);
+    assert!(only.contains("check build: PASSED"), "{logs}");
+    for not in ["RAN-UNIT", "RAN-FULL", "RAN-EXIT-SCRIPTS"] {
+        assert!(!only.contains(not), "{not} in {logs}");
     }
 }
 
@@ -159,8 +173,11 @@ fn unit_runs_the_crates_lib_tests_and_no_exit_script() {
     assert!(logs.contains("RAN-UNIT -p pk --lib"), "{logs}");
     assert!(!logs.contains("--test it"), "{logs}");
     assert!(!logs.contains("RAN-BUILD"), "{logs}");
-    let check_part = logs.split("RAN-FULL\n").next().unwrap_or(&logs);
-    assert!(!check_part.contains("RAN-EXIT-SCRIPTS"), "{logs}");
+    let only = checks_only(&logs);
+    assert!(only.contains("check unit: PASSED"), "{logs}");
+    for not in ["RAN-BUILD", "RAN-FULL", "RAN-EXIT-SCRIPTS"] {
+        assert!(!only.contains(not), "{not} in {logs}");
+    }
 }
 
 #[test]
@@ -191,9 +208,9 @@ fn an_unknown_name_runs_nothing_and_a_project_with_no_mapping_is_as_before() {
     assert!(!logs.contains("RAN-UNIT"), "{logs}");
     // With a mapping an unknown name is still unknown.
     let logs = run(&mapped(), "echo '// x' >> crates/pk/src/lib.rs", &["bogus"]);
-    let check_part = logs.split("RAN-FULL\n").next().unwrap_or(&logs);
+    let only = checks_only(&logs);
     assert!(
-        !check_part.contains("RAN-BUILD") && !check_part.contains("RAN-UNIT"),
+        !only.contains("RAN-BUILD") && !only.contains("RAN-UNIT"),
         "{logs}"
     );
 }
