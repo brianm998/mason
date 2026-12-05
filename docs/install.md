@@ -84,6 +84,28 @@ Only `ANTHROPIC_*` and `CLAUDE_*` lines are read, and nothing is expanded. The f
 time a session starts or resumes, so a new token needs no restart. When it sets a token or an API
 key, any inherited from the daemon's environment is dropped; a project's `[agent_env]` still wins.
 
+### Monthly API credits (Max, Ultra, Team)
+
+Claude Max includes $100 a month of API credits (Ultra $200, Team per seat), claimed by linking a
+Claude Console organization in claude.ai billing. They are used only by a session that runs on that
+organization's API key; signed in with the plan, MASON draws on subscription limits and the credits
+expire every billing cycle unused. Put the key in an env file (`ANTHROPIC_API_KEY=...`, `chmod 600`)
+and add to `providers.toml`:
+
+```toml
+[provider.credits]
+adapter = "claude"
+billing = "credits"
+monthly_credit_usd = 100
+cycle_day = 1          # the day your billing cycle starts, 1-28
+env_file = "credits.env"
+```
+
+The account never uses an OAuth token. At `warn_at` of the amount you are warned; at the amount, or
+when the API answers "credit balance is too low", the account is held until the next cycle day. Set a
+Console workspace spend limit equal to the amount so nothing is charged by accident. `mason doctor`
+reminds you when a Claude subscription account has no credits account.
+
 ## Reaching the daemon away from home (Tailscale)
 
 A phone paired on the home Wi-Fi finds the daemon as `<host>.local` (mDNS), which works only on that network. To check from elsewhere, put the Mac and the phone on a private overlay network such as Tailscale. Nothing is forwarded from your router and the daemon is never on the internet.

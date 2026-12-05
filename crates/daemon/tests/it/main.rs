@@ -40,6 +40,7 @@ mod covmap_job;
 mod crash;
 mod crash_intake;
 mod credentials;
+mod credits_account;
 mod critic;
 mod deadline_extension;
 mod debt_moot;
