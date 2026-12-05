@@ -21,6 +21,22 @@ pub struct OwnerSessionRow {
     /// `open`, `working` or `ended`.
     pub state: String,
     pub ended_ms: u64,
+    /// The model the owner chose ("": the account's own default).
+    pub model: String,
+    /// The effort level the owner chose ("": the adapter's default).
+    pub effort: String,
+    /// `read_only` (the default) or `write`.
+    pub access: String,
+    /// The newest message id the current account's adapter session has been told of (task 1621).
+    pub seen: u64,
+}
+
+/// What a session's other accounts left behind when the owner switched away from them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountSession {
+    pub account: String,
+    pub adapter_session: String,
+    pub seen: u64,
 }
 
 /// One message of a session: `owner`, `agent` or `tool` (a one-line summary).
@@ -39,7 +55,7 @@ pub struct OwnerMessageRow {
 }
 
 const COLS: &str = "id, task, kind, account, adapter_session, opened_by, opened_ms, last_ms, \
-                    turns, state, ended_ms";
+                    turns, state, ended_ms, model, effort, access, seen";
 
 fn session_of(r: &Row) -> rusqlite::Result<OwnerSessionRow> {
     Ok(OwnerSessionRow {
@@ -54,6 +70,10 @@ fn session_of(r: &Row) -> rusqlite::Result<OwnerSessionRow> {
         turns: r.get::<_, i64>(8)? as u32,
         state: r.get(9)?,
         ended_ms: r.get::<_, i64>(10)? as u64,
+        model: r.get(11)?,
+        effort: r.get(12)?,
+        access: r.get(13)?,
+        seen: r.get::<_, i64>(14)? as u64,
     })
 }
 
@@ -97,6 +117,105 @@ impl Store {
         })
     }
 
+    /// Every session, ended ones too, newest first; only a task's when `task` is given.
+    pub fn all_owner_sessions(
+        &self,
+        task: Option<u64>,
+    ) -> Result<Vec<OwnerSessionRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(&format!(
+                "SELECT {COLS} FROM owner_sessions WHERE (?1 IS NULL OR task = ?1) ORDER BY id DESC"
+            ))?;
+            let rows = st.query_map(params![task.map(|t| t as i64)], session_of)?;
+            rows.collect()
+        })
+    }
+
+    /// Change what the next turns use. `adapter_session` and `seen` are the current account's
+    /// (the caller stashes the old account's first). Counts as no activity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_owner_session_settings(
+        &self,
+        id: u64,
+        account: &str,
+        model: &str,
+        effort: &str,
+        access: &str,
+        adapter_session: &str,
+        seen: u64,
+    ) -> Result<(), StoreError> {
+        let (a, m, e, x, s) = (
+            account.to_string(),
+            model.to_string(),
+            effort.to_string(),
+            access.to_string(),
+            adapter_session.to_string(),
+        );
+        self.write(move |c| {
+            c.execute(
+                "UPDATE owner_sessions SET account = ?2, model = ?3, effort = ?4, access = ?5, \
+                 adapter_session = ?6, seen = ?7 WHERE id = ?1",
+                params![id as i64, a, m, e, x, s, seen as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Keep an account's adapter session while another account is in use.
+    pub fn stash_account_session(
+        &self,
+        session: u64,
+        account: &str,
+        adapter_session: &str,
+        seen: u64,
+    ) -> Result<(), StoreError> {
+        let (a, s) = (account.to_string(), adapter_session.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO owner_session_accounts(session, account, adapter_session, seen) \
+                 VALUES (?1,?2,?3,?4) ON CONFLICT(session, account) DO UPDATE SET \
+                 adapter_session = ?3, seen = ?4",
+                params![session as i64, a, s, seen as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The adapter session kept for an account, if any.
+    pub fn stashed_account_session(
+        &self,
+        session: u64,
+        account: &str,
+    ) -> Result<Option<AccountSession>, StoreError> {
+        let a = account.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT account, adapter_session, seen FROM owner_session_accounts \
+                 WHERE session = ?1 AND account = ?2",
+            )?;
+            let mut rows = st.query_map(params![session as i64, a], |r| {
+                Ok(AccountSession {
+                    account: r.get(0)?,
+                    adapter_session: r.get(1)?,
+                    seen: r.get::<_, i64>(2)? as u64,
+                })
+            })?;
+            rows.next().transpose()
+        })
+    }
+
+    /// An ended session is open again (its idle clock restarts).
+    pub fn reopen_owner_session(&self, id: u64, now_ms: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE owner_sessions SET state = 'open', ended_ms = 0, last_ms = ?2 \
+                 WHERE id = ?1 AND state = 'ended'",
+                params![id as i64, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// Set the state. Ending records when; any other state counts as activity.
     pub fn set_owner_session_state(
         &self,
@@ -129,6 +248,9 @@ impl Store {
             c.execute(
                 "UPDATE owner_sessions SET turns = turns + 1, last_ms = ?3, \
                  adapter_session = COALESCE(?2, adapter_session), \
+                 seen = CASE WHEN COALESCE(?2, adapter_session) != '' THEN \
+                     (SELECT COALESCE(MAX(id), 0) FROM owner_messages WHERE session = ?1) \
+                     ELSE seen END, \
                  state = CASE WHEN state = 'working' THEN 'open' ELSE state END WHERE id = ?1",
                 params![id as i64, a, now_ms as i64],
             )
