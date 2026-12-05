@@ -360,7 +360,7 @@ pub fn suspects(log: &str, project: &str) -> Vec<Suspect> {
         .collect()
 }
 
-/// Open tasks whose title or body names one of `needles` (job or test names): `(number, title)`.
+/// Open tasks, and ones landed in the last 14 days (their title starts `(landed)`), whose title or body names one of `needles` (job or test names): `(number, title)`.
 pub fn related(
     tasks: &[(u64, String, String)],
     needles: &[String],
@@ -473,7 +473,7 @@ pub fn render(g: &Gathered) -> String {
     for a in &g.alerts {
         s.push_str(&format!("- {a}\n"));
     }
-    s.push_str("\n# Open tasks that name the same job or test (point to one instead of filing a duplicate)\n");
+    s.push_str("\n# Open or recently landed (marked landed) tasks that name the same job or test (point to one instead of filing a duplicate)\n");
     if g.related.is_empty() {
         s.push_str("(none)\n");
     }
@@ -694,14 +694,24 @@ pub fn gather(
     let open: Vec<(u64, String, String, String)> = w
         .tasks
         .values()
-        .filter(|t| !matches!(t.state, State::Landed | State::Canceled))
+        .filter(|t| match t.state {
+            State::Canceled => false,
+            // Landed in the last 14 days: a fix that already exists (#1656).
+            State::Landed => t.state_entered_at.0 >= now_ms().saturating_sub(14 * DAY_MS),
+            _ => true,
+        })
         .filter(|t| t.project == pid || Some(t.project) == own)
         .filter(|t| !tasks.contains(&t.id.0) && !batch_tasks.contains(&t.id.0))
         .map(|t| {
+            let title = if matches!(t.state, State::Landed) {
+                format!("(landed) {}", t.title)
+            } else {
+                t.title.clone()
+            };
             (
                 t.id.0,
                 d.project(t.project).map_or(String::new(), |p| p.id.clone()),
-                t.title.clone(),
+                title,
                 t.body.clone(),
             )
         })
