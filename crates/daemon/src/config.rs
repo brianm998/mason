@@ -1475,6 +1475,7 @@ pub struct AgentCfg {
     /// `account` in the overlay: a name from providers.toml.
     pub account: Option<String>,
     pub codex_bin: Option<PathBuf>,
+    pub opencode_bin: Option<PathBuf>,
     /// Models weakest to strongest. A step that ends with no result, or crashes,
     /// is tried again from a fresh session on the next model up. Empty: no change.
     pub ladder: Vec<String>,
@@ -1637,6 +1638,7 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         escalate_model,
         account,
         codex_bin: s("codex_bin").map(PathBuf::from),
+        opencode_bin: s("opencode_bin").map(PathBuf::from),
         ladder,
         max_retries: doc
             .get("max_retries")
@@ -2931,8 +2933,9 @@ mod tests {
             (Provider::Codex, 2, 2)
         );
         assert_eq!(a.sandbox, mason_adapters::sandbox::SandboxKind::Bubblewrap);
+        let names = crate::adapter_registry::names_text();
         for (extra, want) in [
-            ("provider=\"gemini\"", "`claude` or `codex`"),
+            ("provider=\"gemini\"", names.as_str()),
             ("ladder=\"a\"", "list of model names"),
             (
                 "sandbox=\"docker\"",

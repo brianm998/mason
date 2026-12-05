@@ -1,0 +1,2 @@
+{"type":"step_start","sessionID":"ses_groq1","part":{"type":"step-start"}}
+{"type":"error","sessionID":"ses_groq1","error":{"name":"APIError","data":{"message":"Rate limit reached for model `llama-3.3-70b-versatile` in organization `org` on tokens per day (TPD): Limit 100000, Used 99990, Requested 500. Please try again in 7m12s.","statusCode":429,"responseHeaders":{"retry-after":"432"}}}}
