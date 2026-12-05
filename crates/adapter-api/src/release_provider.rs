@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The interface every way of building a release implements (task 1687, decision 1648).
+//!
+//! GitHub Actions is the first provider, not the only one. The trait has **no publish
+//! operation**: making a build public is the owner's step, outside MASON. Destinations are
+//! evidence checks, so "the upload step ran" and "the store has it" are separate facts.
+//! `outcome` reports what was observed ([`RunEvidence`]); [`classify`] turns it into one of
+//! the five outcomes of `docs/releases.md`, the same way for every provider.
+
+use crate::service::ApiError;
+
+/// The build a provider is asked to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseRef {
+    pub version: String,
+    pub build: u64,
+    pub sha: String,
+    pub tag: String,
+}
+
+/// A provider's address of a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRef(pub String);
+
+/// A dry run: what would run, and what is missing for it to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub would_run: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunState {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepState {
+    pub name: String,
+    pub state: RunState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobState {
+    pub name: String,
+    pub state: RunState,
+}
+
+/// Where a run is now. For display; it never decides an outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSnapshot {
+    pub state: RunState,
+    pub steps: Vec<StepState>,
+    pub jobs: Vec<JobState>,
+    pub log_tail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Artifact {
+    pub name: String,
+    pub url: String,
+}
+
+/// What the forge reports about the build's release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Draft,
+    Published,
+    Missing,
+}
+
+/// Who asks for a draft to be deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteBy {
+    /// The owner's command.
+    Owner,
+    /// The runner, for its own `failed-before-upload` build.
+    RunnerFailedBeforeUpload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ready,
+    FailedBeforeUpload,
+    FailedAfterUpload,
+    Unconfirmed,
+    Cancelled,
+}
+
+/// How the run itself ended, as observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    /// The provider cannot see the run (gone, unreachable).
+    Unseen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DestinationState {
+    NotAttempted,
+    /// The destination lists the build.
+    Confirmed,
+    /// Attempted, and the check could not tell.
+    Unconfirmed,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    pub name: String,
+    pub state: DestinationState,
+}
+
+/// What was observed of a finished (or unfinished) run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunEvidence {
+    pub run: RunEnd,
+    /// Some upload step began.
+    pub upload_started: bool,
+    pub destinations: Vec<Destination>,
+    pub draft_complete: bool,
+}
+
+/// The outcome of the evidence, or `None` while the run is still going.
+pub fn classify(e: &RunEvidence) -> Option<Outcome> {
+    let attempted = e.upload_started
+        || e.destinations
+            .iter()
+            .any(|d| d.state != DestinationState::NotAttempted);
+    let failed = if attempted {
+        Outcome::FailedAfterUpload
+    } else {
+        Outcome::FailedBeforeUpload
+    };
+    Some(match e.run {
+        RunEnd::Running => return None,
+        RunEnd::Cancelled => Outcome::Cancelled,
+        RunEnd::Unseen => Outcome::Unconfirmed,
+        RunEnd::Failed => failed,
+        RunEnd::Succeeded => {
+            let any = |s| e.destinations.iter().any(|d| d.state == s);
+            if any(DestinationState::Failed) {
+                Outcome::FailedAfterUpload
+            } else if any(DestinationState::Unconfirmed) {
+                Outcome::Unconfirmed
+            } else if !e.draft_complete {
+                failed
+            } else {
+                Outcome::Ready
+            }
+        }
+    })
+}
+
+/// A way of building a release. Every method takes `&self`; errors are [`ApiError`].
+pub trait ReleaseProvider: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// A dry run: what would run and what is missing.
+    fn plan(&self, r: &ReleaseRef) -> Result<Plan, ApiError>;
+    fn start(&self, r: &ReleaseRef) -> Result<RunRef, ApiError>;
+    /// The run of `tag` at `sha`: both must match.
+    fn locate(&self, tag: &str, sha: &str) -> Result<Option<RunRef>, ApiError>;
+    /// Steps, jobs and a log tail.
+    fn poll(&self, run: &RunRef) -> Result<RunSnapshot, ApiError>;
+    fn artifacts(&self, run: &RunRef) -> Result<Vec<Artifact>, ApiError>;
+    /// What was observed, with evidence per destination. See [`classify`].
+    fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError>;
+    /// Run the failed jobs again; the run to follow afterwards.
+    fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError>;
+    /// Stop the run. False when it was already over.
+    fn cancel(&self, run: &RunRef) -> Result<bool, ApiError>;
+    /// Find the run of `tag` again after a restart.
+    fn resume(&self, tag: &str) -> Result<Option<RunRef>, ApiError>;
+    /// Draft, published or missing, as the forge reports it.
+    fn visibility(&self, tag: &str) -> Result<Visibility, ApiError>;
+    /// Only on the owner's command, or by the runner for its own `failed-before-upload`
+    /// build. A published release is never deleted.
+    fn delete_draft(&self, tag: &str, by: DeleteBy) -> Result<(), ApiError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use DestinationState as D;
+
+    fn ev(run: RunEnd, up: bool, ds: &[DestinationState], draft: bool) -> RunEvidence {
+        RunEvidence {
+            run,
+            upload_started: up,
+            destinations: ds
+                .iter()
+                .map(|s| Destination {
+                    name: "d".into(),
+                    state: *s,
+                })
+                .collect(),
+            draft_complete: draft,
+        }
+    }
+
+    #[test]
+    fn the_table() {
+        use Outcome::*;
+        use RunEnd as R;
+        let cases = [
+            (ev(R::Running, true, &[D::Confirmed], true), None),
+            (ev(R::Cancelled, false, &[], false), Some(Cancelled)),
+            (ev(R::Cancelled, true, &[D::Failed], false), Some(Cancelled)),
+            (ev(R::Unseen, true, &[], false), Some(Unconfirmed)),
+            (
+                ev(R::Failed, false, &[D::NotAttempted], false),
+                Some(FailedBeforeUpload),
+            ),
+            (ev(R::Failed, true, &[], false), Some(FailedAfterUpload)),
+            (
+                ev(R::Failed, false, &[D::Unconfirmed], false),
+                Some(FailedAfterUpload),
+            ),
+            (
+                ev(R::Succeeded, true, &[D::Confirmed, D::Failed], true),
+                Some(FailedAfterUpload),
+            ),
+            (
+                ev(R::Succeeded, true, &[D::Confirmed, D::Unconfirmed], true),
+                Some(Unconfirmed),
+            ),
+            (
+                ev(R::Succeeded, true, &[D::Confirmed], false),
+                Some(FailedAfterUpload),
+            ),
+            (
+                ev(R::Succeeded, false, &[], false),
+                Some(FailedBeforeUpload),
+            ),
+            (
+                ev(R::Succeeded, true, &[D::Confirmed, D::Confirmed], true),
+                Some(Ready),
+            ),
+        ];
+        for (i, (e, want)) in cases.iter().enumerate() {
+            assert_eq!(classify(e), *want, "case {i}");
+        }
+    }
+
+    #[test]
+    fn the_trait_is_object_safe() {
+        fn _f(_: std::sync::Arc<dyn ReleaseProvider>) {}
+    }
+}
