@@ -214,6 +214,7 @@ impl AgentAdapter for OpencodeAdapter {
             effort_levels: EFFORT_LEVELS.map(String::from).to_vec(),
             usage_reports: true,
             plan_reports: false,
+            text_deltas: false,
             // To be verified against a real install (it is believed to read both).
             reads_instructions: vec!["AGENTS.md".into(), "CLAUDE.md".into()],
             skills: false,

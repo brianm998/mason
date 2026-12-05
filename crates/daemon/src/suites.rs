@@ -2107,13 +2107,13 @@ pub(crate) fn with_cargo_only(cmd: &str) -> String {
     // run that ends without writing it counts as red.
     let args = CARGO_ONLY_CARGO_ARGS.replace('"', "\\\"");
     format!(
-        "mason_log=$(mktemp); mason_rc=$(mktemp); echo 1 > \"$mason_rc\"; \
-         {{ {{ {cmd}\n}}; echo $? > \"$mason_rc\"; }} | tee \"$mason_log\"; \
-         mason_co=$(cat \"$mason_rc\"); \
+        "mason_wrap_log=$(mktemp); mason_wrap_rc=$(mktemp); echo 1 > \"$mason_wrap_rc\"; \
+         {{ {{ {cmd}\n}}; echo $? > \"$mason_wrap_rc\"; }} | tee \"$mason_wrap_log\"; \
+         mason_wrap_co=$(cat \"$mason_wrap_rc\"); \
          if [ -f scripts/cargo-only.sh ]; then \
-         MASON_CARGO_ONLY_RUN_LOG=\"$mason_log\" MASON_CARGO_ONLY_CARGO_ARGS=\"{args}\" \
-         bash scripts/cargo-only.sh run || mason_co=$?; fi; \
-         rm -f \"$mason_log\" \"$mason_rc\"; exit $mason_co"
+         MASON_CARGO_ONLY_RUN_LOG=\"$mason_wrap_log\" MASON_CARGO_ONLY_CARGO_ARGS=\"{args}\" \
+         bash scripts/cargo-only.sh run || mason_wrap_co=$?; fi; \
+         rm -f \"$mason_wrap_log\" \"$mason_wrap_rc\"; exit $mason_wrap_co"
     )
 }
 
@@ -10532,7 +10532,25 @@ mod debt_units_tests {
             "{c}"
         );
         assert!(c.contains("bash scripts/cargo-only.sh run"), "{c}");
-        assert!(c.ends_with("exit $mason_co"), "{c}");
+        assert!(c.ends_with("exit $mason_wrap_co"), "{c}");
+    }
+
+    #[test]
+    fn a_narrowed_run_of_several_groups_keeps_its_own_status_through_the_wrapper() {
+        // The narrowed command sets `mason_rc` itself (scope::expand); the wrapper's own
+        // variables must not be the same ones, or every such run read as red.
+        let dir = tempfile::tempdir().unwrap();
+        for (a, b, status) in [("true", "true", 0), ("true", "(exit 7)", 1)] {
+            let cmd = format!(
+                "mason_rc=0; ( {a} ) || mason_rc=1; ( {b} ) || mason_rc=1; [ $mason_rc -eq 0 ]"
+            );
+            let got = std::process::Command::new("/bin/sh")
+                .args(["-c", &with_cargo_only(&cmd)])
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert_eq!(got.code(), Some(status), "{cmd}");
+        }
     }
 
     #[test]

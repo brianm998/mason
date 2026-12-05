@@ -10,7 +10,8 @@
 //! comes from `MASON_STEP_KIND`). Invocation N, counted per step kind and
 //! working directory in `<script>.<kind>.<dir hash>.count`, plays turn N, so a
 //! resume plays the next turn. Actions:
-//! `{"replay": "<fixture path>"}`, `{"init": "<session id>"}`, `{"say": "..."}`,
+//! `{"replay": "<fixture path>"}`, `{"delta": "..."}` (a `text_delta` stream event: text being
+//! written, before the `say` that completes it), `{"init": "<session id>"}`, `{"say": "..."}`,
 //! `{"call": {"tool": "...", "args": {...}}}`, `{"rate_limit": {...}}` (`"resets_in": N` sets every resetsAt to N seconds after emission; or with `"windows": {id: {utilization, resetsAt}}` for several),
 //! `{"api_retry": {"attempt": 1, "status": 529}}`, `{"sleep_ms": 100}`,
 //! `{"result": {"is_error": false, "text": "...", "api_error_status": null}}`,
@@ -284,6 +285,14 @@ fn main() {
             }
             inited = true;
             finished = true;
+        } else if let Some(t) = a.get("delta").and_then(Value::as_str) {
+            let rest = json!({"session_id": sid, "parent_tool_use_id": null, "event": {
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": t}}})
+            .to_string();
+            let mut o = std::io::stdout().lock();
+            let _ = writeln!(o, "{{\"type\":\"stream_event\",{}", &rest[1..]);
+            let _ = o.flush();
         } else if let Some(t) = a.get("say").and_then(Value::as_str) {
             msgs += 1;
             message(partial, &sid, msgs, json!([{"type": "text", "text": t}]));
