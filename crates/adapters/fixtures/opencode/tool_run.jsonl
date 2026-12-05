@@ -1,0 +1,7 @@
+{"type":"step_start","sessionID":"ses_tool1","part":{"type":"step-start"}}
+{"type":"tool_use","sessionID":"ses_tool1","part":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"ls"},"output":"a.txt"}}}
+{"type":"tool_use","sessionID":"ses_tool1","part":{"type":"tool","tool":"edit","state":{"status":"completed","input":{"filePath":"/work/a.txt","oldString":"a","newString":"b"},"output":""}}}
+{"type":"step_finish","sessionID":"ses_tool1","part":{"type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"input":50,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}
+{"type":"step_start","sessionID":"ses_tool1","part":{"type":"step-start"}}
+{"type":"tool_use","sessionID":"ses_tool1","part":{"type":"tool","tool":"mason_submit_plan","state":{"status":"completed","input":{"summary":"s"},"output":"accepted"}}}
+{"type":"step_finish","sessionID":"ses_tool1","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":60,"output":5,"reasoning":0,"cache":{"read":50,"write":0}}}}
