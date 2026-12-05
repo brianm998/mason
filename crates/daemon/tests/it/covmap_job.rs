@@ -90,7 +90,9 @@ fn the_job_attributes_a_spawned_binarys_functions_to_the_test_that_spawned_it() 
     assert!(b.contains(&"crates/scratch/src/worker_b.rs::run"), "{b:?}");
     assert!(!b.contains(&"crates/scratch/src/worker_a.rs::run"), "{b:?}");
     // The job keeps what it saw of each function, and the map survives its file.
-    assert!(map.fn_hashes.contains_key("crates/scratch/src/worker_a.rs::run"));
+    assert!(map
+        .fn_hashes
+        .contains_key("crates/scratch/src/worker_a.rs::run"));
     assert_eq!(CoverageMap::decode(&map.encode()).as_ref(), Some(&map));
 
     // Selection: a change to worker_a.rs's function runs mod_a's test only, though mod_b spawns
@@ -130,8 +132,15 @@ fn the_job_attributes_a_spawned_binarys_functions_to_the_test_that_spawned_it() 
         }
     };
     let changed = vec!["crates/scratch/src/worker_a.rs".to_string()];
-    let Pick::Some(g) = select(&pkgs, &changed, &files, &read, &old, "cargo test", Some(&map))
-    else {
+    let Pick::Some(g) = select(
+        &pkgs,
+        &changed,
+        &files,
+        &read,
+        &old,
+        "cargo test",
+        Some(&map),
+    ) else {
         panic!("everything selected")
     };
     assert_eq!(
