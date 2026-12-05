@@ -128,6 +128,122 @@ pub struct View {
     pub fault: Option<Fault>,
     pub polled_ms: u64,
     pub last_error: Option<String>,
+    /// `host:port` the last poll went to.
+    pub addr: Option<String>,
+    /// When the current run of failed polls began (ms).
+    pub failing_since_ms: Option<u64>,
+    /// When the owner's `reconnect` command was last started for this lost spell (ms).
+    pub reconnect_at_ms: Option<u64>,
+    /// How the last `reconnect` went: "exit 0", "exit 3", "timed out after 60 s", ...
+    pub reconnect_result: Option<String>,
+}
+
+/// How often a lost node's `reconnect` command is run again.
+pub const RECONNECT_EVERY_MS: u64 = 15 * 60 * 1000;
+/// How long one `reconnect` run may take.
+pub const RECONNECT_LIMIT_S: u64 = 60;
+
+/// Is it time to run the `reconnect` command: the node is lost, and it has not been run yet in
+/// this spell or the last run was at least [`RECONNECT_EVERY_MS`] ago. Pure.
+pub fn reconnect_due(lost: bool, last_at_ms: Option<u64>, now_ms: u64) -> bool {
+    lost && last_at_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RECONNECT_EVERY_MS)
+}
+
+/// Whether an address is on this Mac: a relay or tunnel, not the node itself.
+fn is_loopback(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost" || host == "::1" || host.starts_with("127.")
+}
+
+/// Why a lost node is lost, for the alert and `mason node list`. Pure.
+pub fn lost_cause(v: &View) -> String {
+    let mut t = String::new();
+    if let Some(a) = &v.addr {
+        t.push_str(a);
+        t.push(' ');
+    }
+    match &v.last_error {
+        Some(e) => t.push_str(&format!("({e})")),
+        None => t.push_str("did not answer"),
+    }
+    if v.addr.as_deref().is_some_and(is_loopback) {
+        t.push_str(" (a local relay; it is down on this Mac)");
+    }
+    if let Some(ms) = v.failing_since_ms {
+        t.push_str(&format!(" since {}", clock_hm(ms)));
+    }
+    if let Some(r) = &v.reconnect_result {
+        t.push_str(&format!("; reconnect command: {r}"));
+    }
+    t
+}
+
+/// `HH:MM` (UTC) of a time in ms since the epoch.
+fn clock_hm(ms: u64) -> String {
+    let m = ms / 60_000 % 1440;
+    format!("{:02}:{:02}Z", m / 60, m % 60)
+}
+
+/// Run `cmd` through `sh -c` with the limit; how it ended, as text. Blocking.
+pub fn run_reconnect(cmd: &str, limit: Duration) -> String {
+    let mut child = match std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return format!("could not start: {e}"),
+    };
+    let end = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                return match st.code() {
+                    Some(c) => format!("exit {c}"),
+                    None => "killed by a signal".into(),
+                }
+            }
+            Ok(None) if std::time::Instant::now() >= end => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return format!("timed out after {} s", limit.as_secs());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return format!("wait failed: {e}"),
+        }
+    }
+}
+
+/// After a poll: start the owner's `reconnect` command for a lost node when it is due.
+fn maybe_reconnect(d: &Arc<Daemon>, cfg: &NodesCfg, row: &mason_store::NodeRow, now: u64) {
+    let Some(cmd) = cfg.reconnect.get(&row.name).cloned() else {
+        return;
+    };
+    let Some(v) = d.nodes.view(&row.nid) else {
+        return;
+    };
+    let lost = matches!(state_of(&v, cfg.lost_after_polls), NodeState::Lost(_));
+    if !reconnect_due(lost, v.reconnect_at_ms, now) {
+        return;
+    }
+    if let Some(v) = d.nodes.lock().views.get_mut(&row.nid) {
+        v.reconnect_at_ms = Some(now);
+        v.reconnect_result = Some("running".into());
+    }
+    tracing::warn!("node {} is lost: running its reconnect command", row.name);
+    let (d, nid, name) = (d.clone(), row.nid.clone(), row.name.clone());
+    std::thread::spawn(move || {
+        let r = run_reconnect(&cmd, Duration::from_secs(RECONNECT_LIMIT_S));
+        tracing::warn!("node {name}: reconnect command ended: {r}");
+        if let Some(v) = d.nodes.lock().views.get_mut(&nid) {
+            v.reconnect_result = Some(r);
+        }
+        d.poke();
+    });
 }
 
 /// A poll that got an answer, but not a good one.
@@ -495,6 +611,14 @@ async fn poll_one(
             v.last_error = Some(e.to_string());
         }
     }
+    v.addr = Some(format!("{host}:{port}"));
+    if v.failures == 0 {
+        v.failing_since_ms = None;
+        v.reconnect_at_ms = None;
+        v.reconnect_result = None;
+    } else if v.failing_since_ms.is_none() {
+        v.failing_since_ms = Some(v.polled_ms);
+    }
     v
 }
 
@@ -507,6 +631,7 @@ pub async fn poll_once(d: &Arc<Daemon>) {
         return;
     };
     let needs = wanted_needs(d, &cfg);
+    let rows_again = rows.clone();
     let mut set = tokio::task::JoinSet::new();
     for row in rows {
         let (d, cfg, id) = (d.clone(), cfg.clone(), identity.clone());
@@ -519,6 +644,9 @@ pub async fn poll_once(d: &Arc<Daemon>) {
     while let Some(Ok((nid, v))) = set.join_next().await {
         set_capacity(d, &nid, &v, cfg.lost_after_polls);
         d.nodes.set_view(&nid, v);
+        if let Some(r) = rows_again.iter().find(|r| r.nid == nid) {
+            maybe_reconnect(d, &cfg, r, now_ms());
+        }
     }
     push_runtimes(d, &cfg);
 }
@@ -908,7 +1036,14 @@ pub fn alerts_for(
         .filter_map(|r| {
             let v = views.get(&r.nid)?;
             let (what, text) = match state_of(v, lost_after) {
-                NodeState::Lost(_) => ("lost", format!("node {} went away", r.name)),
+                NodeState::Lost(_) => (
+                    "lost",
+                    if v.last_error.is_none() && v.addr.is_none() {
+                        format!("node {} went away", r.name)
+                    } else {
+                        format!("node {} went away: {}", r.name, lost_cause(v))
+                    },
+                ),
                 NodeState::Incompatible(why) => (
                     "incompatible",
                     format!(
@@ -1140,7 +1275,11 @@ fn row_json(row: &mason_store::NodeRow, v: &View, cfg: &NodesCfg, goal: Option<&
         "runtime_sha": s["runtime_sha"], "node_proto": s["node_proto"],
         "name": row.name, "nid": row.nid, "host": row.host, "port": row.port,
         "paired": true, "paired_at": row.paired_at,
-        "state": state.text(), "usable": state.usable(),
+        "state": match &state {
+            NodeState::Lost(_) => format!("{}: {}", state.text(), lost_cause(v)),
+            _ => state.text(),
+        },
+        "usable": state.usable(),
         "accepting": s["accepting"], "why_not": s["why_not"],
         "arch": s["arch"], "os": s["os"], "cores": s["cores"], "version": s["version"],
         "cpu_pct": s["cpu_pct"], "other_cpu_pct": s["other_cpu_pct"],
@@ -1730,6 +1869,63 @@ mod tests {
                 "protocol {proto} holding it"
             );
         }
+    }
+
+    #[test]
+    fn a_lost_alert_names_the_address_and_a_local_relay() {
+        let row = mason_store::NodeRow {
+            nid: "n1".into(),
+            name: "marmot".into(),
+            host: "127.0.0.1".into(),
+            port: 17425,
+            fingerprint: "f".into(),
+            paired_at: 0,
+        };
+        let v = View {
+            failures: 2128,
+            last_error: Some("connection refused".into()),
+            addr: Some("127.0.0.1:17425".into()),
+            failing_since_ms: Some(18 * 3_600_000 + 58 * 60_000),
+            ..View::default()
+        };
+        let a = alerts_for(&[row], &BTreeMap::from([("n1".to_string(), v)]), 6);
+        assert!(
+            a[0].2.starts_with("node marmot went away: 127.0.0.1:17425"),
+            "{a:?}"
+        );
+        assert!(a[0].2.contains("connection refused") && a[0].2.contains("local relay"));
+        assert!(a[0].2.contains("since 18:58"), "{a:?}");
+        let far = View {
+            addr: Some("10.0.0.5:7425".into()),
+            ..View::default()
+        };
+        assert!(!lost_cause(&far).contains("local relay"));
+    }
+
+    #[test]
+    fn reconnect_runs_once_per_lost_spell_then_every_fifteen_minutes() {
+        assert!(!reconnect_due(false, None, 0));
+        assert!(reconnect_due(true, None, 1_000));
+        assert!(!reconnect_due(
+            true,
+            Some(1_000),
+            1_000 + RECONNECT_EVERY_MS - 1
+        ));
+        assert!(reconnect_due(true, Some(1_000), 1_000 + RECONNECT_EVERY_MS));
+    }
+
+    #[test]
+    fn the_reconnect_command_runs_and_its_exit_is_reported() {
+        let dir = std::env::temp_dir().join(format!("mason-reconnect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran");
+        let r = run_reconnect(
+            &format!("touch '{}'; exit 3", marker.display()),
+            Duration::from_secs(30),
+        );
+        assert_eq!(r, "exit 3");
+        assert!(marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

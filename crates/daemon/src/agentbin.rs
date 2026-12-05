@@ -28,9 +28,9 @@ use std::time::SystemTime;
 /// The binary a project's agent steps run: which key names it, and what it is run as.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wanted {
-    /// `claude` or `codex`: the name looked up on `PATH` when the key is not set.
+    /// `claude`, `codex` or `opencode`: the name looked up on `PATH` when the key is not set.
     pub cli: &'static str,
-    /// `claude_bin` or `codex_bin`.
+    /// `claude_bin`, `codex_bin` or `opencode_bin`.
     pub key: &'static str,
     pub program: PathBuf,
 }
