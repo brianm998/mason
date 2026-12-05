@@ -1,0 +1,2 @@
+# exit-scripts: no coverage map yet; running all 911
+all
