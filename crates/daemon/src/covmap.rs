@@ -1,21 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A run-time coverage map of a directory integration target (#656, decision 0721).
+//! A run-time coverage map of every cargo test of the workspace (#656, decisions 0721, 1655).
 //!
-//! `affected.rs` can only guess, from the words in a module's source, which modules of the
-//! daemon's `it` executable a change reaches: every module can spawn `masond`. This records
-//! what each module really ran. A job builds the package with `-C instrument-coverage`, runs
-//! the target one module at a time with every child process writing profiles to that module's
-//! own directory, and keeps module -> the `src` files with a covered line, with the commit it
-//! was made on. Selection uses the map where it can and falls back to the name scan.
+//! Which tests a change can affect is not something a word scan can say: every integration test
+//! of the daemon boots a daemon. So a job builds the workspace with `-C instrument-coverage`,
+//! runs each test of every test binary (each library's and binary's unit tests and each
+//! integration target) on its own with its own profile directory, and keeps per test the
+//! functions it executed (`path::fn` keys) and, where `strace` is there, the tracked files it
+//! opened. Per function and per file outside functions it also keeps a hash of the text it saw,
+//! so a later map can carry over every entry whose functions did not change (decision 1655), and
+//! so selection can see a test whose own text differs now. Selection (`affected.rs`) uses the map
+//! where it knows and runs the test, or the whole binary, where it does not.
 
+use crate::affected::Pkg;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// A map older than this is not used (seconds).
+pub use crate::covtext::hash_text;
+
+/// A map older than this is not used (seconds). Each map is made at a commit, with every test
+/// either measured there or carried over from an older map with its functions unchanged, so a
+/// map is as good as its age says (the daemon asks for a new one every day while sources change).
 pub const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+
+/// The file format this code writes. A file with no `version=` line is the `it`-only format of
+/// before decision 1655 (version 1): it decodes as a map that covers `mason-daemon/it` and
+/// nothing else.
+pub const FORMAT: u32 = 2;
+
+/// The binary the version 1 format was about.
+const LEGACY_BIN: &str = "mason-daemon/it";
 
 /// Where the daemon keeps the map file, set once at start. `None`: no map is ever used.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -35,195 +51,456 @@ pub fn load_fresh(now_secs: u64) -> Option<CoverageMap> {
     (now_secs.saturating_sub(m.made_at) <= MAX_AGE_SECS).then_some(m)
 }
 
+/// The id of a test binary: `pkg/lib` (unit tests of the library), `pkg/bin:name` (of a binary),
+/// `pkg/target` (an integration test target).
+pub fn bin_id(pkg: &str, kind: &str, name: &str) -> String {
+    match kind {
+        "lib" | "rlib" | "proc-macro" | "dylib" | "cdylib" | "staticlib" => format!("{pkg}/lib"),
+        "bin" => format!("{pkg}/bin:{name}"),
+        _ => format!("{pkg}/{name}"),
+    }
+}
+
+/// The key of a test in the map: its binary, a slash, its full libtest name.
+pub fn test_key(bin: &str, name: &str) -> String {
+    format!("{bin}/{name}")
+}
+
+/// A test key split into its binary and its name. The binary is the package and the target, and
+/// neither holds a `/`.
+pub fn split_key(key: &str) -> Option<(&str, &str)> {
+    let first = key.find('/')?;
+    let second = first + 1 + key[first + 1..].find('/')?;
+    Some((&key[..second], &key[second + 1..]))
+}
+
+/// What a test did, as ids into the map's symbol table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Entry {
+    /// The functions it executed, sorted.
+    fns: Vec<u32>,
+    /// The tracked paths it opened (a directory ends in `/`), sorted.
+    reads: Vec<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoverageMap {
     /// The commit the map was made on.
     pub commit: String,
     /// Unix seconds.
     pub made_at: u64,
-    /// The target's root file (`crates/daemon/tests/it/main.rs`).
-    pub target: String,
-    /// A hash of that root file's text: the module list changed when it differs.
-    pub main_hash: u64,
-    /// Module name -> workspace-relative `src` files with any covered line.
-    pub modules: BTreeMap<String, BTreeSet<String>>,
-    /// Module name -> [`hash_text`] of the module's own source text when the map was made. A
-    /// module whose text still hashes so keeps its entries; a new or changed one runs whole.
-    /// Empty for a map made before #1585: then `main_hash` decides for the whole target.
+    /// [`FORMAT`], or 1 for a map decoded from the old `it`-only format.
+    pub version: u32,
+    /// The binaries the map covers (see [`bin_id`]) and each one's root source file.
+    pub bins: BTreeMap<String, String>,
+    /// Whether the job could record which files the tests opened (`strace` was there). Without
+    /// it a changed file that is not Rust says nothing about the tests that read it.
+    pub reads_measured: bool,
+    /// Per binary, the non-Rust files its compilation read (`include_str!` and the like), from
+    /// the compiler's dependency file. A change to one reaches the whole binary.
+    pub inputs: BTreeMap<String, BTreeSet<String>>,
+    /// Function key -> hash of the function's text when the map was made ([`crate::covtext`]).
+    pub fn_hashes: BTreeMap<String, u64>,
+    /// Rust file -> hash of what it holds outside its functions, for every Rust file of the
+    /// workspace at the map's commit. A file in it is one the map knows.
+    pub file_hashes: BTreeMap<String, u64>,
+    /// Version 1 only: module of the `it` target -> hash of the module's text.
     pub mod_hashes: BTreeMap<String, u64>,
-    /// Full test name (`module::test`) -> the functions it ran, as `path::fn` keys
-    /// ([`fn_key`]). Empty for a map made before #1585.
-    pub tests: BTreeMap<String, BTreeSet<String>>,
-    /// Module name -> text hash, for modules a stopped run did not finish (#1618). They have no
-    /// entry in `modules`, `mod_hashes` or `tests`, so selection runs them whole; the hash lets a
-    /// later pass carry the module over from an older map when nothing it ran has changed.
-    pub pending: BTreeMap<String, u64>,
+    /// Tests the job listed but did not finish measuring, as test keys, or `bin/module::` for a
+    /// whole module of a version 1 map. Selection always runs them: nothing is known of them.
+    pub pending: BTreeSet<String>,
+    syms: Vec<String>,
+    sym_ix: BTreeMap<String, u32>,
+    tests: BTreeMap<String, Entry>,
 }
 
-/// FNV-1a, enough to see a changed `main.rs`. Trailing whitespace is left out: the daemon reads
-/// the file through `git show`, whose output `git::run` trims, while the job that makes the map
-/// reads it from disk. Hashing both as they came made every map from GitHub "not the one the
-/// daemon saw".
-pub fn hash_text(t: &str) -> u64 {
-    t.trim_end().bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ b as u64).wrapping_mul(0x100000001b3)
-    })
+fn enc_ids(ids: &[u32]) -> String {
+    let mut prev = 0u32;
+    let mut out = vec![];
+    for id in ids {
+        out.push(radix36(id - prev));
+        prev = *id;
+    }
+    out.join(" ")
+}
+
+fn radix36(mut n: u32) -> String {
+    if n == 0 {
+        return "0".into();
+    }
+    let mut d = vec![];
+    while n > 0 {
+        d.push(std::char::from_digit(n % 36, 36).unwrap_or('0'));
+        n /= 36;
+    }
+    d.iter().rev().collect()
+}
+
+fn dec_ids<'a>(words: impl Iterator<Item = &'a str>) -> Option<Vec<u32>> {
+    let mut prev = 0u32;
+    let mut out = vec![];
+    for w in words {
+        prev = prev.checked_add(u32::from_str_radix(w, 36).ok()?)?;
+        out.push(prev);
+    }
+    Some(out)
 }
 
 impl CoverageMap {
+    /// An empty map of the current format, made at `commit` at `made_at` (unix seconds).
+    pub fn new(commit: &str, made_at: u64) -> CoverageMap {
+        CoverageMap {
+            commit: commit.into(),
+            made_at,
+            version: FORMAT,
+            ..Default::default()
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(i) = self.sym_ix.get(s) {
+            return *i;
+        }
+        let i = self.syms.len() as u32;
+        self.syms.push(s.to_string());
+        self.sym_ix.insert(s.to_string(), i);
+        i
+    }
+
+    /// Record a measured test of `bin`: `name` is its full libtest name, `fns` the functions it
+    /// executed ([`fn_key`]), `reads` the tracked paths it opened.
+    pub fn insert_test(
+        &mut self,
+        bin: &str,
+        name: &str,
+        fns: &BTreeSet<String>,
+        reads: &BTreeSet<String>,
+    ) {
+        let mut f: Vec<u32> = fns.iter().map(|k| self.intern(k)).collect();
+        let mut r: Vec<u32> = reads.iter().map(|k| self.intern(k)).collect();
+        f.sort_unstable();
+        r.sort_unstable();
+        self.tests
+            .insert(test_key(bin, name), Entry { fns: f, reads: r });
+    }
+
+    /// Carry a test over from `from` as it stands there.
+    pub fn copy_test(&mut self, from: &CoverageMap, key: &str) {
+        if !from.tests.contains_key(key) {
+            return;
+        }
+        let fns: BTreeSet<String> = from.fns_of(key).map(String::from).collect();
+        let reads: BTreeSet<String> = from.reads_of(key).map(String::from).collect();
+        let (bin, name) = split_key(key).unwrap_or((key, ""));
+        for k in &fns {
+            if let Some(h) = from.fn_hashes.get(k) {
+                self.fn_hashes.insert(k.clone(), *h);
+            }
+        }
+        self.insert_test(bin, name, &fns, &reads);
+    }
+
+    fn sym(&self, i: u32) -> &str {
+        self.syms.get(i as usize).map_or("", String::as_str)
+    }
+
+    /// The full keys of the tests the map holds.
+    pub fn test_keys(&self) -> impl Iterator<Item = &str> {
+        self.tests.keys().map(String::as_str)
+    }
+
+    pub fn has_test(&self, key: &str) -> bool {
+        self.tests.contains_key(key)
+    }
+
+    /// How many tests the map holds in all, and for `bin`.
+    pub fn test_count(&self) -> usize {
+        self.tests.len()
+    }
+
+    pub fn tests_of_bin<'a>(&'a self, bin: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        let prefix = format!("{bin}/");
+        self.tests
+            .keys()
+            .filter(move |k| k.starts_with(&prefix))
+            .map(move |k| &k[bin.len() + 1..])
+    }
+
+    /// The functions test `key` executed.
+    pub fn fns_of<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> + 'a {
+        self.tests
+            .get(key)
+            .into_iter()
+            .flat_map(|e| e.fns.iter())
+            .map(|i| self.sym(*i))
+    }
+
+    /// The paths test `key` opened.
+    pub fn reads_of<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> + 'a {
+        self.tests
+            .get(key)
+            .into_iter()
+            .flat_map(|e| e.reads.iter())
+            .map(|i| self.sym(*i))
+    }
+
+    /// Does the map cover binary `bin`: did the job list and measure its tests?
+    pub fn covers(&self, bin: &str) -> bool {
+        self.bins.contains_key(bin)
+    }
+
+    /// The tests of `bin` that executed any function of `keys`, by name.
+    pub fn tests_running<'a>(&'a self, bin: &'a str, keys: &BTreeSet<String>) -> BTreeSet<&'a str> {
+        let ids: BTreeSet<u32> = keys
+            .iter()
+            .filter_map(|k| self.sym_ix.get(k.as_str()).copied())
+            .collect();
+        self.tests_where(bin, |e| e.fns.iter().any(|i| ids.contains(i)))
+    }
+
+    /// The tests of `bin` that executed any function of any of `files`.
+    pub fn tests_in_files<'a>(
+        &'a self,
+        bin: &'a str,
+        files: &BTreeSet<String>,
+    ) -> BTreeSet<&'a str> {
+        let prefixes: Vec<String> = files.iter().map(|f| format!("{f}::")).collect();
+        let ids: BTreeSet<u32> = self
+            .syms
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| prefixes.iter().any(|p| s.starts_with(p.as_str())))
+            .map(|(i, _)| i as u32)
+            .collect();
+        self.tests_where(bin, |e| e.fns.iter().any(|i| ids.contains(i)))
+    }
+
+    /// The tests of `bin` that opened `path` (a directory with a trailing slash).
+    pub fn tests_reading<'a>(&'a self, bin: &'a str, path: &str) -> BTreeSet<&'a str> {
+        let Some(id) = self.sym_ix.get(path).copied() else {
+            return BTreeSet::new();
+        };
+        self.tests_where(bin, |e| e.reads.binary_search(&id).is_ok())
+    }
+
+    fn tests_where<'a>(&'a self, bin: &'a str, f: impl Fn(&Entry) -> bool) -> BTreeSet<&'a str> {
+        let prefix = format!("{bin}/");
+        self.tests
+            .iter()
+            .filter(|(k, e)| k.starts_with(&prefix) && f(e))
+            .map(|(k, _)| &k[prefix.len()..])
+            .collect()
+    }
+
+    /// Does the map know `file`: has it a hash for it or a test that ran a function in it?
+    pub fn knows(&self, file: &str) -> bool {
+        self.file_hashes.contains_key(file) || {
+            let p = format!("{file}::");
+            self.syms.iter().any(|s| s.starts_with(&p))
+        }
+    }
+
+    /// Did a run stop before every test was measured?
+    pub fn partial(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The old `it`-only format (no function hashes: a test's own text is judged by its module's).
+    pub fn legacy(&self) -> bool {
+        self.version < 2
+    }
+
     pub fn encode(&self) -> String {
         let mut s = format!(
-            "commit={}\nmade_at={}\ntarget={}\nmain_hash={}\n",
-            self.commit, self.made_at, self.target, self.main_hash
+            "version={FORMAT}\ncommit={}\nmade_at={}\nreads={}\n",
+            self.commit,
+            self.made_at,
+            u8::from(self.reads_measured)
         );
-        for (m, files) in &self.modules {
+        for (b, root) in &self.bins {
+            s.push_str(&format!("bin {b} {root}\n"));
+        }
+        for (b, files) in &self.inputs {
             let f: Vec<&str> = files.iter().map(String::as_str).collect();
-            s.push_str(&format!("mod {m} {}\n", f.join(" ")));
+            s.push_str(&format!("input {b} {}\n", f.join(" ")));
         }
-        for (m, h) in &self.mod_hashes {
-            s.push_str(&format!("hash {m} {h}\n"));
+        for (f, h) in &self.file_hashes {
+            s.push_str(&format!("file {f} {h}\n"));
         }
-        for (t, fns) in &self.tests {
-            let f: Vec<&str> = fns.iter().map(String::as_str).collect();
-            s.push_str(&format!("test {t} {}\n", f.join(" ")));
+        for (i, sym) in self.syms.iter().enumerate() {
+            let _ = i;
+            match self.fn_hashes.get(sym) {
+                Some(h) => s.push_str(&format!("f {h} {sym}\n")),
+                None if sym.contains("::") => s.push_str(&format!("f 0 {sym}\n")),
+                None => s.push_str(&format!("p {sym}\n")),
+            }
         }
-        for (m, h) in &self.pending {
-            s.push_str(&format!("pending {m} {h}\n"));
+        for (k, e) in &self.tests {
+            s.push_str(&format!(
+                "test {k} {} | {}\n",
+                enc_ids(&e.fns),
+                enc_ids(&e.reads)
+            ));
+        }
+        for k in &self.pending {
+            s.push_str(&format!("pending {k}\n"));
         }
         s
     }
 
     pub fn decode(text: &str) -> Option<CoverageMap> {
+        if text.lines().any(|l| l.starts_with("version=")) {
+            Self::decode_v2(text)
+        } else {
+            Self::decode_v1(text)
+        }
+    }
+
+    fn decode_v2(text: &str) -> Option<CoverageMap> {
         let mut m = CoverageMap::default();
         let mut seen = 0;
         for line in text.lines() {
-            if let Some(r) = line.strip_prefix("mod ") {
+            if let Some(r) = line.strip_prefix("bin ") {
                 let mut w = r.split_whitespace();
-                let name = w.next()?.to_string();
-                m.modules.insert(name, w.map(String::from).collect());
-            } else if let Some(r) = line.strip_prefix("hash ") {
+                let b = w.next()?.to_string();
+                m.bins.insert(b, w.next().unwrap_or("").to_string());
+            } else if let Some(r) = line.strip_prefix("input ") {
                 let mut w = r.split_whitespace();
-                let name = w.next()?.to_string();
-                m.mod_hashes.insert(name, w.next()?.parse().ok()?);
-            } else if let Some(r) = line.strip_prefix("pending ") {
+                let b = w.next()?.to_string();
+                m.inputs.insert(b, w.map(String::from).collect());
+            } else if let Some(r) = line.strip_prefix("file ") {
                 let mut w = r.split_whitespace();
-                let name = w.next()?.to_string();
-                m.pending.insert(name, w.next()?.parse().ok()?);
+                let f = w.next()?.to_string();
+                m.file_hashes.insert(f, w.next()?.parse().ok()?);
+            } else if let Some(r) = line.strip_prefix("f ") {
+                let (h, k) = r.split_once(' ')?;
+                let h: u64 = h.parse().ok()?;
+                let k = k.trim();
+                let i = m.intern(k);
+                if h != 0 {
+                    m.fn_hashes.insert(m.sym(i).to_string(), h);
+                }
+            } else if let Some(r) = line.strip_prefix("p ") {
+                m.intern(r.trim());
             } else if let Some(r) = line.strip_prefix("test ") {
-                let mut w = r.split_whitespace();
-                let name = w.next()?.to_string();
-                m.tests.insert(name, w.map(String::from).collect());
+                let (k, ids) = r.split_once(' ')?;
+                let (f, rd) = ids.split_once('|').unwrap_or((ids, ""));
+                let fns = dec_ids(f.split_whitespace())?;
+                let reads = dec_ids(rd.split_whitespace())?;
+                let max = m.syms.len() as u32;
+                if fns.iter().chain(&reads).any(|i| *i >= max) {
+                    return None;
+                }
+                m.tests.insert(k.to_string(), Entry { fns, reads });
+            } else if let Some(r) = line.strip_prefix("pending ") {
+                m.pending.insert(r.trim().to_string());
             } else if let Some((k, v)) = line.split_once('=') {
                 match k {
+                    "version" => {
+                        m.version = v.parse().ok()?;
+                        if m.version != FORMAT {
+                            return None;
+                        }
+                    }
                     "commit" => m.commit = v.into(),
                     "made_at" => m.made_at = v.parse().ok()?,
-                    "target" => m.target = v.into(),
-                    "main_hash" => m.main_hash = v.parse().ok()?,
+                    "reads" => m.reads_measured = v == "1",
                     _ => continue,
                 }
                 seen += 1;
             }
         }
+        (seen >= 3 && !m.commit.is_empty()).then_some(m)
+    }
+
+    /// The format before decision 1655: one `it` target, `mod`/`hash`/`test`/`pending` lines.
+    fn decode_v1(text: &str) -> Option<CoverageMap> {
+        let mut m = CoverageMap {
+            version: 1,
+            ..Default::default()
+        };
+        let mut target = String::new();
+        let mut seen = 0;
+        for line in text.lines() {
+            if let Some(r) = line.strip_prefix("mod ") {
+                // The files a module had a covered line in: the map knows them (hash 0).
+                for f in r.split_whitespace().skip(1) {
+                    m.file_hashes.entry(f.to_string()).or_insert(0);
+                }
+            } else if let Some(r) = line.strip_prefix("hash ") {
+                let mut w = r.split_whitespace();
+                let name = w.next()?.to_string();
+                m.mod_hashes.insert(name, w.next()?.parse().ok()?);
+            } else if let Some(r) = line.strip_prefix("pending ") {
+                let name = r.split_whitespace().next()?;
+                m.pending.insert(format!("{LEGACY_BIN}/{name}::"));
+            } else if let Some(r) = line.strip_prefix("test ") {
+                let mut w = r.split_whitespace();
+                let name = w.next()?.to_string();
+                let fns: BTreeSet<String> = w.map(String::from).collect();
+                m.insert_test(LEGACY_BIN, &name, &fns, &BTreeSet::new());
+            } else if let Some((k, v)) = line.split_once('=') {
+                match k {
+                    "commit" => m.commit = v.into(),
+                    "made_at" => m.made_at = v.parse().ok()?,
+                    "target" => target = v.into(),
+                    "main_hash" => {}
+                    _ => continue,
+                }
+                seen += 1;
+            }
+        }
+        m.bins.insert(LEGACY_BIN.to_string(), target);
         (seen >= 4 && !m.commit.is_empty()).then_some(m)
     }
 
-    /// The modules whose covered set holds `file`.
-    pub fn modules_of<'a>(&'a self, file: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.modules
-            .iter()
-            .filter(move |(_, f)| f.contains(file))
-            .map(|(m, _)| m.as_str())
-    }
-
-    /// Does the map's entry for module `m` (text `text` now) still stand? With per-module hashes
-    /// the module's own text decides; a map without them lists the module or does not.
-    pub fn module_fits(&self, m: &str, text: &str) -> bool {
-        if self.mod_hashes.is_empty() {
-            self.modules.contains_key(m)
-        } else {
-            self.mod_hashes.get(m) == Some(&hash_text(text))
+    /// Put in `other`'s tests, hashes and the rest (shards of one map, or an older map's entries).
+    pub fn absorb(&mut self, other: &CoverageMap) {
+        self.reads_measured |= other.reads_measured;
+        for (b, r) in &other.bins {
+            self.bins.entry(b.clone()).or_insert_with(|| r.clone());
         }
-    }
-
-    /// Did a run stop before every module was measured?
-    pub fn partial(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    /// Does the map hold per-test function sets?
-    pub fn has_tests(&self) -> bool {
-        !self.tests.is_empty()
-    }
-
-    /// Does any test's function set name `key` (see [`fn_key`])?
-    pub fn knows_fn(&self, key: &str) -> bool {
-        self.tests.values().any(|f| f.contains(key))
-    }
-
-    /// The tests of module `m` (`m::...`) whose function set holds any of `keys`.
-    pub fn tests_running<'a>(
-        &'a self,
-        m: &'a str,
-        keys: &'a BTreeSet<String>,
-    ) -> impl Iterator<Item = &'a str> + 'a {
-        let prefix = format!("{m}::");
-        self.tests
-            .iter()
-            .filter(move |(t, f)| t.starts_with(&prefix) && keys.iter().any(|k| f.contains(k)))
-            .map(|(t, _)| t.as_str())
-    }
-
-    /// How many tests the map holds for module `m`.
-    pub fn tests_in(&self, m: &str) -> usize {
-        let prefix = format!("{m}::");
-        self.tests.keys().filter(|t| t.starts_with(&prefix)).count()
-    }
-
-    /// Does any module's set name `file`?
-    pub fn knows(&self, file: &str) -> bool {
-        self.modules.values().any(|f| f.contains(file))
-    }
-}
-
-/// The files of an lcov report with at least one line run, as paths under `root`, keeping only
-/// `crates/<name>/src/...` ones.
-pub fn lcov_files(lcov: &str, root: &Path) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut cur: Option<String> = None;
-    let mut hit = false;
-    let mut flush = |cur: &mut Option<String>, hit: &mut bool| {
-        if let (Some(f), true) = (cur.take(), *hit) {
-            out.insert(f);
+        for (b, f) in &other.inputs {
+            self.inputs
+                .entry(b.clone())
+                .or_default()
+                .extend(f.iter().cloned());
         }
-        *hit = false;
-    };
-    for line in lcov.lines() {
-        if let Some(f) = line.strip_prefix("SF:") {
-            flush(&mut cur, &mut hit);
-            cur = Path::new(f)
-                .strip_prefix(root)
-                .ok()
-                .map(|r| r.to_string_lossy().into_owned())
-                .filter(|r| {
-                    r.strip_prefix("crates/")
-                        .is_some_and(|x| x.contains("/src/"))
-                });
-        } else if let Some(r) = line.strip_prefix("DA:") {
-            if r.split(',').nth(1).and_then(|c| c.parse::<u64>().ok()) > Some(0) {
-                hit = true;
+        for (f, h) in &other.file_hashes {
+            self.file_hashes.entry(f.clone()).or_insert(*h);
+        }
+        for (k, h) in &other.fn_hashes {
+            self.fn_hashes.entry(k.clone()).or_insert(*h);
+        }
+        self.pending.extend(other.pending.iter().cloned());
+        let keys: Vec<String> = other.tests.keys().cloned().collect();
+        for k in keys {
+            if !self.tests.contains_key(&k) {
+                self.copy_test(other, &k);
             }
-        } else if line == "end_of_record" {
-            flush(&mut cur, &mut hit);
+        }
+        // A test one shard measured is not pending in another.
+        let held: Vec<String> = self.tests.keys().cloned().collect();
+        for k in held {
+            self.pending.remove(&k);
         }
     }
-    flush(&mut cur, &mut hit);
-    out
 }
 
 /// The key a function has in the map: its file and its bare name. Two functions of a file with
 /// one name share a key, which only widens a selection.
 pub fn fn_key(file: &str, name: &str) -> String {
     format!("{file}::{name}")
+}
+
+/// The file of a function key.
+pub fn key_file(key: &str) -> &str {
+    key.rsplit_once("::").map_or(key, |(f, _)| f)
+}
+
+/// The bare name of a function key.
+pub fn key_name(key: &str) -> &str {
+    key.rsplit_once("::").map_or(key, |(_, n)| n)
 }
 
 /// The bare function name in a mangled symbol (legacy `_ZN..E` or v0 `_R..`): the last
@@ -286,7 +563,7 @@ pub fn bare_fn_name(sym: &str) -> Option<String> {
 }
 
 /// What one `llvm-cov export` (JSON) says a run executed: the `path::fn` keys of every function
-/// with a nonzero count in a `crates/<name>/src/` file under `root`, and those files.
+/// with a nonzero count in a Rust file under `root` (not under `target/`), and those files.
 pub fn covered_functions(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut fns = BTreeSet::new();
     let mut files = BTreeSet::new();
@@ -302,10 +579,7 @@ pub fn covered_functions(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet
                 .as_str()
                 .and_then(|p| Path::new(p).strip_prefix(root).ok())
                 .map(|r| r.to_string_lossy().into_owned())
-                .filter(|r| {
-                    r.strip_prefix("crates/")
-                        .is_some_and(|x| x.contains("/src/"))
-                })
+                .filter(|r| r.ends_with(".rs") && !r.starts_with("target/"))
             else {
                 continue;
             };
@@ -318,35 +592,152 @@ pub fn covered_functions(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet
     (fns, files)
 }
 
-/// Full test names from `<test exe> --list` output (`mod::test_name: test`), modules only.
+/// Full test names from `<test exe> --list` output (`mod::test_name: test`).
 pub fn tests_listed(list: &str) -> Vec<String> {
     list.lines()
         .filter_map(|l| l.strip_suffix(": test"))
-        .filter(|l| l.contains("::"))
         .map(String::from)
         .collect()
 }
 
-/// Module names from `<test exe> --list` output (`mod::test_name: test`).
-pub fn modules_listed(list: &str) -> BTreeSet<String> {
-    list.lines()
-        .filter_map(|l| l.strip_suffix(": test"))
-        .filter_map(|l| l.split_once("::").map(|(m, _)| m.to_string()))
-        .collect()
+/// A test executable the build made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exe {
+    /// The directory of the package's `Cargo.toml`, as cargo said it (absolute).
+    pub manifest_dir: String,
+    /// The target's name and its first kind (`lib`, `bin`, `test`, ...).
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    /// Built to run tests (`profile.test`).
+    pub is_test: bool,
 }
 
-/// Paths of the executables in `cargo ... --message-format=json` output.
-pub fn executables(json_lines: &str) -> Vec<(String, String, bool)> {
+/// The executables in `cargo ... --message-format=json` output.
+pub fn executables(json_lines: &str) -> Vec<Exe> {
     json_lines
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter(|v| v["reason"] == "compiler-artifact")
         .filter_map(|v| {
-            let exe = v["executable"].as_str()?.to_string();
-            let name = v["target"]["name"].as_str()?.to_string();
-            Some((name, exe, v["profile"]["test"].as_bool().unwrap_or(false)))
+            let path = v["executable"].as_str()?.to_string();
+            let manifest = v["manifest_path"].as_str()?;
+            Some(Exe {
+                manifest_dir: Path::new(manifest).parent()?.to_string_lossy().into_owned(),
+                name: v["target"]["name"].as_str()?.to_string(),
+                kind: v["target"]["kind"][0].as_str()?.to_string(),
+                path,
+                is_test: v["profile"]["test"].as_bool().unwrap_or(false),
+            })
         })
         .collect()
+}
+
+/// The tracked paths a test opened, from `strace -f -e trace=file` output. A path under `root`
+/// (or relative, taken from `cwd`) that is tracked is kept as it is; a directory that holds
+/// tracked files, with a trailing slash. Calls that failed count: a test that looks for a file
+/// depends on it being absent.
+pub fn reads_from_strace(
+    out: &str,
+    root: &Path,
+    cwd: &Path,
+    tracked: &BTreeSet<String>,
+    dirs: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for line in out.lines() {
+        let Some(open) = line.find('(') else { continue };
+        let head = line[..open].trim();
+        let call = head.rsplit(' ').next().unwrap_or(head);
+        if !matches!(
+            call,
+            "open"
+                | "openat"
+                | "openat2"
+                | "execve"
+                | "stat"
+                | "lstat"
+                | "newfstatat"
+                | "fstatat64"
+                | "statx"
+                | "access"
+                | "faccessat"
+                | "faccessat2"
+                | "readlink"
+                | "readlinkat"
+        ) {
+            continue;
+        }
+        let args = &line[open + 1..];
+        let Some(q1) = args.find('"') else { continue };
+        let Some(q2) = args[q1 + 1..].find('"') else {
+            continue;
+        };
+        let path = &args[q1 + 1..q1 + 1 + q2];
+        // `openat(3, "x")` is relative to a descriptor we cannot see.
+        let before = &args[..q1];
+        if !path.starts_with('/') && before.contains(',') && !before.contains("AT_FDCWD") {
+            continue;
+        }
+        let abs = if path.starts_with('/') {
+            PathBuf::from(path)
+        } else {
+            cwd.join(path)
+        };
+        let mut parts: Vec<std::ffi::OsString> = vec![];
+        for c in abs.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    parts.pop();
+                }
+                std::path::Component::CurDir | std::path::Component::RootDir => {}
+                other => parts.push(other.as_os_str().to_os_string()),
+            }
+        }
+        let norm = PathBuf::from("/").join(parts.iter().collect::<PathBuf>());
+        let Ok(rel) = norm.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().into_owned();
+        if tracked.contains(&rel) {
+            found.insert(rel);
+        } else if dirs.contains(&rel) {
+            found.insert(format!("{rel}/"));
+        }
+    }
+    found
+}
+
+/// The files a Makefile-style dependency file (`.d`, what `rustc --emit=dep-info` writes) lists
+/// after the first colon, with `\ ` for a space in a name.
+pub fn dep_info_files(text: &str) -> Vec<String> {
+    let joined = text.replace("\\\n", " ");
+    let Some((_, deps)) = joined.split_once(": ") else {
+        return vec![];
+    };
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut chars = deps.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&' ') => {
+                cur.push(' ');
+                chars.next();
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    // Later rules (`file:` with no inputs) only name files again.
+    out.retain(|f| !f.ends_with(':'));
+    out
 }
 
 /// `llvm-profdata` and `llvm-cov` from the `llvm-tools` rustup component, if installed.
@@ -373,12 +764,6 @@ pub fn llvm_tools() -> Option<(PathBuf, PathBuf)> {
 pub struct Job<'a> {
     /// The checkout (a worktree at `commit`).
     pub wt: &'a Path,
-    /// The package directory the tests run in, relative to `wt` (`crates/daemon`).
-    pub pkg_dir: &'a str,
-    pub package: &'a str,
-    pub test: &'a str,
-    /// The target's root file, relative to `wt`.
-    pub main_rs: &'a str,
     pub commit: &'a str,
     /// Its own `CARGO_TARGET_DIR`; never the pipeline's.
     pub target_dir: &'a Path,
@@ -389,17 +774,20 @@ pub struct Job<'a> {
     pub go_on: &'a (dyn Fn() -> bool + Sync),
     /// Tests run at once, each with its own profile directory (0: one per core).
     pub workers: usize,
-    /// An older map and the files changed since its commit: a module it measured whose text and
-    /// covered files are unchanged is carried over, not run again.
+    /// An older map and the files changed since its commit: a test it measured whose functions
+    /// and files are unchanged is carried over, not run again.
     pub prior: Option<&'a CoverageMap>,
     pub changed: &'a BTreeSet<String>,
+    /// This run's share: (shard 1-based, shards). The tests to run are dealt out by their order;
+    /// shard 1 also carries the prior map's entries over.
+    pub shard: (u32, u32),
     /// Progress lines ("120/950 tests, 300 s").
     pub say: &'a (dyn Fn(&str) + Sync),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum JobError {
-    /// The `llvm-tools` component is missing: selection stays on the name scan.
+    /// The `llvm-tools` component is missing: selection stays whole-binary where it has no map.
     NoLlvmTools,
     Failed(String),
 }
@@ -409,16 +797,17 @@ fn sh(c: &mut Command, what: &str) -> Result<std::process::Output, JobError> {
         .map_err(|e| JobError::Failed(format!("{what}: {e}")))
 }
 
-/// What one test ran: the functions, and the `src` files holding them.
+/// What one test ran: the functions, the `src` files holding them, the paths it opened.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ran {
     pub fns: BTreeSet<String>,
     pub files: BTreeSet<String>,
+    pub reads: BTreeSet<String>,
 }
 
 /// Run `one` for every test on `workers` threads, until all are done, `go_on` says stop, or all
-/// that remain fail. A test whose `one` fails is left out (its module stays unmeasured) and the
-/// first reason is kept. `say` gets a progress line every few tests and at the end.
+/// that remain fail. A test whose `one` fails is left out (it stays pending) and the first reason
+/// is kept. `say` gets a progress line every few tests and at the end.
 pub fn collect(
     tests: &[String],
     workers: usize,
@@ -480,93 +869,193 @@ pub fn collect(
     (done, err)
 }
 
-/// Carry module `m` over from `prior` into `map` when its text hash is `hash` there too and none
-/// of the `src` files it covered changed since. Gives whether it did.
+/// A file's function hashes and its residue hash.
+type FileFacts = (BTreeMap<String, u64>, u64);
+
+/// The current hashes of the functions and the residue of the Rust files a map names, read from
+/// the checkout on demand.
+pub struct Current<'a> {
+    read: &'a dyn Fn(&str) -> Option<String>,
+    files: std::cell::RefCell<BTreeMap<String, Option<FileFacts>>>,
+}
+
+impl<'a> Current<'a> {
+    pub fn new(read: &'a dyn Fn(&str) -> Option<String>) -> Current<'a> {
+        Current {
+            read,
+            files: Default::default(),
+        }
+    }
+
+    fn with<R>(&self, file: &str, f: impl FnOnce(Option<&(BTreeMap<String, u64>, u64)>) -> R) -> R {
+        let mut g = self.files.borrow_mut();
+        let e = g.entry(file.to_string()).or_insert_with(|| {
+            (self.read)(file).map(|t| {
+                (
+                    crate::covtext::fn_hashes(&t),
+                    crate::covtext::residue_hash(&t),
+                )
+            })
+        });
+        f(e.as_ref())
+    }
+
+    /// The hash of function `key` now; `None` when its file or the function is gone.
+    pub fn fn_hash(&self, key: &str) -> Option<u64> {
+        self.with(key_file(key), |e| {
+            e.and_then(|(f, _)| f.get(key_name(key)).copied())
+        })
+    }
+
+    /// The residue hash of `file` now.
+    pub fn residue(&self, file: &str) -> Option<u64> {
+        self.with(file, |e| e.map(|(_, r)| *r))
+    }
+}
+
+/// Does test `key` of `map` hold up against the checkout `cur` reads: is every function it ran
+/// the same as when it was measured, and every Rust file it ran code in the same outside its
+/// functions? A version 1 map has no hashes and nothing holds up.
+pub fn entry_holds(map: &CoverageMap, key: &str, cur: &Current) -> bool {
+    if map.legacy() {
+        return false;
+    }
+    let mut files: BTreeSet<&str> = BTreeSet::new();
+    for k in map.fns_of(key) {
+        match (map.fn_hashes.get(k), cur.fn_hash(k)) {
+            (Some(a), Some(b)) if *a == b => {}
+            _ => return false,
+        }
+        files.insert(key_file(k));
+    }
+    files.into_iter().all(|f| {
+        map.file_hashes.contains_key(f) && map.file_hashes.get(f).copied() == cur.residue(f)
+    })
+}
+
+/// Does what test `key` read hold: none of the paths it opened changed, and no file came or went
+/// in a directory it listed (`changed` is every path that differs from the map's commit)?
+pub fn reads_hold(map: &CoverageMap, key: &str, changed: &BTreeSet<String>) -> bool {
+    map.reads_of(key).all(|p| match p.strip_suffix('/') {
+        Some(dir) => !changed
+            .iter()
+            .any(|c| c.rsplit_once('/').map_or("", |(d, _)| d) == dir),
+        None => !changed.contains(p),
+    })
+}
+
+/// Carry over every test of `prior` named in `listed` that still holds ([`entry_holds`],
+/// [`reads_hold`], and its binary's compile-time inputs unchanged) into `map`. Gives the keys
+/// carried.
 pub fn carry(
     map: &mut CoverageMap,
     prior: &CoverageMap,
+    listed: &BTreeSet<String>,
     changed: &BTreeSet<String>,
-    m: &str,
-    hash: u64,
-) -> bool {
-    let fits = prior.mod_hashes.get(m) == Some(&hash);
-    let files = prior.modules.get(m);
-    let (true, Some(files)) = (fits, files) else {
-        return false;
-    };
-    if files.iter().any(|f| changed.contains(f)) {
-        return false;
+    cur: &Current,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if prior.legacy() {
+        return out;
     }
-    let prefix = format!("{m}::");
-    map.modules.insert(m.to_string(), files.clone());
-    map.mod_hashes.insert(m.to_string(), hash);
-    map.pending.remove(m);
-    for (t, f) in prior.tests.iter().filter(|(t, _)| t.starts_with(&prefix)) {
-        map.tests.insert(t.clone(), f.clone());
+    for key in listed {
+        let Some((bin, _)) = split_key(key) else {
+            continue;
+        };
+        let inputs_same = prior
+            .inputs
+            .get(bin)
+            .is_none_or(|i| !i.iter().any(|f| changed.contains(f)));
+        if prior.has_test(key)
+            && inputs_same
+            && (!prior.reads_measured || reads_hold(prior, key, changed))
+            && entry_holds(prior, key, cur)
+        {
+            map.copy_test(prior, key);
+            if let Some(i) = prior.inputs.get(bin) {
+                map.inputs
+                    .entry(bin.to_string())
+                    .or_default()
+                    .extend(i.iter().cloned());
+            }
+            out.insert(key.clone());
+        }
     }
-    true
+    for f in prior.file_hashes.keys() {
+        if let Some(h) = cur.residue(f) {
+            map.file_hashes.entry(f.clone()).or_insert(h);
+        }
+    }
+    out
 }
 
-/// Fill a (possibly partial) map's unmeasured modules from `prior` where [`carry`] allows.
-pub fn merge_prior(map: &mut CoverageMap, prior: &CoverageMap, changed: &BTreeSet<String>) {
-    let pending: Vec<(String, u64)> = map.pending.iter().map(|(m, h)| (m.clone(), *h)).collect();
-    for (m, h) in pending {
-        carry(map, prior, changed, &m, h);
-    }
-}
-
-/// Put the measured tests into `map`: a module whose tests all finished gets its entry; any
-/// other is `pending` with its text hash (kept out of `mod_hashes`, so selection runs it whole).
+/// Put the measured tests into `map` with the hashes of what they ran, as `cur` sees the
+/// checkout; a test of `to_run` with no result is pending.
 pub fn assemble(
     map: &mut CoverageMap,
-    tests: &[String],
+    to_run: &[String],
     done: &BTreeMap<String, Ran>,
-    hashes: &BTreeMap<String, u64>,
+    cur: &Current,
 ) {
-    let mut by_mod: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
-    for t in tests {
-        by_mod
-            .entry(t.split("::").next().unwrap_or(t))
-            .or_default()
-            .push(t);
-    }
-    for (m, ts) in by_mod {
-        if map.modules.contains_key(m) {
-            continue; // carried over
-        }
-        if ts.iter().all(|t| done.contains_key(*t)) {
-            let entry = map.modules.entry(m.to_string()).or_default();
-            for t in ts {
-                let r = &done[t];
-                entry.extend(r.files.iter().cloned());
-                map.tests.insert(t.clone(), r.fns.clone());
+    for key in to_run {
+        let (Some(r), Some((bin, name))) = (done.get(key), split_key(key)) else {
+            map.pending.insert(key.clone());
+            continue;
+        };
+        map.insert_test(bin, name, &r.fns, &r.reads);
+        for k in &r.fns {
+            if let Some(h) = cur.fn_hash(k) {
+                map.fn_hashes.insert(k.clone(), h);
             }
-            if let Some(h) = hashes.get(m) {
-                map.mod_hashes.insert(m.to_string(), *h);
-            }
-        } else if let Some(h) = hashes.get(m) {
-            map.pending.insert(m.to_string(), *h);
-        } else {
-            map.pending.insert(m.to_string(), 0);
         }
-    }
-    for (m, h) in hashes {
-        if !map.modules.contains_key(m) && !map.pending.contains_key(m) {
-            map.mod_hashes.insert(m.clone(), *h);
+        for f in &r.files {
+            if let Some(h) = cur.residue(f) {
+                map.file_hashes.insert(f.clone(), h);
+            }
         }
     }
 }
 
-/// Build with coverage and run the target's tests, several at once and each alone; merge each
-/// test's profiles and read the functions it ran. Stops early (`go_on`) with a partial map.
+/// The part of `to_run` (sorted) that shard `i` of `n` runs: every n-th test, so each shard gets
+/// a mix of binaries.
+pub fn shard_of(to_run: &[String], shard: (u32, u32)) -> Vec<String> {
+    let (i, n) = (shard.0.max(1), shard.1.max(1));
+    to_run
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| (*k as u32) % n == i - 1)
+        .map(|(_, t)| t.clone())
+        .collect()
+}
+
+/// The test binaries of the workspace, as the job runs them.
+struct Built {
+    bin: String,
+    exe: String,
+    cwd: PathBuf,
+    root_file: String,
+}
+
+/// Build with coverage and run every test of every binary, several at once and each alone; merge
+/// each test's profiles and read the functions it ran. Stops early (`go_on`) with a partial map.
 pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     let (profdata, cov) = llvm_tools().ok_or(JobError::NoLlvmTools)?;
     // The profiles carry the paths the compiler saw: use the canonical root throughout.
     let root = std::fs::canonicalize(j.wt).map_err(|e| JobError::Failed(e.to_string()))?;
     let flags = "-C instrument-coverage";
+    let meta = sh(
+        Command::new("cargo")
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .current_dir(&root),
+        "cargo metadata",
+    )?;
+    let meta: serde_json::Value = serde_json::from_slice(&meta.stdout)
+        .map_err(|e| JobError::Failed(format!("cargo metadata: {e}")))?;
+    let pkgs: Vec<Pkg> = crate::affected::packages(&meta, &root)
+        .ok_or_else(|| JobError::Failed("cargo metadata gave no packages".into()))?;
     let built = sh(
         Command::new("cargo")
-            .args(["test", "-p", j.package, "--test", j.test, "--no-run"])
+            .args(["test", "--workspace", "--no-run"])
             .arg("--message-format=json")
             .current_dir(&root)
             .env("CARGO_TARGET_DIR", j.target_dir)
@@ -577,14 +1066,43 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         return Err(JobError::Failed("the coverage build failed".into()));
     }
     let exes = executables(&String::from_utf8_lossy(&built.stdout));
-    let test_exe = exes
+    // The binaries a test may start: their counters go into the profile the test leaves.
+    let spawned: Vec<&Exe> = exes
         .iter()
-        .find(|(n, _, t)| n == j.test && *t)
-        .map(|(_, e, _)| e.clone())
-        .ok_or_else(|| JobError::Failed("no test executable in the build output".into()))?;
-    let listed = sh(Command::new(&test_exe).arg("--list"), "list")?;
-    let all_tests = tests_listed(&String::from_utf8_lossy(&listed.stdout));
-    let files: Vec<String> = sh(
+        .filter(|e| !e.is_test && e.kind == "bin")
+        .collect();
+    let mut bins: Vec<Built> = vec![];
+    for e in exes.iter().filter(|e| {
+        e.is_test
+            && matches!(
+                e.kind.as_str(),
+                "lib" | "rlib" | "proc-macro" | "dylib" | "cdylib" | "staticlib" | "bin" | "test"
+            )
+    }) {
+        let dir = Path::new(&e.manifest_dir)
+            .strip_prefix(&root)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(p) = pkgs.iter().find(|p| p.dir == dir) else {
+            continue;
+        };
+        let root_file = match e.kind.as_str() {
+            "test" => p
+                .tests
+                .iter()
+                .find(|t| t.name == e.name)
+                .map(|t| t.src.clone()),
+            _ => None,
+        }
+        .unwrap_or_default();
+        bins.push(Built {
+            bin: bin_id(&p.name, &e.kind, &e.name),
+            exe: e.path.clone(),
+            cwd: root.join(&dir),
+            root_file,
+        });
+    }
+    let tracked_list: Vec<String> = sh(
         Command::new("git").args(["ls-files"]).current_dir(&root),
         "git ls-files",
     )
@@ -595,53 +1113,116 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
             .collect()
     })
     .unwrap_or_default();
-    let target = crate::affected::TestTarget {
-        name: j.test.to_string(),
-        src: j.main_rs.to_string(),
-    };
-    let texts = crate::affected::module_texts(&target, &files, &|p| {
-        std::fs::read_to_string(root.join(p)).ok()
-    });
-    let hashes: BTreeMap<String, u64> = texts
+    let tracked: BTreeSet<String> = tracked_list.iter().cloned().collect();
+    let dirs: BTreeSet<String> = tracked_list
         .iter()
-        .map(|(m, t)| (m.clone(), hash_text(t)))
+        .flat_map(|f| {
+            let mut v = vec![];
+            let mut s = f.as_str();
+            while let Some((d, _)) = s.rsplit_once('/') {
+                v.push(d.to_string());
+                s = d;
+            }
+            v
+        })
         .collect();
     let mut map = CoverageMap {
         commit: j.commit.to_string(),
         made_at: j.now_secs,
-        target: j.main_rs.to_string(),
-        main_hash: hash_text(&std::fs::read_to_string(j.wt.join(j.main_rs)).unwrap_or_default()),
+        version: FORMAT,
         ..Default::default()
     };
-    // Modules the prior map still answers for are not run again.
-    let mut tests = Vec::new();
-    for t in all_tests {
-        let m = t.split("::").next().unwrap_or(&t).to_string();
-        let reused = map.modules.contains_key(&m)
-            || match (j.prior, hashes.get(&m)) {
-                (Some(p), Some(h)) => carry(&mut map, p, j.changed, &m, *h),
-                _ => false,
-            };
-        if !reused {
-            tests.push(t);
+    let strace = Command::new("strace")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    map.reads_measured = strace;
+    let mut all: Vec<String> = vec![];
+    let mut cwd_of: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+    for b in &bins {
+        let listed = sh(
+            Command::new(&b.exe).arg("--list").current_dir(&b.cwd),
+            "list",
+        )?;
+        map.bins.insert(b.bin.clone(), b.root_file.clone());
+        // What the binary's compilation read besides Rust: a change there reaches all of it.
+        if let Ok(dep) = std::fs::read_to_string(format!("{}.d", b.exe)) {
+            let inputs: BTreeSet<String> = dep_info_files(&dep)
+                .into_iter()
+                .filter_map(|f| {
+                    let p = Path::new(&f);
+                    let rel = p
+                        .strip_prefix(&root)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .into_owned();
+                    (tracked.contains(&rel) && !rel.ends_with(".rs")).then_some(rel)
+                })
+                .collect();
+            if !inputs.is_empty() {
+                map.inputs.insert(b.bin.clone(), inputs);
+            }
+        }
+        for t in tests_listed(&String::from_utf8_lossy(&listed.stdout)) {
+            let key = test_key(&b.bin, &t);
+            cwd_of.insert(key.clone(), (b.exe.clone(), b.cwd.clone()));
+            all.push(key);
         }
     }
+    all.sort();
+    all.dedup();
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).ok();
+    let cur = Current::new(&read);
+    // Entries the prior map still answers for are not run again (only shard 1 writes them).
+    let listed: BTreeSet<String> = all.iter().cloned().collect();
+    let carried = match j.prior {
+        Some(p) if j.shard.0 <= 1 => carry(&mut map, p, &listed, j.changed, &cur),
+        Some(p) => {
+            let mut scratch = CoverageMap::default();
+            carry(&mut scratch, p, &listed, j.changed, &cur)
+        }
+        None => BTreeSet::new(),
+    };
+    let to_run_all: Vec<String> = all.into_iter().filter(|k| !carried.contains(k)).collect();
+    let tests = shard_of(&to_run_all, j.shard);
     (j.say)(&format!(
-        "{} tests to run, {} modules carried over",
+        "shard {}/{}: {} tests to run of {}, {} carried over",
+        j.shard.0,
+        j.shard.1,
         tests.len(),
-        map.modules.len()
+        to_run_all.len(),
+        carried.len()
     ));
-    let one = |n: usize, t: &str| -> Result<Ran, String> {
+    let objects: Vec<&str> = spawned.iter().map(|e| e.path.as_str()).collect();
+    let one = |n: usize, key: &str| -> Result<Ran, String> {
+        let (exe, cwd) = cwd_of.get(key).ok_or("unknown test")?;
+        let name = split_key(key).map_or("", |(_, n)| n);
         let dir = j.work_dir.join(format!("t{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         // The run's own status does not matter: a red test still leaves its profile.
-        Command::new(&test_exe)
-            .args([t, "--exact"])
-            .current_dir(root.join(j.pkg_dir))
+        let mut c = if strace {
+            let mut c = Command::new("strace");
+            c.args(["-f", "-qq", "-s", "4096", "-e", "trace=file", "-o"])
+                .arg(dir.join("strace.txt"))
+                .arg("--")
+                .arg(exe);
+            c
+        } else {
+            Command::new(exe)
+        };
+        c.args([name, "--exact"])
+            .current_dir(cwd)
             .env("LLVM_PROFILE_FILE", dir.join("p-%p-%m.profraw"))
             .output()
             .map_err(|e| format!("run: {e}"))?;
+        let reads = if strace {
+            std::fs::read_to_string(dir.join("strace.txt"))
+                .map(|t| reads_from_strace(&t, &root, cwd, &tracked, &dirs))
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         let raws: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map_err(|e| e.to_string())?
             .flatten()
@@ -649,7 +1230,10 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
             .filter(|p| p.extension().is_some_and(|x| x == "profraw"))
             .collect();
         if raws.is_empty() {
-            return Ok(Ran::default());
+            return Ok(Ran {
+                reads,
+                ..Default::default()
+            });
         }
         let merged = dir.join("merged.profdata");
         let st = Command::new(&profdata)
@@ -664,9 +1248,9 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         let mut c = Command::new(&cov);
         c.args(["export", "--format=text", "-instr-profile"])
             .arg(&merged)
-            .arg(&test_exe);
-        for (_, e, _) in exes.iter().filter(|(_, e, _)| *e != test_exe) {
-            c.arg(format!("-object={e}"));
+            .arg(exe);
+        for o in objects.iter().filter(|o| **o != exe.as_str()) {
+            c.arg(format!("-object={o}"));
         }
         let out = c.output().map_err(|e| format!("llvm-cov: {e}"))?;
         // The profiles are large: keep none past their test.
@@ -675,7 +1259,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
             return Err("llvm-cov export failed".into());
         }
         let (fns, files) = covered_functions(&String::from_utf8_lossy(&out.stdout), &root);
-        Ok(Ran { fns, files })
+        Ok(Ran { fns, files, reads })
     };
     let (done, err) = collect(&tests, j.workers, j.go_on, j.say, &one);
     if done.is_empty() && !tests.is_empty() {
@@ -683,35 +1267,60 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
             err.unwrap_or_else(|| "stopped before any test finished".into()),
         ));
     }
-    assemble(&mut map, &tests, &done, &hashes);
+    assemble(&mut map, &tests, &done, &cur);
+    // Every Rust file the map should know, with its residue as it stands at this commit.
+    for f in tracked_list.iter().filter(|f| f.ends_with(".rs")) {
+        if let Some(h) = cur.residue(f) {
+            map.file_hashes.insert(f.clone(), h);
+        }
+    }
     Ok(map)
 }
 
-/// Is a new map due? None yet, or a day old and `changed_src` (the daemon's `src` changed since
-/// its commit), or `main.rs` is not the one it saw.
-pub fn due(
-    old: Option<&CoverageMap>,
-    now_secs: u64,
-    changed_src: bool,
-    main_hash_now: u64,
-) -> bool {
+/// Is a new map due? None yet, or the one on disk is of the old format, or a run was cut short,
+/// or it is a day old and Rust sources or manifests changed since its commit (`changed_src`), or
+/// somebody asked for one (`forced`).
+pub fn due(old: Option<&CoverageMap>, now_secs: u64, changed_src: bool, forced: bool) -> bool {
     match old {
         None => true,
         Some(m) => {
-            m.main_hash != main_hash_now
+            forced
+                || m.legacy()
+                || (m.partial() && now_secs.saturating_sub(m.made_at) >= 6 * 3600)
                 || (now_secs.saturating_sub(m.made_at) >= 24 * 3600 && changed_src)
         }
     }
 }
 
+/// How many runners a map run is split over: a map made from nothing is a full build and run of
+/// every test (about 4,600 on 2026-12-05) and goes to [`MAX_SHARDS`]; one with a prior map only
+/// runs the tests that no longer hold, about [`PER_SHARD`] to a runner.
+pub fn shards_for(stale_tests: Option<usize>) -> u32 {
+    match stale_tests {
+        None => MAX_SHARDS,
+        Some(n) => (n.div_ceil(PER_SHARD) as u32).clamp(1, MAX_SHARDS),
+    }
+}
+
+/// The most runners one map run uses.
+pub const MAX_SHARDS: u32 = 10;
+/// How many measured tests one runner is given.
+pub const PER_SHARD: usize = 500;
+
 /// What the runner runs for a `covmap` run (#780): the daemon's own coverage job, in this
-/// checkout, writing [`RESULTS`]. `rustup component add llvm-tools` is here, not in the workflow,
-/// so the workflow file stays as it is.
+/// checkout, writing [`RESULTS_GLOB`]. `rustup component add llvm-tools` is here, not in the
+/// workflow, so the workflow file stays as it is; so is `strace`, which the job uses where it can
+/// to see which files the tests open (a runner without it makes a map with no read data).
 pub const REMOTE_COMMAND: &str = "rustup component add llvm-tools && \
+(command -v strace >/dev/null 2>&1 || sudo apt-get install -y -qq strace >/dev/null 2>&1 || true) && \
 cargo run -q -p mason-daemon --bin masond -- covmap-job";
 
-/// The results file the remote run leaves in the checkout's root.
-pub const RESULTS: &str = "covmap.kv";
+/// The results the remote run leaves in the checkout's root: one file per shard, named for it.
+pub const RESULTS_GLOB: &str = "covmap-shard-*.kv";
+
+pub fn results_name(shard: u32) -> String {
+    format!("covmap-shard-{shard}.kv")
+}
 
 /// Files the daemon may leave in the checkout for the job (#1618): the map to reuse, and the
 /// paths changed since its commit, one per line.
@@ -719,12 +1328,13 @@ pub const PRIOR: &str = "covmap-prior.kv";
 pub const CHANGED: &str = "covmap-changed.txt";
 
 /// How long the job measures before it stops and returns a partial map (seconds): inside
-/// [`REMOTE_LIMIT`], which also covers the build of masond and the upload.
+/// [`REMOTE_LIMIT`], which also covers the build and the upload.
 const BUDGET_SECS: u64 = 85 * 60;
 
-/// `masond covmap-job`: make the map of the checkout in the current directory and write it to
-/// [`RESULTS`]. The commit comes from `MASON_COVMAP_COMMIT` (the runner's checkout is a snapshot
-/// commit, not the base tip). Returns the exit code.
+/// `masond covmap-job`: make the map of the checkout in the current directory, or one shard of it
+/// (`MASON_SHARD`, `MASON_SHARDS`), and write it to [`results_name`]. The commit comes from
+/// `MASON_COVMAP_COMMIT` (the runner's checkout is a snapshot commit, not the base tip). Returns
+/// the exit code.
 pub fn job_main() -> i32 {
     let Ok(cwd) = std::env::current_dir() else {
         return 2;
@@ -733,8 +1343,17 @@ pub fn job_main() -> i32 {
         eprintln!("covmap-job: MASON_COVMAP_COMMIT is not set");
         return 2;
     };
-    // The runner's limit is 2 h and the build of masond came first: stop measuring well inside it
-    // and hand back what is finished.
+    let num = |k: &str, d: u32| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(d)
+    };
+    let shards = num("MASON_SHARDS", 1);
+    let shard = num("MASON_SHARD", 1).min(shards);
+    // The runner's limit is 2 h and the build came first: stop measuring well inside it and hand
+    // back what is finished.
     let budget = std::env::var("MASON_COVMAP_BUDGET_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -748,10 +1367,6 @@ pub fn job_main() -> i32 {
         .unwrap_or_default();
     let r = run_job(&Job {
         wt: &cwd,
-        pkg_dir: PKG_DIR,
-        package: PACKAGE,
-        test: TEST,
-        main_rs: MAIN_RS,
         commit: &commit,
         target_dir: &cwd.join("target/covmap"),
         work_dir: &cwd.join("target/covmap-prof"),
@@ -760,13 +1375,14 @@ pub fn job_main() -> i32 {
         workers: 0,
         prior: prior.as_ref(),
         changed: &changed,
+        shard: (shard, shards),
         say: &|l| eprintln!("covmap-job: {l}"),
     });
     match r {
-        Ok(m) => match std::fs::write(cwd.join(RESULTS), m.encode()) {
+        Ok(m) => match std::fs::write(cwd.join(results_name(shard)), m.encode()) {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("covmap-job: cannot write {RESULTS}: {e}");
+                eprintln!("covmap-job: cannot write {}: {e}", results_name(shard));
                 1
             }
         },
@@ -777,15 +1393,11 @@ pub fn job_main() -> i32 {
     }
 }
 
-/// A map made on GitHub is used only if it is of the commit asked for and of the `main.rs` the
-/// daemon saw.
-pub fn accept(text: &str, tip: &str, main_hash: u64) -> Result<CoverageMap, String> {
+/// A map made on GitHub or a node is used only if it is of the commit asked for.
+pub fn accept(text: &str, tip: &str) -> Result<CoverageMap, String> {
     let m = CoverageMap::decode(text).ok_or("the run returned no coverage map")?;
     if m.commit != tip {
         return Err(format!("the map is of {}, not of {tip}", m.commit));
-    }
-    if m.main_hash != main_hash {
-        return Err("the map's main.rs is not the one the daemon saw".into());
     }
     Ok(m)
 }
@@ -794,13 +1406,16 @@ pub fn accept(text: &str, tip: &str, main_hash: u64) -> Result<CoverageMap, Stri
 pub struct Want<'a> {
     pub old: Option<&'a CoverageMap>,
     pub tip: &'a str,
-    pub main_text: &'a str,
     pub changed_src: bool,
     pub now_secs: u64,
+    /// The owner asked for a map now ([`request`]).
+    pub forced: bool,
+    /// Runners to split the run over (see [`shards_for`]); 0 or 1: one.
+    pub shards: u32,
 }
 
 /// Ask GitHub for a map when one is due: one run of kind `covmap` on `tip` (`site.cwd` is a
-/// checkout of it), whose command is [`REMOTE_COMMAND`] and whose results file is [`RESULTS`].
+/// checkout of it), whose command is [`REMOTE_COMMAND`] and whose results are [`RESULTS_GLOB`].
 /// `Ok(None)`: none is due, nothing was pushed.
 pub fn make_remote(
     site: &crate::remote::Site,
@@ -811,13 +1426,12 @@ pub fn make_remote(
     stop: &dyn Fn() -> Option<crate::remote::StopWhy>,
 ) -> Result<Option<CoverageMap>, String> {
     use crate::remote as rm;
-    let hash = hash_text(want.main_text);
-    if !due(want.old, want.now_secs, want.changed_src, hash) {
+    if !due(want.old, want.now_secs, want.changed_src, want.forced) {
         return Ok(None);
     }
-    let _ = std::fs::remove_file(site.cwd.join(RESULTS));
+    clear_results(&site.cwd);
     let spec = rm::with_site_env(covmap_spec(want, project, limit, "ubuntu-latest"), site);
-    let out = match rm::execute(
+    let out = match rm::execute_sharded(
         site,
         &spec,
         log_dir,
@@ -827,7 +1441,31 @@ pub fn make_remote(
         Ok(o) => o,
         Err(rm::Fail::Environmental(e)) | Err(rm::Fail::Error(e)) => return Err(e),
     };
-    read_map(out, &site.cwd, want.tip, hash).map(Some)
+    read_map(out, &site.cwd, want.tip).map(Some)
+}
+
+fn clear_results(cwd: &Path) {
+    for f in result_files(cwd) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// The shard result files in `cwd`.
+fn result_files(cwd: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(cwd)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with("covmap-shard-") && n.ends_with(".kv")
+            })
+        })
+        .collect();
+    v.sort();
+    v
 }
 
 /// The run that makes the map of `want.tip`, away from this machine.
@@ -842,17 +1480,18 @@ fn covmap_spec(
     let mut spec =
         crate::remote::spec_for(project, &id, None, REMOTE_COMMAND, limit, &env, runs_on, "");
     spec.suite = "covmap".into();
-    spec.results_file = Some(RESULTS.into());
+    spec.results_file = Some(RESULTS_GLOB.into());
+    // Split over runners on GitHub; a node runs the whole of it (decision 1655).
+    if runs_on != "node" && want.shards > 1 {
+        spec.shards = want.shards;
+        spec.shard_lists = vec![vec![]; want.shards as usize];
+        spec.partial_lists = true;
+    }
     spec
 }
 
-/// The map a finished run left in the checkout `cwd`.
-fn read_map(
-    out: crate::remote::Outcome,
-    cwd: &Path,
-    tip: &str,
-    hash: u64,
-) -> Result<CoverageMap, String> {
+/// The map a finished run left in the checkout `cwd`: its shards, put together.
+fn read_map(out: crate::remote::Outcome, cwd: &Path, tip: &str) -> Result<CoverageMap, String> {
     let f = match out {
         crate::remote::Outcome::Done(f) => f,
         crate::remote::Outcome::Stopped(_) => return Err("stopped".into()),
@@ -860,9 +1499,21 @@ fn read_map(
     if f.code != 0 {
         return Err(format!("the covmap run exited {}", f.code));
     }
-    let text = std::fs::read_to_string(cwd.join(RESULTS))
-        .map_err(|_| "the covmap run left no covmap.kv".to_string())?;
-    accept(&text, tip, hash)
+    let files = result_files(cwd);
+    if files.is_empty() {
+        return Err("the covmap run left no covmap-shard-*.kv".to_string());
+    }
+    let mut all: Option<CoverageMap> = None;
+    for p in files {
+        let text =
+            std::fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+        let part = accept(&text, tip)?;
+        match all.as_mut() {
+            Some(m) => m.absorb(&part),
+            None => all = Some(part),
+        }
+    }
+    all.ok_or_else(|| "no shard result".to_string())
 }
 
 /// What the daemon remembers about map runs between passes and restarts (#1618): a run that is
@@ -963,7 +1614,7 @@ impl RunState {
         };
         Some(format!(
             "The coverage map could not be made {} times in a row ({}); {age}, so test selection \
-             uses the name scan where the map has no answer. The next try is in {} s.",
+             runs whole every test binary the map does not cover. The next try is in {} s.",
             self.failures,
             self.last_error,
             (self.last_fail + self.backoff_secs()).saturating_sub(now)
@@ -1021,11 +1672,30 @@ fn note(dir: &Path, made: &Made) {
     save_state(dir, &st);
 }
 
-/// The package the map is made for. The job is about the daemon's `it` executable.
-const PACKAGE: &str = "mason-daemon";
-const PKG_DIR: &str = "crates/daemon";
-const TEST: &str = "it";
-const MAIN_RS: &str = "crates/daemon/tests/it/main.rs";
+/// The name `mason schedule run` takes for a map build now (decision 1655).
+pub const ROW: &str = "covmap";
+
+/// The file whose presence asks the next [`pass`] for a map whether or not one is due.
+fn request_file(dir: &Path) -> PathBuf {
+    dir.join("request")
+}
+
+/// Ask for a map now: leave the request and look at every project at once, off this thread.
+/// Gives what to tell the person.
+pub fn request(d: &std::sync::Arc<crate::daemon::Daemon>) -> Result<String, String> {
+    let dir = DIR
+        .get()
+        .cloned()
+        .ok_or("the coverage map job is off (debt_interval is zero)")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(request_file(&dir), b"requested\n").map_err(|e| e.to_string())?;
+    let d = d.clone();
+    std::thread::spawn(move || pass(&d));
+    Ok(
+        "a coverage map build was requested; progress is in the daemon log and `covmap/state.kv`"
+            .to_string(),
+    )
+}
 
 static SAID_NO_TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1074,12 +1744,10 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             continue;
         };
         let tip = tip.trim().to_string();
-        let Ok(main_text) = git::run(&p.path, &["show", &format!("{tip}:{MAIN_RS}")]) else {
-            continue;
-        };
         let old = std::fs::read_to_string(file_in(&dir))
             .ok()
             .and_then(|t| CoverageMap::decode(&t));
+        // Rust sources or manifests changed since the map's commit (the whole workspace now).
         let changed_src = old.as_ref().is_none_or(|m| {
             git::run(
                 &p.path,
@@ -1089,12 +1757,15 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
                     &m.commit,
                     &tip,
                     "--",
-                    "crates/daemon/src",
+                    "crates",
+                    "Cargo.toml",
+                    "Cargo.lock",
                 ],
             )
             .map_or(true, |o| !o.trim().is_empty())
         });
-        if !due(old.as_ref(), now_secs(), changed_src, hash_text(&main_text)) {
+        let forced = request_file(&dir).exists();
+        if !due(old.as_ref(), now_secs(), changed_src, forced) {
             continue;
         }
         // One run at a time, and not again at once after a failure (#1618).
@@ -1112,9 +1783,10 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
                     let want = Want {
                         old: old.as_ref(),
                         tip: &tip,
-                        main_text: &main_text,
                         changed_src,
                         now_secs: now_secs(),
+                        forced,
+                        shards: 1,
                     };
                     // Not marked to wait: this loop must not stand on one project's node.
                     let nid = crate::place::wait_for(&nid).unwrap_or(&nid);
@@ -1173,13 +1845,18 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             let want = Want {
                 old: old.as_ref(),
                 tip: &tip,
-                main_text: &main_text,
                 changed_src,
                 now_secs: now_secs(),
+                forced,
+                shards: shards_for(stale_estimate(&p.path, old.as_ref(), &tip)),
             };
             make_away(d, pid, &p.id, &p.path, &dir, &want, None);
         } else if granted {
-            make(d, pid, &p.path, &dir, &tip);
+            make(d, pid, &p.path, &dir, &tip, old.as_ref());
+        }
+        if granted {
+            // A request is answered by the run it asked for.
+            let _ = std::fs::remove_file(request_file(&dir));
         }
         if granted {
             // Whatever the run did not record, it is no longer out.
@@ -1191,6 +1868,25 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         }
         d.broker.lease_close(id);
     }
+}
+
+/// How many of the older map's tests no longer hold at `tip` (their functions or files changed):
+/// what a new run would measure again. `None` without a map of this format: all of them.
+fn stale_estimate(repo: &Path, old: Option<&CoverageMap>, tip: &str) -> Option<usize> {
+    use mason_landing::git;
+    let old = old.filter(|m| !m.legacy())?;
+    let changed: BTreeSet<String> = git::run(repo, &["diff", "--name-only", &old.commit, tip])
+        .ok()?
+        .lines()
+        .map(String::from)
+        .collect();
+    let read = |p: &str| git::run(repo, &["show", &format!("{tip}:{p}")]).ok();
+    let cur = Current::new(&read);
+    Some(
+        old.test_keys()
+            .filter(|k| !(reads_hold(old, k, &changed) && entry_holds(old, k, &cur)))
+            .count(),
+    )
 }
 
 /// Make the map away from this machine, from a checkout of the tip, and keep it: on the node
@@ -1227,7 +1923,7 @@ fn make_away(
         }
     }
     // The older map and what changed since it go with the checkout, so the job runs only the
-    // modules that need it.
+    // tests that need it.
     let changed: BTreeSet<String> = want.old.map_or_else(BTreeSet::new, |old| {
         git::run(repo, &["diff", "--name-only", &old.commit, want.tip])
             .map(|o| o.lines().map(String::from).collect())
@@ -1255,7 +1951,7 @@ fn make_away(
         .map_err(|e| match e {
             crate::remote::Fail::Environmental(e) | crate::remote::Fail::Error(e) => e,
         })
-        .and_then(|out| read_map(out, &wt, want.tip, hash_text(want.main_text)).map(Some)),
+        .and_then(|out| read_map(out, &wt, want.tip).map(Some)),
         None => match crate::remote::site_for(d, project, &wt) {
             Some(site) => {
                 let spec_like = crate::remote::spec_for(
@@ -1295,10 +1991,7 @@ fn make_away(
         git::remove_worktree(repo, &wt);
     }
     match r {
-        Ok(Some(mut m)) => {
-            if let Some(old) = want.old {
-                merge_prior(&mut m, old, &changed);
-            }
+        Ok(Some(m)) => {
             let made = if m.partial() {
                 Made::Partial
             } else {
@@ -1327,7 +2020,7 @@ pub fn store(dir: &Path, m: &CoverageMap, tip: &str) {
     {
         tracing::warn!("coverage map: cannot write it");
     } else {
-        tracing::info!(commit = tip, modules = m.modules.len(), "coverage map made");
+        tracing::info!(commit = tip, tests = m.test_count(), "coverage map made");
     }
 }
 
@@ -1337,6 +2030,7 @@ fn make(
     repo: &Path,
     dir: &Path,
     tip: &str,
+    old: Option<&CoverageMap>,
 ) {
     use mason_landing::git;
     let _ = std::fs::create_dir_all(dir);
@@ -1354,24 +2048,26 @@ fn make(
             return;
         }
     }
+    let changed: BTreeSet<String> = old.map_or_else(BTreeSet::new, |o| {
+        git::run(repo, &["diff", "--name-only", &o.commit, tip])
+            .map(|t| t.lines().map(String::from).collect())
+            .unwrap_or_default()
+    });
     let def = d.current_def(pid);
     let r = crate::jobs::setup_checkout(&def, &wt)
         .map_err(JobError::Failed)
         .and_then(|()| {
             run_job(&Job {
                 wt: &wt,
-                pkg_dir: PKG_DIR,
-                package: PACKAGE,
-                test: TEST,
-                main_rs: MAIN_RS,
                 commit: tip,
                 target_dir: &dir.join("target"),
                 work_dir: &dir.join("prof"),
                 now_secs: now_secs(),
                 go_on: &|| !d.is_shutting_down(),
                 workers: 0,
-                prior: None,
-                changed: &BTreeSet::new(),
+                prior: old,
+                changed: &changed,
+                shard: (1, 1),
                 say: &|l| tracing::info!("coverage map: {l}"),
             })
         });
@@ -1394,7 +2090,7 @@ fn make(
             if !SAID_NO_TOOLS.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 tracing::warn!(
                     "coverage map: the llvm-tools component is not installed \
-                     (`rustup component add llvm-tools`); test selection stays on the name scan"
+                     (`rustup component add llvm-tools`); test selection runs whole binaries"
                 );
             }
         }
@@ -1408,80 +2104,429 @@ fn make(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::covtext::{fn_hashes, residue_hash};
 
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    const A_RS: &str = "pub fn run() {\n    1;\n}\npub fn other() {\n    2;\n}\n";
+    const T_RS: &str = "#[test]\nfn works() {\n    1;\n}\n";
+
+    /// A map of two tests over two files, with the hashes of those files' text.
     fn map() -> CoverageMap {
-        CoverageMap {
+        let mut m = CoverageMap {
             commit: "abc1234def".into(),
             made_at: 100,
-            target: "t/it/main.rs".into(),
-            main_hash: 5,
-            modules: BTreeMap::from([
-                (
-                    "holds".to_string(),
-                    BTreeSet::from(["c/src/holds.rs".to_string(), "c/src/sched.rs".to_string()]),
-                ),
-                ("empty".to_string(), BTreeSet::new()),
-            ]),
-            mod_hashes: BTreeMap::from([("holds".to_string(), 7)]),
-            tests: BTreeMap::from([(
-                "holds::t".to_string(),
-                BTreeSet::from(["c/src/holds.rs::run".to_string()]),
-            )]),
-            pending: BTreeMap::from([("late".to_string(), 9)]),
+            version: FORMAT,
+            reads_measured: true,
+            ..Default::default()
+        };
+        m.bins
+            .insert("c/it".into(), "crates/c/tests/it/main.rs".into());
+        m.bins.insert("c/lib".into(), String::new());
+        m.inputs
+            .insert("c/lib".into(), set(&["crates/c/src/table.txt"]));
+        for (file, text) in [
+            ("crates/c/src/a.rs", A_RS),
+            ("crates/c/tests/it/t.rs", T_RS),
+        ] {
+            m.file_hashes.insert(file.into(), residue_hash(text));
+            for (n, h) in fn_hashes(text) {
+                m.fn_hashes.insert(format!("{file}::{n}"), h);
+            }
+        }
+        m.insert_test(
+            "c/it",
+            "t::works",
+            &set(&["crates/c/src/a.rs::run", "crates/c/tests/it/t.rs::works"]),
+            &set(&["crates/c/tests/data/", "crates/c/tests/data/x.json"]),
+        );
+        m.insert_test(
+            "c/lib",
+            "a::tests::other_ok",
+            &set(&["crates/c/src/a.rs::other"]),
+            &BTreeSet::new(),
+        );
+        m.pending.insert("c/it/late::t".into());
+        m
+    }
+
+    fn files() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("crates/c/src/a.rs".to_string(), A_RS.to_string()),
+            ("crates/c/tests/it/t.rs".to_string(), T_RS.to_string()),
+        ])
+    }
+
+    #[test]
+    fn a_map_round_trips_with_its_tests_hashes_reads_and_inputs() {
+        let m = map();
+        let text = m.encode();
+        assert!(text.starts_with("version=2\ncommit=abc1234def\n"));
+        assert_eq!(CoverageMap::decode(&text), Some(m));
+        assert_eq!(CoverageMap::decode("junk"), None);
+        // A file of a format this code does not know is no map.
+        assert_eq!(
+            CoverageMap::decode(&text.replace("version=2", "version=9")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_map_answers_by_test_function_file_and_read() {
+        let m = map();
+        assert!(m.covers("c/it") && !m.covers("c/other"));
+        assert_eq!(
+            m.tests_running("c/it", &set(&["crates/c/src/a.rs::run"])),
+            BTreeSet::from(["t::works"])
+        );
+        assert!(m
+            .tests_running("c/lib", &set(&["crates/c/src/a.rs::run"]))
+            .is_empty());
+        assert_eq!(
+            m.tests_in_files("c/lib", &set(&["crates/c/src/a.rs"])),
+            BTreeSet::from(["a::tests::other_ok"])
+        );
+        assert_eq!(
+            m.tests_reading("c/it", "crates/c/tests/data/x.json"),
+            BTreeSet::from(["t::works"])
+        );
+        assert!(m
+            .tests_reading("c/lib", "crates/c/tests/data/x.json")
+            .is_empty());
+        assert!(m.knows("crates/c/src/a.rs") && !m.knows("crates/c/src/zz.rs"));
+        assert_eq!(m.tests_of_bin("c/it").collect::<Vec<_>>(), vec!["t::works"]);
+        assert_eq!(
+            split_key("mason-daemon/it/proxy::y"),
+            Some(("mason-daemon/it", "proxy::y"))
+        );
+        assert_eq!(bin_id("p", "lib", "p"), "p/lib");
+        assert_eq!(bin_id("p", "bin", "x"), "p/bin:x");
+        assert_eq!(bin_id("p", "test", "batch"), "p/batch");
+    }
+
+    #[test]
+    fn an_old_map_file_decodes_as_covering_only_the_it_target() {
+        let old = "commit=abc\nmade_at=7\ntarget=crates/daemon/tests/it/main.rs\nmain_hash=5\n\
+                   mod holds crates/daemon/src/holds.rs crates/core/src/x.rs\n\
+                   mod late crates/daemon/src/late.rs\n\
+                   hash holds 77\n\
+                   test holds::t crates/daemon/src/holds.rs::run\n\
+                   pending late 3\n";
+        let m = CoverageMap::decode(old).unwrap();
+        assert!(m.legacy());
+        assert_eq!(m.version, 1);
+        assert_eq!(
+            m.bins.keys().cloned().collect::<Vec<_>>(),
+            vec!["mason-daemon/it"]
+        );
+        assert!(!m.covers("mason-daemon/lib") && !m.covers("mason-core/lib"));
+        assert!(m.has_test("mason-daemon/it/holds::t"));
+        assert_eq!(
+            m.fns_of("mason-daemon/it/holds::t").collect::<Vec<_>>(),
+            vec!["crates/daemon/src/holds.rs::run"]
+        );
+        assert!(m.knows("crates/core/src/x.rs"));
+        assert_eq!(m.mod_hashes["holds"], 77);
+        // The module a stopped run never finished is pending as a whole.
+        assert_eq!(m.pending, set(&["mason-daemon/it/late::"]));
+        // It always asks for a new map, and nothing carries over from it.
+        assert!(due(Some(&m), m.made_at, false, false));
+        let mut fresh = CoverageMap::default();
+        let cur_read = |_: &str| None;
+        let cur = Current::new(&cur_read);
+        let keys = set(&["mason-daemon/it/holds::t"]);
+        assert!(carry(&mut fresh, &m, &keys, &BTreeSet::new(), &cur).is_empty());
+    }
+
+    #[test]
+    fn due_when_missing_old_format_partial_asked_for_or_old_and_the_sources_changed() {
+        let mut m = map();
+        m.pending.clear();
+        assert!(due(None, 0, false, false));
+        assert!(due(Some(&m), 101, false, true));
+        assert!(!due(Some(&m), 101, true, false));
+        assert!(due(Some(&m), 100 + 24 * 3600, true, false));
+        assert!(!due(Some(&m), 100 + 24 * 3600, false, false));
+        // A partial map is finished, but not at once after the run that left it.
+        let mut p = m.clone();
+        p.pending.insert("c/it/x".into());
+        assert!(!due(Some(&p), 101, false, false));
+        assert!(due(Some(&p), 100 + 6 * 3600, false, false));
+    }
+
+    #[test]
+    fn a_mod_line_added_to_a_file_does_not_invalidate_a_test_but_a_changed_function_does() {
+        let m = map();
+        let mut f = files();
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        assert!(entry_holds(&m, "c/it/t::works", &cur));
+        // A `mod x;` line, a comment and a `use` change nothing the test ran.
+        f.insert(
+            "crates/c/src/a.rs".into(),
+            format!("use std::fmt;\nmod x;\n// note\n{A_RS}"),
+        );
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        assert!(entry_holds(&m, "c/it/t::works", &cur));
+        // The function the test ran changed.
+        f.insert("crates/c/src/a.rs".into(), A_RS.replace("1;", "9;"));
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        assert!(!entry_holds(&m, "c/it/t::works", &cur));
+        // A function it did not run changed: the test still holds.
+        f.insert("crates/c/src/a.rs".into(), A_RS.replace("2;", "9;"));
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        assert!(entry_holds(&m, "c/it/t::works", &cur));
+        // A struct added outside the functions changes the file's residue.
+        f.insert("crates/c/src/a.rs".into(), format!("struct S;\n{A_RS}"));
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        assert!(!entry_holds(&m, "c/it/t::works", &cur));
+        // A file that is gone.
+        f.remove("crates/c/src/a.rs");
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        assert!(!entry_holds(&m, "c/it/t::works", &cur));
+    }
+
+    #[test]
+    fn what_a_test_opened_holds_while_it_and_its_directory_are_unchanged() {
+        let m = map();
+        let none = BTreeSet::new();
+        assert!(reads_hold(&m, "c/it/t::works", &none));
+        assert!(!reads_hold(
+            &m,
+            "c/it/t::works",
+            &set(&["crates/c/tests/data/x.json"])
+        ));
+        // A file that came into a directory the test listed.
+        assert!(!reads_hold(
+            &m,
+            "c/it/t::works",
+            &set(&["crates/c/tests/data/new.json"])
+        ));
+        assert!(reads_hold(
+            &m,
+            "c/it/t::works",
+            &set(&["crates/c/tests/elsewhere/y"])
+        ));
+    }
+
+    #[test]
+    fn a_second_map_carries_over_what_still_holds_and_measures_the_rest() {
+        let old = map();
+        let mut f = files();
+        let listed = set(&["c/it/t::works", "c/lib/a::tests::other_ok", "c/lib/new::t"]);
+        // Nothing changed: both known tests carry; the new one is left to run.
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        let mut m = CoverageMap::default();
+        let carried = carry(&mut m, &old, &listed, &BTreeSet::new(), &cur);
+        assert_eq!(carried, set(&["c/it/t::works", "c/lib/a::tests::other_ok"]));
+        assert_eq!(m.fns_of("c/it/t::works").count(), 2);
+        assert_eq!(m.fn_hashes, {
+            let mut h = old.fn_hashes.clone();
+            h.retain(|k, _| {
+                m.fns_of("c/it/t::works")
+                    .chain(m.fns_of("c/lib/a::tests::other_ok"))
+                    .any(|x| x == k)
+            });
+            h
+        });
+        assert!(m
+            .reads_of("c/it/t::works")
+            .any(|p| p == "crates/c/tests/data/x.json"));
+        assert_eq!(m.inputs["c/lib"], set(&["crates/c/src/table.txt"]));
+        // `run` changed: the test that ran it is measured again, the other one carries.
+        f.insert("crates/c/src/a.rs".into(), A_RS.replace("1;", "9;"));
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        let mut m = CoverageMap::default();
+        let carried = carry(&mut m, &old, &listed, &BTreeSet::new(), &cur);
+        assert_eq!(carried, set(&["c/lib/a::tests::other_ok"]));
+        // A data file it opened changed: measured again.
+        let f = files();
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        let mut m = CoverageMap::default();
+        let changed = set(&["crates/c/tests/data/x.json"]);
+        let carried = carry(&mut m, &old, &listed, &changed, &cur);
+        assert_eq!(carried, set(&["c/lib/a::tests::other_ok"]));
+        // A compile-time input of the library changed: its tests are measured again.
+        let changed = set(&["crates/c/src/table.txt"]);
+        let mut m = CoverageMap::default();
+        let carried = carry(&mut m, &old, &listed, &changed, &cur);
+        assert_eq!(carried, set(&["c/it/t::works"]));
+    }
+
+    fn ran(f: &str, g: &str) -> Ran {
+        Ran {
+            fns: set(&[&format!("{f}::{g}")]),
+            files: set(&[f]),
+            reads: BTreeSet::new(),
         }
     }
 
     #[test]
-    fn a_map_round_trips() {
-        let m = map();
+    fn a_job_stopped_part_way_leaves_the_unfinished_tests_pending() {
+        let tests: Vec<String> = ["c/it/a::t1", "c/it/a::t2", "c/it/b::t1", "c/it/c::t1"]
+            .map(String::from)
+            .to_vec();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lines = std::sync::Mutex::new(Vec::new());
+        // One worker; the fake stops the job after the second test.
+        let (done, err) = collect(
+            &tests,
+            1,
+            &|| !stop.load(std::sync::atomic::Ordering::SeqCst),
+            &|l| lines.lock().unwrap().push(l.to_string()),
+            &|_, t| {
+                if t == "c/it/a::t2" {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(ran("crates/c/src/a.rs", "run"))
+            },
+        );
+        assert_eq!(err, None);
+        assert_eq!(done.len(), 2);
+        assert!(lines
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .starts_with("2/4 tests measured"));
+        let f = files();
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        let mut m = CoverageMap {
+            commit: "new".into(),
+            made_at: 5,
+            version: FORMAT,
+            ..Default::default()
+        };
+        assemble(&mut m, &tests, &done, &cur);
+        assert!(m.partial());
+        assert_eq!(m.pending, set(&["c/it/b::t1", "c/it/c::t1"]));
+        assert!(m.has_test("c/it/a::t1") && !m.has_test("c/it/b::t1"));
+        // What the measured tests ran is hashed as the checkout has it.
+        assert_eq!(
+            m.fn_hashes["crates/c/src/a.rs::run"],
+            fn_hashes(A_RS)["run"]
+        );
+        assert_eq!(m.file_hashes["crates/c/src/a.rs"], residue_hash(A_RS));
         assert_eq!(CoverageMap::decode(&m.encode()), Some(m));
-        assert_eq!(CoverageMap::decode("junk"), None);
     }
 
     #[test]
-    fn a_map_made_from_the_file_is_accepted_for_the_text_git_show_gave() {
-        // The job hashes main.rs as read from disk (with its final newline); the daemon hashes
-        // the trimmed `git show` output it got through `git::run`.
-        let on_disk = "mod holds;\nmod sched;\n";
-        let from_git = on_disk.trim();
-        let mut m = map();
-        m.main_hash = hash_text(on_disk);
-        assert!(accept(&m.encode(), &m.commit, hash_text(from_git)).is_ok());
-        assert!(!due(Some(&m), m.made_at, false, hash_text(from_git)));
-        // A real change to main.rs is still seen.
-        assert!(accept(&m.encode(), &m.commit, hash_text("mod holds;\n")).is_err());
+    fn a_test_that_fails_to_measure_is_pending_not_the_whole_job() {
+        let tests: Vec<String> = ["c/it/a::t1", "c/it/b::t1"].map(String::from).to_vec();
+        let (done, err) = collect(&tests, 2, &|| true, &|_| {}, &|_, t| {
+            if t == "c/it/b::t1" {
+                Err("export failed".into())
+            } else {
+                Ok(ran("crates/c/src/a.rs", "run"))
+            }
+        });
+        assert_eq!(err.as_deref(), Some("c/it/b::t1: export failed"));
+        let f = files();
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        let mut m = CoverageMap::default();
+        assemble(&mut m, &tests, &done, &cur);
+        assert!(m.has_test("c/it/a::t1") && m.pending.contains("c/it/b::t1"));
     }
 
     #[test]
-    fn lcov_keeps_covered_src_files_only() {
+    fn shards_split_the_tests_to_run_without_overlap_or_gap() {
+        let all: Vec<String> = (0..23).map(|i| format!("c/it/m::t{i:02}")).collect();
+        let parts: Vec<Vec<String>> = (1..=4).map(|i| shard_of(&all, (i, 4))).collect();
+        let mut joined: Vec<String> = parts.concat();
+        joined.sort();
+        assert_eq!(joined, all);
+        assert!(parts.iter().all(|p| p.len() == 5 || p.len() == 6));
+        assert_eq!(shard_of(&all, (1, 1)), all);
+        assert_eq!(shard_of(&all, (0, 0)), all);
+        assert_eq!(shards_for(None), MAX_SHARDS);
+        assert_eq!(shards_for(Some(0)), 1);
+        assert_eq!(shards_for(Some(PER_SHARD + 1)), 2);
+        assert_eq!(shards_for(Some(100_000)), MAX_SHARDS);
+    }
+
+    #[test]
+    fn shard_maps_put_together_hold_every_test_and_no_pending_one_a_shard_finished() {
+        let mut a = map();
+        a.pending.clear();
+        a.pending.insert("c/it/x::t".into());
+        let mut b = CoverageMap {
+            commit: a.commit.clone(),
+            made_at: 100,
+            version: FORMAT,
+            ..Default::default()
+        };
+        b.insert_test(
+            "c/it",
+            "x::t",
+            &set(&["crates/c/src/a.rs::run"]),
+            &BTreeSet::new(),
+        );
+        b.fn_hashes
+            .insert("crates/c/src/a.rs::run".into(), fn_hashes(A_RS)["run"]);
+        let mut all = a.clone();
+        all.absorb(&b);
+        assert!(all.has_test("c/it/x::t") && all.has_test("c/it/t::works"));
+        assert!(all.pending.is_empty(), "{:?}", all.pending);
+        assert_eq!(all.test_count(), 3);
+        let again = CoverageMap::decode(&all.encode()).unwrap();
+        assert_eq!(again.test_count(), 3);
+    }
+
+    #[test]
+    fn the_files_a_test_opened_come_from_the_strace_output() {
         let root = Path::new("/w");
-        let lcov = "SF:/w/crates/a/src/x.rs\nDA:1,3\nend_of_record\n\
-                    SF:/w/crates/a/src/never.rs\nDA:1,0\nend_of_record\n\
-                    SF:/w/crates/a/tests/t.rs\nDA:1,9\nend_of_record\n\
-                    SF:/elsewhere/crates/a/src/y.rs\nDA:1,9\nend_of_record\n";
+        let cwd = Path::new("/w/crates/c");
+        let tracked = set(&["crates/c/tests/data/x.json", ".mason/mason.toml"]);
+        let dirs = set(&[
+            "crates/c",
+            "crates/c/tests",
+            "crates/c/tests/data",
+            ".mason",
+        ]);
+        let out = "\
+1234 openat(AT_FDCWD, \"/w/crates/c/tests/data/x.json\", O_RDONLY|O_CLOEXEC) = 3\n\
+1234 openat(AT_FDCWD, \"../../.mason/mason.toml\", O_RDONLY) = 4\n\
+1234 newfstatat(AT_FDCWD, \"/w/crates/c/tests/data\", {st_mode=S_IFDIR}, 0) = 0\n\
+1235 openat(AT_FDCWD, \"/w/crates/c/tests/data/missing.json\", O_RDONLY) = -1 ENOENT (No such file)\n\
+1235 openat(AT_FDCWD, \"/tmp/world/.mason/mason.toml\", O_RDONLY) = 5\n\
+1235 openat(7, \"relative-to-a-descriptor\", O_RDONLY) = 6\n\
+1235 read(3, \"/w/crates/c/tests/data/x.json\", 10) = 10\n\
+1235 +++ exited with 0 +++\n";
         assert_eq!(
-            lcov_files(lcov, root),
-            BTreeSet::from(["crates/a/src/x.rs".to_string()])
+            reads_from_strace(out, root, cwd, &tracked, &dirs),
+            set(&[
+                "crates/c/tests/data/x.json",
+                ".mason/mason.toml",
+                "crates/c/tests/data/"
+            ])
         );
     }
 
     #[test]
-    fn the_list_gives_module_names() {
-        let l = "a::t1: test\na::b::t2: test\nc::t3: test\n3 tests, 0 benchmarks\n";
+    fn a_dependency_file_lists_what_the_compiler_read() {
+        let d = "target/debug/deps/it-abc: crates/c/tests/it/main.rs crates/c/src/a.rs \\\n  crates/c/src/my\\ table.txt /abs/other.rs\n\ncrates/c/tests/it/main.rs:\n";
         assert_eq!(
-            modules_listed(l),
-            BTreeSet::from(["a".to_string(), "c".to_string()])
+            dep_info_files(d),
+            vec![
+                "crates/c/tests/it/main.rs",
+                "crates/c/src/a.rs",
+                "crates/c/src/my table.txt",
+                "/abs/other.rs"
+            ]
         );
-    }
-
-    #[test]
-    fn due_when_missing_or_main_changed_or_old_and_changed() {
-        let m = map();
-        assert!(due(None, 0, false, 5));
-        assert!(due(Some(&m), 101, false, 6));
-        assert!(!due(Some(&m), 101, true, 5));
-        assert!(due(Some(&m), 100 + 24 * 3600, true, 5));
-        assert!(!due(Some(&m), 100 + 24 * 3600, false, 5));
+        assert!(dep_info_files("nothing here").is_empty());
     }
 
     #[test]
@@ -1505,148 +2550,47 @@ mod tests {
     }
 
     #[test]
-    fn an_export_gives_the_functions_with_a_count() {
+    fn an_export_gives_the_functions_with_a_count_in_any_rust_file_of_the_workspace() {
         let json = r#"{"data":[{"functions":[
             {"name":"_ZN1c1a3foo17h0123456789abcdefE","count":2,"filenames":["/w/crates/c/src/a.rs"]},
             {"name":"_ZN1c1a3bar17h0123456789abcdefE","count":0,"filenames":["/w/crates/c/src/a.rs"]},
-            {"name":"_ZN1c1b3baz17h0123456789abcdefE","count":1,"filenames":["/w/crates/c/tests/b.rs"]}]}]}"#;
+            {"name":"_ZN1c1b3baz17h0123456789abcdefE","count":1,"filenames":["/w/crates/c/tests/b.rs"]},
+            {"name":"_ZN1c1b3qux17h0123456789abcdefE","count":1,"filenames":["/w/target/debug/build/x/out.rs"]},
+            {"name":"_ZN1c1b3out17h0123456789abcdefE","count":1,"filenames":["/home/u/.cargo/registry/src/dep.rs"]}]}]}"#;
         let (fns, files) = covered_functions(json, Path::new("/w"));
-        assert_eq!(fns, BTreeSet::from(["crates/c/src/a.rs::foo".to_string()]));
-        assert_eq!(files, BTreeSet::from(["crates/c/src/a.rs".to_string()]));
-    }
-
-    #[test]
-    fn a_module_fits_by_its_hash_or_by_being_listed() {
-        let m = map();
-        assert!(m.module_fits("holds", "x") == (hash_text("x") == 7));
-        let mut old = map();
-        old.mod_hashes.clear();
-        assert!(old.module_fits("empty", "anything"));
-        assert!(!old.module_fits("new", "anything"));
-    }
-
-    // ---- #1618: partial maps, reuse, back-off, alert (a fake test runner stands in for the
-    // instrumented executable; nothing is timed) ----
-
-    fn names(n: &[&str]) -> Vec<String> {
-        n.iter().map(|s| s.to_string()).collect()
-    }
-
-    fn ran(f: &str) -> Ran {
-        Ran {
-            fns: BTreeSet::from([format!("{f}::run")]),
-            files: BTreeSet::from([f.to_string()]),
-        }
-    }
-
-    fn fresh() -> CoverageMap {
-        CoverageMap {
-            commit: "new".into(),
-            made_at: 5,
-            target: "t/main.rs".into(),
-            main_hash: 1,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn a_job_stopped_part_way_leaves_a_usable_partial_map() {
-        let tests = names(&["a::t1", "a::t2", "b::t1", "c::t1"]);
-        let hashes = BTreeMap::from([
-            ("a".to_string(), 1),
-            ("b".to_string(), 2),
-            ("c".to_string(), 3),
-        ]);
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let lines = std::sync::Mutex::new(Vec::new());
-        // One worker; the fake stops the job after module `a` is measured.
-        let (done, err) = collect(
-            &tests,
-            1,
-            &|| !stop.load(std::sync::atomic::Ordering::SeqCst),
-            &|l| lines.lock().unwrap().push(l.to_string()),
-            &|_, t| {
-                if t == "a::t2" {
-                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                Ok(ran("src/a.rs"))
-            },
-        );
-        assert_eq!(err, None);
-        assert_eq!(done.len(), 2);
-        assert!(lines
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .starts_with("2/4 tests measured"));
-        let mut m = fresh();
-        assemble(&mut m, &tests, &done, &hashes);
-        assert!(m.partial());
         assert_eq!(
-            m.pending,
-            BTreeMap::from([("b".to_string(), 2), ("c".to_string(), 3)])
+            fns,
+            set(&["crates/c/src/a.rs::foo", "crates/c/tests/b.rs::baz"])
         );
-        assert!(m.module_fits("a", "") == (hash_text("") == 1));
-        assert_eq!(m.tests_in("a"), 2);
-        assert_eq!(m.tests_in("b"), 0);
-        assert!(
-            !m.mod_hashes.contains_key("b"),
-            "an unfinished module is not trusted"
-        );
-        // It survives the file.
-        assert_eq!(CoverageMap::decode(&m.encode()), Some(m));
+        assert_eq!(files, set(&["crates/c/src/a.rs", "crates/c/tests/b.rs"]));
     }
 
     #[test]
-    fn a_test_that_fails_leaves_its_module_pending_not_the_whole_job() {
-        let tests = names(&["a::t1", "b::t1"]);
-        let hashes = BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
-        let (done, err) = collect(&tests, 2, &|| true, &|_| {}, &|_, t| {
-            if t == "b::t1" {
-                Err("export failed".into())
-            } else {
-                Ok(ran("src/a.rs"))
-            }
-        });
-        assert_eq!(err.as_deref(), Some("b::t1: export failed"));
-        let mut m = fresh();
-        assemble(&mut m, &tests, &done, &hashes);
-        assert!(m.modules.contains_key("a") && m.pending.contains_key("b"));
+    fn the_list_gives_every_test_of_a_binary() {
+        let l = "a::t1: test\na::b::t2: test\ntop_level: test\nbench_x: benchmark\n3 tests, 1 benchmark\n";
+        assert_eq!(tests_listed(l), vec!["a::t1", "a::b::t2", "top_level"]);
     }
 
     #[test]
-    fn a_second_pass_reuses_the_entries_that_did_not_change() {
-        let tests = names(&["a::t1", "b::t1"]);
-        let hashes = BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
-        let (done, _) = collect(&tests, 2, &|| true, &|_| {}, &|_, _| Ok(ran("src/x.rs")));
-        let mut old = fresh();
-        assemble(&mut old, &tests, &done, &hashes);
-        assert!(!old.partial());
-
-        // Nothing changed: both carry over and nothing is left to run.
-        let mut m = fresh();
-        assert!(carry(&mut m, &old, &BTreeSet::new(), "a", 1));
-        assert!(carry(&mut m, &old, &BTreeSet::new(), "b", 2));
-        assert_eq!(m.tests, old.tests);
-        // A module's own text changed, or a file it covered did: it runs again.
-        let mut m = fresh();
-        assert!(!carry(&mut m, &old, &BTreeSet::new(), "a", 99));
-        let changed = BTreeSet::from(["src/x.rs".to_string()]);
-        assert!(!carry(&mut m, &old, &changed, "b", 2));
-        assert!(m.modules.is_empty());
-
-        // A partial map is filled from the older one for what is unchanged.
-        let mut part = fresh();
-        part.pending = BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 7)]);
-        merge_prior(&mut part, &old, &BTreeSet::new());
-        assert_eq!(part.pending, BTreeMap::from([("b".to_string(), 7)]));
-        assert!(part.modules.contains_key("a") && part.mod_hashes.contains_key("a"));
+    fn the_build_output_gives_the_test_executables_of_each_package() {
+        let json = r#"{"reason":"compiler-artifact","manifest_path":"/w/crates/c/Cargo.toml","target":{"name":"c","kind":["lib"]},"profile":{"test":true},"executable":"/t/deps/c-1"}
+{"reason":"compiler-artifact","manifest_path":"/w/crates/c/Cargo.toml","target":{"name":"cd","kind":["bin"]},"profile":{"test":false},"executable":"/t/cd"}
+{"reason":"compiler-artifact","manifest_path":"/w/crates/c/Cargo.toml","target":{"name":"c","kind":["lib"]},"profile":{"test":false},"executable":null}
+{"reason":"build-finished","success":true}"#;
+        let e = executables(json);
+        assert_eq!(e.len(), 2);
+        assert_eq!(
+            (e[0].manifest_dir.as_str(), e[0].kind.as_str(), e[0].is_test),
+            ("/w/crates/c", "lib", true)
+        );
+        assert_eq!(e[1].path, "/t/cd");
     }
+
+    // ---- #1618: back-off and alert (nothing is timed) ----
 
     #[test]
     fn progress_lines_name_done_total_and_seconds() {
-        let tests: Vec<String> = (0..30).map(|i| format!("m::t{i}")).collect();
+        let tests: Vec<String> = (0..30).map(|i| format!("c/it/m::t{i}")).collect();
         let lines = std::sync::Mutex::new(Vec::new());
         collect(
             &tests,
@@ -1724,5 +2668,85 @@ mod tests {
         );
         note(d.path(), &Made::Partial);
         assert_eq!(load_state(d.path()).failures, 0);
+    }
+
+    #[test]
+    fn the_runs_command_carries_the_commit_and_the_results_are_one_file_per_shard() {
+        let want = Want {
+            old: None,
+            tip: "0123456789abcdef0123",
+            changed_src: true,
+            now_secs: 1,
+            forced: false,
+            shards: 4,
+        };
+        let spec = covmap_spec(
+            &want,
+            "p",
+            std::time::Duration::from_secs(60),
+            "ubuntu-latest",
+        );
+        assert_eq!(spec.results_file.as_deref(), Some(RESULTS_GLOB));
+        assert_eq!((spec.shards, spec.shard_lists.len()), (4, 4));
+        assert_eq!(results_name(3), "covmap-shard-3.kv");
+        // A node runs the whole of it.
+        let node = covmap_spec(&want, "p", std::time::Duration::from_secs(60), "node");
+        assert_eq!(node.shards, 0);
+        assert_eq!(spec.command, REMOTE_COMMAND);
+    }
+
+    #[test]
+    fn the_shard_files_in_a_checkout_are_found_and_put_together() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = map();
+        a.pending.clear();
+        let mut b = CoverageMap {
+            commit: a.commit.clone(),
+            made_at: 100,
+            version: FORMAT,
+            ..Default::default()
+        };
+        b.insert_test(
+            "c/it",
+            "z::t",
+            &set(&["crates/c/src/a.rs::run"]),
+            &BTreeSet::new(),
+        );
+        std::fs::write(d.path().join(results_name(1)), a.encode()).unwrap();
+        std::fs::write(d.path().join(results_name(2)), b.encode()).unwrap();
+        std::fs::write(d.path().join("other.kv"), "x").unwrap();
+        assert_eq!(result_files(d.path()).len(), 2);
+        let done = crate::remote::Outcome::Done(crate::remote::Finished {
+            code: 0,
+            signal: 0,
+            output: String::new(),
+            timed_out: false,
+            stop: None,
+            ran_ms: None,
+            phase: None,
+            ran_on: String::new(),
+            parts: vec![],
+            missing: vec![],
+        });
+        let m = read_map(done, d.path(), "abc1234def").unwrap();
+        assert_eq!(m.test_count(), 3);
+        // A shard of another commit is refused.
+        let bad = crate::remote::Outcome::Done(crate::remote::Finished {
+            code: 0,
+            signal: 0,
+            output: String::new(),
+            timed_out: false,
+            stop: None,
+            ran_ms: None,
+            phase: None,
+            ran_on: String::new(),
+            parts: vec![],
+            missing: vec![],
+        });
+        assert!(read_map(bad, d.path(), "other")
+            .unwrap_err()
+            .contains("not of"));
+        clear_results(d.path());
+        assert!(result_files(d.path()).is_empty());
     }
 }

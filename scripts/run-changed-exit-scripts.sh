@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Runs the exit scripts that this change adds or edits, or can break (s669), relative to its merge base with the base
-# branch (s249), for the `exit-scripts` suite. The base comes from MASON_BASE (a test step's
-# environment) and falls back to origin/develop (a run_check, which does not have it).
+# Runs the exit scripts the daemon selected for this change (decision 1658): the ones the change
+# adds or edits, and the ones its coverage map says execute or read what the change touched. The
+# daemon hands the list over as a file (scripts/select-exit-scripts.sh says where); with none, every
+# script runs.
 #
 # Prints one line per script, `PASS sNNN` or `FAIL sNNN`, which the suite's regex parser reads, and
 # keeps each failing script's output after its FAIL line. Exits non-zero if any failed. A change
-# that adds or edits no runnable exit script prints `PASS none` (a deleted script has nothing to run).
+# that selects no script prints `PASS none` (a deleted script has nothing to run).
 #
 # Time budget: MASON_RUN_BUDGET_S (set by the daemon to the run's limit, counted from when the
 # command starts) is the time this run has. Before each script the runner checks what is left
@@ -53,14 +54,6 @@ set -uo pipefail
 SECONDS=0
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git rev-parse --show-toplevel)"
-base_ref=${MASON_BASE:-origin/develop}
-if [ -f .mason/changed-files.txt ]; then
-  # A remote run: the checkout is shallow, so MASON listed the change's files (s759).
-  base=
-elif ! base=$(git merge-base "$base_ref" HEAD 2>/dev/null); then
-  echo "FAIL no-merge-base-with-$base_ref"
-  exit 1
-fi
 # The run_check's CPU reading is the machine's; a script that drives the gate sets its own file.
 cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
 # A changed repetition script (s80, s99, s169, ...) proves a test stable by repeating it; once is
@@ -84,17 +77,15 @@ run_limited() {
   if [ -e "$flag" ]; then rm -f "$flag"; killed=1; return 124; fi
   return $rc
 }
-# Scripts the change adds or edits, plus those whose text names a changed path, crate or test target
-# (scripts/select-exit-scripts.sh, s669).
+# The scripts the daemon selected (scripts/select-exit-scripts.sh, decision 1658).
 # The selector is read from this helper'"'"'s own directory, so a helper run inside another repository still finds it (s716).
 if [ -n "${MASON_EXIT_ONLY:-}" ]; then
   # MASON_EXIT_ONLY="scripts/exit/sA.sh scripts/exit/sB.sh": a check of a task whose testing the
-  # owner skipped runs only the scripts the change adds or edits, not every script that names a
-  # changed path (the selector picked about 160 for a one-script change on 2026-11-27).
+  # owner skipped runs only the scripts the change adds or edits.
   selected=
   for s in $MASON_EXIT_ONLY; do [ -e "$s" ] && selected="$selected $s"; done
 else
-  selected=$(bash "$here/select-exit-scripts.sh" "$base") || { echo "FAIL select-exit-scripts"; exit 1; }
+  selected=$(bash "$here/select-exit-scripts.sh") || { echo "FAIL select-exit-scripts"; exit 1; }
 fi
 # MASON_EXIT_SHARD=i/n (a GitHub shard, s843): every shard computes the same selection, and
 # scripts/run-exit-scripts.sh splits the selected scripts only, heaviest first onto the lightest

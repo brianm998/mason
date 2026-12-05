@@ -83,6 +83,7 @@ impl Repo {
             "MASON_EXIT_IN_CHECK",
             "MASON_TESTS_ALREADY_RAN",
             "MASON_EXIT_ONLY",
+            "MASON_EXIT_SELECTION_FILE",
             "MASON_CARGO_ONLY_PASSED",
             "MASON_CARGO_ONLY_EXTRAS",
             "MASON_CARGO_ONLY_DEFER",

@@ -2667,8 +2667,11 @@ impl TestChecks {
                         == crate::greenreuse::Plan::Carry;
                     if !carry && exit_suite {
                         // The scripts the changed files select, the branch's own and the failed.
-                        match crate::greenreuse::exit_scripts_to_run(&self.wt, d, branch, &g.failed)
-                        {
+                        match now_tree.as_deref().and_then(|now| {
+                            crate::greenreuse::exit_scripts_to_run(
+                                &self.wt, &g.tree, now, branch, &g.failed,
+                            )
+                        }) {
                             Some(v) if v.is_empty() => carry = true,
                             Some(v) => exit_picked = Some(v),
                             None => {}
