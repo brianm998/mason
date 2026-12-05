@@ -1,4 +1,0 @@
-crates/daemon/src/attention.rs
-crates/daemon/src/basecheck.rs
-crates/daemon/tests/it/approvals.rs
-scripts/run-exit-scripts.sh
