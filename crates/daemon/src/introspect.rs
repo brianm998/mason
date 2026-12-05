@@ -427,6 +427,9 @@ pub fn run_now_forced(d: &Arc<Daemon>, name: &str, force: bool) -> Result<String
     if name == crate::review::ROW {
         return crate::review::file(d, now_ms()).map(|t| format!("review task #{} filed", t.0));
     }
+    if name == crate::covmap::ROW {
+        return crate::covmap::request(d);
+    }
     if name.starts_with("analyst:") {
         return Err("the analyst is now the pipeline review: use `mason review run`".into());
     }
