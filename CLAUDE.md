@@ -58,6 +58,13 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
   footer.
 - The shell is bash 3.2, so file a batch from a Python script, not a bash function with arrays.
 
+## After fixing a pipeline problem by hand
+
+When an agent session solves a problem directly that the pipeline should have handled (unsticking
+a failed or held task, finishing or committing its work, editing config to get it moving), end by
+asking the owner whether to file a follow-up task so it does not happen again elsewhere. Say what
+the task would change. Don't ask again if one is already filed for that cause; name it instead.
+
 ## Sharing the machine with the pipeline
 
 - An interactive `cargo` build or test in a worktree takes a `compile` slot ahead of all pipeline
