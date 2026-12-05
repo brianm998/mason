@@ -379,7 +379,8 @@ pub fn settings(
         "working" => return Err("the agent is still replying".into()),
         _ => {}
     }
-    let project = project_of(d, &s).ok_or("the task or its project is gone")?;
+    // A session whose project is gone can still be set up; its provider is the account's.
+    let project = project_of(d, &s);
     let account = chosen.account.clone().unwrap_or_else(|| s.account.clone());
     let acct = d.accounts.iter().find(|a| a.name == account);
     if chosen.account.is_some() && acct.is_none() {
@@ -389,7 +390,14 @@ pub fn settings(
             known.join(", ")
         ));
     }
-    let provider = acct.map_or(project.agent().provider, |a| a.adapter);
+    let provider = acct.map_or_else(
+        || {
+            project
+                .as_ref()
+                .map_or(crate::config::Provider::Claude, |p| p.agent().provider)
+        },
+        |a| a.adapter,
+    );
     let (adapter, caps) = crate::jobs::provider_caps_of(provider);
     let switched = account != s.account;
     let model = match &chosen.model {
