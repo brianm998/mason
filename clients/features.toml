@@ -103,6 +103,18 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.instructions-dialog]
+description = "An option of a decision card whose steps the owner must run on a machine is marked (\"needs you on marmot\") and opens an Instructions dialog instead of answering: the card's question and the chosen option, one section per step with its machine as a badge, the directory, the command in monospace with Copy and Copy as one line (cd <dir> && ...), why and what to expect, a Done / Skipped / I changed it choice per step with a note, and a chat below that opens the option's steps session only when the owner first writes; steps revised by the agent replace the list with a revised marker and a way to see the previous version, ticks staying for steps whose command did not change; Done: send answer (once every step is settled) sends the answer with steps_run, Answer without doing them asks first, Close keeps the ticks for this card while the monitor runs"
+platform_reason = "Compose gets the same dialog in task 1625; the phone and iPad apps have no agent sessions"
+swift = "done"
+compose = "todo"
+compose_reason = "Task 1625 builds the Compose Instructions dialog"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "difference"
+android_phone = "phone.agent-sessions"
+
 [feature.session-history]
 description = "The Active sessions panel has a History entry that lists the ended sessions (task or Pipeline health, provider and model) each with Reopen, which opens it in the chat dialog again"
 platform_reason = "Compose gets the same entry in task 1625; the phone and iPad apps have no agent sessions"

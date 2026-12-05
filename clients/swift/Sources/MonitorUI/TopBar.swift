@@ -207,7 +207,7 @@ struct BannersView: View {
             .sheet(isPresented: Binding(get: { model.sshKeyProject != nil }, set: { if !$0 { model.closeSSHKeys() } })) {
                 SSHKeySheet(model: model)
             }
-            .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil }, set: { if !$0 { model.closeOwnerSession() } })) {
+            .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil && model.instructions == nil }, set: { if !$0 { model.closeOwnerSession() } })) {
                 OwnerSessionSheet(model: model)
             }
             .sheet(isPresented: Binding(get: { model.sessionHistoryOpen }, set: { if !$0 { model.sessionHistoryOpen = false } })) {

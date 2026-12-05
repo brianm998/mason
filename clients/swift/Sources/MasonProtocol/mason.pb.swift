@@ -993,6 +993,10 @@ public nonisolated struct Mason_V1_Answer: Sendable {
   /// The owner's added words (the card's "Add context" field); empty: none. Additive (#1046).
   public var context: String = String()
 
+  /// What the owner did with the picked option's owner steps, as a JSON object
+  /// `{version, session?, steps: [{status, note?}]}`; empty: none. Additive (#1624).
+  public var stepsRun: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -4961,6 +4965,36 @@ public nonisolated struct Mason_V1_ProviderStatus: @unchecked Sendable {
     set {_uniqueStorage()._defaulted = newValue}
   }
 
+  /// Task 1643: one availability answer per account (`status` above stays for old clients).
+  /// "accepting" | "full" | "waiting" | "paused" | "not_logged_in" | "down".
+  public var availability: String {
+    get {_storage._availability}
+    set {_uniqueStorage()._availability = newValue}
+  }
+
+  public var hasAvailableUntil_p: Bool {
+    get {_storage._hasAvailableUntil_p}
+    set {_uniqueStorage()._hasAvailableUntil_p = newValue}
+  }
+
+  /// epoch ms the wait ends, when has_available_until
+  public var availableUntilMs: UInt64 {
+    get {_storage._availableUntilMs}
+    set {_uniqueStorage()._availableUntilMs = newValue}
+  }
+
+  /// why not accepting; "" when accepting
+  public var availabilityReason: String {
+    get {_storage._availabilityReason}
+    set {_uniqueStorage()._availabilityReason = newValue}
+  }
+
+  /// work started now is billed beyond the plan
+  public var costsExtraNow: Bool {
+    get {_storage._costsExtraNow}
+    set {_uniqueStorage()._costsExtraNow = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -6802,7 +6836,7 @@ nonisolated extension Mason_V1_Reject: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Answer"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}answer\0\u{3}card_hash\0\u{1}context\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}answer\0\u{3}card_hash\0\u{1}context\0\u{3}steps_run\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -6814,6 +6848,7 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
       case 2: try { try decoder.decodeSingularStringField(value: &self.answer) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.cardHash) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.context) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.stepsRun) }()
       default: break
       }
     }
@@ -6832,6 +6867,9 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if !self.context.isEmpty {
       try visitor.visitSingularStringField(value: self.context, fieldNumber: 4)
     }
+    if !self.stepsRun.isEmpty {
+      try visitor.visitSingularStringField(value: self.stepsRun, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -6840,6 +6878,7 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if lhs.answer != rhs.answer {return false}
     if lhs.cardHash != rhs.cardHash {return false}
     if lhs.context != rhs.context {return false}
+    if lhs.stepsRun != rhs.stepsRun {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -13726,7 +13765,7 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProviderStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}status\0\u{3}sessions_used\0\u{3}sessions_limit\0\u{1}adapter\0\u{1}billing\0\u{3}warn_at\0\u{1}overage\0\u{3}monthly_budget_usd\0\u{1}windows\0\u{3}overage_text\0\u{3}blocked_text\0\u{3}has_snapshot\0\u{3}as_of\0\u{1}age\0\u{1}spend\0\u{3}tokens_window\0\u{3}tokens_week\0\u{1}doing\0\u{3}adapter_name\0\u{1}model\0\u{1}endpoint\0\u{3}env_file\0\u{3}has_priority\0\u{1}priority\0\u{1}tier\0\u{3}speed_tps\0\u{3}context_tokens\0\u{1}location\0\u{3}monthly_credit_usd\0\u{3}cycle_day\0\u{1}defaulted\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}status\0\u{3}sessions_used\0\u{3}sessions_limit\0\u{1}adapter\0\u{1}billing\0\u{3}warn_at\0\u{1}overage\0\u{3}monthly_budget_usd\0\u{1}windows\0\u{3}overage_text\0\u{3}blocked_text\0\u{3}has_snapshot\0\u{3}as_of\0\u{1}age\0\u{1}spend\0\u{3}tokens_window\0\u{3}tokens_week\0\u{1}doing\0\u{3}adapter_name\0\u{1}model\0\u{1}endpoint\0\u{3}env_file\0\u{3}has_priority\0\u{1}priority\0\u{1}tier\0\u{3}speed_tps\0\u{3}context_tokens\0\u{1}location\0\u{3}monthly_credit_usd\0\u{3}cycle_day\0\u{1}defaulted\0\u{1}availability\0\u{3}has_available_until\0\u{3}available_until_ms\0\u{3}availability_reason\0\u{3}costs_extra_now\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -13761,6 +13800,11 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
     var _monthlyCreditUsd: Double = 0
     var _cycleDay: UInt32 = 0
     var _defaulted: [String] = []
+    var _availability: String = String()
+    var _hasAvailableUntil_p: Bool = false
+    var _availableUntilMs: UInt64 = 0
+    var _availabilityReason: String = String()
+    var _costsExtraNow: Bool = false
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -13803,6 +13847,11 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
       _monthlyCreditUsd = source._monthlyCreditUsd
       _cycleDay = source._cycleDay
       _defaulted = source._defaulted
+      _availability = source._availability
+      _hasAvailableUntil_p = source._hasAvailableUntil_p
+      _availableUntilMs = source._availableUntilMs
+      _availabilityReason = source._availabilityReason
+      _costsExtraNow = source._costsExtraNow
     }
   }
 
@@ -13853,6 +13902,11 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
         case 30: try { try decoder.decodeSingularDoubleField(value: &_storage._monthlyCreditUsd) }()
         case 31: try { try decoder.decodeSingularUInt32Field(value: &_storage._cycleDay) }()
         case 32: try { try decoder.decodeRepeatedStringField(value: &_storage._defaulted) }()
+        case 33: try { try decoder.decodeSingularStringField(value: &_storage._availability) }()
+        case 34: try { try decoder.decodeSingularBoolField(value: &_storage._hasAvailableUntil_p) }()
+        case 35: try { try decoder.decodeSingularUInt64Field(value: &_storage._availableUntilMs) }()
+        case 36: try { try decoder.decodeSingularStringField(value: &_storage._availabilityReason) }()
+        case 37: try { try decoder.decodeSingularBoolField(value: &_storage._costsExtraNow) }()
         default: break
         }
       }
@@ -13961,6 +14015,21 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
       if !_storage._defaulted.isEmpty {
         try visitor.visitRepeatedStringField(value: _storage._defaulted, fieldNumber: 32)
       }
+      if !_storage._availability.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._availability, fieldNumber: 33)
+      }
+      if _storage._hasAvailableUntil_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasAvailableUntil_p, fieldNumber: 34)
+      }
+      if _storage._availableUntilMs != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._availableUntilMs, fieldNumber: 35)
+      }
+      if !_storage._availabilityReason.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._availabilityReason, fieldNumber: 36)
+      }
+      if _storage._costsExtraNow != false {
+        try visitor.visitSingularBoolField(value: _storage._costsExtraNow, fieldNumber: 37)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -14002,6 +14071,11 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
         if _storage._monthlyCreditUsd != rhs_storage._monthlyCreditUsd {return false}
         if _storage._cycleDay != rhs_storage._cycleDay {return false}
         if _storage._defaulted != rhs_storage._defaulted {return false}
+        if _storage._availability != rhs_storage._availability {return false}
+        if _storage._hasAvailableUntil_p != rhs_storage._hasAvailableUntil_p {return false}
+        if _storage._availableUntilMs != rhs_storage._availableUntilMs {return false}
+        if _storage._availabilityReason != rhs_storage._availabilityReason {return false}
+        if _storage._costsExtraNow != rhs_storage._costsExtraNow {return false}
         return true
       }
       if !storagesAreEqual {return false}
