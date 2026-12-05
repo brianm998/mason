@@ -12,7 +12,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 UPLOAD = ["altool", "--upload-app", "appDistributionUpload", "publishReleaseBundle",
@@ -38,6 +37,28 @@ VERIFY_TOKENS = {
     "android-firebase": ["$apksigner\" verify"],
     "compose-desktop": ["$signtool\" verify", "minisign -V"],
 }
+
+
+def load_toml(text):
+    """tomllib when this Python has it (3.11+), else a reader for the flat tables these files use."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        out, cur = {}, None
+        for raw in text.splitlines():
+            line = raw.strip()
+            m = re.match(r"^\[([A-Za-z0-9_.-]+)\]$", line)
+            if m:
+                cur = out.setdefault(m.group(1), {})
+                continue
+            m = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^#\s]+))', line)
+            if m and cur is not None:
+                v = m.group(2) if m.group(2) is not None else m.group(3)
+                cur[m.group(1)] = v.replace("\\\\", "\\") if m.group(2) is not None else v
+            elif line and not line.startswith("#"):
+                raise ValueError(f"cannot read TOML line: {line!r}")
+        return out
+    return tomllib.loads(text)
 
 
 def load_yaml(path):
@@ -72,7 +93,7 @@ def check_readme(path, problems):
 
 def check_toml(path, problems):
     try:
-        d = tomllib.loads(path.read_text())
+        d = load_toml(path.read_text())
     except Exception as e:  # noqa: BLE001
         problems.append(f"TOML does not parse: {e}")
         return
