@@ -63,6 +63,80 @@ For a 36 GB machine a suggested model is Qwen3-Coder-30B-A3B at 4-bit (about 18 
 for a 64K context). This is a suggestion from the task, not something measured here; a local
 model is much weaker than the hosted ones, so expect more send-backs and keep it to small tasks.
 
+## A model on a node
+
+A node (docs/nodes.md) can host the model server, so builds and the model share one Apple Silicon
+Mac and the coordinator never needs the LAN to reach it directly. On the node's `daemon.toml`
+**and** the coordinator's (same table; the node reports from it, the coordinator resolves and sizes
+from it; the node finds its table by its host name, or uses the only one):
+
+```toml
+[nodes.marmot]
+max_jobs = 4                      # the node's build and test jobs when no session uses the model
+
+[nodes.marmot.llm]
+server = "ollama"                 # ollama | llamacpp | mlx
+port = 11434
+model = "qwen3-coder:30b"
+memory_gb = 19                    # what the loaded model takes; for your own budgeting
+jobs_while_loaded = 1             # max_jobs while a session runs on the model
+```
+
+and in `providers.toml` an account that names the node instead of an `endpoint`:
+
+```toml
+[provider.marmot]
+adapter = "claude"
+billing = "free"
+node    = "marmot"                # server, model and address come from [nodes.marmot.llm]
+# model = "other-model"           # optional: another model on the same server
+```
+
+- The coordinator resolves `node` to the node's address (the one it already uses for it) and the
+  table's `port`; the probe above runs against `http://<address>:<port>`. A node that is not paired,
+  or has no table on the coordinator, holds the account as an `outage` and says so.
+- The node's status carries `llm`: the configuration, `up`, `state` (why not, when down) and, for
+  Ollama, the models loaded in memory (`/api/ps`). `mason node list --json` shows it.
+- While an account that names the node holds a session, the coordinator tells the node
+  `max_jobs = min(max_jobs, jobs_while_loaded)`, and the configured `max_jobs` again when no session
+  uses it. It takes effect with the next status poll; running jobs finish.
+- The model port must be reachable at the node's address. A node reached through a loopback relay
+  needs that port relayed as well.
+
+### Marmot (36 GB, arm64): Qwen3-Coder-30B-A3B
+
+1. On Marmot install Ollama and `ollama pull qwen3-coder:30b` (about 19 GB at 4-bit), and set the
+   context as above (`OLLAMA_CONTEXT_LENGTH=65536`), `OLLAMA_HOST=0.0.0.0:11434` if the coordinator
+   reaches it over the LAN.
+2. Add the tables above with `memory_gb = 19` and `jobs_while_loaded = 1` or `2`: 36 GB leaves little
+   beside the model and a 64K context.
+3. `mason provider bench marmot` (below), then a small task.
+
+### Mac Studio (36 cores, 256 GB)
+
+The model is a configuration choice: change `model` (and `server`, `memory_gb`,
+`jobs_while_loaded`) in the two tables. Candidates to compare on arrival, from the task: gpt-oss-120b,
+a GLM-4.x-class MoE at 4-bit, and Qwen3-Coder-30B-A3B as the baseline. Define one account per
+candidate (same `node`, different `model`), run `mason provider bench <account>` on each, read
+`mason doctor`, and keep the one whose accepted submissions and passed checks justify its speed. With
+256 GB `jobs_while_loaded` can stay high, since the model leaves most of the memory and CPU free.
+Which model wins is not known; nothing here was measured.
+
+## Measuring: `mason provider bench <account>`
+
+For a model account (`server` + `endpoint`, or `node`). It runs, in order:
+
+1. **Decode speed**: a short prompt, 256 tokens, streamed; tokens after the first divided by the time
+   from the first to the last.
+2. **Time to first token** at a 30K-token prompt (`--prompt-tokens N` changes it).
+3. **Four fixed tasks** in scratch repositories through the real Claude adapter: two explore (a plan
+   must be submitted) and two develop (a commit and `submit_change`; a check is run on the result).
+   `--server-only` skips them; `--deadline SECS` limits each (default 900).
+
+Each run is one line in `<data dir>/bench/<account>.jsonl`; the decode speed is written into the
+account's `speed_tps` in `providers.toml` (comments kept); `mason doctor` shows the last three runs
+of each model account. Run it by hand: it uses the model for several minutes.
+
 ## Not verified
 
 No real Ollama, llama.cpp or MLX server was run against this; the probes and the Messages API

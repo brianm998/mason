@@ -5623,12 +5623,16 @@ fn adapter_logged(
         p
     });
     let acct = d.accounts.iter().find(|a| a.name == project.account);
-    let local = acct.and_then(|a| a.local_model());
+    let local = acct
+        .and_then(|a| crate::localmodel::place(d, a))
+        .and_then(|p| p.ok());
     // A local model's host:port joins this session's allowlist, and nothing else does.
     let egress = agent
         .network_allow
         .clone()
-        .map(|hosts| crate::localmodel::allowlist(hosts, local.map(|(e, _, _)| e)))
+        .map(|hosts| {
+            crate::localmodel::allowlist(hosts, local.as_ref().map(|p| p.endpoint.as_str()))
+        })
         .zip(sandbox.as_mut())
         .and_then(|(hosts, p)| open_egress(hosts, log, d.cfg.sockets_dir(), p));
     let skills = crate::adapter_registry::desc(agent.provider)
@@ -5660,7 +5664,9 @@ fn adapter_logged(
             .iter()
             .find(|a| a.name == project.account)
             .and_then(|a| a.env_file.clone()),
-        local_endpoint: local.map(|(e, _, _)| crate::localmodel::base_url(e)),
+        local_endpoint: local
+            .as_ref()
+            .map(|p| crate::localmodel::base_url(&p.endpoint)),
     })
 }
 
@@ -6424,14 +6430,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         if c.res.model.is_none() {
             if let Some(m) = &a.model {
                 spec.model = Some(m.clone());
+            } else if a.is_node_model() {
+                // A node-hosted account without a model uses the one the node serves.
+                if let Some(Ok(p)) = crate::localmodel::place(&c.d, a) {
+                    spec.model = Some(p.model);
+                }
             }
         }
     }
     // A local model has one model: the escalation never names another.
     let local_account =
-        c.d.accounts
-            .iter()
-            .any(|a| a.name == c.project.account && a.local_model().is_some());
+        c.d.accounts.iter().any(|a| {
+            a.name == c.project.account && (a.local_model().is_some() || a.is_node_model())
+        });
     if let Some(m) = escalate_to
         .filter(|_| !local_account)
         .filter(|m| spec.model.as_deref() != Some(*m))

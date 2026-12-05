@@ -658,6 +658,100 @@ pub enum Prefer {
     Github,
 }
 
+/// `[nodes.<name>.llm]`: a model server hosted on a node (task 1636). The same table is read on
+/// the coordinator (to resolve a `node = "<name>"` account and to size the node's build capacity)
+/// and on the node (to report the server's state in its status), so write it in both files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmCfg {
+    pub server: crate::providers::ServerKind,
+    pub port: u16,
+    pub model: String,
+    /// Memory the loaded model takes, in GB (a display, and what the owner budgets with).
+    pub memory_gb: u32,
+    /// The node's `max_jobs` while a session runs on the model; `None`: unchanged.
+    pub jobs_while_loaded: Option<u32>,
+}
+
+impl LlmCfg {
+    fn parse(t: &dyn toml_edit::TableLike, node: &str) -> Result<LlmCfg, String> {
+        let what = |k: &str| format!("nodes.{node}.llm.{k}");
+        let mut server = None;
+        let mut port = None;
+        let mut model = None;
+        let mut memory_gb = 0u32;
+        let mut jobs_while_loaded = None;
+        for (k, v) in t.iter() {
+            let int = |lo: i64, hi: i64| {
+                v.as_integer()
+                    .filter(|n| (lo..=hi).contains(n))
+                    .ok_or_else(|| {
+                        format!(
+                            "daemon.toml: {} must be a whole number from {lo} to {hi}",
+                            what(k)
+                        )
+                    })
+            };
+            match k {
+                "server" => {
+                    server = Some(
+                        v.as_str()
+                            .and_then(|s| {
+                                crate::providers::ServerKind::parse(s)
+                                    .filter(|k| *k != crate::providers::ServerKind::OpenAi)
+                            })
+                            .ok_or_else(|| {
+                                format!(
+                                    "daemon.toml: {} must be \"ollama\", \"llamacpp\" or \"mlx\"",
+                                    what(k)
+                                )
+                            })?,
+                    )
+                }
+                "port" => port = Some(int(1, 65535)? as u16),
+                "model" => {
+                    model = Some(
+                        v.as_str()
+                            .filter(|m| !m.trim().is_empty())
+                            .ok_or_else(|| {
+                                format!("daemon.toml: {} must be a model name", what(k))
+                            })?
+                            .to_string(),
+                    )
+                }
+                "memory_gb" => memory_gb = int(0, 100_000)? as u32,
+                "jobs_while_loaded" => jobs_while_loaded = Some(int(1, 64)? as u32),
+                other => {
+                    return Err(format!(
+                        "daemon.toml: unknown setting nodes.{node}.llm.{other}"
+                    ))
+                }
+            }
+        }
+        let need = |k: &str| format!("daemon.toml: {} is required", what(k));
+        Ok(LlmCfg {
+            server: server.ok_or_else(|| need("server"))?,
+            port: port.ok_or_else(|| need("port"))?,
+            model: model.ok_or_else(|| need("model"))?,
+            memory_gb,
+            jobs_while_loaded,
+        })
+    }
+
+    /// What the node reports of its server: the configuration and what the probe found.
+    pub fn status_json(
+        &self,
+        state: Result<(), String>,
+        loaded: Option<Vec<String>>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "server": self.server.name(), "port": self.port, "model": self.model,
+            "memory_gb": self.memory_gb, "jobs_while_loaded": self.jobs_while_loaded,
+            "up": state.is_ok(), "state": match &state { Ok(()) => "up".to_string(), Err(e) => e.clone() },
+            "loaded": loaded,
+        })
+    }
+}
+
 /// `[nodes]` in `daemon.toml`: the coordinator's side. Read live (`load_nodes`), so a change
 /// needs no restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -678,6 +772,8 @@ pub struct NodesCfg {
     pub push_runtime: bool,
     pub default: SettingsPatch,
     pub per_node: std::collections::BTreeMap<String, SettingsPatch>,
+    /// `[nodes.<name>.llm]`: the model server a node hosts.
+    pub llm: std::collections::BTreeMap<String, LlmCfg>,
     /// `reconnect = "<command>"` of `[nodes.<name>]`: run by the daemon, as the owner, when that
     /// node is lost. It comes only from the owner's own `daemon.toml`.
     pub reconnect: std::collections::BTreeMap<String, String>,
@@ -696,12 +792,40 @@ impl Default for NodesCfg {
             push_runtime: true,
             default: SettingsPatch::default(),
             per_node: std::collections::BTreeMap::new(),
+            llm: std::collections::BTreeMap::new(),
             reconnect: std::collections::BTreeMap::new(),
         }
     }
 }
 
 impl NodesCfg {
+    /// The settings sent to `name` when a model session does (`in_use`) or does not use the
+    /// model that node hosts: while it does, `max_jobs` is at most `jobs_while_loaded`.
+    pub fn settings_in_use(&self, name: &str, in_use: bool) -> NodeSettings {
+        let mut s = self.settings_for(name);
+        if let Some(j) = in_use
+            .then(|| self.llm.get(name).and_then(|l| l.jobs_while_loaded))
+            .flatten()
+        {
+            s.max_jobs = s.max_jobs.min(j);
+        }
+        s
+    }
+
+    /// The model section for the node this machine is: its own host name, else the only one.
+    pub fn llm_for_self(&self, hostname: &str) -> Option<(&str, &LlmCfg)> {
+        let norm = |s: &str| s.trim().trim_end_matches(".local").to_ascii_lowercase();
+        self.llm
+            .iter()
+            .find(|(n, _)| norm(n) == norm(hostname))
+            .or_else(|| {
+                (self.llm.len() == 1)
+                    .then(|| self.llm.iter().next())
+                    .flatten()
+            })
+            .map(|(n, l)| (n.as_str(), l))
+    }
+
     /// The settings sent to the node called `name`: the built-ins, then `[nodes.default]`, then
     /// `[nodes.<name>]`.
     pub fn settings_for(&self, name: &str) -> NodeSettings {
@@ -806,6 +930,15 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                 })?;
                 let mut patch = SettingsPatch::default();
                 for (k, x) in t.iter() {
+                    if k == "llm" && sub != "default" {
+                        let lt = x.as_table_like().ok_or_else(|| {
+                            format!(
+                                "daemon.toml: nodes.{sub}.llm must be a table: [nodes.{sub}.llm]"
+                            )
+                        })?;
+                        cfg.llm.insert(sub.to_string(), LlmCfg::parse(lt, sub)?);
+                        continue;
+                    }
                     if k == "reconnect" && sub != "default" {
                         let cmd = x.as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(|| {
                             format!("daemon.toml: nodes.{sub}.reconnect must be a command, not empty")
@@ -3262,6 +3395,74 @@ mod tests {
         assert_eq!(
             super::parse_daemon_port("[node]\nserve = true\n[nodes]\nenabled = true\n").unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn a_node_hosts_a_model_server_and_drops_its_jobs_while_a_session_uses_it() {
+        use super::parse_nodes;
+        use crate::providers::ServerKind;
+        let c = parse_nodes(
+            "[nodes.default]\nmax_jobs = 6\n[nodes.marmot]\nmax_jobs = 4\n\
+             [nodes.marmot.llm]\nserver = \"ollama\"\nport = 11434\nmodel = \"qwen3-coder:30b\"\n\
+             memory_gb = 19\njobs_while_loaded = 1\n\
+             [nodes.studio.llm]\nserver = \"mlx\"\nport = 8080\nmodel = \"big\"\n",
+        )
+        .unwrap();
+        let m = &c.llm["marmot"];
+        assert_eq!(
+            (
+                m.server,
+                m.port,
+                m.model.as_str(),
+                m.memory_gb,
+                m.jobs_while_loaded
+            ),
+            (ServerKind::Ollama, 11434, "qwen3-coder:30b", 19, Some(1))
+        );
+        assert_eq!(c.llm["studio"].server, ServerKind::Mlx);
+        assert_eq!(c.llm["studio"].jobs_while_loaded, None);
+        // The llm table is not a node setting: it leaves the settings alone.
+        assert_eq!(c.settings_for("marmot").max_jobs, 4);
+        // Capacity drops while a session uses the model, and returns after.
+        assert_eq!(c.settings_in_use("marmot", false).max_jobs, 4);
+        assert_eq!(c.settings_in_use("marmot", true).max_jobs, 1);
+        assert_eq!(c.settings_in_use("marmot", false).max_jobs, 4);
+        // No `jobs_while_loaded`, or no model on the node: unchanged. Never raised.
+        assert_eq!(c.settings_in_use("studio", true).max_jobs, 6);
+        assert_eq!(c.settings_in_use("mini", true).max_jobs, 6);
+        let low = parse_nodes(
+            "[nodes.a]\nmax_jobs = 2\n[nodes.a.llm]\nserver = \"llamacpp\"\nport = 1\nmodel = \"m\"\njobs_while_loaded = 5\n",
+        )
+        .unwrap();
+        assert_eq!(low.settings_in_use("a", true).max_jobs, 2);
+        // The node finds its own section by host name, or the only one.
+        assert_eq!(c.llm_for_self("Marmot.local").unwrap().0, "marmot");
+        assert!(c.llm_for_self("other").is_none());
+        assert_eq!(low.llm_for_self("whatever").unwrap().0, "a");
+        for bad in [
+            "[nodes.m.llm]\nserver = \"vllm\"\nport = 1\nmodel = \"x\"\n",
+            "[nodes.m.llm]\nserver = \"mlx\"\nmodel = \"x\"\n",
+            "[nodes.m.llm]\nserver = \"mlx\"\nport = 0\nmodel = \"x\"\n",
+            "[nodes.m.llm]\nserver = \"mlx\"\nport = 1\n",
+            "[nodes.m.llm]\nserver = \"mlx\"\nport = 1\nmodel = \"x\"\njobs_while_loaded = 0\n",
+            "[nodes.m.llm]\nserver = \"mlx\"\nport = 1\nmodel = \"x\"\ncolour = 1\n",
+            "[nodes.m]\nllm = 3\n",
+        ] {
+            let e = parse_nodes(bad).unwrap_err();
+            assert!(e.contains("nodes.m"), "{bad}: {e}");
+        }
+        // What the node reports.
+        let j = m.status_json(Ok(()), Some(vec!["qwen3-coder:30b".into()]));
+        assert_eq!(
+            (j["up"].as_bool(), j["state"].as_str()),
+            (Some(true), Some("up"))
+        );
+        assert_eq!(j["loaded"][0], "qwen3-coder:30b");
+        let j = m.status_json(Err("down".into()), None);
+        assert_eq!(
+            (j["up"].as_bool(), j["state"].as_str()),
+            (Some(false), Some("down"))
         );
     }
 
