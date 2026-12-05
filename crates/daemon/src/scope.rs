@@ -223,8 +223,8 @@ pub fn narrow_for(
     narrow_noted(wt, paths, tests, smoke, named).map(|(n, _)| n)
 }
 
-/// [`narrow_for`] with the notes on how each narrowed directory target's modules were picked
-/// ("it: 7 of 82 modules, by the coverage map of 1a2b3c4").
+/// [`narrow_for`] with the notes on how each narrowed test binary's tests were picked
+/// ("mason-daemon/it: 7 of 983 tests, by the coverage map of 1a2b3c4").
 pub fn narrow_noted(
     wt: &Path,
     paths: &[String],
@@ -269,9 +269,11 @@ pub fn narrow_noted(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let cov = crate::covmap::load_fresh(now);
-    let lines = diff_lines(wt, paths);
-    let picked =
-        crate::affected::select_lines(&pkgs, paths, &files, &read, named, cov.as_ref(), &lines);
+    let base = mason_landing::git::run(wt, &["merge-base", "HEAD", "origin/develop"])
+        .ok()
+        .map(|b| b.trim().to_string());
+    let old = |p: &str| old_text(wt, base.as_deref(), p);
+    let picked = crate::affected::select(&pkgs, paths, &files, &read, &old, named, cov.as_ref());
     let mut groups = match picked {
         crate::affected::Pick::Some(g) => g,
         crate::affected::Pick::All { because } => return Err(because),
@@ -323,30 +325,22 @@ pub fn unit_narrow(wt: &Path, paths: &[String]) -> Result<Narrow, String> {
     Ok(Narrow::Targets(groups))
 }
 
-/// The new-side lines `paths` touch against the merge base with `origin/develop`, for the
-/// function-level pick (#1585). Empty when git cannot say; a path the diff does not show keeps
-/// the file-level pick, as does a diff that is not the change being narrowed.
-fn diff_lines(
-    wt: &Path,
-    paths: &[String],
-) -> std::collections::BTreeMap<String, std::collections::BTreeSet<u32>> {
+/// What `path` held at `base`, the merge base with `origin/develop`: what the selection compares
+/// the worktree's text with to see which functions the change touches (decision 1656). A base or
+/// a path git cannot answer for is `Unknown`, which runs the path's package whole.
+fn old_text(wt: &Path, base: Option<&str>, path: &str) -> crate::affected::Old {
+    use crate::affected::Old;
+    let Some(base) = base else {
+        return Old::Unknown;
+    };
     let run = |args: &[&str]| mason_landing::git::run(wt, args).ok();
-    let Some(base) = run(&["merge-base", "HEAD", "origin/develop"]) else {
-        return Default::default();
-    };
-    let mut args = vec![
-        "diff",
-        "-U0",
-        "--no-color",
-        "--no-ext-diff",
-        base.trim(),
-        "--",
-    ];
-    args.extend(paths.iter().map(String::as_str));
-    let Some(diff) = run(&args) else {
-        return Default::default();
-    };
-    crate::affected::changed_lines(&diff)
+    match run(&["show", &format!("{base}:{path}")]) {
+        Some(t) => Old::Text(t),
+        None => match run(&["ls-tree", base, "--", path]) {
+            Some(o) if o.trim().is_empty() => Old::Absent,
+            _ => Old::Unknown,
+        },
+    }
 }
 
 /// The names of the workspace's packages in `wt`; `None` when cargo cannot say.
@@ -485,11 +479,16 @@ mod tests {
         assert!(narrow_for(d.path(), &[], true, false, "cargo test").is_err());
         let why = narrow_for(d.path(), &v(&["Cargo.lock"]), true, true, "cargo test");
         assert_eq!(why, Err("`Cargo.lock` changed".to_string()));
-        // A file nothing reads selects nothing of its own: the smoke set alone runs.
-        assert_eq!(
-            narrow_for(d.path(), &v(&["Makefile"]), true, true, "cargo test"),
-            smoke
-        );
+        // With no coverage map a file outside every package can only be taken to reach every
+        // test binary: each package runs (no word scan guesses otherwise, decision 1656).
+        let Ok(Narrow::Targets(t)) =
+            narrow_for(d.path(), &v(&["Makefile"]), true, true, "cargo test")
+        else {
+            panic!("a pick was expected");
+        };
+        for pkg in ["mason-core", "mason-engine", "mason-daemon", "lonely"] {
+            assert!(t.contains(&format!("-p {pkg} --lib")), "{pkg}: {t:?}");
+        }
     }
 
     /// The entry point `scripts/exit/s665.sh` drives: with `MASON_NARROW_PROBE_ROOT` set it

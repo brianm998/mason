@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Which cargo test targets a change can affect (#538, decision 0539).
+//! Which cargo tests a change can affect (#538, decisions 0539, 1656).
 //!
-//! `scope` picks whole packages. This picks test targets inside them: a changed test file
-//! runs itself; a changed `src` file runs its crate's unit tests, plus the integration
-//! targets of that crate and of its dependents whose source mentions the changed module or a
-//! public item of it. The scan is static (words in source files), never timing. A reference
-//! it cannot decide includes the target. Only a path that can reach every target (the root
-//! `Cargo.toml` and `Cargo.lock`, the toolchain file, `.cargo/`, a path the suite's own command
-//! names) selects everything, and says which (#652). A package's `Cargo.toml` or `build.rs`
-//! runs that package whole plus its dependents' targets; a file under `tests/` that is not a
-//! target selects the package's targets that name it; any other path selects the targets, in
-//! any package, whose text names the path or its file name, and nothing if none does.
+//! `scope` picks whole packages. This picks tests inside them, from what was measured: the
+//! coverage map (`covmap.rs`) says which functions each test of every test binary executed and
+//! which tracked files it opened, and the diff says which functions changed. A changed function
+//! selects the tests that executed it; a new test, or a test whose own text changed, runs; a
+//! `mod`/`use` line, a comment or a blank selects nothing. Where the map does not know (a binary
+//! it does not cover, an existing file it has no record of, no map at all) the binary runs whole.
+//! Only a path that can reach every target (the root `Cargo.toml` and `Cargo.lock`, the
+//! toolchain file, `.cargo/`, a path the suite's own command names) selects everything, and says
+//! which (#652). Nothing is picked by the words in a source file or by a module's name.
 //!
 //! The landing batch runs the whole workspace, so what this leaves out is still run before
 //! anything reaches `develop`.
@@ -47,22 +46,19 @@ pub struct TestTarget {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Group {
     pub lib: bool,
+    /// Every binary's unit tests (`--bins`).
     pub bins: bool,
     pub doc: bool,
+    /// Integration targets run whole.
     pub tests: BTreeSet<String>,
     pub whole: bool,
-    /// Directory test targets narrowed to some of their modules (#655): target name to its
-    /// libtest filters (`resume_loss::`). A target also in `tests` (or a `whole` group) runs
-    /// whole and its filters are dropped.
-    pub modules: BTreeMap<String, BTreeSet<String>>,
-    /// One line per narrowed directory target, how its modules were picked (#656).
+    /// Single binaries' unit tests run whole (`--bin name`).
+    pub bin_names: BTreeSet<String>,
+    /// Test binaries narrowed to some tests: the cargo selector (`--lib`, `--bin name`,
+    /// `--test name`) to its libtest filters. A binary also run whole drops its filters.
+    pub filters: BTreeMap<String, BTreeSet<String>>,
+    /// One line per narrowed binary, how its tests were picked.
     pub notes: Vec<String>,
-    /// Unit tests (`--lib`, `--bins`) narrowed to some modules (#958): the libtest filters
-    /// (`covmap::`), and which of the two targets the group runs. Ignored where `lib`/`bins`
-    /// (or `whole`) already run the target whole.
-    pub unit_modules: BTreeSet<String>,
-    pub unit_lib: bool,
-    pub unit_bins: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,109 +171,6 @@ fn target_owns(t: &TestTarget, path: &str) -> bool {
     }
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// Does `text` read the repository's own copy of a `.mason/` file? A fixture
-/// that writes its own `.mason/mason.toml` does not; one that names
-/// `../../<path>` or `root().join("<path>")` does.
-fn reads_repo_file(text: &str, path: &str) -> bool {
-    text.contains(&format!("../../{path}")) || text.contains(&format!("root().join(\"{path}\")"))
-}
-
-/// Does `text` hold `word` as a whole identifier?
-pub fn contains_word(text: &str, word: &str) -> bool {
-    if word.is_empty() {
-        return false;
-    }
-    let mut from = 0;
-    while let Some(i) = text[from..].find(word) {
-        let at = from + i;
-        let end = at + word.len();
-        let before = text[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_word_char(c));
-        let after = text[end..].chars().next().is_none_or(|c| !is_word_char(c));
-        if before && after {
-            return true;
-        }
-        from = end;
-    }
-    false
-}
-
-/// The module names a `src` file stands for: `src/a/b.rs` is `a`, `b`. A crate root or a
-/// `mod.rs` adds nothing, and a file with no module name leaves the question undecided.
-fn modules(rel_in_src: &str) -> Vec<String> {
-    rel_in_src
-        .trim_end_matches(".rs")
-        .split('/')
-        .filter(|s| !matches!(*s, "lib" | "main" | "mod" | ""))
-        .map(String::from)
-        .collect()
-}
-
-/// The names a file makes public: after `pub fn`, `pub struct` and the like (everything after
-/// `use` for a `pub use`), plus `macro_rules!` names. Over-inclusive on purpose.
-fn public_items(text: &str) -> Vec<String> {
-    const KEYWORDS: [&str; 10] = [
-        "fn", "struct", "enum", "trait", "const", "static", "type", "mod", "union", "use",
-    ];
-    const QUALIFIERS: [&str; 3] = ["async", "unsafe", "extern"];
-    let words = |s: &str| -> Vec<String> {
-        s.split(|c: char| !is_word_char(c))
-            .filter(|w| !w.is_empty())
-            .map(String::from)
-            .collect()
-    };
-    let mut out = vec![];
-    for line in text.lines() {
-        let l = line.trim_start();
-        if let Some(rest) = l.strip_prefix("macro_rules!") {
-            out.extend(words(rest).into_iter().take(1));
-        }
-        let Some(rest) = l.strip_prefix("pub ") else {
-            continue;
-        };
-        let ws = words(rest);
-        let mut it = ws.iter().skip_while(|w| QUALIFIERS.contains(&w.as_str()));
-        let Some(first) = it.next() else { continue };
-        if first == "use" {
-            out.extend(it.cloned());
-        } else if first == "const" {
-            // `pub const fn name` or `pub const NAME`.
-            match it.next() {
-                Some(n) if n == "fn" => out.extend(it.next().cloned()),
-                Some(n) => out.push(n.clone()),
-                None => {}
-            }
-        } else if KEYWORDS.contains(&first.as_str()) {
-            out.extend(it.next().cloned());
-        }
-    }
-    out
-}
-
-/// The text of a test target: its root file and, for a `dir/main.rs` target, the `.rs` files
-/// under its directory.
-fn target_text(t: &TestTarget, files: &[String], read: &dyn Fn(&str) -> Option<String>) -> String {
-    let mut text = read(&t.src).unwrap_or_default();
-    if let Some(dir) = t.src.strip_suffix("/main.rs") {
-        for f in files {
-            if f != &t.src
-                && f.ends_with(".rs")
-                && f.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
-            {
-                text.push('\n');
-                text.push_str(&read(f).unwrap_or_default());
-            }
-        }
-    }
-    text
-}
-
 /// A `tests/<dir>/main.rs` target seen as its `mod <name>;` modules (#655).
 struct DirTarget {
     dir: String,
@@ -352,173 +245,6 @@ pub fn module_texts(
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
     dir_target(t, files, read).map_or_else(Vec::new, |d| d.mods)
-}
-
-/// One changed `src` file: does `text` (a test target's source) depend on it?
-fn references(p: &Pkg, same_package: bool, changed_rel: &str, content: &str, text: &str) -> bool {
-    // Tests that run the crate's binaries, or include its source by path, depend on all of it.
-    let spawns = p.bins.iter().any(|b| text.contains(b.as_str()))
-        || (same_package
-            && (text.contains("CARGO_BIN_EXE_")
-                || text.contains("CARGO_BIN_NAME")
-                || text.contains("../src/")
-                || text.contains("#[path")));
-    if spawns {
-        return true;
-    }
-    let Some(lib) = &p.lib else { return false };
-    if !contains_word(text, lib) {
-        return false;
-    }
-    let mods = modules(changed_rel.strip_prefix("src/").unwrap_or(changed_rel));
-    if !changed_rel.ends_with(".rs") || mods.is_empty() || content.contains("macro_export") {
-        return true;
-    }
-    mods.iter().any(|m| contains_word(text, m))
-        || public_items(content).iter().any(|i| contains_word(text, i))
-}
-
-/// The lib's modules of a package, as `a::b` paths, from its `src/` files: path to module.
-/// `lib.rs`, `main.rs`, and `src/bin/` are not modules of the lib.
-fn lib_modules(p: &Pkg, files: &[String]) -> BTreeMap<String, String> {
-    let prefix = format!("{}/src/", p.dir);
-    let mut out = BTreeMap::new();
-    for f in files {
-        let Some(rel) = f.strip_prefix(&prefix) else {
-            continue;
-        };
-        if let Some(m) = module_path(rel) {
-            out.insert(f.clone(), m);
-        }
-    }
-    out
-}
-
-/// The module path of a file under `src/` (`foo/bar.rs` is `foo::bar`, `foo/mod.rs` is `foo`);
-/// `None` for the crate roots, anything under `bin/`, and non-Rust files.
-fn module_path(rel_in_src: &str) -> Option<String> {
-    let stem = rel_in_src.strip_suffix(".rs")?;
-    if matches!(stem, "lib" | "main") || stem.starts_with("bin/") {
-        return None;
-    }
-    let mut segs: Vec<&str> = stem.split('/').collect();
-    if segs.last() == Some(&"mod") {
-        segs.pop();
-    }
-    (!segs.is_empty()).then(|| segs.join("::"))
-}
-
-/// Does a `mod.rs` hold nothing but module declarations, attributes, comments and `use` lines?
-fn only_declares(text: &str) -> bool {
-    text.lines().map(str::trim).all(|l| {
-        l.is_empty()
-            || l.starts_with("//")
-            || l.starts_with("#[")
-            || l.starts_with("#![")
-            || l.ends_with(';')
-                && (l.starts_with("mod ")
-                    || l.starts_with("pub mod ")
-                    || l.starts_with("pub(crate) mod ")
-                    || l.starts_with("use ")
-                    || l.starts_with("pub use ")
-                    || l.starts_with("pub(crate) use "))
-    })
-}
-
-/// Text without its declaration and `use` lines, which name every module without using it.
-fn without_decls(text: &str) -> String {
-    text.lines()
-        .filter(|l| {
-            let l = l.trim_start();
-            !(l.starts_with("mod ")
-                || l.starts_with("pub mod ")
-                || l.starts_with("pub(crate) mod ")
-                || l.starts_with("use ")
-                || l.starts_with("pub use ")
-                || l.starts_with("pub(crate) use "))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The libtest filters that cover the unit tests of one changed `src` file and of the modules
-/// that refer to it (#958); `None` when the whole lib and bins must run. A module is referred
-/// to by a word scan of the other modules' text (`crate::m`, `super::m`, `use m::...`), plus
-/// the names a `use` line in `lib.rs` or a `mod.rs` brings from it. `mods` maps every module
-/// file to its path, `read` gives text.
-fn unit_filters(
-    p: &Pkg,
-    rel: &str,
-    content: &str,
-    mods: &BTreeMap<String, String>,
-    files: &[String],
-    read: &dyn Fn(&str) -> Option<String>,
-) -> Option<BTreeSet<String>> {
-    let in_src = rel.strip_prefix("src/")?;
-    let mut me = module_path(in_src)?;
-    if content.contains("macro_export") || (in_src.ends_with("/mod.rs") && only_declares(content)) {
-        return None;
-    }
-    // A unit test file of a module (`foo/tests.rs`) is the module's own tests.
-    if let Some(parent) = me.strip_suffix("::tests") {
-        me = parent.to_string();
-    } else if me == "tests" {
-        return None;
-    }
-    let name = me.rsplit("::").next().unwrap_or(&me).to_string();
-    let mut names = vec![name];
-    let prefix = format!("{}/src/", p.dir);
-    let mut picked: BTreeSet<String> = BTreeSet::from([me.clone()]);
-    // Names a `use` line of lib.rs or a mod.rs brings out of the changed module.
-    for f in files.iter().filter(|f| f.starts_with(&prefix)) {
-        let file = f.rsplit('/').next().unwrap_or(f);
-        if file != "lib.rs" && file != "mod.rs" {
-            continue;
-        }
-        let text = read(f).unwrap_or_default();
-        for l in text.lines().map(str::trim) {
-            if l.contains("use ") && contains_word(l, &names[0]) {
-                if l.contains('*') {
-                    return None;
-                }
-                names.extend(
-                    l.split(|c: char| !is_word_char(c))
-                        .filter(|w| {
-                            !w.is_empty()
-                                && !matches!(*w, "pub" | "use" | "crate" | "self" | "super" | "as")
-                        })
-                        .map(String::from),
-                );
-            }
-        }
-    }
-    for f in files.iter().filter(|f| f.starts_with(&prefix)) {
-        let in_f = &f[prefix.len()..];
-        if !in_f.ends_with(".rs") || in_f == rel {
-            continue;
-        }
-        let text = without_decls(&read(f).unwrap_or_default());
-        let hit = names.iter().any(|n| contains_word(&text, n));
-        match mods.get(f) {
-            Some(m) => {
-                if hit {
-                    picked.insert(m.clone());
-                }
-            }
-            // Crate roots and binaries have their own unit tests: filters cannot reach them.
-            None if hit && (text.contains("#[test]") || text.contains("#[cfg(test)]")) => {
-                return None
-            }
-            None => {}
-        }
-    }
-    // A filter that another covers (`foo::` holds `foo::bar::`) is redundant.
-    let all = picked.clone();
-    picked.retain(|m| {
-        !all.iter()
-            .any(|o| o != m && m.starts_with(&format!("{o}::")))
-    });
-    Some(picked.into_iter().map(|m| format!("{m}::")).collect())
 }
 
 /// The packages that depend on `name` through any chain of path dependencies, and `name`.
@@ -701,127 +427,127 @@ pub fn fn_spans(text: &str) -> Vec<(String, u32, u32)> {
     out
 }
 
-/// The names of the functions holding every line of `lines` (1-based) in `text`; `None` when a
-/// line is outside any function (a struct, a const, a signature's attribute, an import).
-pub fn fns_holding(text: &str, lines: &BTreeSet<u32>) -> Option<BTreeSet<String>> {
-    if lines.is_empty() {
-        return None;
-    }
-    let spans = fn_spans(text);
-    let mut names = BTreeSet::new();
-    for l in lines {
-        let here: Vec<&str> = spans
-            .iter()
-            .filter(|(_, a, z)| a <= l && l <= z)
-            .map(|(n, _, _)| n.as_str())
-            .collect();
-        if here.is_empty() {
-            return None;
-        }
-        names.extend(here.into_iter().map(String::from));
-    }
-    Some(names)
+/// What the diff base had for a path: its text, nothing (the change adds the file) or it could
+/// not be read (then nothing is known of what changed in it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Old {
+    Text(String),
+    Absent,
+    Unknown,
 }
 
-/// The new-side lines each file of a zero-context unified diff (`git diff -U0`) touches. A pure
-/// deletion counts as the line it follows.
-pub fn changed_lines(diff: &str) -> BTreeMap<String, BTreeSet<u32>> {
-    let mut out: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
-    let mut cur: Option<String> = None;
-    for l in diff.lines() {
-        if let Some(f) = l.strip_prefix("+++ ") {
-            cur = f.strip_prefix("b/").map(String::from);
-        } else if l.starts_with("--- ") {
-            continue;
-        } else if let (Some(r), Some(f)) = (l.strip_prefix("@@ "), cur.as_ref()) {
-            let Some(plus) = r.split_whitespace().find(|w| w.starts_with('+')) else {
-                continue;
-            };
-            let (a, n) = plus[1..].split_once(',').unwrap_or((&plus[1..], "1"));
-            let (Ok(a), Ok(n)) = (a.parse::<u32>(), n.parse::<u32>()) else {
-                continue;
-            };
-            let set = out.entry(f.clone()).or_default();
-            if n == 0 {
-                set.insert(a.max(1));
-            } else {
-                set.extend(a..a + n);
+/// The test binaries of a package: each one's map id and its cargo selector.
+fn binaries(p: &Pkg) -> Vec<(String, String)> {
+    let mut v = vec![];
+    if p.lib.is_some() {
+        v.push((crate::covmap::bin_id(&p.name, "lib", ""), "--lib".to_string()));
+    }
+    for b in &p.bins {
+        v.push((crate::covmap::bin_id(&p.name, "bin", b), format!("--bin {b}")));
+    }
+    for t in &p.tests {
+        v.push((
+            crate::covmap::bin_id(&p.name, "test", &t.name),
+            format!("--test {}", t.name),
+        ));
+    }
+    v
+}
+
+/// What is to run in one test binary.
+#[derive(Default)]
+struct Acc {
+    whole: bool,
+    /// Libtest filters (substrings of a test's full name): full names from the map, `module::`
+    /// prefixes, and the bare names of tests the diff adds or changes.
+    names: BTreeSet<String>,
+}
+
+/// Shorten a long list of filters: every module whose tests the list picks entirely becomes one
+/// `module::` prefix.
+fn compress(names: &BTreeSet<String>, all: &BTreeSet<&str>) -> BTreeSet<String> {
+    let mut by_mod: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for t in all {
+        if let Some((m, _)) = t.split_once("::") {
+            by_mod.entry(m).or_default().1 += 1;
+        }
+    }
+    for t in all {
+        if let Some((m, _)) = t.split_once("::") {
+            if names.iter().any(|n| t.contains(n.as_str())) {
+                by_mod.entry(m).or_default().0 += 1;
             }
         }
     }
-    out
+    let whole: BTreeSet<&str> = by_mod
+        .iter()
+        .filter(|(_, (picked, total))| *total > 1 && picked == total)
+        .map(|(m, _)| *m)
+        .collect();
+    names
+        .iter()
+        .filter(|n| {
+            !all.contains(n.as_str())
+                || n.split_once("::")
+                    .is_none_or(|(m, _)| !whole.contains(m))
+        })
+        .cloned()
+        .chain(whole.iter().map(|m| format!("{m}::")))
+        .collect()
 }
 
-/// The affected test targets for `changed` paths. `files` is every tracked path, `read` gives a
-/// file's text by its workspace-relative path. `named` is the text of the suite's commands: a
-/// changed path it names runs everything.
+/// The most characters of test filters one command carries; a longer list runs the binary whole
+/// (decision 1656: the command also travels in a run's description, which has a size limit).
+pub const MAX_FILTER_CHARS: usize = 12_000;
+
+/// Does libtest's filter `f` pick test `t`? A filter is a substring of the full name.
+fn picks(f: &str, t: &str) -> bool {
+    t.contains(f)
+}
+
+/// The affected test targets for `changed` paths, by the coverage map `cov` where it knows and
+/// by the plain facts of the diff otherwise (decision 1656):
+///
+/// 1. A new test, or a test whose own text changed, runs.
+/// 2. A changed function selects the tests the map says ran it; a change outside any function
+///    (a struct, a const), the tests that ran any function of the file; a path a test opened
+///    (the map records the tracked files each test opens), the tests that opened it.
+/// 3. A `mod`/`use` line, a comment or a blank selects nothing by itself.
+/// 4. A file the map has never seen (a new file) selects nothing by itself, except the tests
+///    that listed its directory.
+/// 5. A package's `Cargo.toml` or `build.rs` runs that package whole with its dependents'
+///    integration targets; the root `Cargo.toml` and `Cargo.lock`, the toolchain file, `.cargo/`
+///    and any path the suite's own command names select everything (`named` is the text of the
+///    suite's commands).
+/// 6. A binary the map does not cover, no map, or a change the map cannot place (an existing file
+///    it has no record of, a base text that could not be read) runs whole.
+///
+/// `files` is every tracked path, `read` gives a file's text by its workspace-relative path and
+/// `old` the text it had at the diff base. Nothing here looks at names or words in any source:
+/// the landing batch runs the whole workspace, so what this leaves out still runs before
+/// anything reaches `develop`.
 pub fn select(
     pkgs: &[Pkg],
     changed: &[String],
     files: &[String],
     read: &dyn Fn(&str) -> Option<String>,
-    named: &str,
-) -> Pick {
-    select_with(pkgs, changed, files, read, named, None)
-}
-
-/// [`select`] with a run-time coverage map (#656, decision 0721). For a directory target the
-/// map covers, a changed `src` file picks the modules whose covered set holds it; a file no
-/// module's set names, and a module the map does not list, are picked by the name scan as
-/// before. A map made before the target's `main.rs` last changed is not used for it.
-pub fn select_with(
-    pkgs: &[Pkg],
-    changed: &[String],
-    files: &[String],
-    read: &dyn Fn(&str) -> Option<String>,
+    old: &dyn Fn(&str) -> Old,
     named: &str,
     cov: Option<&CoverageMap>,
 ) -> Pick {
-    select_lines(pkgs, changed, files, read, named, cov, &BTreeMap::new())
-}
-
-/// [`select_with`] knowing the new-side lines each changed file touches ([`changed_lines`]).
-/// With a map that holds per-test function sets (#1585), a changed `src` file whose touched
-/// lines all sit in functions the map knows picks the tests that ran one of those functions, by
-/// name, in each module the map still fits; any other change to a file keeps the file-level pick.
-/// A module the map does not list, or whose text changed since, runs whole.
-pub fn select_lines(
-    pkgs: &[Pkg],
-    changed: &[String],
-    files: &[String],
-    read: &dyn Fn(&str) -> Option<String>,
-    named: &str,
-    cov: Option<&CoverageMap>,
-    lines: &BTreeMap<String, BTreeSet<u32>>,
-) -> Pick {
-    let mut out: BTreeMap<String, Group> = BTreeMap::new();
-    // Directory targets by root file, and the modules selected in them: (package, target) to
-    // module names. Modules are a heuristic (decision 0696); the landing batch runs `it` whole.
-    let dirs: BTreeMap<String, DirTarget> = if changed.iter().all(|c| ignorable(c)) {
-        BTreeMap::new()
-    } else {
-        pkgs.iter()
-            .flat_map(|p| &p.tests)
-            .filter_map(|t| Some((t.src.clone(), dir_target(t, files, read)?)))
-            .collect()
-    };
-    let mut picked: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    let mut src_changes: Vec<(&Pkg, String)> = vec![];
-    // The map, for each directory target it fits; targets where a changed file fell back to the
-    // name scan.
-    let fitting = |t: &TestTarget| {
-        cov.filter(|m| {
-            m.target == t.src
-                && (!m.mod_hashes.is_empty()
-                    || m.main_hash == hash_text(&read(&t.src).unwrap_or_default()))
-        })
-    };
-    let mut picked_tests: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    let mut fell_back: BTreeSet<(String, String)> = BTreeSet::new();
-    // Packages run whole, with the targets of their dependents.
-    let mut whole: BTreeSet<&str> = BTreeSet::new();
-    // Paths read by whichever targets name them: (path, packages to look in, None for all).
-    let mut readers: Vec<(String, Option<&Pkg>)> = vec![];
+    let all_bins: Vec<(&Pkg, String, String)> = pkgs
+        .iter()
+        .flat_map(|p| binaries(p).into_iter().map(move |(id, sel)| (p, id, sel)))
+        .collect();
+    let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
+    // Packages run whole, with the integration targets of their dependents (rule 5).
+    let mut whole_pkgs: BTreeSet<&str> = BTreeSet::new();
+    let mut doc_pkgs: BTreeSet<&str> = BTreeSet::new();
+    let dirs: BTreeMap<String, DirTarget> = pkgs
+        .iter()
+        .flat_map(|p| &p.tests)
+        .filter_map(|t| Some((t.src.clone(), dir_target(t, files, read)?)))
+        .collect();
     for path in changed {
         if ignorable(path) {
             continue;
@@ -831,94 +557,187 @@ pub fn select_lines(
                 because: format!("`{path}` changed"),
             };
         }
-        let Some(p) = owner(pkgs, path) else {
-            readers.push((path.clone(), None));
+        let owner_pkg = owner(pkgs, path);
+        let rel = owner_pkg.map(|p| path[p.dir.len() + 1..].to_string());
+        if let (Some(p), Some(r)) = (owner_pkg, &rel) {
+            if r == "Cargo.toml" || r == "build.rs" {
+                whole_pkgs.insert(p.name.as_str());
+                continue;
+            }
+        }
+        let is_rs = path.ends_with(".rs");
+        let before = old(path);
+        let after = read(path);
+        let change = match (&before, is_rs) {
+            (_, false) | (Old::Unknown, _) => None,
+            (Old::Absent, true) => Some(crate::covtext::compare(None, after.as_deref())),
+            (Old::Text(t), true) => Some(crate::covtext::compare(Some(t), after.as_deref())),
+        };
+        if change.as_ref().is_some_and(|c| c.is_nothing()) {
+            continue;
+        }
+        let is_new = before == Old::Absent;
+        let gone = after.is_none();
+        let parent = path
+            .rsplit_once('/')
+            .map_or(String::new(), |(d, _)| format!("{d}/"));
+        // The binaries this file can reach: a test target's own file, only that target; any
+        // other file of a package, the package's binaries and its dependents'.
+        let owning = owner_pkg.and_then(|p| {
+            p.tests
+                .iter()
+                .find(|t| target_owns(t, path))
+                .map(|t| (p, t))
+        });
+        let candidates: Vec<&(&Pkg, String, String)> = match (&owning, owner_pkg) {
+            (Some((p, t)), _) => {
+                let id = crate::covmap::bin_id(&p.name, "test", &t.name);
+                all_bins.iter().filter(|b| b.1 == id).collect()
+            }
+            (None, Some(p)) => {
+                let fam = family(pkgs, &p.name);
+                all_bins
+                    .iter()
+                    .filter(|b| fam.contains(b.0.name.as_str()))
+                    .collect()
+            }
+            (None, None) => all_bins.iter().collect(),
+        };
+        if let (Some(p), Some(r)) = (owner_pkg, &rel) {
+            if p.lib.is_some()
+                && r.starts_with("src/")
+                && after.as_deref().is_some_and(|t| t.contains("```"))
+            {
+                doc_pkgs.insert(p.name.as_str());
+            }
+        }
+        // Without a map every binary this can reach runs whole (rule 6).
+        let Some(c) = cov else {
+            for b in candidates {
+                acc.entry(b.1.clone()).or_default().whole = true;
+            }
             continue;
         };
-        let rel = path[p.dir.len() + 1..].to_string();
-        if let Some(t) = p.tests.iter().find(|t| target_owns(t, path)) {
-            // A module file selects that module; `main.rs` and shared files select the target.
-            let module = dirs.get(&t.src).and_then(|d| d.module_of(path));
-            match module {
-                Some(m) => {
-                    picked
-                        .entry((p.name.clone(), t.name.clone()))
-                        .or_default()
-                        .insert(m.to_string());
+        // A Rust file whose base text could not be read, or an existing one the map has no
+        // record of, cannot be placed: its target (or its package) runs whole.
+        let unplaced = is_rs && (change.is_none() || (!is_new && !c.knows(path)));
+        if unplaced {
+            match (&owning, owner_pkg) {
+                (Some((p, t)), _) => {
+                    let id = crate::covmap::bin_id(&p.name, "test", &t.name);
+                    acc.entry(id).or_default().whole = true;
                 }
-                None => {
-                    out.entry(p.name.clone())
-                        .or_default()
-                        .tests
-                        .insert(t.name.clone());
+                (None, Some(p)) => {
+                    whole_pkgs.insert(p.name.as_str());
                 }
-            }
-        } else if rel.starts_with("src/") {
-            src_changes.push((p, rel));
-        } else if rel == "Cargo.toml" || rel == "build.rs" {
-            whole.insert(p.name.as_str());
-        } else if rel.starts_with("tests/") {
-            readers.push((path.clone(), Some(p)));
-        } else {
-            readers.push((path.clone(), None));
-        }
-    }
-    let mut texts: BTreeMap<String, String> = BTreeMap::new();
-    // A path nothing names selects nothing; a package's build script that names it runs whole.
-    for (path, _) in readers.iter().filter(|(_, only)| only.is_none()) {
-        let file = path.rsplit('/').next().unwrap_or(path);
-        for q in pkgs {
-            let build = read(&format!("{}/build.rs", q.dir)).unwrap_or_default();
-            if build.contains(path.as_str()) || build.contains(file) {
-                whole.insert(q.name.as_str());
-            }
-        }
-    }
-    for (path, only) in &readers {
-        let file = path.rsplit('/').next().unwrap_or(path);
-        let tokens: Vec<String> = match only {
-            Some(p) => {
-                let rel = path[p.dir.len() + 1..].trim_start_matches("tests/");
-                let (dir, _) = rel.split_once('/').unwrap_or(("", rel));
-                let stem = file.trim_end_matches(".rs");
-                let mut t = vec![];
-                if file.ends_with(".rs") {
-                    if !dir.is_empty() {
-                        t.push(dir.to_string());
-                    }
-                    if stem != "mod" {
-                        t.push(stem.to_string());
+                (None, None) => {
+                    for b in &all_bins {
+                        acc.entry(b.1.clone()).or_default().whole = true;
                     }
                 }
-                t
             }
-            None => vec![],
-        };
-        for q in pkgs
-            .iter()
-            .filter(|q| only.is_none_or(|o| o.name == q.name))
-        {
-            for t in &q.tests {
-                let text = texts
-                    .entry(t.src.clone())
-                    .or_insert_with(|| target_text(t, files, read));
-                let hit = if only.is_some() && !tokens.is_empty() {
-                    tokens.iter().any(|w| contains_word(text, w))
-                } else if path.starts_with(".mason/") {
-                    reads_repo_file(text, path)
+            continue;
+        }
+        let keys: BTreeSet<String> = change
+            .as_ref()
+            .map(|ch| {
+                ch.fns
+                    .iter()
+                    .map(|n| crate::covmap::fn_key(path, n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (_, id, _) in candidates {
+            if !c.covers(id) {
+                acc.entry(id.clone()).or_default().whole = true;
+                continue;
+            }
+            let a = acc.entry(id.clone()).or_default();
+            let mut picked: BTreeSet<&str> = BTreeSet::new();
+            if !keys.is_empty() {
+                picked.extend(c.tests_running(id, &keys));
+            }
+            // The unit tests of a source file live in its package's own library and binaries.
+            let hosts = owning.is_some()
+                || owner_pkg.is_some_and(|p| {
+                    binaries(p)
+                        .iter()
+                        .any(|(i, sel)| i == id && !sel.starts_with("--test "))
+                });
+            if let (Some(ch), true) = (&change, hosts) {
+                // Rule 1: tests the diff adds or changes run by their own name; a new module
+                // file of a directory target runs as a module.
+                if is_new {
+                    let module = owning
+                        .and_then(|(_, t)| dirs.get(&t.src))
+                        .and_then(|d| d.module_of(path));
+                    match module {
+                        Some(m) => {
+                            a.names.insert(format!("{m}::"));
+                        }
+                        None => a.names.extend(ch.tests.iter().cloned()),
+                    }
                 } else {
-                    text.contains(path.as_str()) || text.contains(file)
-                };
-                if hit {
-                    out.entry(q.name.clone())
-                        .or_default()
-                        .tests
-                        .insert(t.name.clone());
+                    a.names.extend(ch.tests.iter().cloned());
+                }
+            }
+            if change.as_ref().is_some_and(|ch| ch.residue || ch.gone) {
+                picked.extend(c.tests_in_files(id, &BTreeSet::from([path.clone()])));
+            }
+            // Tests that opened the path; for a file that came or went, tests that listed its
+            // directory. Without read data, an existing file that is not Rust has no answer.
+            if c.reads_measured {
+                if !is_new {
+                    picked.extend(c.tests_reading(id, path));
+                }
+                if is_new || gone {
+                    picked.extend(c.tests_reading(id, &parent));
+                }
+            } else if !is_rs && !is_new {
+                a.whole = true;
+            }
+            // What the binary's compilation read (`include_str!`) reaches all of it.
+            if !is_rs && c.inputs.get(id.as_str()).is_some_and(|i| i.contains(path)) {
+                a.whole = true;
+                if let Some(p) = owner_pkg {
+                    whole_pkgs.insert(p.name.as_str());
+                }
+            }
+            a.names.extend(picked.into_iter().map(String::from));
+        }
+    }
+    // What the map cannot vouch for runs along with whatever it picks in a binary: tests it
+    // listed but did not finish measuring, and tests whose own text differs from the one it
+    // measured.
+    if let Some(c) = cov {
+        let cur = crate::covmap::Current::new(read);
+        for (_, id, _) in &all_bins {
+            let Some(a) = acc.get_mut(id) else { continue };
+            if a.whole || a.names.is_empty() || !c.covers(id) {
+                continue;
+            }
+            let prefix = format!("{id}/");
+            a.names.extend(
+                c.pending
+                    .iter()
+                    .filter_map(|k| k.strip_prefix(&prefix))
+                    .map(String::from),
+            );
+            if c.legacy() {
+                a.names.extend(legacy_stale(c, id, pkgs, &dirs));
+            } else {
+                for name in c.tests_of_bin(id) {
+                    let key = crate::covmap::test_key(id, name);
+                    if !crate::covmap::entry_holds(c, &key, &cur) {
+                        a.names.insert(name.to_string());
+                    }
                 }
             }
         }
     }
-    for name in &whole {
+    // Into groups.
+    let mut out: BTreeMap<String, Group> = BTreeMap::new();
+    for name in &whole_pkgs {
         out.entry(name.to_string()).or_default().whole = true;
         for q in pkgs
             .iter()
@@ -930,169 +749,65 @@ pub fn select_lines(
             }
         }
     }
-    // Per package: the unit-test module filters, `None` for the lib and bins whole.
-    let mut unit: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
-    for (p, rel) in &src_changes {
-        let content = read(&format!("{}/{rel}", p.dir)).unwrap_or_default();
-        let g = out.entry(p.name.clone()).or_default();
-        g.doc |= p.lib.is_some() && content.contains("```");
-        let mods = lib_modules(p, files);
-        match p
-            .lib
-            .is_some()
-            .then(|| unit_filters(p, rel, &content, &mods, files, read))
-        {
-            Some(Some(f)) => unit
-                .entry(p.name.clone())
-                .or_insert_with(|| Some(BTreeSet::new()))
-                .as_mut()
-                .map(|set| set.extend(f)),
-            _ => {
-                unit.insert(p.name.clone(), None);
-                None
-            }
-        };
-        let fam = family(pkgs, &p.name);
-        for q in pkgs.iter().filter(|q| fam.contains(q.name.as_str())) {
-            for t in &q.tests {
-                if let Some(d) = dirs.get(&t.src) {
-                    // Each module on its own: neither the shared harness `main.rs` includes
-                    // nor `main.rs` itself makes every module reference the change.
-                    let map = fitting(t);
-                    let full = format!("{}/{rel}", p.dir);
-                    // The functions the diff touched, when it says and the map knows them all.
-                    let keys: Option<BTreeSet<String>> = lines
-                        .get(&full)
-                        .and_then(|ls| fns_holding(&content, ls))
-                        .map(|ns| ns.iter().map(|n| crate::covmap::fn_key(&full, n)).collect())
-                        .filter(|ks: &BTreeSet<String>| {
-                            map.is_some_and(|c| c.has_tests() && ks.iter().all(|k| c.knows_fn(k)))
-                        });
-                    for (m, text) in &d.mods {
-                        let key = (q.name.clone(), t.name.clone());
-                        if let Some(c) = map.filter(|c| !c.mod_hashes.is_empty()) {
-                            if !c.module_fits(m, text) {
-                                // New or changed since the map: nothing is known of it.
-                                picked.entry(key).or_default().insert(m.clone());
-                                continue;
-                            }
-                            if let Some(ks) = &keys {
-                                let hit: Vec<String> =
-                                    c.tests_running(m, ks).map(String::from).collect();
-                                picked_tests.entry(key).or_default().extend(hit);
-                                continue;
-                            }
-                        }
-                        let (covered, scan) = match map {
-                            Some(c) => {
-                                let listed = c.modules.get(m);
-                                let unknown = listed.is_none() || !c.knows(&full);
-                                (listed.is_some_and(|f| f.contains(&full)), unknown)
-                            }
-                            None => (false, true),
-                        };
-                        if map.is_some() && scan {
-                            fell_back.insert((q.name.clone(), t.name.clone()));
-                        }
-                        if covered || (scan && references(p, q.name == p.name, rel, &content, text))
-                        {
-                            picked
-                                .entry((q.name.clone(), t.name.clone()))
-                                .or_default()
-                                .insert(m.clone());
-                        }
-                    }
-                    continue;
-                }
-                let text = texts
-                    .entry(t.src.clone())
-                    .or_insert_with(|| target_text(t, files, read));
-                if references(p, q.name == p.name, rel, &content, text) {
-                    out.entry(q.name.clone())
-                        .or_default()
-                        .tests
-                        .insert(t.name.clone());
-                }
-            }
-        }
+    for p in pkgs.iter().filter(|p| doc_pkgs.contains(p.name.as_str())) {
+        out.entry(p.name.clone()).or_default().doc = true;
     }
-    for (name, filters) in unit {
-        let Some(p) = pkgs.iter().find(|q| q.name == name) else {
+    let commit: String = cov.map_or(String::new(), |c| c.commit.chars().take(7).collect());
+    for (p, id, sel) in &all_bins {
+        let Some(a) = acc.get(id) else { continue };
+        if !a.whole && a.names.is_empty() {
             continue;
+        }
+        let g = out.entry(p.name.clone()).or_default();
+        let all_tests: BTreeSet<&str> =
+            cov.map_or_else(BTreeSet::new, |c| c.tests_of_bin(id).collect());
+        let n_picked = all_tests
+            .iter()
+            .filter(|t| a.names.iter().any(|n| picks(n, t)))
+            .count();
+        let names = if a.names.iter().map(|n| n.len() + 1).sum::<usize>() > MAX_FILTER_CHARS {
+            compress(&a.names, &all_tests)
+        } else {
+            a.names.clone()
         };
-        let g = out.entry(name).or_default();
-        let total: BTreeSet<String> = lib_modules(p, files).into_values().collect();
-        match filters {
-            Some(f) if !f.is_empty() && f.len() * 2 <= total.len() => {
-                g.unit_modules.extend(f.iter().cloned());
-                g.unit_lib = p.lib.is_some();
-                g.unit_bins = !p.bins.is_empty();
+        let too_long = names.iter().map(|n| n.len() + 1).sum::<usize>() > MAX_FILTER_CHARS;
+        let every_one = !all_tests.is_empty() && n_picked == all_tests.len();
+        if a.whole || too_long || every_one {
+            match sel.strip_prefix("--bin ") {
+                Some(b) => {
+                    g.bin_names.insert(b.to_string());
+                }
+                None if sel == "--lib" => g.lib = true,
+                None => {
+                    if let Some(t) = sel.strip_prefix("--test ") {
+                        g.tests.insert(t.to_string());
+                    }
+                }
             }
-            _ => {
-                g.lib |= p.lib.is_some();
-                g.bins |= !p.bins.is_empty();
+            if !a.whole {
+                g.notes.push(format!(
+                    "{id}: run whole ({n_picked} of {} tests picked{}), by the coverage map of {commit}",
+                    all_tests.len(),
+                    if too_long { ", too many to list" } else { "" }
+                ));
+            } else if cov.is_some_and(|c| !c.covers(id)) {
+                g.notes
+                    .push(format!("{id}: run whole, the coverage map does not cover it"));
             }
+        } else {
+            g.notes.push(format!(
+                "{id}: {n_picked} of {} tests, by the coverage map of {commit}",
+                all_tests.len()
+            ));
+            g.filters.entry(sel.clone()).or_default().extend(names);
         }
     }
-    // More than half of a target's modules: the filter list saves little, run it whole.
-    for key in picked_tests.keys() {
-        picked.entry(key.clone()).or_default();
-    }
-    for ((pkg, target), mods) in picked {
-        let by_test = picked_tests
-            .remove(&(pkg.clone(), target.clone()))
-            .unwrap_or_default();
-        let total = pkgs
-            .iter()
-            .filter(|q| q.name == pkg)
-            .flat_map(|q| &q.tests)
-            .find(|t| t.name == target)
-            .and_then(|t| dirs.get(&t.src))
-            .map_or(0, |d| d.mods.len());
-        let cmap = pkgs
-            .iter()
-            .filter(|q| q.name == pkg)
-            .flat_map(|q| &q.tests)
-            .find(|t| t.name == target)
-            .and_then(&fitting);
-        let how = cmap
-            .map(|m| {
-                let back = fell_back.contains(&(pkg.clone(), target.clone()));
-                format!(
-                    "by the coverage map of {}{}",
-                    m.commit.chars().take(7).collect::<String>(),
-                    if back {
-                        " (name scan for files it lacks)"
-                    } else {
-                        ""
-                    }
-                )
-            })
-            .unwrap_or_else(|| "by name scan (no coverage map)".to_string());
-        // Tests of a module that runs whole need no name of their own.
-        let by_test: BTreeSet<String> = by_test
-            .into_iter()
-            .filter(|t| !mods.iter().any(|m| t.starts_with(&format!("{m}::"))))
-            .collect();
-        let all_tests = cmap.map_or(0, |m| m.tests.len());
-        let n_picked = by_test.len() + cmap.map_or(0, |m| mods.iter().map(|x| m.tests_in(x)).sum());
-        let g = out.entry(pkg).or_default();
-        if mods.len() * 2 > total || (all_tests > 0 && n_picked * 2 > all_tests) {
-            g.tests.insert(target);
-        } else {
-            g.notes.push(if by_test.is_empty() {
-                format!("{target}: {} of {total} modules, {how}", mods.len())
-            } else {
-                format!(
-                    "{target}: {} of {all_tests} tests (by function) and {} of {total} modules, {how}",
-                    by_test.len(),
-                    mods.len()
-                )
-            });
-            g.modules
-                .entry(target)
-                .or_default()
-                .extend(mods.iter().map(|m| format!("{m}::")).chain(by_test));
+    for p in pkgs {
+        if let Some(g) = out.get_mut(&p.name) {
+            if !p.bins.is_empty() && p.bins.iter().all(|b| g.bin_names.contains(b)) {
+                g.bins = true;
+                g.bin_names.clear();
+            }
         }
     }
     Pick::Some(out)
@@ -1193,6 +908,32 @@ fn modules_of(rel: &str) -> Option<String> {
     Some(format!("{}::", stem.replace('/', "::")))
 }
 
+/// Modules of a version 1 map's `it` target whose text is not what the map hashed, or that it
+/// does not list: a `module::` filter for each (rule 1: a new or changed module runs).
+fn legacy_stale(
+    c: &CoverageMap,
+    id: &str,
+    pkgs: &[Pkg],
+    dirs: &BTreeMap<String, DirTarget>,
+) -> Vec<String> {
+    let Some(root) = c.bins.get(id) else {
+        return vec![];
+    };
+    let Some(d) = pkgs
+        .iter()
+        .flat_map(|p| &p.tests)
+        .find(|t| &t.src == root)
+        .and_then(|t| dirs.get(&t.src))
+    else {
+        return vec![];
+    };
+    d.mods
+        .iter()
+        .filter(|(m, text)| c.mod_hashes.get(m) != Some(&hash_text(text)))
+        .map(|(m, _)| format!("{m}::"))
+        .collect()
+}
+
 /// `-p pkg --lib --bins --test a --test b` for each package, in name order. Doc tests go in a
 /// group of their own (`-p pkg --doc`): cargo refuses "--doc" next to any other target selector
 /// ("can't mix --doc with other target selecting options").
@@ -1204,11 +945,15 @@ pub fn render(groups: &BTreeMap<String, Group>) -> Vec<String> {
             out.push(s);
             continue;
         }
-        if g.lib || g.bins || !g.tests.is_empty() {
-            for (on, flag) in [(g.lib, "--lib"), (g.bins, "--bins")] {
-                if on {
-                    s.push(' ');
-                    s.push_str(flag);
+        if g.lib || g.bins || !g.bin_names.is_empty() || !g.tests.is_empty() {
+            if g.lib {
+                s.push_str(" --lib");
+            }
+            if g.bins {
+                s.push_str(" --bins");
+            } else {
+                for b in &g.bin_names {
+                    s.push_str(&format!(" --bin {b}"));
                 }
             }
             for t in &g.tests {
@@ -1220,29 +965,23 @@ pub fn render(groups: &BTreeMap<String, Group>) -> Vec<String> {
             out.push(format!("-p {name} --doc"));
         }
     }
-    // Narrowed unit tests: a group of their own, since the filter would reach any other target.
-    for (name, g) in groups {
-        let lib_whole = g.lib || !g.unit_lib;
-        let bins_whole = g.bins || !g.unit_bins;
-        if !(g.whole || g.unit_modules.is_empty() || lib_whole && bins_whole) {
-            let mut s = format!("-p {name}");
-            if g.unit_lib {
-                s.push_str(" --lib");
-            }
-            if g.unit_bins {
-                s.push_str(" --bins");
-            }
-            let f: Vec<&str> = g.unit_modules.iter().map(String::as_str).collect();
-            out.push(format!("{s} -- {}", f.join(" ")));
-        }
-    }
-    // A filtered target is a group of its own, as cargo applies a filter to every target of a
+    // A filtered binary is a group of its own, as cargo applies a filter to every target of a
     // command; one run whole (here or by the package) drops its filter.
     for (name, g) in groups {
-        for (t, filters) in &g.modules {
-            if !g.whole && !g.tests.contains(t) && !filters.is_empty() {
+        for (sel, filters) in &g.filters {
+            let whole = g.whole
+                || match sel.as_str() {
+                    "--lib" => g.lib,
+                    s => match s.strip_prefix("--bin ") {
+                        Some(b) => g.bins || g.bin_names.contains(b),
+                        None => s
+                            .strip_prefix("--test ")
+                            .is_some_and(|t| g.tests.contains(t)),
+                    },
+                };
+            if !whole && !filters.is_empty() {
                 let f: Vec<&str> = filters.iter().map(String::as_str).collect();
-                out.push(format!("-p {name} --test {t} -- {}", f.join(" ")));
+                out.push(format!("-p {name} {sel} -- {}", f.join(" ")));
             }
         }
     }
@@ -1315,7 +1054,10 @@ pub fn add_smoke(groups: &mut BTreeMap<String, Group>, text: &str) -> Vec<String
         // Two filtered selections of one target merge their filters.
         if !g.lib && !g.bins && g.tests.len() == 1 {
             let t = g.tests.iter().next().cloned().unwrap_or_default();
-            if let Some(m) = groups.get_mut(&p).and_then(|e| e.modules.get_mut(&t)) {
+            if let Some(m) = groups
+                .get_mut(&p)
+                .and_then(|e| e.filters.get_mut(&format!("--test {t}")))
+            {
                 m.extend(filters);
                 continue;
             }
@@ -1342,7 +1084,10 @@ pub fn add_smoke(groups: &mut BTreeMap<String, Group>, text: &str) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::covtext::{fn_hashes, residue_hash};
     use std::path::PathBuf;
+
+    const COMMIT: &str = "abcdef0123456";
 
     fn pkg(name: &str, dir: &str, deps: &[&str], tests: &[&str]) -> Pkg {
         Pkg {
@@ -1361,19 +1106,20 @@ mod tests {
         }
     }
 
+    /// A workspace of two packages and the files of its base state. `edit` changes a file after
+    /// the coverage map was made of the base.
     struct Fx {
         pkgs: Vec<Pkg>,
+        base: BTreeMap<String, String>,
         files: BTreeMap<String, String>,
     }
 
     impl Fx {
-        /// `leaf` has tests `own` and `other`; `top` depends on it and has `uses` (calls
-        /// `leaf::shapes::area`), `names` (mentions `leaf` and nothing in `shapes`),
-        /// and `plain` (never mentions it).
+        /// `leaf` has tests `own` and `other`; `top` depends on it and has `uses` and `plain`.
         fn new() -> Fx {
             let pkgs = vec![
                 pkg("leaf", "crates/leaf", &[], &["own", "other"]),
-                pkg("top", "crates/top", &["leaf"], &["uses", "names", "plain"]),
+                pkg("top", "crates/top", &["leaf"], &["uses", "plain"]),
             ];
             let mut files = BTreeMap::new();
             let mut put = |p: &str, t: &str| {
@@ -1385,77 +1131,135 @@ mod tests {
             );
             put(
                 "crates/leaf/src/shapes.rs",
-                "pub fn area() -> u32 { 1 }\nfn private() {}\n",
+                "pub const SIDES: u32 = 4;\npub fn area() -> u32 {\n    1\n}\nfn helper() {\n    2;\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn area_works() {\n        assert_eq!(super::area(), 1);\n    }\n}\n",
             );
-            put("crates/leaf/src/other_mod.rs", "pub fn zzz() {}\n");
-            put("crates/leaf/tests/own.rs", "use leaf::shapes::area;\n");
-            put("crates/leaf/tests/other.rs", "fn t() {}\n");
-            put("crates/top/src/lib.rs", "");
-            put("crates/top/tests/uses.rs", "fn t() { leaf::area(); }\n");
-            put("crates/top/tests/names.rs", "use leaf::other_mod::zzz;\n");
-            put("crates/top/tests/plain.rs", "fn t() {}\n");
-            Fx { pkgs, files }
+            put(
+                "crates/leaf/src/other_mod.rs",
+                "pub fn zzz() {\n    3;\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn zzz_works() {\n        super::zzz();\n    }\n}\n",
+            );
+            put(
+                "crates/leaf/tests/own.rs",
+                "#[test]\nfn t_own() {\n    leaf::shapes::area();\n}\n",
+            );
+            put("crates/leaf/tests/other.rs", "#[test]\nfn t_other() {}\n");
+            put(
+                "crates/top/src/lib.rs",
+                "pub fn go() {\n    leaf::shapes::area();\n}\n",
+            );
+            put(
+                "crates/top/tests/uses.rs",
+                "#[test]\nfn t_uses() {\n    top::go();\n}\n",
+            );
+            put("crates/top/tests/plain.rs", "#[test]\nfn t_plain() {}\n");
+            Fx {
+                pkgs,
+                base: files.clone(),
+                files,
+            }
         }
 
-        fn pick(&self, changed: &[&str]) -> Pick {
-            self.pick_named(changed, "cargo test")
+        fn edit(&mut self, path: &str, text: &str) -> &mut Fx {
+            self.files.insert(path.into(), text.into());
+            self
         }
 
-        fn pick_named(&self, changed: &[&str], named: &str) -> Pick {
+        /// A map of the base state: every test of every binary, with what it ran.
+        fn map(&self) -> CoverageMap {
+            let rows: &[(&str, &str, &[&str])] = &[
+                (
+                    "leaf/lib",
+                    "shapes::tests::area_works",
+                    &[
+                        "crates/leaf/src/shapes.rs::area",
+                        "crates/leaf/src/shapes.rs::area_works",
+                    ],
+                ),
+                (
+                    "leaf/lib",
+                    "other_mod::tests::zzz_works",
+                    &[
+                        "crates/leaf/src/other_mod.rs::zzz",
+                        "crates/leaf/src/other_mod.rs::zzz_works",
+                    ],
+                ),
+                (
+                    "leaf/own",
+                    "t_own",
+                    &[
+                        "crates/leaf/tests/own.rs::t_own",
+                        "crates/leaf/src/shapes.rs::area",
+                    ],
+                ),
+                (
+                    "leaf/other",
+                    "t_other",
+                    &["crates/leaf/tests/other.rs::t_other"],
+                ),
+                (
+                    "top/uses",
+                    "t_uses",
+                    &[
+                        "crates/top/tests/uses.rs::t_uses",
+                        "crates/top/src/lib.rs::go",
+                        "crates/leaf/src/shapes.rs::area",
+                    ],
+                ),
+                (
+                    "top/plain",
+                    "t_plain",
+                    &["crates/top/tests/plain.rs::t_plain"],
+                ),
+            ];
+            let mut m = CoverageMap::new(COMMIT, 1);
+            for b in [
+                "leaf/lib",
+                "leaf/own",
+                "leaf/other",
+                "top/lib",
+                "top/uses",
+                "top/plain",
+            ] {
+                m.bins.insert(b.into(), String::new());
+            }
+            for (bin, name, fns) in rows {
+                let fns: BTreeSet<String> = fns.iter().map(|s| s.to_string()).collect();
+                for k in &fns {
+                    let (file, f) = k.rsplit_once("::").unwrap();
+                    m.fn_hashes
+                        .insert(k.clone(), fn_hashes(&self.base[file])[f]);
+                }
+                m.insert_test(bin, name, &fns, &BTreeSet::new());
+            }
+            for (f, t) in self.base.iter().filter(|(f, _)| f.ends_with(".rs")) {
+                m.file_hashes.insert(f.clone(), residue_hash(t));
+            }
+            m
+        }
+
+        fn pick_with(&self, changed: &[&str], named: &str, cov: Option<&CoverageMap>) -> Pick {
             let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
             let files: Vec<String> = self.files.keys().cloned().collect();
+            let old = |p: &str| match self.base.get(p) {
+                Some(t) => Old::Text(t.clone()),
+                None => Old::Absent,
+            };
             select(
                 &self.pkgs,
                 &changed,
                 &files,
                 &|p| self.files.get(p).cloned(),
+                &old,
                 named,
+                cov,
             )
         }
 
-        fn rendered(&self, changed: &[&str]) -> Vec<String> {
-            match self.pick(changed) {
+        fn lines(&self, changed: &[&str], cov: Option<&CoverageMap>) -> Vec<String> {
+            match self.pick_with(changed, "cargo test", cov) {
                 Pick::Some(g) => render(&g),
                 Pick::All { because } => vec![format!("ALL {because}")],
             }
         }
-    }
-
-    #[test]
-    fn a_changed_test_file_selects_only_that_target() {
-        let fx = Fx::new();
-        assert_eq!(
-            fx.rendered(&["crates/top/tests/plain.rs"]),
-            vec!["-p top --test plain"]
-        );
-    }
-
-    #[test]
-    fn a_src_change_selects_the_unit_tests_and_the_targets_that_reference_it() {
-        let fx = Fx::new();
-        // `shapes.rs` makes `area` public. `own` names the module, `uses` the item; `other`,
-        // `names` and `plain` mention neither.
-        assert_eq!(
-            fx.rendered(&["crates/leaf/src/shapes.rs"]),
-            vec![
-                "-p leaf --test own",
-                "-p top --test uses",
-                "-p leaf --lib -- shapes::"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_target_that_does_not_name_the_crate_at_all_is_left_out() {
-        let fx = Fx::new();
-        let Pick::Some(g) = fx.pick(&["crates/leaf/src/other_mod.rs"]) else {
-            panic!("a src change is not undecidable")
-        };
-        // `names` uses `leaf::other_mod::zzz`; `own` mentions the crate but neither the
-        // module nor its item.
-        assert!(g["top"].tests.contains("names"));
-        assert!(!g["leaf"].tests.contains("own"));
-        assert!(!g["top"].tests.contains("plain"));
     }
 
     fn all(p: &Pick) -> &str {
@@ -1465,10 +1269,368 @@ mod tests {
         }
     }
 
-    // #652: this test used to say support, Cargo and build files select everything. That is
-    // the intended behaviour change, not a weakened test: only the root files still do.
+    const SHAPES_AREA_5: &str = "pub const SIDES: u32 = 4;\npub fn area() -> u32 {\n    5\n}\nfn helper() {\n    2;\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn area_works() {\n        assert_eq!(super::area(), 1);\n    }\n}\n";
+
     #[test]
-    fn only_root_cargo_files_the_toolchain_and_named_scripts_select_everything() {
+    fn a_change_inside_one_function_selects_exactly_the_tests_the_map_says_ran_it() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map)),
+            vec![
+                "-p leaf --test own",
+                "-p top --test uses",
+                "-p leaf --lib -- shapes::tests::area_works",
+            ]
+        );
+        // The note says how: tests of the map, and its commit.
+        let Pick::Some(g) = fx.pick_with(&["crates/leaf/src/shapes.rs"], "x", Some(&map)) else {
+            panic!()
+        };
+        assert!(
+            g["leaf"]
+                .notes
+                .contains(&"leaf/lib: 1 of 2 tests, by the coverage map of abcdef0".to_string()),
+            "{:?}",
+            g["leaf"].notes
+        );
+        // Changing `helper`, which no test ran, selects nothing.
+        fx.edit(
+            "crates/leaf/src/shapes.rs",
+            &fx.base["crates/leaf/src/shapes.rs"].replace("    2;", "    22;"),
+        );
+        assert!(fx
+            .lines(&["crates/leaf/src/shapes.rs"], Some(&map))
+            .is_empty());
+    }
+
+    #[test]
+    fn a_one_line_mod_in_lib_rs_selects_nothing_but_the_new_modules_tests() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.edit(
+            "crates/leaf/src/lib.rs",
+            "pub mod shapes;\npub mod other_mod;\npub mod fresh;\n",
+        );
+        // Nothing but the mod line: nothing runs.
+        assert!(fx.lines(&["crates/leaf/src/lib.rs"], Some(&map)).is_empty());
+        // The new module's own test runs by name, and only in the library that holds it.
+        fx.edit(
+            "crates/leaf/src/fresh.rs",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn fresh_works() {}\n}\n",
+        );
+        assert_eq!(
+            fx.lines(
+                &["crates/leaf/src/lib.rs", "crates/leaf/src/fresh.rs"],
+                Some(&map)
+            ),
+            vec!["-p leaf --lib -- fresh_works"]
+        );
+    }
+
+    #[test]
+    fn comments_blank_lines_and_use_lines_select_nothing() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.edit(
+            "crates/leaf/src/shapes.rs",
+            &format!(
+                "// a note\n\nuse std::fmt;\n{}",
+                fx.base["crates/leaf/src/shapes.rs"]
+            ),
+        );
+        assert_eq!(
+            fx.pick_with(&["crates/leaf/src/shapes.rs"], "x", Some(&map)),
+            Pick::Some(BTreeMap::new())
+        );
+        // Not even with no map: there is nothing to run.
+        assert_eq!(
+            fx.pick_with(&["crates/leaf/src/shapes.rs"], "x", None),
+            Pick::Some(BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn a_change_outside_any_function_selects_the_tests_that_ran_any_function_of_the_file() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.edit(
+            "crates/leaf/src/shapes.rs",
+            &fx.base["crates/leaf/src/shapes.rs"].replace("SIDES: u32 = 4", "SIDES: u32 = 5"),
+        );
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map)),
+            vec![
+                "-p leaf --test own",
+                "-p top --test uses",
+                "-p leaf --lib -- shapes::tests::area_works",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_map_runs_every_binary_the_change_can_reach_whole() {
+        let mut fx = Fx::new();
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/shapes.rs"], None),
+            vec![
+                "-p leaf --lib --test other --test own",
+                "-p top --lib --test plain --test uses"
+            ]
+        );
+        // A package nothing depends on stops at itself.
+        fx.edit("crates/top/src/lib.rs", "pub fn go() {\n    2;\n}\n");
+        assert_eq!(
+            fx.lines(&["crates/top/src/lib.rs"], None),
+            vec!["-p top --lib --test plain --test uses"]
+        );
+    }
+
+    #[test]
+    fn a_binary_the_map_does_not_cover_runs_whole() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        map.bins.remove("top/plain");
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        // `plain` runs whole because the map does not cover it; `uses` has the one test that ran.
+        assert!(
+            r.contains(&"-p top --test plain --test uses".to_string()),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_test_whose_own_text_changed_runs_by_name() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.edit(
+            "crates/leaf/tests/other.rs",
+            "#[test]\nfn t_other() {\n    1;\n}\n#[test]\nfn t_added() {}\n",
+        );
+        // `other` has one test in the map: the pick is the whole target.
+        assert_eq!(
+            fx.lines(&["crates/leaf/tests/other.rs"], Some(&map)),
+            vec!["-p leaf --test other"]
+        );
+        // In a target with two tests only the changed one runs.
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        let key = "crates/leaf/tests/own.rs::t_own2";
+        let k2: BTreeSet<String> = BTreeSet::from([key.to_string()]);
+        map.insert_test("leaf/own", "t_own2", &k2, &BTreeSet::new());
+        let own = "#[test]\nfn t_own() {\n    leaf::shapes::area();\n}\n#[test]\nfn t_own2() {}\n";
+        fx.base.insert("crates/leaf/tests/own.rs".into(), own.into());
+        fx.files.insert("crates/leaf/tests/own.rs".into(), own.into());
+        map.fn_hashes.insert(
+            key.into(),
+            fn_hashes(own)["t_own2"],
+        );
+        map.fn_hashes.insert(
+            "crates/leaf/tests/own.rs::t_own".into(),
+            fn_hashes(own)["t_own"],
+        );
+        map.file_hashes
+            .insert("crates/leaf/tests/own.rs".into(), residue_hash(own));
+        fx.edit(
+            "crates/leaf/tests/own.rs",
+            &own.replace("fn t_own2() {}", "fn t_own2() {\n    1;\n}\n#[test]\nfn t_added() {}"),
+        );
+        assert_eq!(
+            fx.lines(&["crates/leaf/tests/own.rs"], Some(&map)),
+            vec!["-p leaf --test own -- t_added t_own2"]
+        );
+    }
+
+    #[test]
+    fn a_new_test_file_runs_whole_and_a_gone_one_selects_what_ran_in_it() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.pkgs[0].tests.push(TestTarget {
+            name: "fresh".into(),
+            src: "crates/leaf/tests/fresh.rs".into(),
+        });
+        fx.edit(
+            "crates/leaf/tests/fresh.rs",
+            "#[test]\nfn f1() {}\n#[test]\nfn f2() {}\n",
+        );
+        // The map has never seen the target: it runs whole.
+        assert_eq!(
+            fx.lines(&["crates/leaf/tests/fresh.rs"], Some(&map)),
+            vec!["-p leaf --test fresh"]
+        );
+        // A deleted test file: the tests that ran its functions.
+        let mut gone = Fx::new();
+        gone.files.remove("crates/leaf/tests/other.rs");
+        assert_eq!(
+            gone.lines(&["crates/leaf/tests/other.rs"], Some(&map)),
+            vec!["-p leaf --test other"]
+        );
+    }
+
+    #[test]
+    fn an_existing_file_the_map_has_no_record_of_runs_its_package_whole() {
+        let mut fx = Fx::new();
+        let text = "pub fn e() {\n    1;\n}\n";
+        fx.base.insert("crates/leaf/src/extra.rs".into(), text.into());
+        fx.files.insert("crates/leaf/src/extra.rs".into(), text.into());
+        let mut map = fx.map();
+        map.file_hashes.remove("crates/leaf/src/extra.rs");
+        fx.edit("crates/leaf/src/extra.rs", "pub fn e() {\n    2;\n}\n");
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/extra.rs"], Some(&map)),
+            vec!["-p leaf", "-p top --test plain --test uses"]
+        );
+        // A base text that could not be read is the same: nothing can be compared.
+        let fx2 = Fx::new();
+        let changed = vec!["crates/leaf/src/shapes.rs".to_string()];
+        let files: Vec<String> = fx2.files.keys().cloned().collect();
+        let p = select(
+            &fx2.pkgs,
+            &changed,
+            &files,
+            &|p| fx2.files.get(p).cloned(),
+            &|_| Old::Unknown,
+            "x",
+            Some(&fx2.map()),
+        );
+        let Pick::Some(g) = &p else { panic!() };
+        assert_eq!(
+            render(g),
+            vec!["-p leaf", "-p top --test plain --test uses"]
+        );
+    }
+
+    #[test]
+    fn a_data_file_selects_the_tests_that_opened_it_when_the_map_measured_reads() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        let data = "crates/leaf/tests/data/x.json";
+        fx.base.insert(data.into(), "1".into());
+        fx.files.insert(data.into(), "2".into());
+        // Without read data the map cannot say who read it: everything it can reach runs.
+        let r = fx.lines(&[data], Some(&map));
+        assert_eq!(
+            r,
+            vec![
+                "-p leaf --lib --test other --test own",
+                "-p top --lib --test plain --test uses"
+            ]
+        );
+        // With it: the tests that opened it, in any binary.
+        map.reads_measured = true;
+        for (bin, name) in [("leaf/own", "t_own"), ("top/uses", "t_uses")] {
+            let key = crate::covmap::test_key(bin, name);
+            let fns: BTreeSet<String> = map.fns_of(&key).map(String::from).collect();
+            map.insert_test(bin, name, &fns, &BTreeSet::from([data.to_string()]));
+        }
+        assert_eq!(
+            fx.lines(&[data], Some(&map)),
+            vec!["-p leaf --test own", "-p top --test uses"]
+        );
+    }
+
+    #[test]
+    fn a_new_file_selects_nothing_by_itself_except_the_tests_that_listed_its_directory() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let fresh = "crates/leaf/tests/data/new.json";
+        fx.files.insert(fresh.into(), "1".into());
+        assert!(fx.lines(&[fresh], Some(&map)).is_empty());
+        let fns: BTreeSet<String> = map
+            .fns_of(&crate::covmap::test_key("leaf/own", "t_own"))
+            .map(String::from)
+            .collect();
+        map.insert_test(
+            "leaf/own",
+            "t_own",
+            &fns,
+            &BTreeSet::from(["crates/leaf/tests/data/".to_string()]),
+        );
+        assert_eq!(
+            fx.lines(&[fresh], Some(&map)),
+            vec!["-p leaf --test own"]
+        );
+    }
+
+    #[test]
+    fn tests_the_map_never_finished_and_tests_with_a_changed_own_text_run_with_the_pick() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        map.pending.insert("leaf/lib/pending::tests::p".into());
+        map.pending.insert("top/uses/other_pending".into());
+        // `area_works` was measured on other text than the file has now.
+        let k = "crates/leaf/src/shapes.rs::area_works";
+        map.fn_hashes.insert(k.into(), map.fn_hashes[k] ^ 1);
+        // Two more tests in the library keep the pick from being all of it.
+        for n in ["a::t1", "a::t2"] {
+            map.insert_test("leaf/lib", n, &BTreeSet::new(), &BTreeSet::new());
+        }
+        fx.edit(
+            "crates/leaf/src/other_mod.rs",
+            &fx.base["crates/leaf/src/other_mod.rs"].replace("3;", "33;"),
+        );
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/other_mod.rs"], Some(&map)),
+            vec![
+                "-p leaf --lib -- other_mod::tests::zzz_works pending::tests::p shapes::tests::area_works"
+            ]
+        );
+    }
+
+    #[test]
+    fn long_filter_lists_become_module_prefixes() {
+        let all_names: Vec<String> = (0..6)
+            .map(|i| format!("mod_a::t{i}"))
+            .chain(["b::x".into(), "b::y".into()])
+            .collect();
+        let all: BTreeSet<&str> = all_names.iter().map(String::as_str).collect();
+        let picked: BTreeSet<String> = (0..6)
+            .map(|i| format!("mod_a::t{i}"))
+            .chain(["b::x".to_string()])
+            .collect();
+        let c = compress(&picked, &all);
+        assert_eq!(
+            c,
+            BTreeSet::from(["b::x".to_string(), "mod_a::".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_list_too_long_to_carry_runs_the_binary_whole() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        // 400 modules of 3 tests each, all of which ran `area`: nearly every test is picked,
+        // and the one that did not keeps the pick from being "all of it".
+        let area: BTreeSet<String> = BTreeSet::from(["crates/leaf/src/shapes.rs::area".to_string()]);
+        for m in 0..400 {
+            for t in 0..3 {
+                map.insert_test(
+                    "leaf/lib",
+                    &format!("module_with_a_long_name_{m:04}::tests::case_{t}"),
+                    &area,
+                    &BTreeSet::new(),
+                );
+            }
+        }
+        map.insert_test("leaf/lib", "lonely::x", &BTreeSet::new(), &BTreeSet::new());
+        map.fn_hashes.insert(
+            "crates/leaf/src/shapes.rs::area".into(),
+            fn_hashes(&fx.base["crates/leaf/src/shapes.rs"])["area"],
+        );
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        // Compressed to 400 module prefixes (about 13 kB): still too long, so the library runs
+        // whole, and with it the one integration test that ran `area`.
+        assert!(r.contains(&"-p leaf --lib --test own".to_string()), "{r:?}");
+        assert!(!r.iter().any(|l| l.starts_with("-p leaf --lib -- ")), "{r:?}");
+    }
+
+    #[test]
+    fn root_cargo_files_the_toolchain_and_named_scripts_select_everything_and_docs_nothing() {
         let fx = Fx::new();
         for p in [
             "Cargo.toml",
@@ -1476,174 +1638,204 @@ mod tests {
             "rust-toolchain.toml",
             ".cargo/config.toml",
         ] {
-            assert!(all(&fx.pick(&[p])).contains(p), "{p}");
-        }
-        let named = fx.pick_named(&["scripts/boot.sh"], "sh scripts/boot.sh && cargo test");
-        assert!(all(&named).contains("scripts/boot.sh"));
-        assert_eq!(fx.pick(&["scripts/boot.sh"]), Pick::Some(BTreeMap::new()));
-    }
-
-    #[test]
-    fn a_data_file_selects_the_targets_that_name_it() {
-        let mut fx = Fx::new();
-        fx.files.insert(
-            "crates/top/tests/names.rs".into(),
-            "include_str!(\"../../../clients/features.toml\");".into(),
-        );
-        assert_eq!(
-            fx.rendered(&["clients/features.toml"]),
-            vec!["-p top --test names"]
-        );
-        // Nothing names it: nothing of its own, and not everything.
-        assert_eq!(
-            fx.pick(&[".github/workflows/ci.yml"]),
-            Pick::Some(BTreeMap::new())
-        );
-    }
-
-    #[test]
-    fn a_mason_file_selects_only_the_targets_that_read_the_repository_copy() {
-        let mut fx = Fx::new();
-        for f in ["crates/top/tests/plain.rs", "crates/leaf/tests/own.rs"] {
-            fx.files.insert(
-                f.into(),
-                "std::fs::write(d.join(\".mason/mason.toml\"), \"x\");".into(),
+            assert!(
+                all(&fx.pick_with(&[p], "cargo test", None)).contains(p),
+                "{p}"
             );
         }
-        fx.files.insert(
-            "crates/top/tests/names.rs".into(),
-            "include_str!(\"../../../.mason/mason.toml\");".into(),
+        let named = fx.pick_with(
+            &["scripts/boot.sh"],
+            "sh scripts/boot.sh && cargo test",
+            None,
         );
+        assert!(all(&named).contains("scripts/boot.sh"));
         assert_eq!(
-            fx.rendered(&[".mason/mason.toml"]),
-            vec!["-p top --test names"]
+            fx.pick_with(
+                &[
+                    "docs/stages/s1.md",
+                    "scripts/exit/s1.sh",
+                    "README.md",
+                    ".mason/smoke-tests.txt"
+                ],
+                "x",
+                None
+            ),
+            Pick::Some(BTreeMap::new())
         );
-        fx.files.insert(
-            "crates/top/tests/uses.rs".into(),
-            "std::fs::read_to_string(root().join(\".mason/mason.toml\"));".into(),
-        );
-        assert_eq!(
-            fx.rendered(&[".mason/mason.toml"]),
-            vec!["-p top --test names --test uses"]
-        );
-        // Outside `.mason/` the bare file name still matches.
-        fx.pkgs[1].tests.push(TestTarget {
-            name: "tpl".into(),
-            src: "crates/top/tests/tpl.rs".into(),
-        });
-        fx.files.insert(
-            "crates/top/tests/tpl.rs".into(),
-            "write(\"mason.toml\");".into(),
-        );
-        // A file alone is not a target: `top` must list `tpl` among its tests too.
-        fx.pkgs[1].tests.push(TestTarget {
-            name: "tpl".into(),
-            src: "crates/top/tests/tpl.rs".into(),
-        });
-        assert!(fx
-            .rendered(&["templates/x/mason.toml"])
-            .iter()
-            .any(|r| r.contains("--test tpl")));
+        assert!(reads_none(&[".mason/smoke-tests.txt".to_string()]));
     }
 
     #[test]
-    fn a_file_a_build_script_names_runs_that_package_and_its_dependents() {
-        let mut fx = Fx::new();
-        fx.files.insert(
-            "crates/leaf/build.rs".into(),
-            "compile(\"../../schemas/x.proto\")".into(),
-        );
-        assert_eq!(
-            fx.rendered(&["schemas/x.proto"]),
-            vec!["-p leaf", "-p top --test names --test plain --test uses"]
-        );
-    }
-
-    #[test]
-    fn a_support_file_selects_the_targets_of_its_package_that_declare_it() {
-        let mut fx = Fx::new();
-        fx.files
-            .insert("crates/leaf/tests/support/mod.rs".into(), String::new());
-        fx.files
-            .insert("crates/leaf/tests/own.rs".into(), "mod support;\n".into());
-        fx.files
-            .insert("crates/top/tests/uses.rs".into(), "mod support;\n".into());
-        assert_eq!(
-            fx.rendered(&["crates/leaf/tests/support/mod.rs"]),
-            vec!["-p leaf --test own"]
-        );
-    }
-
-    #[test]
-    fn a_package_manifest_or_build_script_runs_it_whole_with_its_dependents() {
+    fn a_package_manifest_or_build_script_runs_it_whole_with_its_dependents_targets() {
         let fx = Fx::new();
         for p in ["crates/leaf/Cargo.toml", "crates/leaf/build.rs"] {
             assert_eq!(
-                fx.rendered(&[p]),
-                vec!["-p leaf", "-p top --test names --test plain --test uses"],
+                fx.lines(&[p], Some(&fx.map())),
+                vec!["-p leaf", "-p top --test plain --test uses"],
                 "{p}"
             );
         }
     }
 
     #[test]
-    fn the_smoke_file_alone_selects_nothing_of_its_own_and_an_unnamed_makefile_selects_nothing() {
-        let fx = Fx::new();
-        assert_eq!(
-            fx.pick(&[".mason/smoke-tests.txt"]),
-            Pick::Some(BTreeMap::new())
-        );
-        assert!(reads_none(&[".mason/smoke-tests.txt".to_string()]));
-        assert_eq!(fx.pick(&["Makefile"]), Pick::Some(BTreeMap::new()));
-        assert!(all(&fx.pick(&["Cargo.toml"])).contains("Cargo.toml"));
-    }
-
-    #[test]
-    fn docs_and_exit_scripts_select_nothing_of_their_own() {
-        let fx = Fx::new();
-        assert_eq!(
-            fx.pick(&["docs/stages/s1.md", "scripts/exit/s1.sh", "README.md"]),
-            Pick::Some(BTreeMap::new())
-        );
-    }
-
-    #[test]
-    fn a_reference_that_cannot_be_decided_includes_the_target() {
-        let fx = Fx::new();
-        // The crate root names no module: every target that mentions the crate may use it.
-        let Pick::Some(g) = fx.pick(&["crates/leaf/src/lib.rs"]) else {
-            panic!()
-        };
-        assert!(g["top"].tests.contains("uses") && g["top"].tests.contains("names"));
-        assert!(!g["top"].tests.contains("plain"));
-        // A target that runs the crate's binary depends on all of it.
+    fn a_compile_time_input_runs_the_binary_that_read_it_whole() {
         let mut fx = Fx::new();
-        fx.pkgs[0].bins = vec!["leaf-cli".into()];
-        fx.files.insert(
-            "crates/top/tests/plain.rs".into(),
-            "run(\"leaf-cli\");".into(),
-        );
-        let Pick::Some(g) = fx.pick(&["crates/leaf/src/shapes.rs"]) else {
-            panic!()
-        };
-        assert!(g["top"].tests.contains("plain"));
-        assert!(g["leaf"].unit_bins);
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let data = "crates/leaf/src/table.txt";
+        fx.base.insert(data.into(), "a".into());
+        fx.files.insert(data.into(), "b".into());
+        map.inputs
+            .insert("leaf/lib".into(), BTreeSet::from([data.to_string()]));
+        let r = fx.lines(&[data], Some(&map));
+        assert!(r.contains(&"-p leaf".to_string()), "{r:?}");
     }
 
     #[test]
-    fn a_dir_target_owns_the_files_under_it() {
+    fn a_doc_test_fence_in_a_changed_source_file_runs_the_packages_doc_tests() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.edit(
+            "crates/leaf/src/other_mod.rs",
+            &format!(
+                "/// ```\n/// zzz();\n/// ```\n{}",
+                fx.base["crates/leaf/src/other_mod.rs"].replace("3;", "4;")
+            ),
+        );
+        let r = fx.lines(&["crates/leaf/src/other_mod.rs"], Some(&map));
+        assert!(r.contains(&"-p leaf --doc".to_string()), "{r:?}");
+    }
+
+    /// `top` gains a directory target `it` with modules `a` and `b`.
+    fn with_dir() -> Fx {
         let mut fx = Fx::new();
         fx.pkgs[1].tests.push(TestTarget {
-            name: "big".into(),
-            src: "crates/top/tests/big/main.rs".into(),
+            name: "it".into(),
+            src: "crates/top/tests/it/main.rs".into(),
         });
+        for (p, t) in [
+            ("crates/top/tests/it/main.rs", "mod a;\nmod b;\n"),
+            (
+                "crates/top/tests/it/a.rs",
+                "#[test]\nfn one() {\n    leaf::shapes::area();\n}\n",
+            ),
+            ("crates/top/tests/it/b.rs", "#[test]\nfn two() {}\n"),
+        ] {
+            fx.base.insert(p.into(), t.into());
+            fx.files.insert(p.into(), t.into());
+        }
+        fx
+    }
+
+    fn with_dir_map(fx: &Fx) -> CoverageMap {
+        let mut m = fx.map();
+        m.bins
+            .insert("top/it".into(), "crates/top/tests/it/main.rs".into());
+        for (name, fns) in [
+            (
+                "a::one",
+                &[
+                    "crates/top/tests/it/a.rs::one",
+                    "crates/leaf/src/shapes.rs::area",
+                ][..],
+            ),
+            ("b::two", &["crates/top/tests/it/b.rs::two"][..]),
+        ] {
+            let fns: BTreeSet<String> = fns.iter().map(|s| s.to_string()).collect();
+            for k in &fns {
+                let (file, f) = k.rsplit_once("::").unwrap();
+                m.fn_hashes.insert(k.clone(), fn_hashes(&fx.base[file])[f]);
+            }
+            m.insert_test("top/it", name, &fns, &BTreeSet::new());
+        }
+        for (f, t) in fx.base.iter().filter(|(f, _)| f.ends_with(".rs")) {
+            m.file_hashes.insert(f.clone(), residue_hash(t));
+        }
+        m
+    }
+
+    #[test]
+    fn a_mod_line_in_a_directory_targets_main_rs_selects_nothing_and_a_new_module_runs_as_a_module()
+    {
+        let mut fx = with_dir();
+        let map = with_dir_map(&fx);
+        fx.edit("crates/top/tests/it/main.rs", "mod a;\nmod b;\nmod c;\n");
+        // The one-line `mod c;` does not run the target.
+        assert!(fx
+            .lines(&["crates/top/tests/it/main.rs"], Some(&map))
+            .is_empty());
+        fx.edit("crates/top/tests/it/c.rs", "#[test]\nfn three() {}\n");
         assert_eq!(
-            fx.rendered(&["crates/top/tests/big/helpers.rs"]),
-            vec!["-p top --test big"]
+            fx.lines(
+                &["crates/top/tests/it/main.rs", "crates/top/tests/it/c.rs"],
+                Some(&map)
+            ),
+            vec!["-p top --test it -- c::"]
         );
-        assert_eq!(
-            fx.rendered(&["crates/top/tests/big/main.rs"]),
-            vec!["-p top --test big"]
+        // A change in `area`: module a's test, not b's.
+        let mut fx = with_dir();
+        let map = with_dir_map(&fx);
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        assert!(
+            r.contains(&"-p top --test it -- a::one".to_string()),
+            "{r:?}"
+        );
+        assert!(!r.iter().any(|l| l.contains("b::two")), "{r:?}");
+    }
+
+    /// The version 1 file: the `it` target only, per module.
+    fn v1_text(fx: &Fx) -> String {
+        format!(
+            "commit={COMMIT}\nmade_at=1\ntarget=crates/top/tests/it/main.rs\nmain_hash=9\n\
+             mod a crates/leaf/src/shapes.rs crates/top/tests/it/a.rs\n\
+             mod b crates/top/tests/it/b.rs\n\
+             hash a {}\nhash b {}\n\
+             test a::one crates/top/tests/it/a.rs::one crates/leaf/src/shapes.rs::area\n\
+             test a::two crates/top/tests/it/a.rs::one\n\
+             test b::two crates/top/tests/it/b.rs::two\n",
+            hash_text(&fx.base["crates/top/tests/it/a.rs"]),
+            hash_text(&fx.base["crates/top/tests/it/b.rs"])
+        )
+    }
+
+    #[test]
+    fn a_version_1_map_covers_the_it_target_only_and_narrows_nothing_else() {
+        let mut fx = with_dir();
+        let v1 = CoverageMap::decode(&v1_text(&fx)).unwrap();
+        assert!(v1.legacy() && v1.covers("mason-daemon/it"));
+        assert_eq!(v1.test_count(), 3);
+        assert!(v1.knows("crates/leaf/src/shapes.rs"));
+        assert!(!v1.covers("leaf/lib") && !v1.reads_measured);
+        // The fixture's own target stands in for the daemon's: the same map under its name.
+        let mut map = CoverageMap::new(&v1.commit, 1);
+        map.version = 1;
+        map.mod_hashes = v1.mod_hashes.clone();
+        map.file_hashes = v1.file_hashes.clone();
+        map.bins
+            .insert("top/it".into(), "crates/top/tests/it/main.rs".into());
+        for k in v1.test_keys() {
+            let name = crate::covmap::split_key(k).unwrap().1;
+            let fns: BTreeSet<String> = v1.fns_of(k).map(String::from).collect();
+            map.insert_test("top/it", name, &fns, &BTreeSet::new());
+        }
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        // `it` is narrowed by function; every other binary the file reaches runs whole.
+        assert!(
+            r.contains(&"-p top --test it -- a::one".to_string()),
+            "{r:?}"
+        );
+        assert!(
+            r.contains(&"-p leaf --lib --test other --test own".to_string()),
+            "{r:?}"
+        );
+        // A module whose text changed since the version 1 map runs whole with the pick.
+        fx.edit("crates/top/tests/it/b.rs", "#[test]\nfn two() {\n    1;\n}\n");
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        assert!(
+            r.contains(&"-p top --test it -- a::one b::".to_string()),
+            "{r:?}"
         );
     }
 
@@ -1676,10 +1868,15 @@ mod tests {
             .or_insert_with(Group::default)
             .whole = true;
         assert!(add_smoke(&mut whole, "-p top --test it -- a::\n").is_empty());
-        // An unfiltered smoke line for the same target also covers it.
-        let mut both = BTreeMap::new();
-        let raw = add_smoke(&mut both, "-p top --test it -- a::\n-p top --test it\n");
-        assert!(raw.is_empty());
+        // Two filtered selections of one target merge their filters.
+        let mut merged = BTreeMap::new();
+        merged
+            .entry("top".to_string())
+            .or_insert_with(Group::default)
+            .filters
+            .insert("--test it".into(), BTreeSet::from(["x::".to_string()]));
+        assert!(add_smoke(&mut merged, "-p top --test it -- a::\n").is_empty());
+        assert_eq!(render(&merged), vec!["-p top --test it -- a:: x::"]);
         // Unreadable: a bare `--` is run raw.
         let mut bad = BTreeMap::new();
         assert_eq!(
@@ -1689,7 +1886,7 @@ mod tests {
     }
 
     #[test]
-    fn doc_tests_render_in_their_own_group() {
+    fn doc_tests_render_in_their_own_group_and_a_filtered_binary_in_one_of_its_own() {
         let mut g = BTreeMap::new();
         let raw = add_smoke(&mut g, "-p top --test x --doc\n-p leaf --lib --doc\n");
         assert!(raw.is_empty());
@@ -1702,25 +1899,19 @@ mod tests {
                 "-p top --doc"
             ]
         );
-        let mut d = BTreeMap::new();
-        add_smoke(&mut d, "-p a --doc\n");
-        assert_eq!(render(&d), vec!["-p a --doc"]);
-        for line in render(&g).iter().chain(render(&d).iter()) {
-            assert!(
-                !(line.contains("--doc")
-                    && (line.contains("--lib")
-                        || line.contains("--bins")
-                        || line.contains("--test"))),
-                "{line}"
-            );
-        }
-    }
-
-    #[test]
-    fn words_match_whole_identifiers() {
-        assert!(contains_word("use leaf::x;", "leaf"));
-        assert!(!contains_word("use leafy::x;", "leaf"));
-        assert!(!contains_word("my_leaf", "leaf"));
+        let mut f = BTreeMap::new();
+        let e = f.entry("a".to_string()).or_insert_with(Group::default);
+        e.filters
+            .insert("--bin x".into(), BTreeSet::from(["m::t".to_string()]));
+        e.filters
+            .insert("--lib".into(), BTreeSet::from(["n::".to_string()]));
+        assert_eq!(
+            render(&f),
+            vec!["-p a --bin x -- m::t", "-p a --lib -- n::"]
+        );
+        // One run whole drops its filter.
+        f.get_mut("a").unwrap().lib = true;
+        assert_eq!(render(&f), vec!["-p a --lib", "-p a --bin x -- m::t"]);
     }
 
     #[test]
@@ -1745,437 +1936,13 @@ mod tests {
         assert_eq!(pk[0].lib.as_deref(), Some("a_b"));
         assert_eq!(pk[0].bins, vec!["abd"]);
         assert_eq!(pk[0].tests[0].src, "crates/a/tests/t1.rs");
-    }
-
-    /// `leaf` gains a directory target `it` (`main.rs`, a `#[path]` harness, modules `mod_a`,
-    /// `mod_b`, `mod_c`); only `mod_a` names `shapes`.
-    fn with_dir_target() -> Fx {
-        let mut fx = Fx::new();
-        fx.pkgs[0].tests.push(TestTarget {
-            name: "it".into(),
-            src: "crates/leaf/tests/it/main.rs".into(),
-        });
-        let mut put = |p: &str, t: &str| {
-            fx.files.insert(p.to_string(), t.to_string());
-        };
-        put(
-            "crates/leaf/tests/it/main.rs",
-            "#[path = \"../support/mod.rs\"]\nmod support;\n\nmod mod_a;\nmod mod_b;\nmod mod_c;\n",
-        );
-        put(
-            "crates/leaf/tests/support/mod.rs",
-            "fn start() { env!(\"CARGO_BIN_EXE_masond\"); }\n",
-        );
-        put("crates/leaf/tests/it/mod_a.rs", "use leaf::shapes::area;\n");
-        put("crates/leaf/tests/it/mod_b.rs", "fn t() {}\n");
-        put("crates/leaf/tests/it/mod_c.rs", "fn t() {}\n");
-        fx
-    }
-
-    #[test]
-    fn a_src_change_selects_only_the_modules_that_reference_it() {
-        let fx = with_dir_target();
-        let r = fx.rendered(&["crates/leaf/src/shapes.rs"]);
-        assert!(
-            r.contains(&"-p leaf --test it -- mod_a::".to_string()),
-            "{r:?}"
-        );
-        assert!(!r
-            .iter()
-            .any(|l| l.contains("mod_b") || l == "-p leaf --test it"));
-    }
-
-    #[test]
-    fn a_changed_module_file_selects_that_module_only() {
-        let fx = with_dir_target();
         assert_eq!(
-            fx.rendered(&["crates/leaf/tests/it/mod_b.rs"]),
-            vec!["-p leaf --test it -- mod_b::"]
-        );
-    }
-
-    #[test]
-    fn a_module_naming_the_package_binary_is_selected_for_any_src_change() {
-        let mut fx = with_dir_target();
-        fx.pkgs[0].bins = vec!["leafd".into()];
-        fx.files.insert(
-            "crates/leaf/tests/it/mod_c.rs".into(),
-            "fn t() { run(\"leafd\"); }\n".into(),
-        );
-        let r = fx.rendered(&["crates/leaf/src/other_mod.rs"]);
-        assert!(
-            r.iter().any(|l| l == "-p leaf --test it -- mod_c::"),
-            "{r:?}"
-        );
-    }
-
-    #[test]
-    fn main_rs_or_a_path_included_file_selects_the_target_whole() {
-        let fx = with_dir_target();
-        for p in [
-            "crates/leaf/tests/it/main.rs",
-            "crates/leaf/tests/support/mod.rs",
-        ] {
-            assert_eq!(fx.rendered(&[p]), vec!["-p leaf --test it"], "{p}");
-        }
-    }
-
-    #[test]
-    fn more_than_half_the_modules_select_the_target_whole() {
-        let fx = with_dir_target();
-        let r = fx.rendered(&[
-            "crates/leaf/tests/it/mod_a.rs",
-            "crates/leaf/tests/it/mod_b.rs",
-        ]);
-        assert_eq!(r, vec!["-p leaf --test it"]);
-    }
-
-    #[test]
-    fn whole_beats_filtered_and_filtered_merge() {
-        let fx = with_dir_target();
-        assert_eq!(
-            fx.rendered(&[
-                "crates/leaf/tests/it/mod_b.rs",
-                "crates/leaf/tests/it/main.rs"
-            ]),
-            vec!["-p leaf --test it"]
-        );
-        let Pick::Some(mut g) = fx.pick(&["crates/leaf/tests/it/mod_b.rs"]) else {
-            panic!()
-        };
-        let raw = add_smoke(&mut g, "-p leaf --test it -- mod_c::\n");
-        assert!(raw.is_empty(), "{raw:?}");
-        assert_eq!(render(&g), vec!["-p leaf --test it -- mod_b:: mod_c::"]);
-        let raw = add_smoke(&mut g, "-p leaf --test it\n");
-        assert!(raw.is_empty());
-        assert_eq!(render(&g), vec!["-p leaf --test it"]);
-    }
-
-    fn map_for(fx: &Fx, rows: &[(&str, &[&str])]) -> CoverageMap {
-        CoverageMap {
-            commit: "1234567890".into(),
-            made_at: 1,
-            target: "crates/leaf/tests/it/main.rs".into(),
-            main_hash: hash_text(&fx.files["crates/leaf/tests/it/main.rs"]),
-            modules: rows
-                .iter()
-                .map(|(m, f)| (m.to_string(), f.iter().map(|s| s.to_string()).collect()))
-                .collect(),
-            ..Default::default()
-        }
-    }
-
-    fn rendered_with(fx: &Fx, changed: &[&str], cov: Option<&CoverageMap>) -> Vec<String> {
-        let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
-        let files: Vec<String> = fx.files.keys().cloned().collect();
-        match select_with(
-            &fx.pkgs,
-            &changed,
-            &files,
-            &|p| fx.files.get(p).cloned(),
-            "cargo test",
-            cov,
-        ) {
-            Pick::Some(g) => render(&g),
-            Pick::All { because } => vec![format!("ALL {because}")],
-        }
-    }
-
-    /// The lines of a rendered pick that run the directory target `it`.
-    fn it_lines(v: Vec<String>) -> Vec<String> {
-        v.into_iter().filter(|l| l.contains("--test it")).collect()
-    }
-
-    #[test]
-    fn a_coverage_map_picks_the_modules_that_ran_the_file() {
-        let fx = with_dir_target();
-        let m = map_for(
-            &fx,
-            &[
-                ("mod_a", &["crates/leaf/src/other_mod.rs"]),
-                ("mod_b", &["crates/leaf/src/shapes.rs"]),
-                ("mod_c", &[]),
-            ],
-        );
-        // The name scan would pick mod_a (it names `shapes`); the map says mod_b ran it.
-        assert_eq!(
-            it_lines(rendered_with(&fx, &["crates/leaf/src/shapes.rs"], Some(&m))),
-            vec!["-p leaf --test it -- mod_b::"]
-        );
-        assert_eq!(
-            it_lines(rendered_with(&fx, &["crates/leaf/src/shapes.rs"], None)),
-            vec!["-p leaf --test it -- mod_a::"]
-        );
-    }
-
-    #[test]
-    fn support_changes_still_select_the_target_whole_with_a_map() {
-        let fx = with_dir_target();
-        let m = map_for(&fx, &[("mod_a", &[]), ("mod_b", &[]), ("mod_c", &[])]);
-        let c = ["crates/leaf/tests/support/mod.rs"];
-        assert_eq!(
-            rendered_with(&fx, &c, Some(&m)),
-            rendered_with(&fx, &c, None)
-        );
-        assert!(
-            it_lines(rendered_with(&fx, &c, Some(&m))).contains(&"-p leaf --test it".to_string())
-        );
-    }
-
-    #[test]
-    fn an_unmapped_file_a_stale_map_or_no_map_gives_the_name_scan_pick() {
-        let mut fx = with_dir_target();
-        fx.files
-            .insert("crates/leaf/src/new.rs".into(), "pub fn nn() {}\n".into());
-        let m = map_for(&fx, &[("mod_a", &[]), ("mod_b", &[]), ("mod_c", &[])]);
-        let shapes = ["crates/leaf/src/shapes.rs"];
-        let scan = rendered_with(&fx, &shapes, None);
-        assert_eq!(it_lines(scan.clone()), vec!["-p leaf --test it -- mod_a::"]);
-        // shapes.rs is in no module's set: the name scan decides.
-        assert_eq!(rendered_with(&fx, &shapes, Some(&m)), scan);
-        let new = ["crates/leaf/src/new.rs"];
-        assert_eq!(
-            rendered_with(&fx, &new, Some(&m)),
-            rendered_with(&fx, &new, None)
-        );
-        // A map made before main.rs changed is not used.
-        let mut stale = map_for(&fx, &[("mod_b", &["crates/leaf/src/shapes.rs"])]);
-        stale.main_hash ^= 1;
-        assert_eq!(rendered_with(&fx, &shapes, Some(&stale)), scan);
-    }
-
-    #[test]
-    fn the_note_says_how_the_modules_were_picked() {
-        let fx = with_dir_target();
-        let m = map_for(
-            &fx,
-            &[
-                ("mod_a", &[]),
-                ("mod_b", &["crates/leaf/src/shapes.rs"]),
-                ("mod_c", &[]),
-            ],
-        );
-        let notes = |cov: Option<&CoverageMap>| {
-            let changed = vec!["crates/leaf/src/shapes.rs".to_string()];
-            let files: Vec<String> = fx.files.keys().cloned().collect();
-            match select_with(
-                &fx.pkgs,
-                &changed,
-                &files,
-                &|p| fx.files.get(p).cloned(),
-                "x",
-                cov,
-            ) {
-                Pick::Some(g) => g
-                    .values()
-                    .flat_map(|g| g.notes.clone())
-                    .filter(|n| n.starts_with("it:"))
-                    .collect::<Vec<_>>(),
-                Pick::All { .. } => vec![],
-            }
-        };
-        assert_eq!(
-            notes(Some(&m)),
-            vec!["it: 1 of 3 modules, by the coverage map of 1234567"]
-        );
-        assert_eq!(
-            notes(None),
-            vec!["it: 1 of 3 modules, by name scan (no coverage map)"]
-        );
-    }
-
-    #[test]
-    fn the_rendered_pick_is_one_test_command_with_filters_after_the_dashes() {
-        let fx = with_dir_target();
-        let m = map_for(
-            &fx,
-            &[
-                ("mod_a", &["crates/leaf/src/shapes.rs"]),
-                ("mod_b", &[]),
-                ("mod_c", &[]),
-            ],
-        );
-        let r = rendered_with(&fx, &["crates/leaf/src/shapes.rs"], Some(&m));
-        let it = it_lines(r.clone());
-        assert_eq!(it, vec!["-p leaf --test it -- mod_a::"]);
-        // The build form has no filters.
-        let b = crate::scope::expand(
-            "cargo test --no-run {tests_for_change}",
-            &crate::scope::Narrow::Targets(r),
-            true,
-        );
-        assert!(b.contains("--test it") && !b.contains("mod_a"), "{b}");
-    }
-
-    const SHAPES: &str = "pub const K: u32 = 1;\n\npub fn area() -> u32 {\n    helper() + 1\n}\n\nfn helper() -> u32 {\n    2\n}\n\npub fn other() {}\n";
-
-    /// A map with per-test function sets for the three modules of `with_dir_target`.
-    fn fn_map(fx: &Fx) -> CoverageMap {
-        let k = |f: &str| format!("crates/leaf/src/shapes.rs::{f}");
-        let set = |fs: &[&str]| fs.iter().map(|f| k(f)).collect::<BTreeSet<_>>();
-        let tests = BTreeMap::from([
-            ("mod_a::t1".to_string(), set(&["area", "helper"])),
-            ("mod_b::t2".to_string(), set(&["area"])),
-            ("mod_b::t3".to_string(), set(&["other"])),
-            ("mod_c::t4".to_string(), set(&["other"])),
-            ("mod_c::t5".to_string(), set(&["other"])),
-            ("mod_c::t6".to_string(), set(&["other"])),
-            ("mod_a::t7".to_string(), set(&["other"])),
-            ("mod_a::t8".to_string(), set(&["other"])),
-            ("mod_a::t9".to_string(), set(&["other"])),
-            ("mod_b::t10".to_string(), set(&["other"])),
-            ("mod_b::t11".to_string(), set(&["other"])),
-            ("mod_b::t12".to_string(), set(&["other"])),
-        ]);
-        let mut m = map_for(
-            fx,
-            &[
-                ("mod_a", &["crates/leaf/src/shapes.rs"]),
-                ("mod_b", &["crates/leaf/src/shapes.rs"]),
-                ("mod_c", &["crates/leaf/src/shapes.rs"]),
-            ],
-        );
-        m.tests = tests;
-        m.mod_hashes = ["mod_a", "mod_b", "mod_c"]
-            .iter()
-            .map(|n| {
-                (
-                    n.to_string(),
-                    hash_text(&fx.files[&format!("crates/leaf/tests/it/{n}.rs")]),
-                )
-            })
-            .collect();
-        m
-    }
-
-    fn rendered_lines(fx: &Fx, lines: &[(&str, &[u32])], cov: Option<&CoverageMap>) -> Vec<String> {
-        let changed = vec!["crates/leaf/src/shapes.rs".to_string()];
-        let files: Vec<String> = fx.files.keys().cloned().collect();
-        let lines = lines
-            .iter()
-            .map(|(f, ls)| (f.to_string(), ls.iter().copied().collect()))
-            .collect();
-        match select_lines(
-            &fx.pkgs,
-            &changed,
-            &files,
-            &|p| fx.files.get(p).cloned(),
-            "x",
-            cov,
-            &lines,
-        ) {
-            Pick::Some(g) => it_lines(render(&g)),
-            Pick::All { because } => vec![format!("ALL {because}")],
-        }
-    }
-
-    const SH: &str = "crates/leaf/src/shapes.rs";
-
-    #[test]
-    fn a_change_to_a_function_two_tests_cover_picks_those_two() {
-        let mut fx = with_dir_target();
-        fx.files.insert(SH.into(), SHAPES.into());
-        let m = fn_map(&fx);
-        // Line 4 is inside `area`.
-        assert_eq!(
-            rendered_lines(&fx, &[(SH, &[4])], Some(&m)),
-            vec!["-p leaf --test it -- mod_a::t1 mod_b::t2"]
-        );
-    }
-
-    #[test]
-    fn a_change_outside_any_function_picks_by_file() {
-        let mut fx = with_dir_target();
-        fx.files.insert(SH.into(), SHAPES.into());
-        let mut m = fn_map(&fx);
-        m.modules.insert("mod_b".into(), BTreeSet::new());
-        m.modules.insert("mod_c".into(), BTreeSet::new());
-        // Line 1 is the const: every module whose set holds the file runs, whole.
-        assert_eq!(
-            rendered_lines(&fx, &[(SH, &[1])], Some(&m)),
-            vec!["-p leaf --test it -- mod_a::"]
-        );
-    }
-
-    #[test]
-    fn a_function_the_map_does_not_know_falls_back_to_the_file_pick() {
-        let mut fx = with_dir_target();
-        let text = format!("{SHAPES}pub fn fresh() {{}}\n");
-        fx.files.insert(SH.into(), text);
-        let m = fn_map(&fx);
-        // Line 12 is `fresh`, in no test's set: the file-level pick (modules a, b, c all hold
-        // the file) runs the target whole, never fewer tests than that.
-        let r = rendered_lines(&fx, &[(SH, &[12])], Some(&m));
-        assert!(
-            r.len() == 1 && r[0].contains("--test it") && !r[0].contains(" -- "),
-            "{r:?}"
-        );
-    }
-
-    #[test]
-    fn an_unknown_file_keeps_the_name_scan() {
-        let mut fx = with_dir_target();
-        fx.files.insert(SH.into(), SHAPES.into());
-        let mut m = fn_map(&fx);
-        for fs in m.modules.values_mut() {
-            fs.clear();
-        }
-        m.tests.values_mut().for_each(BTreeSet::clear);
-        assert_eq!(
-            rendered_lines(&fx, &[(SH, &[4])], Some(&m)),
-            vec!["-p leaf --test it -- mod_a::"]
-        );
-    }
-
-    #[test]
-    fn a_new_module_runs_whole_while_old_modules_keep_their_entries() {
-        let mut fx = with_dir_target();
-        fx.files.insert(SH.into(), SHAPES.into());
-        let m = fn_map(&fx);
-        let main = fx.files["crates/leaf/tests/it/main.rs"].clone() + "mod mod_d;\n";
-        fx.files.insert("crates/leaf/tests/it/main.rs".into(), main);
-        fx.files
-            .insert("crates/leaf/tests/it/mod_d.rs".into(), "fn t() {}\n".into());
-        // main.rs changed since the map, yet the map still serves the unchanged modules.
-        assert_eq!(
-            rendered_lines(&fx, &[(SH, &[4])], Some(&m)),
-            vec!["-p leaf --test it -- mod_a::t1 mod_b::t2 mod_d::"]
-        );
-    }
-
-    #[test]
-    fn a_module_changed_since_the_map_runs_whole() {
-        let mut fx = with_dir_target();
-        fx.files.insert(SH.into(), SHAPES.into());
-        let m = fn_map(&fx);
-        fx.files.insert(
-            "crates/leaf/tests/it/mod_c.rs".into(),
-            "fn t2() {}\n".into(),
-        );
-        assert_eq!(
-            rendered_lines(&fx, &[(SH, &[4])], Some(&m)),
-            vec!["-p leaf --test it -- mod_a::t1 mod_b::t2 mod_c::"]
-        );
-    }
-
-    #[test]
-    fn functions_and_changed_lines_are_read_from_source_and_diff() {
-        let src = "fn a() {\n    let s = \"}\"; // }\n    let c = '}';\n}\nstruct S {\n    x: u8,\n}\nimpl S {\n    fn b(&self) -> [u8; 2] {\n        [1, 2]\n    }\n    fn decl(&self);\n}\n";
-        let spans = fn_spans(src);
-        assert_eq!(
-            spans,
-            vec![("a".to_string(), 1, 4), ("b".to_string(), 9, 11)]
-        );
-        let ls = |v: &[u32]| v.iter().copied().collect::<BTreeSet<u32>>();
-        assert_eq!(
-            fns_holding(src, &ls(&[2, 10])),
-            Some(BTreeSet::from(["a".to_string(), "b".to_string()]))
-        );
-        assert_eq!(fns_holding(src, &ls(&[2, 6])), None);
-        let d = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -3,0 +4,2 @@ fn q\n+a\n+b\n@@ -9 +11 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\n-f\n";
-        assert_eq!(
-            changed_lines(d),
-            BTreeMap::from([("x.rs".to_string(), ls(&[4, 5, 11, 21]))])
+            binaries(&pk[0]),
+            vec![
+                ("a-b/lib".to_string(), "--lib".to_string()),
+                ("a-b/bin:abd".to_string(), "--bin abd".to_string()),
+                ("a-b/t1".to_string(), "--test t1".to_string()),
+            ]
         );
     }
 
