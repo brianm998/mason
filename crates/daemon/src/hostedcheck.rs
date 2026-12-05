@@ -1456,6 +1456,8 @@ fn collect_placed(
     let hosts = d.cfg.hosts_dir();
     let dir = hosts.join(id);
     if !dir.join("host.kv").exists() {
+        let mut env = spec.env.clone();
+        crate::exitcov::provide(&spec.cmd, &spec.cwd, id, &mut env);
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
@@ -1471,7 +1473,7 @@ fn collect_placed(
                 },
             ],
             cwd: Some(spec.cwd.clone()),
-            env: crate::jobs::with_run_budget(spec.env.clone(), spec.limit),
+            env: crate::jobs::with_run_budget(env, spec.limit),
             clear_env: false,
             stdin: None,
             linger: Duration::from_secs(600),
