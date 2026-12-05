@@ -95,9 +95,6 @@ dev_build = ": {packages}; {project_test} {tests_for_change} --no-run"
 # (#880, decision 0836). Several groups or a name filter stay on one runner.
 dev_shard_command = '''RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" python3 -I scripts/test-shard.py -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 narrow_packages = true
-# The map's extra picks run up to 20 minutes of recorded time, failed-last-run first; the rest wait
-# for the landing batch (decision 1667).
-impact_budget = "20m"
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'
 fail_regex = '^test (.+) \.\.\. FAILED(?: <[0-9.]+s>)?$'

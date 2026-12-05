@@ -24,8 +24,9 @@ its own selection and the whole workspace. The test step only decides what runs 
 
 ## Trust
 
-`.mason/mason.toml` (`impact_budget = "20m"` on `suite.cargo-workspace`) and `suites.rs` are
-protected and need the owner's approval.
+`suites.rs` is protected and needs the owner's approval. `.mason/mason.toml` is not edited here: the
+definition check runs the old parser, which rejects `impact_budget`. After this lands, the owner adds
+`impact_budget = "20m"` to `suite.cargo-workspace` (a protected file); until then the budget is off.
 
 ## Not verified
 
