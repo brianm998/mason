@@ -37,6 +37,7 @@ pub mod config;
 pub mod contentscan;
 pub mod context;
 pub mod covmap;
+pub mod covtext;
 pub mod cpu;
 pub mod cpuhistory;
 pub mod cputasks;

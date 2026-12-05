@@ -6,8 +6,8 @@
 //! Needs the `llvm-tools` rustup component; without it the test says so and returns (the job
 //! itself reports `NoLlvmTools` then, which is checked here).
 
-use mason_daemon::affected::{render, select_with, Pick, Pkg, TestTarget};
-use mason_daemon::covmap::{llvm_tools, run_job, Job, JobError};
+use mason_daemon::affected::{render, select, Old, Pick, Pkg, TestTarget};
+use mason_daemon::covmap::{llvm_tools, run_job, CoverageMap, Job, JobError};
 use std::path::Path;
 
 fn put(root: &Path, rel: &str, text: &str) {
@@ -59,16 +59,12 @@ fn scratch(root: &Path) {
 }
 
 #[test]
-fn the_job_attributes_a_spawned_binarys_files_to_the_module_that_spawned_it() {
+fn the_job_attributes_a_spawned_binarys_functions_to_the_test_that_spawned_it() {
     let d = tempfile::tempdir().unwrap();
     let wt = d.path().join("wt");
     scratch(&wt);
     let job = Job {
         wt: &wt,
-        pkg_dir: "crates/scratch",
-        package: "scratch",
-        test: "it",
-        main_rs: "crates/scratch/tests/it/main.rs",
         commit: "abcdef0123",
         target_dir: &d.path().join("target"),
         work_dir: &d.path().join("prof"),
@@ -77,6 +73,7 @@ fn the_job_attributes_a_spawned_binarys_files_to_the_module_that_spawned_it() {
         workers: 2,
         prior: None,
         changed: &std::collections::BTreeSet::new(),
+        shard: (1, 1),
         say: &|_| {},
     };
     if llvm_tools().is_none() {
@@ -85,14 +82,19 @@ fn the_job_attributes_a_spawned_binarys_files_to_the_module_that_spawned_it() {
         return;
     }
     let map = run_job(&job).unwrap();
-    let a = &map.modules["mod_a"];
-    let b = &map.modules["mod_b"];
-    assert!(a.contains("crates/scratch/src/worker_a.rs"), "{a:?}");
-    assert!(!a.contains("crates/scratch/src/worker_b.rs"), "{a:?}");
-    assert!(b.contains("crates/scratch/src/worker_b.rs"), "{b:?}");
-    assert!(!b.contains("crates/scratch/src/worker_a.rs"), "{b:?}");
+    assert!(map.covers("scratch/it"), "{:?}", map.bins);
+    let a: Vec<&str> = map.fns_of("scratch/it/mod_a::runs").collect();
+    let b: Vec<&str> = map.fns_of("scratch/it/mod_b::runs").collect();
+    assert!(a.contains(&"crates/scratch/src/worker_a.rs::run"), "{a:?}");
+    assert!(!a.contains(&"crates/scratch/src/worker_b.rs::run"), "{a:?}");
+    assert!(b.contains(&"crates/scratch/src/worker_b.rs::run"), "{b:?}");
+    assert!(!b.contains(&"crates/scratch/src/worker_a.rs::run"), "{b:?}");
+    // The job keeps what it saw of each function, and the map survives its file.
+    assert!(map.fn_hashes.contains_key("crates/scratch/src/worker_a.rs::run"));
+    assert_eq!(CoverageMap::decode(&map.encode()).as_ref(), Some(&map));
 
-    // Selection: a change to worker_a.rs runs mod_a only, though mod_b spawns the same binary.
+    // Selection: a change to worker_a.rs's function runs mod_a's test only, though mod_b spawns
+    // the same binary.
     let pkgs = vec![Pkg {
         name: "scratch".into(),
         dir: "crates/scratch".into(),
@@ -113,14 +115,28 @@ fn the_job_attributes_a_spawned_binarys_files_to_the_module_that_spawned_it() {
     ]
     .map(String::from)
     .to_vec();
+    let before = std::fs::read_to_string(wt.join("crates/scratch/src/worker_a.rs")).unwrap();
+    put(
+        &wt,
+        "crates/scratch/src/worker_a.rs",
+        "pub fn run() { println!(\"a, changed\"); }\n",
+    );
     let read = |p: &str| std::fs::read_to_string(wt.join(p)).ok();
+    let old = |p: &str| {
+        if p == "crates/scratch/src/worker_a.rs" {
+            Old::Text(before.clone())
+        } else {
+            Old::Unknown
+        }
+    };
     let changed = vec!["crates/scratch/src/worker_a.rs".to_string()];
-    let Pick::Some(g) = select_with(&pkgs, &changed, &files, &read, "cargo test", Some(&map))
+    let Pick::Some(g) = select(&pkgs, &changed, &files, &read, &old, "cargo test", Some(&map))
     else {
         panic!("everything selected")
     };
     assert_eq!(
         render(&g),
-        vec!["-p scratch --lib --bins --test it -- mod_a::"]
+        vec!["-p scratch --test it -- mod_a::runs"],
+        "{g:?}"
     );
 }

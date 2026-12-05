@@ -5941,20 +5941,19 @@ mod tests {
         assert_eq!(refs(&r.bare), "");
     }
 
-    fn map_text(commit: &str, main_text: &str, made_at: u64) -> String {
-        crate::covmap::CoverageMap {
-            commit: commit.into(),
-            made_at,
-            target: "crates/daemon/tests/it/main.rs".into(),
-            main_hash: crate::covmap::hash_text(main_text),
-            modules: [(
-                "holds".to_string(),
-                ["crates/daemon/src/holds.rs".to_string()].into(),
-            )]
-            .into(),
-            ..Default::default()
-        }
-        .encode()
+    fn map_text(commit: &str, made_at: u64) -> String {
+        let mut m = crate::covmap::CoverageMap::new(commit, made_at);
+        m.bins.insert(
+            "mason-daemon/it".to_string(),
+            "crates/daemon/tests/it/main.rs".to_string(),
+        );
+        m.insert_test(
+            "mason-daemon/it",
+            "holds::t",
+            &["crates/daemon/src/holds.rs::run".to_string()].into(),
+            &Default::default(),
+        );
+        m.encode()
     }
 
     #[test]
@@ -5964,18 +5963,19 @@ mod tests {
         token();
         let r = repo();
         let t = tempfile::tempdir().unwrap();
-        let (tip, main_text) = ("0123456789abcdef0123", "mod holds;\n");
-        let text = map_text(tip, main_text, 5_000);
-        let zip = artifact(t.path(), "built\n", 0, Some(("covmap.kv", &text)));
+        let tip = "0123456789abcdef0123";
+        let text = map_text(tip, 5_000);
+        let zip = artifact(t.path(), "built\n", 0, Some(("covmap-shard-1.kv", &text)));
         let gh = FakeGh::new(&r, &zip, Mode::Normal);
         let s = site(&r, gh.clone(), clock(), false);
         let logs = tempfile::tempdir().unwrap();
         let want = Want {
             old: None,
             tip,
-            main_text,
             changed_src: true,
             now_secs: 5_000,
+            forced: false,
+            shards: 1,
         };
         let m = make_remote(
             &s,
@@ -5988,7 +5988,7 @@ mod tests {
         .unwrap()
         .expect("a map was due");
         assert_eq!(m.commit, tip);
-        assert!(m.knows("crates/daemon/src/holds.rs"));
+        assert!(m.fns_of("mason-daemon/it/holds::t").any(|k| k.ends_with("holds.rs::run")));
         assert_eq!(gh.runs_seen.lock().unwrap().len(), 1, "one run was pushed");
         // The runner was told what to run, and that it is a covmap run.
         let rec = read_kv(&record_path(logs.path(), "covmap-0123456789ab")).unwrap();
@@ -6000,7 +6000,7 @@ mod tests {
         let j: serde_json::Value = serde_json::from_str(&run_json).unwrap();
         assert_eq!(j["suite"], "covmap");
         assert_eq!(j["command"], REMOTE_COMMAND);
-        assert_eq!(j["results_file"], "covmap.kv");
+        assert_eq!(j["results_file"], "covmap-shard-*.kv");
         assert_eq!(j["env"]["MASON_COVMAP_COMMIT"], tip);
 
         // A fresh map for the same main.rs: nothing is pushed.
@@ -6009,9 +6009,10 @@ mod tests {
         let fresh = Want {
             old: Some(&m),
             tip: "fedcba9876543210fedc",
-            main_text,
             changed_src: true,
             now_secs: 5_000 + 3600,
+            forced: false,
+            shards: 1,
         };
         let none = make_remote(
             &s2,
@@ -6037,7 +6038,7 @@ mod tests {
             t.path(),
             "built\n",
             0,
-            Some(("covmap.kv", &map_text("other", "mod x;\n", 1))),
+            Some(("covmap-shard-1.kv", &map_text("other", 1))),
         );
         let gh = FakeGh::new(&r, &zip, Mode::Normal);
         let s = site(&r, gh, clock(), false);
@@ -6045,9 +6046,10 @@ mod tests {
         let want = Want {
             old: None,
             tip: "0123456789abcdef0123",
-            main_text: "mod x;\n",
             changed_src: true,
             now_secs: 1,
+            forced: false,
+            shards: 1,
         };
         let e = make_remote(
             &s,
