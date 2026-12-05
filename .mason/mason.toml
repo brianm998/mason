@@ -102,6 +102,37 @@ min_tests = 100
 level = "unit"
 uses = { test-suite = 1 }
 
+# The `build` and `unit` checks of `run_check` (#1669, decision 1636). A suite with `check` runs only
+# under that name, never in `tests` (its level is bound to nothing), and the impact map picks among
+# them as for any suite. `build` compiles the tests of the packages the change touches and their
+# dependents and runs clippy over them; `unit` runs those crates' library unit tests and the
+# integration-test targets the change itself edits (a change under crates/daemon/tests/it/ runs
+# those modules of `it`, no other change runs it). Neither runs an exit script, and both take the
+# small lane. `command` is the fallback for a change that cannot be narrowed (Cargo.toml).
+[suite.cargo-build]
+check = "build"
+command = "bash scripts/build-suite.sh --workspace"
+dev_command = "bash scripts/build-suite.sh {packages}"
+narrow_packages = true
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+level = "check"
+uses = { compile = 1 }
+
+[suite.cargo-unit]
+check = "unit"
+command = '''RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" {project_test} --workspace --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_command = ''': {packages}; RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_build = ": {packages}; {project_test} {tests_for_change} --no-run"
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'
+fail_regex = '^test (.+) \.\.\. FAILED(?: <[0-9.]+s>)?$'
+min_tests = 1
+level = "check"
+uses = { test-suite = 1 }
+
 [suite.swift-clients]
 build = "cd clients/swift && swift build --build-tests"
 command = "cd clients/swift && swift test"
@@ -229,9 +260,9 @@ when = ["development", "test_step"]
 # select the cargo suite, which then runs only the smoke set per task (decisions 0173, 0539); the
 # landing batch runs it whole.
 [impact]
-"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards"]
-"Cargo.*" = ["cargo-workspace"]
-"rust-toolchain.toml" = ["cargo-workspace"]
+"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit"]
+"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit"]
+"rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards"]
 "clients/swift/**" = ["swift-clients", "guards"]
 "clients/compose/**" = ["compose-clients", "guards"]
