@@ -1305,6 +1305,16 @@ impl Daemon {
         check_hold_decision(waiting, def.max_check_queue, suite_slots)
     }
 
+    /// Is this task held back from admission because the project's last post-land run was red
+    /// (`verify = "after"`, #1673)? Says why. An urgent task (the fix) is never held; tasks
+    /// already started are not asked.
+    pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
+        if t.priority == Priority::Urgent {
+            return None;
+        }
+        self.landing.post_land_hold(t.project).map(|h| h.reason)
+    }
+
     /// The queued task that goes next, if an LLM session is free for it.
     pub fn next_admission(&self, w: &mason_engine::World) -> Option<TaskId> {
         // Accounts are separate: a full one holds back only its own projects.
@@ -1326,6 +1336,9 @@ impl Daemon {
                 let name = self.project(t.project).map_or("", |p| p.id.as_str());
                 crate::attention::paused(self, name, crate::attention::What::Claim).is_none()
             })
+            // A project whose last post-land run was red admits nothing new but the fix (an
+            // urgent task); tasks already started go on (#1673).
+            .filter(|t| self.post_land_admission_hold(t).is_none())
             // A project whose agent cannot be started claims nothing (s1287).
             .filter(|t| !crate::agentbin::holds_claims(self, t.project))
             // A project whose check queue is long starts nothing new (s256).
