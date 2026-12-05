@@ -299,6 +299,8 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: false,
         endpoint_env: "COPILOT_PROVIDER_BASE_URL",
+        can_resume: false,
+        can_read_only: true,
     },
 ];
 
