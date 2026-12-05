@@ -1516,6 +1516,30 @@ impl Broker {
         )
     }
 
+    /// Runner capacity now: each node's free job slots, the `gha` pool's `(used, limit)`, and how
+    /// many requests wait for any resource (#1715).
+    pub fn runners(&self) -> crate::inflight::Runners {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        let nodes = snap
+            .capacity
+            .iter()
+            .filter_map(|(n, c)| {
+                let name = n.strip_prefix("node:")?;
+                let used = snap.used.get(n).copied().unwrap_or(0);
+                Some((name.to_string(), c.units.saturating_sub(used)))
+            })
+            .collect();
+        crate::inflight::Runners {
+            nodes,
+            gha: (
+                snap.used.get(GHA).copied().unwrap_or(0),
+                st.ledger.capacity(GHA).map_or(0, |c| c.units),
+            ),
+            waiting: snap.waiting.len(),
+        }
+    }
+
     /// Units of the `gha` pool in use (MASON's and other workflows'), the pool's limit, and the
     /// percent share a full-CI run may start under.
     pub fn gha_use(&self) -> (u32, u32, u32) {

@@ -153,6 +153,8 @@ pub struct Daemon {
     pub(crate) drafts: crate::editor::Drafts,
     /// The one probe session per held account (see `holds`).
     pub probes: crate::holds::Probes,
+    /// When each project's `max_in_flight` first held a queued task (#1715).
+    pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
     pub(crate) intro: crate::introspect::Runtime,
     pub(crate) notify: crate::notify::Runtime,
     pub lan: crate::lan::LanState,
@@ -379,6 +381,7 @@ impl Daemon {
             tracker: Default::default(),
             drafts: Default::default(),
             probes: Default::default(),
+            cap_held_since: Default::default(),
             intro: Default::default(),
             notify: Default::default(),
             lan: crate::lan::LanState::new(),
