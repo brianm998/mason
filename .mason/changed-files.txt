@@ -1,0 +1,3 @@
+.mason/run.json
+covmap-changed.txt
+covmap-prior.kv
