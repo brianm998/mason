@@ -223,7 +223,8 @@ impl AgentAdapter for CopilotAdapter {
             resume: false,
             mcp: true,
             effort_levels: vec![],
-            usage_reports: true,
+            // The CLI counts premium requests, not tokens: no Tokens event is ever sent.
+            usage_reports: false,
             plan_reports: false,
             text_deltas: false,
             // Not known, so the prompt carries the project's instructions (decision 1617).
