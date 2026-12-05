@@ -1780,7 +1780,11 @@ fn main() {
                         .opt("--for")
                         .and_then(|v| mason_definition::model::parse_duration(&v))
                         .map(|d| d.as_secs());
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    // `--reason` is read as a global option before the command, so it arrives in the environment.
+                    let reason = a
+                        .opt("--reason")
+                        .or_else(|| std::env::var("MASON_REASON").ok())
+                        .unwrap_or_default();
                     finish(&a);
                     let path = if paused {
                         format!("/providers/{name}/pause")
