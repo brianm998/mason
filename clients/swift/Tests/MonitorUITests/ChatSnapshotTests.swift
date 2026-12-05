@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import AppKit
+import MonitorCore
+import SwiftUI
+import XCTest
+
+@testable import MonitorUI
+
+/// s1661, offscreen (ImageRenderer; nothing is put on screen): the session sheet with each kind
+/// of row. No golden files: renders are compared with each other.
+@MainActor
+final class ChatSnapshotTests: XCTestCase {
+    static let choices = #"{"accounts":[{"account":"work","provider":"claude","models":["opus","sonnet"],"effort_levels":["low"],"read_only":true}],"access":["read_only","write"]}"#
+    static let everyKind = ##"""
+    {"session":{"id":7,"task":12,"kind":"task","state":"open","working":false,"account":"work","provider":"claude","model":"sonnet","access":"write",
+     "messages":[
+      {"id":1,"role":"owner","kind":"owner","text":"fix it"},
+      {"id":2,"role":"tool","kind":"status","text":"x","meta":{"model":"claude-sonnet-x","context":{"used":42000,"window":200000}}},
+      {"id":3,"role":"tool","kind":"tool","text":"Bash","meta":{"name":"Bash","input":"cargo test"}},
+      {"id":4,"role":"tool","kind":"edit","text":"e","meta":{"path":"a.rs","tool":"Edit","old":"a","new":"b"}},
+      {"id":5,"role":"tool","kind":"plan","text":"p","meta":{"items":[{"text":"one","status":"done"},{"text":"two","status":"doing"}]}},
+      {"id":6,"role":"tool","kind":"notice","text":"stopped by the owner","meta":{"what":"stopped"}},
+      {"id":7,"role":"agent","kind":"agent","text":"# Done\n- a\n\n```sh\nls\n```"}]}}
+    """##
+
+    private func model(_ json: String) -> MonitorModel {
+        let m = MonitorModel()
+        m.ownerSessionDialog = 7
+        m.ownerSession = OwnerSessionTranscript(json: json)
+        m.chatChoices = ChatChoices(json: Self.choices)
+        return m
+    }
+
+    /// The sheet as a whole.
+    private func render(_ m: MonitorModel) -> [UInt8]? {
+        draw(OwnerSessionSheet(model: m).environment(\.chatLazy, false).frame(width: 640, height: 760))
+    }
+
+    /// The transcript alone (no scroll view, which `ImageRenderer` may leave empty).
+    private func renderTranscript(_ m: MonitorModel) -> [UInt8]? {
+        draw(VStack(alignment: .leading) { ChatTranscriptContent(model: m, session: m.ownerSession!, pinned: .constant(true)) }.frame(width: 600, height: 700, alignment: .topLeading))
+    }
+
+    private func draw<V: View>(_ view: V) -> [UInt8]? {
+        let r = ImageRenderer(content: view.environment(\.theme, Theme(dark: false, scale: 1)))
+        r.scale = 1
+        guard let cg = r.cgImage, cg.width > 100, cg.height > 100 else { return nil }
+        return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]).map { [UInt8]($0) }
+    }
+
+    func testTheSheetRendersWithEveryRowKind() {
+        let all = model(Self.everyKind)
+        guard let full = render(all) else { return XCTFail("the sheet did not render") }
+        let bare = model(#"{"session":{"id":7,"task":12,"kind":"task","state":"open","messages":[]}}"#)
+        guard let empty = render(bare) else { return XCTFail("the empty sheet did not render") }
+        XCTAssertNotEqual(full, empty)
+    }
+
+    func testEachKindDrawsADifferentTranscript() {
+        func with(_ message: String) -> [UInt8]? {
+            renderTranscript(model(#"{"session":{"id":7,"task":12,"kind":"task","state":"open","messages":[\#(message)]}}"#))
+        }
+        let kinds = [
+            #"{"id":1,"role":"owner","kind":"owner","text":"fix it"}"#,
+            ##"{"id":1,"role":"agent","kind":"agent","text":"# Plan\n- one\n- two\n\n```rust\nfn main() {}\n```\nSee `x` and https://example.com"}"##,
+            #"{"id":1,"role":"tool","kind":"tool","text":"Bash","meta":{"name":"Bash","input":"cargo test"}}"#,
+            #"{"id":1,"role":"tool","kind":"edit","text":"e","meta":{"path":"a.rs","tool":"Edit","old":"a","new":"b"}}"#,
+            #"{"id":1,"role":"tool","kind":"plan","text":"p","meta":{"items":[{"text":"one","status":"done"},{"text":"two","status":"pending"}]}}"#,
+            #"{"id":1,"role":"tool","kind":"notice","text":"stopped by the owner","meta":{"what":"stopped"}}"#,
+        ]
+        var seen: [[UInt8]] = []
+        for k in kinds {
+            guard let img = with(k) else { return XCTFail("\(k) did not render") }
+            XCTAssertFalse(seen.contains(img), "\(k) looks like an earlier row")
+            seen.append(img)
+        }
+    }
+
+    func testLiveTextAndTheWorkingIndicatorShow() {
+        let live = model(#"{"session":{"id":7,"state":"working","working":true,"partial":"Reading the parser","caps":{"text_deltas":true},"messages":[]}}"#)
+        let quiet = model(#"{"session":{"id":7,"state":"working","working":true,"caps":{"text_deltas":false},"messages":[]}}"#)
+        let idle = model(#"{"session":{"id":7,"state":"open","working":false,"messages":[]}}"#)
+        guard let a = renderTranscript(live), let b = renderTranscript(quiet), let c = renderTranscript(idle) else { return XCTFail("did not render") }
+        XCTAssertNotEqual(a, b)
+        XCTAssertNotEqual(b, c)
+        XCTAssertNotEqual(a, c)
+    }
+}
