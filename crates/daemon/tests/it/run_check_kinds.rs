@@ -145,6 +145,8 @@ fn checks_only(logs: &str) -> String {
             let head = b.lines().next().unwrap_or_default();
             head.contains("(agent)") || head.contains("-check-cargo-")
         })
+        // A block ends at the next line that opens another section of the logs.
+        .map(|b| b.split("\n=== ").next().unwrap_or(b))
         .collect::<Vec<_>>()
         .join("=== step run")
 }
