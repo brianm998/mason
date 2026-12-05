@@ -3410,16 +3410,23 @@ async fn owner_session_open(
 ) -> Res {
     let who = who_of(&headers);
     owner_only(&d, &who, "open a session")?;
-    let confirm = body.is_some_and(|b| b.0["confirm"].as_bool() == Some(true));
+    let confirm = body
+        .as_ref()
+        .is_some_and(|b| b.0["confirm"].as_bool() == Some(true));
+    let chosen = body.map_or_else(Default::default, |b| {
+        crate::usersession::Settings::from_json(&b.0)
+    });
     let d2 = d.clone();
     let r = d
         .pool
-        .run(move || crate::usersession::open_for_task(&d2, TaskId(id), &who, confirm))
+        .run(move || {
+            crate::usersession::open_for_task_with(&d2, TaskId(id), &who, confirm, &chosen)
+        })
         .await
         .map_err(pool_err)?;
     match r {
         Ok(o) => {
-            let mut v = crate::usersession::session_json(&o.session);
+            let mut v = crate::usersession::session_json_in(&d, &o.session);
             v["draft"] = json!(o.draft);
             v["created"] = json!(o.created);
             Ok(Json(json!({"session": v})))
@@ -3459,17 +3466,79 @@ async fn steps_session_open(
     }
 }
 
-async fn owner_sessions_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
+/// The open sessions; `?state=all` adds the ended ones and `?task=N` keeps one task's.
+async fn owner_sessions_list(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let all = match q.get("state").map(String::as_str) {
+        None | Some("open") => false,
+        Some("all") => true,
+        Some(other) => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!("state is open or all, not {other:?}"),
+            ))
+        }
+    };
+    let task: Option<u64> = q.get("task").and_then(|t| t.parse().ok());
     let d2 = d.clone();
     let rows = d
         .pool
-        .run(move || d2.store.open_owner_sessions())
+        .run(move || crate::usersession::list(&d2, all, task))
         .await
         .map_err(pool_err)?
-        .map_err(store_err)?;
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({
-        "sessions": rows.iter().map(crate::usersession::session_json).collect::<Vec<_>>(),
+        "sessions": rows.iter().map(|s| crate::usersession::session_json_in(&d, s)).collect::<Vec<_>>(),
     })))
+}
+
+/// The accounts a chat can use, with each one's provider, models and effort levels.
+async fn owner_session_choices(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    Ok(Json(crate::usersession::choices(&d)))
+}
+
+/// Change a session's account, model, effort or access between turns (owner only).
+async fn owner_session_settings(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "change a session's settings")?;
+    let chosen = crate::usersession::Settings::from_json(&b);
+    let d2 = d.clone();
+    let s = d
+        .pool
+        .run(move || crate::usersession::settings(&d2, id, &chosen, &who))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    Ok(Json(
+        json!({"session": crate::usersession::session_json_in(&d, &s)}),
+    ))
+}
+
+/// Open an ended session again (owner only).
+async fn owner_session_reopen(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "reopen a session")?;
+    let d2 = d.clone();
+    let s = d
+        .pool
+        .run(move || crate::usersession::reopen(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    Ok(Json(
+        json!({"session": crate::usersession::session_json_in(&d, &s)}),
+    ))
 }
 
 /// A session and its messages after `?after=<message id>` (default: all).
@@ -3493,7 +3562,7 @@ async fn owner_session_show(
     let (Some(s), m) = r else {
         return Err(fail(StatusCode::NOT_FOUND, "no such session"));
     };
-    let mut v = crate::usersession::session_json(&s);
+    let mut v = crate::usersession::session_json_in(&d, &s);
     v["messages"] = json!(m
         .iter()
         .map(crate::usersession::message_json)
@@ -5073,10 +5142,13 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             post(steps_session_open),
         )
         .route("/sessions", get(owner_sessions_list))
+        .route("/sessions/choices", get(owner_session_choices))
         .route("/sessions/{id}", get(owner_session_show))
         .route("/sessions/{id}/messages", post(owner_session_post))
         .route("/sessions/{id}/stop", post(owner_session_stop))
         .route("/sessions/{id}/end", post(owner_session_end))
+        .route("/sessions/{id}/settings", post(owner_session_settings))
+        .route("/sessions/{id}/reopen", post(owner_session_reopen))
         .route("/health/pipeline", get(health_report))
         .route("/health/check", post(health_check))
         .route("/health/history", get(health_history))

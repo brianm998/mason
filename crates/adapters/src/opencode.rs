@@ -219,6 +219,9 @@ impl AgentAdapter for OpencodeAdapter {
             reads_instructions: vec!["AGENTS.md".into(), "CLAUDE.md".into()],
             skills: false,
             guard_hook: false,
+            read_only_mode: false,
+            model_on_resume: false,
+            models: vec![],
         }
     }
 

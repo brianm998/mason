@@ -114,7 +114,9 @@ mason: command-line client for the MASON pipeline
   mason task refresh <id>             ask the tracker now (what opening a task does)
   mason task land-now <id> | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
-  mason session list | open <task> [--confirm] | show <id> [--after N] | send <id> <text|-> [--no-wait] | end <id>
+  mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
+                                      | show <id> [--after N] | send <id> <text|-> [--no-wait] | end <id> | reopen <id>
+                                      | set <id> [--account A] [--model M] [--effort E] [--access read_only|write] | choices
                                       the owner's chat sessions with an agent (what the monitor's dialog does)
   mason health pipeline [--json] | health check | health history [--limit N]
                                       the pipeline's own health check: what looks wrong now, run a check (it may start a health
@@ -1988,34 +1990,109 @@ fn main() {
             };
             match sub.as_str() {
                 "list" => {
+                    let all = a.flag("--all");
+                    let task = a.opt("--task");
                     finish(&a);
-                    let r = or_die(d.call("GET", "/sessions", None));
+                    let mut path = format!("/sessions?state={}", if all { "all" } else { "open" });
+                    if let Some(t) = task {
+                        path.push_str(&format!("&task={}", t.trim_start_matches('#')));
+                    }
+                    let r = or_die(d.call("GET", &path, None));
                     if json_out {
                         return println!("{r:#}");
                     }
                     let list = r["sessions"].as_array().cloned().unwrap_or_default();
                     if list.is_empty() {
-                        println!("no open sessions");
+                        println!("no {}sessions", if all { "" } else { "open " });
                     }
                     for s in list {
                         println!(
-                            "#{:<4} {:<8} task {} · {} turns · {}",
+                            "#{:<4} {:<8} task {} · {} turns · {} · {} ({}) {} {}",
                             s["id"],
                             s["state"].as_str().unwrap_or("?"),
                             s["task"],
                             s["turns"],
-                            s["kind"].as_str().unwrap_or("?")
+                            s["kind"].as_str().unwrap_or("?"),
+                            s["account"].as_str().unwrap_or("?"),
+                            s["provider"].as_str().unwrap_or("?"),
+                            s["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("default model"),
+                            s["access"].as_str().unwrap_or("?")
                         );
                     }
+                }
+                "choices" => {
+                    finish(&a);
+                    let r = or_die(d.call("GET", "/sessions/choices", None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    for c in r["accounts"].as_array().cloned().unwrap_or_default() {
+                        let list = |k: &str| {
+                            c[k].as_array()
+                                .map(|v| v.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                                .unwrap_or_default()
+                        };
+                        println!(
+                            "{} ({}) · models: {} · effort: {} · read-only: {}",
+                            c["account"].as_str().unwrap_or("?"),
+                            c["provider"].as_str().unwrap_or("?"),
+                            list("models"),
+                            list("effort_levels"),
+                            if c["read_only"].as_bool() == Some(true) { "yes" } else { "no" }
+                        );
+                    }
+                }
+                "reopen" => {
+                    let id = sid(&mut a);
+                    finish(&a);
+                    or_die(d.call("POST", &format!("/sessions/{id}/reopen"), Some(&json!({}))));
+                    println!("reopened session #{id}");
+                }
+                "set" => {
+                    let id = sid(&mut a);
+                    let mut b = serde_json::Map::new();
+                    for k in ["account", "model", "effort", "access"] {
+                        if let Some(v) = a.opt(&format!("--{k}")) {
+                            b.insert(k.into(), json!(v));
+                        }
+                    }
+                    finish(&a);
+                    if b.is_empty() {
+                        die("set what? --account, --model, --effort or --access");
+                    }
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/sessions/{id}/settings"),
+                        Some(&Value::Object(b)),
+                    ));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    let s = &r["session"];
+                    println!(
+                        "session #{id}: account {} ({}), model {}, effort {}, access {}",
+                        s["account"].as_str().unwrap_or("?"),
+                        s["provider"].as_str().unwrap_or("?"),
+                        s["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("default"),
+                        s["effort"].as_str().filter(|m| !m.is_empty()).unwrap_or("default"),
+                        s["access"].as_str().unwrap_or("?")
+                    );
                 }
                 "open" => {
                     let task = task_id(&mut a);
                     let confirm = a.flag("--confirm");
+                    let mut b = serde_json::Map::new();
+                    b.insert("confirm".into(), json!(confirm));
+                    for k in ["account", "model", "effort", "access"] {
+                        if let Some(v) = a.opt(&format!("--{k}")) {
+                            b.insert(k.into(), json!(v));
+                        }
+                    }
                     finish(&a);
                     let r = or_die(d.call(
                         "POST",
                         &format!("/tasks/{task}/owner-session"),
-                        Some(&json!({"confirm": confirm})),
+                        Some(&Value::Object(b)),
                     ));
                     if json_out {
                         return println!("{r:#}");
@@ -2110,7 +2187,7 @@ fn main() {
                     }
                 }
                 other => die(&format!(
-                    "mason session {other:?}: list, open, show, send, stop or end"
+                    "mason session {other:?}: list, open, show, send, stop, end, reopen, set or choices"
                 )),
             }
         }

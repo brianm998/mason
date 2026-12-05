@@ -21,7 +21,7 @@
 //! Opening while the task's step is running asks first (`step_running`, then `confirm`).
 
 use crate::daemon::{now_ms, Daemon};
-use mason_adapter_api::{AgentCaps, AgentEvent, Outcome, PlanItem, SessionSpec, StepKind};
+use mason_adapter_api::{Access, AgentCaps, AgentEvent, Outcome, PlanItem, SessionSpec, StepKind};
 use mason_core::*;
 use mason_store::owner_sessions::{OwnerMessageRow, OwnerSessionRow};
 use serde_json::{json, Value};
@@ -177,6 +177,18 @@ pub fn open_for_task(
     who: &str,
     confirm: bool,
 ) -> Result<Opened, OpenError> {
+    open_for_task_with(d, task, who, confirm, &Settings::default())
+}
+
+/// [`open_for_task`] with the account, model, effort and access the owner chose for it (task
+/// 1621). On an open session they change it, as `settings` does.
+pub fn open_for_task_with(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    who: &str,
+    confirm: bool,
+    chosen: &Settings,
+) -> Result<Opened, OpenError> {
     let w = d.world().map_err(|e| OpenError::Other(e.to_string()))?;
     let t = w
         .tasks
@@ -204,6 +216,22 @@ pub fn open_for_task(
             (s, true)
         }
     };
+    let session = if chosen.is_empty() {
+        session
+    } else {
+        match settings(d, session.id, chosen, who) {
+            Ok(s) => s,
+            Err(e) => {
+                if created {
+                    let _ = d
+                        .store
+                        .set_owner_session_state(session.id, "ended", now_ms());
+                    d.poke();
+                }
+                return Err(OpenError::Other(e));
+            }
+        }
+    };
     let owner_spoke = d
         .store
         .owner_messages(session.id, 0)
@@ -228,6 +256,425 @@ pub enum OpenError {
     Other(String),
 }
 
+/// What the owner chose for a session: any of these may be left out. A model or effort of ""
+/// goes back to the account's own default.
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// `read_only` or `write`.
+    pub access: Option<String>,
+}
+
+impl Settings {
+    /// From a request body: `account`, `model`, `effort`, `access`.
+    pub fn from_json(v: &Value) -> Settings {
+        let get = |k: &str| v[k].as_str().map(|s| s.trim().to_string());
+        Settings {
+            account: get("account").filter(|s| !s.is_empty()),
+            model: get("model"),
+            effort: get("effort"),
+            access: get("access").filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.account.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.access.is_none()
+    }
+}
+
+/// The most characters of the stored transcript a replay (or a catch-up) carries. Over it, the
+/// oldest messages are left out and the text says so.
+pub const REPLAY_MAX_CHARS: usize = 60_000;
+
+/// The project a session works in (`None` when its task or the health project is gone).
+fn project_of(d: &Daemon, s: &OwnerSessionRow) -> Option<crate::config::ProjectCfg> {
+    match s.task {
+        Some(task) => {
+            let w = d.world().ok()?;
+            let t = w.tasks.get(&TaskId(task))?;
+            d.project(t.project).cloned()
+        }
+        None => crate::proposals::self_project(d).map(|(_, p)| p.clone()),
+    }
+}
+
+/// The provider of a session's account; the project's own when the account is not registered.
+fn provider_of(
+    d: &Daemon,
+    account: &str,
+    project: &crate::config::ProjectCfg,
+) -> crate::config::Provider {
+    d.accounts
+        .iter()
+        .find(|a| a.name == account)
+        .map_or(project.agent().provider, |a| a.adapter)
+}
+
+/// Why a read-only chat cannot be made on this adapter, or `None` when it can.
+fn no_read_only(provider: crate::config::Provider, account: &str) -> Option<String> {
+    let (name, caps) = crate::jobs::provider_caps_of(provider);
+    (!caps.read_only_mode).then(|| {
+        format!(
+            "the {name} adapter (account {account}) has no read-only mode, so a read-only chat \
+             cannot be made on it; set the access to write, or use another account"
+        )
+    })
+}
+
+/// The accounts a chat can use, with what each adapter says it can do: the clients build their
+/// picker from this and never from a list of their own.
+pub fn choices(d: &Daemon) -> Value {
+    let accounts: Vec<Value> = d
+        .accounts
+        .iter()
+        .map(|a| {
+            let desc = crate::adapter_registry::desc(a.adapter);
+            let (adapter, caps) = crate::jobs::provider_caps_of(a.adapter);
+            let mut models = caps.models.clone();
+            // The account's own default model leads.
+            if let Some(m) = &a.model {
+                models.retain(|x| x != m);
+                models.insert(0, m.clone());
+            }
+            json!({
+                "account": a.name,
+                "provider": desc.name,
+                "adapter": adapter,
+                "billing": a.billing.name(),
+                "default_model": a.model,
+                "models": models,
+                "effort_levels": caps.effort_levels,
+                "read_only": caps.read_only_mode,
+                "model_on_resume": caps.model_on_resume,
+                "resume": caps.resume,
+            })
+        })
+        .collect();
+    json!({"accounts": accounts, "access": ["read_only", "write"], "default_access": "read_only"})
+}
+
+/// Change a session's account, model, effort or access between turns. Refused while it is
+/// `working` or after it ended. Changing the account keeps the old account's adapter session, so
+/// switching back resumes it; an account with none starts one on the next turn, which is given
+/// the stored transcript. Changing the model on an adapter that cannot resume with another model
+/// does the same. Changing to `write` is recorded as an intervention.
+pub fn settings(
+    d: &Arc<Daemon>,
+    id: u64,
+    chosen: &Settings,
+    who: &str,
+) -> Result<OwnerSessionRow, String> {
+    let s = d
+        .store
+        .owner_session(id)
+        .map_err(|e| e.to_string())?
+        .ok_or("no such session")?;
+    match s.state.as_str() {
+        "ended" => return Err("the session has ended; reopen it first".into()),
+        "working" => return Err("the agent is still replying".into()),
+        _ => {}
+    }
+    let project = project_of(d, &s).ok_or("the task or its project is gone")?;
+    let account = chosen.account.clone().unwrap_or_else(|| s.account.clone());
+    let acct = d.accounts.iter().find(|a| a.name == account);
+    if chosen.account.is_some() && acct.is_none() {
+        let known: Vec<&str> = d.accounts.iter().map(|a| a.name.as_str()).collect();
+        return Err(format!(
+            "no account {account}; the accounts are: {}",
+            known.join(", ")
+        ));
+    }
+    let provider = acct.map_or(project.agent().provider, |a| a.adapter);
+    let (adapter, caps) = crate::jobs::provider_caps_of(provider);
+    let switched = account != s.account;
+    let model = match &chosen.model {
+        Some(m) => m.clone(),
+        None if switched => String::new(),
+        None => s.model.clone(),
+    };
+    let effort = match &chosen.effort {
+        Some(e) => e.clone(),
+        None if switched => String::new(),
+        None => s.effort.clone(),
+    };
+    if !effort.is_empty() && !caps.effort_levels.contains(&effort) {
+        return Err(if caps.effort_levels.is_empty() {
+            format!("the {adapter} adapter takes no effort level")
+        } else {
+            format!(
+                "the {adapter} adapter's effort levels are: {}",
+                caps.effort_levels.join(", ")
+            )
+        });
+    }
+    let access = match &chosen.access {
+        Some(a) => Access::parse(a)
+            .ok_or_else(|| format!("access is read_only or write, not {a:?}"))?
+            .name()
+            .to_string(),
+        None => s.access.clone(),
+    };
+    if access == "write" && s.kind == crate::health::KIND {
+        return Err("a health session is read-only".into());
+    }
+    // A steps chat advises only, by its own kind: access does not apply to it.
+    if access == "read_only" && s.kind != crate::ownersteps::KIND {
+        if let Some(why) = no_read_only(provider, &account) {
+            return Err(why);
+        }
+    }
+    let (mut sess, mut seen) = (s.adapter_session.clone(), s.seen);
+    if switched {
+        if !sess.is_empty() {
+            d.store
+                .stash_account_session(id, &s.account, &sess, seen)
+                .map_err(|e| e.to_string())?;
+        }
+        let back = d
+            .store
+            .stashed_account_session(id, &account)
+            .map_err(|e| e.to_string())?;
+        (sess, seen) = back.map_or((String::new(), 0), |b| (b.adapter_session, b.seen));
+    } else if model != s.model && !caps.model_on_resume {
+        (sess, seen) = (String::new(), 0);
+    }
+    if (account.as_str(), &model, &effort, &access, &sess)
+        == (
+            s.account.as_str(),
+            &s.model,
+            &s.effort,
+            &s.access,
+            &s.adapter_session,
+        )
+    {
+        return Ok(s);
+    }
+    d.store
+        .set_owner_session_settings(id, &account, &model, &effort, &access, &sess, seen)
+        .map_err(|e| e.to_string())?;
+    if access == "write" && s.access != "write" {
+        crate::attention::intervene(
+            d,
+            "session_write",
+            s.task.map(TaskId),
+            who,
+            &format!("session #{id}"),
+            "",
+        );
+    }
+    let text = format!(
+        "settings: {account} ({}), model {}, effort {}, access {access}",
+        crate::adapter_registry::desc(provider).name,
+        if model.is_empty() { "default" } else { &model },
+        if effort.is_empty() {
+            "default"
+        } else {
+            &effort
+        },
+    );
+    let meta = json!({"what": "settings", "account": account, "provider":
+        crate::adapter_registry::desc(provider).name, "model": model, "effort": effort,
+        "access": access, "by": who});
+    let at = now_ms();
+    if let Ok(mid) =
+        d.store
+            .add_owner_message_kind(id, "tool", "notice", &text, &meta.to_string(), at)
+    {
+        push(
+            d,
+            id,
+            mid.saturating_sub(1),
+            vec![row(mid, "tool", "notice", &text, &meta, at)],
+            false,
+        );
+    }
+    d.poke();
+    d.store
+        .owner_session(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no such session".into())
+}
+
+/// Open an ended session again: its adapter session is resumed by the next message. The health
+/// checkout of an ended health session is gone for good; it reopens read-only in the project's
+/// own directory.
+pub fn reopen(d: &Arc<Daemon>, id: u64, who: &str) -> Result<OwnerSessionRow, String> {
+    let s = d
+        .store
+        .owner_session(id)
+        .map_err(|e| e.to_string())?
+        .ok_or("no such session")?;
+    if s.state != "ended" {
+        return Err(format!("session #{id} is not ended ({})", s.state));
+    }
+    if s.kind == crate::health::KIND {
+        if let Some(o) = crate::health::open_session(d) {
+            return Err(format!("health session #{} is already open", o.id));
+        }
+        // Never the writable kind: the checkout it had is gone.
+        d.store
+            .set_owner_session_settings(
+                id,
+                &s.account,
+                &s.model,
+                &s.effort,
+                "read_only",
+                &s.adapter_session,
+                s.seen,
+            )
+            .map_err(|e| e.to_string())?;
+    } else if let Some(task) = s.task {
+        if let Some(o) = open_of(d, TaskId(task)) {
+            return Err(format!("task #{task} already has session #{} open", o.id));
+        }
+    }
+    d.store
+        .reopen_owner_session(id, now_ms())
+        .map_err(|e| e.to_string())?;
+    let at = now_ms();
+    let text = format!(
+        "the session was reopened{}",
+        if s.kind == crate::health::KIND {
+            " (read-only, in the project's directory)"
+        } else {
+            ""
+        }
+    );
+    let meta = json!({"what": "reopened", "by": who});
+    if let Ok(mid) =
+        d.store
+            .add_owner_message_kind(id, "tool", "notice", &text, &meta.to_string(), at)
+    {
+        push(
+            d,
+            id,
+            mid.saturating_sub(1),
+            vec![row(mid, "tool", "notice", &text, &meta, at)],
+            false,
+        );
+    }
+    crate::attention::intervene(
+        d,
+        "reopen_session",
+        s.task.map(TaskId),
+        who,
+        &format!("session #{id}"),
+        "",
+    );
+    d.poke();
+    d.store
+        .owner_session(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no such session".into())
+}
+
+/// The sessions to list: the open ones, or every one with `all`; only a task's with `task`.
+pub fn list(d: &Daemon, all: bool, task: Option<u64>) -> Result<Vec<OwnerSessionRow>, String> {
+    let rows = if all {
+        d.store.all_owner_sessions(task)
+    } else {
+        d.store.open_owner_sessions()
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter(|s| task.is_none_or(|t| s.task == Some(t)))
+        .collect())
+}
+
+/// One message as a line (or a few) of a transcript for an agent that was not there. Status rows
+/// are left out: they are figures, not conversation.
+fn transcript_line(m: &OwnerMessageRow) -> Option<String> {
+    let one = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    match m.kind.as_str() {
+        "owner" => Some(format!("Owner: {}", m.text.trim())),
+        "agent" => Some(format!("Agent: {}", m.text.trim())),
+        "status" | "plan" => None,
+        "notice" => Some(format!("(notice) {}", one(&m.text))),
+        // A tool call or edit, one line.
+        _ => Some(format!(
+            "(tool) {}",
+            one(&m.text).chars().take(200).collect::<String>()
+        )),
+    }
+}
+
+/// The stored transcript for an agent taking over: owner and agent messages in full, tool rows as
+/// one line each, at most `max` characters. When it is longer, the oldest messages are left out
+/// and the first line says how many. "" when no owner or agent message is in it.
+pub fn render_transcript(rows: &[OwnerMessageRow], max: usize) -> String {
+    if !rows.iter().any(|m| m.kind == "owner" || m.kind == "agent") {
+        return String::new();
+    }
+    let lines: Vec<String> = rows.iter().filter_map(transcript_line).collect();
+    let mut kept: Vec<&String> = vec![];
+    let mut used = 0usize;
+    for l in lines.iter().rev() {
+        let n = l.chars().count() + 1;
+        if used + n > max && !kept.is_empty() {
+            break;
+        }
+        used += n;
+        kept.push(l);
+    }
+    kept.reverse();
+    let mut out = String::new();
+    let cut = lines.len() - kept.len();
+    if cut > 0 {
+        out.push_str(&format!(
+            "[The {cut} oldest of {} lines were cut: this transcript is bounded to {max} \
+             characters, newest kept.]\n",
+            lines.len()
+        ));
+    }
+    for (i, l) in kept.iter().enumerate() {
+        let l: String = if i == 0 && l.chars().count() + 1 > max {
+            // A single line longer than the bound: its end is what is kept.
+            let skip = l.chars().count().saturating_sub(max);
+            format!("[cut] {}", l.chars().skip(skip).collect::<String>())
+        } else {
+            (*l).clone()
+        };
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
+}
+
+/// The first prompt of an adapter session that takes over a conversation another one had: the
+/// task's draft (when there is one), the transcript, then the owner's new message.
+pub fn replay_prompt(draft: Option<&str>, transcript: &str, text: &str) -> String {
+    let mut p = String::from(
+        "You are taking over a conversation between the owner and another agent, possibly on \
+         another provider. Everything it said and did is below; you have none of its memory.\n\n",
+    );
+    if let Some(dr) = draft {
+        p.push_str(&format!(
+            "# How the conversation began\n{}\n\n",
+            dr.trim_end()
+        ));
+    }
+    p.push_str(&format!(
+        "# The conversation so far\n{}\n# The owner writes\n{text}",
+        transcript
+    ));
+    p
+}
+
+/// The prompt of a resumed session that was away while another account answered: what it missed,
+/// then the owner's new message.
+pub fn catch_up_prompt(transcript: &str, text: &str) -> String {
+    format!(
+        "# What was said while you were away (another agent answered)\n{transcript}\n\
+         # The owner writes\n{text}"
+    )
+}
+
 /// The owner's message: stored at once, answered by a turn on its own thread. `Err` if the
 /// session is gone, ended or already replying.
 pub fn post(d: &Arc<Daemon>, id: u64, text: &str, who: &str) -> Result<(), String> {
@@ -243,6 +690,13 @@ pub fn post(d: &Arc<Daemon>, id: u64, text: &str, who: &str) -> Result<(), Strin
         "ended" => return Err("the session has ended".into()),
         "working" => return Err("the agent is still replying".into()),
         _ => {}
+    }
+    if s.access != "write" && s.kind != crate::ownersteps::KIND {
+        if let Some(project) = project_of(d, &s) {
+            if let Some(why) = no_read_only(provider_of(d, &s.account, &project), &s.account) {
+                return Err(why);
+            }
+        }
     }
     let now = now_ms();
     let mid = d
@@ -412,6 +866,8 @@ pub struct Rec {
     status: Option<(u64, serde_json::Map<String, Value>)>,
     /// The newest message id the recorder knows.
     pub newest: u64,
+    /// What names the turn (account, provider, requested model): the status row starts with it.
+    info: serde_json::Map<String, Value>,
 }
 
 impl Rec {
@@ -422,7 +878,30 @@ impl Rec {
             plan: None,
             status: None,
             newest,
+            info: Default::default(),
         }
+    }
+
+    /// The turn's account, provider and requested model, for its status row.
+    pub fn with_turn(mut self, info: Value) -> Rec {
+        if let Value::Object(m) = info {
+            self.info = m;
+        }
+        self
+    }
+
+    /// A status row for a turn whose adapter reported nothing, so the transcript still names the
+    /// account that answered.
+    pub fn ensure_status(
+        &mut self,
+        store: &mason_store::Store,
+        now: u64,
+    ) -> Option<OwnerMessageRow> {
+        if self.status.is_some() || self.info.is_empty() {
+            return None;
+        }
+        let account = self.info.get("account").cloned().unwrap_or(Value::Null);
+        self.status(store, "account", account, now)
     }
 
     fn add(
@@ -462,7 +941,7 @@ impl Rec {
     ) -> Option<OwnerMessageRow> {
         let (mut mid, mut meta) = match self.status.take() {
             Some(s) => (Some(s.0), s.1),
-            None => (None, Default::default()),
+            None => (None, self.info.clone()),
         };
         meta.insert(key.into(), v);
         let meta_v = Value::Object(meta.clone());
@@ -611,6 +1090,12 @@ fn plan_meta(items: &[PlanItem]) -> Value {
 /// The status row's one line, for clients that draw only the text.
 fn status_line(meta: &Value) -> String {
     let mut parts = vec![];
+    if let Some(a) = meta["account"].as_str() {
+        parts.push(match meta["provider"].as_str() {
+            Some(p) => format!("{a} ({p})"),
+            None => a.to_string(),
+        });
+    }
     if let Some(m) = meta["model"].as_str() {
         parts.push(m.to_string());
     }
@@ -650,9 +1135,22 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 // A steps chat has its own agent session, never the task agent's.
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty())
             } else if s.adapter_session.is_empty() {
-                crate::attention::session_for(d, task)
-                    .ok()
-                    .and_then(|v| v["session"].as_str().map(String::from))
+                // The task agent's latest session is the chat's start only on the project's own
+                // account and only before the conversation has begun: another account cannot
+                // resume it, and a later fresh start is given the transcript instead.
+                let begun = d
+                    .store
+                    .owner_messages(id, 0)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|m| m.id < newest && (m.kind == "owner" || m.kind == "agent"));
+                if begun || s.account != d.account_of(t.project) {
+                    None
+                } else {
+                    crate::attention::session_for(d, task)
+                        .ok()
+                        .and_then(|v| v["session"].as_str().map(String::from))
+                }
             } else {
                 Some(s.adapter_session.clone())
             };
@@ -674,7 +1172,14 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         say("the task or its project is gone");
         return None;
     };
-    let adapter = crate::jobs::adapter_for(d, &project, &wt);
+    let provider = provider_of(d, &s.account, &project);
+    let acct = d.accounts.iter().find(|a| a.name == s.account);
+    let adapter = if acct.is_some() {
+        crate::jobs::adapter_for_account(d, &project, &wt, &s.account, provider)
+    } else {
+        crate::jobs::adapter_for(d, &project, &wt)
+    };
+    let provider_name = crate::adapter_registry::desc(provider).name;
     // A steps chat: the agent advises, and its one tool stores revised steps.
     let steps_chat = s.kind == crate::ownersteps::KIND;
     let mut owned_text = text.to_string();
@@ -688,6 +1193,29 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     } else {
         None
     };
+    // An adapter session that has not heard the conversation is given it: a fresh one after a
+    // switch of account (or of model, where the adapter cannot resume with another), or one
+    // that was away while another account answered.
+    let earlier: Vec<OwnerMessageRow> = d
+        .store
+        .owner_messages(id, 0)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.id < newest)
+        .collect();
+    if before.is_none() {
+        let transcript = render_transcript(&earlier, REPLAY_MAX_CHARS);
+        if !transcript.is_empty() {
+            let draft_text = task.filter(|_| !steps_chat).and_then(|t| draft(d, t).ok());
+            owned_text = replay_prompt(draft_text.as_deref(), &transcript, &owned_text);
+        }
+    } else if !s.adapter_session.is_empty() {
+        let missed: Vec<OwnerMessageRow> = earlier.into_iter().filter(|m| m.id > s.seen).collect();
+        let transcript = render_transcript(&missed, REPLAY_MAX_CHARS);
+        if !transcript.is_empty() {
+            owned_text = catch_up_prompt(&transcript, &owned_text);
+        }
+    }
     let text = owned_text.as_str();
     let mut spec = SessionSpec::new(
         if steps_chat {
@@ -698,6 +1226,18 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         text,
         &wt,
     );
+    spec.model = Some(s.model.clone())
+        .filter(|m| !m.is_empty())
+        .or_else(|| acct.and_then(|a| a.model.clone()));
+    spec.effort = Some(s.effort.clone()).filter(|e| !e.is_empty());
+    if !steps_chat {
+        spec.access = Some(Access::parse(&s.access).unwrap_or(Access::ReadOnly));
+    }
+    rec = rec.with_turn(json!({
+        "account": s.account,
+        "provider": provider_name,
+        "model": spec.model,
+    }));
     spec.contract = contract.clone();
     spec.env = project.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
@@ -791,6 +1331,11 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         if let Some(r) = rec.notice(&d.store, "stopped by the owner", "stopped", now_ms()) {
             push(d, id, at, vec![r], true);
         }
+    }
+    // The transcript names the account that answered even when its adapter reported no figures.
+    let at = rec.newest;
+    if let Some(r) = rec.ensure_status(&d.store, now_ms()) {
+        push(d, id, at, vec![r], true);
     }
     if let Some(c) = &contract {
         c.shutdown();
@@ -895,20 +1440,19 @@ pub fn stop(d: &Arc<Daemon>, id: u64) -> Result<bool, String> {
 /// What the adapter of a session can do, and its name, for the clients (`None` when the session's
 /// project is gone).
 pub fn provider_json(d: &Arc<Daemon>, s: &OwnerSessionRow) -> Option<Value> {
-    let project = match s.task {
-        Some(task) => {
-            let w = d.world().ok()?;
-            let t = w.tasks.get(&TaskId(task))?;
-            d.project(t.project)?.clone()
-        }
-        None => crate::proposals::self_project(d)?.1.clone(),
-    };
-    let (name, caps) = crate::jobs::provider_caps(&project);
-    Some(json!({"provider": name, "caps": caps_json(&caps)}))
+    let project = project_of(d, s)?;
+    let provider = provider_of(d, &s.account, &project);
+    let (_, caps) = crate::jobs::provider_caps_of(provider);
+    Some(json!({
+        "provider": crate::adapter_registry::desc(provider).name,
+        "caps": caps_json(&caps),
+    }))
 }
 
 pub fn caps_json(c: &AgentCaps) -> Value {
-    json!({"text_deltas": c.text_deltas, "resume": c.resume, "plan_reports": c.plan_reports})
+    json!({"text_deltas": c.text_deltas, "resume": c.resume, "plan_reports": c.plan_reports,
+           "read_only": c.read_only_mode, "model_on_resume": c.model_on_resume,
+           "effort_levels": c.effort_levels, "models": c.models})
 }
 
 pub fn session_json(s: &OwnerSessionRow) -> Value {
@@ -917,13 +1461,30 @@ pub fn session_json(s: &OwnerSessionRow) -> Value {
         "task": s.task,
         "kind": s.kind,
         "account": s.account,
+        "model": s.model,
+        "effort": s.effort,
+        "access": s.access,
         "opened_by": s.opened_by,
         "opened_ms": s.opened_ms,
         "last_activity_ms": s.last_ms,
+        "ended_ms": s.ended_ms,
         "turns": s.turns,
         "state": s.state,
         "working": s.state == "working",
     })
+}
+
+/// [`session_json`] with the account's provider.
+pub fn session_json_in(d: &Daemon, s: &OwnerSessionRow) -> Value {
+    let mut v = session_json(s);
+    v["provider"] = d
+        .accounts
+        .iter()
+        .find(|a| a.name == s.account)
+        .map_or(Value::Null, |a| {
+            json!(crate::adapter_registry::desc(a.adapter).name)
+        });
+    v
 }
 
 /// A message as the clients get it: `role` for older clients, `kind` and `meta` for the one model.
@@ -1109,5 +1670,70 @@ mod tests {
         assert_eq!(tool_line("Read", ""), "Read");
         assert_eq!(tool_line("Bash", "ls\n  -la"), "Bash: ls -la");
         assert!(tool_line("Bash", &"x".repeat(900)).len() < 220);
+    }
+
+    fn msg(id: u64, kind: &str, text: &str) -> OwnerMessageRow {
+        row(
+            id,
+            if kind == "owner" { "owner" } else { "agent" },
+            kind,
+            text,
+            &json!({}),
+            id,
+        )
+    }
+
+    #[test]
+    fn the_transcript_keeps_messages_whole_tools_to_a_line_and_leaves_out_figures() {
+        let rows = vec![
+            msg(1, "owner", "Why is\nit red?"),
+            msg(2, "status", "claude-x · 5 tokens"),
+            msg(3, "tool", "Read:   src/a.rs\n  lines 1-9"),
+            msg(4, "agent", "Because of line 4.\nSee the diff."),
+        ];
+        let t = render_transcript(&rows, REPLAY_MAX_CHARS);
+        assert_eq!(
+            t,
+            "Owner: Why is\nit red?\n(tool) Read: src/a.rs lines 1-9\n\
+             Agent: Because of line 4.\nSee the diff.\n"
+        );
+        // Nothing the owner or the agent said: nothing to replay.
+        assert_eq!(render_transcript(&rows[1..3], REPLAY_MAX_CHARS), "");
+    }
+
+    #[test]
+    fn the_replay_bound_cuts_from_the_oldest_end_and_says_so() {
+        let rows: Vec<OwnerMessageRow> = (1..=10)
+            .map(|i| msg(i, "owner", &format!("message {i:02} {}", "x".repeat(80))))
+            .collect();
+        // Each line is "Owner: message NN " + 80 x + newline = 99 characters.
+        let t = render_transcript(&rows, 300);
+        assert!(t.starts_with("[The 7 oldest of 10 lines were cut"), "{t}");
+        assert!(t.contains("bounded to 300 characters"), "{t}");
+        assert!(
+            !t.contains("message 01") && !t.contains("message 07"),
+            "{t}"
+        );
+        assert!(t.contains("message 08") && t.contains("message 10"), "{t}");
+        // Within the bound nothing is cut and nothing is said.
+        let t = render_transcript(&rows, REPLAY_MAX_CHARS);
+        assert!(!t.contains("were cut") && t.contains("message 01"), "{t}");
+        // One message over the bound alone keeps its end.
+        let big = vec![msg(1, "owner", &"y".repeat(500))];
+        let t = render_transcript(&big, 100);
+        assert!(t.starts_with("[cut] ") && t.chars().count() < 120, "{t}");
+    }
+
+    #[test]
+    fn a_replay_prompt_leads_with_the_draft_and_ends_with_the_new_message() {
+        let p = replay_prompt(
+            Some("I want to talk about task #7."),
+            "Owner: hi\n",
+            "and now?",
+        );
+        assert!(p.contains("# How the conversation began\nI want to talk about task #7."));
+        assert!(p.contains("# The conversation so far\nOwner: hi\n"));
+        assert!(p.ends_with("# The owner writes\nand now?"));
+        assert!(!replay_prompt(None, "Owner: hi\n", "x").contains("How the conversation began"));
     }
 }
