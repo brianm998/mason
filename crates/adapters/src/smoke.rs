@@ -107,6 +107,7 @@ pub fn dialect_name(d: Dialect) -> &'static str {
         Dialect::Claude => "claude",
         Dialect::Codex => "codex",
         Dialect::Antigravity => "agy",
+        Dialect::Opencode => "opencode",
     }
 }
 

@@ -83,6 +83,7 @@ mod log_plain;
 mod net_outage;
 mod notify;
 mod onboarding;
+mod opencode_hold;
 mod orphans;
 mod outside;
 mod own_wait;

@@ -121,6 +121,7 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
     let dialect = match desc.name {
         "codex" => Dialect::Codex,
         "agy" => Dialect::Antigravity,
+        "opencode" => Dialect::Opencode,
         _ => Dialect::Claude,
     };
     let mut opts = smoke::Options::new(dialect);

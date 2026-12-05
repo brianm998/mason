@@ -14,6 +14,7 @@ pub mod generic;
 pub mod github;
 pub mod hosted;
 pub mod jenkins;
+pub mod opencode;
 pub mod plain;
 pub mod runner;
 pub mod runref;

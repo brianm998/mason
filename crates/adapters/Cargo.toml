@@ -49,6 +49,11 @@ path = "src/bin/fake-codex.rs"
 [[bin]]
 name = "fake-agy"
 path = "src/bin/fake-agy.rs"
+# A scripted stand-in for the `opencode` CLI: prints `opencode run --format json`
+# events and calls the contract socket.
+[[bin]]
+name = "fake-opencode"
+path = "src/bin/fake-opencode.rs"
 
 # A stand-in for GitHub's REST API over a directory of JSON files, for exit
 # tests: the issue listing (with an ETag of its content), each issue's

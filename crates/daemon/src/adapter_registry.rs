@@ -94,6 +94,10 @@ fn build_agy(b: &Build) -> Box<dyn AgentAdapter> {
     Box::new(a)
 }
 
+fn opencode_bin(p: &ProjectCfg) -> Option<PathBuf> {
+    p.agent().opencode_bin
+}
+
 fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::claude::ClaudeAdapter;
     let bin = claude_bin(b.project).unwrap_or_else(|| PathBuf::from("claude"));
@@ -121,6 +125,18 @@ fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::codex::CodexAdapter;
     let bin = codex_bin(b.project).unwrap_or_else(|| PathBuf::from("codex"));
     let mut a = CodexAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
+    if let Some(h) = b.host.clone() {
+        a = a.with_host(h);
+    }
+    a.sandbox = b.sandbox.clone();
+    a.egress = b.egress.clone();
+    Box::new(a)
+}
+
+fn build_opencode(b: &Build) -> Box<dyn AgentAdapter> {
+    use mason_adapters::opencode::OpencodeAdapter;
+    let bin = opencode_bin(b.project).unwrap_or_else(|| PathBuf::from("opencode"));
+    let mut a = OpencodeAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
     }
@@ -210,6 +226,32 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: false,
         endpoint_env: "GOOGLE_GEMINI_BASE_URL",
+    },
+    AdapterDesc {
+        name: "opencode",
+        bin_key: "opencode_bin",
+        // The Zen host; an account on another backend (OpenRouter, Groq) lists its own host.
+        default_host: "opencode.ai",
+        billing: &[Billing::Free, Billing::Credits, Billing::Api],
+        skills: false,
+        bin: opencode_bin,
+        effort_levels: || {
+            mason_adapters::opencode::EFFORT_LEVELS
+                .map(String::from)
+                .to_vec()
+        },
+        bare: || {
+            Box::new(mason_adapters::opencode::OpencodeAdapter::new(
+                "opencode", "", "",
+            ))
+        },
+        build: build_opencode,
+        login_note: "a step that finds opencode logged out (`opencode auth login`) stops with \"Not logged in\"",
+        default_tier: Tier::Basic,
+        default_context: 128_000,
+        default_where: Where::Remote,
+        env_file: false,
+        endpoint_env: "OPENCODE_BASE_URL",
     },
 ];
 

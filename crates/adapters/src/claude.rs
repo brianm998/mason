@@ -792,6 +792,7 @@ pub enum Dialect {
     Claude,
     Codex,
     Antigravity,
+    Opencode,
 }
 
 /// What the parser has learned so far from one invocation's stream.
@@ -814,7 +815,7 @@ pub struct ParseState {
     last_live: Option<TokenReport>,
     context: ContextTrack,
     /// Assistant messages seen so far, for the turn of a file edit.
-    turns: u32,
+    pub(crate) turns: u32,
     /// The id of the message whose cache figures were last sent: one message is streamed as
     /// several lines that repeat its usage.
     last_cache_msg: Option<String>,
@@ -1264,6 +1265,7 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
     match st.dialect {
         Dialect::Codex => return crate::codex::parse_line(line, st),
         Dialect::Antigravity => return crate::antigravity::parse_line(line, st),
+        Dialect::Opencode => return crate::opencode::parse_line(line, st),
         Dialect::Claude => {}
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
