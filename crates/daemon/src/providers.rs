@@ -34,6 +34,8 @@
 //! priority = 5                # optional; lower first (the proxy)
 //! server = "ollama"           # ollama | llamacpp | openai; makes it a local model account
 //!                             # (needs endpoint, model, billing = "free"; docs/local-models.md)
+//! node = "marmot"             # instead of endpoint: the model server runs on that MASON node
+//!                             # ([nodes.marmot.llm] in daemon.toml; docs/local-models.md)
 //! tier = "local"              # frontier | strong | basic | local
 //! speed_tps = 40              # optional, decode tokens per second
 //! context = 128000            # optional, tokens
@@ -144,6 +146,8 @@ pub enum ServerKind {
     Ollama,
     LlamaCpp,
     OpenAi,
+    /// `mlx_lm.server`: OpenAI-compatible, asked like `openai`.
+    Mlx,
 }
 
 impl ServerKind {
@@ -152,12 +156,18 @@ impl ServerKind {
             ServerKind::Ollama => "ollama",
             ServerKind::LlamaCpp => "llamacpp",
             ServerKind::OpenAi => "openai",
+            ServerKind::Mlx => "mlx",
         }
     }
-    fn parse(s: &str) -> Option<ServerKind> {
-        [ServerKind::Ollama, ServerKind::LlamaCpp, ServerKind::OpenAi]
-            .into_iter()
-            .find(|k| k.name() == s)
+    pub fn parse(s: &str) -> Option<ServerKind> {
+        [
+            ServerKind::Ollama,
+            ServerKind::LlamaCpp,
+            ServerKind::OpenAi,
+            ServerKind::Mlx,
+        ]
+        .into_iter()
+        .find(|k| k.name() == s)
     }
 }
 
@@ -205,6 +215,9 @@ pub struct Account {
     pub endpoint: Option<String>,
     /// `server`: the account is a local model behind `endpoint` (task 1635).
     pub server: Option<ServerKind>,
+    /// `node`: the model server runs on this MASON node (`[nodes.<name>.llm]`, task 1636); the
+    /// endpoint, server kind and default model come from there.
+    pub node: Option<String>,
     /// A file of environment lines the adapter reads; as written in the file (`load`
     /// makes a relative path absolute against the config directory).
     pub env_file: Option<PathBuf>,
@@ -236,6 +249,7 @@ impl Account {
             model: None,
             endpoint: None,
             server: None,
+            node: None,
             env_file: None,
             priority: None,
             tier: d.default_tier,
@@ -253,6 +267,11 @@ impl Account {
             self.model.as_deref()?,
             self.server?,
         ))
+    }
+
+    /// The account runs on a model server hosted on a MASON node.
+    pub fn is_node_model(&self) -> bool {
+        self.node.is_some()
     }
 
     pub fn is_default(&self, key: &str) -> bool {
@@ -323,6 +342,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         | "model"
                         | "endpoint"
                         | "server"
+                        | "node"
                         | "env_file"
                         | "priority"
                         | "tier"
@@ -333,7 +353,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     return Err(err(
                         name,
                         format!(
-                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, model, endpoint, server, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
+                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, model, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
                     ),
                     ));
                 }
@@ -481,6 +501,30 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     )
                 })?),
             };
+            let node = text_of("node")?;
+            if let Some(n) = &node {
+                if n.trim().is_empty() {
+                    return Err(err(name, "`node` must not be empty"));
+                }
+                if adapter != Provider::Claude {
+                    return Err(err(
+                        name,
+                        "`node` is for `claude` accounts (a local model behind the Claude adapter)",
+                    ));
+                }
+                if billing != Billing::Free {
+                    return Err(err(
+                        name,
+                        "a node-hosted model account (`node`) must be `billing = \"free\"`",
+                    ));
+                }
+                if endpoint.is_some() {
+                    return Err(err(
+                        name,
+                        "`node` and `endpoint` are two ways to say where the model is; use one",
+                    ));
+                }
+            }
             if server.is_some() {
                 if adapter != Provider::Claude {
                     return Err(err(name, "`server` is for `claude` accounts (a local model behind the Claude adapter)"));
@@ -492,6 +536,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     ));
                 }
                 match endpoint.as_deref() {
+                    None if node.is_some() => {}
                     None => {
                         return Err(err(
                             name,
@@ -506,7 +551,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     }
                     Some(_) => {}
                 }
-                if model.is_none() {
+                if model.is_none() && node.is_none() {
                     return Err(err(
                         name,
                         "`server` needs `model`, the model name the server knows",
@@ -540,7 +585,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
             let tier = match text_of("tier")?.as_deref() {
                 None => {
                     defaulted.push("tier");
-                    if server.is_some() {
+                    if server.is_some() || node.is_some() {
                         Tier::Local
                     } else {
                         desc.default_tier
@@ -588,7 +633,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 }
             };
             // One session at a time on a local model, unless the owner says more.
-            let sessions = sessions.or(server.map(|_| 1));
+            let sessions = sessions.or((server.is_some() || node.is_some()).then_some(1));
             out.push(Account {
                 name: name.to_string(),
                 adapter,
@@ -602,6 +647,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 model,
                 endpoint,
                 server,
+                node,
                 env_file: env_file.map(PathBuf::from),
                 priority,
                 tier,
@@ -1010,5 +1056,33 @@ mod tests {
             "adapter=\"codex\"\nbilling=\"free\"\nserver=\"ollama\"\nendpoint=\"http://h:1\"\nmodel=\"m\"\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn an_account_may_name_a_node_instead_of_an_endpoint() {
+        let a = one("adapter=\"claude\"\nbilling=\"free\"\nnode=\"marmot\"\n").unwrap();
+        assert_eq!(a.node.as_deref(), Some("marmot"));
+        assert!(a.is_node_model() && a.local_model().is_none());
+        assert_eq!(
+            (a.sessions, a.tier, a.location),
+            (Some(1), Tier::Local, Where::Local)
+        );
+        // It may still say which server and model on the node.
+        let b =
+            one("adapter=\"claude\"\nbilling=\"free\"\nnode=\"m\"\nserver=\"mlx\"\nmodel=\"x\"\n")
+                .unwrap();
+        assert_eq!(
+            (b.server, b.model.as_deref()),
+            (Some(ServerKind::Mlx), Some("x"))
+        );
+        for bad in [
+            "adapter=\"claude\"\nbilling=\"free\"\nnode=\"m\"\nendpoint=\"http://h:1\"",
+            "adapter=\"claude\"\nbilling=\"subscription\"\nnode=\"m\"",
+            "adapter=\"codex\"\nbilling=\"free\"\nnode=\"m\"",
+            "adapter=\"claude\"\nbilling=\"free\"\nnode=\"\"",
+            "adapter=\"claude\"\nbilling=\"free\"\nnode=3",
+        ] {
+            assert!(one(&format!("{bad}\n")).is_err(), "{bad}");
+        }
     }
 }
