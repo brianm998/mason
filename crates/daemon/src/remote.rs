@@ -1136,6 +1136,28 @@ pub fn snapshot(
                 ],
                 None,
             )?;
+            // The exit scripts the coverage map selects for this change (decision 1658): the
+            // runner cannot read the map, so the daemon decides here, where the history is.
+            if run_json.contains("run-changed-exit-scripts") {
+                let tree = g(&["write-tree"], None)?;
+                let map = crate::exitcov::load_fresh(crate::exitcov::now_secs());
+                if let Ok((sel, _)) = crate::exitcov::decide(&g, map.as_ref(), &mb, &tree, None) {
+                    tracing::info!("{}", sel.summary());
+                    let sel_blob = g(
+                        &["hash-object", "-w", "--stdin"],
+                        Some(sel.render().as_bytes()),
+                    )?;
+                    g(
+                        &[
+                            "update-index",
+                            "--add",
+                            "--cacheinfo",
+                            &format!("100644,{sel_blob},{}", crate::exitcov::SELECTION_FILE),
+                        ],
+                        None,
+                    )?;
+                }
+            }
         }
         let tree = g(&["write-tree"], None)?;
         g(&["commit-tree", &tree, "-p", "HEAD", "-m", message], None)
@@ -5676,6 +5698,27 @@ mod tests {
             git_ok(&r.wt, &["status", "--porcelain", "--untracked-files=all"])
         );
         assert_eq!(before.2, git_ok(&r.wt, &["diff", "--cached"]));
+    }
+
+    #[test]
+    fn a_snapshot_for_the_exit_scripts_runner_carries_the_daemons_selection() {
+        let r = repo();
+        let other = run_json(&spec("x1"));
+        let sha = snapshot(&r.wt, "origin/main", Some("mason-run.yml"), &other, "m").unwrap();
+        let listed = |sha: &str| git_ok(&r.wt, &["ls-tree", "-r", "--name-only", sha]);
+        // A run of anything else gets no selection.
+        assert!(!listed(&sha)
+            .lines()
+            .any(|l| l == crate::exitcov::SELECTION_FILE));
+        // The exit-scripts runner gets the daemon's choice; with no map yet that is every script.
+        let json = r#"{"command":"bash scripts/run-changed-exit-scripts.sh"}"#;
+        let sha = snapshot(&r.wt, "origin/main", Some("mason-run.yml"), json, "m").unwrap();
+        let text = git_ok(
+            &r.wt,
+            &["show", &format!("{sha}:{}", crate::exitcov::SELECTION_FILE)],
+        );
+        assert!(text.contains("no coverage map yet; running all"), "{text}");
+        assert!(text.lines().any(|l| l == "all"), "{text}");
     }
 
     #[test]

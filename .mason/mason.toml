@@ -135,6 +135,10 @@ uses = { test-suite = 1 }
 # 135 min, and the 1800 s default stopped the test step's run long before an agent's check (held to
 # the project's 5400 s) would have. 90 min matches the check. The runner reads MASON_RUN_BUDGET_S
 # (this limit) and stops starting scripts before it, reporting the rest as not run.
+# Which scripts run is decided by the daemon from its measured coverage map of the exit scripts
+# (decisions 1657 and 1658): a task's own new and edited scripts, and those the map says execute or
+# open what the change touched; every script when there is no map. The nightly full run of every
+# script is the `[schedule.full-ci]` run of ci.yml in the project registration.
 timeout = "90m"
 command = "bash scripts/run-changed-exit-scripts.sh"
 # On GitHub the selected scripts are split four ways (#880, decision 0836): every runner selects the
@@ -215,8 +219,8 @@ min_tests = 1
 # names this level, so only the landing tier runs it.
 level = "landing"
 
-# The same selector over the merged tree, once per batch (the `exit` tier of .mason/landing.toml, s669).
-# MASON_BASE is unset there, so it compares with origin/develop.
+# The same selection over the merged tree, once per batch (the `exit` tier of .mason/landing.toml, s669).
+# MASON_BASE is unset there, so the daemon compares with origin/develop.
 [suite.exit-scripts-landing]
 command = "bash scripts/run-changed-exit-scripts.sh"
 parser = "regex"

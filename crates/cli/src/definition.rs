@@ -60,8 +60,8 @@ fn tracked_files(root: &Path) -> Option<Vec<String>> {
 
 /// Lines naming the tracked files no `[impact]` glob matches, by top-level directory.
 /// `.mason/mason.toml` stays unmapped on purpose (a definition change tests everything), and
-/// so do the three files a remote run's snapshot commit adds to the tree it sends
-/// (`.mason/run.json`, `changed-files.txt`, `base-sha`; written by `daemon/src/remote.rs`).
+/// so do the files a remote run's snapshot commit adds to the tree it sends (`.mason/run.json`,
+/// `changed-files.txt`, `base-sha`, `exit-selection.txt`; written by `daemon/src/remote.rs`).
 fn unmapped_report(impact: &mason_testing::model::ImpactMap, files: &[String]) -> Vec<String> {
     if impact.entries.is_empty() {
         return vec![];
@@ -78,6 +78,7 @@ fn unmapped_report(impact: &mason_testing::model::ImpactMap, files: &[String]) -
                         ".mason/run.json",
                         ".mason/changed-files.txt",
                         ".mason/base-sha",
+                        ".mason/exit-selection.txt",
                     ]
                     .contains(&f.as_str())
                 })
