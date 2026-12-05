@@ -1,0 +1,1565 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A measured coverage map of the exit scripts, and the selection made from it (decisions 1657
+//! and 1658).
+//!
+//! `scripts/select-exit-scripts.sh` used to pick a script when its text held a changed module's
+//! name as a word: `daemon.rs` picked 144 of 906 scripts, six of which really run it. This
+//! replaces the words with measurements. A job builds the workspace with `-C instrument-coverage`,
+//! runs each exit script with its own profile directory, and keeps per script the functions and
+//! files it executed, and (on Linux, under `strace`) the repository files it opened. A change
+//! then selects the scripts the map says executed a changed function, or any line of a changed
+//! file where the hunk is outside the functions the map knows, or read a changed file. What the
+//! map does not know runs.
+//!
+//! This file holds the map, the selection (pure: a map, a diff and texts in, a list out), the
+//! job that makes the map and the daemon's background pass that asks for it. The selection is
+//! decided here, by the daemon, and handed to the runner as a file (`.mason/exit-selection.txt`
+//! in a snapshot, `MASON_EXIT_SELECTION_FILE` for a local run): a remote run cannot read the map.
+
+use crate::affected::fn_spans;
+use crate::covmap::{bare_fn_name, fn_key, hash_text};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// A map older than this is not used (seconds).
+pub const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+
+/// The selection file a snapshot carries, next to `.mason/changed-files.txt`.
+pub const SELECTION_FILE: &str = ".mason/exit-selection.txt";
+
+/// The variable that names the selection file of a local run.
+pub const SELECTION_ENV: &str = "MASON_EXIT_SELECTION_FILE";
+
+// ---- the map -------------------------------------------------------------------------------
+
+/// What one exit script was measured to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    /// [`script_hash`] of the script's text when it was measured.
+    pub hash: u64,
+    /// The functions it executed, as `path::fn` keys ([`fn_key`]).
+    pub fns: BTreeSet<String>,
+    /// The repository files holding any function it executed.
+    pub files: BTreeSet<String>,
+    /// The repository files it opened (traced; empty when the map was made without tracing).
+    pub reads: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExitMap {
+    /// The commit the map was made on.
+    pub commit: String,
+    /// Unix seconds.
+    pub made_at: u64,
+    /// Were the files each script opened traced (`strace`, Linux)? When not, a changed file of a
+    /// kind that is not Rust source cannot be answered and selects every script.
+    pub traced: bool,
+    /// Script path (`scripts/exit/s08.sh`) -> what it did.
+    pub scripts: BTreeMap<String, Entry>,
+}
+
+impl ExitMap {
+    pub fn encode(&self) -> String {
+        let mut s = format!(
+            "commit={}\nmade_at={}\ntraced={}\n",
+            self.commit,
+            self.made_at,
+            u8::from(self.traced)
+        );
+        for (p, e) in &self.scripts {
+            s.push_str(&format!("script {p} {}\n", e.hash));
+            for (tag, set) in [("fns", &e.fns), ("files", &e.files), ("reads", &e.reads)] {
+                if !set.is_empty() {
+                    let v: Vec<&str> = set.iter().map(String::as_str).collect();
+                    s.push_str(&format!("{tag} {p} {}\n", v.join(" ")));
+                }
+            }
+        }
+        s
+    }
+
+    pub fn decode(text: &str) -> Option<ExitMap> {
+        let mut m = ExitMap::default();
+        let mut seen = 0;
+        for line in text.lines() {
+            if let Some(r) = line.strip_prefix("script ") {
+                let mut w = r.split_whitespace();
+                let p = w.next()?.to_string();
+                m.scripts.entry(p).or_default().hash = w.next()?.parse().ok()?;
+            } else if let Some((tag, r)) = ["fns ", "files ", "reads "]
+                .iter()
+                .find_map(|t| line.strip_prefix(t).map(|r| (*t, r)))
+            {
+                let mut w = r.split_whitespace();
+                let e = m.scripts.get_mut(w.next()?)?;
+                let set: BTreeSet<String> = w.map(String::from).collect();
+                match tag {
+                    "fns " => e.fns = set,
+                    "files " => e.files = set,
+                    _ => e.reads = set,
+                }
+            } else if let Some((k, v)) = line.split_once('=') {
+                match k {
+                    "commit" => m.commit = v.into(),
+                    "made_at" => m.made_at = v.parse().ok()?,
+                    "traced" => m.traced = v == "1",
+                    _ => continue,
+                }
+                seen += 1;
+            }
+        }
+        (seen >= 3 && !m.commit.is_empty()).then_some(m)
+    }
+
+    /// Does any script's function set name `key`?
+    pub fn knows_fn(&self, key: &str) -> bool {
+        self.scripts.values().any(|e| e.fns.contains(key))
+    }
+
+    /// Does any script's set name `file` (a function of it was executed)?
+    pub fn knows_file(&self, file: &str) -> bool {
+        self.scripts.values().any(|e| e.files.contains(file))
+    }
+}
+
+/// Where the daemon keeps the map, set once at start. `None`: no map is ever used.
+static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_dir(dir: PathBuf) {
+    let _ = DIR.set(dir);
+}
+
+pub fn dir() -> Option<&'static Path> {
+    DIR.get().map(PathBuf::as_path)
+}
+
+pub fn file_in(dir: &Path) -> PathBuf {
+    dir.join("exitcov.kv")
+}
+
+/// The map file's usable contents now: present, readable and not older than [`MAX_AGE_SECS`].
+pub fn load_fresh(now_secs: u64) -> Option<ExitMap> {
+    let text = std::fs::read_to_string(file_in(DIR.get()?)).ok()?;
+    let m = ExitMap::decode(&text)?;
+    (now_secs.saturating_sub(m.made_at) <= MAX_AGE_SECS).then_some(m)
+}
+
+/// The text of a shell script without what cannot change what it does: whole-line comments (the
+/// `#!` line stays), blank lines and trailing blanks. A line inside a here-document is text, not a
+/// comment, and stays as it is.
+pub fn strip_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut here: Option<(String, bool)> = None;
+    for line in text.lines() {
+        if let Some((tag, dash)) = &here {
+            let t = if *dash {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            let end = t == tag;
+            out.push_str(line.trim_end());
+            out.push('\n');
+            if end {
+                here = None;
+            }
+            continue;
+        }
+        let t = line.trim();
+        if t.is_empty() || (t.starts_with('#') && !t.starts_with("#!")) {
+            continue;
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+        here = heredoc_tag(line);
+    }
+    out
+}
+
+/// The delimiter of a here-document that `line` opens: (word, `<<-`).
+fn heredoc_tag(line: &str) -> Option<(String, bool)> {
+    let mut rest = line;
+    while let Some(i) = rest.find("<<") {
+        let after = &rest[i + 2..];
+        if let Some(more) = after.strip_prefix('<') {
+            // A here-string.
+            rest = more;
+            continue;
+        }
+        let (dash, after) = match after.strip_prefix('-') {
+            Some(a) => (true, a),
+            None => (false, after),
+        };
+        let after = after.trim_start();
+        let after = after.strip_prefix(['\'', '"']).unwrap_or(after);
+        let word: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        {
+            return Some((word, dash));
+        }
+        rest = &rest[i + 2..];
+    }
+    None
+}
+
+/// The hash a script is known by in the map: of its text without comments.
+pub fn script_hash(text: &str) -> u64 {
+    hash_text(&strip_comments(text))
+}
+
+/// Is `p` an exit script the pipeline runs: `scripts/exit/<name>.sh`, not `-real` or `-manual`?
+pub fn is_runnable(p: &str) -> bool {
+    p.starts_with("scripts/exit/")
+        && p.ends_with(".sh")
+        && p.matches('/').count() == 2
+        && !p.ends_with("-real.sh")
+        && !p.ends_with("-manual.sh")
+}
+
+// ---- the diff ------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hunk {
+    pub old_start: u32,
+    pub old_len: u32,
+    pub new_start: u32,
+    pub new_len: u32,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDiff {
+    pub path: String,
+    pub status: Status,
+    /// Empty for a binary file or a mode change: nothing says what in it changed.
+    pub hunks: Vec<Hunk>,
+}
+
+fn range(w: &str) -> Option<(u32, u32)> {
+    let w = &w[1..];
+    let (a, n) = w.split_once(',').unwrap_or((w, "1"));
+    Some((a.parse().ok()?, n.parse().ok()?))
+}
+
+/// The files of a `git diff -U0 --no-renames` text, with their hunks.
+pub fn parse_diff(diff: &str) -> Vec<FileDiff> {
+    let mut out: Vec<FileDiff> = vec![];
+    for l in diff.lines() {
+        if let Some(r) = l.strip_prefix("diff --git a/") {
+            // `a/X b/X` (no renames): X is the first half.
+            let n = (r.len().saturating_sub(3)) / 2;
+            let path = r.get(..n).unwrap_or(r).to_string();
+            out.push(FileDiff {
+                path,
+                status: Status::Modified,
+                hunks: vec![],
+            });
+        } else if let Some(f) = out.last_mut() {
+            if l.starts_with("new file mode") {
+                f.status = Status::Added;
+            } else if l.starts_with("deleted file mode") {
+                f.status = Status::Deleted;
+            } else if let Some(r) = l.strip_prefix("@@ ") {
+                let mut w = r.split_whitespace();
+                let (Some(o), Some(n)) = (w.next(), w.next()) else {
+                    continue;
+                };
+                let (Some((old_start, old_len)), Some((new_start, new_len))) = (range(o), range(n))
+                else {
+                    continue;
+                };
+                f.hunks.push(Hunk {
+                    old_start,
+                    old_len,
+                    new_start,
+                    new_len,
+                    ..Hunk::default()
+                });
+            } else if l.starts_with("--- ") || l.starts_with("+++ ") {
+                continue;
+            } else if let Some(h) = f.hunks.last_mut() {
+                if let Some(t) = l.strip_prefix('+') {
+                    h.added.push(t.to_string());
+                } else if let Some(t) = l.strip_prefix('-') {
+                    h.removed.push(t.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_decl(t: &str) -> bool {
+    let t = t.strip_prefix("pub").map_or(t, |r| {
+        let r = r.trim_start();
+        if r.starts_with('(') {
+            r.find(')').map_or(r, |i| r[i + 1..].trim_start())
+        } else {
+            r
+        }
+    });
+    (t.starts_with("mod ") || t.starts_with("use ")) && t.ends_with(';')
+}
+
+fn is_attr(t: &str) -> bool {
+    ["#[cfg(", "#[path", "#[allow(", "#[macro_use"]
+        .iter()
+        .any(|p| t.starts_with(p))
+}
+
+/// A hunk that only adds or removes `mod`/`use` declarations, comments or blank lines (an
+/// attribute counts when the hunk also holds a declaration for it to belong to).
+pub fn trivial_hunk(h: &Hunk) -> bool {
+    let lines = || h.added.iter().chain(h.removed.iter()).map(|l| l.trim());
+    let decl = lines().any(is_decl);
+    lines().all(|t| t.is_empty() || t.starts_with("//") || is_decl(t) || (decl && is_attr(t)))
+}
+
+// ---- the selection -------------------------------------------------------------------------
+
+/// What a selection needs besides the map.
+pub struct Ctx<'a> {
+    /// `None`: no usable map.
+    pub map: Option<&'a ExitMap>,
+    /// Every runnable script now -> [`script_hash`] of its text.
+    pub scripts: &'a BTreeMap<String, u64>,
+    pub diffs: &'a [FileDiff],
+    /// Files that changed between the map's commit and the diff's base: their entries in the map
+    /// are of an older text, so a hunk in one is answered by the file, not by its functions.
+    /// `None` when that is not known: every file is.
+    pub moved: Option<&'a BTreeSet<String>>,
+    /// Every tracked path (the manifests are read from these).
+    pub tracked: &'a [String],
+    /// A file's text, on the new side (`true`) or the old.
+    pub read: &'a dyn Fn(&str, bool) -> Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// Set: every script runs, and why.
+    pub all: Option<String>,
+    /// Script -> why it was picked (the first reason found).
+    pub picked: BTreeMap<String, String>,
+    /// Runnable scripts in the tree.
+    pub total: usize,
+    /// How many were picked only because the map does not hold them (new, edited or never
+    /// measured).
+    pub unmeasured: usize,
+}
+
+impl Selection {
+    /// The scripts that run, sorted.
+    pub fn scripts(&self, every: &BTreeSet<String>) -> Vec<String> {
+        if self.all.is_some() {
+            every.iter().cloned().collect()
+        } else {
+            self.picked.keys().cloned().collect()
+        }
+    }
+
+    /// The file handed to the runner: comment lines saying why, then `all`, or one script per line.
+    pub fn render(&self) -> String {
+        let mut s = format!("# {}\n", self.summary());
+        match &self.all {
+            Some(_) => s.push_str("all\n"),
+            None => {
+                for (p, why) in &self.picked {
+                    s.push_str(&format!("# {p}: {why}\n"));
+                }
+                for p in self.picked.keys() {
+                    s.push_str(p);
+                    s.push('\n');
+                }
+            }
+        }
+        s
+    }
+
+    /// One line for logs and the runner's output.
+    pub fn summary(&self) -> String {
+        match &self.all {
+            Some(why) => format!("exit-scripts: {why}; running all {}", self.total),
+            None => format!(
+                "exit-scripts: {} of {} scripts selected by the coverage map ({} not in the map)",
+                self.picked.len(),
+                self.total,
+                self.unmeasured
+            ),
+        }
+    }
+}
+
+fn is_build_input(p: &str) -> bool {
+    let file = p.rsplit('/').next().unwrap_or(p);
+    file == "Cargo.toml"
+        || file == "Cargo.lock"
+        || file == "build.rs"
+        || (file.starts_with("rust-toolchain") && !p.contains('/'))
+        || p.starts_with(".cargo/")
+}
+
+/// Does a change to this build input reach everything? The root ones do.
+fn is_root_build_input(p: &str) -> bool {
+    !p.contains('/') && is_build_input(p) || p.starts_with(".cargo/")
+}
+
+/// `crates/<dir>/...` -> `crates/<dir>`.
+fn crate_dir(p: &str) -> Option<String> {
+    let mut it = p.splitn(3, '/');
+    match (it.next(), it.next(), it.next()) {
+        (Some("crates"), Some(d), Some(_)) => Some(format!("crates/{d}")),
+        _ => None,
+    }
+}
+
+/// The crate directories a change to crate `dir` reaches: itself and every crate that depends on it,
+/// read from the manifests' dependency tables.
+pub fn reaches(
+    dir: &str,
+    tracked: &[String],
+    read: &dyn Fn(&str, bool) -> Option<String>,
+) -> BTreeSet<String> {
+    let mut name_of: BTreeMap<String, String> = BTreeMap::new();
+    let mut deps_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for t in tracked.iter().filter(|t| {
+        t.starts_with("crates/") && t.ends_with("/Cargo.toml") && t.matches('/').count() == 2
+    }) {
+        let d = t.trim_end_matches("/Cargo.toml").to_string();
+        let text = read(t, true).unwrap_or_default();
+        let mut section = String::new();
+        let mut deps = vec![];
+        for l in text.lines() {
+            let l = l.trim();
+            if let Some(s) = l.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = s.to_string();
+            } else if section == "package" {
+                if let Some(v) = l.strip_prefix("name") {
+                    if let Some(n) = v.trim_start().strip_prefix('=') {
+                        name_of.insert(d.clone(), n.trim().trim_matches('"').to_string());
+                    }
+                }
+            } else if section.ends_with("dependencies") {
+                if let Some(n) = l.split(['=', '.', ' ']).next().filter(|n| !n.is_empty()) {
+                    deps.push(n.to_string());
+                }
+            }
+        }
+        deps_of.insert(d, deps);
+    }
+    let by_name: BTreeMap<&str, &str> = name_of
+        .iter()
+        .map(|(d, n)| (n.as_str(), d.as_str()))
+        .collect();
+    let mut out: BTreeSet<String> = BTreeSet::from([dir.to_string()]);
+    loop {
+        let before = out.len();
+        for (d, deps) in &deps_of {
+            if deps
+                .iter()
+                .any(|n| by_name.get(n.as_str()).is_some_and(|x| out.contains(*x)))
+            {
+                out.insert(d.clone());
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
+/// The scripts the map says touched a path: ran a function of it, or opened it.
+fn touching<'a>(map: &'a ExitMap, path: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    map.scripts
+        .iter()
+        .filter(move |(_, e)| e.files.contains(path) || e.reads.contains(path))
+        .map(|(p, _)| p.as_str())
+}
+
+/// The functions holding every line of `lines` in Rust `text` (enclosing ones too); `None` when
+/// a line is outside any function or `lines` is empty.
+fn fns_holding(text: &str, lines: &BTreeSet<u32>) -> Option<BTreeSet<String>> {
+    if lines.is_empty() {
+        return None;
+    }
+    let spans = fn_spans(text);
+    let mut names = BTreeSet::new();
+    for l in lines {
+        let here: Vec<&str> = spans
+            .iter()
+            .filter(|(_, a, z)| a <= l && l <= z)
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        if here.is_empty() {
+            return None;
+        }
+        names.extend(here.into_iter().map(String::from));
+    }
+    Some(names)
+}
+
+/// The keys of the functions a non-trivial hunk touches, in the new text and the old: `None` when
+/// a changed line is outside any function.
+fn hunk_keys(
+    path: &str,
+    h: &Hunk,
+    new_text: Option<&str>,
+    old_text: Option<&str>,
+) -> Option<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
+    let mut side = |text: Option<&str>, start: u32, len: u32| -> Option<()> {
+        if len == 0 {
+            return Some(());
+        }
+        let lines: BTreeSet<u32> = (start..start + len).collect();
+        for n in fns_holding(text?, &lines)? {
+            keys.insert(fn_key(path, &n));
+        }
+        Some(())
+    };
+    side(new_text, h.new_start, h.new_len)?;
+    side(old_text, h.old_start, h.old_len)?;
+    (!keys.is_empty()).then_some(keys)
+}
+
+/// Pick the scripts to run (rules of decision 1658). Never guesses from names: a script is picked
+/// by the diff's plain facts (new, or its text changed) or by the map, and one the map does not
+/// hold runs.
+pub fn select(c: &Ctx) -> Selection {
+    let mut sel = Selection {
+        total: c.scripts.len(),
+        ..Selection::default()
+    };
+    let Some(map) = c.map else {
+        sel.all = Some("no coverage map yet".into());
+        return sel;
+    };
+    let mut picked: BTreeMap<String, String> = BTreeMap::new();
+    // Rule 1: a script that is new or whose text changed apart from comments; and (rule 6) one the
+    // map holds no measurement of this text for.
+    for d in c.diffs.iter().filter(|d| is_runnable(&d.path)) {
+        if !c.scripts.contains_key(&d.path) {
+            continue; // deleted: nothing to run
+        }
+        let why = match d.status {
+            Status::Added => Some("new"),
+            Status::Deleted => None,
+            Status::Modified => {
+                let old = (c.read)(&d.path, false).map(|t| script_hash(&t));
+                (old != c.scripts.get(&d.path).copied()).then_some("edited")
+            }
+        };
+        if let Some(why) = why {
+            picked.insert(d.path.clone(), why.into());
+        }
+    }
+    for (p, h) in c.scripts {
+        let why = match map.scripts.get(p) {
+            Some(e) if e.hash == *h => continue,
+            Some(_) => "text changed since the map",
+            None => "not in the map",
+        };
+        sel.unmeasured += 1;
+        picked.entry(p.clone()).or_insert_with(|| why.into());
+    }
+    let mut all: Option<String> = None;
+    for d in c.diffs {
+        if is_runnable(&d.path) || d.path.starts_with("scripts/exit/") && d.path.ends_with(".sh") {
+            continue;
+        }
+        // A file the script opened (measured, not matched against text).
+        for s in touching_reads(map, &d.path) {
+            picked
+                .entry(s.to_string())
+                .or_insert_with(|| format!("read {}", d.path));
+        }
+        if is_root_build_input(&d.path) {
+            all = Some(format!("`{}` changed", d.path));
+            break;
+        }
+        if is_build_input(&d.path) {
+            let Some(dir) = crate_dir(&d.path) else {
+                continue;
+            };
+            let dirs = reaches(&dir, c.tracked, c.read);
+            for (s, e) in &map.scripts {
+                let hit = e
+                    .files
+                    .iter()
+                    .chain(e.reads.iter())
+                    .any(|f| crate_dir(f).is_some_and(|x| dirs.contains(&x)));
+                if hit {
+                    picked
+                        .entry(s.clone())
+                        .or_insert_with(|| format!("`{}` changed", d.path));
+                }
+            }
+            continue;
+        }
+        if !d.path.ends_with(".rs") {
+            if !map.traced && !map.scripts.is_empty() {
+                all = Some(format!(
+                    "`{}` changed and the map did not trace the files scripts open",
+                    d.path
+                ));
+                break;
+            }
+            continue;
+        }
+        match d.status {
+            // Rule 4: a file the map has never seen selects nothing by itself.
+            Status::Added => {}
+            Status::Deleted => {
+                for s in touching(map, &d.path) {
+                    picked
+                        .entry(s.to_string())
+                        .or_insert_with(|| format!("ran {}, now deleted", d.path));
+                }
+            }
+            Status::Modified => {
+                let hunks: Vec<&Hunk> = d.hunks.iter().filter(|h| !trivial_hunk(h)).collect();
+                if d.hunks.is_empty() {
+                    // No hunks to read (a mode change): nothing in the text changed.
+                    continue;
+                }
+                if hunks.is_empty() {
+                    continue; // Rule 3
+                }
+                let new_text = (c.read)(&d.path, true);
+                let old_text = (c.read)(&d.path, false);
+                let stale = c.moved.is_none_or(|m| m.contains(&d.path));
+                let mut keys: BTreeSet<String> = BTreeSet::new();
+                let mut by_file = stale;
+                if !by_file {
+                    for h in &hunks {
+                        match hunk_keys(&d.path, h, new_text.as_deref(), old_text.as_deref()) {
+                            Some(k) if k.iter().all(|k| map.knows_fn(k)) => keys.extend(k),
+                            _ => by_file = true,
+                        }
+                    }
+                }
+                if by_file {
+                    // Rule 2: a hunk the map's functions do not answer: every script that
+                    // executed any line of the file.
+                    for s in touching_files(map, &d.path) {
+                        picked
+                            .entry(s.to_string())
+                            .or_insert_with(|| format!("ran {}", d.path));
+                    }
+                } else {
+                    for (s, e) in &map.scripts {
+                        if let Some(k) = keys.iter().find(|k| e.fns.contains(*k)) {
+                            picked
+                                .entry(s.clone())
+                                .or_insert_with(|| format!("ran {k}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match all {
+        Some(why) => {
+            sel.all = Some(why);
+            sel.picked = BTreeMap::new();
+        }
+        None => {
+            // A script the map holds that this tree no longer has has nothing to run.
+            picked.retain(|p, _| c.scripts.contains_key(p));
+            sel.picked = picked;
+        }
+    }
+    sel
+}
+
+fn touching_reads<'a>(map: &'a ExitMap, path: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    map.scripts
+        .iter()
+        .filter(move |(_, e)| e.reads.contains(path))
+        .map(|(p, _)| p.as_str())
+}
+
+fn touching_files<'a>(map: &'a ExitMap, path: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    map.scripts
+        .iter()
+        .filter(move |(_, e)| e.files.contains(path))
+        .map(|(p, _)| p.as_str())
+}
+
+// ---- what a coverage run says ----------------------------------------------------------------
+
+/// The functions an `llvm-cov export` (JSON) says were executed, as `path::fn` keys, and the files
+/// holding them: every function with a nonzero count in a Rust file of `root` that is not under
+/// `target/`. Unlike the daemon's test map this keeps test files too: a script runs those.
+pub fn executed(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut fns = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return (fns, files);
+    };
+    for d in v["data"].as_array().into_iter().flatten() {
+        for f in d["functions"].as_array().into_iter().flatten() {
+            if f["count"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            let Some(file) = f["filenames"][0]
+                .as_str()
+                .and_then(|p| Path::new(p).strip_prefix(root).ok())
+                .map(|r| r.to_string_lossy().into_owned())
+                .filter(|r| r.ends_with(".rs") && !r.starts_with("target/") && !r.contains(' '))
+            else {
+                continue;
+            };
+            files.insert(file.clone());
+            if let Some(n) = f["name"].as_str().and_then(bare_fn_name) {
+                fns.insert(fn_key(&file, &n));
+            }
+        }
+    }
+    (fns, files)
+}
+
+/// The processes whose reads are the build's, not the script's: opening every source file is what
+/// a compiler does, and says nothing about what the script depends on.
+fn is_toolchain(exe: &str) -> bool {
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    [
+        "cargo", "rustc", "rustdoc", "cc", "gcc", "clang", "ld", "ld.lld", "rust-lld", "lld",
+        "cc1", "collect2", "as", "ar", "rustup", "sccache",
+    ]
+    .contains(&base)
+        || base.starts_with("cargo-")
+        || base.starts_with("rustc-")
+        || base.starts_with("clang-")
+}
+
+/// The tracked repository files a script opened, from `strace -f -y -e trace=openat,open,execve`
+/// output. Files opened by the toolchain are left out, and so are build inputs (`Cargo.toml`,
+/// `Cargo.lock`, `build.rs`, ...): a change to those is answered by the crate rules, not by every
+/// script that ran `cargo`. `tracked` says which paths belong to the repository.
+pub fn traced_reads(trace: &str, root: &Path, tracked: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut exe: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut out = BTreeSet::new();
+    let quoted = |s: &str| -> Option<String> {
+        let a = s.find('"')? + 1;
+        let b = a + s[a..].find('"')?;
+        Some(s[a..b].to_string())
+    };
+    for line in trace.lines() {
+        let (pid, call) = match line.split_once(' ') {
+            Some((p, c)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                (p, c.trim_start())
+            }
+            _ => ("0", line),
+        };
+        if call.contains(") = -") || call.contains("ENOENT") {
+            continue;
+        }
+        if let Some(r) = call.strip_prefix("execve(") {
+            if let Some(a) = r.find('"') {
+                if let Some(b) = r[a + 1..].find('"') {
+                    exe.insert(pid, &r[a + 1..a + 1 + b]);
+                }
+            }
+            continue;
+        }
+        let Some(args) = call
+            .strip_prefix("openat(")
+            .or_else(|| call.strip_prefix("open("))
+        else {
+            continue;
+        };
+        if exe.get(pid).is_some_and(|e| is_toolchain(e)) {
+            continue;
+        }
+        let Some(path) = quoted(args) else { continue };
+        // The directory a relative path is under: the process's cwd (taken as the root) or a
+        // directory descriptor shown by `-y` as `3</dir>`.
+        let abs = if path.starts_with('/') {
+            PathBuf::from(&path)
+        } else if args.starts_with("AT_FDCWD") || call.starts_with("open(") {
+            root.join(&path)
+        } else {
+            match (args.find('<'), args.find(">,")) {
+                (Some(a), Some(b)) if a < b => Path::new(&args[a + 1..b]).join(&path),
+                _ => root.join(&path),
+            }
+        };
+        let Ok(rel) = abs.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().into_owned();
+        if tracked.contains(&rel) && !is_build_input(&rel) && !rel.contains(' ') {
+            out.insert(rel);
+        }
+    }
+    out
+}
+
+// ---- deciding from a repository ---------------------------------------------------------------
+
+/// Runs `git` with these arguments and stdin in the repository the decision is about.
+pub type Git<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> Result<String, String>;
+
+/// The texts of `paths` at `rev`, through one `git cat-file --batch`. `None` when the output
+/// cannot be read back.
+fn blobs(git: Git, rev: &str, paths: &[&String]) -> Option<BTreeMap<String, String>> {
+    let input: String = paths.iter().map(|p| format!("{rev}:{p}\n")).collect();
+    let out = git(&["cat-file", "--batch"], Some(input.as_bytes())).ok()?;
+    let b = out.as_bytes();
+    let (mut at, mut res) = (0usize, BTreeMap::new());
+    for p in paths {
+        let nl = at + b.get(at..)?.iter().position(|c| *c == b'\n')?;
+        let head = std::str::from_utf8(&b[at..nl]).ok()?;
+        at = nl + 1;
+        let mut w = head.split_whitespace();
+        let (_oid, kind) = (w.next()?, w.next()?);
+        if kind == "missing" {
+            continue;
+        }
+        let size: usize = w.next()?.parse().ok()?;
+        // The output was trimmed, so the last text may be a little short.
+        let end = (at + size).min(b.len());
+        res.insert(
+            (*p).clone(),
+            String::from_utf8_lossy(&b[at..end]).into_owned(),
+        );
+        at = (end + 1).min(b.len());
+    }
+    Some(res)
+}
+
+/// Decide which exit scripts a change from `base` to `head` (both tree-ish) runs. `only`: leave
+/// out the files of the diff that are not in this list (a change since a green keeps the branch's
+/// own files). Gives the selection and every runnable script of `head`. `Err` when git cannot
+/// say; the caller then runs everything.
+pub fn decide(
+    git: Git,
+    map: Option<&ExitMap>,
+    base: &str,
+    head: &str,
+    only: Option<&[String]>,
+) -> Result<(Selection, BTreeSet<String>), String> {
+    let tracked: Vec<String> = git(&["ls-tree", "-r", "--name-only", head], None)?
+        .lines()
+        .map(String::from)
+        .collect();
+    let paths: Vec<&String> = tracked.iter().filter(|p| is_runnable(p)).collect();
+    let texts = blobs(git, head, &paths).ok_or("cannot read the exit scripts")?;
+    let scripts: BTreeMap<String, u64> = texts
+        .iter()
+        .map(|(p, t)| (p.clone(), script_hash(t)))
+        .collect();
+    let every: BTreeSet<String> = scripts.keys().cloned().collect();
+    let diff = git(
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "-U0",
+            "--no-renames",
+            "--no-color",
+            "--no-ext-diff",
+            base,
+            head,
+        ],
+        None,
+    )?;
+    let mut diffs = parse_diff(&diff);
+    // MASON's own snapshot files in a remote run are not part of the change.
+    diffs.retain(|d| {
+        !matches!(
+            d.path.as_str(),
+            ".mason/run.json" | ".mason/changed-files.txt" | ".mason/base-sha" | SELECTION_FILE
+        )
+    });
+    if let Some(only) = only {
+        diffs.retain(|d| only.contains(&d.path));
+    }
+    let moved: Option<BTreeSet<String>> = map.and_then(|m| {
+        git(&["diff", "--name-only", &m.commit, base], None)
+            .ok()
+            .map(|o| o.lines().map(String::from).collect())
+    });
+    let read = |p: &str, new: bool| {
+        git(
+            &["show", &format!("{}:{p}", if new { head } else { base })],
+            None,
+        )
+        .ok()
+    };
+    let sel = select(&Ctx {
+        map,
+        scripts: &scripts,
+        diffs: &diffs,
+        moved: moved.as_ref(),
+        tracked: &tracked,
+        read: &read,
+    });
+    Ok((sel, every))
+}
+
+/// Runs `git` in `cwd`, no index of its own.
+pub fn git_in_dir(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+    use std::io::Write;
+    let mut c = std::process::Command::new(mason_landing::git::program());
+    c.args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    if let (Some(b), Some(mut si)) = (stdin, child.stdin.take()) {
+        si.write_all(b).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("git {} failed", args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The selection for a run in `cwd`: this checkout's tree (uncommitted and untracked files
+/// included) against its merge base with `base_ref`. The map is read from the daemon's directory.
+pub fn decide_local(
+    cwd: &Path,
+    base_ref: &str,
+    map: Option<&ExitMap>,
+) -> Result<Selection, String> {
+    let git = |args: &[&str], stdin: Option<&[u8]>| git_in_dir(cwd, args, stdin);
+    let tree = crate::greenreuse::worktree_tree(cwd).ok_or("cannot read the tree")?;
+    let base = git(&["merge-base", base_ref, "HEAD"], None)?;
+    decide(&git, map, &base, &tree, None).map(|(s, _)| s)
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Give a local run its selection: when `cmd` is the changed-exit-scripts runner and `env` names
+/// no selection yet, decide it in `cwd` and add [`SELECTION_ENV`]. The file goes under the data
+/// directory, named by `id`. Any failure leaves `env` as it is, and the runner then runs every
+/// script, saying so.
+pub fn provide(cmd: &str, cwd: &Path, id: &str, env: &mut Vec<(String, String)>) {
+    let Some(dir) = dir() else { return };
+    provide_in(dir, load_fresh(now_secs()).as_ref(), cmd, cwd, id, env);
+}
+
+/// [`provide`] with the directory and the map given.
+pub fn provide_in(
+    dir: &Path,
+    map: Option<&ExitMap>,
+    cmd: &str,
+    cwd: &Path,
+    id: &str,
+    env: &mut Vec<(String, String)>,
+) {
+    if !cmd.contains("run-changed-exit-scripts") || cmd.contains("MASON_EXIT_ONLY=") {
+        return;
+    }
+    if env.iter().any(|(k, _)| k == SELECTION_ENV) || !cwd.join("scripts/exit").is_dir() {
+        return;
+    }
+    let base = env
+        .iter()
+        .find(|(k, _)| k == "MASON_BASE")
+        .map_or("origin/develop", |(_, v)| v.as_str())
+        .to_string();
+    let sel = match decide_local(cwd, &base, map) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("exit-scripts: cannot select from the coverage map: {e}");
+            return;
+        }
+    };
+    tracing::info!("{}", sel.summary());
+    let sdir = dir.join("selections");
+    let _ = std::fs::create_dir_all(&sdir);
+    // Selections of runs long over are not kept.
+    for e in std::fs::read_dir(&sdir).into_iter().flatten().flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 3 * 24 * 3600);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let name: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let file = sdir.join(format!("{name}.txt"));
+    if std::fs::write(&file, sel.render()).is_ok() {
+        env.push((SELECTION_ENV.into(), file.to_string_lossy().into_owned()));
+    }
+}
+
+// ---- tests ---------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(h: u64, fns: &[&str], files: &[&str], reads: &[&str]) -> Entry {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect();
+        Entry {
+            hash: h,
+            fns: s(fns),
+            files: s(files),
+            reads: s(reads),
+        }
+    }
+
+    const A: &str = "crates/x/src/a.rs";
+
+    fn map() -> ExitMap {
+        let mut m = ExitMap {
+            commit: "c1".into(),
+            made_at: 10,
+            traced: true,
+            ..Default::default()
+        };
+        m.scripts.insert(
+            "scripts/exit/s1.sh".into(),
+            entry(1, &["crates/x/src/a.rs::foo"], &[A], &["docs/a.md"]),
+        );
+        m.scripts.insert(
+            "scripts/exit/s2.sh".into(),
+            entry(
+                2,
+                &["crates/x/src/a.rs::bar", "crates/y/src/b.rs::baz"],
+                &[A, "crates/y/src/b.rs"],
+                &[],
+            ),
+        );
+        m.scripts
+            .insert("scripts/exit/s3.sh".into(), entry(3, &[], &[], &[]));
+        m
+    }
+
+    fn scripts() -> BTreeMap<String, u64> {
+        (1..=3)
+            .map(|i| (format!("scripts/exit/s{i}.sh"), i))
+            .collect()
+    }
+
+    const A_TEXT: &str = "fn foo() {\n    1;\n}\n\nfn bar() {\n    2;\n}\n\nconst K: u32 = 1;\n";
+
+    fn run(diff: &str, m: Option<&ExitMap>, moved: &BTreeSet<String>) -> Selection {
+        let diffs = parse_diff(diff);
+        let tracked: Vec<String> = vec![];
+        let read = |p: &str, _new: bool| (p == A).then(|| A_TEXT.to_string());
+        let sc = scripts();
+        select(&Ctx {
+            map: m,
+            scripts: &sc,
+            diffs: &diffs,
+            moved: Some(moved),
+            tracked: &tracked,
+            read: &read,
+        })
+    }
+
+    fn picked(s: &Selection) -> Vec<&str> {
+        s.picked
+            .keys()
+            .map(|k| k.trim_start_matches("scripts/exit/"))
+            .collect()
+    }
+
+    fn hunk(file: &str, old: (u32, u32), new: (u32, u32), minus: &str, plus: &str) -> String {
+        format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -{},{} +{},{} @@\n{}{}",
+            old.0,
+            old.1,
+            new.0,
+            new.1,
+            minus.lines().map(|l| format!("-{l}\n")).collect::<String>(),
+            plus.lines().map(|l| format!("+{l}\n")).collect::<String>(),
+        )
+    }
+
+    #[test]
+    fn a_map_round_trips() {
+        let m = map();
+        assert_eq!(ExitMap::decode(&m.encode()), Some(m));
+        assert!(ExitMap::decode("junk").is_none());
+    }
+
+    #[test]
+    fn comments_blank_lines_and_trailing_blanks_do_not_change_a_script_but_code_does() {
+        let a = "#!/bin/bash\n# SPDX\n# note\necho a  \n\necho b\n";
+        let b = "#!/bin/bash\n# SPDX-License-Identifier: X\necho a\necho b\n# covers: foo\n";
+        assert_eq!(script_hash(a), script_hash(b));
+        assert_ne!(script_hash(a), script_hash("#!/bin/bash\necho a\necho c\n"));
+        // A comment-looking line inside a here-document is text.
+        let h1 = "cat <<EOF\n# one\nEOF\necho\n";
+        let h2 = "cat <<EOF\n# two\nEOF\necho\n";
+        assert_ne!(script_hash(h1), script_hash(h2));
+        // After the terminator comments are comments again.
+        assert_eq!(
+            script_hash("cat <<'EOF'\nx\nEOF\n# a\n"),
+            script_hash("cat <<'EOF'\nx\nEOF\n# b\n")
+        );
+        assert_eq!(
+            script_hash("x=$((1<<3))\n# a\n"),
+            script_hash("x=$((1<<3))\n# b\n")
+        );
+    }
+
+    #[test]
+    fn no_map_runs_every_script_and_says_so() {
+        let s = run(
+            &hunk(A, (2, 1), (2, 1), "    1;", "    9;"),
+            None,
+            &BTreeSet::new(),
+        );
+        assert_eq!(s.all.as_deref(), Some("no coverage map yet"));
+        assert_eq!(
+            s.summary(),
+            "exit-scripts: no coverage map yet; running all 3"
+        );
+        assert!(s.render().contains("\nall\n"));
+    }
+
+    #[test]
+    fn a_changed_function_selects_the_scripts_that_executed_it() {
+        // Line 2 is in foo: s1 only.
+        let s = run(
+            &hunk(A, (2, 1), (2, 1), "    1;", "    9;"),
+            Some(&map()),
+            &BTreeSet::new(),
+        );
+        assert_eq!(picked(&s), ["s1.sh"]);
+        // Line 6 is in bar: s2 only.
+        let s = run(
+            &hunk(A, (6, 1), (6, 1), "    2;", "    9;"),
+            Some(&map()),
+            &BTreeSet::new(),
+        );
+        assert_eq!(picked(&s), ["s2.sh"]);
+    }
+
+    #[test]
+    fn a_hunk_outside_the_known_functions_selects_every_script_that_ran_the_file() {
+        // Line 9 is a const: s1 and s2 ran the file; s3 did not.
+        let s = run(
+            &hunk(A, (9, 1), (9, 1), "const K: u32 = 0;", "const K: u32 = 1;"),
+            Some(&map()),
+            &BTreeSet::new(),
+        );
+        assert_eq!(picked(&s), ["s1.sh", "s2.sh"]);
+        // A file changed since the map is answered by the file, not its functions.
+        let moved = BTreeSet::from([A.to_string()]);
+        let s = run(
+            &hunk(A, (2, 1), (2, 1), "    1;", "    9;"),
+            Some(&map()),
+            &moved,
+        );
+        assert_eq!(picked(&s), ["s1.sh", "s2.sh"]);
+        // `moved` unknown: the same.
+        let diffs = parse_diff(&hunk(A, (2, 1), (2, 1), "    1;", "    9;"));
+        let sc = scripts();
+        let read = |_: &str, _: bool| Some(A_TEXT.to_string());
+        let m = map();
+        let s = select(&Ctx {
+            map: Some(&m),
+            scripts: &sc,
+            diffs: &diffs,
+            moved: None,
+            tracked: &[],
+            read: &read,
+        });
+        assert_eq!(picked(&s), ["s1.sh", "s2.sh"]);
+    }
+
+    #[test]
+    fn mod_use_comment_and_blank_hunks_select_nothing() {
+        for plus in [
+            "mod newmod;",
+            "pub(crate) mod newmod;",
+            "use std::fmt;",
+            "// a note",
+            "",
+        ] {
+            let s = run(
+                &hunk(A, (1, 0), (1, 1), "", plus),
+                Some(&map()),
+                &BTreeSet::new(),
+            );
+            assert!(s.picked.is_empty(), "{plus:?}: {:?}", s.picked);
+        }
+        let s = run(
+            &hunk(A, (1, 0), (1, 2), "", "#[cfg(test)]\nmod t;"),
+            Some(&map()),
+            &BTreeSet::new(),
+        );
+        assert!(s.picked.is_empty());
+        // An attribute alone is code.
+        let s = run(
+            &hunk(A, (9, 0), (9, 1), "", "#[cfg(test)]"),
+            Some(&map()),
+            &BTreeSet::new(),
+        );
+        assert!(!s.picked.is_empty());
+    }
+
+    #[test]
+    fn a_new_file_selects_nothing_and_a_deleted_one_its_runners() {
+        let added = "diff --git a/crates/x/src/new.rs b/crates/x/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n";
+        assert!(run(added, Some(&map()), &BTreeSet::new()).picked.is_empty());
+        let deleted = "diff --git a/crates/x/src/a.rs b/crates/x/src/a.rs\ndeleted file mode 100644\n--- a/crates/x/src/a.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-fn foo() {}\n";
+        assert_eq!(
+            picked(&run(deleted, Some(&map()), &BTreeSet::new())),
+            ["s1.sh", "s2.sh"]
+        );
+    }
+
+    #[test]
+    fn a_file_a_script_opened_selects_it_and_docs_nothing_else_do() {
+        let d = "diff --git a/docs/a.md b/docs/a.md\n--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(picked(&run(d, Some(&map()), &BTreeSet::new())), ["s1.sh"]);
+        let other = d.replace("docs/a.md", "docs/z.md");
+        assert!(run(&other, Some(&map()), &BTreeSet::new())
+            .picked
+            .is_empty());
+        // A map made without tracing cannot say what a script opened: a non-Rust file runs all.
+        let mut m = map();
+        m.traced = false;
+        assert!(run(&other, Some(&m), &BTreeSet::new()).all.is_some());
+    }
+
+    #[test]
+    fn new_and_edited_scripts_run_and_a_comment_only_edit_does_not() {
+        let new = "diff --git a/scripts/exit/s9.sh b/scripts/exit/s9.sh\nnew file mode 100755\n--- /dev/null\n+++ b/scripts/exit/s9.sh\n@@ -0,0 +1 @@\n+echo\n";
+        let mut sc = scripts();
+        sc.insert("scripts/exit/s9.sh".into(), 9);
+        let m = map();
+        let diffs = parse_diff(new);
+        let read = |_: &str, _: bool| None;
+        let s = select(&Ctx {
+            map: Some(&m),
+            scripts: &sc,
+            diffs: &diffs,
+            moved: Some(&BTreeSet::new()),
+            tracked: &[],
+            read: &read,
+        });
+        assert_eq!(picked(&s), ["s9.sh"]);
+        assert_eq!(s.unmeasured, 1);
+        // s2 edited: its old text hashes differently from its new one.
+        let ed = "diff --git a/scripts/exit/s2.sh b/scripts/exit/s2.sh\n--- a/scripts/exit/s2.sh\n+++ b/scripts/exit/s2.sh\n@@ -1 +1 @@\n-echo a\n+echo b\n";
+        let mut sc = scripts();
+        sc.insert("scripts/exit/s2.sh".into(), 2);
+        let diffs = parse_diff(ed);
+        let read = |_: &str, _: bool| Some("echo a\n".to_string());
+        let s = select(&Ctx {
+            map: Some(&m),
+            scripts: &sc,
+            diffs: &diffs,
+            moved: Some(&BTreeSet::new()),
+            tracked: &[],
+            read: &read,
+        });
+        assert_eq!(picked(&s), ["s2.sh"]);
+        // The same edit with only a comment changed: the old text hashes as the new one.
+        let t = "echo a\n# header\n";
+        sc.insert("scripts/exit/s2.sh".into(), script_hash(t));
+        let mut m2 = map();
+        m2.scripts.get_mut("scripts/exit/s2.sh").unwrap().hash = script_hash(t);
+        let read = |_: &str, new: bool| Some(if new { t } else { "echo a\n" }.to_string());
+        let s = select(&Ctx {
+            map: Some(&m2),
+            scripts: &sc,
+            diffs: &diffs,
+            moved: Some(&BTreeSet::new()),
+            tracked: &[],
+            read: &read,
+        });
+        assert!(s.picked.is_empty(), "{:?}", s.picked);
+    }
+
+    #[test]
+    fn a_script_the_tree_no_longer_has_is_never_picked() {
+        let mut m = map();
+        m.scripts.insert(
+            "scripts/exit/s9.sh".into(),
+            entry(9, &[], &[A], &["docs/a.md"]),
+        );
+        let d = "diff --git a/docs/a.md b/docs/a.md\n--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n";
+        let diffs = parse_diff(d);
+        let sc = scripts();
+        let s = select(&Ctx {
+            map: Some(&m),
+            scripts: &sc,
+            diffs: &diffs,
+            moved: Some(&BTreeSet::new()),
+            tracked: &[],
+            read: &|_, _| None,
+        });
+        assert_eq!(picked(&s), ["s1.sh"]);
+    }
+
+    #[test]
+    fn a_script_whose_text_differs_from_the_maps_runs() {
+        let mut sc = scripts();
+        sc.insert("scripts/exit/s3.sh".into(), 33);
+        let m = map();
+        let s = select(&Ctx {
+            map: Some(&m),
+            scripts: &sc,
+            diffs: &[],
+            moved: Some(&BTreeSet::new()),
+            tracked: &[],
+            read: &|_, _| None,
+        });
+        assert_eq!(picked(&s), ["s3.sh"]);
+        assert_eq!(s.unmeasured, 1);
+    }
+
+    #[test]
+    fn build_inputs_select_what_their_crate_reaches_and_the_root_ones_everything() {
+        let tracked: Vec<String> = [
+            "crates/x/Cargo.toml",
+            "crates/y/Cargo.toml",
+            "crates/z/Cargo.toml",
+        ]
+        .map(String::from)
+        .to_vec();
+        let read = |p: &str, _: bool| match p {
+            "crates/x/Cargo.toml" => {
+                Some("[package]\nname = \"mx\"\n[dependencies]\nserde = \"1\"\n".to_string())
+            }
+            "crates/y/Cargo.toml" => Some(
+                "[package]\nname = \"my\"\n[dependencies]\nmx = { path = \"../x\" }\n".to_string(),
+            ),
+            "crates/z/Cargo.toml" => Some("[package]\nname = \"mz\"\n".to_string()),
+            _ => None,
+        };
+        let r = reaches("crates/x", &tracked, &read);
+        assert_eq!(
+            r,
+            BTreeSet::from(["crates/x".to_string(), "crates/y".to_string()])
+        );
+        let d = "diff --git a/crates/x/Cargo.toml b/crates/x/Cargo.toml\n--- a/crates/x/Cargo.toml\n+++ b/crates/x/Cargo.toml\n@@ -1 +1 @@\n-a\n+b\n";
+        let m = map();
+        let sc = scripts();
+        let diffs = parse_diff(d);
+        let s = select(&Ctx {
+            map: Some(&m),
+            scripts: &sc,
+            diffs: &diffs,
+            moved: Some(&BTreeSet::new()),
+            tracked: &tracked,
+            read: &read,
+        });
+        // s1 and s2 ran files of x, s2 also of y; s3 ran nothing.
+        assert_eq!(picked(&s), ["s1.sh", "s2.sh"]);
+        for root in [
+            "Cargo.lock",
+            "Cargo.toml",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+        ] {
+            let d = d.replace("crates/x/Cargo.toml", root);
+            let diffs = parse_diff(&d);
+            let s = select(&Ctx {
+                map: Some(&m),
+                scripts: &sc,
+                diffs: &diffs,
+                moved: Some(&BTreeSet::new()),
+                tracked: &tracked,
+                read: &read,
+            });
+            assert!(s.all.is_some(), "{root}");
+        }
+    }
+
+    #[test]
+    fn a_trace_gives_the_tracked_files_a_script_opened_and_not_the_toolchains() {
+        let root = Path::new("/w/repo");
+        let tracked: BTreeSet<String> = [
+            "docs/a.md",
+            "scripts/x.sh",
+            "crates/q/src/lib.rs",
+            "Cargo.toml",
+        ]
+        .map(String::from)
+        .into();
+        let trace = "\
+10 execve(\"/usr/bin/bash\", [\"bash\", \"s.sh\"], 0x0) = 0
+10 openat(AT_FDCWD, \"scripts/x.sh\", O_RDONLY) = 3
+11 execve(\"/home/u/.cargo/bin/cargo\", [\"cargo\"], 0x0) = 0
+11 openat(AT_FDCWD, \"/w/repo/crates/q/src/lib.rs\", O_RDONLY) = 4
+10 openat(AT_FDCWD, \"/w/repo/docs/a.md\", O_RDONLY) = 5
+10 openat(AT_FDCWD, \"/w/repo/docs/missing.md\", O_RDONLY) = -1 ENOENT (No such file or directory)
+10 openat(7</w/repo/docs>, \"a.md\", O_RDONLY) = 6
+10 openat(AT_FDCWD, \"/w/repo/Cargo.toml\", O_RDONLY) = 6
+10 openat(AT_FDCWD, \"/etc/passwd\", O_RDONLY) = 7
+";
+        let r = traced_reads(trace, root, &tracked);
+        assert_eq!(
+            r,
+            BTreeSet::from(["docs/a.md".to_string(), "scripts/x.sh".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_coverage_export_gives_executed_functions_and_files() {
+        let json = r#"{"data":[{"functions":[
+          {"name":"_ZN2mx1a3foo17h0123456789abcdefE","count":3,"filenames":["/r/crates/x/src/a.rs"]},
+          {"name":"_ZN2mx1a3bar17h0123456789abcdefE","count":0,"filenames":["/r/crates/x/src/a.rs"]},
+          {"name":"_ZN2mx1b3baz17h0123456789abcdefE","count":1,"filenames":["/r/crates/x/tests/t.rs"]},
+          {"name":"_ZN3std2io3foo17h0123456789abcdefE","count":1,"filenames":["/rustc/abc/library/std/src/io.rs"]}]}]}"#;
+        let (f, files) = executed(json, Path::new("/r"));
+        assert_eq!(
+            f,
+            BTreeSet::from([
+                "crates/x/src/a.rs::foo".to_string(),
+                "crates/x/tests/t.rs::baz".to_string()
+            ])
+        );
+        assert_eq!(files.len(), 2);
+    }
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let mut all = vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        all.extend_from_slice(args);
+        git_in_dir(dir, &all, None).unwrap()
+    }
+
+    #[test]
+    fn a_local_run_is_given_a_selection_file_only_for_the_changed_exit_scripts_runner() {
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path().join("w");
+        std::fs::create_dir_all(w.join("scripts/exit")).unwrap();
+        sh(&w, &["init", "-q", "-b", "main"]);
+        std::fs::write(w.join("scripts/exit/s1.sh"), "echo 1\n").unwrap();
+        sh(&w, &["add", "-A"]);
+        sh(&w, &["commit", "-q", "-m", "base"]);
+        let data = d.path().join("data");
+        let mut env = vec![("MASON_BASE".to_string(), "HEAD".to_string())];
+        // Another command gets nothing; so does a check that names its scripts.
+        provide_in(&data, None, "cargo test", &w, "a", &mut env);
+        let only = "MASON_EXIT_ONLY='x' bash scripts/run-changed-exit-scripts.sh";
+        provide_in(&data, None, only, &w, "a", &mut env);
+        assert_eq!(env.len(), 1);
+        // The runner, with no map yet: a file that says every script runs.
+        let runner = "bash scripts/run-changed-exit-scripts.sh";
+        provide_in(&data, None, runner, &w, "run/1", &mut env);
+        let file = env
+            .iter()
+            .find(|(k, _)| k == SELECTION_ENV)
+            .unwrap()
+            .1
+            .clone();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("no coverage map yet; running all 1"),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "all"));
+        // Asked again, it keeps the file it has.
+        let n = env.len();
+        provide_in(&data, None, runner, &w, "run/1", &mut env);
+        assert_eq!(env.len(), n);
+    }
+
+    #[test]
+    fn a_decision_reads_the_diff_and_the_scripts_from_a_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path();
+        sh(w, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(w.join("scripts/exit")).unwrap();
+        std::fs::create_dir_all(w.join("crates/x/src")).unwrap();
+        std::fs::write(w.join("crates/x/src/a.rs"), A_TEXT).unwrap();
+        for i in 1..=3 {
+            std::fs::write(
+                w.join(format!("scripts/exit/s{i}.sh")),
+                format!("#!/bin/bash\n# c\necho {i}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(w.join("scripts/exit/s4-real.sh"), "echo real\n").unwrap();
+        sh(w, &["add", "-A"]);
+        sh(w, &["commit", "-q", "-m", "base"]);
+        let base = sh(w, &["rev-parse", "HEAD"]);
+        let mut m = map();
+        for i in 1..=3u64 {
+            let t = format!("#!/bin/bash\n# c\necho {i}\n");
+            m.scripts
+                .get_mut(&format!("scripts/exit/s{i}.sh"))
+                .unwrap()
+                .hash = script_hash(&t);
+        }
+        m.commit = base.clone();
+        // A body edit in foo (s1's function), a new script, and a comment-only edit of s3.
+        std::fs::write(
+            w.join("crates/x/src/a.rs"),
+            A_TEXT.replace("    1;", "    9;"),
+        )
+        .unwrap();
+        std::fs::write(w.join("scripts/exit/s5.sh"), "echo new\n").unwrap();
+        std::fs::write(
+            w.join("scripts/exit/s3.sh"),
+            "#!/bin/bash\n# other comment\n\necho 3\n",
+        )
+        .unwrap();
+        sh(w, &["add", "-A"]);
+        sh(w, &["commit", "-q", "-m", "change"]);
+        let head = sh(w, &["rev-parse", "HEAD"]);
+        let run = |a: &[&str], i: Option<&[u8]>| git_in_dir(w, a, i);
+        let (sel, every) = decide(&run, Some(&m), &base, &head, None).unwrap();
+        assert_eq!(
+            every.len(),
+            4,
+            "the -real script is not runnable: {every:?}"
+        );
+        assert_eq!(picked(&sel), ["s1.sh", "s5.sh"], "{:?}", sel.picked);
+        assert_eq!(sel.total, 4);
+        // Without a map every script runs, and the file says so.
+        let (none, _) = decide(&run, None, &base, &head, None).unwrap();
+        assert!(none.all.is_some());
+        // `only` leaves out files of the diff that are not the branch's.
+        let only_new = ["scripts/exit/s5.sh".to_string()];
+        let (only, _) = decide(&run, Some(&m), &base, &head, Some(&only_new)).unwrap();
+        assert_eq!(picked(&only), ["s5.sh"]);
+    }
+}

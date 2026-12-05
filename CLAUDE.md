@@ -58,6 +58,13 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
   footer.
 - The shell is bash 3.2, so file a batch from a Python script, not a bash function with arrays.
 
+## After fixing a pipeline problem by hand
+
+When an agent session solves a problem directly that the pipeline should have handled (unsticking
+a failed or held task, finishing or committing its work, editing config to get it moving), end by
+asking the owner whether to file a follow-up task so it does not happen again elsewhere. Say what
+the task would change. Don't ask again if one is already filed for that cause; name it instead.
+
 ## Sharing the machine with the pipeline
 
 - An interactive `cargo` build or test in a worktree takes a `compile` slot ahead of all pipeline
@@ -72,3 +79,7 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
 Store migrations (`crates/store/src/migrations.rs`) are append-only: steps run by index from
 `user_version`. In a merge conflict there keep develop's steps first and put yours after them,
 then append your hash to `crates/store/migrations.lock` (the `migration_lock` test says what).
+
+## Merge conflicts
+
+- A conflict in crates/daemon/src/lib.rs is almost always two `pub mod` lines added at the same place: keep both in alphabetical order, then run `cargo fmt --all` and `cargo check -p mason-daemon` before you submit (#1601, #1611).

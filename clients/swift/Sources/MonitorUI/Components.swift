@@ -744,6 +744,15 @@ struct ActionButtons: View {
             Button("Open anyway") { model.answerSessionPrompt(true) }
             Button("Cancel", role: .cancel) {}
         }
+        .alert("The step is running. Chat anyway?", isPresented: Binding(
+            get: { model.chatStepRunning == row.id },
+            set: { if !$0 { model.chatStepRunning = nil } }
+        )) {
+            Button("Chat anyway") { model.openTaskChat(row.id, confirm: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("A session beside the running step may collide with it.")
+        }
         .background(
             Color.clear.alert(RestartAsk.title, isPresented: Binding(
                 get: { model.restartAsk?.task == row.id },
@@ -762,6 +771,12 @@ struct ActionButtons: View {
     @ViewBuilder var buttons: some View {
         let all = Self.offered(row.allowedActions, features: features).filter { shown($0) }
         let hidden = all.filter { failedPage?.hidesUnderOther($0) ?? false }
+        // Chat is for the owner, on every task (s1661).
+        if model.canAct {
+            Button { model.openTaskChat(row.id) } label: { Text("Chat").font(theme.body()) }
+                .buttonStyle(.plain).touchTarget()
+                .accessibilityIdentifier("action:\(row.id):chat")
+        }
         ForEach(all.filter { !hidden.contains($0) }, id: \.self) { a in button(a) }
         if !hidden.isEmpty {
             Button { otherOpen.toggle() } label: {
@@ -774,6 +789,10 @@ struct ActionButtons: View {
         if let why = model.actionError(task: row.id) {
             Text(why).font(theme.small()).foregroundStyle(theme.attention)
                 .accessibilityIdentifier("action:\(row.id):error")
+        }
+        if let why = model.chatOpenError {
+            Text(why).font(theme.small()).foregroundStyle(theme.attention)
+                .accessibilityIdentifier("action:\(row.id):chat:error")
         }
         if let notice = model.sessionNotice {
             Text(notice).font(theme.small()).foregroundStyle(theme.attention)
@@ -802,7 +821,7 @@ struct ActionButtons: View {
         case "skip_all_tests": return "Skip all testing"
         case "land_now": return "Land now"
         case "explore_anyway": return "Explore anyway"
-        case "open_session": return "Open session"
+        case "open_session": return "Open in terminal"
         case "retry" where RestartAsk.needed(state: row.state): return "Restart…"
         default: return a.prefix(1).uppercased() + a.dropFirst()
         }

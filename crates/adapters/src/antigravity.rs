@@ -182,6 +182,9 @@ impl AgentAdapter for AntigravityAdapter {
             reads_instructions: vec![],
             skills: false,
             guard_hook: false,
+            read_only_mode: false,
+            model_on_resume: false,
+            models: vec![],
         }
     }
 
