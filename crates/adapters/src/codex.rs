@@ -174,6 +174,7 @@ impl AgentAdapter for CodexAdapter {
             effort_levels: EFFORT_LEVELS.map(String::from).to_vec(),
             usage_reports: true,
             plan_reports: false,
+            text_deltas: false,
             reads_instructions: vec!["AGENTS.md".into()],
             skills: false,
             guard_hook: false,
@@ -364,6 +365,26 @@ mod tests {
             .flat_map(|l| crate::claude::parse_line(l, &mut st))
             .collect();
         (ev, st)
+    }
+
+    #[test]
+    fn codex_gives_no_text_deltas_and_says_so() {
+        // `item.updated` on an agent message is not read as text: its `exec --json` stream, as
+        // captured in the fixtures, carries each message once, in `item.completed`.
+        for f in ["plain.jsonl", "tool_run.jsonl"] {
+            let (ev, _) = parse(f);
+            assert!(
+                !ev.iter().any(|e| matches!(e, AgentEvent::TextDelta(_))),
+                "{f}"
+            );
+            assert!(ev.iter().any(|e| matches!(e, AgentEvent::Text(_))), "{f}");
+        }
+        let mut st = ParseState::new(Dialect::Codex);
+        let updated =
+            r#"{"type":"item.updated","item":{"id":"item_0","type":"agent_message","text":"par"}}"#;
+        assert!(crate::claude::parse_line(updated, &mut st).is_empty());
+        let a = CodexAdapter::new("codex", "mcp", "state");
+        assert!(!a.capabilities().text_deltas);
     }
 
     #[test]
