@@ -2098,8 +2098,19 @@ fn main() {
                     or_die(d.call("POST", &format!("/sessions/{id}/end"), Some(&json!({}))));
                     println!("ended session #{id}");
                 }
+                "stop" => {
+                    let id = sid(&mut a);
+                    finish(&a);
+                    let r =
+                        or_die(d.call("POST", &format!("/sessions/{id}/stop"), Some(&json!({}))));
+                    if r["stopped"].as_bool() == Some(true) {
+                        println!("stopped the turn of session #{id}; the session stays open");
+                    } else {
+                        println!("session #{id} has no turn in flight");
+                    }
+                }
                 other => die(&format!(
-                    "mason session {other:?}: list, open, show, send or end"
+                    "mason session {other:?}: list, open, show, send, stop or end"
                 )),
             }
         }

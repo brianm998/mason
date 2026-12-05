@@ -172,10 +172,10 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
     let desc = adapter_registry::desc(acct.adapter);
     let cli = cli_path(desc.name, bin);
     let adapter = build(acct, &cli, place.as_ref(), config_dir, data_dir)?;
-    let dialect = if desc.name == "codex" {
-        Dialect::Codex
-    } else {
-        Dialect::Claude
+    let dialect = match desc.name {
+        "codex" => Dialect::Codex,
+        "opencode" => Dialect::Opencode,
+        _ => Dialect::Claude,
     };
     let mut opts = smoke::Options::new(dialect);
     opts.env = env;

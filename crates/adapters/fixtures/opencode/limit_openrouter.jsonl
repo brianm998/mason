@@ -1,0 +1,2 @@
+{"type":"step_start","sessionID":"ses_or1","part":{"type":"step-start"}}
+{"type":"error","sessionID":"ses_or1","error":{"name":"APIError","data":{"message":"Rate limit exceeded: free-models-per-day","statusCode":429,"isRetryable":true,"responseHeaders":{"x-ratelimit-limit":"50","x-ratelimit-remaining":"0","x-ratelimit-reset":"1800003600000"}}}}
