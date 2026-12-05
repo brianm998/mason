@@ -18,9 +18,9 @@ pub fn hash_text(t: &str) -> u64 {
 }
 
 fn fnv(h: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(h, |h, b| {
-        (h ^ *b as u64).wrapping_mul(0x100000001b3)
-    })
+    bytes
+        .iter()
+        .fold(h, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
 fn put(lines: &mut Vec<String>, c: char) {
@@ -370,10 +370,7 @@ mod tests {
         let a = "fn f() {}\nfn g() {}\n";
         let b = "fn f() {}\nfn h() {}\n";
         let c = compare(Some(a), Some(b));
-        assert_eq!(
-            c.fns,
-            BTreeSet::from(["g".to_string(), "h".to_string()])
-        );
+        assert_eq!(c.fns, BTreeSet::from(["g".to_string(), "h".to_string()]));
         assert!(!c.residue);
     }
 
@@ -392,7 +389,10 @@ mod tests {
         let b = "#[test]\nfn one() {}\n\n#[test]\nfn two() {}\n";
         let c = compare(Some(a), Some(b));
         assert_eq!(c.tests, BTreeSet::from(["two".to_string()]));
-        assert!(!c.residue, "the attribute above a function is the function's");
+        assert!(
+            !c.residue,
+            "the attribute above a function is the function's"
+        );
     }
 
     #[test]
@@ -407,8 +407,13 @@ mod tests {
 
     #[test]
     fn same_named_methods_hash_together() {
-        let a = "impl A {\n    fn new() -> A { A(1) }\n}\nimpl B {\n    fn new() -> B { B(2) }\n}\n";
-        let b = "impl A {\n    fn new() -> A { A(1) }\n}\nimpl B {\n    fn new() -> B { B(3) }\n}\n";
-        assert_eq!(compare(Some(a), Some(b)).fns, BTreeSet::from(["new".to_string()]));
+        let a =
+            "impl A {\n    fn new() -> A { A(1) }\n}\nimpl B {\n    fn new() -> B { B(2) }\n}\n";
+        let b =
+            "impl A {\n    fn new() -> A { A(1) }\n}\nimpl B {\n    fn new() -> B { B(3) }\n}\n";
+        assert_eq!(
+            compare(Some(a), Some(b)).fns,
+            BTreeSet::from(["new".to_string()])
+        );
     }
 }

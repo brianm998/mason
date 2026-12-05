@@ -124,6 +124,10 @@ pub struct Suite {
     /// the lost run did not reach (#621). A suite whose `dev_command` takes `{tests_for_change}`
     /// does it without this key.
     pub resume_after_loss: bool,
+    /// `impact_budget = "20m"`: in a task's test step, the most recorded time the coverage map's
+    /// extra (impact-selected) tests may add; the rest wait for the landing batch (decision 1667).
+    /// Without it every impact pick runs.
+    pub impact_budget: Option<Duration>,
     /// `remote = false` keeps the suite on this machine whatever the global switch says (#698).
     pub remote: bool,
     /// `runs_on = "macos-15"`: the runner kind when the suite runs on GitHub Actions; without
@@ -260,6 +264,7 @@ impl Suite {
             narrow_packages: false,
             whole_later: None,
             resume_after_loss: false,
+            impact_budget: None,
             remote: true,
             runs_on: None,
             shards: 0,

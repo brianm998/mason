@@ -250,11 +250,7 @@ impl CoverageMap {
     }
 
     /// The tests of `bin` that executed any function of `keys`, by name.
-    pub fn tests_running<'a>(
-        &'a self,
-        bin: &'a str,
-        keys: &BTreeSet<String>,
-    ) -> BTreeSet<&'a str> {
+    pub fn tests_running<'a>(&'a self, bin: &'a str, keys: &BTreeSet<String>) -> BTreeSet<&'a str> {
         let ids: BTreeSet<u32> = keys
             .iter()
             .filter_map(|k| self.sym_ix.get(k.as_str()).copied())
@@ -465,7 +461,10 @@ impl CoverageMap {
             self.bins.entry(b.clone()).or_insert_with(|| r.clone());
         }
         for (b, f) in &other.inputs {
-            self.inputs.entry(b.clone()).or_default().extend(f.iter().cloned());
+            self.inputs
+                .entry(b.clone())
+                .or_default()
+                .extend(f.iter().cloned());
         }
         for (f, h) in &other.file_hashes {
             self.file_hashes.entry(f.clone()).or_insert(*h);
@@ -624,10 +623,7 @@ pub fn executables(json_lines: &str) -> Vec<Exe> {
             let path = v["executable"].as_str()?.to_string();
             let manifest = v["manifest_path"].as_str()?;
             Some(Exe {
-                manifest_dir: Path::new(manifest)
-                    .parent()?
-                    .to_string_lossy()
-                    .into_owned(),
+                manifest_dir: Path::new(manifest).parent()?.to_string_lossy().into_owned(),
                 name: v["target"]["name"].as_str()?.to_string(),
                 kind: v["target"]["kind"][0].as_str()?.to_string(),
                 path,
@@ -894,7 +890,12 @@ impl<'a> Current<'a> {
     fn with<R>(&self, file: &str, f: impl FnOnce(Option<&(BTreeMap<String, u64>, u64)>) -> R) -> R {
         let mut g = self.files.borrow_mut();
         let e = g.entry(file.to_string()).or_insert_with(|| {
-            (self.read)(file).map(|t| (crate::covtext::fn_hashes(&t), crate::covtext::residue_hash(&t)))
+            (self.read)(file).map(|t| {
+                (
+                    crate::covtext::fn_hashes(&t),
+                    crate::covtext::residue_hash(&t),
+                )
+            })
         });
         f(e.as_ref())
     }
@@ -927,9 +928,9 @@ pub fn entry_holds(map: &CoverageMap, key: &str, cur: &Current) -> bool {
         }
         files.insert(key_file(k));
     }
-    files
-        .into_iter()
-        .all(|f| map.file_hashes.contains_key(f) && map.file_hashes.get(f).copied() == cur.residue(f))
+    files.into_iter().all(|f| {
+        map.file_hashes.contains_key(f) && map.file_hashes.get(f).copied() == cur.residue(f)
+    })
 }
 
 /// Does what test `key` read hold: none of the paths it opened changed, and no file came or went
@@ -958,7 +959,9 @@ pub fn carry(
         return out;
     }
     for key in listed {
-        let Some((bin, _)) = split_key(key) else { continue };
+        let Some((bin, _)) = split_key(key) else {
+            continue;
+        };
         let inputs_same = prior
             .inputs
             .get(bin)
@@ -970,7 +973,10 @@ pub fn carry(
         {
             map.copy_test(prior, key);
             if let Some(i) = prior.inputs.get(bin) {
-                map.inputs.entry(bin.to_string()).or_default().extend(i.iter().cloned());
+                map.inputs
+                    .entry(bin.to_string())
+                    .or_default()
+                    .extend(i.iter().cloned());
             }
             out.insert(key.clone());
         }
@@ -1145,7 +1151,11 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
                 .into_iter()
                 .filter_map(|f| {
                     let p = Path::new(&f);
-                    let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy().into_owned();
+                    let rel = p
+                        .strip_prefix(&root)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .into_owned();
                     (tracked.contains(&rel) && !rel.ends_with(".rs")).then_some(rel)
                 })
                 .collect();
@@ -1495,8 +1505,8 @@ fn read_map(out: crate::remote::Outcome, cwd: &Path, tip: &str) -> Result<Covera
     }
     let mut all: Option<CoverageMap> = None;
     for p in files {
-        let text = std::fs::read_to_string(&p)
-            .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+        let text =
+            std::fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
         let part = accept(&text, tip)?;
         match all.as_mut() {
             Some(m) => m.absorb(&part),
@@ -1681,8 +1691,10 @@ pub fn request(d: &std::sync::Arc<crate::daemon::Daemon>) -> Result<String, Stri
     std::fs::write(request_file(&dir), b"requested\n").map_err(|e| e.to_string())?;
     let d = d.clone();
     std::thread::spawn(move || pass(&d));
-    Ok("a coverage map build was requested; progress is in the daemon log and `covmap/state.kv`"
-        .to_string())
+    Ok(
+        "a coverage map build was requested; progress is in the daemon log and `covmap/state.kv`"
+            .to_string(),
+    )
 }
 
 static SAID_NO_TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2110,10 +2122,15 @@ mod tests {
             reads_measured: true,
             ..Default::default()
         };
-        m.bins.insert("c/it".into(), "crates/c/tests/it/main.rs".into());
+        m.bins
+            .insert("c/it".into(), "crates/c/tests/it/main.rs".into());
         m.bins.insert("c/lib".into(), String::new());
-        m.inputs.insert("c/lib".into(), set(&["crates/c/src/table.txt"]));
-        for (file, text) in [("crates/c/src/a.rs", A_RS), ("crates/c/tests/it/t.rs", T_RS)] {
+        m.inputs
+            .insert("c/lib".into(), set(&["crates/c/src/table.txt"]));
+        for (file, text) in [
+            ("crates/c/src/a.rs", A_RS),
+            ("crates/c/tests/it/t.rs", T_RS),
+        ] {
             m.file_hashes.insert(file.into(), residue_hash(text));
             for (n, h) in fn_hashes(text) {
                 m.fn_hashes.insert(format!("{file}::{n}"), h);
@@ -2175,7 +2192,9 @@ mod tests {
             m.tests_reading("c/it", "crates/c/tests/data/x.json"),
             BTreeSet::from(["t::works"])
         );
-        assert!(m.tests_reading("c/lib", "crates/c/tests/data/x.json").is_empty());
+        assert!(m
+            .tests_reading("c/lib", "crates/c/tests/data/x.json")
+            .is_empty());
         assert!(m.knows("crates/c/src/a.rs") && !m.knows("crates/c/src/zz.rs"));
         assert_eq!(m.tests_of_bin("c/it").collect::<Vec<_>>(), vec!["t::works"]);
         assert_eq!(
@@ -2279,10 +2298,22 @@ mod tests {
         let m = map();
         let none = BTreeSet::new();
         assert!(reads_hold(&m, "c/it/t::works", &none));
-        assert!(!reads_hold(&m, "c/it/t::works", &set(&["crates/c/tests/data/x.json"])));
+        assert!(!reads_hold(
+            &m,
+            "c/it/t::works",
+            &set(&["crates/c/tests/data/x.json"])
+        ));
         // A file that came into a directory the test listed.
-        assert!(!reads_hold(&m, "c/it/t::works", &set(&["crates/c/tests/data/new.json"])));
-        assert!(reads_hold(&m, "c/it/t::works", &set(&["crates/c/tests/elsewhere/y"])));
+        assert!(!reads_hold(
+            &m,
+            "c/it/t::works",
+            &set(&["crates/c/tests/data/new.json"])
+        ));
+        assert!(reads_hold(
+            &m,
+            "c/it/t::works",
+            &set(&["crates/c/tests/elsewhere/y"])
+        ));
     }
 
     #[test]
@@ -2299,10 +2330,16 @@ mod tests {
         assert_eq!(m.fns_of("c/it/t::works").count(), 2);
         assert_eq!(m.fn_hashes, {
             let mut h = old.fn_hashes.clone();
-            h.retain(|k, _| m.fns_of("c/it/t::works").chain(m.fns_of("c/lib/a::tests::other_ok")).any(|x| x == k));
+            h.retain(|k, _| {
+                m.fns_of("c/it/t::works")
+                    .chain(m.fns_of("c/lib/a::tests::other_ok"))
+                    .any(|x| x == k)
+            });
             h
         });
-        assert!(m.reads_of("c/it/t::works").any(|p| p == "crates/c/tests/data/x.json"));
+        assert!(m
+            .reads_of("c/it/t::works")
+            .any(|p| p == "crates/c/tests/data/x.json"));
         assert_eq!(m.inputs["c/lib"], set(&["crates/c/src/table.txt"]));
         // `run` changed: the test that ran it is measured again, the other one carries.
         f.insert("crates/c/src/a.rs".into(), A_RS.replace("1;", "9;"));
@@ -2430,7 +2467,12 @@ mod tests {
             version: FORMAT,
             ..Default::default()
         };
-        b.insert_test("c/it", "x::t", &set(&["crates/c/src/a.rs::run"]), &BTreeSet::new());
+        b.insert_test(
+            "c/it",
+            "x::t",
+            &set(&["crates/c/src/a.rs::run"]),
+            &BTreeSet::new(),
+        );
         b.fn_hashes
             .insert("crates/c/src/a.rs::run".into(), fn_hashes(A_RS)["run"]);
         let mut all = a.clone();
@@ -2447,7 +2489,12 @@ mod tests {
         let root = Path::new("/w");
         let cwd = Path::new("/w/crates/c");
         let tracked = set(&["crates/c/tests/data/x.json", ".mason/mason.toml"]);
-        let dirs = set(&["crates/c", "crates/c/tests", "crates/c/tests/data", ".mason"]);
+        let dirs = set(&[
+            "crates/c",
+            "crates/c/tests",
+            "crates/c/tests/data",
+            ".mason",
+        ]);
         let out = "\
 1234 openat(AT_FDCWD, \"/w/crates/c/tests/data/x.json\", O_RDONLY|O_CLOEXEC) = 3\n\
 1234 openat(AT_FDCWD, \"../../.mason/mason.toml\", O_RDONLY) = 4\n\
@@ -2633,7 +2680,12 @@ mod tests {
             forced: false,
             shards: 4,
         };
-        let spec = covmap_spec(&want, "p", std::time::Duration::from_secs(60), "ubuntu-latest");
+        let spec = covmap_spec(
+            &want,
+            "p",
+            std::time::Duration::from_secs(60),
+            "ubuntu-latest",
+        );
         assert_eq!(spec.results_file.as_deref(), Some(RESULTS_GLOB));
         assert_eq!((spec.shards, spec.shard_lists.len()), (4, 4));
         assert_eq!(results_name(3), "covmap-shard-3.kv");
@@ -2654,7 +2706,12 @@ mod tests {
             version: FORMAT,
             ..Default::default()
         };
-        b.insert_test("c/it", "z::t", &set(&["crates/c/src/a.rs::run"]), &BTreeSet::new());
+        b.insert_test(
+            "c/it",
+            "z::t",
+            &set(&["crates/c/src/a.rs::run"]),
+            &BTreeSet::new(),
+        );
         std::fs::write(d.path().join(results_name(1)), a.encode()).unwrap();
         std::fs::write(d.path().join(results_name(2)), b.encode()).unwrap();
         std::fs::write(d.path().join("other.kv"), "x").unwrap();
@@ -2686,7 +2743,9 @@ mod tests {
             parts: vec![],
             missing: vec![],
         });
-        assert!(read_map(bad, d.path(), "other").unwrap_err().contains("not of"));
+        assert!(read_map(bad, d.path(), "other")
+            .unwrap_err()
+            .contains("not of"));
         clear_results(d.path());
         assert!(result_files(d.path()).is_empty());
     }
