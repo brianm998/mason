@@ -36,6 +36,9 @@ pub struct Build<'a> {
     pub env_file: Option<PathBuf>,
     /// A credits account: the API key only, never the plan's login (task 1640).
     pub api_key_only: bool,
+    /// A local model account's base URL (task 1635): the Claude adapter points at it, gives
+    /// a placeholder token and reads no default env file.
+    pub local_endpoint: Option<String>,
 }
 
 /// One adapter's description.
@@ -77,6 +80,10 @@ fn codex_bin(p: &ProjectCfg) -> Option<PathBuf> {
     p.agent().codex_bin
 }
 
+fn opencode_bin(p: &ProjectCfg) -> Option<PathBuf> {
+    p.agent().opencode_bin
+}
+
 fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::claude::ClaudeAdapter;
     let bin = claude_bin(b.project).unwrap_or_else(|| PathBuf::from("claude"));
@@ -84,11 +91,13 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
     }
-    a.env_file = Some(
-        b.env_file
-            .clone()
-            .unwrap_or_else(|| b.config_dir.join("claude.env")),
-    );
+    a.local_base_url = b.local_endpoint.clone();
+    // A local model never reads the owner's default `claude.env` (their Anthropic login).
+    a.env_file = match (&b.env_file, &b.local_endpoint) {
+        (Some(f), _) => Some(f.clone()),
+        (None, Some(_)) => None,
+        (None, None) => Some(b.config_dir.join("claude.env")),
+    };
     a.api_key_only = b.api_key_only;
     a.sandbox = b.sandbox.clone();
     a.egress = b.egress.clone();
@@ -103,6 +112,18 @@ fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::codex::CodexAdapter;
     let bin = codex_bin(b.project).unwrap_or_else(|| PathBuf::from("codex"));
     let mut a = CodexAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
+    if let Some(h) = b.host.clone() {
+        a = a.with_host(h);
+    }
+    a.sandbox = b.sandbox.clone();
+    a.egress = b.egress.clone();
+    Box::new(a)
+}
+
+fn build_opencode(b: &Build) -> Box<dyn AgentAdapter> {
+    use mason_adapters::opencode::OpencodeAdapter;
+    let bin = opencode_bin(b.project).unwrap_or_else(|| PathBuf::from("opencode"));
+    let mut a = OpencodeAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
     }
@@ -164,6 +185,32 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: false,
         endpoint_env: "OPENAI_BASE_URL",
+    },
+    AdapterDesc {
+        name: "opencode",
+        bin_key: "opencode_bin",
+        // The Zen host; an account on another backend (OpenRouter, Groq) lists its own host.
+        default_host: "opencode.ai",
+        billing: &[Billing::Free, Billing::Credits, Billing::Api],
+        skills: false,
+        bin: opencode_bin,
+        effort_levels: || {
+            mason_adapters::opencode::EFFORT_LEVELS
+                .map(String::from)
+                .to_vec()
+        },
+        bare: || {
+            Box::new(mason_adapters::opencode::OpencodeAdapter::new(
+                "opencode", "", "",
+            ))
+        },
+        build: build_opencode,
+        login_note: "a step that finds opencode logged out (`opencode auth login`) stops with \"Not logged in\"",
+        default_tier: Tier::Basic,
+        default_context: 128_000,
+        default_where: Where::Remote,
+        env_file: false,
+        endpoint_env: "OPENCODE_BASE_URL",
     },
 ];
 

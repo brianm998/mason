@@ -573,6 +573,9 @@ const BUDGET_WARN: &str = "budget";
 
 /// May `task` start a session on `account`? Claims the probe when it is due.
 pub fn gate(d: &Daemon, account: &str, task: u64) -> Gate {
+    if let Some(g) = local_model_gate(d, account) {
+        return g;
+    }
     gate_at(d, account, task, now_ms())
 }
 
@@ -600,6 +603,37 @@ pub fn gate_at(d: &Daemon, account: &str, task: u64, now: u64) -> Gate {
         Gate::Probe
     } else {
         Gate::Wait(waiting_text(&h, now, d.probes.owner(account)))
+    }
+}
+
+/// A local model account (task 1635) is asked before a session is admitted: does the server
+/// answer and have the model? Unreachable is an `outage` hold, asked again on the usual
+/// backoff (one cheap request, not a session). `None`: not a local account, or it answers and
+/// the ordinary gate carries on.
+fn local_model_gate(d: &Daemon, account: &str) -> Option<Gate> {
+    let a = account_of(d, account)?;
+    let (endpoint, model, server) = a.local_model()?;
+    let old = hold_of(d, account);
+    let now = now_ms();
+    if let Some(h) = &old {
+        // Another kind of hold is the ordinary gate's; an outage waits for its next probe.
+        if h.kind != "outage" || now < h.probe_ms {
+            return None;
+        }
+    }
+    match crate::localmodel::probe(endpoint, server, model) {
+        Ok(()) => {
+            if old.is_some() && d.store.clear_account_hold(account).unwrap_or(false) {
+                d.probes.clear(account);
+                changed(d);
+            }
+            None
+        }
+        Err(why) => {
+            put(d, account, "outage", &why, None, true, "pipeline");
+            let h = hold_of(d, account)?;
+            Some(Gate::Wait(waiting_text(&h, now, None)))
+        }
     }
 }
 

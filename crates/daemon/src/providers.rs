@@ -32,6 +32,8 @@
 //! endpoint = "http://127.0.0.1:8080"   # optional; the adapter is pointed at it
 //! env_file = "local.env"      # optional; must exist; secrets stay in that file
 //! priority = 5                # optional; lower first (the proxy)
+//! server = "ollama"           # ollama | llamacpp | openai; makes it a local model account
+//!                             # (needs endpoint, model, billing = "free"; docs/local-models.md)
 //! tier = "local"              # frontier | strong | basic | local
 //! speed_tps = 40              # optional, decode tokens per second
 //! context = 128000            # optional, tokens
@@ -135,6 +137,30 @@ impl Where {
     }
 }
 
+/// What kind of server answers at a local account's endpoint; it decides how the daemon asks
+/// whether the server is up and the model is there (`localmodel::judge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerKind {
+    Ollama,
+    LlamaCpp,
+    OpenAi,
+}
+
+impl ServerKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ServerKind::Ollama => "ollama",
+            ServerKind::LlamaCpp => "llamacpp",
+            ServerKind::OpenAi => "openai",
+        }
+    }
+    fn parse(s: &str) -> Option<ServerKind> {
+        [ServerKind::Ollama, ServerKind::LlamaCpp, ServerKind::OpenAi]
+            .into_iter()
+            .find(|k| k.name() == s)
+    }
+}
+
 /// What to do when the plan's own limit is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overage {
@@ -177,6 +203,8 @@ pub struct Account {
     pub model: Option<String>,
     /// A URL the adapter is pointed at (a local model server).
     pub endpoint: Option<String>,
+    /// `server`: the account is a local model behind `endpoint` (task 1635).
+    pub server: Option<ServerKind>,
     /// A file of environment lines the adapter reads; as written in the file (`load`
     /// makes a relative path absolute against the config directory).
     pub env_file: Option<PathBuf>,
@@ -207,6 +235,7 @@ impl Account {
             cycle_day: None,
             model: None,
             endpoint: None,
+            server: None,
             env_file: None,
             priority: None,
             tier: d.default_tier,
@@ -215,6 +244,15 @@ impl Account {
             location: d.default_where,
             defaulted: vec!["tier", "context", "where"],
         }
+    }
+
+    /// A local model account: its endpoint, model and server kind.
+    pub fn local_model(&self) -> Option<(&str, &str, ServerKind)> {
+        Some((
+            self.endpoint.as_deref()?,
+            self.model.as_deref()?,
+            self.server?,
+        ))
     }
 
     pub fn is_default(&self, key: &str) -> bool {
@@ -284,6 +322,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         | "cycle_day"
                         | "model"
                         | "endpoint"
+                        | "server"
                         | "env_file"
                         | "priority"
                         | "tier"
@@ -294,7 +333,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     return Err(err(
                         name,
                         format!(
-                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, model, endpoint, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
+                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, model, endpoint, server, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
                     ),
                     ));
                 }
@@ -433,6 +472,47 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
             if let Some(e) = &endpoint {
                 check_endpoint(e).map_err(|w| err(name, w))?;
             }
+            let server = match text_of("server")?.as_deref() {
+                None => None,
+                Some(k) => Some(ServerKind::parse(k).ok_or_else(|| {
+                    err(
+                        name,
+                        format!("`server` is `ollama`, `llamacpp` or `openai`, not {k:?}"),
+                    )
+                })?),
+            };
+            if server.is_some() {
+                if adapter != Provider::Claude {
+                    return Err(err(name, "`server` is for `claude` accounts (a local model behind the Claude adapter)"));
+                }
+                if billing != Billing::Free {
+                    return Err(err(
+                        name,
+                        "a local model account (`server`) must be `billing = \"free\"`",
+                    ));
+                }
+                match endpoint.as_deref() {
+                    None => {
+                        return Err(err(
+                            name,
+                            "`server` needs `endpoint`, e.g. \"http://127.0.0.1:11434\"",
+                        ))
+                    }
+                    Some(e) if !e.starts_with("http://") => {
+                        return Err(err(
+                            name,
+                            "a local model account's `endpoint` is a plain http:// URL",
+                        ))
+                    }
+                    Some(_) => {}
+                }
+                if model.is_none() {
+                    return Err(err(
+                        name,
+                        "`server` needs `model`, the model name the server knows",
+                    ));
+                }
+            }
             let desc = crate::adapter_registry::desc(adapter);
             let env_file = text_of("env_file")?;
             if let Some(f) = &env_file {
@@ -460,7 +540,11 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
             let tier = match text_of("tier")?.as_deref() {
                 None => {
                     defaulted.push("tier");
-                    desc.default_tier
+                    if server.is_some() {
+                        Tier::Local
+                    } else {
+                        desc.default_tier
+                    }
                 }
                 Some(t) => Tier::parse(t).ok_or_else(|| {
                     err(
@@ -503,6 +587,8 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     ))
                 }
             };
+            // One session at a time on a local model, unless the owner says more.
+            let sessions = sessions.or(server.map(|_| 1));
             out.push(Account {
                 name: name.to_string(),
                 adapter,
@@ -515,6 +601,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 cycle_day,
                 model,
                 endpoint,
+                server,
                 env_file: env_file.map(PathBuf::from),
                 priority,
                 tier,
@@ -663,7 +750,7 @@ mod tests {
     #[test]
     fn unknown_adapter_and_billing_are_refused_with_the_choices() {
         let e = one("adapter=\"gemini\"\nbilling=\"api\"\n").unwrap_err();
-        assert!(e.contains("`claude` or `codex`"), "{e}");
+        assert!(e.contains(&crate::adapter_registry::names_text()), "{e}");
         let e = one("adapter=\"claude\"\nbilling=\"paid\"\n").unwrap_err();
         assert!(
             e.contains("`subscription`") && e.contains("`credits`") && e.contains("provider.a"),
@@ -890,5 +977,38 @@ mod tests {
     fn an_adapter_without_env_file_support_refuses_the_key() {
         let e = one("adapter=\"codex\"\nbilling=\"free\"\nenv_file=\"x\"\n").unwrap_err();
         assert!(e.contains("env file"), "{e}");
+    }
+
+    #[test]
+    fn a_local_model_account_has_its_defaults_and_its_rules() {
+        let a = one(
+            "adapter=\"claude\"\nbilling=\"free\"\nserver=\"ollama\"\nendpoint=\"http://127.0.0.1:11434\"\nmodel=\"qwen3-coder:30b\"\n",
+        )
+        .unwrap();
+        assert_eq!(a.server, Some(ServerKind::Ollama));
+        assert_eq!(
+            (a.sessions, a.tier, a.location),
+            (Some(1), Tier::Local, Where::Local)
+        );
+        assert!(a.local_model().is_some());
+        let two = one(
+            "adapter=\"claude\"\nbilling=\"free\"\nserver=\"llamacpp\"\nendpoint=\"http://h:1\"\nmodel=\"m\"\nsessions=2\n",
+        )
+        .unwrap();
+        assert_eq!(two.sessions, Some(2));
+        let head = "adapter=\"claude\"\n";
+        for bad in [
+            "billing=\"subscription\"\nserver=\"ollama\"\nendpoint=\"http://h:1\"\nmodel=\"m\"",
+            "billing=\"free\"\nserver=\"ollama\"\nmodel=\"m\"",
+            "billing=\"free\"\nserver=\"ollama\"\nendpoint=\"http://h:1\"",
+            "billing=\"free\"\nserver=\"ollama\"\nendpoint=\"https://h:1\"\nmodel=\"m\"",
+            "billing=\"free\"\nserver=\"vllm\"\nendpoint=\"http://h:1\"\nmodel=\"m\"",
+        ] {
+            assert!(one(&format!("{head}{bad}\n")).is_err(), "{bad}");
+        }
+        assert!(one(
+            "adapter=\"codex\"\nbilling=\"free\"\nserver=\"ollama\"\nendpoint=\"http://h:1\"\nmodel=\"m\"\n"
+        )
+        .is_err());
     }
 }
