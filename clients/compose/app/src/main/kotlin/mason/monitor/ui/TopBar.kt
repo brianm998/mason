@@ -57,7 +57,10 @@ fun TopBar(model: MonitorModel) {
         val forms = listOf(false to false, true to false)
         var chosen: List<androidx.compose.ui.layout.Placeable>? = null
         for ((i, form) in forms.withIndex()) {
-            val probe = subcompose("probe$i") { TopBarRow(model, form.first, form.second, TOP_BAR_MASCOT_MIN, { adding = true }, { improving = true }, { voices = true }) }
+            val probe = subcompose("probe$i") {
+                // Only measured, never shown: keep it out of the semantics so each control exists once.
+                Box(Modifier.clearAndSetSemantics {}) { TopBarRow(model, form.first, form.second, TOP_BAR_MASCOT_MIN, { adding = true }, { improving = true }, { voices = true }) }
+            }
                 .map { it.measure(natural) }
             val w = probe.maxOfOrNull { it.width } ?: 0
             if (w <= constraints.maxWidth) {
