@@ -5534,8 +5534,13 @@ fn adapter_logged(
         p.extra.push(project.path.join(".git"));
         p
     });
+    let acct = d.accounts.iter().find(|a| a.name == project.account);
+    let local = acct.and_then(|a| a.local_model());
+    // A local model's host:port joins this session's allowlist, and nothing else does.
     let egress = agent
         .network_allow
+        .clone()
+        .map(|hosts| crate::localmodel::allowlist(hosts, local.map(|(e, _, _)| e)))
         .zip(sandbox.as_mut())
         .and_then(|(hosts, p)| open_egress(hosts, log, d.cfg.sockets_dir(), p));
     let skills = crate::adapter_registry::desc(agent.provider)
@@ -5567,6 +5572,7 @@ fn adapter_logged(
             .iter()
             .find(|a| a.name == project.account)
             .and_then(|a| a.env_file.clone()),
+        local_endpoint: local.map(|(e, _, _)| crate::localmodel::base_url(e)),
     })
 }
 
@@ -6332,13 +6338,16 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 spec.model = Some(m.clone());
             }
         }
-        if let Some(e) = &a.endpoint {
-            let var = crate::adapter_registry::desc(agent.provider).endpoint_env;
-            spec.env.retain(|(k, _)| k != var);
-            spec.env.push((var.to_string(), e.clone()));
-        }
     }
-    if let Some(m) = escalate_to.filter(|m| spec.model.as_deref() != Some(*m)) {
+    // A local model has one model: the escalation never names another.
+    let local_account =
+        c.d.accounts
+            .iter()
+            .any(|a| a.name == c.project.account && a.local_model().is_some());
+    if let Some(m) = escalate_to
+        .filter(|_| !local_account)
+        .filter(|m| spec.model.as_deref() != Some(*m))
+    {
         *rec.moved_from.borrow_mut() = spec.model.clone().unwrap_or_default();
         rec.escalated.set(true);
         spec.model = Some(m.to_string());
@@ -6355,6 +6364,17 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         spec.on_live = Some(Arc::new(move || crate::holds::probe_ok(&d, &acct, task)));
     }
     spec.env = c.project.agent_env.clone();
+    // The account's endpoint (task 1631), after the project's own environment so the account wins.
+    if let Some(e) =
+        c.d.accounts
+            .iter()
+            .find(|a| a.name == c.project.account)
+            .and_then(|a| a.endpoint.as_ref())
+    {
+        let var = crate::adapter_registry::desc(agent.provider).endpoint_env;
+        spec.env.retain(|(k, _)| k != var);
+        spec.env.push((var.to_string(), e.clone()));
+    }
     if remote_shims {
         crate::agentshim::apply(&mut spec.env, &c.d.cfg.data_dir);
     }

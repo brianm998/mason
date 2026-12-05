@@ -584,7 +584,22 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             _ if blocked.is_some() => "blocked",
             _ => "ok",
         };
+        let avail = crate::availability::availability(&crate::availability::Facts {
+            billing: a.billing,
+            overage: a.overage,
+            hold,
+            snapshot: snap.map(|s| &s.1),
+            server: crate::availability::Server::Unknown,
+            sessions_used: d.broker.used(&llm),
+            sessions_limit: d.broker.limit(&llm).unwrap_or(0),
+            now_ms: now * 1000,
+        });
         providers.push(ProviderStatus {
+            availability: avail.state.name().into(),
+            has_available_until: avail.until_ms.is_some(),
+            available_until_ms: avail.until_ms.unwrap_or(0),
+            availability_reason: avail.reason.clone(),
+            costs_extra_now: avail.costs_extra_now,
             name: a.name.clone(),
             status: status.into(),
             sessions_used: d.broker.used(&llm),

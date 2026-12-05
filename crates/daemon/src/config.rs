@@ -678,6 +678,9 @@ pub struct NodesCfg {
     pub push_runtime: bool,
     pub default: SettingsPatch,
     pub per_node: std::collections::BTreeMap<String, SettingsPatch>,
+    /// `reconnect = "<command>"` of `[nodes.<name>]`: run by the daemon, as the owner, when that
+    /// node is lost. It comes only from the owner's own `daemon.toml`.
+    pub reconnect: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for NodesCfg {
@@ -693,6 +696,7 @@ impl Default for NodesCfg {
             push_runtime: true,
             default: SettingsPatch::default(),
             per_node: std::collections::BTreeMap::new(),
+            reconnect: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -802,6 +806,13 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                 })?;
                 let mut patch = SettingsPatch::default();
                 for (k, x) in t.iter() {
+                    if k == "reconnect" && sub != "default" {
+                        let cmd = x.as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(|| {
+                            format!("daemon.toml: nodes.{sub}.reconnect must be a command, not empty")
+                        })?;
+                        cfg.reconnect.insert(sub.to_string(), cmd.to_string());
+                        continue;
+                    }
                     patch.set(k, x, &format!("nodes.{sub}.{k}"))?;
                 }
                 if sub == "default" {
@@ -1480,6 +1491,7 @@ pub struct AgentCfg {
     /// `[min_tier]` in the overlay: step name -> the weakest tier its session may run on.
     pub min_tier: std::collections::BTreeMap<String, String>,
     pub codex_bin: Option<PathBuf>,
+    pub opencode_bin: Option<PathBuf>,
     /// Models weakest to strongest. A step that ends with no result, or crashes,
     /// is tried again from a fresh session on the next model up. Empty: no change.
     pub ladder: Vec<String>,
@@ -1674,6 +1686,7 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         accounts,
         min_tier,
         codex_bin: s("codex_bin").map(PathBuf::from),
+        opencode_bin: s("opencode_bin").map(PathBuf::from),
         ladder,
         max_retries: doc
             .get("max_retries")
@@ -2964,8 +2977,9 @@ mod tests {
             (Provider::Codex, 2, 2)
         );
         assert_eq!(a.sandbox, mason_adapters::sandbox::SandboxKind::Bubblewrap);
+        let names = crate::adapter_registry::names_text();
         for (extra, want) in [
-            ("provider=\"gemini\"", "`claude` or `codex`"),
+            ("provider=\"gemini\"", names.as_str()),
             ("ladder=\"a\"", "list of model names"),
             (
                 "sandbox=\"docker\"",
@@ -3311,6 +3325,14 @@ mod tests {
         assert!(c.enabled && c.prefer == Prefer::Github);
         assert_eq!(c.static_hosts, ["studio.local:7425", "127.0.0.1:1"]);
         assert_eq!((c.status_every_s, c.lost_after_polls), (2, 3));
+        let r = parse_nodes("[nodes.marmot]\nreconnect = \" ~/fix.sh \"\nmax_jobs = 2\n").unwrap();
+        assert_eq!(
+            r.reconnect.get("marmot").map(String::as_str),
+            Some("~/fix.sh")
+        );
+        assert!(r.per_node.contains_key("marmot"));
+        assert!(parse_nodes("[nodes.marmot]\nreconnect = \"  \"\n").is_err());
+        assert!(parse_nodes("[nodes.marmot]\nreconnect = 3\n").is_err());
         assert!(c.allows("mason") && !c.allows("star") && !c.allows("other"));
         let s = c.settings_for("studio");
         assert_eq!(
