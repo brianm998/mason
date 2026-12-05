@@ -53,6 +53,7 @@ mod node;
 mod phases;
 mod progress;
 mod prompts;
+mod provider_bench;
 mod provider_test;
 mod remote;
 mod remove;
@@ -219,6 +220,7 @@ mason: command-line client for the MASON pipeline
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
+  mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
   mason self                          MASON on its own repository: limits, and changes held for you

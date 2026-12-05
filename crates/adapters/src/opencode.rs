@@ -724,7 +724,11 @@ mod tests {
         assert_eq!(config_of(&d)["permission"]["edit"], "allow");
         assert_eq!(config_of(&d)["permission"]["webfetch"], "deny");
         let has = |k: &str, v: &str| d.env.iter().any(|(e, x)| e == k && x == v);
-        assert!(has("XDG_CONFIG_HOME", "/state/opencode-config"));
+        let want = std::path::Path::new("/state")
+            .join("opencode-config")
+            .display()
+            .to_string();
+        assert!(has("XDG_CONFIG_HOME", &want));
         assert!(has("OPENCODE_DISABLE_AUTOUPDATE", "true"));
     }
 

@@ -915,12 +915,44 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
         "projects": projects,
         "mirrors": mirrors,
         "settings": s.to_json(),
+        "llm": llm_status(d),
         "runtime_sha": d.cfg.runtime_sha,
         "runtimes": installed_runtimes(&d.cfg.data_dir),
         // A runtime that arrived and is taking over (a display; not part of the contract).
         "pending_runtime": d.node.pending_runtime.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         "doctor": d.node.doctor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.to_json()),
     })
+}
+
+/// What this node says of the model server it hosts (`[nodes.<this host>.llm]`, task 1636):
+/// the configuration, whether the server answers and has the model, and the models Ollama has
+/// loaded in memory. `null` when this node hosts none. The server is asked at most once in ten
+/// seconds, on loopback, with a short limit.
+fn llm_status(d: &Daemon) -> Value {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Value)>> =
+        std::sync::Mutex::new(None);
+    let cfg = d.nodes.cfg(&d.cfg.config_dir);
+    let Some((_, llm)) = cfg.llm_for_self(&lan::hostname()) else {
+        return Value::Null;
+    };
+    let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, v)) = g.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(10)
+            && v["port"] == json!(llm.port)
+            && v["model"] == json!(llm.model)
+        {
+            return v.clone();
+        }
+    }
+    let limit = std::time::Duration::from_secs(2);
+    let endpoint = format!("http://127.0.0.1:{}", llm.port);
+    let state = crate::localmodel::probe_within(&endpoint, llm.server, &llm.model, limit);
+    let loaded = (llm.server == crate::providers::ServerKind::Ollama)
+        .then(|| crate::localmodel::ollama_loaded(&endpoint, limit))
+        .flatten();
+    let v = llm.status_json(state, loaded);
+    *g = Some((std::time::Instant::now(), v.clone()));
+    v
 }
 
 /// The runtimes installed here (complete ones), by commit.
