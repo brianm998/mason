@@ -401,6 +401,8 @@ impl<'a> StepRunner<'a> {
                         }
                     }
                     Some(AgentEvent::Text(_)) => go_live(&spec),
+                    // Pieces of a text whose whole arrives as `Text`: nothing to keep.
+                    Some(AgentEvent::TextDelta(_)) => {}
                     Some(ev @ (AgentEvent::Context { .. } | AgentEvent::Compacted { .. })) => {
                         r.context.observe(&ev);
                         if let (Some(f), AgentEvent::Context { .. }) = (&spec.on_agent_event, &ev) {
