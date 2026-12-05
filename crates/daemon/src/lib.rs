@@ -84,6 +84,7 @@ pub mod localmodel;
 pub mod logfmt;
 pub mod longwait;
 pub mod markers;
+pub mod modelbench;
 pub mod monitor_inplace;
 pub mod net;
 pub mod newtests;
