@@ -72,3 +72,7 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
 Store migrations (`crates/store/src/migrations.rs`) are append-only: steps run by index from
 `user_version`. In a merge conflict there keep develop's steps first and put yours after them,
 then append your hash to `crates/store/migrations.lock` (the `migration_lock` test says what).
+
+## Merge conflicts
+
+- A conflict in crates/daemon/src/lib.rs is almost always two `pub mod` lines added at the same place: keep both in alphabetical order, then run `cargo fmt --all` and `cargo check -p mason-daemon` before you submit (#1601, #1611).
