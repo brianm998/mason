@@ -168,28 +168,25 @@ pub fn exit_paths_of(wt: &Path, names: &[String]) -> Vec<String> {
     v
 }
 
-/// The exit scripts a check runs: what `changed` selects (the selector of the runner, from the
-/// worktree), the branch's own, and those that failed since the green. `None` if the selector
-/// failed, in which case the whole selection runs.
+/// The exit scripts a check runs: what the coverage map selects for the files changed between the
+/// green's tree `from` and the tree `to` (only the branch's own files count), the branch's own
+/// scripts, and those that failed since the green. `None` when the selection cannot be made from
+/// the map (no usable map, or the repository cannot say): the check then runs the whole
+/// selection, as it would without a green.
 pub fn exit_scripts_to_run(
     wt: &Path,
-    changed: &[String],
+    from: &str,
+    to: &str,
     branch: &[String],
     failed: &[String],
 ) -> Option<Vec<String>> {
-    let list = scratch("changed-files");
-    std::fs::write(&list, changed.join("\n")).ok()?;
-    let out = std::process::Command::new("bash")
-        .arg("scripts/select-exit-scripts.sh")
-        .env("MASON_EXIT_CHANGED_FILE", &list)
-        .current_dir(wt)
-        .output();
-    let _ = std::fs::remove_file(&list);
-    let out = out.ok().filter(|o| o.status.success())?;
-    let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
+    let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())?;
+    let run = |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(wt, args, stdin);
+    let (sel, every) = crate::exitcov::decide(&run, Some(&map), from, to, Some(branch)).ok()?;
+    let mut v: Vec<String> = sel
+        .scripts(&every)
+        .into_iter()
         .filter(|l| is_runnable_exit(l))
-        .map(String::from)
         .collect();
     v.extend(own_exit_scripts(wt, branch));
     v.extend(exit_paths_of(wt, failed));
