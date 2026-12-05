@@ -766,10 +766,19 @@ fn diagnose(
         ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
     crate::ownersteps::attach_hosts(&contract, d);
     let key = format!("t{}r{}diag{}", task.0, run.0, so_far);
-    if contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
-        .is_err()
-    {
+    let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
+    if let Err(e) = contract.serve(&sock) {
+        // Not silent (task 1675): a session that cannot start leaves the owner a brief and an
+        // alert, not a failed task nobody looks at and a card that never comes.
+        tracing::warn!(task = task.0, sock = %sock.display(), "the diagnosis contract could not be served: {e}");
+        crate::recovery::handoff_without_verdict(
+            d,
+            task,
+            &format!(
+                "the recovery session could not start: its contract socket {} could not be served ({e})",
+                sock.display()
+            ),
+        );
         return;
     }
     spec.env = c.project.agent_env.clone();
