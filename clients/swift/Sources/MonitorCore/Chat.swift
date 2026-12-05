@@ -367,7 +367,7 @@ public struct ChatComposer: Equatable, Sendable {
 public enum ChatPaste {
     public static func fence(_ text: String) -> String {
         var t = text
-        while t.hasSuffix("\n") { t.removeLast() }
+        while let last = t.last, last.isWhitespace { t.removeLast() }
         return "```\n\(t)\n```\n"
     }
 

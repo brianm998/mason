@@ -32,9 +32,18 @@ final class ChatSnapshotTests: XCTestCase {
         return m
     }
 
+    /// The sheet as a whole.
     private func render(_ m: MonitorModel) -> [UInt8]? {
-        let view = OwnerSessionSheet(model: m).environment(\.theme, Theme(dark: false, scale: 1)).frame(width: 640, height: 760)
-        let r = ImageRenderer(content: view)
+        draw(OwnerSessionSheet(model: m).environment(\.chatLazy, false).frame(width: 640, height: 760))
+    }
+
+    /// The transcript alone (no scroll view, which `ImageRenderer` may leave empty).
+    private func renderTranscript(_ m: MonitorModel) -> [UInt8]? {
+        draw(VStack(alignment: .leading) { ChatTranscriptContent(model: m, session: m.ownerSession!, pinned: .constant(true)) }.frame(width: 600, height: 700, alignment: .topLeading))
+    }
+
+    private func draw<V: View>(_ view: V) -> [UInt8]? {
+        let r = ImageRenderer(content: view.environment(\.theme, Theme(dark: false, scale: 1)))
         r.scale = 1
         guard let cg = r.cgImage, cg.width > 100, cg.height > 100 else { return nil }
         return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]).map { [UInt8]($0) }
@@ -50,7 +59,7 @@ final class ChatSnapshotTests: XCTestCase {
 
     func testEachKindDrawsADifferentTranscript() {
         func with(_ message: String) -> [UInt8]? {
-            render(model(#"{"session":{"id":7,"task":12,"kind":"task","state":"open","messages":[\#(message)]}}"#))
+            renderTranscript(model(#"{"session":{"id":7,"task":12,"kind":"task","state":"open","messages":[\#(message)]}}"#))
         }
         let kinds = [
             #"{"id":1,"role":"owner","kind":"owner","text":"fix it"}"#,
@@ -72,7 +81,7 @@ final class ChatSnapshotTests: XCTestCase {
         let live = model(#"{"session":{"id":7,"state":"working","working":true,"partial":"Reading the parser","caps":{"text_deltas":true},"messages":[]}}"#)
         let quiet = model(#"{"session":{"id":7,"state":"working","working":true,"caps":{"text_deltas":false},"messages":[]}}"#)
         let idle = model(#"{"session":{"id":7,"state":"open","working":false,"messages":[]}}"#)
-        guard let a = render(live), let b = render(quiet), let c = render(idle) else { return XCTFail("did not render") }
+        guard let a = renderTranscript(live), let b = renderTranscript(quiet), let c = renderTranscript(idle) else { return XCTFail("did not render") }
         XCTAssertNotEqual(a, b)
         XCTAssertNotEqual(b, c)
         XCTAssertNotEqual(a, c)

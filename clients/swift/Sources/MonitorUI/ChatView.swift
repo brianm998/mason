@@ -3,6 +3,16 @@
 import MonitorCore
 import SwiftUI
 
+/// Whether the transcript is a lazy stack (it is, so the bottom marker tracks scrolling); the
+/// offscreen snapshot tests turn it off because `ImageRenderer` draws no lazy content.
+private struct ChatLazyKey: EnvironmentKey { static let defaultValue = true }
+extension EnvironmentValues {
+    var chatLazy: Bool {
+        get { self[ChatLazyKey.self] }
+        set { self[ChatLazyKey.self] = newValue }
+    }
+}
+
 /// The owner's chat with an agent (s1661), the same for every provider: the transcript from
 /// `ChatRows`, the composer, Stop, and a header with the provider, model and access. The logic is
 /// in MonitorCore (`ChatComposer`, `ChatControls`, `ChatHeader`); this draws it. It shows the
@@ -39,8 +49,8 @@ struct ChatHeaderView: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
-            Text(ChatHeader.line(session, title: session.task.map(model.taskTitle) ?? ""))
-                .font(theme.body(.semibold)).lineLimit(2)
+            LinkedText(model: model, text: ChatHeader.line(session, title: session.task.map(model.taskTitle) ?? ""), font: theme.body(.semibold))
+                .lineLimit(2)
                 .accessibilityIdentifier("chat-header")
             Spacer(minLength: 0)
             if let c = model.chatChoices, !c.accounts.isEmpty { picker(c) }
@@ -88,42 +98,61 @@ struct ChatHeaderView: View {
     }
 }
 
-struct ChatTranscriptView: View {
+/// The rows, the live text, the working indicator and the bottom marker.
+struct ChatTranscriptContent: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let session: OwnerSessionTranscript
     @Binding var pinned: Bool
 
-    private static let bottom = "chat-bottom"
+    static let bottom = "chat-bottom"
+
+    var body: some View {
+        ForEach(ChatRows.rows(session.messages)) { row in
+            ChatRowView(model: model, row: row)
+        }
+        if ChatControls.showsPartial(session) {
+            ChatBubble(model: model, text: session.partial, owner: false)
+                .accessibilityIdentifier("chat-partial")
+        }
+        if ChatControls.showsWorking(session) {
+            HStack(spacing: theme.spacing / 2) {
+                ProgressView().controlSize(.small)
+                Text("Working…").font(theme.small()).foregroundStyle(theme.muted)
+            }
+            .accessibilityIdentifier("chat-working")
+        }
+        Color.clear.frame(height: 1).id(Self.bottom)
+            .onAppear { pinned = true }
+            .onDisappear { pinned = false }
+    }
+}
+
+struct ChatTranscriptView: View {
+    @Environment(\.theme) var theme
+    @Environment(\.chatLazy) var lazy
+    let model: MonitorModel
+    let session: OwnerSessionTranscript
+    @Binding var pinned: Bool
+
+    private var content: ChatTranscriptContent { ChatTranscriptContent(model: model, session: session, pinned: $pinned) }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: theme.spacing) {
-                    ForEach(ChatRows.rows(session.messages)) { row in
-                        ChatRowView(model: model, row: row)
+                Group {
+                    if lazy {
+                        LazyVStack(alignment: .leading, spacing: theme.spacing) { content }
+                    } else {
+                        VStack(alignment: .leading, spacing: theme.spacing) { content }
                     }
-                    if ChatControls.showsPartial(session) {
-                        ChatBubble(model: model, text: session.partial, owner: false)
-                            .accessibilityIdentifier("chat-partial")
-                    }
-                    if ChatControls.showsWorking(session) {
-                        HStack(spacing: theme.spacing / 2) {
-                            ProgressView().controlSize(.small)
-                            Text("Working…").font(theme.small()).foregroundStyle(theme.muted)
-                        }
-                        .accessibilityIdentifier("chat-working")
-                    }
-                    Color.clear.frame(height: 1).id(Self.bottom)
-                        .onAppear { pinned = true }
-                        .onDisappear { pinned = false }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(minHeight: 280)
-            .onChange(of: session.messages) { if pinned { proxy.scrollTo(Self.bottom, anchor: .bottom) } }
-            .onChange(of: session.partial) { if pinned { proxy.scrollTo(Self.bottom, anchor: .bottom) } }
-            .onAppear { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+            .onChange(of: session.messages) { if pinned { proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom) } }
+            .onChange(of: session.partial) { if pinned { proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom) } }
+            .onAppear { proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom) }
         }
     }
 }
