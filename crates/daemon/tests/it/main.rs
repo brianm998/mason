@@ -106,6 +106,7 @@ mod process;
 mod projsettings;
 mod prompt_packs;
 mod proposals;
+mod protected_approval;
 mod protocol;
 mod provider_fields;
 mod provider_pause;

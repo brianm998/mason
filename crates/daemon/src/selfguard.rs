@@ -6,8 +6,12 @@
 //! - **Holds.** Before a self-change joins the landing queue, the running
 //!   version's compiled rules (`protect`) look at its diff. If it touches a gate,
 //!   guard, budget, verdict or trust file, or weakens one anywhere (a removed
-//!   assertion, a raised limit, a broadened skip), the task waits for the owner,
-//!   and the approval is for that exact diff.
+//!   assertion, a raised limit, a broadened skip), the task waits for the owner only
+//!   when the project has `holds = "owner"`, and the approval is for that exact diff.
+//!   Under the default `holds = "review"` a protected-only change lands without a wait and
+//!   a weakening one goes back to the agent. In owner mode the owner can approve a task's
+//!   protected-only change in advance (`mason task approve-protected`); that never covers
+//!   a weakening finding or an unreadable change.
 //! - **Limits.** Open self-tasks (not those held behind a blocker, nor proposed ones), tasks per week and agent steps per period are
 //!   capped for the work MASON starts for itself (agent proposals, self-filed fixes,
 //!   outside issues); filing past a cap is refused with the number and the limit.
@@ -195,6 +199,62 @@ pub fn waive_weakening(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<Strin
     Ok(hash)
 }
 
+/// The owner turns "approve protected file changes" on or off for a task (task 1714).
+/// Returns what the flag does: under `holds = "review"` nothing, because nothing waits.
+pub fn set_protected_approval(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    on: bool,
+    who: &str,
+) -> Result<&'static str, (u16, String)> {
+    if !crate::attention::is_owner(d, who) {
+        crate::attention::intervene(
+            d,
+            "refused_answer",
+            Some(task),
+            who,
+            "not the owner's identity",
+            "",
+        );
+        return Err((
+            403,
+            format!("{who:?} is not the owner's identity; only the owner can approve protected file changes"),
+        ));
+    }
+    let w = d.world().map_err(|e| (500, e.to_string()))?;
+    let t = w
+        .tasks
+        .get(&task)
+        .ok_or((404, format!("no task #{}", task.0)))?;
+    let p = d
+        .project(t.project)
+        .ok_or((404, "the task's project is gone".to_string()))?;
+    let Some(cfg) = p.self_cfg.as_ref() else {
+        return Err((
+            409,
+            "this project has no protected files (no [self] section)".into(),
+        ));
+    };
+    d.store
+        .set_protected_approval(task.0, on, who, now_ms())
+        .map_err(|e| (500, e.to_string()))?;
+    crate::attention::intervene(
+        d,
+        "protected_approval",
+        Some(task),
+        who,
+        if on { "on" } else { "off" },
+        "",
+    );
+    d.landing().wake();
+    d.poke();
+    Ok(if cfg.holds == crate::config::Holds::Owner {
+        "in effect: holds = owner"
+    } else {
+        "none: holds = review"
+    })
+}
+
 /// One finding as the agent reads it: file, line and rule.
 pub fn describe_finding(f: &protect::Finding) -> String {
     match f.line {
@@ -223,6 +283,7 @@ pub fn gate(c: &Ctx) -> Gate {
                 c,
                 &format!("its change could not be read ({e})"),
                 "unreadable",
+                false,
             );
         }
     };
@@ -243,7 +304,20 @@ pub fn gate(c: &Ctx) -> Gate {
     }
     let hash = protect::diff_hash(&ch.diff);
     if owner_decides {
-        return wait_for_owner(c, &why, &hash);
+        // The owner's "approve protected file changes" covers a protected-only change; it never
+        // covers a weakening finding (those keep the exact-diff approval or the waiver).
+        let coverable = found.weakening.is_empty();
+        if coverable {
+            if let Ok(Some(by)) = d.store.protected_approval(c.task.0) {
+                if d.store.put_hold(c.task.0, &hash, &why, now_ms()).is_ok() {
+                    let _ = d
+                        .store
+                        .approve_hold(c.task.0, &format!("{by} (in advance)"), now_ms());
+                }
+                return Gate::Go;
+            }
+        }
+        return wait_for_owner(c, &why, &hash, coverable);
     }
     if !found.weakening.is_empty() && !waiver_covers(d, c.task, &hash) {
         let list: Vec<String> = found
@@ -275,7 +349,9 @@ pub fn gate(c: &Ctx) -> Gate {
     Gate::Go
 }
 
-fn wait_for_owner(c: &Ctx, why: &str, hash: &str) -> Gate {
+/// `flag_releases`: the owner's per-task "approve protected file changes" ends this wait when
+/// turned on (false for an unreadable change or one with a weakening finding).
+fn wait_for_owner(c: &Ctx, why: &str, hash: &str, flag_releases: bool) -> Gate {
     let d = &c.d;
     let hold = match d.store.put_hold(c.task.0, hash, why, now_ms()) {
         Ok(h) => h,
@@ -290,7 +366,7 @@ fn wait_for_owner(c: &Ctx, why: &str, hash: &str) -> Gate {
         c.project_id,
         &key,
         "needs_you",
-        &format!("Task #{} changes MASON's own rules and waits for your approval: {why}. Approve with `mason task approve {}`.", c.task.0, c.task.0),
+        &format!("Task #{} changes MASON's own rules and waits for your approval: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change.", c.task.0, c.task.0, c.task.0),
     );
     d.poke();
     let waited = c.emit(EventKind::WaitStarted {
@@ -310,6 +386,14 @@ fn wait_for_owner(c: &Ctx, why: &str, hash: &str) -> Gate {
             .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash)
         {
             break Gate::Go;
+        }
+        if flag_releases {
+            if let Ok(Some(by)) = d.store.protected_approval(c.task.0) {
+                let _ = d
+                    .store
+                    .approve_hold(c.task.0, &format!("{by} (in advance)"), now_ms());
+                break Gate::Go;
+            }
         }
     };
     d.landing().clear(c.project_id, &key);

@@ -799,3 +799,13 @@ compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.approve-protected]
+description = "Task detail of a MASON-own project in holds = owner mode shows 'Approve protected file changes', an owner-only toggle that lets this task's protected-only change land without waiting (turning it on releases a waiting task); a weakening or unreadable change still waits for its own approval (#1714)"
+swift = "done"
+compose = "done"
+ios = "todo"
+ios_reason = "Not in the first pass (#1714): the phone layout's task page does not draw the owner's approval controls yet"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no task page controls for it yet"
+platform_reason = "The desktop monitors first (#1714); the phone apps get it when the owner asks for it"

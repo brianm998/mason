@@ -93,6 +93,8 @@ mason: command-line client for the MASON pipeline
   mason task brief <id>               the recovery brief a hand-off left on a failed or stuck task (what failed, what was tried, how to resume)
   mason task diagnosis <id> [apply|dismiss N]   what the diagnosis agent said about a failed task;
                                       apply (its recommended option) or dismiss a pending one
+  mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
+                                      advance (holds = owner), or stop doing so
   mason task waive-weakening <id>           owner only: accept the branch's weakening findings for
                                       its current diff (a later commit needs a new waiver)
   mason task approve <id> [--priority P]   let a proposed or deferred task start (queued at P: urgent,
@@ -4415,6 +4417,26 @@ fn main() {
                         Some(p) => println!("Approved task #{id} at priority {p}"),
                         None => println!("Approved task #{id}"),
                     }
+                }
+                "approve-protected" => {
+                    let id = task_id(&mut a);
+                    let off = a.flag("--off");
+                    finish(&a);
+                    if std::env::var("MASON_AS").is_err() {
+                        if let Ok(u) = std::env::var("USER") {
+                            std::env::set_var("MASON_AS", u);
+                        }
+                    }
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/approve-protected"),
+                        Some(&json!({"on": !off})),
+                    ));
+                    println!(
+                        "Task #{id}: approve protected file changes {} ({})",
+                        if off { "off" } else { "on" },
+                        r["effect"].as_str().unwrap_or("")
+                    );
                 }
                 "waive-weakening" => {
                     let id = task_id(&mut a);

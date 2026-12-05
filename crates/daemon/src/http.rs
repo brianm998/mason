@@ -256,6 +256,17 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             Value::Null,
             |h| json!({"reasons": h.reasons, "approved_by": h.approved_by, "since": h.at}),
         );
+        v["protected_approval"] =
+            json!(d.store.protected_approval(t.id.0).ok().flatten().is_some());
+        v["holds"] = json!(d
+            .project(t.project)
+            .and_then(|p| p.self_cfg.as_ref().map(|c| {
+                if c.holds == crate::config::Holds::Owner {
+                    "owner"
+                } else {
+                    "review"
+                }
+            })));
         v["circling"] = crate::circling::of_task(d, t.id).map_or(Value::Null, |c| {
             json!({
                 "runs": c.runs, "since_ms": c.since_ms,
@@ -1203,6 +1214,34 @@ async fn decide_diagnosis(
         .await
         .map_err(pool_err)??;
     Ok(Json(json!({"ok": true, "said": said})))
+}
+
+/// The owner approves (or stops approving) a task's protected file changes in advance (#1714).
+async fn approve_protected(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let who = headers
+        .get("x-mason-as")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let on = body
+        .as_ref()
+        .and_then(|b| b["on"].as_bool())
+        .unwrap_or(true);
+    let d2 = d.clone();
+    let effect = d
+        .pool
+        .run(move || {
+            crate::selfguard::set_protected_approval(&d2, TaskId(id), on, &who)
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"ok": true, "on": on, "effect": effect})))
 }
 
 /// The owner waives the weakening refusal for the branch's current diff (#1600).
@@ -5113,6 +5152,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/diagnoses/{did}/{what}", post(decide_diagnosis))
         .route("/tasks/{id}/approve", post(approve))
         .route("/tasks/{id}/waive-weakening", post(waive_weakening))
+        .route("/tasks/{id}/approve-protected", post(approve_protected))
         .route("/tasks/{id}/reject", post(reject))
         .route("/tasks/{id}/defer", post(defer_task))
         .route("/tasks/{id}/undefer", post(undefer_task))

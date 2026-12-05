@@ -1424,8 +1424,19 @@ fn make_fix(
         files.len()
     );
     if !protected.is_empty() {
+        // Only `holds = "owner"` stops a protected change for the owner; under the default
+        // `review` nothing waits, so say that rather than promise a wait (task 1714).
+        let reviewed = p
+            .self_cfg
+            .as_ref()
+            .is_some_and(|c| c.holds == crate::config::Holds::Review);
         line.push_str(&format!(
-            "; it changes protected paths and waits for your approval: {}",
+            "; it changes protected paths and {}: {}",
+            if reviewed {
+                "nothing waits for you under holds = review, so look at it before you push it"
+            } else {
+                "waits for your approval"
+            },
             protected.join(", ")
         ));
     }
