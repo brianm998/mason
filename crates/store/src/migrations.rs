@@ -1115,6 +1115,20 @@ const STEPS: &[&str] = &[
     // Rows from before read as their role (kind '').
     "ALTER TABLE owner_messages ADD COLUMN kind TEXT NOT NULL DEFAULT '';
      ALTER TABLE owner_messages ADD COLUMN meta TEXT NOT NULL DEFAULT '';",
+    // The owner chat's settings (task 1621): the model, effort and access the owner chose, the
+    // newest message the current account's adapter session was told of, and the adapter sessions
+    // kept for the accounts the owner switched away from. Additive.
+    "ALTER TABLE owner_sessions ADD COLUMN model TEXT NOT NULL DEFAULT '';
+     ALTER TABLE owner_sessions ADD COLUMN effort TEXT NOT NULL DEFAULT '';
+     ALTER TABLE owner_sessions ADD COLUMN access TEXT NOT NULL DEFAULT 'read_only';
+     ALTER TABLE owner_sessions ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE owner_session_accounts (
+         session         INTEGER NOT NULL,
+         account         TEXT NOT NULL,
+         adapter_session TEXT NOT NULL,
+         seen            INTEGER NOT NULL DEFAULT 0,
+         PRIMARY KEY (session, account)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
