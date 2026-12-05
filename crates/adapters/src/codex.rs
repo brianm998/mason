@@ -104,7 +104,9 @@ impl CodexAdapter {
         // inside the worktree and nowhere else. Network stays off in both.
         args.extend([
             "-s".into(),
-            if spec.step.read_only() {
+            if spec.access == Some(mason_adapter_api::Access::ReadOnly)
+                || (spec.access.is_none() && spec.step.read_only())
+            {
                 "read-only"
             } else {
                 "workspace-write"
@@ -178,6 +180,9 @@ impl AgentAdapter for CodexAdapter {
             reads_instructions: vec!["AGENTS.md".into()],
             skills: false,
             guard_hook: false,
+            read_only_mode: true,
+            model_on_resume: false,
+            models: vec![],
         }
     }
 
@@ -365,6 +370,28 @@ mod tests {
             .flat_map(|l| crate::claude::parse_line(l, &mut st))
             .collect();
         (ev, st)
+    }
+
+    #[test]
+    fn an_owner_chats_access_maps_to_the_sandbox() {
+        use mason_adapter_api::{Access, SessionSpec};
+        let a = CodexAdapter::new("codex", "mcp", "state");
+        let sandbox = |step: StepKind, access: Option<Access>| {
+            let mut sp = SessionSpec::new(step, "hi", "/tmp");
+            sp.access = access;
+            let c = a.build_command(&sp, None).unwrap();
+            let at = c.args.iter().position(|x| x == "-s").unwrap();
+            c.args[at + 1].clone()
+        };
+        assert_eq!(sandbox(StepKind::Chat, Some(Access::ReadOnly)), "read-only");
+        assert_eq!(
+            sandbox(StepKind::Chat, Some(Access::Write)),
+            "workspace-write"
+        );
+        // No choice: the step kind decides, as before.
+        assert_eq!(sandbox(StepKind::Chat, None), "workspace-write");
+        assert_eq!(sandbox(StepKind::Review, None), "read-only");
+        assert!(a.capabilities().read_only_mode);
     }
 
     #[test]

@@ -5434,7 +5434,7 @@ pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
         step: &c.step.name,
         port_file: Some(ports.join(EGRESS_PORT)),
     };
-    adapter_logged(&c.d, &c.project, &c.wt, log)
+    adapter_logged(&c.d, &c.project, &c.wt, log, None)
 }
 
 /// The connections the network allowlist refused (s1413): in a task's directory for its
@@ -5506,12 +5506,29 @@ pub(crate) fn adapter_for(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log)
+    adapter_logged(d, project, wt, log, None)
 }
 
-/// The adapter name and capabilities a project's agent has, without starting anything.
-pub(crate) fn provider_caps(project: &ProjectCfg) -> (&'static str, mason_adapter_api::AgentCaps) {
-    let a: Box<dyn AgentAdapter> = (crate::adapter_registry::desc(project.agent().provider).bare)();
+/// The same, on an account the owner chose for the chat (task 1621): that account's adapter
+/// and billing instead of the project's.
+pub(crate) fn adapter_for_account(
+    d: &Daemon,
+    project: &ProjectCfg,
+    wt: &std::path::Path,
+    account: &str,
+    provider: Provider,
+) -> Box<dyn AgentAdapter> {
+    let log = EgressLog {
+        log: d.cfg.data_dir.join(EGRESS_LOG),
+        step: "session",
+        port_file: None,
+    };
+    adapter_logged(d, project, wt, log, Some((account, provider)))
+}
+
+/// The adapter name and capabilities of a provider.
+pub(crate) fn provider_caps_of(p: Provider) -> (&'static str, mason_adapter_api::AgentCaps) {
+    let a: Box<dyn AgentAdapter> = (crate::adapter_registry::desc(p).bare)();
     (a.name(), a.capabilities())
 }
 
@@ -5520,8 +5537,11 @@ fn adapter_logged(
     project: &ProjectCfg,
     wt: &std::path::Path,
     log: EgressLog,
+    chosen: Option<(&str, Provider)>,
 ) -> Box<dyn AgentAdapter> {
     let agent = project.agent();
+    let account_name = chosen.map_or(project.account.as_str(), |c| c.0);
+    let provider = chosen.map_or(agent.provider, |c| c.1);
     let host = HostLaunch {
         host_bin: d.cfg.host_bin.clone(),
         root: d.cfg.hosts_dir(),
@@ -5540,7 +5560,7 @@ fn adapter_logged(
         p.extra.push(project.path.join(".git"));
         p
     });
-    let acct = d.accounts.iter().find(|a| a.name == project.account);
+    let acct = d.accounts.iter().find(|a| a.name == account_name);
     let local = acct
         .and_then(|a| crate::localmodel::place(d, a))
         .and_then(|p| p.ok());
@@ -5553,22 +5573,23 @@ fn adapter_logged(
         })
         .zip(sandbox.as_mut())
         .and_then(|(hosts, p)| open_egress(hosts, log, d.cfg.sockets_dir(), p));
-    let skills = crate::adapter_registry::desc(agent.provider)
-        .skills
-        .then(|| mason_adapters::skills::Skills {
-            // From the base commit, never the worktree (s1153).
-            project: crate::skills::load(project),
-            user: !agent.user_skills_off,
-        });
+    let skills =
+        crate::adapter_registry::desc(provider)
+            .skills
+            .then(|| mason_adapters::skills::Skills {
+                // From the base commit, never the worktree (s1153).
+                project: crate::skills::load(project),
+                user: !agent.user_skills_off,
+            });
     // The definition is the base commit's too, so a task cannot change what its own edits
     // are checked with (s1427).
     let edit_checks = d
         .project_id_by_name(&project.id)
         .map(|p| d.current_def(p).edit_check.clone())
         .unwrap_or_default();
-    (crate::adapter_registry::desc(agent.provider).build)(&crate::adapter_registry::Build {
+    (crate::adapter_registry::desc(provider).build)(&crate::adapter_registry::Build {
         project,
-        account: &project.account,
+        account: account_name,
         mcp_bin: d.cfg.mcp_bin.clone(),
         state_dir: d.cfg.agent_state_dir(),
         config_dir: d.cfg.config_dir.clone(),
@@ -5580,7 +5601,7 @@ fn adapter_logged(
         env_file: d
             .accounts
             .iter()
-            .find(|a| a.name == project.account)
+            .find(|a| a.name == account_name)
             .and_then(|a| a.env_file.clone()),
         api_key_only: d.accounts.iter().any(|a| {
             a.name == project.account
