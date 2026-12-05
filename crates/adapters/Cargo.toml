@@ -44,6 +44,11 @@ path = "src/bin/fake-claude.rs"
 name = "fake-codex"
 path = "src/bin/fake-codex.rs"
 
+# A scripted stand-in for the `agy` (Antigravity) CLI: prints stream-json lines,
+# calls the contract socket, and answers `agy usage --output-format json`.
+[[bin]]
+name = "fake-agy"
+path = "src/bin/fake-agy.rs"
 # A scripted stand-in for the `opencode` CLI: prints `opencode run --format json`
 # events and calls the contract socket.
 [[bin]]

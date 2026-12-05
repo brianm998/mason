@@ -1,0 +1,4 @@
+{"type":"init","session_id":"agy-session-1","model":"gemini-3-pro"}
+{"type":"message","role":"user","content":"ping"}
+{"type":"message","role":"assistant","content":"pong"}
+{"type":"result","status":"success","stats":{"total_tokens":124,"input_tokens":120,"output_tokens":4,"cached":100}}

@@ -2,6 +2,7 @@
 
 //! Built-in adapters and the step runner.
 
+pub mod antigravity;
 pub mod bench;
 pub mod ci_infra;
 pub mod claude;
