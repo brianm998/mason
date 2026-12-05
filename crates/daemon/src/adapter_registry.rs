@@ -78,6 +78,22 @@ fn codex_bin(p: &ProjectCfg) -> Option<PathBuf> {
     p.agent().codex_bin
 }
 
+fn agy_bin(p: &ProjectCfg) -> Option<PathBuf> {
+    p.agent().agy_bin
+}
+
+fn build_agy(b: &Build) -> Box<dyn AgentAdapter> {
+    use mason_adapters::antigravity::AntigravityAdapter;
+    let bin = agy_bin(b.project).unwrap_or_else(|| PathBuf::from("agy"));
+    let mut a = AntigravityAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
+    if let Some(h) = b.host.clone() {
+        a = a.with_host(h);
+    }
+    a.sandbox = b.sandbox.clone();
+    a.egress = b.egress.clone();
+    Box::new(a)
+}
+
 fn opencode_bin(p: &ProjectCfg) -> Option<PathBuf> {
     p.agent().opencode_bin
 }
@@ -183,6 +199,34 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         env_file: false,
         endpoint_env: "OPENAI_BASE_URL",
     },
+    // Google Antigravity CLI on a personal account's free plan. Not checked against the
+    // real CLI (docs/stages/s1639.md). The host is the one Gemini CLI used for the same
+    // account type, not one recorded from `agy`; the free plan has no overage or credits.
+    AdapterDesc {
+        name: "agy",
+        bin_key: "agy_bin",
+        default_host: "cloudcode-pa.googleapis.com",
+        billing: &[Billing::Free],
+        skills: false,
+        bin: agy_bin,
+        effort_levels: || {
+            mason_adapters::antigravity::EFFORT_LEVELS
+                .map(String::from)
+                .to_vec()
+        },
+        bare: || {
+            Box::new(mason_adapters::antigravity::AntigravityAdapter::new(
+                "agy", "", "",
+            ))
+        },
+        build: build_agy,
+        login_note: "a step that finds the agy CLI signed out stops with \"Not logged in\"",
+        default_tier: Tier::Strong,
+        default_context: 1_000_000,
+        default_where: Where::Remote,
+        env_file: false,
+        endpoint_env: "GOOGLE_GEMINI_BASE_URL",
+    },
     AdapterDesc {
         name: "opencode",
         bin_key: "opencode_bin",
@@ -211,7 +255,7 @@ pub static ADAPTERS: &[AdapterDesc] = &[
     },
 ];
 
-/// The registered names, in the form an error text lists them: `` `claude` or `codex` ``.
+/// The registered names, in the form an error text lists them: `` `claude`, `codex` or `agy` ``.
 pub fn names_text() -> String {
     let v: Vec<String> = ADAPTERS.iter().map(|a| format!("`{}`", a.name)).collect();
     match v.split_last() {
@@ -251,7 +295,13 @@ mod tests {
             assert!(!a.default_host.is_empty(), "{} has no network host", a.name);
             assert!(!a.bin_key.is_empty(), "{} has no binary key", a.name);
             assert!(!a.billing.is_empty(), "{} has no billing kind", a.name);
-            assert!(!(a.effort_levels)().is_empty(), "{} has no efforts", a.name);
+            // An adapter whose CLI has no effort setting (agy) lists none: any effort an
+            // account names for it is refused.
+            assert!(
+                !(a.effort_levels)().is_empty() || a.name == "agy",
+                "{} has no efforts",
+                a.name
+            );
             assert!(!a.login_note.is_empty());
             let p = lookup(a.name).unwrap();
             assert_eq!(desc(p).name, a.name);
