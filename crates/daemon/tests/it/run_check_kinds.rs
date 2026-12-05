@@ -137,13 +137,13 @@ fn run(def: &str, edit: &str, names: &[&str]) -> String {
     render_logs(&d, t.0)
 }
 
-/// The blocks of the logs that belong to the agent's own `run_check` calls: its turn and the runs
-/// the checks made (`...-check-...`), not the test step that follows its submission.
+/// The agent's own turn and the runs of the check suites (`-check-cargo-...`), not the test step
+/// that follows its submission, whose suites (`full`, `exits`) the checks must not run.
 fn checks_only(logs: &str) -> String {
     logs.split("=== step run")
         .filter(|b| {
             let head = b.lines().next().unwrap_or_default();
-            head.contains("(agent)") || head.contains("-check-")
+            head.contains("(agent)") || head.contains("-check-cargo-")
         })
         .collect::<Vec<_>>()
         .join("=== step run")
