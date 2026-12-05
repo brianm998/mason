@@ -469,6 +469,27 @@ fn a_suite_may_have_its_own_build_and_it_must_not_be_empty() {
         .any(|m| m.contains("suite.unit.build") && m.contains("must be a string")));
 }
 
+// s1645: MASON's own definition turns on the after-edit syntax check for Rust.
+#[test]
+fn masons_own_definition_has_the_rust_edit_check() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.mason/mason.toml"
+    ))
+    .unwrap();
+    let d = parse(&text).unwrap();
+    assert!(validate(&d, &Capabilities::now()).is_empty());
+    let rust: Vec<_> = d
+        .edit_check
+        .iter()
+        .filter(|c| c.language == "rust")
+        .collect();
+    assert_eq!(rust.len(), 1);
+    assert_eq!(rust[0].globs, ["**/*.rs"]);
+    assert_eq!(rust[0].command.last().map(String::as_str), Some("{file}"));
+    assert!(rust[0].command.iter().any(|a| a == "--check"));
+}
+
 // s178: MASON's own definition runs three suites, and the impact map picks them by path.
 #[test]
 fn masons_own_impact_map_selects_suites_by_path() {

@@ -1,0 +1,2 @@
+{"type":"error","severity":"error","message":"Please sign in with Google to continue."}
+{"type":"result","status":"error","error":{"type":"AuthRequired","message":"Please sign in with Google to continue."}}

@@ -17,7 +17,7 @@ fn free_and_credits_accounts_show_their_description() {
          endpoint = \"http://127.0.0.1:8080\"\nenv_file = \"local.env\"\npriority = 1\n\
          tier = \"local\"\nspeed_tps = 40\ncontext = 128000\n\
          [provider.prepaid]\nadapter = \"claude\"\nbilling = \"credits\"\n\
-         monthly_credit_usd = 100\ncycle_day = 15\n",
+         monthly_credit_usd = 100\ncycle_day = 15\nenv_file = \"local.env\"\n",
     )
     .unwrap();
     s.write_project("scratch", "test -f hello.txt", "account = \"prepaid\"");

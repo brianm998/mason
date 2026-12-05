@@ -280,6 +280,11 @@ pub enum Outcome {
     NotLoggedIn {
         detail: String,
     },
+    /// The Console organization's prepaid credits are used up ("credit balance is too
+    /// low"). A hold on the account until its next cycle, never a failure of the task.
+    CreditsExhausted {
+        detail: String,
+    },
     Crash {
         detail: String,
     },
