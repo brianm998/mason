@@ -121,6 +121,8 @@ mason: command-line client for the MASON pipeline
                                       session), and what self-correction did and why (plain `mason health` is the report below)
   mason pause [--project P] [--mode all|claims|landing] --for 2h   hold work back (all stops at the next step)
   mason resume [--project P] [--mode M] | mason pause list
+  mason provider pause <account> [--for 2h] [--reason R] | mason provider resume <account>
+                                      pause an LLM provider (no new session starts on it; running ones finish), or resume it
   mason account hold <name> [--for 2h] [--reason R] | mason account release <name>
                                       hold an LLM account by hand, or release a hold now (try again at once)
   mason alerts [--all]                what needs a look right now (and, with --all, what already cleared)
@@ -705,7 +707,8 @@ fn main() {
             )),
         }
     }
-    if cmd == "provider" {
+    if cmd == "provider" && !matches!(a.rest.first().map(String::as_str), Some("pause" | "resume"))
+    {
         exit(provider_test::run(
             std::mem::take(&mut a.rest),
             &config_dir,
@@ -1764,37 +1767,60 @@ fn main() {
                 );
             }
         },
-        "account" => {
-            let sub = a
-                .pos()
-                .unwrap_or_else(|| die("account hold <name> | account release <name>"));
+        "account" | "provider" => {
+            let sub = a.pos().unwrap_or_else(|| {
+                die("provider pause <account> | provider resume <account> (or account hold|release)")
+            });
             let name = a.pos().unwrap_or_else(|| die("which account?"));
             let by = std::env::var("MASON_AS")
                 .or_else(|_| std::env::var("USER"))
                 .unwrap_or_default();
             match sub.as_str() {
-                "hold" => {
+                "hold" | "pause" => {
+                    let paused = sub == "pause";
                     let for_s = a
                         .opt("--for")
                         .and_then(|v| mason_definition::model::parse_duration(&v))
                         .map(|d| d.as_secs());
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    // `--reason` is read as a global option before the command, so it arrives in the environment.
+                    let reason = a
+                        .opt("--reason")
+                        .or_else(|| std::env::var("MASON_REASON").ok())
+                        .unwrap_or_default();
                     finish(&a);
+                    let path = if paused {
+                        format!("/providers/{name}/pause")
+                    } else {
+                        "/account/hold".to_string()
+                    };
                     or_die(d.call(
                         "POST",
-                        "/account/hold",
+                        &path,
                         Some(&json!({"account": name, "for_s": for_s, "reason": reason, "by": by})),
                     ));
-                    println!("Held {name}: no new session starts on it. `mason account release {name}` lifts it.");
+                    if paused {
+                        println!("Paused {name}: no new session starts on it; running ones finish. `mason provider resume {name}` lifts it.");
+                    } else {
+                        println!("Held {name}: no new session starts on it. `mason account release {name}` lifts it.");
+                    }
                 }
-                "release" => {
+                "release" | "resume" => {
                     finish(&a);
-                    let r = or_die(d.call(
-                        "POST",
-                        "/account/release",
-                        Some(&json!({"account": name, "by": by})),
-                    ));
-                    if r["released"].as_bool().unwrap_or(false) {
+                    let resume = sub == "resume";
+                    let path = if resume {
+                        format!("/providers/{name}/resume")
+                    } else {
+                        "/account/release".to_string()
+                    };
+                    let r =
+                        or_die(d.call("POST", &path, Some(&json!({"account": name, "by": by}))));
+                    if resume {
+                        if r["resumed"].as_bool().unwrap_or(false) {
+                            println!("Resumed {name}: waiting tasks try again now.");
+                        } else {
+                            println!("{name} was not paused.");
+                        }
+                    } else if r["released"].as_bool().unwrap_or(false) {
                         println!("Released {name}: waiting tasks try again now.");
                     } else {
                         println!("{name} was not held.");
