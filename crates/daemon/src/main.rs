@@ -34,6 +34,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("covmap-job") {
         std::process::exit(mason_daemon::covmap::job_main());
     }
+    // `masond exitcov-job`: what a runner runs to measure exit scripts for the coverage map.
+    if std::env::args().nth(1).as_deref() == Some("exitcov-job") {
+        std::process::exit(mason_daemon::exitcov_job::job_main());
+    }
     // `masond contentscan`: the secret and banned-word scan, by hand.
     if std::env::args().nth(1).as_deref() == Some("contentscan") {
         let args: Vec<String> = std::env::args().skip(2).collect();
@@ -64,6 +68,23 @@ fn main() {
         sibling("mason-mcp"),
     );
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `masond exitcov-request [--data-dir D]`: ask the running daemon to make the exit-script
+    // coverage map now (the first one after a deploy).
+    if args.first().map(String::as_str) == Some("exitcov-request") {
+        let data = args
+            .iter()
+            .position(|a| a == "--data-dir")
+            .and_then(|i| args.get(i + 1))
+            .map_or_else(|| cfg.data_dir.clone(), PathBuf::from);
+        std::process::exit(mason_daemon::exitcov_job::request_main(&data));
+    }
+    // `masond exitcov-select [--map FILE] BASE HEAD`: what a change selects, and why.
+    if args.first().map(String::as_str) == Some("exitcov-select") {
+        std::process::exit(mason_daemon::exitcov_job::select_main(
+            &args[1..],
+            &cfg.data_dir,
+        ));
+    }
     // `masond selftest --db COPY`: what a new build proves before it takes over.
     if args.first().map(String::as_str) == Some("selftest") {
         let db = args

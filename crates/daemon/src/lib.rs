@@ -61,6 +61,8 @@ pub mod earlyred;
 pub mod editor;
 pub mod edits;
 pub mod exhausted;
+pub mod exitcov;
+pub mod exitcov_job;
 pub mod fdlimit;
 pub mod file_hold;
 pub mod fixsync;
