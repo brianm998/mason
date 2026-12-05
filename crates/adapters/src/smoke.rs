@@ -113,6 +113,7 @@ pub fn dialect_name(d: Dialect) -> &'static str {
 pub fn event_kind(e: &AgentEvent) -> &'static str {
     match e {
         AgentEvent::Text(_) => "text",
+        AgentEvent::TextDelta(_) => "text_delta",
         AgentEvent::ToolCall { .. } => "tool_call",
         AgentEvent::FileEdit { .. } => "file_edit",
         AgentEvent::Plan { .. } => "plan",

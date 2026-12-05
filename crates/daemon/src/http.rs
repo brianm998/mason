@@ -3498,6 +3498,22 @@ async fn owner_session_show(
         .iter()
         .map(crate::usersession::message_json)
         .collect::<Vec<_>>());
+    // The text the agent is writing now (not stored), and what its adapter can do.
+    v["partial"] = json!(d
+        .owner_partial
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+        .unwrap_or_default());
+    let d3 = d.clone();
+    let p = d
+        .pool
+        .run(move || crate::usersession::provider_json(&d3, &s))
+        .await
+        .map_err(pool_err)?;
+    v["provider"] = p.as_ref().map_or(Value::Null, |p| p["provider"].clone());
+    v["caps"] = p.map_or(Value::Null, |p| p["caps"].clone());
     Ok(Json(json!({"session": v})))
 }
 
@@ -3559,6 +3575,23 @@ async fn health_history(
         .await
         .map_err(pool_err)?;
     Ok(Json(v))
+}
+
+/// Stop the turn in flight; the session stays open and the next message resumes it.
+async fn owner_session_stop(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "stop a turn")?;
+    let d2 = d.clone();
+    let stopped = d
+        .pool
+        .run(move || crate::usersession::stop(&d2, id))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({"stopped": stopped})))
 }
 
 async fn owner_session_end(
@@ -5060,6 +5093,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/sessions", get(owner_sessions_list))
         .route("/sessions/{id}", get(owner_session_show))
         .route("/sessions/{id}/messages", post(owner_session_post))
+        .route("/sessions/{id}/stop", post(owner_session_stop))
         .route("/sessions/{id}/end", post(owner_session_end))
         .route("/health/pipeline", get(health_report))
         .route("/health/check", post(health_check))

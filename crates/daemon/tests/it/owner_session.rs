@@ -58,6 +58,8 @@ fn roles(d: &Arc<Daemon>, id: u64) -> Vec<(String, String)> {
         .owner_messages(id, 0)
         .unwrap()
         .into_iter()
+        // The turn's status row (model, tokens) is not a line of the conversation.
+        .filter(|m| m.kind != "status")
         .map(|m| (m.role, m.text))
         .collect()
 }

@@ -49,6 +49,8 @@ struct Sub {
     row_bodies: bool,
     /// The monitor's selected projects, for the landing cards (empty: all).
     projects: Vec<String>,
+    /// The owner chat session whose updates are pushed (0: none).
+    session: u64,
 }
 
 impl Default for Sub {
@@ -62,6 +64,7 @@ impl Default for Sub {
             disk_span_ms: 0,
             row_bodies: false,
             projects: vec![],
+            session: 0,
         }
     }
 }
@@ -262,6 +265,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
     // Subscribe to the bus before reading, so nothing slips between.
     let mut bus = d.bus.subscribe();
     let mut progress_bus = d.progress_bus.subscribe();
+    let mut session_bus = d.session_bus.subscribe();
     let mut revoked = d.lan.revoked.subscribe();
     let mut sub = Sub::default();
     if hello.commands_only {
@@ -315,6 +319,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                     disk_span_ms: sub.disk_span_ms,
                     row_bodies: sub.row_bodies,
                     projects: sub.projects.clone(),
+                    session: sub.session,
                 },
             );
             // Never an empty snapshot: wait for room, and failing that close, so
@@ -464,6 +469,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                             disk_span_ms: s.disk_span_ms,
                             row_bodies: s.row_bodies,
                             projects: s.projects,
+                            session: s.session,
                         });
                         gen += 1;
                         // What the client did not have (or what follows the task it
@@ -528,6 +534,32 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                 let began = tokio::time::Instant::now();
                 if !send(&d, &mut sock, server(S::StepProgress(m)), enc).await { return }
                 skip_progress_until = progress_pause(began, began.elapsed());
+            }
+            push = session_bus.recv() => {
+                use tokio::sync::broadcast::error::RecvError;
+                let u = match push {
+                    Ok(u) => u,
+                    // Missed some: the next update carries the partial text whole, and a
+                    // client that notices a gap in `after` fetches the session again.
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                };
+                if sub.session == 0 || sub.session != u.session { continue }
+                let m = SessionUpdate {
+                    session: u.session,
+                    after: u.after,
+                    messages: u.rows.iter().map(|r| OwnerMessage {
+                        id: r.id,
+                        role: r.role.clone(),
+                        text: r.text.clone(),
+                        at_ms: r.at_ms,
+                        kind: if r.kind.is_empty() { r.role.clone() } else { r.kind.clone() },
+                        meta: r.meta.clone(),
+                    }).collect(),
+                    partial: u.partial.clone(),
+                    working: u.working,
+                };
+                if !send(&d, &mut sock, server(S::SessionUpdate(m)), enc).await { return }
             }
             tick = bus.recv() => {
                 match tick {
@@ -739,6 +771,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             disk_span_ms: sub.disk_span_ms,
             row_bodies: sub.row_bodies,
             projects: sub.projects.clone(),
+            session: sub.session,
         },
     );
     let Ok((seq, views)) = d.view_pool.run(move || compute(&d2, &s2)).await else {
