@@ -176,6 +176,7 @@ impl AgentAdapter for AntigravityAdapter {
             effort_levels: vec![],
             usage_reports: true,
             plan_reports: false,
+            text_deltas: false,
             // Which instruction files the CLI reads by itself was not seen, so the
             // prompt carries the project's (decision 1617).
             reads_instructions: vec![],
