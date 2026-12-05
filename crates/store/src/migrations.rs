@@ -1111,6 +1111,10 @@ const STEPS: &[&str] = &[
     // (#1655) what a full test left out and why, e.g. the macOS legs; empty when nothing.
     // Additive.
     "ALTER TABLE full_tests ADD COLUMN note TEXT NOT NULL DEFAULT '';",
+    // The owner chat's one message model (task 1620): a kind and JSON meta beside the role.
+    // Rows from before read as their role (kind '').
+    "ALTER TABLE owner_messages ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+     ALTER TABLE owner_messages ADD COLUMN meta TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

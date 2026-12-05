@@ -395,6 +395,9 @@ public nonisolated struct Mason_V1_Subscribe: Sendable {
   /// empty: all projects. `project` stays for older clients; when both are set, both apply.
   public var projects: [String] = []
 
+  /// The owner chat session to push `SessionUpdate`s for (0: none). Additive (task 1620).
+  public var session: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1216,6 +1219,15 @@ public nonisolated struct Mason_V1_ServerMessage: Sendable {
     set {body = .stepProgress(newValue)}
   }
 
+  /// The owner chat session the client subscribed to changed (additive, task 1620).
+  public var sessionUpdate: Mason_V1_SessionUpdate {
+    get {
+      if case .sessionUpdate(let v)? = body {return v}
+      return Mason_V1_SessionUpdate()
+    }
+    set {body = .sessionUpdate(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Body: Equatable, Sendable {
@@ -1228,6 +1240,8 @@ public nonisolated struct Mason_V1_ServerMessage: Sendable {
     case error(Mason_V1_Error)
     /// A running step's progress moved (additive; older clients skip it).
     case stepProgress(Mason_V1_StepProgress)
+    /// The owner chat session the client subscribed to changed (additive, task 1620).
+    case sessionUpdate(Mason_V1_SessionUpdate)
 
   }
 
@@ -1312,6 +1326,58 @@ public nonisolated struct Mason_V1_StepProgress: Sendable {
   public init() {}
 
   fileprivate var _progress: Mason_V1_ProgressCell? = nil
+}
+
+/// One message of an owner chat session, in the one model every provider shares.
+public nonisolated struct Mason_V1_OwnerMessage: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var id: UInt64 = 0
+
+  /// owner | agent | tool (the older roles, kept for older clients).
+  public var role: String = String()
+
+  public var text: String = String()
+
+  public var atMs: UInt64 = 0
+
+  /// owner | agent | tool | edit | plan | status | notice.
+  public var kind: String = String()
+
+  /// The kind's own fields, as JSON text (docs/stages/s1617.md).
+  public var meta: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// An owner chat session changed: the messages stored or changed since the last update (a client
+/// replaces a message it already has by its id), the text the agent is writing now, and whether a
+/// turn is in flight. Sent to a connection whose Subscribe names the session; partial updates are
+/// coalesced by the daemon.
+public nonisolated struct Mason_V1_SessionUpdate: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var session: UInt64 = 0
+
+  /// The id of the newest message the daemon had before the first of `messages`.
+  public var after: UInt64 = 0
+
+  public var messages: [Mason_V1_OwnerMessage] = []
+
+  /// The agent's text so far in the turn ("" when none).
+  public var partial: String = String()
+
+  public var working: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 public nonisolated struct Mason_V1_Snapshot: Sendable {
@@ -5556,7 +5622,7 @@ nonisolated extension Mason_V1_Hello: SwiftProtobuf.Message, SwiftProtobuf._Mess
 
 nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Subscribe"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}views\0\u{1}project\0\u{1}task\0\u{3}editor_step\0\u{3}cpu_span_ms\0\u{3}disk_span_ms\0\u{3}row_bodies\0\u{1}projects\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}views\0\u{1}project\0\u{1}task\0\u{3}editor_step\0\u{3}cpu_span_ms\0\u{3}disk_span_ms\0\u{3}row_bodies\0\u{1}projects\0\u{1}session\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5572,6 +5638,7 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
       case 6: try { try decoder.decodeSingularUInt64Field(value: &self.diskSpanMs) }()
       case 7: try { try decoder.decodeSingularBoolField(value: &self.rowBodies) }()
       case 8: try { try decoder.decodeRepeatedStringField(value: &self.projects) }()
+      case 9: try { try decoder.decodeSingularUInt64Field(value: &self.session) }()
       default: break
       }
     }
@@ -5602,6 +5669,9 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
     if !self.projects.isEmpty {
       try visitor.visitRepeatedStringField(value: self.projects, fieldNumber: 8)
     }
+    if self.session != 0 {
+      try visitor.visitSingularUInt64Field(value: self.session, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -5614,6 +5684,7 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.diskSpanMs != rhs.diskSpanMs {return false}
     if lhs.rowBodies != rhs.rowBodies {return false}
     if lhs.projects != rhs.projects {return false}
+    if lhs.session != rhs.session {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -7079,7 +7150,7 @@ nonisolated extension Mason_V1_Raw: SwiftProtobuf.Message, SwiftProtobuf._Messag
 
 nonisolated extension Mason_V1_ServerMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ServerMessage"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}welcome\0\u{1}snapshot\0\u{1}events\0\u{1}view\0\u{1}result\0\u{1}pong\0\u{1}error\0\u{3}step_progress\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}welcome\0\u{1}snapshot\0\u{1}events\0\u{1}view\0\u{1}result\0\u{1}pong\0\u{1}error\0\u{3}step_progress\0\u{3}session_update\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -7191,6 +7262,19 @@ nonisolated extension Mason_V1_ServerMessage: SwiftProtobuf.Message, SwiftProtob
           self.body = .stepProgress(v)
         }
       }()
+      case 9: try {
+        var v: Mason_V1_SessionUpdate?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .sessionUpdate(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .sessionUpdate(v)
+        }
+      }()
       default: break
       }
     }
@@ -7233,6 +7317,10 @@ nonisolated extension Mason_V1_ServerMessage: SwiftProtobuf.Message, SwiftProtob
     case .stepProgress?: try {
       guard case .stepProgress(let v)? = self.body else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    }()
+    case .sessionUpdate?: try {
+      guard case .sessionUpdate(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
     }()
     case nil: break
     }
@@ -7380,6 +7468,111 @@ nonisolated extension Mason_V1_StepProgress: SwiftProtobuf.Message, SwiftProtobu
     if lhs._progress != rhs._progress {return false}
     if lhs.nowMs != rhs.nowMs {return false}
     if lhs.log != rhs.log {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_OwnerMessage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".OwnerMessage"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}role\0\u{1}text\0\u{3}at_ms\0\u{1}kind\0\u{1}meta\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.role) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.text) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self.atMs) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.meta) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.id != 0 {
+      try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 1)
+    }
+    if !self.role.isEmpty {
+      try visitor.visitSingularStringField(value: self.role, fieldNumber: 2)
+    }
+    if !self.text.isEmpty {
+      try visitor.visitSingularStringField(value: self.text, fieldNumber: 3)
+    }
+    if self.atMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.atMs, fieldNumber: 4)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 5)
+    }
+    if !self.meta.isEmpty {
+      try visitor.visitSingularStringField(value: self.meta, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_OwnerMessage, rhs: Mason_V1_OwnerMessage) -> Bool {
+    if lhs.id != rhs.id {return false}
+    if lhs.role != rhs.role {return false}
+    if lhs.text != rhs.text {return false}
+    if lhs.atMs != rhs.atMs {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.meta != rhs.meta {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_SessionUpdate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SessionUpdate"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}session\0\u{1}after\0\u{1}messages\0\u{1}partial\0\u{1}working\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.session) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.after) }()
+      case 3: try { try decoder.decodeRepeatedMessageField(value: &self.messages) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.partial) }()
+      case 5: try { try decoder.decodeSingularBoolField(value: &self.working) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.session != 0 {
+      try visitor.visitSingularUInt64Field(value: self.session, fieldNumber: 1)
+    }
+    if self.after != 0 {
+      try visitor.visitSingularUInt64Field(value: self.after, fieldNumber: 2)
+    }
+    if !self.messages.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.messages, fieldNumber: 3)
+    }
+    if !self.partial.isEmpty {
+      try visitor.visitSingularStringField(value: self.partial, fieldNumber: 4)
+    }
+    if self.working != false {
+      try visitor.visitSingularBoolField(value: self.working, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_SessionUpdate, rhs: Mason_V1_SessionUpdate) -> Bool {
+    if lhs.session != rhs.session {return false}
+    if lhs.after != rhs.after {return false}
+    if lhs.messages != rhs.messages {return false}
+    if lhs.partial != rhs.partial {return false}
+    if lhs.working != rhs.working {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
