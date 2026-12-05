@@ -24,6 +24,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.ContentScale
 import mason.monitor.busiestState
 import mason.monitor.topBarMascot
@@ -44,12 +46,51 @@ fun TopBar(model: MonitorModel) {
     var adding by remember { mutableStateOf(false) }
     var voices by remember { mutableStateOf(false) }
     var improving by remember { mutableStateOf(false) }
+    val side = topBarMascotSide(theme.illustration, theme.tileHeight * 2 + theme.spacingSmall)
+    // Width is freed in a defined order: the mascot shrinks toward its minimum, then the count
+    // tiles wrap into two rows, and only then the usage text and the info summary truncate.
+    // Each form is measured at its natural width; the first that fits the window is used.
+    SubcomposeLayout(Modifier.fillMaxWidth().background(theme.surface)) { constraints ->
+        val natural = Constraints(maxHeight = constraints.maxHeight)
+        val low = TOP_BAR_MASCOT_MIN.roundToPx()
+        val high = maxOf(side.roundToPx(), low)
+        val forms = listOf(false to false, true to false)
+        var chosen: List<androidx.compose.ui.layout.Placeable>? = null
+        for ((i, form) in forms.withIndex()) {
+            val probe = subcompose("probe$i") { TopBarRow(model, form.first, form.second, TOP_BAR_MASCOT_MIN, { adding = true }, { improving = true }, { voices = true }) }
+                .map { it.measure(natural) }
+            val w = probe.maxOfOrNull { it.width } ?: 0
+            if (w <= constraints.maxWidth) {
+                val mascot = (low + (constraints.maxWidth - w)).coerceIn(low, high)
+                val dp = mascot.toDp()
+                chosen = subcompose("form$i") { TopBarRow(model, form.first, form.second, dp, { adding = true }, { improving = true }, { voices = true }) }
+                    .map { it.measure(Constraints(maxWidth = constraints.maxWidth, maxHeight = constraints.maxHeight)) }
+                break
+            }
+        }
+        val placed = chosen ?: subcompose("last") { TopBarRow(model, true, true, TOP_BAR_MASCOT_MIN, { adding = true }, { improving = true }, { voices = true }) }
+            .map { it.measure(Constraints(maxWidth = constraints.maxWidth, maxHeight = constraints.maxHeight)) }
+        val h = placed.maxOfOrNull { it.height } ?: 0
+        layout(constraints.maxWidth, h) { placed.forEach { it.placeRelative(0, 0) } }
+    }
+    if (voices) SpeechSettingsDialog(model) { voices = false }
+    if (adding) AddTaskDialog(model) { adding = false }
+    if (improving) ImproveDialog(model) { improving = false }
+}
+
+/** The bar's row in one form: tiles in one row or two, the mascot at [mascot], text truncating only when [squeeze]. */
+@Composable
+private fun TopBarRow(
+    model: MonitorModel, twoRows: Boolean, squeeze: Boolean, mascot: Dp,
+    onAdd: () -> Unit, onImprove: () -> Unit, onVoice: () -> Unit,
+) {
+    val theme = LocalTheme.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(theme.spacing),
-        modifier = Modifier.fillMaxWidth().background(theme.surface).padding(theme.spacing),
+        modifier = Modifier.padding(theme.spacing),
     ) {
-        TopBarMascot(model)
+        TopBarMascot(model, mascot)
         // Home on top; back and forward in a row under it.
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             NavButton("⌂ Home", "nav:home", true) { model.goHome() }
@@ -81,52 +122,72 @@ fun TopBar(model: MonitorModel) {
             }
         }
 
-        Column(Modifier.weight(1f, fill = true)) {
+        Column(if (squeeze) Modifier.weight(1f, fill = true) else Modifier) {
             model.usage?.providers?.forEach { p ->
                 // 5-hour above weekly; the first line keeps the account's tag, the rest add a number.
                 topBarUsageLines(model.usage, p).forEachIndexed { i, line ->
-                    Text(line, style = theme.small(), maxLines = 1, modifier = Modifier.testTag(if (i == 0) "topbar-usage:${p.name}" else "topbar-usage:${p.name}:$i"))
+                    // One tagged element per window, whatever the number of visual lines.
+                    Column(Modifier.testTag(if (i == 0) "topbar-usage:${p.name}" else "topbar-usage:${p.name}:$i").semantics(mergeDescendants = true) {}) {
+                        topBarUsageSplit(line).forEach { part ->
+                            Text(part, style = theme.small(), maxLines = 1, softWrap = false, overflow = if (squeeze) TextOverflow.Ellipsis else TextOverflow.Clip)
+                        }
+                    }
                 }
             }
         }
+        if (squeeze) Spacer(Modifier.width(0.dp)) else Spacer(Modifier.width(theme.spacing))
 
-        // Tiles are fixed size: a narrow window squeezes the text above, not these.
-        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-            model.header?.counts?.forEach { CountTile(model, it) }
-            model.header?.pending_issues?.size?.takeIf { it > 0 }?.let { PendingTile(it) }
+        // Tiles keep their size: they wrap into two rows, in reading order, before any text truncates.
+        val tiles = buildList<@Composable () -> Unit> {
+            model.header?.counts?.forEach { c -> add { CountTile(model, c) } }
+            model.header?.pending_issues?.size?.takeIf { it > 0 }?.let { n -> add { PendingTile(n) } }
+        }
+        if (twoRows && tiles.size > 1) {
+            val first = (tiles.size + 1) / 2
+            Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) { tiles.take(first).forEach { it() } }
+                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) { tiles.drop(first).forEach { it() } }
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) { tiles.forEach { it() } }
         }
 
         // A 2x2 grid: add task and improve on top, mute and voice under. With no self project
         // the wand's cell stays empty so the others keep their places.
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-                NavButton("+", "add-task", true) { adding = true }
-                if (model.selfProject.isNotEmpty()) NavButton("✨", "improve-pipeline", true) { improving = true }
+                NavButton("+", "add-task", true) { onAdd() }
+                if (model.selfProject.isNotEmpty()) NavButton("✨", "improve-pipeline", true) { onImprove() }
                 else Box(Modifier.alpha(0f).clearAndSetSemantics {}) { NavButton("✨", "improve-pipeline-empty", false) {} }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 NavButton(if (model.muted) "🔇" else "🔊", "mute", true) { model.toggleMute() }
-                NavButton("〰", "voice-settings", true) { voices = true }
+                NavButton("〰", "voice-settings", true) { onVoice() }
             }
         }
     }
-    if (voices) SpeechSettingsDialog(model) { voices = false }
-    if (adding) AddTaskDialog(model) { adding = false }
-    if (improving) ImproveDialog(model) { improving = false }
 }
 
-/** 85% of the illustration size, or the bar's height if that is less. */
-fun topBarMascotSide(illustration: Dp, bar: Dp): Dp = minOf(illustration * 0.85f, bar)
+/** The smallest the mascot is ever drawn. */
+val TOP_BAR_MASCOT_MIN: Dp = 48.dp
+
+/** The illustration size, or the bar's height if that is less (the maximum; the minimum is 48 dp). */
+fun topBarMascotSide(illustration: Dp, bar: Dp): Dp = minOf(illustration, bar)
+
+/** One window's usage text as visual lines: breaks after the comma before " resets ", the second line indented by a space. */
+fun topBarUsageSplit(line: String): List<String> {
+    val i = line.indexOf(", resets ")
+    return if (i < 0) listOf(line) else listOf(line.substring(0, i) + ",", " resets " + line.substring(i + ", resets ".length))
+}
 
 /** The picture for the state holding the most tasks; click reveals its sidebar section. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TopBarMascot(model: MonitorModel) {
+private fun TopBarMascot(model: MonitorModel, side: Dp) {
     val theme = LocalTheme.current
     val choice = model.topBarMascot ?: return
     val bmp = remember(choice.id) { Mascot.illustration(choice.id) } ?: return
     val tip = model.topBarMascotTooltip
-    val side = topBarMascotSide(theme.illustration, theme.tileHeight * 2 + theme.spacingSmall)
     TooltipArea(tooltip = {
         Text(tip, style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
     }) {
