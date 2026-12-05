@@ -231,6 +231,9 @@ impl AgentAdapter for CopilotAdapter {
             reads_instructions: vec![],
             skills: false,
             guard_hook: false,
+            // Fields other tasks add (read-only mode, model on resume, model list) keep
+            // their defaults, so this builds with or without them.
+            ..AgentCaps::default()
         }
     }
 
