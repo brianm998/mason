@@ -1,0 +1,7 @@
+{"type":"init","session_id":"agy-session-2","model":"gemini-3-pro"}
+{"type":"error","severity":"warning","message":"Loop detection is off"}
+{"type":"tool_use","tool_name":"run_shell_command","tool_id":"t1","parameters":{"command":"ls"}}
+{"type":"tool_result","tool_id":"t1","status":"success"}
+{"type":"tool_use","tool_name":"mcp_mason_submit_plan","tool_id":"t2","parameters":{}}
+{"type":"tool_result","tool_id":"t2","status":"success"}
+{"type":"result","status":"success","stats":{"input_tokens":300,"output_tokens":20,"cached":0}}

@@ -196,6 +196,10 @@ pub struct ClaudeAdapter {
     /// A `claude.env` holding the credentials, read again for every session that
     /// starts or resumes, so a renewed token needs no restart.
     pub env_file: Option<PathBuf>,
+    /// A credits account (task 1640): the session runs on the Console organization's
+    /// `ANTHROPIC_API_KEY` from the env file and never on a plan's OAuth token, which
+    /// would draw from subscription limits instead of the credits.
+    pub api_key_only: bool,
     /// Run the CLI under a step host (so it survives the controller).
     pub host: Option<crate::hosted::HostLaunch>,
     /// Run the CLI under an OS sandbox (off by default).
@@ -243,6 +247,7 @@ impl ClaudeAdapter {
             state_dir: state_dir.into(),
             parent_env: None,
             env_file: None,
+            api_key_only: false,
             host: None,
             sandbox: None,
             egress: None,
@@ -270,11 +275,23 @@ impl ClaudeAdapter {
     ) -> Result<AgentCommand, AdapterError> {
         let sock = spec.contract.as_ref().and_then(|c| c.sock());
         let mut parent = self.parent();
+        if self.api_key_only {
+            parent.retain(|(k, _)| !CREDENTIALS.contains(&k.as_str()));
+        }
         if self.local_base_url.is_some() {
             parent.retain(|(k, _)| !is_anthropic_login(k));
         }
         if let Some(f) = &self.env_file {
             parent = with_env_file(parent, f)?;
+        }
+        if self.api_key_only {
+            parent.retain(|(k, _)| k == "ANTHROPIC_API_KEY" || !CREDENTIALS.contains(&k.as_str()));
+            if !parent.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY") {
+                return Err(AdapterError::Other(
+                    "a credits account needs ANTHROPIC_API_KEY (the Console organization's key) in its env file"
+                        .into(),
+                ));
+            }
         }
         let mut env = sanitized_env(spec, parent, sock.as_deref());
         if let Some(url) = &self.local_base_url {
@@ -792,6 +809,7 @@ pub enum Dialect {
     #[default]
     Claude,
     Codex,
+    Antigravity,
     Opencode,
 }
 
@@ -1262,11 +1280,11 @@ pub fn usage_from_limit_info(i: &Value) -> UsageSnapshot {
 
 /// Parse one `stream-json` line. Unknown or malformed lines yield nothing.
 pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
-    if st.dialect == Dialect::Codex {
-        return crate::codex::parse_line(line, st);
-    }
-    if st.dialect == Dialect::Opencode {
-        return crate::opencode::parse_line(line, st);
+    match st.dialect {
+        Dialect::Codex => return crate::codex::parse_line(line, st),
+        Dialect::Antigravity => return crate::antigravity::parse_line(line, st),
+        Dialect::Opencode => return crate::opencode::parse_line(line, st),
+        Dialect::Claude => {}
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
@@ -1459,6 +1477,11 @@ pub fn is_auth_failure(status: Option<u32>, text: &str) -> bool {
     AUTH_FAILURE_WORDS.iter().any(|w| t.contains(w))
 }
 
+/// Does this say the Console organization's prepaid credits are used up?
+pub fn is_credits_exhausted(text: &str) -> bool {
+    text.to_lowercase().contains("credit balance is too low")
+}
+
 /// Decide how an invocation ended, from its stream and exit.
 pub fn decide(st: &ParseState, accepted: bool, exit_code: Option<i32>, stderr: &str) -> Outcome {
     final_outcome(st, accepted, exit_code, stderr)
@@ -1482,6 +1505,11 @@ pub fn final_outcome(
                 clip(stderr, 500)
             ),
         };
+        if is_credits_exhausted(stderr) {
+            return Outcome::CreditsExhausted {
+                detail: clip(stderr, 300),
+            };
+        }
         if is_auth_failure(None, stderr) {
             return Outcome::NotLoggedIn {
                 detail: clip(stderr, 300),
@@ -1497,6 +1525,11 @@ pub fn final_outcome(
         };
     }
     let t = r.text.to_lowercase();
+    if is_credits_exhausted(&r.text) {
+        return Outcome::CreditsExhausted {
+            detail: clip(&r.text, 300),
+        };
+    }
     if is_auth_failure(r.api_error_status, &r.text) {
         return Outcome::NotLoggedIn {
             detail: clip(&r.text, 300),
@@ -1924,6 +1957,58 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    #[test]
+    fn a_used_up_credit_balance_is_its_own_outcome_not_a_crash() {
+        let mut st = ParseState::default();
+        parse_line(
+            r#"{"type":"result","is_error":true,"api_error_status":400,"result":"Credit balance is too low"}"#,
+            &mut st,
+        );
+        assert!(matches!(
+            final_outcome(&st, false, Some(1), ""),
+            Outcome::CreditsExhausted { .. }
+        ));
+        let st = ParseState::default();
+        assert!(matches!(
+            final_outcome(
+                &st,
+                false,
+                Some(1),
+                "Your credit balance is too low to access the Anthropic API"
+            ),
+            Outcome::CreditsExhausted { .. }
+        ));
+    }
+
+    #[test]
+    fn a_credits_account_uses_the_key_and_never_the_oauth_token() {
+        let dir = std::env::temp_dir().join(format!("mason-credkey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("c.env");
+        std::fs::write(
+            &file,
+            "ANTHROPIC_API_KEY=sk-console\nCLAUDE_CODE_OAUTH_TOKEN=plan\n",
+        )
+        .unwrap();
+        let mut a = adapter(&[("CLAUDE_CODE_OAUTH_TOKEN", "inherited")]);
+        a.env_file = Some(file.clone());
+        a.api_key_only = true;
+        let spec = spec(StepKind::Develop);
+        let c = a.build_command(&spec, None).unwrap();
+        let get = |k: &str| {
+            c.env
+                .iter()
+                .find(|(ek, _)| ek == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("ANTHROPIC_API_KEY"), Some("sk-console"));
+        assert_eq!(get("CLAUDE_CODE_OAUTH_TOKEN"), None);
+        // No key in the file: refused, never a fall back to the login.
+        std::fs::write(&file, "CLAUDE_CODE_OAUTH_TOKEN=plan\n").unwrap();
+        assert!(a.build_command(&spec, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

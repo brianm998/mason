@@ -97,6 +97,7 @@ pub(crate) fn build(
         skills: None,
         edit_checks: vec![],
         env_file: None,
+        api_key_only: false,
         local_endpoint: place.map(|p| mason_daemon::localmodel::base_url(&p.endpoint)),
     }))
 }
@@ -174,6 +175,7 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
     let adapter = build(acct, &cli, place.as_ref(), config_dir, data_dir)?;
     let dialect = match desc.name {
         "codex" => Dialect::Codex,
+        "agy" => Dialect::Antigravity,
         "opencode" => Dialect::Opencode,
         _ => Dialect::Claude,
     };

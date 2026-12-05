@@ -834,6 +834,12 @@ fn check_accounts(
             }
         )));
     }
+    if mason_daemon::providers::credits_unclaimed(accounts) {
+        out.push(ok(format!(
+            "claude credits: {}",
+            mason_daemon::providers::CREDITS_NOTE
+        )));
+    }
 }
 
 /// Warn when no channel reaches the owner with no monitor open.

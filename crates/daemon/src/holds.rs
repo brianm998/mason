@@ -17,7 +17,8 @@
 //! alert, and `mason account release` clears it at once), `overage`
 //! (the plan's own limit is reached while extra billing would carry on and the
 //! owner chose `hold`), `budget` (an api account reached `monthly_budget_usd`)
-//! and `manual` (the owner held it). `budget` and `manual` end only when the
+//! and `manual` (the owner held it). `credits` (a credits account used up its prepaid
+//! amount for the cycle) ends by itself on the next cycle day. `budget` and `manual` end only when the
 //! owner releases the account (or, for a manual hold given a duration, when it
 //! runs out).
 
@@ -151,6 +152,7 @@ fn label_of(kind: &str) -> &'static str {
         "credentials" => "not logged in",
         "overage" => "plan limit reached (extra billing held)",
         "budget" => "monthly budget reached",
+        "credits" => "prepaid credits used up",
         "manual" => "held by the owner",
         _ => "usage limit",
     }
@@ -181,7 +183,7 @@ pub fn describe_with(h: &AccountHold, now_ms: u64, probe_owner: Option<u64>) -> 
             h.account
         ),
         None if h.kind == "manual" => {
-            format!("{why}; `mason account release {}` lifts it", h.account)
+            format!("{why}; `mason provider resume {}` lifts it", h.account)
         }
         None => {
             let next = h.probe_ms.saturating_sub(now_ms) / 1000;
@@ -223,7 +225,7 @@ fn alert_kind(kind: &str) -> &'static str {
         "outage" => "provider_outage",
         "credentials" => "credentials",
         "overage" => "provider_overage",
-        "budget" => "provider_budget",
+        "budget" | "credits" => "provider_budget",
         "manual" => "provider_hold",
         _ => "provider_limit",
     }
@@ -284,7 +286,7 @@ fn put(
         },
         Some(e) => {
             // The owner's holds and the budget are the owner's to lift.
-            if matches!(e.kind.as_str(), "manual" | "budget") && e.kind != kind {
+            if matches!(e.kind.as_str(), "manual" | "budget" | "credits") && e.kind != kind {
                 return;
             }
             match until_ms {
@@ -355,6 +357,9 @@ pub fn observe_end(d: &Daemon, account: &str, task: u64, reason: &HoldReason) {
                 prober,
                 "pipeline",
             );
+        }
+        HoldReason::CreditsExhausted { .. } => {
+            hold_credits(d, account, now_ms(), "the credit balance is too low");
         }
         HoldReason::NotLoggedIn { .. } => {
             put(
@@ -500,6 +505,67 @@ pub fn check_budget(d: &Daemon, account: &str) {
     }
 }
 
+/// Spend against the prepaid amount of a credits account this cycle, after tokens were
+/// recorded: warn at `warn_at`, hold until the next cycle day at the amount.
+pub fn check_credits(d: &Daemon, account: &str) {
+    check_credits_at(d, account, now_ms());
+}
+
+/// [`check_credits`] at `now_ms` (the tests inject the clock).
+pub fn check_credits_at(d: &Daemon, account: &str, now_ms: u64) {
+    let Some(a) = account_of(d, account) else {
+        return;
+    };
+    let (Billing::Credits, Some(amount)) = (a.billing, a.monthly_credit_usd) else {
+        return;
+    };
+    let day = a.cycle_day.unwrap_or(1);
+    let now = now_ms / 1000;
+    let start = crate::usage::cycle_start(now, day);
+    let next = crate::usage::next_cycle(now, day);
+    let spent: f64 = d
+        .store
+        .usage_runs_since(start)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.account == account)
+        .filter_map(|r| r.cost_usd)
+        .sum();
+    if spent >= amount {
+        hold_credits(
+            d,
+            account,
+            now_ms,
+            &format!("prepaid credits ${amount:.2} used up (${spent:.2} spent)"),
+        );
+    } else if spent >= a.warn_at * amount
+        && matches!(
+            d.store.note_warning(account, CREDITS_WARN, next, now_ms),
+            Ok(true)
+        )
+    {
+        changed(d);
+    }
+}
+
+/// Hold a credits account until its next cycle day.
+fn hold_credits(d: &Daemon, account: &str, now_ms: u64, why: &str) {
+    let day = account_of(d, account)
+        .and_then(|a| a.cycle_day)
+        .unwrap_or(1);
+    let next = crate::usage::next_cycle(now_ms / 1000, day);
+    put(
+        d,
+        account,
+        "credits",
+        why,
+        Some(next * 1000),
+        false,
+        "pipeline",
+    );
+}
+
+const CREDITS_WARN: &str = "credits";
 const WAIVED: &str = "budget-waived";
 const BUDGET_WARN: &str = "budget";
 
@@ -510,10 +576,14 @@ pub fn gate(d: &Daemon, account: &str, task: u64) -> Gate {
     if let Some(g) = local_model_gate(d, account) {
         return g;
     }
+    gate_at(d, account, task, now_ms())
+}
+
+/// [`gate`] at `now` (the tests inject the clock).
+pub fn gate_at(d: &Daemon, account: &str, task: u64, now: u64) -> Gate {
     let Some(h) = hold_of(d, account) else {
         return Gate::Open;
     };
-    let now = now_ms();
     match h.until_ms {
         Some(u) if now < u => return Gate::Wait(waiting_text(&h, now, d.probes.owner(account))),
         Some(_) => {
@@ -633,12 +703,40 @@ pub fn hold(
     for_secs: Option<u64>,
     reason: &str,
 ) -> Result<(), String> {
+    put_manual(d, account, who, for_secs, reason, false)
+}
+
+/// Pause a provider by hand (`mason provider pause`, `POST /providers/{name}/pause`): the same
+/// `manual` hold, worded as a pause with who and since; `for_secs` ends it by itself.
+pub fn pause(
+    d: &Daemon,
+    account: &str,
+    who: &str,
+    for_secs: Option<u64>,
+    reason: &str,
+) -> Result<(), String> {
+    put_manual(d, account, who, for_secs, reason, true)
+}
+
+fn put_manual(
+    d: &Daemon,
+    account: &str,
+    who: &str,
+    for_secs: Option<u64>,
+    reason: &str,
+    paused: bool,
+) -> Result<(), String> {
     account_of(d, account).ok_or_else(|| format!("no account {account:?}"))?;
     let now = now_ms();
-    let why = if reason.is_empty() {
-        format!("held by {who}")
+    let head = if paused {
+        format!("paused by {who} since {}", when(now / 1000))
     } else {
-        format!("held by {who}: {reason}")
+        format!("held by {who}")
+    };
+    let why = if reason.is_empty() {
+        head
+    } else {
+        format!("{head}: {reason}")
     };
     d.store
         .put_account_hold(AccountHold {
@@ -731,7 +829,14 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         let Some(a) = account_of(d, &account) else {
             continue;
         };
-        let text = if win == BUDGET_WARN {
+        let text = if win == CREDITS_WARN {
+            let amount = a.monthly_credit_usd.unwrap_or(0.0);
+            let spent = spent_this_cycle(d, a);
+            format!(
+                "{account}: ${spent:.2} of the ${amount:.2} prepaid credits is spent ({:.0}% warning); at 100% the account is held until the next cycle",
+                a.warn_at * 100.0
+            )
+        } else if win == BUDGET_WARN {
             let spent = spent_this_month(d, &account);
             format!(
                 "{account}: spend ${spent:.2} is past {:.0}% of the ${:.2} monthly budget; at 100% the account is held",
@@ -768,6 +873,17 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         ));
     }
     out
+}
+
+fn spent_this_cycle(d: &Daemon, a: &Account) -> f64 {
+    let start = crate::usage::cycle_start(now_ms() / 1000, a.cycle_day.unwrap_or(1));
+    d.store
+        .usage_runs_since(start)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.account == a.name)
+        .filter_map(|r| r.cost_usd)
+        .sum()
 }
 
 fn spent_this_month(d: &Daemon, account: &str) -> f64 {

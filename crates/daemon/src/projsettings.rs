@@ -147,6 +147,7 @@ pub static KEYS: &[K] = &[
     k("min_tier.*", "models", Str, "null", Plain, Step),
     k("claude_bin", "models", Str, "null", Program, Step),
     k("codex_bin", "models", Str, "null", Program, Step),
+    k("agy_bin", "models", Str, "null", Program, Step),
     k("opencode_bin", "models", Str, "null", Program, Step),
     k("model", "models", Str, "null", Plain, Step),
     k("ladder", "models", List, "[]", Plain, Step),
