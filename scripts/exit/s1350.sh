@@ -1,20 +1,31 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# s1350 exit test: the one-pass selector prints exactly what the stored one-grep-per-script-per-path
-# selector (fixtures/s1350/old-select.sh) prints, over 10 recorded change lists (2026-11-27, owner
-# approved).
+# s1350 exit test (rewritten for decision 1658): scripts/select-exit-scripts.sh prints exactly the
+# runnable scripts the daemon's selection file names, sorted and without repeats, leaves out the
+# real and manual ones and the ones that no longer exist, prints every runnable script for `all` or
+# when there is no file, and does no matching of its own: a changed path in the environment or in
+# .mason/changed-files.txt selects nothing.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-fx=scripts/exit/fixtures/s1350
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-cp "$fx/old-select.sh" scripts/.s1350-old-select.sh
-trap 'rm -rf "$tmp"; rm -f scripts/.s1350-old-select.sh .mason/changed-files.txt' EXIT
+trap 'rm -rf "$tmp"; rm -f .mason/changed-files.txt' EXIT
+fail() { echo "s1350 FAIL: $*" >&2; exit 1; }
+sel() { MASON_EXIT_SELECTION_FILE="$1" bash scripts/select-exit-scripts.sh 2>/dev/null; }
+
+printf '# why\nscripts/exit/s1350.sh\n\nscripts/exit/s249.sh\nscripts/exit/s1350.sh\nscripts/exit/s1-real.sh\nscripts/exit/s99999.sh\n' > "$tmp/list"
+got=$(sel "$tmp/list")
+[ "$got" = "$(printf 'scripts/exit/s1350.sh\nscripts/exit/s249.sh')" ] || fail "a list printed: $got"
+
+printf '# nothing\n' > "$tmp/empty"
+[ -z "$(sel "$tmp/empty")" ] || fail "an empty selection printed scripts"
+
+all=$(ls scripts/exit/*.sh | grep -Ev -- '-(real|manual)\.sh$')
+printf '# every script\nall\n' > "$tmp/all"
+[ "$(sel "$tmp/all")" = "$all" ] || fail "all did not print every runnable script"
+[ "$(sel "$tmp/missing")" = "$all" ] || fail "a missing file did not print every runnable script"
+
+# A changed-files list is not read: the daemon chose, the script does not.
 mkdir -p .mason
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  cp "$fx/$i.list" .mason/changed-files.txt
-  bash scripts/.s1350-old-select.sh > "$tmp/old" || true
-  bash scripts/select-exit-scripts.sh > "$tmp/new" || true
-  cmp -s "$tmp/old" "$tmp/new" || { echo "FAILED: list $i differs" >&2; diff "$tmp/old" "$tmp/new" >&2; exit 1; }
-done
+printf 'crates/daemon/src/daemon.rs\n' > .mason/changed-files.txt
+[ "$(sel "$tmp/empty")" = "" ] || fail "a changed path selected a script"
 echo "s1350 OK"

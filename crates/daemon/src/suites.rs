@@ -1365,6 +1365,9 @@ fn run_hosted_once(
         discard_host(&hosts, id, log_dir);
     }
     if !dir.join("host.kv").exists() {
+        // The changed-exit-scripts runner is given the scripts the coverage map selects.
+        let mut env = env;
+        crate::exitcov::provide(cmd, cwd, id, &mut env);
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
