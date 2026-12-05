@@ -107,6 +107,7 @@ mod prompt_packs;
 mod proposals;
 mod protocol;
 mod provider_fields;
+mod provider_pause;
 mod pty;
 mod push_auth;
 mod recovery;
