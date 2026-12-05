@@ -218,6 +218,8 @@ impl AgentAdapter for CopilotAdapter {
         "copilot"
     }
 
+    // The `..default()` is needless until the batch's other task adds fields.
+    #[allow(clippy::needless_update)]
     fn capabilities(&self) -> AgentCaps {
         AgentCaps {
             resume: false,
