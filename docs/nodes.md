@@ -758,3 +758,10 @@ node the ref only moves forward. Both commands need a node on this runtime (`mas
 - **Nothing is listening.** `mason node status` (as the node user) says whether the daemon is
   serving. Check `[node] serve = true` and that `masond` was restarted after the change, and the
   daemon's log: `/Users/masonnode/Library/Application Support/mason/masond.err.log`.
+
+## A node that hosts a model server
+
+A node can also host a local model (`[nodes.<name>.llm]`); a provider account says `node = "<name>"`
+and a session runs on that model. While one does, the node's `max_jobs` drops to `jobs_while_loaded`.
+Setup for Marmot and the Mac Studio, the status the node reports, and `mason provider bench` are in
+`docs/local-models.md`.
