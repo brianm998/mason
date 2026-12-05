@@ -224,6 +224,9 @@ impl AgentAdapter for FakeAdapter {
             reads_instructions: vec![],
             skills: false,
             guard_hook: false,
+            read_only_mode: true,
+            model_on_resume: true,
+            models: vec![],
         }
     }
 

@@ -419,7 +419,13 @@ impl ClaudeAdapter {
             ]
             .map(String::from),
         );
-        args.extend(["--permission-mode".into(), "dontAsk".into()]);
+        // An owner chat the owner made read-only runs in the CLI's own plan mode; MASON adds no
+        // guard of its own for it.
+        let mode = match spec.access {
+            Some(mason_adapter_api::Access::ReadOnly) => "plan",
+            _ => "dontAsk",
+        };
+        args.extend(["--permission-mode".into(), mode.into()]);
         // Settings sources are left at the CLI's default, so the owner's own
         // user-level settings and instructions apply to their agents (their choice,
         // docs/decisions/0003). Note that user-level hooks run too.
@@ -547,6 +553,9 @@ impl AgentAdapter for ClaudeAdapter {
             reads_instructions: vec!["CLAUDE.md".into()],
             skills: true,
             guard_hook: true,
+            read_only_mode: true,
+            model_on_resume: true,
+            models: vec!["opus".into(), "sonnet".into(), "haiku".into()],
         }
     }
 
@@ -2192,6 +2201,28 @@ mod tests {
         let tools_at = c.args.iter().position(|x| x == "--tools").unwrap();
         assert!(c.args[tools_at + 1].contains("Edit") && c.args[tools_at + 1].contains("Bash"));
         assert!(c.args.join(" ").contains("mcp__mason__run_check"));
+    }
+
+    #[test]
+    fn an_owner_chats_access_maps_to_the_permission_mode() {
+        use mason_adapter_api::Access;
+        let a = adapter(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
+        let mode = |access: Option<Access>| {
+            let mut sp = spec(StepKind::Chat);
+            sp.access = access;
+            let c = a.build_command(&sp, None).unwrap();
+            let at = c
+                .args
+                .iter()
+                .position(|x| x == "--permission-mode")
+                .unwrap();
+            c.args[at + 1].clone()
+        };
+        assert_eq!(mode(Some(Access::ReadOnly)), "plan");
+        assert_eq!(mode(Some(Access::Write)), "dontAsk");
+        assert_eq!(mode(None), "dontAsk");
+        let caps = a.capabilities();
+        assert!(caps.read_only_mode && caps.model_on_resume);
     }
 
     #[test]
