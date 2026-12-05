@@ -18,6 +18,7 @@ pub mod nodes;
 pub mod notify;
 pub mod owner_sessions;
 pub mod owner_steps;
+mod releases;
 
 use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};
@@ -718,6 +719,7 @@ fn dump_world(w: &World) -> Vec<String> {
             d.answer.as_deref().unwrap_or("-")
         )
     }));
+    v.extend(w.releases.values().map(releases::line));
     v.sort();
     v
 }
@@ -775,6 +777,11 @@ fn dump_db(conn: &Connection) -> Result<Vec<String>, StoreError> {
     for r in rows {
         v.push(r?);
     }
+    v.extend(
+        releases::read_all(conn, None, None)?
+            .iter()
+            .map(releases::line),
+    );
     v.sort();
     Ok(v)
 }
@@ -831,6 +838,9 @@ fn write_all(conn: &Connection, w: &World) -> rusqlite::Result<()> {
     for d in w.decisions.values() {
         write_decision(conn, d)?;
     }
+    for r in w.releases.values() {
+        releases::write_record(conn, r)?;
+    }
     Ok(())
 }
 
@@ -844,6 +854,9 @@ fn write_touched(conn: &Connection, w: &World, t: &Touched) -> rusqlite::Result<
     }
     for d in t.decisions.iter().filter_map(|id| w.decisions.get(id)) {
         write_decision(conn, d)?;
+    }
+    for r in t.releases.iter().filter_map(|id| w.releases.get(id)) {
+        releases::write_record(conn, r)?;
     }
     Ok(())
 }
@@ -871,7 +884,9 @@ fn projected_seq(conn: &Connection) -> Result<u64, StoreError> {
 fn rebuild(conn: &mut Connection) -> Result<Arc<World>, StoreError> {
     let tx = conn.transaction()?;
     let world = replay(&tx)?;
-    tx.execute_batch("DELETE FROM decisions; DELETE FROM tasks; DELETE FROM projects;")?;
+    tx.execute_batch(
+        "DELETE FROM releases; DELETE FROM decisions; DELETE FROM tasks; DELETE FROM projects;",
+    )?;
     write_all(&tx, &world)?;
     set_projected(&tx, last_seq(&tx)?)?;
     tx.commit()?;
@@ -1104,6 +1119,27 @@ impl Store {
         rrx.recv()
             .map_err(|_| StoreError::WriterGone)?
             .map_err(StoreError::from)
+    }
+
+    /// The build records in the table, oldest first, optionally of one project and train.
+    pub fn releases(
+        &self,
+        project: Option<ProjectId>,
+        train: Option<&str>,
+    ) -> Result<Vec<BuildRecord>, StoreError> {
+        self.read(|c| releases::read_all(c, project, train))
+    }
+
+    /// One build record by its id.
+    pub fn release(&self, id: ReleaseId) -> Result<Option<BuildRecord>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                &format!("SELECT {} FROM releases WHERE id = ?1", releases::COLUMNS),
+                params![id.0 as i64],
+                releases::read_record,
+            )
+            .optional()
+        })
     }
 
     /// Run a read on the read connection.

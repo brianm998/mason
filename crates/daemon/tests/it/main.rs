@@ -112,6 +112,7 @@ mod recovery;
 mod red_base;
 mod red_develop;
 mod registration;
+mod releases;
 mod remote_runs;
 mod rename;
 mod repin;

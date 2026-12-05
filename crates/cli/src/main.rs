@@ -55,6 +55,7 @@ mod progress;
 mod prompts;
 mod provider_bench;
 mod provider_test;
+mod release;
 mod remote;
 mod remove;
 mod resources;
@@ -219,6 +220,8 @@ mason: command-line client for the MASON pipeline
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
+  mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
+  mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
   mason self                          MASON on its own repository: limits, and changes held for you
@@ -829,6 +832,10 @@ fn main() {
             outside_args(&mut a).unwrap_or_else(|| die("name the pipeline: --pipeline starpipe"));
         finish(&a);
         resources::hold(&d, uses, &label, pid, &outside).unwrap_or_else(|e| die(&e));
+        return;
+    }
+    if cmd == "release" {
+        release::run(&mut a, &d, json_out);
         return;
     }
     if cmd == "node" {
