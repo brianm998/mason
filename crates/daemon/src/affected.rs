@@ -440,10 +440,16 @@ pub enum Old {
 fn binaries(p: &Pkg) -> Vec<(String, String)> {
     let mut v = vec![];
     if p.lib.is_some() {
-        v.push((crate::covmap::bin_id(&p.name, "lib", ""), "--lib".to_string()));
+        v.push((
+            crate::covmap::bin_id(&p.name, "lib", ""),
+            "--lib".to_string(),
+        ));
     }
     for b in &p.bins {
-        v.push((crate::covmap::bin_id(&p.name, "bin", b), format!("--bin {b}")));
+        v.push((
+            crate::covmap::bin_id(&p.name, "bin", b),
+            format!("--bin {b}"),
+        ));
     }
     for t in &p.tests {
         v.push((
@@ -487,9 +493,7 @@ fn compress(names: &BTreeSet<String>, all: &BTreeSet<&str>) -> BTreeSet<String> 
     names
         .iter()
         .filter(|n| {
-            !all.contains(n.as_str())
-                || n.split_once("::")
-                    .is_none_or(|(m, _)| !whole.contains(m))
+            !all.contains(n.as_str()) || n.split_once("::").is_none_or(|(m, _)| !whole.contains(m))
         })
         .cloned()
         .chain(whole.iter().map(|m| format!("{m}::")))
@@ -791,8 +795,9 @@ pub fn select(
                     if too_long { ", too many to list" } else { "" }
                 ));
             } else if cov.is_some_and(|c| !c.covers(id)) {
-                g.notes
-                    .push(format!("{id}: run whole, the coverage map does not cover it"));
+                g.notes.push(format!(
+                    "{id}: run whole, the coverage map does not cover it"
+                ));
             }
         } else {
             g.notes.push(format!(
@@ -1327,12 +1332,11 @@ mod tests {
         let k2: BTreeSet<String> = BTreeSet::from([key.to_string()]);
         map.insert_test("leaf/own", "t_own2", &k2, &BTreeSet::new());
         let own = "#[test]\nfn t_own() {\n    leaf::shapes::area();\n}\n#[test]\nfn t_own2() {}\n";
-        fx.base.insert("crates/leaf/tests/own.rs".into(), own.into());
-        fx.files.insert("crates/leaf/tests/own.rs".into(), own.into());
-        map.fn_hashes.insert(
-            key.into(),
-            fn_hashes(own)["t_own2"],
-        );
+        fx.base
+            .insert("crates/leaf/tests/own.rs".into(), own.into());
+        fx.files
+            .insert("crates/leaf/tests/own.rs".into(), own.into());
+        map.fn_hashes.insert(key.into(), fn_hashes(own)["t_own2"]);
         map.fn_hashes.insert(
             "crates/leaf/tests/own.rs::t_own".into(),
             fn_hashes(own)["t_own"],
@@ -1341,7 +1345,10 @@ mod tests {
             .insert("crates/leaf/tests/own.rs".into(), residue_hash(own));
         fx.edit(
             "crates/leaf/tests/own.rs",
-            &own.replace("fn t_own2() {}", "fn t_own2() {\n    1;\n}\n#[test]\nfn t_added() {}"),
+            &own.replace(
+                "fn t_own2() {}",
+                "fn t_own2() {\n    1;\n}\n#[test]\nfn t_added() {}",
+            ),
         );
         assert_eq!(
             fx.lines(&["crates/leaf/tests/own.rs"], Some(&map)),
@@ -1379,8 +1386,10 @@ mod tests {
     fn an_existing_file_the_map_has_no_record_of_runs_its_package_whole() {
         let mut fx = Fx::new();
         let text = "pub fn e() {\n    1;\n}\n";
-        fx.base.insert("crates/leaf/src/extra.rs".into(), text.into());
-        fx.files.insert("crates/leaf/src/extra.rs".into(), text.into());
+        fx.base
+            .insert("crates/leaf/src/extra.rs".into(), text.into());
+        fx.files
+            .insert("crates/leaf/src/extra.rs".into(), text.into());
         let mut map = fx.map();
         map.file_hashes.remove("crates/leaf/src/extra.rs");
         fx.edit("crates/leaf/src/extra.rs", "pub fn e() {\n    2;\n}\n");
@@ -1455,10 +1464,7 @@ mod tests {
             &fns,
             &BTreeSet::from(["crates/leaf/tests/data/".to_string()]),
         );
-        assert_eq!(
-            fx.lines(&[fresh], Some(&map)),
-            vec!["-p leaf --test own"]
-        );
+        assert_eq!(fx.lines(&[fresh], Some(&map)), vec!["-p leaf --test own"]);
     }
 
     #[test]
@@ -1510,7 +1516,8 @@ mod tests {
         let mut map = fx.map();
         // 400 modules of 3 tests each, all of which ran `area`: nearly every test is picked,
         // and the one that did not keeps the pick from being "all of it".
-        let area: BTreeSet<String> = BTreeSet::from(["crates/leaf/src/shapes.rs::area".to_string()]);
+        let area: BTreeSet<String> =
+            BTreeSet::from(["crates/leaf/src/shapes.rs::area".to_string()]);
         for m in 0..400 {
             for t in 0..3 {
                 map.insert_test(
@@ -1531,7 +1538,10 @@ mod tests {
         // Compressed to 400 module prefixes (about 13 kB): still too long, so the library runs
         // whole, and with it the one integration test that ran `area`.
         assert!(r.contains(&"-p leaf --lib --test own".to_string()), "{r:?}");
-        assert!(!r.iter().any(|l| l.starts_with("-p leaf --lib -- ")), "{r:?}");
+        assert!(
+            !r.iter().any(|l| l.starts_with("-p leaf --lib -- ")),
+            "{r:?}"
+        );
     }
 
     #[test]
@@ -1736,7 +1746,10 @@ mod tests {
             "{r:?}"
         );
         // A module whose text changed since the version 1 map runs whole with the pick.
-        fx.edit("crates/top/tests/it/b.rs", "#[test]\nfn two() {\n    1;\n}\n");
+        fx.edit(
+            "crates/top/tests/it/b.rs",
+            "#[test]\nfn two() {\n    1;\n}\n",
+        );
         let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
         assert!(
             r.contains(&"-p top --test it -- a::one b::".to_string()),

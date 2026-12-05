@@ -5988,7 +5988,9 @@ mod tests {
         .unwrap()
         .expect("a map was due");
         assert_eq!(m.commit, tip);
-        assert!(m.fns_of("mason-daemon/it/holds::t").any(|k| k.ends_with("holds.rs::run")));
+        assert!(m
+            .fns_of("mason-daemon/it/holds::t")
+            .any(|k| k.ends_with("holds.rs::run")));
         assert_eq!(gh.runs_seen.lock().unwrap().len(), 1, "one run was pushed");
         // The runner was told what to run, and that it is a covmap run.
         let rec = read_kv(&record_path(logs.path(), "covmap-0123456789ab")).unwrap();
