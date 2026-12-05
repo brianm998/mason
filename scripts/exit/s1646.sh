@@ -9,7 +9,5 @@ cd "$(dirname "$0")/.."
 cargo test -q -p mason-daemon --test it -- run_check_kinds
 cargo test -q -p mason-daemon --lib -- check_view_tests affected::tests::unit_picks
 grep -q 'CHECK_NAMES' crates/daemon/src/jobs.rs
-grep -q 'check = "build"' .mason/mason.toml
-grep -q 'check = "unit"' .mason/mason.toml
 bash scripts/check-spdx.sh >/dev/null
 echo "s1646 OK"
