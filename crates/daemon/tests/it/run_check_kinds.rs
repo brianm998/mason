@@ -114,7 +114,10 @@ fn run(def: &str, edit: &str, names: &[&str]) -> String {
     turns.push(
         json!({"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}),
     );
-    let s = Scratch::new("false", json!({"steps": {"develop": Value::Array(turns)}}));
+    let s = Scratch::new(
+        "false",
+        json!({"steps": {"develop": vec![Value::Array(turns)]}}),
+    );
     let owned = files(def);
     let borrowed: Vec<(&str, &str)> = owned
         .iter()
@@ -175,7 +178,9 @@ fn a_change_under_tests_it_makes_unit_run_those_it_modules_only() {
 #[test]
 fn an_unknown_name_runs_nothing_and_a_project_with_no_mapping_is_as_before() {
     // No `check` suite: `build` and `unit` are unknown names, and `tests` still runs as before.
-    let bare = DEF.replace("CHECK_SUITES\n", "");
+    let bare = DEF
+        .replace("CHECK_SUITES\n", "")
+        .replace(r#", "cargo-build", "cargo-unit"]"#, "]");
     let logs = run(
         &bare,
         "echo '// x' >> crates/pk/src/lib.rs",
