@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s669: the lint suite (as .mason/mason.toml defines it, minus its cargo parts) refuses a script
-# without SPDX, a PCRE `grep -E` and two cargo test names; the changed-script selector picks scripts
-# that name a changed path, and none for a docs-only change.
+# without SPDX, a PCRE `grep -E` and two cargo test names; the changed-script selector prints scripts
+# that the daemon's selection file names, and none for a selection that holds none (decision 1658
+# replaced the word rules the selector used here with the daemon's measured coverage map).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
@@ -44,12 +45,12 @@ expect_refused "two cargo test names" scripts/exit/s5.sh '#!/usr/bin/env bash\n#
 expect_refused "sed -i empty suffix" scripts/exit/s6.sh "#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-or-later\nsed -i $empty x f\n"
 bash -c "$cmd" || { echo "FAIL tree not clean again"; exit 1; }
 
-# Selector: a change to check-spdx.sh picks s2; docs-only picks none.
-echo '# edit' >> scripts/check-spdx.sh; git commit -qam spdx
-sel=$(bash scripts/select-exit-scripts.sh "$base")
+# Selector: it prints what the daemon's selection file names (here s2) and nothing for a selection
+# that holds no script, such as a docs-only change's.
+printf '# exit-scripts: 1 of 2 scripts selected\nscripts/exit/s2.sh\n' > "$tmp/sel"
+sel=$(MASON_EXIT_SELECTION_FILE="$tmp/sel" bash scripts/select-exit-scripts.sh 2>/dev/null)
 [ "$sel" = "scripts/exit/s2.sh" ] || { echo "FAIL selector picked: $sel"; exit 1; }
-git reset -q --hard "$base"
-echo more >> docs/a.md; git commit -qam docs
-sel=$(bash scripts/select-exit-scripts.sh "$base")
-[ -z "$sel" ] || { echo "FAIL docs-only picked: $sel"; exit 1; }
+printf '# exit-scripts: 0 of 2 scripts selected\n' > "$tmp/sel"
+sel=$(MASON_EXIT_SELECTION_FILE="$tmp/sel" bash scripts/select-exit-scripts.sh 2>/dev/null)
+[ -z "$sel" ] || { echo "FAIL empty selection picked: $sel"; exit 1; }
 echo "s669 OK"
