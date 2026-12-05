@@ -1,0 +1,3 @@
+{"type":"init","session_id":"agy-session-4","model":"gemini-3-pro"}
+{"type":"error","severity":"error","message":"The service is currently unavailable (503). Please try again later."}
+{"type":"result","status":"error","error":{"type":"Unavailable","message":"The service is currently unavailable (503). Please try again later."}}

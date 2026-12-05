@@ -137,6 +137,9 @@ pub struct SessionSpec {
     pub env: Vec<(String, String)>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// What the session may do to the tree, when the owner chose (an owner chat, task 1621).
+    /// `None`: the step kind decides, as for every unattended step.
+    pub access: Option<Access>,
     /// Applied to every tool call the agent makes (explicit, never the default).
     pub tool_timeout: Duration,
     /// The whole invocation is cut off after this long: `Outcome::Timeout`.
@@ -168,6 +171,33 @@ pub struct SessionSpec {
     pub on_live: Option<LiveSink>,
     /// Silence limits for the session (see [`IdlePolicy`]).
     pub idle: Option<IdlePolicy>,
+}
+
+/// What an owner chat's agent may do to the tree. Each adapter maps it to its provider's own
+/// mode; MASON adds no guard of its own for it (decision 1645).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// The provider's read-only mode (Claude's plan mode, Codex's read-only sandbox).
+    ReadOnly,
+    /// The develop step's write access.
+    Write,
+}
+
+impl Access {
+    pub fn name(self) -> &'static str {
+        match self {
+            Access::ReadOnly => "read_only",
+            Access::Write => "write",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Access> {
+        match s {
+            "read_only" => Some(Access::ReadOnly),
+            "write" => Some(Access::Write),
+            _ => None,
+        }
+    }
 }
 
 /// What to do about an agent that goes quiet. Silence is no new output from the
@@ -232,6 +262,7 @@ impl SessionSpec {
             env: vec![],
             model: None,
             effort: None,
+            access: None,
             tool_timeout: Duration::from_secs(600),
             deadline: None,
             deadline_extra: DeadlineExtra::default(),
@@ -278,6 +309,11 @@ pub enum Outcome {
     /// The agent CLI cannot authenticate (not logged in, a bad key). A provider
     /// hold like a limit, never a failure of the task: the owner logs in again.
     NotLoggedIn {
+        detail: String,
+    },
+    /// The Console organization's prepaid credits are used up ("credit balance is too
+    /// low"). A hold on the account until its next cycle, never a failure of the task.
+    CreditsExhausted {
         detail: String,
     },
     Crash {
@@ -406,6 +442,13 @@ pub struct AgentCaps {
     /// The CLI runs MASON's command guard as a pre-tool hook. Without it the sandbox and
     /// the egress proxy are the guard.
     pub guard_hook: bool,
+    /// The CLI has a read-only mode `SessionSpec::access` maps to. Without it the daemon
+    /// refuses a read-only chat for this adapter instead of pretending (task 1621).
+    pub read_only_mode: bool,
+    /// A resumed session takes a different model than it started with.
+    pub model_on_resume: bool,
+    /// Model names worth offering (aliases the CLI takes); any other name may still be typed.
+    pub models: Vec<String>,
 }
 
 #[derive(Debug)]

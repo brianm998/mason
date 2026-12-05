@@ -114,13 +114,17 @@ mason: command-line client for the MASON pipeline
   mason task refresh <id>             ask the tracker now (what opening a task does)
   mason task land-now <id> | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
-  mason session list | open <task> [--confirm] | show <id> [--after N] | send <id> <text|-> [--no-wait] | end <id>
+  mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
+                                      | show <id> [--after N] | send <id> <text|-> [--no-wait] | end <id> | reopen <id>
+                                      | set <id> [--account A] [--model M] [--effort E] [--access read_only|write] | choices
                                       the owner's chat sessions with an agent (what the monitor's dialog does)
   mason health pipeline [--json] | health check | health history [--limit N]
                                       the pipeline's own health check: what looks wrong now, run a check (it may start a health
                                       session), and what self-correction did and why (plain `mason health` is the report below)
   mason pause [--project P] [--mode all|claims|landing] --for 2h   hold work back (all stops at the next step)
   mason resume [--project P] [--mode M] | mason pause list
+  mason provider pause <account> [--for 2h] [--reason R] | mason provider resume <account>
+                                      pause an LLM provider (no new session starts on it; running ones finish), or resume it
   mason account hold <name> [--for 2h] [--reason R] | mason account release <name>
                                       hold an LLM account by hand, or release a hold now (try again at once)
   mason alerts [--all]                what needs a look right now (and, with --all, what already cleared)
@@ -705,7 +709,8 @@ fn main() {
             )),
         }
     }
-    if cmd == "provider" {
+    if cmd == "provider" && !matches!(a.rest.first().map(String::as_str), Some("pause" | "resume"))
+    {
         exit(provider_test::run(
             std::mem::take(&mut a.rest),
             &config_dir,
@@ -1764,37 +1769,60 @@ fn main() {
                 );
             }
         },
-        "account" => {
-            let sub = a
-                .pos()
-                .unwrap_or_else(|| die("account hold <name> | account release <name>"));
+        "account" | "provider" => {
+            let sub = a.pos().unwrap_or_else(|| {
+                die("provider pause <account> | provider resume <account> (or account hold|release)")
+            });
             let name = a.pos().unwrap_or_else(|| die("which account?"));
             let by = std::env::var("MASON_AS")
                 .or_else(|_| std::env::var("USER"))
                 .unwrap_or_default();
             match sub.as_str() {
-                "hold" => {
+                "hold" | "pause" => {
+                    let paused = sub == "pause";
                     let for_s = a
                         .opt("--for")
                         .and_then(|v| mason_definition::model::parse_duration(&v))
                         .map(|d| d.as_secs());
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    // `--reason` is read as a global option before the command, so it arrives in the environment.
+                    let reason = a
+                        .opt("--reason")
+                        .or_else(|| std::env::var("MASON_REASON").ok())
+                        .unwrap_or_default();
                     finish(&a);
+                    let path = if paused {
+                        format!("/providers/{name}/pause")
+                    } else {
+                        "/account/hold".to_string()
+                    };
                     or_die(d.call(
                         "POST",
-                        "/account/hold",
+                        &path,
                         Some(&json!({"account": name, "for_s": for_s, "reason": reason, "by": by})),
                     ));
-                    println!("Held {name}: no new session starts on it. `mason account release {name}` lifts it.");
+                    if paused {
+                        println!("Paused {name}: no new session starts on it; running ones finish. `mason provider resume {name}` lifts it.");
+                    } else {
+                        println!("Held {name}: no new session starts on it. `mason account release {name}` lifts it.");
+                    }
                 }
-                "release" => {
+                "release" | "resume" => {
                     finish(&a);
-                    let r = or_die(d.call(
-                        "POST",
-                        "/account/release",
-                        Some(&json!({"account": name, "by": by})),
-                    ));
-                    if r["released"].as_bool().unwrap_or(false) {
+                    let resume = sub == "resume";
+                    let path = if resume {
+                        format!("/providers/{name}/resume")
+                    } else {
+                        "/account/release".to_string()
+                    };
+                    let r =
+                        or_die(d.call("POST", &path, Some(&json!({"account": name, "by": by}))));
+                    if resume {
+                        if r["resumed"].as_bool().unwrap_or(false) {
+                            println!("Resumed {name}: waiting tasks try again now.");
+                        } else {
+                            println!("{name} was not paused.");
+                        }
+                    } else if r["released"].as_bool().unwrap_or(false) {
                         println!("Released {name}: waiting tasks try again now.");
                     } else {
                         println!("{name} was not held.");
@@ -1988,34 +2016,109 @@ fn main() {
             };
             match sub.as_str() {
                 "list" => {
+                    let all = a.flag("--all");
+                    let task = a.opt("--task");
                     finish(&a);
-                    let r = or_die(d.call("GET", "/sessions", None));
+                    let mut path = format!("/sessions?state={}", if all { "all" } else { "open" });
+                    if let Some(t) = task {
+                        path.push_str(&format!("&task={}", t.trim_start_matches('#')));
+                    }
+                    let r = or_die(d.call("GET", &path, None));
                     if json_out {
                         return println!("{r:#}");
                     }
                     let list = r["sessions"].as_array().cloned().unwrap_or_default();
                     if list.is_empty() {
-                        println!("no open sessions");
+                        println!("no {}sessions", if all { "" } else { "open " });
                     }
                     for s in list {
                         println!(
-                            "#{:<4} {:<8} task {} · {} turns · {}",
+                            "#{:<4} {:<8} task {} · {} turns · {} · {} ({}) {} {}",
                             s["id"],
                             s["state"].as_str().unwrap_or("?"),
                             s["task"],
                             s["turns"],
-                            s["kind"].as_str().unwrap_or("?")
+                            s["kind"].as_str().unwrap_or("?"),
+                            s["account"].as_str().unwrap_or("?"),
+                            s["provider"].as_str().unwrap_or("?"),
+                            s["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("default model"),
+                            s["access"].as_str().unwrap_or("?")
                         );
                     }
+                }
+                "choices" => {
+                    finish(&a);
+                    let r = or_die(d.call("GET", "/sessions/choices", None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    for c in r["accounts"].as_array().cloned().unwrap_or_default() {
+                        let list = |k: &str| {
+                            c[k].as_array()
+                                .map(|v| v.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+                                .unwrap_or_default()
+                        };
+                        println!(
+                            "{} ({}) · models: {} · effort: {} · read-only: {}",
+                            c["account"].as_str().unwrap_or("?"),
+                            c["provider"].as_str().unwrap_or("?"),
+                            list("models"),
+                            list("effort_levels"),
+                            if c["read_only"].as_bool() == Some(true) { "yes" } else { "no" }
+                        );
+                    }
+                }
+                "reopen" => {
+                    let id = sid(&mut a);
+                    finish(&a);
+                    or_die(d.call("POST", &format!("/sessions/{id}/reopen"), Some(&json!({}))));
+                    println!("reopened session #{id}");
+                }
+                "set" => {
+                    let id = sid(&mut a);
+                    let mut b = serde_json::Map::new();
+                    for k in ["account", "model", "effort", "access"] {
+                        if let Some(v) = a.opt(&format!("--{k}")) {
+                            b.insert(k.into(), json!(v));
+                        }
+                    }
+                    finish(&a);
+                    if b.is_empty() {
+                        die("set what? --account, --model, --effort or --access");
+                    }
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/sessions/{id}/settings"),
+                        Some(&Value::Object(b)),
+                    ));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    let s = &r["session"];
+                    println!(
+                        "session #{id}: account {} ({}), model {}, effort {}, access {}",
+                        s["account"].as_str().unwrap_or("?"),
+                        s["provider"].as_str().unwrap_or("?"),
+                        s["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("default"),
+                        s["effort"].as_str().filter(|m| !m.is_empty()).unwrap_or("default"),
+                        s["access"].as_str().unwrap_or("?")
+                    );
                 }
                 "open" => {
                     let task = task_id(&mut a);
                     let confirm = a.flag("--confirm");
+                    let mut b = serde_json::Map::new();
+                    b.insert("confirm".into(), json!(confirm));
+                    for k in ["account", "model", "effort", "access"] {
+                        if let Some(v) = a.opt(&format!("--{k}")) {
+                            b.insert(k.into(), json!(v));
+                        }
+                    }
                     finish(&a);
                     let r = or_die(d.call(
                         "POST",
                         &format!("/tasks/{task}/owner-session"),
-                        Some(&json!({"confirm": confirm})),
+                        Some(&Value::Object(b)),
                     ));
                     if json_out {
                         return println!("{r:#}");
@@ -2110,7 +2213,7 @@ fn main() {
                     }
                 }
                 other => die(&format!(
-                    "mason session {other:?}: list, open, show, send, stop or end"
+                    "mason session {other:?}: list, open, show, send, stop, end, reopen, set or choices"
                 )),
             }
         }
