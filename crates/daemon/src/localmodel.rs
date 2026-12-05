@@ -11,6 +11,7 @@
 //! | `ollama`   | `/api/tags`      | 200 and `models[].name` holds the model        |
 //! | `llamacpp` | `/health`        | 200 (503 is "still loading the model")         |
 //! | `openai`   | `/v1/models`     | 200 and `data[].id` holds the model            |
+//! | `mlx`      | `/v1/models`     | as `openai` (`mlx_lm.server`)                  |
 //!
 //! `judge` and the URL helpers are pure; only `probe` opens a connection.
 
@@ -58,7 +59,7 @@ pub fn probe_path(server: ServerKind) -> &'static str {
     match server {
         ServerKind::Ollama => "/api/tags",
         ServerKind::LlamaCpp => "/health",
-        ServerKind::OpenAi => "/v1/models",
+        ServerKind::OpenAi | ServerKind::Mlx => "/v1/models",
     }
 }
 
@@ -93,7 +94,7 @@ pub fn judge(server: ServerKind, model: &str, status: u16, body: &str) -> Result
             503 => Err("the llama.cpp server is still loading its model".into()),
             s => Err(format!("the llama.cpp server answered {s} to /health")),
         },
-        ServerKind::Ollama | ServerKind::OpenAi => {
+        ServerKind::Ollama | ServerKind::OpenAi | ServerKind::Mlx => {
             if status != 200 {
                 return Err(format!(
                     "the server answered {status} to {}",
@@ -116,10 +117,20 @@ pub fn judge(server: ServerKind, model: &str, status: u16, body: &str) -> Result
 
 /// Ask the server. `Err` says why it is not available (unreachable, or the model is missing).
 pub fn probe(endpoint: &str, server: ServerKind, model: &str) -> Result<(), String> {
+    probe_within(endpoint, server, model, Duration::from_secs(5))
+}
+
+/// [`probe`] with its own time limit.
+pub fn probe_within(
+    endpoint: &str,
+    server: ServerKind,
+    model: &str,
+    limit: Duration,
+) -> Result<(), String> {
     let hp = host_port(endpoint).ok_or_else(|| format!("endpoint {endpoint:?} has no host"))?;
     let down = |e: String| format!("local model server at {hp} is not available: {e}");
     let mut s = mason_adapter_api::netguard::connect(&hp).map_err(|e| down(e.to_string()))?;
-    let t = Some(Duration::from_secs(5));
+    let t = Some(limit);
     let _ = s.set_read_timeout(t);
     let _ = s.set_write_timeout(t);
     let host = hp.rsplit_once(':').map_or(hp.as_str(), |h| h.0);
@@ -143,10 +154,153 @@ pub fn probe(endpoint: &str, server: ServerKind, model: &str) -> Result<(), Stri
     judge(server, model, status, body).map_err(|e| format!("{hp}: {e}"))
 }
 
+/// The models Ollama has loaded in memory now (`/api/ps`); `None` for any other server, or when
+/// it cannot be asked.
+pub fn ollama_loaded(endpoint: &str, limit: Duration) -> Option<Vec<String>> {
+    let (status, body) = get(endpoint, "/api/ps", limit).ok()?;
+    (status == 200).then(|| names_in(&body, "models", "name"))
+}
+
+/// One plain GET: the status and the body.
+pub fn get(endpoint: &str, path: &str, limit: Duration) -> Result<(u16, String), String> {
+    let hp = host_port(endpoint).ok_or_else(|| format!("endpoint {endpoint:?} has no host"))?;
+    let mut s = mason_adapter_api::netguard::connect(&hp).map_err(|e| e.to_string())?;
+    let _ = s.set_read_timeout(Some(limit));
+    let _ = s.set_write_timeout(Some(limit));
+    let host = hp.rsplit_once(':').map_or(hp.as_str(), |h| h.0);
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    let _ = s.take(4 << 20).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or("no HTTP answer")?;
+    Ok((
+        status,
+        text.split_once("\r\n\r\n")
+            .map_or("", |(_, b)| b)
+            .to_string(),
+    ))
+}
+
+/// A model account's place: where its server is, which model, which kind. For an account with
+/// `endpoint` that is what providers.toml says; for one with `node` it is the node's address
+/// and `[nodes.<name>.llm]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub endpoint: String,
+    pub model: String,
+    pub server: ServerKind,
+}
+
+/// Pure: an account's place, given the node address (`host`, from `nodes::node_host`) and the
+/// node's `[nodes.<name>.llm]` when the account names a node. `Err` says what is missing.
+pub fn place_of(
+    a: &crate::providers::Account,
+    host: Option<&str>,
+    llm: Option<&crate::config::LlmCfg>,
+) -> Option<Result<Place, String>> {
+    if let Some((e, m, k)) = a.local_model() {
+        return Some(Ok(Place {
+            endpoint: e.to_string(),
+            model: m.to_string(),
+            server: k,
+        }));
+    }
+    let node = a.node.as_deref()?;
+    Some((|| {
+        let llm = llm.ok_or_else(|| {
+            format!("daemon.toml has no [nodes.{node}.llm] for the account's node {node:?}")
+        })?;
+        let host = host.ok_or_else(|| format!("the node {node:?} is not paired"))?;
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        Ok(Place {
+            endpoint: format!("http://{host}:{}", llm.port),
+            model: a.model.clone().unwrap_or_else(|| llm.model.clone()),
+            server: a.server.unwrap_or(llm.server),
+        })
+    })())
+}
+
+/// The place of `account` on this daemon (`None`: not a model account).
+pub fn place(
+    d: &crate::daemon::Daemon,
+    a: &crate::providers::Account,
+) -> Option<Result<Place, String>> {
+    let host = a
+        .node
+        .as_deref()
+        .and_then(|n| crate::nodes::node_host(d, n));
+    let cfg = a.node.as_ref().map(|_| d.nodes.cfg(&d.cfg.config_dir));
+    let llm = a
+        .node
+        .as_deref()
+        .and_then(|n| cfg.as_ref().and_then(|c| c.llm.get(n)));
+    place_of(a, host.as_deref(), llm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn an_account_with_a_node_resolves_to_the_nodes_address_and_model() {
+        let acct = |extra: &str| {
+            crate::providers::parse_providers(&format!(
+                "[provider.m]\nadapter=\"claude\"\nbilling=\"free\"\nnode=\"studio\"\n{extra}"
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        let llm = crate::config::parse_nodes(
+            "[nodes.studio.llm]\nserver=\"mlx\"\nport=8081\nmodel=\"big\"\n",
+        )
+        .unwrap()
+        .llm
+        .remove("studio")
+        .unwrap();
+        let p = place_of(&acct(""), Some("10.0.0.7"), Some(&llm))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p,
+            Place {
+                endpoint: "http://10.0.0.7:8081".into(),
+                model: "big".into(),
+                server: ServerKind::Mlx
+            }
+        );
+        // The account may pick another model on the node's server.
+        let p = place_of(&acct("model=\"small\"\n"), Some("h.local"), Some(&llm))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (p.endpoint.as_str(), p.model.as_str()),
+            ("http://h.local:8081", "small")
+        );
+        let e = place_of(&acct(""), None, Some(&llm)).unwrap().unwrap_err();
+        assert!(e.contains("not paired"), "{e}");
+        let e = place_of(&acct(""), Some("h"), None).unwrap().unwrap_err();
+        assert!(e.contains("nodes.studio.llm"), "{e}");
+        // An account with neither is not a model account.
+        let plain = crate::providers::parse_providers(
+            "[provider.p]\nadapter=\"claude\"\nbilling=\"subscription\"\n",
+        )
+        .unwrap()
+        .remove(0);
+        assert!(place_of(&plain, Some("h"), Some(&llm)).is_none());
+    }
 
     #[test]
     fn urls() {

@@ -715,6 +715,30 @@ fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
     }
 }
 
+/// The last bench runs of each model account (`mason provider bench`, task 1636), newest last,
+/// at most three. An account never benched says how to.
+fn check_bench(
+    accounts: &[mason_daemon::providers::Account],
+    data_dir: &Path,
+    out: &mut Vec<Finding>,
+) {
+    for a in accounts
+        .iter()
+        .filter(|a| a.server.is_some() || a.node.is_some())
+    {
+        let h = mason_daemon::modelbench::history(data_dir, &a.name);
+        if h.is_empty() {
+            out.push(note(format!(
+                "account {}: never benched; `mason provider bench {}` measures its speed",
+                a.name, a.name
+            )));
+        }
+        for e in h.iter().rev().take(3).rev() {
+            out.push(ok(format!("account {}: bench {}", a.name, e.line())));
+        }
+    }
+}
+
 /// One line per provider account: its adapter's CLI, its billing kind and the
 /// projects that use it. Login is not probed: the adapters learn it only when
 /// a step runs (the CLI's "Not logged in" result), so it is said so, not guessed.
@@ -764,6 +788,9 @@ fn check_accounts(
         }
         if let Some(e) = &a.endpoint {
             more.push(format!("endpoint {e}"));
+        }
+        if let Some(n) = &a.node {
+            more.push(format!("model server on node {n}"));
         }
         if let Some(f) = &a.env_file {
             more.push(format!("env file {}", f.display()));
@@ -874,6 +901,7 @@ pub fn run(data_dir: &Path, config_dir: &Path) -> Vec<Finding> {
         Ok(accounts) => {
             let ps = load_projects(config_dir).unwrap_or_default();
             check_accounts(&accounts, &ps, &mut out);
+            check_bench(&accounts, data_dir, &mut out);
         }
         Err(e) => out.push(fail(e)),
     }
@@ -1236,6 +1264,38 @@ mod tests {
             .impact
             .select(&["somewhere/new.txt".to_string()], &suites);
         assert!(matches!(sel, mason_testing::Selection::All), "{sel:?}");
+    }
+
+    #[test]
+    fn doctor_shows_the_bench_history_of_a_model_account() {
+        let d = tempfile::tempdir().unwrap();
+        let accts = mason_daemon::providers::parse_providers(
+            "[provider.m]\nadapter=\"claude\"\nbilling=\"free\"\nnode=\"studio\"\n[provider.a]\nadapter=\"claude\"\nbilling=\"api\"\n",
+        )
+        .unwrap();
+        let mut out = vec![];
+        check_bench(&accts, d.path(), &mut out);
+        let t: Vec<String> = out.iter().map(|f| f.text.clone()).collect();
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert!(t[0].contains("account m: never benched"), "{t:?}");
+        let e = mason_daemon::modelbench::Entry {
+            at_ms: 1,
+            account: "m".into(),
+            model: "qwen".into(),
+            server: "mlx".into(),
+            decode_tps: Some(30.0),
+            explore: (2, 2),
+            ..Default::default()
+        };
+        mason_daemon::modelbench::append(d.path(), &e).unwrap();
+        let mut out = vec![];
+        check_bench(&accts, d.path(), &mut out);
+        let t: Vec<String> = out.iter().map(|f| f.text.clone()).collect();
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert!(
+            t[0].contains("30.0 tokens/s") && t[0].contains("explore 2/2"),
+            "{t:?}"
+        );
     }
 
     #[test]

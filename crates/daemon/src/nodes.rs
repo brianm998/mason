@@ -559,7 +559,10 @@ async fn poll_one(
             return v;
         }
     };
-    let settings = cfg.settings_for(&row.name).to_json();
+    // While a session runs on the model this node hosts, its build capacity is lower.
+    let settings = cfg
+        .settings_in_use(&row.name, model_in_use(d, cfg, &row.name))
+        .to_json();
     // The needs go in the query: an older node ignores it, where a new key in the settings
     // would be refused.
     let query: Vec<String> = needs.iter().map(|n| format!("need={n}")).collect();
@@ -620,6 +623,24 @@ async fn poll_one(
         v.failing_since_ms = Some(v.polled_ms);
     }
     v
+}
+
+/// The address a paired node called `name` is reached at now (where mDNS sees it, else where
+/// it was paired). This is the existing node address; the model server's port goes with it.
+pub fn node_host(d: &Daemon, name: &str) -> Option<String> {
+    let row = paired(d).into_iter().find(|r| r.name == name)?;
+    let seen = d.nodes.lock().discovered.get(&row.nid).cloned();
+    Some(endpoint(&row, seen.as_ref()).0)
+}
+
+/// Does a session run on the model node `name` hosts? True when an account that names the node
+/// holds a session now.
+pub fn model_in_use(d: &Daemon, cfg: &NodesCfg, name: &str) -> bool {
+    cfg.llm.contains_key(name)
+        && d.accounts
+            .iter()
+            .filter(|a| a.node.as_deref() == Some(name))
+            .any(|a| d.broker.used(&crate::sched::llm_resource(&a.name)) > 0)
 }
 
 /// Poll every paired node once, all at the same time. Public so a test can drive it.
@@ -1288,6 +1309,7 @@ fn row_json(row: &mason_store::NodeRow, v: &View, cfg: &NodesCfg, goal: Option<&
         "disks_unreadable": s["disks_unreadable"], "toolchains": s["toolchains"],
         "needs": s["needs"],
         "settings": cfg.settings_for(&row.name).to_json(),
+        "llm": s["llm"],
         "polled_ms": v.polled_ms, "last_error": v.last_error,
     })
 }
