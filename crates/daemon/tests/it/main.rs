@@ -133,6 +133,7 @@ mod review_validate;
 mod round_feedback;
 mod row_bodies;
 mod run_check_beside;
+mod run_check_kinds;
 mod runner_limit;
 mod selfguard;
 mod settings;
