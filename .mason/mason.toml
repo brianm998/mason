@@ -295,3 +295,10 @@ enabled = true
 gate = "CI"
 freeze_on_gate = false
 max_open_auto = 2
+
+# The check after each edit (s1645, decision 1635): rustfmt parses the file and the agent hears only
+# the syntax errors the edit added. `--check` prints formatting differences as `Diff in` lines, which
+# the check does not count as errors, and never rewrites the file.
+[edit_check.rust]
+globs = ["**/*.rs"]
+command = ["rustfmt", "--edition", "2021", "--check", "--color", "never", "{file}"]
