@@ -147,6 +147,7 @@ pub static KEYS: &[K] = &[
     k("codex_bin", "models", Str, "null", Program, Step),
     k("agy_bin", "models", Str, "null", Program, Step),
     k("opencode_bin", "models", Str, "null", Program, Step),
+    k("copilot_bin", "models", Str, "null", Program, Step),
     k("model", "models", Str, "null", Plain, Step),
     k("ladder", "models", List, "[]", Plain, Step),
     k("max_retries", "models", Int(0, 5), "1", Plain, Step),
