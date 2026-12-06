@@ -17,13 +17,14 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use toml_edit::{value, Array, DocumentMut, InlineTable, Item, Table};
 
-/// The three files an edit may change: the pipeline, how it lands, and where
-/// the person put things on the canvas.
+/// The four files an edit may change: the pipeline, how it lands, where the person
+/// put things on the canvas, and how the project releases (`.mason/release.toml`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Files {
     pub definition: String,
     pub landing: String,
     pub layout: String,
+    pub release: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
