@@ -7,8 +7,9 @@ check's note and "fix this and call submit_change again". Green, or a check with
 or cut off by the environment: the submit goes through. After `submit_gate_reds` gate reds in one
 develop run (3 unless set) the next submit goes through and the test step decides.
 
-- Switch and keys on the develop step: `submit_gate = true` (off when unset; on in
-  `.mason/mason.toml`), `submit_gate_reds`, `submit_gate_suites` (default `fmt`, `clippy`; suites
+- Switch and keys on the develop step: `submit_gate = true` (off when unset). It could not be switched on
+  in `.mason/mason.toml` by this change: the running daemon rejects the unknown key until it has this
+  build, so the owner adds `submit_gate = true` to `[step.develop]` after landing, `submit_gate_reds`, `submit_gate_suites` (default `fmt`, `clippy`; suites
   whose `check` key is `build` or `unit` are always included).
 - The gate's greens go in the task's `greens.json` (#1283's per-suite tree keys) with a `from`
   starting `gate:`. No second cache.
