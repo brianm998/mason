@@ -1,0 +1,3 @@
+{"type":"session.start","data":{"sessionId":"copilot-session-4","selectedModel":"gpt-5-mini"}}
+{"type":"session.error","data":{"errorType":"server","message":"The service is currently unavailable (503). Please try again later."}}
+{"type":"result","sessionId":"copilot-session-4","exitCode":1,"error":{"message":"The service is currently unavailable (503). Please try again later."}}
