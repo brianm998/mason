@@ -544,6 +544,13 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
             println!("  {l}");
         }
     }
+    let proxy = proxy_lines(&v["proxy"]);
+    if !proxy.is_empty() {
+        println!("Provider proxy (queued tasks waiting for a session)");
+        for l in proxy {
+            println!("  {l}");
+        }
+    }
     let waiting = v["waiting"].as_array().cloned().unwrap_or_default();
     if waiting.is_empty() {
         println!("Nothing is waiting.");
@@ -554,6 +561,35 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// One line for each queued task the provider proxy has looked at: `#12 -> work (skipped
+/// first: held: ...)`, or `#12 waits (first: full: no free session; second: ...)`.
+pub fn proxy_lines(p: &Value) -> Vec<String> {
+    p.as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let skipped: Vec<String> = r["skipped"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| {
+                    format!(
+                        "{}: {}",
+                        s["account"].as_str().unwrap_or("?"),
+                        s["why"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect();
+            let skipped = skipped.join("; ");
+            match r["account"].as_str() {
+                Some(a) if skipped.is_empty() => format!("#{} -> {a}", r["task"]),
+                Some(a) => format!("#{} -> {a} (skipped {skipped})", r["task"]),
+                None => format!("#{} waits ({skipped})", r["task"]),
+            }
+        })
+        .collect()
 }
 
 /// One line for each run holding runner units: its task, and whether anything will still
