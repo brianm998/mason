@@ -194,7 +194,7 @@ pub fn open_for_task_with(
         .tasks
         .get(&task)
         .ok_or_else(|| OpenError::Other("no such task".into()))?;
-    let account = d.account_of(t.project).to_string();
+    let account = d.account_of_task(t);
     let (session, created) = match open_of(d, task) {
         Some(s) => (s, false),
         None => {
