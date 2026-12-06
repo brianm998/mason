@@ -1342,6 +1342,11 @@ public final class MonitorModel {
         }
     }
 
+    /// The owner's "approve protected file changes" for one task (#1714).
+    public func setProtectedApproval(_ task: UInt64, on: Bool) {
+        raw("POST", "/tasks/\(task)/approve-protected", json: "{\"on\":\(on)}")
+    }
+
     public func raw(_ method: String, _ path: String, json: String = "", id: String = "") {
         command {
             if !id.isEmpty { $0.id = id }

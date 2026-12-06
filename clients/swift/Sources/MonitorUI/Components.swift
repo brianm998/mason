@@ -641,6 +641,23 @@ struct DecisionCardView: View {
     }
 }
 
+/// The owner's "approve protected file changes" for one task (#1714): on, a protected-only
+/// change lands without waiting for the owner; a weakening or unreadable one still waits.
+struct ProtectedApprovalToggle: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let task: UInt64
+    let on: Bool
+
+    var body: some View {
+        Toggle("Approve protected file changes", isOn: Binding(
+            get: { on },
+            set: { model.setProtectedApproval(task, on: $0) }))
+            .font(theme.body())
+            .accessibilityIdentifier("detail:\(task):approve-protected")
+    }
+}
+
 /// What a task waiting for the owner's approval waits on, in full, with Approve and Reject.
 struct ApprovalView: View {
     @Environment(\.theme) var theme

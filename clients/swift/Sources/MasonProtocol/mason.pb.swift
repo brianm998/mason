@@ -4006,6 +4006,20 @@ public nonisolated struct Mason_V1_TaskDetailView: @unchecked Sendable {
     set {_uniqueStorage()._stepPhases = newValue}
   }
 
+  /// The owner approved this task's protected file changes in advance (#1714). Additive.
+  public var protectedApproval: Bool {
+    get {_storage._protectedApproval}
+    set {_uniqueStorage()._protectedApproval = newValue}
+  }
+
+  /// The project's mode for changes to protected files: "owner" (they wait for the owner unless
+  /// approved in advance), "review" (they land without a wait) or "" (not MASON's own project).
+  /// Additive (#1714).
+  public var holds: String {
+    get {_storage._holds}
+    set {_uniqueStorage()._holds = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -12014,7 +12028,7 @@ nonisolated extension Mason_V1_DebtList: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskDetailView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0\u{3}protected_approval\0\u{1}holds\0")
 
   fileprivate class _StorageClass {
     var _row: Mason_V1_TaskRow? = nil
@@ -12044,6 +12058,8 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
     var _runningOn: [Mason_V1_HostRun] = []
     var _diagnosisRunning: Mason_V1_DiagnosisRunning? = nil
     var _stepPhases: [Mason_V1_StepPhase] = []
+    var _protectedApproval: Bool = false
+    var _holds: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -12081,6 +12097,8 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       _runningOn = source._runningOn
       _diagnosisRunning = source._diagnosisRunning
       _stepPhases = source._stepPhases
+      _protectedApproval = source._protectedApproval
+      _holds = source._holds
     }
   }
 
@@ -12126,6 +12144,8 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         case 26: try { try decoder.decodeRepeatedStringField(value: &_storage._reviewFindings) }()
         case 27: try { try decoder.decodeSingularMessageField(value: &_storage._diagnosisRunning) }()
         case 28: try { try decoder.decodeRepeatedMessageField(value: &_storage._stepPhases) }()
+        case 29: try { try decoder.decodeSingularBoolField(value: &_storage._protectedApproval) }()
+        case 30: try { try decoder.decodeSingularStringField(value: &_storage._holds) }()
         default: break
         }
       }
@@ -12219,6 +12239,12 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       if !_storage._stepPhases.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._stepPhases, fieldNumber: 28)
       }
+      if _storage._protectedApproval != false {
+        try visitor.visitSingularBoolField(value: _storage._protectedApproval, fieldNumber: 29)
+      }
+      if !_storage._holds.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._holds, fieldNumber: 30)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -12255,6 +12281,8 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         if _storage._runningOn != rhs_storage._runningOn {return false}
         if _storage._diagnosisRunning != rhs_storage._diagnosisRunning {return false}
         if _storage._stepPhases != rhs_storage._stepPhases {return false}
+        if _storage._protectedApproval != rhs_storage._protectedApproval {return false}
+        if _storage._holds != rhs_storage._holds {return false}
         return true
       }
       if !storagesAreEqual {return false}

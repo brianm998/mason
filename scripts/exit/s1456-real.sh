@@ -5,4 +5,4 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo test -p mason-daemon --test it -- --nocapture landing::red_first_batch_cancels_and_rebuilds_the_second
-echo "s1456-real passed"
+echo "RESULT s1456-real: a red first batch re-parented the second"

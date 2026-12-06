@@ -183,6 +183,15 @@ pub fn across_tasks(
 
 // ---- with the daemon -------------------------------------------------------
 
+/// Did the script or test named run at all? An exit script the runner never started for lack of
+/// time is reported as `FAIL sN (not run: out of time; ...)`. That is no failure: run at the base
+/// under the same budget it is "not run" there too, and on 2026-12-06 one exit-scripts check
+/// filed 90 "fails at the merge base" tasks and known-red entries that way. Such a name is
+/// never recorded, compared at the base or added to the ledger.
+pub fn ran(name: &str) -> bool {
+    !name.contains("(not run:")
+}
+
 /// Is this the last round the step may go back for (so another red fails the task)?
 pub fn is_last_round(c: &Ctx) -> bool {
     let limit = c
@@ -227,7 +236,8 @@ fn rounds_so_far(c: &Ctx) -> Vec<Option<Vec<String>>> {
 /// does not make a test known red (s416). A retry of the same task counts once.
 pub fn record_persistent(c: &Ctx, scope: &str, tests: &[String]) -> Vec<String> {
     let now = crate::daemon::now_ms();
-    let tests = in_checkout(&c.wt, tests);
+    let mut tests = in_checkout(&c.wt, tests);
+    tests.retain(|t| ran(t));
     for t in &tests {
         let _ = c.d.store.record_persistent_red(scope, t, c.task.0, now);
     }
@@ -373,7 +383,8 @@ fn check_at_base(
 ) -> Exhausted {
     let mut out = Exhausted::default();
     let given = tests;
-    let tests = in_checkout(&c.wt, given);
+    let mut tests = in_checkout(&c.wt, given);
+    tests.retain(|t| ran(t));
     if tests.is_empty() {
         return out;
     }
@@ -545,6 +556,18 @@ fn check_at_base(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_that_never_started_did_not_run_and_is_never_a_failure() {
+        assert!(!ran(
+            "s584 (not run: out of time; run the check again to continue)"
+        ));
+        assert!(!ran("s3 (not run: out of time)"));
+        assert!(ran("s584"));
+        assert!(ran(
+            "daemon::it::limits::a_hot_die_holds_further_machine_work"
+        ));
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()

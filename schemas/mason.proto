@@ -1451,6 +1451,12 @@ message TaskDetailView {
   DiagnosisRunning diagnosis_running = 27;
   // Where the test steps' time went, one entry per suite phase, oldest first (#1587). Additive.
   repeated StepPhase step_phases = 28;
+  // The owner approved this task's protected file changes in advance (#1714). Additive.
+  bool protected_approval = 29;
+  // The project's mode for changes to protected files: "owner" (they wait for the owner unless
+  // approved in advance), "review" (they land without a wait) or "" (not MASON's own project).
+  // Additive (#1714).
+  string holds = 30;
 }
 
 // One phase of a suite in a test step's run: "wait" (for a slot or runner), "fail-first",
