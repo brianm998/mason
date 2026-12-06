@@ -22,6 +22,9 @@ type = "agent"
 category = "developing"
 agent = "deep"
 budget = "4h"
+# The daemon checks a submitted change itself (fmt, clippy, the build and unit checks) and sends a
+# red back to the agent; the test step then skips those suites on the same tree (#1670).
+submit_gate = true
 next = "test"
 
 # Workspace test runs, after their build. Two at once; the owner's limit

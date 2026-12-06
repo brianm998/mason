@@ -5415,6 +5415,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .unwrap_or_default()
         .into_iter()
         .collect();
+    // What the submit gate proved on this very tree (#1670): the same suites with the same
+    // commands, so the step has nothing new to prove for them.
+    let gate_greens = crate::greenreuse::load(&c.task_dir());
     for sel in &sels {
         let name = sel.suite.name.clone();
         if !sel.selected {
@@ -5426,6 +5429,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Ok(s) => s,
             Err(why) => return c.fail(why),
         };
+        if let Some(g) = crate::greenreuse::gate_green(&gate_greens, &name, &tree.tree) {
+            let note = crate::greenreuse::gate_line(&name, g);
+            details.push(note.clone());
+            notes.push(note);
+            d.progress_sub(c.run, &name, None, forget_whole_total);
+            outcomes.push((name, SuiteOutcome::Reused));
+            continue;
+        }
         if let Some(s) = &since {
             // An identical tree is left to the exact-tree reuse below (#677).
             if (!s.paths.is_empty() || s.base_only > 0)

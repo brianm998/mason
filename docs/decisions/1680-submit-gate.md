@@ -1,0 +1,33 @@
+# 1680: the daemon checks a submitted change itself (the submit gate)
+
+Decision: when a develop turn calls `submit_change` and everything else about it is acceptable,
+the daemon runs the test step's fast legs on the tree as a check host (as `run_check` does, the
+model slot released while it runs). Red: `submit_change` is not accepted, and the agent gets the
+check's note and "fix this and call submit_change again". Green, or a check with nothing to run
+or cut off by the environment: the submit goes through. After `submit_gate_reds` gate reds in one
+develop run (3 unless set) the next submit goes through and the test step decides.
+
+- Switch and keys on the develop step: `submit_gate = true` (off when unset; on in
+  `.mason/mason.toml`), `submit_gate_reds`, `submit_gate_suites` (default `fmt`, `clippy`; suites
+  whose `check` key is `build` or `unit` are always included).
+- The gate's greens go in the task's `greens.json` (#1283's per-suite tree keys) with a `from`
+  starting `gate:`. No second cache.
+- The test step (`suites.rs`) leaves out a suite whose gate green is on exactly its tree and says
+  "green at the submit gate on this tree, not run again". A new commit, or the base fold, changes
+  the tree and then everything runs.
+- The develop prompt no longer asks for a final unscoped check before submitting.
+
+## Why skipping gate-green suites in the test step does not weaken it (trust: verdict logic)
+
+The gate runs the same suites with the same commands, narrowed the same way (an unscoped check,
+from nothing: it first discards any green an agent's own check left for those suites), on the
+same git tree the test step would test. Only a green the gate itself proved (`gate:` prefix) on a
+tree equal to the test step's, with no failure recorded since, is reused; an agent's `run_check`
+greens are never reused this way, and the gate does not set `MASON_EXIT_CACHE`. A red gate never
+lets a change through before the limit. After the limit the test step runs everything itself.
+
+## Not done
+
+- The exit scripts the task itself adds or edits are not a gate leg yet: the `exit-scripts` suite
+  selects by the coverage map and is not narrowed to the task's own scripts here. Name it in
+  `submit_gate_suites` to include it.

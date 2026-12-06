@@ -25,8 +25,29 @@ pub struct Green {
     pub failed: Vec<String>,
 }
 
+/// What a green's `from` starts with when the submit gate proved it (#1670). Only these are
+/// reused by the test step.
+pub const GATE_PREFIX: &str = "gate:";
+
 /// The greens of a task, by suite name.
 pub type Greens = BTreeMap<String, Green>;
+
+/// The green the submit gate left for `suite` on exactly `tree` (#1670), if there is one: a
+/// green of the same suite on the same tree, with nothing red since, that the gate (not an
+/// agent's own check) proved. The test step leaves such a suite out of its run.
+pub fn gate_green<'a>(greens: &'a Greens, suite: &str, tree: &str) -> Option<&'a Green> {
+    greens
+        .get(suite)
+        .filter(|g| g.tree == tree && g.failed.is_empty() && g.from.starts_with(GATE_PREFIX))
+}
+
+/// What the test step's log says of a suite it did not run for the gate's green.
+pub fn gate_line(suite: &str, g: &Green) -> String {
+    format!(
+        "{suite}: green at the submit gate on this tree, not run again ({})",
+        g.from.trim_start_matches(GATE_PREFIX)
+    )
+}
 
 fn file(task_dir: &Path) -> PathBuf {
     task_dir.join("greens.json")
@@ -264,6 +285,38 @@ mod tests {
         );
         save(d.path(), &g);
         assert_eq!(load(d.path()), g);
+    }
+
+    fn green(tree: &str, from: &str, failed: &[&str]) -> Greens {
+        let mut g = Greens::new();
+        g.insert(
+            "fmt".into(),
+            Green {
+                tree: tree.into(),
+                from: from.into(),
+                failed: failed.iter().map(|s| s.to_string()).collect(),
+            },
+        );
+        g
+    }
+
+    #[test]
+    fn only_a_gate_green_on_exactly_the_same_tree_is_reused_by_the_test_step() {
+        let g = green("t1", "gate:run7", &[]);
+        assert!(gate_green(&g, "fmt", "t1").is_some());
+        // A new commit after the gate is a different tree: everything runs.
+        assert!(gate_green(&g, "fmt", "t2").is_none());
+        // Another suite has no gate green.
+        assert!(gate_green(&g, "clippy", "t1").is_none());
+        // An agent's own check does not stand for the gate, and neither does a green with
+        // failures recorded since.
+        assert!(gate_green(&green("t1", "run7", &[]), "fmt", "t1").is_none());
+        assert!(gate_green(&green("t1", "gate:run7", &["a"]), "fmt", "t1").is_none());
+        let line = gate_line("fmt", &g["fmt"]);
+        assert!(
+            line.contains("green at the submit gate on this tree, not run again"),
+            "{line}"
+        );
     }
 
     #[test]
