@@ -130,3 +130,55 @@ The pure crate is `crates/releases`; the daemon module is `crates/daemon/src/rel
 
 Anything public: store review submission, Play production, publishing packages, update
 feeds. Release branches with backports.
+
+## Release configuration
+
+`.mason/release.toml` says how a project releases. It is read from the base commit, as
+`landing.toml` is, parsed by `crates/releases` (no I/O), and is part of the Pipeline
+editor's file set. Nothing about a project's tags, version files, build numbers or
+workflows is known to MASON except through this file. Unknown keys are refused by name,
+and every problem is reported with its line and field, for example
+`release.toml:6: train[0].tag: ...` (indexes count from 0).
+
+Top level: `schema` (1) and one `[[train]]` per train.
+
+A train has:
+
+- `name`: lower-case letters, digits, `-` and `_`. Required.
+- `scope`: `{ paths, exclude }`, the paths that count as this train's changes. Optional
+  only when there is one train.
+- `tag`: a pattern with both `{version}` and `{build}` (`{train}` is also known), such
+  as `v{version}-{build}`, `release/{version}-{build}` or `{train}-v{version}-{build}`.
+  Two builds of one version never share a tag.
+- `legacy_tags`: older patterns with `{version}` and no `{build}`, read as history only.
+- `annotated`: annotated tags (default `true`).
+- `branch_model`: `bump-commit` (default), `tag-only` or `release-branch`.
+- `provider`: `github-actions` or `script`, with the matching `[train.github]` or
+  `[train.script]` table.
+- `secrets`: `[{ name, scope }]`, the names the train needs; `scope` is `repo`, `var` or
+  `env:<name>`. Checked by the later secrets task.
+- `destinations`: `[{ kind, track }]`. Private only: `github-draft` (required),
+  `testflight`, `firebase`, `notarized`, `play` with `track` = `internal` or
+  `closed:<name>`. A Play `production` or open track, and any publish, submit or
+  store-release key or kind, are refused. There is no publish option.
+
+`[train.version]`: `scheme` (`semver` default, `calver`, `script`); `files`, a list of
+`{ path, pattern }` saying where the version is written (none means tag-only); `next`, a
+hook command for store-aware rules (required for `script`). A `pattern` is a regex
+matched line by line with exactly one capture group, the text to replace.
+
+`[train.build]`: either `files` (the same `{ path, pattern }` rules, for
+`CFBundleVersion`, `CURRENT_PROJECT_VERSION`, gradle `versionCode`) or `input` (the
+workflow input or script argument that carries the number), not both; `floor`, the
+number to start above; `store_hook`, a command that prints the highest build a store has
+seen.
+
+`[train.github]`: `workflows` (`[{ file, required }]`, best-effort unless `required`),
+and the input names `version`, `build` (must equal `[train.build].input` if both are
+given) and `dry_run`.
+
+`[train.script]`: `command`, `watch`, `dry_run_command`, and `exit_codes`, a table from an
+exit code to `success`, `failed`, `retry` or `blocked` (code 0 must mean `success`).
+
+`[train.assets]`: `patterns` (expected file names, `{version}` `{build}` `{train}` allowed)
+and `require_signed`. `[train.notes]`: `style` = `user-facing` or `changelog` (default).
