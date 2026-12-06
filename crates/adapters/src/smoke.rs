@@ -118,6 +118,7 @@ pub fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::TextDelta(_) => "text_delta",
         AgentEvent::ToolCall { .. } => "tool_call",
         AgentEvent::FileEdit { .. } => "file_edit",
+        AgentEvent::Denied { .. } => "denied",
         AgentEvent::Plan { .. } => "plan",
         AgentEvent::Skill { .. } => "skill",
         AgentEvent::Tokens(_) => "tokens",
