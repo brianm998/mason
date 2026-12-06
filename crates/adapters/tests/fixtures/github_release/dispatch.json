@@ -1,0 +1,20 @@
+[
+ {
+  "method": "POST",
+  "url": "/actions/workflows/ios.yml/dispatches",
+  "repeat": true,
+  "response": {
+   "status": 204,
+   "body": ""
+  }
+ },
+ {
+  "method": "POST",
+  "url": "/actions/workflows/store.yml/dispatches",
+  "repeat": true,
+  "response": {
+   "status": 204,
+   "body": ""
+  }
+ }
+]

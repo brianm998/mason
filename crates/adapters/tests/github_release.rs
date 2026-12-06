@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The `github-actions` release provider against recorded GitHub API responses (task 1689).
+
+use mason_adapter_api::http::Recorded;
+use mason_adapter_api::release_provider::*;
+use mason_adapter_api::service::ErrorKind;
+use mason_adapters::github::{iso_ms, GitHub, TokenRef};
+use mason_adapters::github_release::*;
+use std::path::Path;
+use std::sync::Arc;
+
+const SHA: &str = "1111111111111111111111111111111111111111";
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/github_release")
+            .join(name),
+    )
+    .unwrap()
+}
+
+fn train(dispatch: bool) -> Train {
+    let step = |a: &str, b: &str| (a.to_string(), b.to_string());
+    Train {
+        workflows: vec![
+            TrainWorkflow {
+                file: "ios.yml".into(),
+                required: true,
+            },
+            TrainWorkflow {
+                file: "store.yml".into(),
+                required: false,
+            },
+        ],
+        dispatch,
+        inputs: TrainInputs {
+            version: Some("version".into()),
+            build: Some("build".into()),
+            git_ref: Some("ref".into()),
+            dry_run: Some("dry_run".into()),
+        },
+        steps: vec![
+            step("Build", "build"),
+            step("Upload to TestFlight", "destinations:testflight"),
+            step("Upload to store", "destinations:store"),
+            step("Create draft", "draft"),
+        ],
+    }
+}
+
+struct P {
+    p: GitHubRelease,
+    http: Arc<Recorded>,
+    _d: tempfile::TempDir,
+}
+
+fn provider(script: &str, dispatch: bool) -> P {
+    let d = tempfile::tempdir().unwrap();
+    let tok = d.path().join("token");
+    std::fs::write(&tok, "ghp_recorded_test_token\n").unwrap();
+    let http = Arc::new(Recorded::from_json(&fixture(script)).unwrap());
+    let gh = GitHub::new(
+        http.clone(),
+        "https://api.github.com",
+        "o/r",
+        TokenRef::File(tok),
+    );
+    let p = GitHubRelease::new(gh, train(dispatch), d.path().join("scratch"));
+    P { p, http, _d: d }
+}
+
+fn run_at(since_ms: u64) -> RunRef {
+    RunRef(format!(
+        "{{\"tag\":\"v1.0-1\",\"sha\":\"{SHA}\",\"since_ms\":{since_ms}}}"
+    ))
+}
+
+fn dest(e: &RunEvidence, name: &str) -> DestinationState {
+    e.destinations
+        .iter()
+        .find(|d| d.name == name)
+        .unwrap()
+        .state
+}
+
+#[test]
+fn green_run_is_ready() {
+    let t = provider("green.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), Some(Outcome::Ready));
+    assert_eq!(dest(&e, "testflight"), DestinationState::Confirmed);
+    assert!(e.upload_started && e.draft_complete);
+    let s = t.p.poll(&run_at(0)).unwrap();
+    assert_eq!(s.state, RunState::Succeeded);
+    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+    let names: Vec<&str> = s.steps.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "build",
+            "destinations:testflight",
+            "destinations:store",
+            "draft"
+        ]
+    );
+}
+
+#[test]
+fn red_before_upload() {
+    let t = provider("red_before_upload.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert!(!e.upload_started);
+    assert_eq!(classify(&e), Some(Outcome::FailedBeforeUpload));
+}
+
+#[test]
+fn red_after_upload() {
+    let t = provider("red_after_upload.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert!(e.upload_started);
+    assert_eq!(dest(&e, "testflight"), DestinationState::Failed);
+    assert_eq!(classify(&e), Some(Outcome::FailedAfterUpload));
+}
+
+#[test]
+fn best_effort_store_red_is_a_warning_not_an_outcome() {
+    let t = provider("best_effort_store_red.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), Some(Outcome::Ready));
+    assert!(e
+        .destinations
+        .iter()
+        .all(|d| d.state != DestinationState::Failed));
+    let s = t.p.poll(&run_at(0)).unwrap();
+    assert!(
+        s.warnings.iter().any(|w| w.contains("store.yml")),
+        "{:?}",
+        s.warnings
+    );
+}
+
+#[test]
+fn reused_tag_old_red_run_does_not_latch() {
+    let t = provider("reused_tag_old_red.json", false);
+    // Started after the old red run, before the new one: only the new one counts.
+    let e =
+        t.p.outcome(&run_at(iso_ms("2026-12-03T00:00:00Z")))
+            .unwrap();
+    assert_eq!(classify(&e), Some(Outcome::Ready));
+    // Started after both: no run is seen yet, and the old red one is not taken for it.
+    let e =
+        t.p.outcome(&run_at(iso_ms("2026-12-06T00:00:00Z")))
+            .unwrap();
+    assert_eq!(e.run, RunEnd::Running);
+    assert_eq!(classify(&e), None);
+    // Without a start (a resume) the newest run is taken, not the old one.
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), Some(Outcome::Ready));
+}
+
+#[test]
+fn cancelled_run() {
+    let t = provider("cancelled.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), Some(Outcome::Cancelled));
+}
+
+#[test]
+fn visibility_draft_published_missing() {
+    let t = provider("visibility.json", false);
+    assert_eq!(t.p.visibility("v1.0-1").unwrap(), Visibility::Draft);
+    assert_eq!(t.p.visibility("v1.0-2").unwrap(), Visibility::Published);
+    // A draft and a published release of one tag: published wins.
+    assert_eq!(t.p.visibility("v1.0-3").unwrap(), Visibility::Published);
+    assert_eq!(t.p.visibility("v9").unwrap(), Visibility::Missing);
+}
+
+#[test]
+fn delete_draft_refuses_published() {
+    let t = provider("visibility.json", false);
+    for tag in ["v1.0-2", "v1.0-3"] {
+        let e = t.p.delete_draft(tag, DeleteBy::Owner).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{tag}");
+    }
+    assert!(t.http.requests().iter().all(|r| r.method != "DELETE"));
+    assert_eq!(
+        t.p.delete_draft("v9", DeleteBy::Owner).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    t.p.delete_draft("v1.0-1", DeleteBy::Owner).unwrap();
+    let dels: Vec<_> = t
+        .http
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "DELETE")
+        .collect();
+    assert_eq!(dels.len(), 1);
+    assert!(dels[0].url.ends_with("/releases/7"));
+}
+
+#[test]
+fn the_runner_deletes_only_its_failed_before_upload_draft() {
+    let t = provider("delete_runner.json", false);
+    t.p.delete_draft("v1.0-1", DeleteBy::RunnerFailedBeforeUpload)
+        .unwrap();
+}
+
+#[test]
+fn plan_does_not_dispatch() {
+    let t = provider("plan.json", true);
+    let r = ReleaseRef {
+        version: "1.0".into(),
+        build: 1,
+        sha: SHA.into(),
+        tag: "v1.0-1".into(),
+    };
+    let p = t.p.plan(&r).unwrap();
+    assert_eq!(p.would_run.len(), 2);
+    assert_eq!(p.missing.len(), 1, "{:?}", p.missing);
+    assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn dispatch_sends_the_trains_input_names_and_a_tag_push_sends_nothing() {
+    let r = ReleaseRef {
+        version: "1.0".into(),
+        build: 7,
+        sha: SHA.into(),
+        tag: "v1.0-7".into(),
+    };
+    let t = provider("dispatch.json", true);
+    let run = t.p.start(&r).unwrap();
+    let posts = t.http.requests();
+    assert_eq!(posts.len(), 2);
+    let body = posts[0].body.clone().unwrap();
+    for want in [
+        "\"ref\":\"v1.0-7\"",
+        "\"version\":\"1.0\"",
+        "\"build\":\"7\"",
+    ] {
+        assert!(body.contains(want), "{body}");
+    }
+    assert!(run.0.contains("since_ms"));
+    let t = provider("dispatch.json", false);
+    t.p.start(&r).unwrap();
+    assert!(t.http.requests().is_empty());
+}
+
+#[test]
+fn artifacts_carry_size_and_sha256() {
+    let t = provider("artifacts.json", false);
+    let a = t.p.artifacts(&run_at(0)).unwrap();
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[0].name, "app.ipa");
+    assert_eq!(a[0].size, 1234);
+    assert_eq!(a[0].sha256.as_deref(), Some("ab".repeat(32).as_str()));
+    // No digest from GitHub: the asset is downloaded and hashed (sha256 of "hello").
+    assert_eq!(a[1].name, "notes.txt");
+    assert_eq!(
+        a[1].sha256.as_deref(),
+        Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    );
+}
