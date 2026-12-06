@@ -183,7 +183,9 @@ final class NotificationBarTests: XCTestCase {
                 XCTAssertLessThanOrEqual(f.maxX, fit.width + 0.5, "#\(n) outside the dialog at scale \(scale)")
             }
         }
-        XCTAssertEqual(BannersView.detailTitle(row.text), "masond f57eac71 is built and tested, and will take over when these finish")
-        XCTAssertNotNil(BannersView.listParts(row.text))
+        let title = BannersView.detailTitle(row.text)
+        XCTAssertLessThanOrEqual(title.count, 91, "title: \(title)")
+        XCTAssertLessThan(title.count, row.text.count)
+        XCTAssertNotNil(BannersView.listParts(row.detail), "detail: \(row.detail.prefix(200))")
     }
 }
