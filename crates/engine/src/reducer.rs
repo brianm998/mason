@@ -26,6 +26,25 @@ pub enum ReduceError {
     NoSuchWait,
     /// A release names a task that is not one of the task's blockers.
     NotABlocker(TaskId),
+    /// A release event names a build that was never created.
+    UnknownRelease {
+        project: ProjectId,
+        train: String,
+        build: u64,
+    },
+    /// A new build's number is not above every earlier one of its train.
+    BuildNumberTaken {
+        train: String,
+        build: u64,
+        highest: u64,
+    },
+    /// The build already has an outcome; no more steps, runs or artifacts.
+    ReleaseFinished(&'static str),
+    /// A step started twice, or ended without having started, or ended twice.
+    StepOrder {
+        step: String,
+        event: &'static str,
+    },
 }
 
 fn name(k: &EventKind) -> &'static str {
@@ -62,6 +81,18 @@ fn name(k: &EventKind) -> &'static str {
         Revived { .. } => "Revived",
         Reopened { .. } => "Reopened",
         TrackerEdited { .. } => "TrackerEdited",
+        ReleaseBuildCreated { .. } => "ReleaseBuildCreated",
+        ReleaseStepStarted { .. } => "ReleaseStepStarted",
+        ReleaseStepDone { .. } => "ReleaseStepDone",
+        ReleaseStepFailed { .. } => "ReleaseStepFailed",
+        ReleaseStepSkipped { .. } => "ReleaseStepSkipped",
+        ReleaseProviderRunAttached { .. } => "ReleaseProviderRunAttached",
+        ReleaseArtifactRecorded { .. } => "ReleaseArtifactRecorded",
+        ReleaseNotesDrafted { .. } => "ReleaseNotesDrafted",
+        ReleaseNotesEdited { .. } => "ReleaseNotesEdited",
+        ReleaseOutcomeRecorded { .. } => "ReleaseOutcomeRecorded",
+        ReleaseCancelled { .. } => "ReleaseCancelled",
+        ReleaseVisibilityChanged { .. } => "ReleaseVisibilityChanged",
         Tick => "Tick",
     }
 }
@@ -72,6 +103,7 @@ pub struct Touched {
     pub projects: Vec<ProjectId>,
     pub tasks: Vec<TaskId>,
     pub decisions: Vec<DecisionId>,
+    pub releases: Vec<ReleaseId>,
 }
 
 /// The pure transition function. On error the input world is untouched.
@@ -106,7 +138,15 @@ pub fn reduce_in_place(
         EventKind::Answered { decision, .. } | EventKind::ReviewCapAccepted { decision, .. } => {
             touched.decisions.push(*decision)
         }
-        _ => {}
+        k => {
+            if let Some((project, train, build)) = release_key(k) {
+                if matches!(k, EventKind::ReleaseBuildCreated { .. }) {
+                    touched.releases.push(w.next_release_id());
+                } else if let Some(r) = w.release_of(project, train, build) {
+                    touched.releases.push(r.id);
+                }
+            }
+        }
     }
     let state_before = subject.and_then(|id| w.tasks.get(&id).map(|t| t.state));
     if let Err(e) = apply(w, &event.kind, &mut fx) {
@@ -138,6 +178,18 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
     use EventKind::*;
     match k {
         ProjectRegistered { .. } | ProjectRenamed { .. } | TaskFiled { .. } | Tick => None,
+        ReleaseBuildCreated { .. }
+        | ReleaseStepStarted { .. }
+        | ReleaseStepDone { .. }
+        | ReleaseStepFailed { .. }
+        | ReleaseStepSkipped { .. }
+        | ReleaseProviderRunAttached { .. }
+        | ReleaseArtifactRecorded { .. }
+        | ReleaseNotesDrafted { .. }
+        | ReleaseNotesEdited { .. }
+        | ReleaseOutcomeRecorded { .. }
+        | ReleaseCancelled { .. }
+        | ReleaseVisibilityChanged { .. } => None,
         Approved { task }
         | Rejected { task }
         | Deferred { task }
@@ -169,6 +221,86 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
     }
 }
 
+/// The build a release event names: (project, train, build).
+fn release_key(k: &EventKind) -> Option<(ProjectId, &str, u64)> {
+    use EventKind::*;
+    match k {
+        ReleaseBuildCreated {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseStepStarted {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseStepDone {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseStepFailed {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseStepSkipped {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseProviderRunAttached {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseArtifactRecorded {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseNotesDrafted {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseNotesEdited {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseOutcomeRecorded {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseCancelled {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseVisibilityChanged {
+            project,
+            train,
+            build,
+            ..
+        } => Some((*project, train.as_str(), *build)),
+        _ => None,
+    }
+}
+
 /// How far along the graph a category is. A step may be followed by one in the
 /// same category or a later one; going back is only by sending work back.
 fn order(s: State) -> u8 {
@@ -184,6 +316,18 @@ fn order(s: State) -> u8 {
 
 fn get(w: &World, id: TaskId) -> Result<&Task, ReduceError> {
     w.tasks.get(&id).ok_or(ReduceError::UnknownTask(id))
+}
+
+/// The record a release event names, or `UnknownRelease`.
+fn release_id(w: &World, k: &EventKind) -> Result<ReleaseId, ReduceError> {
+    let (project, train, build) = release_key(k).expect("a release event");
+    w.release_of(project, train, build)
+        .map(|r| r.id)
+        .ok_or_else(|| ReduceError::UnknownRelease {
+            project,
+            train: train.to_string(),
+            build,
+        })
 }
 
 fn illegal(from: State, k: &EventKind) -> ReduceError {
@@ -733,6 +877,189 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             t.title = title.clone();
             t.body = body.clone();
             t.priority = *priority;
+        }
+        E::ReleaseBuildCreated {
+            project,
+            train,
+            build,
+            version,
+            tag,
+            base_sha,
+            trigger,
+            previous_build,
+            last_public,
+            landed,
+            incoming,
+            log_path,
+        } => {
+            if !w.projects.contains_key(project) {
+                return Err(ReduceError::UnknownProject(*project));
+            }
+            if let Some(highest) = w.highest_build(*project, train) {
+                if *build <= highest {
+                    return Err(ReduceError::BuildNumberTaken {
+                        train: train.clone(),
+                        build: *build,
+                        highest,
+                    });
+                }
+            }
+            let id = w.next_release_id();
+            w.next_release += 1;
+            w.releases.insert(
+                id,
+                BuildRecord {
+                    id,
+                    project: *project,
+                    train: train.clone(),
+                    build: *build,
+                    version: version.clone(),
+                    tag: tag.clone(),
+                    base_sha: base_sha.clone(),
+                    trigger: trigger.clone(),
+                    previous_build: *previous_build,
+                    last_public: *last_public,
+                    landed: *landed,
+                    incoming: *incoming,
+                    log_path: log_path.clone(),
+                    created_at: w.now,
+                    steps: vec![],
+                    runs: vec![],
+                    artifacts: vec![],
+                    notes: String::new(),
+                    notes_edited: false,
+                    outcome: None,
+                    errors: vec![],
+                    cancel_reason: String::new(),
+                    visibility: ReleaseVisibility::Draft,
+                    observed: String::new(),
+                },
+            );
+        }
+        E::ReleaseStepStarted { step, .. }
+        | E::ReleaseStepDone { step, .. }
+        | E::ReleaseStepFailed { step, .. }
+        | E::ReleaseStepSkipped { step, .. } => {
+            let id = release_id(w, k)?;
+            let now = w.now;
+            let r = w.releases.get_mut(&id).expect("found");
+            if r.finished() {
+                return Err(ReduceError::ReleaseFinished(name(k)));
+            }
+            let order = |event| ReduceError::StepOrder {
+                step: step.clone(),
+                event,
+            };
+            let at = r.steps.iter().position(|s| s.name == *step);
+            match k {
+                E::ReleaseStepStarted { .. } => {
+                    if at.is_some() {
+                        return Err(order(name(k)));
+                    }
+                    r.steps.push(ReleaseStep {
+                        name: step.clone(),
+                        state: ReleaseStepState::Started,
+                        started_at: now,
+                        ended_at: None,
+                        reason: String::new(),
+                    });
+                }
+                E::ReleaseStepSkipped { .. } => {
+                    // A skipped step never ran: it may only be new.
+                    if at.is_some() {
+                        return Err(order(name(k)));
+                    }
+                    r.steps.push(ReleaseStep {
+                        name: step.clone(),
+                        state: ReleaseStepState::Skipped,
+                        started_at: now,
+                        ended_at: Some(now),
+                        reason: String::new(),
+                    });
+                }
+                _ => {
+                    let Some(i) = at.filter(|i| r.steps[*i].state == ReleaseStepState::Started)
+                    else {
+                        return Err(order(name(k)));
+                    };
+                    let s = &mut r.steps[i];
+                    s.ended_at = Some(now);
+                    if let E::ReleaseStepFailed { reason, .. } = k {
+                        s.state = ReleaseStepState::Failed;
+                        s.reason = reason.clone();
+                    } else {
+                        s.state = ReleaseStepState::Done;
+                    }
+                }
+            }
+        }
+        E::ReleaseProviderRunAttached {
+            step,
+            provider,
+            run_id,
+            url,
+            ..
+        } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            if r.finished() {
+                return Err(ReduceError::ReleaseFinished(name(k)));
+            }
+            r.runs.push(ReleaseProviderRun {
+                step: step.clone(),
+                provider: provider.clone(),
+                run_id: run_id.clone(),
+                url: url.clone(),
+            });
+        }
+        E::ReleaseArtifactRecorded {
+            name: n, location, ..
+        } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            if r.finished() {
+                return Err(ReduceError::ReleaseFinished(name(k)));
+            }
+            r.artifacts.push(ReleaseArtifact {
+                name: n.clone(),
+                location: location.clone(),
+            });
+        }
+        E::ReleaseNotesDrafted { text, .. } | E::ReleaseNotesEdited { text, .. } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            r.notes = text.clone();
+            r.notes_edited = matches!(k, E::ReleaseNotesEdited { .. });
+        }
+        E::ReleaseOutcomeRecorded {
+            outcome, errors, ..
+        } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            if r.finished() {
+                return Err(ReduceError::ReleaseFinished(name(k)));
+            }
+            r.outcome = Some(*outcome);
+            r.errors = errors.clone();
+        }
+        E::ReleaseCancelled { reason, .. } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            if r.finished() {
+                return Err(ReduceError::ReleaseFinished(name(k)));
+            }
+            r.outcome = Some(ReleaseOutcome::Cancelled);
+            r.cancel_reason = reason.clone();
+        }
+        E::ReleaseVisibilityChanged {
+            visibility,
+            observed,
+            ..
+        } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            r.visibility = *visibility;
+            r.observed = observed.clone();
         }
         E::Tick => {}
     }
