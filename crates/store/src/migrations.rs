@@ -1129,6 +1129,13 @@ const STEPS: &[&str] = &[
          seen            INTEGER NOT NULL DEFAULT 0,
          PRIMARY KEY (session, account)
      );",
+    // Per-task "approve protected file changes" (task 1714): the owner approved this task's
+    // protected-file change in advance. Keyed by task, so it outlives restarts and retries.
+    "CREATE TABLE protected_approvals (
+         task INTEGER PRIMARY KEY,
+         by   TEXT NOT NULL,
+         at   INTEGER NOT NULL
+     );",
     // Release records (#1684): one row per build of a train, a projection of the release
     // events. Lists (steps, runs, artifacts, errors) are escaped text.
     "CREATE TABLE releases (

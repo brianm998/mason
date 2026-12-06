@@ -1683,6 +1683,19 @@ impl<'a> Ctx<'a> {
             plan_view,
             card: self.card(t),
             review_findings: crate::reviewfindings::lines(&self.d.cfg.task_dir(id)),
+            protected_approval: self.d.store.protected_approval(id).ok().flatten().is_some(),
+            holds: self
+                .d
+                .project(t.project)
+                .and_then(|p| p.self_cfg.as_ref().map(|c| c.holds))
+                .map_or("", |h| {
+                    if h == crate::config::Holds::Owner {
+                        "owner"
+                    } else {
+                        "review"
+                    }
+                })
+                .to_string(),
             step_phases: self
                 .d
                 .store
