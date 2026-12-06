@@ -3574,6 +3574,53 @@ pub fn fallback_lease_under(
     grant: &Grant,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
+    fallback_lease_as(d, project, task, uses, label, grant, stopped, false)
+}
+
+/// [`fallback_lease_under`] for runner units a check that a node gave back asks of the pool
+/// (#1960): the request is flexible, so it is granted what is free (at least one unit of each
+/// pool) and splits into that many shards, instead of reserving all of them and blocking every
+/// request behind it. `stopped` also ends the wait when a node has room for the check.
+#[allow(clippy::too_many_arguments)]
+pub fn fallback_lease_flexible(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    uses: &std::collections::BTreeMap<String, u32>,
+    label: &str,
+    grant: &Grant,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<crate::sched::Lease>, String> {
+    fallback_lease_as(d, project, task, uses, label, grant, stopped, true)
+}
+
+/// A node's unit for a check waiting for runner units (#1960), taken only if it is free now.
+pub fn take_node_unit(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    units: &std::collections::BTreeMap<String, u32>,
+    label: &str,
+) -> Result<crate::sched::Lease, String> {
+    let Some((needs, rank, who)) = fallback_request(d, project, task, units, false) else {
+        return Err("no node unit to take".into());
+    };
+    d.broker
+        .try_acquire_beside(who, label, rank, needs)
+        .map_err(|_| "the node's unit was taken first".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fallback_lease_as(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    uses: &std::collections::BTreeMap<String, u32>,
+    label: &str,
+    grant: &Grant,
+    stopped: &dyn Fn() -> bool,
+    flexible: bool,
+) -> Result<Option<crate::sched::Lease>, String> {
     // A run that `Site::local_room` found room for took its lease before it gave up GitHub
     // (#1025): that one is used, not a second request.
     if let Some(l) = take_pretaken(d, project, task, uses) {
@@ -3581,7 +3628,7 @@ pub fn fallback_lease_under(
         return Ok(Some(l));
     }
     let short = grant.shortfall(uses);
-    let Some((needs, rank, who)) = fallback_request(d, project, task, &short) else {
+    let Some((needs, rank, who)) = fallback_request(d, project, task, &short, flexible) else {
         if !uses.is_empty() {
             tracing::info!(project, %label, ?uses, "running here under the slots the run already holds");
         }
@@ -3618,12 +3665,14 @@ fn fallback_request(
     project: &str,
     task: Option<mason_core::TaskId>,
     uses: &std::collections::BTreeMap<String, u32>,
+    flexible: bool,
 ) -> Option<(
     mason_scheduler::Needs,
     mason_scheduler::Rank,
     mason_core::TaskId,
 )> {
     let needs = crate::sched::needs_of(uses, None);
+    let needs = if flexible { needs.flexible() } else { needs };
     if !needs.exclusive && needs.amounts.is_empty() {
         return None;
     }
@@ -3683,7 +3732,7 @@ fn try_take_fallback(
     task: Option<mason_core::TaskId>,
     uses: &std::collections::BTreeMap<String, u32>,
 ) -> Result<(), String> {
-    let Some((needs, rank, who)) = fallback_request(d, project, task, uses) else {
+    let Some((needs, rank, who)) = fallback_request(d, project, task, uses, false) else {
         return Ok(());
     };
     // A lease nobody collected is given back now, not only when another run asks for one.
