@@ -1,0 +1,12 @@
+.mason/run.json
+crates/adapter-api/src/lib.rs
+crates/adapter-api/src/release_script.rs
+crates/adapters/src/lib.rs
+crates/adapters/src/release_script.rs
+crates/daemon/src/config.rs
+crates/daemon/src/services.rs
+crates/daemon/tests/it/main.rs
+crates/daemon/tests/it/script_release.rs
+docs/decisions/1676-script-release-provider.md
+docs/stages/s1686.md
+scripts/exit/s1686.sh
