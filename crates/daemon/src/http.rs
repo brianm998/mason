@@ -4482,6 +4482,24 @@ async fn resources(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     "github_api".into(),
                     mason_adapter_api::github_budget::snapshot(),
                 );
+                // Queued tasks waiting for a session: where the provider proxy would send each
+                // one, or the accounts it skipped and why (task 1641).
+                if let Ok(w) = d2.world() {
+                    let rows: Vec<Value> = d2
+                        .proxy_waits(&w)
+                        .into_iter()
+                        .map(|(t, c)| {
+                            json!({
+                                "task": t.0,
+                                "account": c.account(),
+                                "skipped": c.skipped().iter()
+                                    .map(|(a, why)| json!({"account": a, "why": why}))
+                                    .collect::<Vec<_>>(),
+                            })
+                        })
+                        .collect();
+                    o.insert("proxy".into(), rows.into());
+                }
             }
             v
         })

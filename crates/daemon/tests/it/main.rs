@@ -110,6 +110,7 @@ mod proposals;
 mod protocol;
 mod provider_fields;
 mod provider_pause;
+mod proxy;
 mod pty;
 mod push_auth;
 mod recovery;

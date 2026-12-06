@@ -31,6 +31,11 @@ pub struct SilentAgent {
 }
 
 /// How long admission waits for the first definitions pass before going ahead without it.
+/// The directory under the data dir that records, one small file per task, the account the
+/// provider proxy chose (task 1641). A file, not a store row: no migration, and a task override
+/// would be read as a step setting.
+const CHOSEN_ACCOUNT_DIR: &str = "task-accounts";
+
 const DEFS_FIRST_PASS_WAIT: Duration = Duration::from_secs(30);
 
 pub struct Daemon {
@@ -70,6 +75,9 @@ pub struct Daemon {
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
     /// When each agent was last parked on a check, epoch ms (#1526).
     pub(crate) parked_at: Mutex<std::collections::HashMap<TaskId, u64>>,
+    /// The account the provider proxy chose for each task (`None`: not chosen, the project's
+    /// account stands); the store's task override `account` is the record (task 1641).
+    pub(crate) task_accts: Mutex<std::collections::HashMap<TaskId, Option<String>>>,
     /// Agents coming back from a check wait here to be let in a few at a time (#1526).
     pub(crate) resume_gate: Mutex<crate::pacing::ResumeGate>,
     /// The checks and test-step suites running now, which a takeover waits for (#1329).
@@ -342,6 +350,7 @@ impl Daemon {
             agent_holds: Default::default(),
             parked: Mutex::default(),
             parked_at: Mutex::default(),
+            task_accts: Mutex::default(),
             resume_gate: Mutex::default(),
             live: Default::default(),
             repo_locks: Mutex::default(),
@@ -1150,10 +1159,11 @@ impl Daemon {
         loop {
             self.admit_again.store(false, Ordering::SeqCst);
             while let Ok(w) = self.store.world() {
-                let Some(id) = self.next_admission(&w) else {
+                let Some((id, account)) = self.admission(&w) else {
                     break;
                 };
                 let Some(t) = w.tasks.get(&id) else { break };
+                self.record_account(id, &account);
                 let entry = self.entry_for(t);
                 // The task's numbers are handed out when it is first claimed.
                 if let Err(why) = self.ensure_numbers(t.id) {
@@ -1196,7 +1206,7 @@ impl Daemon {
             if t.state.is_step()
                 && t.activity != approving
                 && !self.broker.has_lease(t.id)
-                && self.account_of(t.project) == account
+                && self.account_of_task(t) == account
                 && self.step_needs_session(t)
                 // A step waiting for its agent CLI keeps no session from other projects.
                 && crate::agentbin::why(self, t.project).is_none()
@@ -1235,7 +1245,7 @@ impl Daemon {
                 t.state.is_step()
                     && parked_set.contains(&t.id)
                     && !self.broker.has_lease(t.id)
-                    && self.account_of(t.project) == account
+                    && self.account_of_task(t) == account
             })
             .count() as u32;
         (
@@ -1263,6 +1273,174 @@ impl Daemon {
     pub fn account_of(&self, project: ProjectId) -> &str {
         self.project(project)
             .map_or(crate::sched::DEFAULT_ACCOUNT, |p| p.account.as_str())
+    }
+
+    /// The account the provider proxy chose for a task, if it has chosen one.
+    pub fn chosen_account(&self, task: TaskId) -> Option<String> {
+        let mut m = self.task_accts.lock().unwrap_or_else(|e| e.into_inner());
+        m.entry(task)
+            .or_insert_with(|| {
+                std::fs::read_to_string(self.chosen_account_file(task))
+                    .ok()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            })
+            .clone()
+    }
+
+    fn chosen_account_file(&self, task: TaskId) -> std::path::PathBuf {
+        self.cfg
+            .data_dir
+            .join(CHOSEN_ACCOUNT_DIR)
+            .join(task.0.to_string())
+    }
+
+    /// The account a task's sessions bill to: the proxy's choice, else its project's account.
+    pub fn account_of_task(&self, t: &Task) -> String {
+        self.chosen_account(t.id)
+            .filter(|a| self.accounts.iter().any(|x| &x.name == a))
+            .unwrap_or_else(|| self.account_of(t.project).to_string())
+    }
+
+    /// Record the proxy's choice for a task.
+    fn record_account(&self, task: TaskId, account: &str) {
+        if self.chosen_account(task).as_deref() == Some(account) {
+            return;
+        }
+        let file = self.chosen_account_file(task);
+        let wrote = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&file, account));
+        if let Err(e) = wrote {
+            tracing::warn!(task = task.0, "cannot record the chosen account: {e}");
+        }
+        self.task_accts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task, Some(account.to_string()));
+    }
+
+    /// What the provider proxy would ask for on behalf of a queued task.
+    pub fn proxy_request(&self, t: &Task) -> crate::proxy::Request {
+        let project = self.project(t.project);
+        let agent = project.map(|p| p.agent()).unwrap_or_default();
+        let def = self.current_def(t.project);
+        let step = def
+            .steps
+            .iter()
+            .find(|s| s.kind == mason_definition::StepType::Agent);
+        let name = step.map_or_else(String::new, |s| s.name.clone());
+        crate::proxy::Request {
+            min_tier: agent
+                .min_tier
+                .get(&name)
+                .and_then(|x| crate::providers::Tier::parse(x)),
+            step: name,
+            read_only: false,
+            // A task that already has an account keeps it: provider sessions do not move.
+            resume_on: self
+                .chosen_account(t.id)
+                .filter(|a| self.accounts.iter().any(|x| &x.name == a)),
+            adapter: agent.provider,
+            pin: agent.account,
+            allowed: agent.accounts,
+        }
+    }
+
+    /// Every account's state for the proxy, for a task: held, paused (the usage pace or the
+    /// parked context; an urgent task is exempt from the pace) and free sessions.
+    fn proxy_states(
+        &self,
+        t: &Task,
+        free: &std::collections::HashMap<&str, u32>,
+        holds: &std::collections::HashMap<String, String>,
+        now_s: u64,
+        pace: &mut std::collections::HashMap<String, (Option<String>, Option<String>)>,
+        w: &mason_engine::World,
+    ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
+        let exempt = t.priority == Priority::Urgent
+            && !self.project(t.project).is_some_and(|p| p.pace_urgent);
+        self.accounts
+            .iter()
+            .map(|a| {
+                let (p, c) = pace
+                    .entry(a.name.clone())
+                    .or_insert_with(|| {
+                        (
+                            self.pace_hold(&a.name, now_s),
+                            self.context_hold(w, &a.name),
+                        )
+                    })
+                    .clone();
+                let paused = if exempt { c } else { p.or(c) };
+                (
+                    a.name.clone(),
+                    crate::proxy::AccountState {
+                        held: holds.get(&a.name).cloned(),
+                        paused,
+                        free: free.get(a.name.as_str()).copied().unwrap_or(0),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The accounts that hold: name -> why (any hold kind).
+    fn proxy_holds(&self) -> std::collections::HashMap<String, String> {
+        self.store
+            .account_holds()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| {
+                let why = crate::holds::describe_with(&h, now_ms(), self.probes.owner(&h.account));
+                (h.account, why)
+            })
+            .collect()
+    }
+
+    /// The proxy's answer for one queued task.
+    pub fn proxy_choice(&self, w: &mason_engine::World, t: &Task) -> crate::proxy::Choice {
+        let free: std::collections::HashMap<&str, u32> = self
+            .accounts
+            .iter()
+            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
+            .collect();
+        let st = self.proxy_states(
+            t,
+            &free,
+            &self.proxy_holds(),
+            crate::usage::now_secs(),
+            &mut Default::default(),
+            w,
+        );
+        crate::proxy::select(&self.accounts, &st, &self.proxy_request(t))
+    }
+
+    /// The proxy's answer for each queued task that waits for a session: where it would go, or
+    /// every account it skipped and why. For `mason resources`.
+    pub fn proxy_waits(&self, w: &mason_engine::World) -> Vec<(TaskId, crate::proxy::Choice)> {
+        let free: std::collections::HashMap<&str, u32> = self
+            .accounts
+            .iter()
+            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
+            .collect();
+        let holds = self.proxy_holds();
+        let now_s = crate::usage::now_secs();
+        let mut pace = std::collections::HashMap::new();
+        w.tasks
+            .values()
+            .filter(|t| {
+                t.state == State::Queued && t.activity == Activity::Waiting(WaitReason::Slot)
+            })
+            .map(|t| {
+                let st = self.proxy_states(t, &free, &holds, now_s, &mut pace, w);
+                (
+                    t.id,
+                    crate::proxy::select(&self.accounts, &st, &self.proxy_request(t)),
+                )
+            })
+            .collect()
     }
 
     /// Will this task's current step want an LLM session? Only an agent step
@@ -1318,20 +1496,51 @@ impl Daemon {
 
     /// The queued task that goes next, if an LLM session is free for it.
     pub fn next_admission(&self, w: &mason_engine::World) -> Option<TaskId> {
+        self.admission(w).map(|(t, _)| t)
+    }
+
+    /// [`Daemon::next_admission`] and the account the provider proxy chose for it.
+    pub fn admission(&self, w: &mason_engine::World) -> Option<(TaskId, String)> {
         // Accounts are separate: a full one holds back only its own projects.
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
             .iter()
             .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
             .collect();
+        let holds = self.proxy_holds();
         let now_s = crate::usage::now_secs();
         let pace_cache = std::cell::RefCell::new(std::collections::HashMap::new());
-        w.tasks
+        // The provider proxy picks the account; a task it finds none for waits (task 1641).
+        let chosen: std::cell::RefCell<std::collections::HashMap<TaskId, String>> =
+            Default::default();
+        let picked = w
+            .tasks
             .values()
             .filter(|t| {
                 t.state == State::Queued && t.activity == Activity::Waiting(WaitReason::Slot)
             })
-            .filter(|t| free.get(self.account_of(t.project)).copied().unwrap_or(0) > 0)
+            .filter(|t| {
+                let st =
+                    self.proxy_states(t, &free, &holds, now_s, &mut pace_cache.borrow_mut(), w);
+                let req = self.proxy_request(t);
+                match crate::proxy::select(&self.accounts, &st, &req) {
+                    crate::proxy::Choice::Use { account, .. } => {
+                        chosen.borrow_mut().insert(t.id, account);
+                        true
+                    }
+                    // Every account it may use is held: it is admitted and waits at the hold's
+                    // gate, with the hold's text.
+                    crate::proxy::Choice::Wait { .. } => {
+                        match crate::proxy::held_fallback(&self.accounts, &st, &req) {
+                            Some(account) => {
+                                chosen.borrow_mut().insert(t.id, account);
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                }
+            })
             // A pause on claims (or on everything) holds a project's queue back.
             .filter(|t| {
                 let name = self.project(t.project).map_or("", |p| p.id.as_str());
@@ -1349,15 +1558,12 @@ impl Daemon {
             .filter(|t| self.file_hold(w, t).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
             .filter(|t| self.in_flight_hold(w, t.project).is_none())
-            // A usage window that will not last, or too much context parked on checks, starts
-            // nothing new (#1526). Agents already started are not touched: a parked one that
-            // comes back is served before any admission (it is `unclaimed` again).
-            .filter(|t| {
-                self.pacing_hold_cached(w, t, now_s, &mut pace_cache.borrow_mut())
-                    .is_none()
-            })
+            // (A usage window that will not last, or too much context parked on checks, is
+            // an account's state for the proxy above, #1526.)
             .min_by_key(|t| self.queued_rank(t))
-            .map(|t| t.id)
+            .map(|t| t.id)?;
+        let account = chosen.borrow().get(&picked).cloned()?;
+        Some((picked, account))
     }
 
     /// A queued task's rank, from where it would start. (The clarity check
