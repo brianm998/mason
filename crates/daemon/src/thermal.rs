@@ -215,17 +215,33 @@ impl Hot {
     }
 }
 
-/// The combined decision. Hot when the speed limit is under `min_pct` (0: ignore it), the die is
-/// at or over `max_c` (0: ignore the die and the power limit), or power limiting has lasted
-/// [`LIMIT_MS`]. A missing reading never makes it hot, so with only `pmset` this is the old gate.
+/// Below this share of the machine busy, a power or speed limit does not hold work. The
+/// iMac Pro's SMC can keep the package power-limited for hours with the CPU nearly idle
+/// (2026-12-05: 77 minutes at 4-16% busy, die 77 °C), and the machine runs safely like that;
+/// the T2 resets came with a third of it busy or more. So a limit counts only while the work is
+/// the heat: a busy machine, or work the shed has already stopped for it ([`loaded`]).
+pub const HEAT_BUSY_PCT: u32 = 25;
+
+/// Whether the machine is loaded enough for a power or speed limit to count: busy at or over
+/// [`HEAT_BUSY_PCT`], or holding work stopped for heat (so stopping it does not lift the hold
+/// and start it again). No CPU reading counts as loaded, as before there was one.
+pub fn loaded(busy_pct: Option<u32>, shed_holding: bool) -> bool {
+    shed_holding || busy_pct.is_none_or(|b| b >= HEAT_BUSY_PCT)
+}
+
+/// The combined decision. Hot when the die is at or over `max_c` (0: ignore the die and the
+/// power limit), or, while the machine is `loaded`, when the speed limit is under `min_pct` (0:
+/// ignore it) or power limiting has lasted [`LIMIT_MS`]. A missing reading never makes it hot,
+/// so with only `pmset` this is the old gate.
 pub fn hot(
     speed_pct: Option<u32>,
     die_c: Option<f32>,
     limited_ms: Option<u64>,
+    loaded: bool,
     min_pct: u32,
     max_c: u32,
 ) -> Option<Hot> {
-    if let Some(p) = speed_pct.filter(|p| min_pct > 0 && *p < min_pct) {
+    if let Some(p) = speed_pct.filter(|p| loaded && min_pct > 0 && *p < min_pct) {
         return Some(Hot::Speed(p));
     }
     if max_c == 0 {
@@ -234,7 +250,9 @@ pub fn hot(
     if let Some(c) = die_c.filter(|c| *c >= max_c as f32) {
         return Some(Hot::Die(c.round() as u32));
     }
-    limited_ms.filter(|m| *m >= LIMIT_MS).map(Hot::Limited)
+    limited_ms
+        .filter(|m| loaded && *m >= LIMIT_MS)
+        .map(Hot::Limited)
 }
 
 /// What the sampler knows now, with the hold applied.

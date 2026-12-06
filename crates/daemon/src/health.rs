@@ -96,6 +96,27 @@ pub fn ci_progress_since(c: &crate::batch_ci::CiNow, entered_ms: u64) -> u64 {
     }
 }
 
+/// A land batch in `verifying` or `red` is running its suites (same phases as the monitor's
+/// batch phase); its step host is silent for long by design.
+fn suites_running(state: State, phase: &str) -> bool {
+    state == State::Landing && matches!(phase, "verifying" | "red")
+}
+
+#[cfg(test)]
+mod suites_running_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_landing_in_verifying_or_red_runs_suites() {
+        assert!(suites_running(State::Landing, "verifying"));
+        assert!(suites_running(State::Landing, "red"));
+        for p in ["merged", "promoting", "forming"] {
+            assert!(!suites_running(State::Landing, p));
+        }
+        assert!(!suites_running(State::Testing, "verifying"));
+    }
+}
+
 #[cfg(test)]
 mod ci_progress_tests {
     use super::*;
@@ -256,9 +277,12 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 && (crate::restartguard::batch_of(d, t).id.is_none()
                     || d.landing.draining()
                     || d.landing.offline(t.project));
+            let suites_running =
+                suites_running(t.state, &crate::restartguard::batch_of(d, t).phase);
             x.tasks.push(TaskFact {
                 id: t.id.0,
                 queued_to_land,
+                suites_running,
                 state: mason_store::state_name(t.state).to_string(),
                 is_step: true,
                 in_state_ms: in_state,
@@ -296,6 +320,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     capacity_wait_ms: 0,
                     held: false,
                     queued_to_land: false,
+                    suites_running: false,
                     ci_progress_ms: 0,
                 });
             }

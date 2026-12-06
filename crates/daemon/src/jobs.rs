@@ -690,10 +690,12 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
     let w = d.world().map_err(|e| e.to_string())?;
     let t = w.tasks.get(&task).ok_or("the task is gone")?;
     let r = w.step_runs.get(&run).ok_or("the step run is gone")?;
-    let project = d
+    let mut project = d
         .project(t.project)
         .ok_or("the task's project is not configured")?
         .clone();
+    // The account the provider proxy chose for the task: every session of the step bills to it.
+    project.account = d.account_of_task(t);
     let def = d.pinned_def(&t.def).ok_or_else(|| {
         format!(
             "the definition {} this task is pinned to is not in the store",
@@ -1586,7 +1588,12 @@ fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
         write_prepared(c);
         return Ok(None);
     }
-    match git::catch_up(&c.wt, &base)? {
+    // Known resolvers (#1674) merge the files every task appends to; a project without a
+    // `[resolve]` section, or with a landing file that does not load, folds as before.
+    let (json, known) = crate::landing::load_config(&c.d, c.project_id)
+        .map(|l| (l.json_union, l.resolve))
+        .unwrap_or_default();
+    match git::catch_up_with(&c.wt, &base, &json, &known)? {
         CatchUp::Conflict(files) => Ok(Some(files.trim().to_string())),
         _ => {
             write_prepared(c);

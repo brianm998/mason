@@ -158,6 +158,9 @@ pub struct LandingConfig {
     /// `json_union = [globs]` (#1550): conflicted JSON files matching one are merged key-wise
     /// before the resolver runs, when no key was changed differently on both sides.
     pub json_union: Vec<String>,
+    /// `[resolve]` (#1674): files a known resolver merges (migrations, sorted lines, append
+    /// lists), at the test-step fold and at landing.
+    pub resolve: crate::resolve::Resolvers,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
     /// `[ci.local]`: a CI job name and the local suites that cover it. A red confined to
@@ -188,6 +191,7 @@ impl Default for LandingConfig {
             ],
             resolver: None,
             json_union: vec![],
+            resolve: Default::default(),
             max_fold: 3,
             ci_local: Default::default(),
             floor_where: None,
@@ -251,6 +255,7 @@ const TOP: &[&str] = &[
     "on_red",
     "resolver",
     "json_union",
+    "resolve",
     "max_fold",
     "ci",
     "floor_where",
@@ -321,6 +326,36 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
             }) {
                 Some(Some(g)) => c.json_union = g.into_iter().map(String::from).collect(),
                 _ => p.push("json_union: must be a list of glob strings".into()),
+            },
+            "resolve" => match v.as_table_like() {
+                Some(t) => {
+                    for (rk, rv) in t.iter() {
+                        let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
+                            a.iter()
+                                .map(|x| {
+                                    x.as_str()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(String::from)
+                                })
+                                .collect()
+                        });
+                        let Some(g) = globs else {
+                            p.push(format!("resolve.{rk}: must be a list of glob strings"));
+                            continue;
+                        };
+                        match rk {
+                            "migrations" => c.resolve.migrations = g,
+                            "sorted_lines" => c.resolve.sorted_lines = g,
+                            "append_lines" => c.resolve.append_lines = g,
+                            "json_union" => c.json_union.extend(g),
+                            other => p.push(format!(
+                                "resolve: unknown key `{other}`; the kinds are migrations, \
+                                 sorted_lines, append_lines, json_union"
+                            )),
+                        }
+                    }
+                }
+                None => p.push("resolve: must be a table".into()),
             },
             "tier" => match v.as_array_of_tables() {
                 Some(tables) => {
