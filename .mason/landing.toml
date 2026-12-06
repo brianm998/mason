@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # How MASON lands changes to itself: a batch at a time, straight to the base,
 # after the tests. Changes to gates wait for the owner before they get this far
+# when the project has `holds = "owner"`; under the default `review` they do not wait
 # (see docs/self-hosting.md).
 mode     = "direct"
 # The whole `cargo-workspace` suite runs here, once per batch (decision 0539), so a batch now

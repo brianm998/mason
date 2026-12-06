@@ -1325,3 +1325,90 @@ fn a_batch_past_an_unticketed_red_asks_for_no_full_test() {
     assert!(!batch_noted(&w, "requested"));
     assert!(asked_rows(&w.d).is_empty());
 }
+
+fn open_row_of(d: &Arc<Daemon>, commit: &str, started: u64) -> u64 {
+    d.store
+        .add_full_test(&mason_store::FullTestRow {
+            project: "scratch".into(),
+            schedule: "nightly".into(),
+            commit: commit.into(),
+            trigger: "nightly".into(),
+            started_ms: started,
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_red_run_superseded_by_a_moved_tip_is_a_finished_red_full_test_with_its_jobs() {
+    let (_s, d, pid) = start();
+    open_row_of(&d, "tipsha", 1);
+    let f = Fake::default();
+    let red = [("alpha/linux", "failure"), ("beta/linux", "failure")];
+    finished(&f, 7, &red, &red);
+    let mut r = row();
+    r.follow = following(7, 500);
+    let said = follow(
+        &d,
+        pid,
+        &spec(6),
+        "nightly",
+        &f,
+        &repo_at("newsha", None),
+        &mut r,
+        1_000,
+    );
+    assert!(said.contains("superseded"), "{said}");
+    assert!(f.calls().iter().all(|c| !c.starts_with("rerun")));
+    assert!(tasks(&d).is_empty());
+    let rows = d.store.full_tests("scratch", "nightly").unwrap();
+    assert_eq!(rows[0].verdict, "red");
+    assert!(rows[0].finished_ms > 0);
+    assert!(rows[0].link.ends_with("/7"), "{}", rows[0].link);
+    assert!(rows[0].note.contains("not rerun"), "{}", rows[0].note);
+    assert!(rows[0].red.contains("alpha/linux"), "{}", rows[0].red);
+    assert!(rows[0].red.contains("beta/linux"), "{}", rows[0].red);
+}
+
+#[test]
+fn a_cancelled_run_still_ends_cut_off_and_says_why() {
+    let (_s, d, pid) = start();
+    open_row_of(&d, "tipsha", 1);
+    let f = Fake::default();
+    finished(&f, 7, &[("alpha/linux", "cancelled")], &[]);
+    f.run(7, "completed", "cancelled", "tipsha", "workflow_dispatch");
+    let mut r = row();
+    r.follow = following(7, 500);
+    follow_all(&d, pid, &spec(6), &f, &mut r);
+    let rows = d.store.full_tests("scratch", "nightly").unwrap();
+    assert_eq!(rows[0].verdict, "cut off");
+    assert!(rows[0].note.contains("cancelled"), "{}", rows[0].note);
+}
+
+#[test]
+fn finishing_the_older_run_leaves_a_newer_open_row_open() {
+    let (_s, d, pid) = start();
+    open_row_of(&d, "tipsha", 1);
+    let newer = open_row_of(&d, "newersha", 2);
+    let f = Fake::default();
+    let red = [("alpha/linux", "failure")];
+    finished(&f, 7, &red, &red);
+    let mut r = row();
+    r.follow = following(7, 500);
+    follow(
+        &d,
+        pid,
+        &spec(6),
+        "nightly",
+        &f,
+        &repo_at("newsha", None),
+        &mut r,
+        1_000,
+    );
+    let rows = d.store.full_tests("scratch", "nightly").unwrap();
+    let n = rows.iter().find(|x| x.id == newer).unwrap();
+    assert_eq!(n.finished_ms, 0);
+    assert!(n.verdict.is_empty());
+    let o = rows.iter().find(|x| x.commit == "tipsha").unwrap();
+    assert_eq!(o.verdict, "red");
+}
