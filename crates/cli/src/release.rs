@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json]";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json]";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -18,6 +18,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     match sub.as_str() {
         "list" => list(a, d, json_out),
         "show" => show(a, d, json_out),
+        "secrets" => secrets(a, d, json_out),
         other => die(&format!("no release command {other:?}\n       {COMMANDS}")),
     }
 }
@@ -89,6 +90,53 @@ fn show(a: &mut Args, d: &Daemon, json_out: bool) {
         return println!("{r:#}");
     }
     print!("{}", format_record(&r));
+}
+
+/// `mason release secrets <project>`: per train, which secret names exist (names only).
+fn secrets(a: &mut Args, d: &Daemon, json_out: bool) {
+    let project = a.pos().unwrap_or_else(|| die("which project?"));
+    finish(a);
+    let r = or_die(d.call(
+        "GET",
+        &format!("/releases/secrets?project={}", enc(&project)),
+        None,
+    ));
+    if json_out {
+        return println!("{r:#}");
+    }
+    print!("{}", format_secrets(&r));
+}
+
+/// The survey as text, one block per train. Pure, so a test can read it.
+pub fn format_secrets(r: &Value) -> String {
+    let mut out = String::new();
+    for t in r["trains"].as_array().into_iter().flatten() {
+        let open = t["open"].as_u64().unwrap_or(0);
+        out.push_str(&format!(
+            "{}/{} ({open} open)\n",
+            s(&r["project"]),
+            s(&t["train"])
+        ));
+        for x in t["secrets"].as_array().into_iter().flatten() {
+            let mark = match s(&x["status"]) {
+                "present" => "present".to_string(),
+                "missing" => "MISSING".to_string(),
+                _ if x["ticked"].as_bool() == Some(true) => {
+                    format!("ticked by the owner ({})", s(&x["detail"]))
+                }
+                _ => s(&x["detail"]).to_string(),
+            };
+            out.push_str(&format!(
+                "  {} [{}]  {mark}\n",
+                s(&x["name"]),
+                s(&x["scope"])
+            ));
+        }
+    }
+    if out.is_empty() {
+        out.push_str("no trains\n");
+    }
+    out
 }
 
 fn s(v: &Value) -> &str {

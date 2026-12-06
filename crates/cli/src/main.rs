@@ -3668,6 +3668,13 @@ fn main() {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let owner_action: Option<Value> = a.opt("--owner-action").map(|f| {
+                        let text = std::fs::read_to_string(&f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")));
+                        serde_json::from_str(&text).unwrap_or_else(|e| {
+                            die(&format!("{f} is not JSON (a list of items): {e}"))
+                        })
+                    });
                     let run_on = a.opt("--run-on");
                     if let Some(r) = &run_on {
                         if !matches!(
@@ -3699,7 +3706,15 @@ fn main() {
                             )),
                         }
                     });
-                    let r = or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on}))));
+                    let mut req = json!({"project": project, "title": title, "after": after});
+                    if let Some(items) = &owner_action {
+                        req["owner_action"] = items.clone();
+                    }
+                    let r = if owner_action.is_some() {
+                        or_die(d.call("POST", "/tasks", Some(&req)))
+                    } else {
+                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on}))))
+                    };
                     if json_out {
                         return println!("{r:#}");
                     }
@@ -4135,6 +4150,19 @@ fn main() {
                         }
                         std::thread::sleep(Duration::from_millis(1000));
                     }
+                }
+                "tick" => {
+                    let id = task_id(&mut a);
+                    let item = a
+                        .pos()
+                        .unwrap_or_else(|| die("which item? mason task tick <task> <name>"));
+                    finish(&a);
+                    or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/tick"),
+                        Some(&json!({"item": item})),
+                    ));
+                    println!("Ticked {item} on task #{id}");
                 }
                 "cancel" => {
                     let id = task_id(&mut a);

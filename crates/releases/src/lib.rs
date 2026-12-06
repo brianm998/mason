@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod pattern;
+pub mod secrets;
 
 pub use config::{
     parse, validate, Assets, BranchModel, Build, BuildSource, Config, Destination, ExitMeaning,
