@@ -2671,6 +2671,22 @@ impl TestChecks {
         let exit_runs = sels
             .iter()
             .any(|s| s.selected && crate::suites::runs_changed_exit_scripts(&s.suite));
+        // A develop check runs only the exit scripts of its own change and those that were red for
+        // the task (decision 1709); the coverage selection is the test step's and the landing
+        // batch's. Decided here, in the code that runs an agent's `run_check`, and put on the
+        // suite's command below: the test step never comes through here. `full: true` asks for
+        // the wider run and keeps it. `None`: not a check of that kind, or the branch's files are
+        // not known, and the suite keeps its own selection.
+        let check_exits: Option<crate::exitcov::Selection> =
+            (exit_runs && kind.is_none() && !light && !orig_scope.full)
+                .then(|| {
+                    paths.as_ref().map(|b| {
+                        let (own, red) =
+                            crate::greenreuse::exit_scripts_for_check(&self.wt, b, &self.log_dir);
+                        crate::exitcov::check_selection(&own, &red)
+                    })
+                })
+                .flatten();
         // One pass over the suites a part owns: all of them, or the cargo side or the exit side
         // when `run_check` runs the two at the same time (#1609).
         let part = |which: Which,
@@ -2748,11 +2764,27 @@ impl TestChecks {
                     }
                     _ => None,
                 };
-                let from_green = green.clone().filter(|_| delta.is_some());
                 let exit_suite = crate::suites::runs_changed_exit_scripts(&suite);
+                // The exit suite of a check has a short list of its own and keeps no green: a green
+                // of a few scripts must not stand for the suite (1709).
+                let check_mine: Option<&crate::exitcov::Selection> =
+                    check_exits.as_ref().filter(|_| exit_suite);
+                if check_mine.is_some() {
+                    greens.remove(&name);
+                }
+                let from_green = green
+                    .clone()
+                    .filter(|_| delta.is_some() && check_mine.is_none());
+                if let Some(sel) = check_mine {
+                    lines.push(crate::exitcov::check_words(sel));
+                    if sel.picked.is_empty() {
+                        continue;
+                    }
+                }
                 let mut exit_handled = false;
-                let mut exit_picked: Option<Vec<String>> = None;
-                if let (Some(g), Some(d), Some(branch)) = (&from_green, &delta, &paths) {
+                let exit_picked: Option<Vec<String>> =
+                    check_mine.map(|s| s.picked.keys().cloned().collect());
+                if let (Some(g), Some(d), Some(_)) = (&from_green, &delta, &paths) {
                     let selected = crate::suites::plan_for(
                         &def,
                         &dev.step,
@@ -2761,22 +2793,10 @@ impl TestChecks {
                     )
                     .iter()
                     .any(|s| s.suite.name == name && s.selected);
-                    let own = exit_suite
-                        && !crate::greenreuse::own_exit_scripts(&self.wt, branch).is_empty();
-                    let mut carry = crate::greenreuse::plan(selected, &g.failed, own)
+                    // The exit suite of a check has no green (above), so it has no scripts of
+                    // its own to weigh here.
+                    let carry = crate::greenreuse::plan(selected, &g.failed, false)
                         == crate::greenreuse::Plan::Carry;
-                    if !carry && exit_suite {
-                        // The scripts the changed files select, the branch's own and the failed.
-                        match now_tree.as_deref().and_then(|now| {
-                            crate::greenreuse::exit_scripts_to_run(
-                                &self.wt, &g.tree, now, branch, &g.failed,
-                            )
-                        }) {
-                            Some(v) if v.is_empty() => carry = true,
-                            Some(v) => exit_picked = Some(v),
-                            None => {}
-                        }
-                    }
                     if carry {
                         lines.push(crate::greenreuse::carried_line(
                             &name,
@@ -2788,8 +2808,7 @@ impl TestChecks {
                         }
                         continue;
                     }
-                    if !exit_suite || exit_picked.is_some() {
-                        lines.push(format!(
+                    lines.push(format!(
                         "{name}: green since {} carried; this ran what {} file(s) changed since                          it select{}",
                         g.from,
                         d.len(),
@@ -2799,7 +2818,6 @@ impl TestChecks {
                             format!(", and {} that failed since", g.failed.len())
                         }
                     ));
-                    }
                 }
                 // Only the paths this suite may read narrow it; the rest go to other suites.
                 let kept: Option<Vec<String>> = delta
@@ -2830,7 +2848,12 @@ impl TestChecks {
                 let tests_ran = cargo_ran || (beside && is_exit);
                 let defers = beside && is_exit;
                 let passed_here = cargo_passed.join(" ");
-                let feeds_scripts = !light && exit_runs && name == crate::suites::CARGO_SUITE;
+                // With a check's own short list, the cargo suite's cargo-only extras are for those
+                // scripts, and for none when the check has no script to run (1709).
+                let feeds_scripts = !light
+                    && exit_runs
+                    && name == crate::suites::CARGO_SUITE
+                    && check_exits.as_ref().is_none_or(|c| !c.picked.is_empty());
                 let placed = |mut s: crate::hostedcheck::CheckSpec,
                               suite: &mason_testing::Suite| {
                     // Under a skip the check is the only run of the added scripts: a script too
@@ -2888,11 +2911,6 @@ impl TestChecks {
                     suite.command = light_exit_command(&suite.command, v);
                     split_kept = keep_exit_split(&mut suite, v);
                     exit_handled = true;
-                    narrowed.push(format!(
-                    "{name}: {} script(s): those the changes since the green select, your own and \
-                     the ones that failed",
-                    v.len()
-                ));
                 }
                 // Only this develop-phase check narrows. The test step runs `command` whole.
                 if exit_handled {
@@ -3131,7 +3149,11 @@ impl TestChecks {
                 let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
                 // The cargo-only exit scripts' cargo tests run with this suite's (#1281).
                 if feeds_scripts && !small {
-                    suite.command = crate::suites::with_cargo_only(&suite.command);
+                    let only = check_exits
+                        .as_ref()
+                        .map(|c| c.picked.keys().cloned().collect::<Vec<_>>().join(" "));
+                    suite.command =
+                        crate::suites::with_cargo_only_for(&suite.command, only.as_deref());
                 }
                 let mut uses = if suite.build.is_some() {
                     tests_uses(&self.slots.test_uses)
@@ -3483,7 +3505,9 @@ impl TestChecks {
                         // A pass over what changed since the green (or over the branch's whole
                         // selection) is a green of the whole tree; a re-run after a red with no
                         // green behind it is not (#1283).
-                        if let (true, Some(now)) = (use_greens && record, &now_tree) {
+                        if let (true, Some(now)) =
+                            (use_greens && record && check_mine.is_none(), &now_tree)
+                        {
                             if from_green.is_some() || red.is_none() {
                                 greens.insert(
                                     name.clone(),
@@ -3495,6 +3519,9 @@ impl TestChecks {
                                 );
                             }
                         }
+                        if check_mine.is_some() {
+                            crate::greenreuse::save_check_exit_red(&self.log_dir, &[]);
+                        }
                         self.reds.passed(&name);
                         let _ = self
                             .slots
@@ -3504,6 +3531,14 @@ impl TestChecks {
                     }
                     Ok(o) => {
                         self.remember_red(&name, &o.id);
+                        if check_mine.is_some() {
+                            let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                                .unwrap_or_else(|| o.full.clone());
+                            crate::greenreuse::save_check_exit_red(
+                                &self.log_dir,
+                                &crate::greenreuse::failed_exit_names(&text),
+                            );
+                        }
                         // The names that failed stay with the green until a run passes them. A
                         // failure with no name to keep drops the green: the next run starts from the
                         // base again.
@@ -3687,7 +3722,12 @@ impl TestChecks {
         let mut ran_builds: Vec<String> = vec![];
         let mut ran_tests: Vec<String> = vec![];
         for o in outs {
-            lines.extend(o.lines);
+            // The exit-scripts line of a check is said once, though a run that goes again says it twice.
+            for l in o.lines {
+                if !lines.contains(&l) || !l.starts_with("exit-scripts: ") {
+                    lines.push(l);
+                }
+            }
             failed |= o.failed;
             failing.extend(o.failing);
             narrowed.extend(o.narrowed);

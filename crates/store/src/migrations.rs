@@ -1136,6 +1136,35 @@ const STEPS: &[&str] = &[
          by   TEXT NOT NULL,
          at   INTEGER NOT NULL
      );",
+    // Release records (#1684): one row per build of a train, a projection of the release
+    // events. Lists (steps, runs, artifacts, errors) are escaped text.
+    "CREATE TABLE releases (
+        id INTEGER PRIMARY KEY,
+        project INTEGER NOT NULL,
+        train TEXT NOT NULL,
+        build INTEGER NOT NULL,
+        version TEXT NOT NULL,
+        tag TEXT NOT NULL,
+        base_sha TEXT NOT NULL,
+        trigger_text TEXT NOT NULL,
+        previous_build INTEGER,
+        last_public INTEGER,
+        landed INTEGER NOT NULL,
+        incoming INTEGER NOT NULL,
+        log_path TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        steps TEXT NOT NULL,
+        runs TEXT NOT NULL,
+        artifacts TEXT NOT NULL,
+        notes TEXT NOT NULL,
+        notes_edited INTEGER NOT NULL,
+        outcome TEXT NOT NULL,
+        errors TEXT NOT NULL,
+        cancel_reason TEXT NOT NULL,
+        visibility TEXT NOT NULL,
+        observed TEXT NOT NULL,
+        UNIQUE(project, train, build)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
