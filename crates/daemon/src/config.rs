@@ -1471,10 +1471,11 @@ pub struct ProjectCfg {
     /// ... and this long is stopped and continued (`agent_idle_stop_s`, default 5400); zero is off.
     pub agent_idle_stop: Duration,
     /// A suite or command whose process tree has been silent (no output, no CPU) this long
-    /// has its stopped processes continued (`cont_after_s`, default 0 = off).
+    /// has its stopped processes continued (`cont_after_s`, default 0 = off). Time held by the
+    /// heat shed or waiting on a lease is not silence: the clock restarts after a hold.
     pub cont_after: Duration,
     /// ... and one silent this long with nothing waiting on a lease is killed and judged red
-    /// (`kill_after_s`, default 0 = off).
+    /// (`kill_after_s`, default 0 = off). Held or waiting time is not silence here either.
     pub kill_after: Duration,
     pub test_timeout: Duration,
     /// Run a diagnosis session for a task that fails on its own code (`diagnose`, default true;
