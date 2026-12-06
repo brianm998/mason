@@ -25,6 +25,8 @@ impl Clone for World {
             next_task: self.next_task,
             next_run: self.next_run,
             next_decision: self.next_decision,
+            releases: self.releases.clone(),
+            next_release: self.next_release,
         }
     }
 }
@@ -43,6 +45,9 @@ pub struct World {
     pub(crate) next_task: u64,
     pub(crate) next_run: u64,
     pub(crate) next_decision: u64,
+    /// Every build of every train, by record id.
+    pub releases: BTreeMap<ReleaseId, BuildRecord>,
+    pub(crate) next_release: u64,
 }
 
 impl World {
@@ -116,6 +121,32 @@ impl World {
             changed.push(id);
         }
         woken
+    }
+
+    /// The id the next created build record gets (ids start at 1).
+    pub(crate) fn next_release_id(&self) -> ReleaseId {
+        ReleaseId(self.next_release + 1)
+    }
+
+    /// The record of build `build` of `project`'s `train`, if there is one.
+    pub fn release_of(&self, project: ProjectId, train: &str, build: u64) -> Option<&BuildRecord> {
+        self.releases
+            .values()
+            .find(|r| r.project == project && r.train == train && r.build == build)
+    }
+
+    /// The highest build number recorded for the train, if any.
+    pub fn highest_build(&self, project: ProjectId, train: &str) -> Option<u64> {
+        self.releases
+            .values()
+            .filter(|r| r.project == project && r.train == train)
+            .map(|r| r.build)
+            .max()
+    }
+
+    /// The build number a new build of the train takes: the highest so far plus one.
+    pub fn next_build_number(&self, project: ProjectId, train: &str) -> u64 {
+        self.highest_build(project, train).map_or(1, |b| b + 1)
     }
 
     pub fn open_run(&self, task: TaskId) -> Option<StepRunId> {

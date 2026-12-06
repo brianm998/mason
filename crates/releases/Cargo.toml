@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "mason-releases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+mason-workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
+toml_edit = "0.25.18"
+regex = "1.13.1"

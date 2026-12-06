@@ -107,6 +107,18 @@ pub fn release(
                 PLUGIN_CALL,
             )))
         }
+        Some(ReleaseCfg::GithubActions {
+            api,
+            repo,
+            token,
+            train,
+        }) => Some(Arc::new(
+            mason_adapters::github_release::GitHubRelease::new(
+                github(api, repo, token, None)?,
+                train.clone(),
+                std::env::temp_dir().join("mason-release"),
+            ),
+        )),
     })
 }
 

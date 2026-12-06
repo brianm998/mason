@@ -14,6 +14,7 @@ pub mod fake;
 pub mod fakehost;
 pub mod generic;
 pub mod github;
+pub mod github_release;
 pub mod hosted;
 pub mod jenkins;
 pub mod opencode;

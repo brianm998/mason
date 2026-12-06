@@ -16,3 +16,5 @@ Details that matter:
 - `masond exitcov-select [--map FILE | --data-dir D] BASE HEAD` prints what a change selects and why, in any repository, without changing anything.
 
 Not decided here: how often a full map is rebuilt beyond the daily refresh; whether the `exit-scripts` suite should also be bound to `crates/**` in the impact map now that its selection is narrow (today only a change to `scripts/**` or `scripts/exit/**` names it for a task; the landing `exit` tier runs it over every batch).
+
+See 1709: a develop-step check (an agent's `run_check`) no longer runs this selection, only the task's own exit scripts and the ones that were red for it; the test step and the landing batch still do.
