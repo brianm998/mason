@@ -68,7 +68,7 @@ pub fn items_to_fields(items: &[ActionItem]) -> Vec<String> {
 
 /// The inverse of [`items_to_fields`]. `None` when the list is malformed.
 pub fn items_from_fields(f: &[String]) -> Option<Vec<ActionItem>> {
-    if f.len() % 5 != 0 {
+    if !f.len().is_multiple_of(5) {
         return None;
     }
     f.chunks(5)

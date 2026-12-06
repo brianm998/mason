@@ -2122,7 +2122,7 @@ async fn onboarding_apply(
         let task = json!({"project": a.id, "title": mason_onboard::PROOF_TITLE,
             "body": mason_onboard::PROOF_BODY, "priority": "normal", "proposed": false,
             "explored": true, "after": []});
-        match add_task(Shared(d.clone()), Json(task)).await {
+        match add_task(Shared(d.clone()), headers.clone(), Json(task)).await {
             Ok(Json(v)) => out["proof_task"] = v["task"].clone(),
             Err((_, Json(e))) => out["proof_error"] = e["error"].clone(),
         }
