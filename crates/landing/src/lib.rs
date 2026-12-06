@@ -17,3 +17,4 @@ pub mod jsonunion;
 pub mod plan;
 pub mod proc;
 pub mod promote;
+pub mod resolve;

@@ -7,6 +7,12 @@ use mason_landing::batch::{Batch, BatchTask, Finish};
 use mason_landing::git;
 use std::path::{Path, PathBuf};
 
+static NO_KNOWN: mason_landing::resolve::Resolvers = mason_landing::resolve::Resolvers {
+    migrations: Vec::new(),
+    sorted_lines: Vec::new(),
+    append_lines: Vec::new(),
+};
+
 struct Fx {
     _d: tempfile::TempDir,
     root: PathBuf,
@@ -69,6 +75,7 @@ impl Fx {
             remote: remote.then_some("origin"),
             resolver,
             json_union: &[],
+            known: &NO_KNOWN,
             max_fold: 3,
             push_backoff: &[],
         }
