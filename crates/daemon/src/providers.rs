@@ -24,6 +24,8 @@
 //! billing = "credits"
 //! monthly_credit_usd = 100    # required for credits
 //! cycle_day = 15              # optional, 1-28, default 1
+//! purchased = true            # optional; the org has purchased credits, so past the amount
+//!                             # a session costs extra (the spending policy)
 //!
 //! [provider.local]
 //! adapter = "claude"
@@ -209,6 +211,9 @@ pub struct Account {
     /// `credits`: the prepaid amount a month, and the day (1-28) the cycle starts.
     pub monthly_credit_usd: Option<f64>,
     pub cycle_day: Option<u8>,
+    /// `credits`: the owner says the organization has purchased credits, so a session past the
+    /// prepaid amount costs extra (the spending policy, task 1642).
+    pub purchased: bool,
     /// Passed as `SessionSpec.model` unless a step sets one.
     pub model: Option<String>,
     /// A URL the adapter is pointed at (a local model server).
@@ -246,6 +251,7 @@ impl Account {
             overage: Overage::Hold,
             monthly_credit_usd: None,
             cycle_day: None,
+            purchased: false,
             model: None,
             endpoint: None,
             server: None,
@@ -339,6 +345,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         | "overage"
                         | "monthly_credit_usd"
                         | "cycle_day"
+                        | "purchased"
                         | "model"
                         | "endpoint"
                         | "server"
@@ -353,7 +360,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     return Err(err(
                         name,
                         format!(
-                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, model, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
+                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
                     ),
                     ));
                 }
@@ -471,6 +478,18 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 }
                 _ => {}
             }
+            let purchased = match a.get("purchased") {
+                None => false,
+                Some(v) => {
+                    let b = v
+                        .as_bool()
+                        .ok_or_else(|| err(name, "`purchased` is true or false"))?;
+                    if b && billing != Billing::Credits {
+                        return Err(err(name, "`purchased` applies to `credits` accounts only"));
+                    }
+                    b
+                }
+            };
             let cycle_day = match a.get("cycle_day") {
                 None => None,
                 Some(_) if billing != Billing::Credits => {
@@ -644,6 +663,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 overage,
                 monthly_credit_usd,
                 cycle_day,
+                purchased,
                 model,
                 endpoint,
                 server,

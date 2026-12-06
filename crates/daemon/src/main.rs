@@ -255,6 +255,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    cfg.llm_policy = match mason_daemon::config::load_llm_policy(&cfg.config_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    };
     cfg.telemetry = match mason_daemon::config::load_telemetry(&cfg.config_dir) {
         Ok(t) => t,
         Err(e) => {

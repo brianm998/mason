@@ -55,6 +55,9 @@ pub struct DaemonConfig {
     pub node: NodeCfg,
     /// `[telemetry]`: OpenTelemetry export, off unless an endpoint is set. Read once at start.
     pub telemetry: TelemetryCfg,
+    /// `[llm] policy` in `daemon.toml`: `spending` (default) or `speed` (task 1642). Read once at
+    /// start; `mason llm policy` changes it live and the daemon keeps that choice.
+    pub llm_policy: crate::proxy::Policy,
     pub stall_threshold: Duration,
     /// How long a provider hold waits before the session is resumed.
     pub hold_retry: Duration,
@@ -361,6 +364,38 @@ pub fn parse_telemetry(text: &str) -> Result<TelemetryCfg, String> {
         }
     }
     Ok(out)
+}
+
+/// `[llm] policy = "spending" | "speed"` of `daemon.toml`; absent: `spending`.
+pub fn parse_llm_policy(text: &str) -> Result<crate::proxy::Policy, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(item) = doc.get("llm") else {
+        return Ok(Default::default());
+    };
+    let t = item
+        .as_table_like()
+        .ok_or("daemon.toml: `llm` must be a table: [llm]")?;
+    let mut out = Default::default();
+    for (k, v) in t.iter() {
+        match k {
+            "policy" => {
+                out = v
+                    .as_str()
+                    .and_then(crate::proxy::Policy::parse)
+                    .ok_or("daemon.toml: llm.policy must be \"spending\" or \"speed\"")?
+            }
+            other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
+        }
+    }
+    Ok(out)
+}
+
+pub fn load_llm_policy(config_dir: &std::path::Path) -> Result<crate::proxy::Policy, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_llm_policy(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
 }
 
 pub fn load_telemetry(config_dir: &std::path::Path) -> Result<TelemetryCfg, String> {
@@ -1291,7 +1326,7 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
     for (key, item) in doc.iter() {
         if matches!(
             key,
-            "lan" | "targets" | "sessions" | "onboarding" | "node" | "nodes" | "telemetry"
+            "lan" | "targets" | "sessions" | "onboarding" | "node" | "nodes" | "telemetry" | "llm"
         ) {
             continue; // each read by its own `parse_…`
         }
@@ -1364,6 +1399,7 @@ impl DaemonConfig {
             lan: LanCfg::default(),
             node: NodeCfg::default(),
             telemetry: TelemetryCfg::default(),
+            llm_policy: crate::proxy::Policy::default(),
             stall_threshold: Duration::from_millis(500),
             hold_retry: Duration::from_secs(60),
             debug: false,
@@ -1646,6 +1682,8 @@ pub struct AgentCfg {
     /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
     /// side and the first green one is kept (task 1392; off by default).
     pub develop_attempts: bool,
+    /// `llm_policy` in the overlay: this project's spend policy over the daemon's (task 1642).
+    pub llm_policy: Option<crate::proxy::Policy>,
 }
 
 /// The allowlist of a project that names no `network_hosts`: the model API and GitHub.
@@ -1806,6 +1844,14 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
             .as_bool()
             .ok_or_else(|| format!("{id}: `develop_attempts` is `true` or `false`"))?,
     };
+    let llm_policy = match doc.get("llm_policy") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(crate::proxy::Policy::parse)
+                .ok_or_else(|| format!("{id}: `llm_policy` is \"spending\" or \"speed\""))?,
+        ),
+    };
     let sandbox = match s("sandbox") {
         None => Default::default(),
         Some(v) => {
@@ -1814,6 +1860,7 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
     };
     Ok(AgentCfg {
         develop_attempts,
+        llm_policy,
         network_allow: parse_network(id, doc, provider, sandbox)?,
         user_skills_off: parse_user_skills_off(id, doc)?,
         provider,
