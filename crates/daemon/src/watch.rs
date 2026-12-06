@@ -487,8 +487,9 @@ mod tests {
             tick(&mut st, &TH, 100, &procs, 10, 0, &none),
             Some(Action::Cont(vec![11]))
         );
+        let plain = [p(10, 1, 5, false)];
         assert_eq!(
-            tick(&mut st, &TH, 300, &procs, 10, 0, &none),
+            tick(&mut st, &TH, 300, &plain, 10, 0, &none),
             Some(Action::Kill(300))
         );
     }
