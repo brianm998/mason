@@ -308,7 +308,7 @@ pub fn newer_daemon_build(d: &Daemon) -> Option<(String, String)> {
     )
     .ok();
     let rules = Rules::resolve(&cfg.auto, repo_file.as_deref());
-    (classify_paths(&files, &rules) != Priority::None).then(|| (running, c.latest))
+    (classify_paths(&files, &rules) != Priority::None).then_some((running, c.latest))
 }
 
 /// Landing found the base's configuration refused: the hold's alert text if the update can
