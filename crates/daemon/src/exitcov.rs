@@ -913,6 +913,61 @@ pub fn decide(
     Ok((sel, every))
 }
 
+/// What a develop-step check (an agent's `run_check`) runs of the exit scripts (decision 1709):
+/// the scripts its own change adds or edits (`own`) and the ones that were red for the task in its
+/// last check or test round (`red`), both as paths under `scripts/exit/`. The coverage map is not
+/// read, and no change (a `Cargo.lock` in the diff, no map) widens this to every script: the test
+/// step and the landing batch run what [`decide`] selects, so the check does not repeat it.
+pub fn check_selection(own: &[String], red: &[String]) -> Selection {
+    let mut sel = Selection::default();
+    for p in own {
+        sel.picked.insert(p.clone(), "your own".into());
+    }
+    for p in red {
+        sel.picked
+            .entry(p.clone())
+            .or_insert_with(|| "failed in your last run".into());
+    }
+    sel.total = sel.picked.len();
+    sel
+}
+
+/// A script's short name: `scripts/exit/s1719.sh` is `s1719`.
+fn script_id(p: &str) -> &str {
+    let f = p.rsplit('/').next().unwrap_or(p);
+    f.strip_suffix(".sh").unwrap_or(f)
+}
+
+/// What a check tells the agent about its exit scripts, in plain words.
+pub fn check_words(sel: &Selection) -> String {
+    let ids = |why: &str| -> Vec<&str> {
+        sel.picked
+            .iter()
+            .filter(|(_, w)| w.as_str() == why)
+            .map(|(p, _)| script_id(p))
+            .collect()
+    };
+    let (own, red) = (ids("your own"), ids("failed in your last run"));
+    if own.is_empty() && red.is_empty() {
+        return "exit-scripts: not run here, your change adds or edits no exit script; the test \
+                step runs the ones it may affect."
+            .into();
+    }
+    let mut parts: Vec<String> = vec![];
+    if !own.is_empty() {
+        parts.push(format!("your own ({})", own.join(", ")));
+    }
+    if !red.is_empty() {
+        parts.push(format!("failed in your last run ({})", red.join(", ")));
+    }
+    format!(
+        "exit-scripts: {} script(s): {}. The scripts your change may affect run in the test step, \
+         not here.",
+        own.len() + red.len(),
+        parts.join(", and ")
+    )
+}
+
 /// Runs `git` in `cwd`, no index of its own.
 pub fn git_in_dir(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
     use std::io::Write;
@@ -1561,5 +1616,73 @@ mod tests {
         let only_new = ["scripts/exit/s5.sh".to_string()];
         let (only, _) = decide(&run, Some(&m), &base, &head, Some(&only_new)).unwrap();
         assert_eq!(picked(&only), ["s5.sh"]);
+    }
+    fn paths(v: &[&str]) -> Vec<String> {
+        v.iter().map(|p| format!("scripts/exit/{p}.sh")).collect()
+    }
+
+    #[test]
+    fn a_check_runs_only_the_scripts_its_change_adds_or_edits() {
+        let sel = check_selection(&paths(&["s1719", "s1650"]), &[]);
+        assert!(sel.all.is_none());
+        assert_eq!(picked(&sel), ["s1650.sh", "s1719.sh"]);
+        assert_eq!(
+            check_words(&sel),
+            "exit-scripts: 2 script(s): your own (s1650, s1719). The scripts your change may \
+             affect run in the test step, not here."
+        );
+        let none = check_selection(&[], &[]);
+        assert!(none.picked.is_empty() && none.all.is_none());
+        assert_eq!(
+            check_words(&none),
+            "exit-scripts: not run here, your change adds or edits no exit script; the test step \
+             runs the ones it may affect."
+        );
+    }
+
+    #[test]
+    fn a_check_adds_the_scripts_that_were_red_for_the_task() {
+        let sel = check_selection(&paths(&["s5"]), &paths(&["s2", "s5"]));
+        assert_eq!(picked(&sel), ["s2.sh", "s5.sh"]);
+        assert_eq!(sel.picked["scripts/exit/s5.sh"], "your own");
+        assert!(check_words(&sel).contains("your own (s5), and failed in your last run (s2)"));
+        let only_red = check_selection(&[], &paths(&["s3"]));
+        assert!(
+            check_words(&only_red).starts_with("exit-scripts: 1 script(s): failed in your last")
+        );
+    }
+
+    #[test]
+    fn cargo_lock_in_the_diff_widens_the_test_step_and_not_the_check() {
+        // The test step's selection of this diff is what it was: every script.
+        let m = map();
+        let sc = scripts();
+        let d = "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-a\n+b\n";
+        let diffs = parse_diff(d);
+        let step = select(&Ctx {
+            map: Some(&m),
+            scripts: &sc,
+            diffs: &diffs,
+            moved: Some(&BTreeSet::new()),
+            tracked: &[],
+            read: &|_: &str, _: bool| None,
+        });
+        assert!(step.all.is_some());
+        assert_eq!(step.scripts(&sc.keys().cloned().collect()).len(), 3);
+        // The check for the same change has no script of its own: nothing runs there, and no map
+        // or run-everything fallback applies to it.
+        let check = check_selection(&[], &[]);
+        assert!(check.all.is_none() && check.picked.is_empty());
+        assert!(check.scripts(&sc.keys().cloned().collect()).is_empty());
+        // And the test step of a change with no map is still every script.
+        let no_map = select(&Ctx {
+            map: None,
+            scripts: &sc,
+            diffs: &diffs,
+            moved: None,
+            tracked: &[],
+            read: &|_: &str, _: bool| None,
+        });
+        assert!(no_map.all.is_some());
     }
 }

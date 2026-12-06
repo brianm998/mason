@@ -628,6 +628,9 @@ struct TaskDetailPage: View {
 
             if d.hasCard && failedPage != .card { DecisionCardView(model: model, task: r.id, card: d.card) }
             if d.hasApproval { ApprovalView(model: model, task: r.id, approval: d.approval) }
+            if d.holds == "owner" && model.canAct {
+                ProtectedApprovalToggle(model: model, task: r.id, on: d.protectedApproval)
+            }
             if d.hasProposal { ProposalView(model: model, row: r, info: d.proposal, title: r.title) }
             if !d.failure.isEmpty && failedPage != .card {
                 LinkedText(model: model, text: "Failed: \(d.failure)", color: theme.attention)

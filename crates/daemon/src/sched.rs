@@ -1520,6 +1520,30 @@ impl Broker {
         )
     }
 
+    /// Runner capacity now: each node's free job slots, the `gha` pool's `(used, limit)`, and how
+    /// many requests wait for any resource (#1715).
+    pub fn runners(&self) -> crate::inflight::Runners {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        let nodes = snap
+            .capacity
+            .iter()
+            .filter_map(|(n, c)| {
+                let name = n.strip_prefix("node:")?;
+                let used = snap.used.get(n).copied().unwrap_or(0);
+                Some((name.to_string(), c.units.saturating_sub(used)))
+            })
+            .collect();
+        crate::inflight::Runners {
+            nodes,
+            gha: (
+                snap.used.get(GHA).copied().unwrap_or(0),
+                st.ledger.capacity(GHA).map_or(0, |c| c.units),
+            ),
+            waiting: snap.waiting.len(),
+        }
+    }
+
     /// Whether a GitHub runner pool is at its ceiling (#1656): the text a landing batch shows
     /// while one of its CI jobs waits for a runner. `gha-macos` is looked at first.
     pub fn runner_pool_full(&self) -> Option<String> {
