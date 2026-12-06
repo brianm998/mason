@@ -56,6 +56,12 @@ path = "src/bin/fake-agy.rs"
 name = "fake-opencode"
 path = "src/bin/fake-opencode.rs"
 
+# A scripted stand-in for the GitHub Copilot CLI: prints `copilot --output-format json`
+# events, calls the contract socket, and logs the MCP servers it would have loaded.
+[[bin]]
+name = "fake-copilot"
+path = "src/bin/fake-copilot.rs"
+
 # A stand-in for GitHub's REST API over a directory of JSON files, for exit
 # tests: the issue listing (with an ETag of its content), each issue's
 # "blocked by" relationship (which can change without the ETag changing, as on
