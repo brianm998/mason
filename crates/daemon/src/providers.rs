@@ -116,7 +116,7 @@ impl Tier {
             Tier::Local => "local",
         }
     }
-    fn parse(s: &str) -> Option<Tier> {
+    pub fn parse(s: &str) -> Option<Tier> {
         [Tier::Frontier, Tier::Strong, Tier::Basic, Tier::Local]
             .into_iter()
             .find(|t| t.name() == s)
@@ -753,6 +753,51 @@ pub fn resolve_account(
     }
 }
 
+/// The account a project starts from, and a check of its `accounts` list (task 1641): the
+/// pin when `account` is given (it must be in the list, if there is one), else the first of
+/// the list whose adapter is the project's provider, else as [`resolve_account`]. The proxy
+/// may pick another account of the list per task; this one is the fallback everything that
+/// has no task in hand uses.
+pub fn resolve_project_account(
+    accounts: &[Account],
+    agent: &crate::config::AgentCfg,
+) -> Result<String, String> {
+    for n in &agent.accounts {
+        if !accounts.iter().any(|a| &a.name == n) {
+            return Err(format!(
+                "`accounts` names {n:?}, which is not in providers.toml"
+            ));
+        }
+    }
+    if let Some(p) = &agent.account {
+        if !agent.accounts.is_empty() && !agent.accounts.contains(p) {
+            return Err(format!(
+                "`account` {p:?} is pinned but is not in `accounts`; drop one of the two"
+            ));
+        }
+        return resolve_account(accounts, agent.provider, Some(p));
+    }
+    if agent.accounts.is_empty() {
+        return resolve_account(accounts, agent.provider, None);
+    }
+    agent
+        .accounts
+        .iter()
+        .find(|n| {
+            accounts
+                .iter()
+                .any(|a| &a.name == *n && a.adapter == agent.provider)
+        })
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "no account of `accounts` uses the {} adapter of provider = {:?}",
+                adapter_name(agent.provider),
+                adapter_name(agent.provider)
+            )
+        })
+}
+
 /// An account whose sessions are set in providers.toml must not also be in
 /// resources.toml `[llm]`: two answers to one question.
 pub fn check_llm_conflict(
@@ -1023,6 +1068,32 @@ mod tests {
     fn an_adapter_without_env_file_support_refuses_the_key() {
         let e = one("adapter=\"codex\"\nbilling=\"free\"\nenv_file=\"x\"\n").unwrap_err();
         assert!(e.contains("env file"), "{e}");
+    }
+
+    #[test]
+    fn a_project_account_is_the_pin_else_the_first_of_its_list() {
+        let v = vec![
+            Account::plain("a", Provider::Claude, Billing::Subscription),
+            Account::plain("b", Provider::Claude, Billing::Subscription),
+            Account::plain("x", Provider::Codex, Billing::Subscription),
+        ];
+        let agent = |accounts: &[&str], account: Option<&str>| crate::config::AgentCfg {
+            accounts: accounts.iter().map(|s| s.to_string()).collect(),
+            account: account.map(String::from),
+            ..Default::default()
+        };
+        assert_eq!(resolve_project_account(&v, &agent(&[], None)).unwrap(), "a");
+        assert_eq!(
+            resolve_project_account(&v, &agent(&["b", "a"], None)).unwrap(),
+            "b"
+        );
+        assert_eq!(
+            resolve_project_account(&v, &agent(&[], Some("b"))).unwrap(),
+            "b"
+        );
+        assert!(resolve_project_account(&v, &agent(&["a"], Some("b"))).is_err());
+        assert!(resolve_project_account(&v, &agent(&["nope"], None)).is_err());
+        assert!(resolve_project_account(&v, &agent(&["x"], None)).is_err());
     }
 
     #[test]
