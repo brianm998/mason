@@ -5,6 +5,7 @@
 //! file pointing at the scripted stand-in for `claude`, and a daemon config.
 
 pub mod lw;
+pub mod release_fake;
 #[cfg(unix)]
 pub mod slots;
 

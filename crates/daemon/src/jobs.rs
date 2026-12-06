@@ -2482,12 +2482,65 @@ impl DevSuites {
     }
 }
 
+/// The `run_check` names that run the suites bound to them by `check` (the project's own
+/// mapping), beside `tests`, the one full check.
+const CHECK_NAMES: &[&str] = mason_testing::CHECK_KINDS;
+
+/// The definition and suites list a `build` or `unit` check runs over: only the suites whose
+/// `check` key is `kind`, bound to development under a level of their own, so the impact map
+/// picks among them and nothing else runs. `None` when the project declares no such suite (the
+/// name is then not known to it, as before).
+fn check_view(
+    def: &mason_definition::Definition,
+    dev: &DevSuites,
+    kind: &str,
+) -> Option<(Arc<mason_definition::Definition>, DevSuites)> {
+    const LEVEL: &str = "run-check-active";
+    let mut def = def.clone();
+    let mut names = vec![];
+    for s in def.testing.suites.iter_mut() {
+        if s.check.as_deref() == Some(kind) {
+            s.level = LEVEL.into();
+            names.push(s.name.clone());
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    def.testing.bindings.push(mason_testing::Binding {
+        level: LEVEL.into(),
+        when: [mason_testing::When::Development].into_iter().collect(),
+    });
+    let mut step = dev.step.clone();
+    step.suites = names;
+    Some((
+        Arc::new(def),
+        DevSuites {
+            step,
+            base_ref: dev.base_ref.clone(),
+        },
+    ))
+}
+
 impl TestChecks {
     /// `run_check` on a suites step: the suites bound to `development` that the impact map
     /// selects for the worktree's changes, each after its own build, reported one by one.
     /// `light`: the task's testing is skipped (a fast track, #812). The suites that the change
     /// selects are built, and only the tests the change adds run, by name; nothing else does.
     fn run_suites(&self, dev: &DevSuites, scope: &CheckScope, light: bool) -> CheckRun {
+        self.run_suites_as(dev, scope, light, None)
+    }
+
+    /// [`Self::run_suites`] for a `run_check` name: `kind` is `build` or `unit`, and then only the
+    /// suites whose `check` key names it run, each narrowed to the change, on the small lane. No
+    /// other suite runs, and the check keeps no green and no red list for the `tests` check.
+    fn run_suites_as(
+        &self,
+        dev_in: &DevSuites,
+        scope: &CheckScope,
+        light: bool,
+        kind: Option<&str>,
+    ) -> CheckRun {
         use std::collections::BTreeMap;
         let over = || CheckRun::Done {
             passed: false,
@@ -2496,6 +2549,15 @@ impl TestChecks {
         // The run of the early-red watch this call is (#1610); the stop hooks below end it with it.
         let gen = self.slots.watch.current();
         let def = self.slots.def.clone();
+        let (def, dev_own) = match kind {
+            Some(k) => match check_view(&def, dev_in, k) {
+                Some((d, v)) => (d, Some(v)),
+                None => return CheckRun::Unknown,
+            },
+            None => (def, None),
+        };
+        let dev = dev_own.as_ref().unwrap_or(dev_in);
+        let light = light && kind.is_none();
         let paths = crate::suites::worktree_paths(&self.wt, &dev.base_ref);
         let sels = crate::suites::plan_for(
             &def,
@@ -2511,8 +2573,10 @@ impl TestChecks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .filter(|r| !light && !r.is_empty() && scope.is_empty() && !scope.full);
-        let tracks = !light && (scope.is_empty() || scope.full);
+            .filter(|r| {
+                kind.is_none() && !light && !r.is_empty() && scope.is_empty() && !scope.full
+            });
+        let tracks = kind.is_none() && !light && (scope.is_empty() || scope.full);
         // An unscoped check runs what the change affects, not the whole workspace: on
         // 2026-11-18, 87 of 111 develop checks ran every test binary (about 15 minutes each,
         // docs-only changes too) and the queue for the test slots was hours long. `full: true`
@@ -2520,7 +2584,8 @@ impl TestChecks {
         let orig_scope = scope;
         // What a suite's last green carries (#1283): an unscoped, `changed` or full check keeps
         // the task's greens; a scoped one (named tests, packages) neither reads nor moves them.
-        let use_greens = !light && scope.tests.is_empty() && scope.packages.is_empty();
+        let use_greens =
+            kind.is_none() && !light && scope.tests.is_empty() && scope.packages.is_empty();
         let apply_delta = use_greens && !scope.full;
         let mut greens = if use_greens {
             crate::greenreuse::load(&self.log_dir)
@@ -2531,7 +2596,8 @@ impl TestChecks {
             .then(|| crate::greenreuse::worktree_tree(&self.wt))
             .flatten();
         let greens_before = greens.clone();
-        let by_default = !light && red.is_none() && scope.is_empty() && !scope.full;
+        let by_default =
+            (kind.is_some() || !light) && red.is_none() && scope.is_empty() && !scope.full;
         let defaulted = CheckScope {
             changed: true,
             ..scope.clone()
@@ -2851,9 +2917,13 @@ impl TestChecks {
                                 .entry((tests_mode, name.clone()))
                                 .or_insert_with(|| {
                                     kept.as_deref().map_or(Err("no paths".to_string()), |p| {
-                                        crate::scope::narrow_for(
-                                            &self.wt, p, tests_mode, false, &named,
-                                        )
+                                        if kind == Some("unit") {
+                                            crate::scope::unit_narrow(&self.wt, p)
+                                        } else {
+                                            crate::scope::narrow_for(
+                                                &self.wt, p, tests_mode, false, &named,
+                                            )
+                                        }
                                     })
                                 })
                                 .clone()
@@ -2884,10 +2954,11 @@ impl TestChecks {
                     if scope.changed
                         && scope.tests.is_empty()
                         && scope.packages.is_empty()
-                        && suite
-                            .dev_command
-                            .as_deref()
-                            .is_some_and(crate::scope::wants_tests)
+                        && (kind.is_some()
+                            || suite
+                                .dev_command
+                                .as_deref()
+                                .is_some_and(crate::scope::wants_tests))
                         && kept
                             .as_deref()
                             .is_some_and(|k| k.is_empty() || crate::affected::reads_none(k))
@@ -2948,7 +3019,7 @@ impl TestChecks {
                                 }
                                 narrowed.push(format!("{name}: {}", n.describe()));
                                 // How a directory target's modules were picked (#656).
-                                if crate::scope::wants_tests(&dc) {
+                                if kind.is_none() && crate::scope::wants_tests(&dc) {
                                     if let Some((_, notes)) = kept.as_deref().and_then(|p| {
                                         crate::scope::narrow_noted(&self.wt, p, true, false, &named)
                                             .ok()
@@ -3009,6 +3080,11 @@ impl TestChecks {
                         continue;
                     }
                 }
+                // A `build` or `unit` check is short by construction: the small lane, narrowed or not.
+                if kind.is_some() {
+                    small = true;
+                    suite.shards = 0;
+                }
                 // A command that is not the suite's own is not what its `shard_command` runs: one
                 // runner, unless the narrowing above split it for itself (#873).
                 if suite.command != before && !split_kept {
@@ -3038,7 +3114,7 @@ impl TestChecks {
                 }
                 // A run filtered to named tests is short: it takes the small lane when the definition
                 // declares one, so it does not queue behind a full run.
-                if small && suite.command != before {
+                if (small && suite.command != before) || kind.is_some() {
                     uses = small_lane(&def, uses);
                 }
                 // On GitHub or a node the build is the first part of the suite's own run: a second
@@ -3538,7 +3614,7 @@ impl TestChecks {
                 return r;
             }
             if c.restart || e.restart {
-                return self.run_suites(dev, scope, light);
+                return self.run_suites_as(dev_in, scope, light, kind);
             }
             let again = e.again.is_some().then(|| {
                 part(
@@ -3556,7 +3632,7 @@ impl TestChecks {
                     return r;
                 }
                 if a.restart {
-                    return self.run_suites(dev, scope, light);
+                    return self.run_suites_as(dev_in, scope, light, kind);
                 }
                 outs.push(a);
             }
@@ -3566,7 +3642,7 @@ impl TestChecks {
                 return r;
             }
             if o.restart {
-                return self.run_suites(dev, scope, light);
+                return self.run_suites_as(dev_in, scope, light, kind);
             }
             outs.push(o);
         }
@@ -3893,7 +3969,7 @@ impl CheckHandler for TestChecks {
     }
 
     fn answered(&self, name: &str, _scope: &CheckScope) {
-        if name == "tests" {
+        if name == "tests" || CHECK_NAMES.contains(&name) {
             crate::hostedcheck::answered(self.task, self.run);
         }
     }
@@ -4030,7 +4106,9 @@ impl TestChecks {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         match out {
-            CheckRun::Done { passed, summary } if name == "tests" && summary != STEP_OVER => {
+            CheckRun::Done { passed, summary }
+                if (name == "tests" || CHECK_NAMES.contains(&name)) && summary != STEP_OVER =>
+            {
                 let mut tail = vec![];
                 tail.extend(line);
                 if used > 0 {
@@ -4201,6 +4279,12 @@ impl TestChecks {
             if let Some(r) = self.ci_job_check(name) {
                 return r;
             }
+        }
+        if CHECK_NAMES.contains(&name) {
+            return match &self.suites {
+                Some(dev) => self.run_suites_as(dev, scope, false, Some(name)),
+                None => CheckRun::Unknown,
+            };
         }
         if name == "tests" {
             if let Some(dev) = &self.suites {
@@ -9894,5 +9978,46 @@ mod superseded_check_tests {
             said.contains("full") && said.contains("t1r2-check-cargo-workspace0"),
             "{said}"
         );
+    }
+}
+
+#[cfg(test)]
+mod check_view_tests {
+    use super::*;
+
+    fn dev() -> DevSuites {
+        let mut step =
+            mason_definition::Step::new("test", StepType::Test, mason_core::State::Testing);
+        step.suites = vec!["full".into()];
+        DevSuites {
+            step,
+            base_ref: "origin/develop".into(),
+        }
+    }
+
+    fn def(kinds: &[(&str, Option<&str>)]) -> mason_definition::Definition {
+        let mut d = mason_definition::Definition::empty();
+        for (n, k) in kinds {
+            let mut s = mason_testing::Suite::new(n, "true", mason_testing::ParserKind::Tap);
+            s.check = k.map(String::from);
+            d.testing.suites.push(s);
+        }
+        d
+    }
+
+    #[test]
+    fn a_kind_runs_only_the_suites_that_name_it() {
+        let d = def(&[("full", None), ("b", Some("build")), ("u", Some("unit"))]);
+        let (_, v) = check_view(&d, &dev(), "build").unwrap();
+        assert_eq!(v.step.suites, vec!["b".to_string()]);
+        let (_, v) = check_view(&d, &dev(), "unit").unwrap();
+        assert_eq!(v.step.suites, vec!["u".to_string()]);
+    }
+
+    #[test]
+    fn a_project_with_no_mapping_has_no_such_check() {
+        let d = def(&[("full", None)]);
+        assert!(check_view(&d, &dev(), "build").is_none());
+        assert!(check_view(&d, &dev(), "unit").is_none());
     }
 }

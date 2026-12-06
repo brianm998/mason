@@ -464,7 +464,7 @@ impl BuildSystemAdapter for CommandCi {
         Ok(parse_status(&out))
     }
 
-    /// A pending answer may list its jobs: `running: a, b` and `queued: 2` lines after
+    /// A pending answer may list its jobs: `running: a, b`, `done: 2` and `queued: 2` lines after
     /// `pending`. Reporting only (the stuck-run alert reads it).
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
         let out = self.run(&self.status, &[("MASON_RUN", run)])?;
@@ -477,6 +477,10 @@ impl BuildSystemAdapter for CommandCi {
             if let Some(names) = l.trim().strip_prefix("running:") {
                 for n in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                     jobs.add(n, "in_progress", None);
+                }
+            } else if let Some(n) = l.trim().strip_prefix("done:") {
+                for _ in 0..n.trim().parse::<u64>().unwrap_or(0) {
+                    jobs.add("", "completed", Some("success"));
                 }
             } else if let Some(n) = l.trim().strip_prefix("queued:") {
                 for _ in 0..n.trim().parse::<u64>().unwrap_or(0) {

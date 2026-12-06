@@ -1516,6 +1516,31 @@ impl Broker {
         )
     }
 
+    /// Whether a GitHub runner pool is at its ceiling (#1656): the text a landing batch shows
+    /// while one of its CI jobs waits for a runner. `gha-macos` is looked at first.
+    pub fn runner_pool_full(&self) -> Option<String> {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        for (pool, what) in [
+            (GHA_MACOS, "a GitHub macOS runner"),
+            (GHA, "a GitHub runner"),
+        ] {
+            let limit = st.ledger.capacity(pool).map_or(0, |c| c.units);
+            let used = snap.used.get(pool).copied().unwrap_or(0);
+            if limit > 0 && used >= limit {
+                let other = if st.other.label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", st.other.label)
+                };
+                return Some(format!(
+                    "waiting for {what}: {used} of {limit} in use{other}"
+                ));
+            }
+        }
+        None
+    }
+
     /// Units of the `gha` pool in use (MASON's and other workflows'), the pool's limit, and the
     /// percent share a full-CI run may start under.
     pub fn gha_use(&self) -> (u32, u32, u32) {
