@@ -80,6 +80,12 @@ Store migrations (`crates/store/src/migrations.rs`) are append-only: steps run b
 `user_version`. In a merge conflict there keep develop's steps first and put yours after them,
 then append your hash to `crates/store/migrations.lock` (the `migration_lock` test says what).
 
+## Shared structs
+
+A field added to a struct that several crates build literally (e.g. `AgentCaps` in
+`crates/adapter-api/src/lib.rs`) gets a `Default`, and those literals end in
+`..Default::default()`, so branches still in flight build after they merge.
+
 ## Merge conflicts
 
 - A conflict in crates/daemon/src/lib.rs is almost always two `pub mod` lines added at the same place: keep both in alphabetical order, then run `cargo fmt --all` and `cargo check -p mason-daemon` before you submit (#1601, #1611).

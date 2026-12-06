@@ -400,14 +400,16 @@ pub enum CatchUp {
 
 /// Bring the branch checked out in `wt` up to date with `base_ref`.
 pub fn catch_up(wt: &Path, base_ref: &str) -> Result<CatchUp, GitError> {
-    catch_up_with(wt, base_ref, &[])
+    catch_up_with(wt, base_ref, &[], &crate::resolve::Resolvers::default())
 }
 
-/// [`catch_up`], first merging conflicted JSON files matching `json_union` key-wise (#1550).
+/// [`catch_up`], first merging conflicted JSON files matching `json_union` key-wise (#1550)
+/// and the files a known resolver names (#1674).
 pub fn catch_up_with(
     wt: &Path,
     base_ref: &str,
     json_union: &[String],
+    known: &crate::resolve::Resolvers,
 ) -> Result<CatchUp, GitError> {
     if is_ancestor(wt, base_ref, "HEAD") {
         return Ok(CatchUp::UpToDate);
@@ -417,8 +419,16 @@ pub fn catch_up_with(
         Err(e) => {
             let mut conflicts =
                 run(wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-            if !json_union.is_empty() && !conflicts.trim().is_empty() {
-                let left = crate::jsonunion::resolve_files(wt, json_union, &conflicts);
+            if (!json_union.is_empty() || !known.is_empty()) && !conflicts.trim().is_empty() {
+                let mut left = crate::jsonunion::resolve_files(wt, json_union, &conflicts);
+                if !known.is_empty() {
+                    left = crate::resolve::resolve_known(
+                        wt,
+                        known,
+                        &left.join("\n"),
+                        crate::resolve::BaseSide::Theirs,
+                    );
+                }
                 if left.is_empty() && run(wt, &["commit", "--no-edit"]).is_ok() {
                     return Ok(CatchUp::Merged);
                 }

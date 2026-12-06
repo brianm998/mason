@@ -11,6 +11,8 @@ import SwiftUI
 struct TopBar: View {
     @Environment(\.theme) var theme
     @Bindable var model: MonitorModel
+    /// Called with the frames of the mascot and the tiles (tests only).
+    var onProbe: (([String: CGRect]) -> Void)?
     @State private var adding = false
     @State private var improving = false
     @State private var voices = false
@@ -25,6 +27,30 @@ struct TopBar: View {
         #if DEBUG
         let _ = { Self.evaluations += 1 }()
         #endif
+        // Width is freed in a defined order: the mascot shrinks (to its minimum, inside
+        // each form), then the count tiles wrap into two rows, and only then the usage
+        // text and the info summary truncate. The last form is the fallback.
+        ViewThatFits(in: .horizontal) {
+            barContent(twoRows: false, squeeze: false)
+            barContent(twoRows: true, squeeze: false)
+            barContent(twoRows: true, squeeze: true)
+        }
+        .font(theme.body())
+        .padding(theme.spacing)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(theme.surface)
+        .onPreferenceChange(Probe.self) { onProbe?($0) }
+        .sheet(isPresented: $adding) { AddTaskSheet(model: model, isPresented: $adding) }
+        .sheet(isPresented: $improving) { ImproveSheet(model: model, isPresented: $improving) }
+        #if os(macOS)
+        .sheet(isPresented: Binding(get: { model.addProject != nil }, set: { if !$0 { model.closeAddProject() } })) {
+            AddProjectSheet(model: model)
+        }
+        #endif
+    }
+
+    /// The bar's row in one of its forms.
+    @ViewBuilder private func barContent(twoRows: Bool, squeeze: Bool) -> some View {
         HStack(spacing: theme.spacing) {
             topBarMascot
             // Home on top; back and forward in a row under it.
@@ -64,6 +90,7 @@ struct TopBar: View {
                 if !model.infoSummary.isEmpty {
                     Button { notices = true } label: {
                         Text(model.infoSummary).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
+                            .fixedSize(horizontal: !squeeze, vertical: false)
                     }
                     .buttonStyle(.plain)
                     .touchTarget().hint("Progress and what MASON is already handling")
@@ -96,17 +123,13 @@ struct TopBar: View {
                 #endif
             }
 
-            TopBarUsage(model: model)
+            TopBarUsage(model: model, squeeze: squeeze)
             .layoutPriority(-1)
-            .frame(minWidth: 0)
 
             Spacer(minLength: theme.spacing)
 
-            // Tiles are fixed size: a narrow window squeezes the text above, not these.
-            HStack(spacing: theme.spacingSmall) {
-                ForEach(model.header?.counts ?? [], id: \.state) { CountTile(model: model, count: $0) }
-                if let n = model.header?.pendingIssues.count, n > 0 { PendingTile(count: n) }
-            }
+            // Tiles keep their size: they wrap into two rows, in reading order, before any text truncates.
+            countTiles(twoRows: twoRows)
 
             // A 2x2 grid: add task and improve on top, mute and voice under. With no self
             // project the wand's cell stays empty so the others keep their places.
@@ -131,31 +154,50 @@ struct TopBar: View {
             }
             .buttonStyle(.bordered)
         }
-        .font(theme.body())
-        .padding(theme.spacing)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(theme.surface)
-        .sheet(isPresented: $adding) { AddTaskSheet(model: model, isPresented: $adding) }
-        .sheet(isPresented: $improving) { ImproveSheet(model: model, isPresented: $improving) }
-        #if os(macOS)
-        .sheet(isPresented: Binding(get: { model.addProject != nil }, set: { if !$0 { model.closeAddProject() } })) {
-            AddProjectSheet(model: model)
+    }
+
+    /// The count tiles (and the pending tile) in one row, or split over two in reading order.
+    @ViewBuilder private func countTiles(twoRows: Bool) -> some View {
+        let counts = model.header?.counts ?? []
+        let pending = model.header?.pendingIssues.count ?? 0
+        let all = counts.count + (pending > 0 ? 1 : 0)
+        let firstRow = twoRows ? (all + 1) / 2 : all
+        if twoRows && all > 1 {
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                tileRow(0..<firstRow, counts: counts, pending: pending)
+                tileRow(firstRow..<all, counts: counts, pending: pending)
+            }
+        } else {
+            tileRow(0..<all, counts: counts, pending: pending)
         }
-        #endif
+    }
+
+    private func tileRow(_ range: Range<Int>, counts: [Mason_V1_StateCount], pending: Int) -> some View {
+        HStack(spacing: theme.spacingSmall) {
+            ForEach(Array(range), id: \.self) { i in
+                if i < counts.count {
+                    CountTile(model: model, count: counts[i]).probe("tile:\(counts[i].state)")
+                } else {
+                    PendingTile(count: pending).probe("tile:not_imported")
+                }
+            }
+        }
     }
 }
 
 extension TopBar {
-    /// The picture for the state holding the most tasks: the task page's art at 85% of its
-    /// size (never taller than the bar's tile row pair), aspect kept. Decorative, but a button.
+    /// The picture for the state holding the most tasks: the task page's art at its full
+    /// size (never taller than the bar's tile row pair, never under 48 pt), aspect kept. Decorative, but a button.
     @ViewBuilder var topBarMascot: some View {
         if let choice = model.topBarMascot, let img = Mascot.illustration(choice.id) {
             let side = topBarMascotSide(illustration: theme.illustration, bar: theme.tileHeight * 2 + theme.spacingSmall)
+            let low = topBarMascotMinSide
             Button { model.topBarMascotClicked() } label: {
                 img.resizable().interpolation(.high).aspectRatio(contentMode: .fit)
-                    .frame(minWidth: 0, idealWidth: side, maxWidth: side, minHeight: 0, idealHeight: side, maxHeight: side)
+                    .frame(minWidth: low, idealWidth: low, maxWidth: side, minHeight: low, idealHeight: low, maxHeight: side)
             }
             .layoutPriority(-2)
+            .probe("mascot")
             .buttonStyle(.plain)
             .touchTarget().hint(model.topBarMascotTooltip)
             .accessibilityLabel(model.topBarMascotTooltip)
@@ -164,8 +206,18 @@ extension TopBar {
     }
 }
 
-/// 85% of the illustration size, or the bar's height if that is less.
-func topBarMascotSide(illustration: CGFloat, bar: CGFloat) -> CGFloat { min(illustration * 0.85, bar) }
+/// The smallest the mascot is ever drawn.
+let topBarMascotMinSide: CGFloat = 48
+
+/// The illustration size, or the bar's height if that is less (the maximum; the minimum is 48 pt).
+func topBarMascotSide(illustration: CGFloat, bar: CGFloat) -> CGFloat { min(illustration, bar) }
+
+/// One window's usage text as visual lines: "claude 5-hour 14%, resets 4h 1m" breaks after the
+/// comma, the second line indented by a space. A line with no reset stays one line.
+func topBarUsageSplit(_ line: String) -> [String] {
+    guard let r = line.range(of: ", resets ") else { return [line] }
+    return [String(line[..<r.lowerBound]) + ",", " resets " + String(line[r.upperBound...])]
+}
 
 /// The measured heights of the rows (by key) and of the show-hidden button.
 private struct RowHeights: PreferenceKey {
@@ -607,15 +659,24 @@ func topBarUsageLines(_ u: Mason_V1_UsageView?, _ p: Mason_V1_ProviderStatus) ->
 struct TopBarUsage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
+    /// The last form of the bar: the text may truncate. Before that it keeps its full width.
+    var squeeze = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(model.usage?.providers ?? [], id: \.name) { p in
                 // 5-hour above weekly; the first line keeps the account's id, the rest add a number.
                 ForEach(Array(topBarUsageLines(model.usage, p).enumerated()), id: \.offset) { i, line in
-                    Text(line)
-                        .font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
-                        .accessibilityIdentifier(i == 0 ? "topbar-usage:\(p.name)" : "topbar-usage:\(p.name):\(i)")
+                    // One accessibility element per window, whatever the number of visual lines.
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(topBarUsageSplit(line).enumerated()), id: \.offset) { _, part in
+                            Text(part).lineLimit(1).fixedSize(horizontal: !squeeze, vertical: false)
+                        }
+                    }
+                    .font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(line)
+                    .accessibilityIdentifier(i == 0 ? "topbar-usage:\(p.name)" : "topbar-usage:\(p.name):\(i)")
                 }
             }
             if let note = model.usage?.note, (model.usage?.providers.isEmpty ?? true) {
