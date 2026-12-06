@@ -555,6 +555,23 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
     }
 }
 
+/**
+ * The owner's "approve protected file changes" for one task (#1714): on, a protected-only change
+ * lands without waiting for the owner; a weakening or unreadable one still waits.
+ */
+@Composable
+fun ProtectedApprovalToggle(model: MonitorModel, task: Long, on: Boolean) {
+    val theme = LocalTheme.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        androidx.compose.material3.Checkbox(
+            checked = on,
+            onCheckedChange = { model.setProtectedApproval(task, it) },
+            modifier = Modifier.testTag("detail:$task:approve-protected"),
+        )
+        Text("Approve protected file changes", style = theme.body())
+    }
+}
+
 /** What a task waiting for the owner's approval waits on, in full, with Approve and Reject. */
 @Composable
 fun ApprovalView(model: MonitorModel, task: Long, approval: Approval) {
