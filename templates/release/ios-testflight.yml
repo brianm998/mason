@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: MIT
+name: Release (iOS, TestFlight)
+
+# Builds a store-signed IPA and uploads it to App Store Connect (TestFlight). Nothing is submitted for review.
+# MASON creates the DRAFT release and starts this workflow; this file only builds, signs,
+# verifies and uploads. It never creates, edits or publishes a release. See the README next to it.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Marketing version, for example 1.4.0"
+        required: true
+        type: string
+      build:
+        description: "Build number; must be higher than any build the stores have seen"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and verify only: upload nothing to any store or release"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.build }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: MyApp         # the scheme and product name
+  PROJECT: MyApp.xcodeproj
+
+jobs:
+  # Fails first, naming every missing secret, before any runner is spent on a build.
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      signed: ${{ steps.check.outputs.signed }}
+    steps:
+      - name: Check secrets
+        id: check
+        env:
+          IOS_DISTRIBUTION_CERT_P12: ${{ secrets.IOS_DISTRIBUTION_CERT_P12 }}
+          IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          IOS_PROFILE_B64: ${{ secrets.IOS_PROFILE_B64 }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          echo "::release-step name=releasable status=start"
+          missing=0
+          for n in IOS_DISTRIBUTION_CERT_P12 IOS_CERT_PASSWORD IOS_PROFILE_B64 ASC_KEY_P8 ASC_KEY_ID ASC_ISSUER_ID; do
+            if [ -z "${!n}" ]; then echo "::error::missing secret $n"; missing=1; fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "::release-step name=releasable status=done"
+
+  # The tag is v<version>-<build>. A manual run takes both from the inputs.
+  version:
+    needs: secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_BUILD: ${{ inputs.build }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            rest=${REF_NAME#v}; version=${rest%-*}; build=${rest##*-}
+          else
+            version=$IN_VERSION; build=$IN_BUILD
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version '$version' is not X.Y.Z"; exit 1; }
+          [[ "$build" =~ ^[0-9]+$ ]] || { echo "::error::build '$build' is not a number"; exit 1; }
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "tag=v$version-$build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [secrets, version]
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Archive and export
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BUILD: ${{ needs.version.outputs.build }}
+          IOS_DISTRIBUTION_CERT_P12: ${{ secrets.IOS_DISTRIBUTION_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROFILE_B64 }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          echo "::release-step name=build status=start"
+          kc="$RUNNER_TEMP/release.keychain-db"
+          pw=$(uuidgen)
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          printf '%s' "$IOS_DISTRIBUTION_CERT_P12" | base64 --decode > "$RUNNER_TEMP/IOS_DISTRIBUTION_CERT_P12.p12"
+          security import "$RUNNER_TEMP/IOS_DISTRIBUTION_CERT_P12.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild
+          security list-keychains -d user -s "$kc" login.keychain
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc" >/dev/null
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf '%s' "$ASC_KEY_P8" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          printf '%s' "$PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+          uuid=$(security cms -D -i "$RUNNER_TEMP/app.mobileprovision" | /usr/bin/plutil -extract UUID raw -)
+          cp "$RUNNER_TEMP/app.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$uuid.mobileprovision"
+          xcodebuild archive -project "$PROJECT" -scheme "$APP_NAME" -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "build/$APP_NAME.xcarchive" \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $kc"
+          cat > "$RUNNER_TEMP/export.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>destination</key><string>export</string>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "build/$APP_NAME.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath dist
+          mv dist/*.ipa "dist/$APP_NAME-$VERSION-$BUILD.ipa"
+          unzip -q "dist/$APP_NAME-$VERSION-$BUILD.ipa" -d "$RUNNER_TEMP/ipa"
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP"/ipa/Payload/*.app
+          got=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$RUNNER_TEMP"/ipa/Payload/*.app/Info.plist)
+          [ "$got" = "$BUILD" ] || { echo "::error::CFBundleVersion is $got, expected $BUILD"; exit 1; }
+          echo "::release-step name=build status=done"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: app-${{ needs.version.outputs.build }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+      - name: Collect symbols
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BUILD: ${{ needs.version.outputs.build }}
+        run: |
+          mkdir meta
+          ditto -c -k --keepParent "build/$APP_NAME.xcarchive/dSYMs" "meta/$APP_NAME-$VERSION-$BUILD-dSYMs.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: meta-${{ needs.version.outputs.build }}
+          path: meta/*
+          if-no-files-found: error
+
+  # The only job that sends the build to a store. Skipped by dry_run.
+  destinations:
+    needs: [secrets, version, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: app-${{ needs.version.outputs.build }}
+          path: dist
+      - name: Upload to TestFlight
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          echo "::release-step name=destinations status=start"
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf '%s' "$ASC_KEY_P8" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8"
+          xcrun altool --upload-app --type ios -f dist/*.ipa \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          echo "::release-step name=destinations status=done"
+
+  # The draft MASON created is the only release this workflow touches. It must still be a draft;
+  # files are added with --clobber so a rerun of the same build replaces them.
+  draft:
+    needs: [secrets, version, build, destinations]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: meta-${{ needs.version.outputs.build }}
+          path: dist
+          merge-multiple: true
+      - name: Attach to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "::release-step name=draft status=start"
+          is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          [ "$is_draft" = true ] || { echo "::error::release $TAG is not a draft; nothing attached"; exit 1; }
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*
+          echo "::release-step name=draft status=done"
