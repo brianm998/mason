@@ -210,6 +210,9 @@ struct BannersView: View {
             .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil }, set: { if !$0 { model.closeOwnerSession() } })) {
                 OwnerSessionSheet(model: model)
             }
+            .sheet(isPresented: Binding(get: { model.sessionHistoryOpen }, set: { if !$0 { model.sessionHistoryOpen = false } })) {
+                SessionHistoryList(model: model)
+            }
             .sheet(isPresented: Binding(get: { detailRow != nil }, set: { if !$0 { model.notificationDetailKey = nil } })) {
                 if let row = detailRow { detailSheet(row) }
             }

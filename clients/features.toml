@@ -79,6 +79,42 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.chat-view]
+description = "The owner-session dialog is a chat: owner and agent bubbles with markdown (headings, lists, inline code, links) and fenced code with a Copy button; tool calls as one collapsed line that opens to its input; file edits as a compact diff; the latest plan as a checklist; notices muted; the agent's text live while it writes, or a working indicator when its adapter sends no deltas; a several-line composer (Return sends, Shift-Return adds a line, Up recalls the last message, terminal output pasted in is fenced and can be undone); a message typed while the agent replies is queued and removable; Stop and Esc cancel the turn; a header with task, provider, model, access and context fill and a picker for account, model, effort and access between turns; it follows pushed updates and stays at the bottom unless scrolled up"
+platform_reason = "Compose gets the same chat in task 1625; the phone and iPad apps have no agent sessions (ipad.agent-sessions, phone.agent-sessions)"
+swift = "done"
+compose = "todo"
+compose_reason = "Task 1625 builds the Compose chat"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "difference"
+android_phone = "phone.agent-sessions"
+
+[feature.task-page-chat]
+description = "Every task page has a Chat button for the owner: it opens (or creates) the task's session in the chat dialog with the drafted first message in the composer for the owner to edit, not sent; if the task's step is running it asks before opening; the terminal launcher stays as Open in terminal"
+platform_reason = "Compose gets the same button in task 1625; the phone and iPad apps have no agent sessions"
+swift = "done"
+compose = "todo"
+compose_reason = "Task 1625 builds the Compose chat"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "difference"
+android_phone = "phone.agent-sessions"
+
+[feature.session-history]
+description = "The Active sessions panel has a History entry that lists the ended sessions (task or Pipeline health, provider and model) each with Reopen, which opens it in the chat dialog again"
+platform_reason = "Compose gets the same entry in task 1625; the phone and iPad apps have no agent sessions"
+swift = "done"
+compose = "todo"
+compose_reason = "Task 1625 builds the Compose chat"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "difference"
+android_phone = "phone.agent-sessions"
+
 [feature.agent-wait-detail]
 description = "The home page's agent list says, for each waiting agent, which check it waits for, where it runs (GitHub, a node by name, this Mac), how far it is, and the queue that holds it with its place in line, in one line made by the daemon; a run quiet for longer than its suite usually takes is marked as a fact to look at (#1524)"
 platform_reason = "The phone and iPad apps show the daemon's agent summary only once they pick it up, and the Android phone app has no screen for it yet (stage 469)"
