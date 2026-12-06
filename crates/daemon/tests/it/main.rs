@@ -154,6 +154,7 @@ mod sweep;
 mod takeover_drain;
 mod targets;
 mod task_priority;
+mod task_run_hold;
 mod taskcache;
 mod taskedit;
 mod telemetry;

@@ -73,8 +73,8 @@ fn acquire(
         body["progress"] = json!(o.progress);
     }
     let opened = d.call("POST", "/leases", Some(&body)).map_err(say)?;
-    if let Some(c) = opened["converted"].as_str() {
-        eprintln!("mason: {c}");
+    if let Some(c) = conversion_line(&opened) {
+        eprintln!("{c}");
     }
     let id = opened["id"].as_u64().ok_or("the daemon sent no lease id")?;
     let release = |d: &Daemon| {
@@ -145,11 +145,25 @@ fn acquire(
     }
 }
 
-fn release_lease(d: &Daemon, id: u64, body: &Value) {
-    let said = d.call("POST", &format!("/leases/{id}/release"), Some(body));
-    if let Some(task) = said.ok().and_then(|v| v["resume_task"].as_u64()) {
+/// What `mason run` prints when the daemon changed the request (an exclusive turned into
+/// units): the daemon's reply names it in `converted`.
+pub fn conversion_line(opened: &Value) -> Option<String> {
+    opened["converted"].as_str().map(|c| format!("mason: {c}"))
+}
+
+/// Release the lease. Returns why the daemon stopped the command, if it did (#1955).
+fn release_lease(d: &Daemon, id: u64, body: &Value) -> Option<String> {
+    let said = d
+        .call("POST", &format!("/leases/{id}/release"), Some(body))
+        .ok();
+    let stopped = said
+        .as_ref()
+        .and_then(|v| v["stopped"].as_str())
+        .map(str::to_string);
+    if let Some(task) = said.and_then(|v| v["resume_task"].as_u64()) {
         wait_for_session(d, task);
     }
+    stopped
 }
 
 /// The task's agent gave its LLM session back while this command ran (decision 1485): do not
@@ -252,7 +266,14 @@ pub fn run(
     } else {
         json!({})
     };
-    release_lease(d, id, &body);
+    let stopped = release_lease(d, id, &body);
+    if let Some(why) = stopped {
+        eprintln!("mason: {why}");
+        return Ok(match status {
+            Ok(s) => s.code().filter(|c| *c != 0).unwrap_or(128 + signal_of(&s)),
+            Err(_) => 1,
+        });
+    }
     match status {
         Ok(s) => Ok(s.code().unwrap_or(128 + signal_of(&s))),
         Err(e) => Err(format!("cannot run `{}`: {e}", cmd[0])),
@@ -365,7 +386,7 @@ pub fn hold(
         }
     }
     drop(held);
-    release_lease(d, id, &json!({}));
+    let _ = release_lease(d, id, &json!({}));
     Ok(())
 }
 
@@ -1156,6 +1177,17 @@ mod tests {
         )
         .is_none());
         assert!(hook_bash("not json", "compile", "mason").is_none());
+    }
+
+    #[test]
+    fn task_exclusive_line_is_the_daemon_s_conversion() {
+        let said = json!({"converted":
+            "exclusive is not available to a task's step; running with compile=1"});
+        assert_eq!(
+            conversion_line(&said).unwrap(),
+            "mason: exclusive is not available to a task's step; running with compile=1"
+        );
+        assert_eq!(conversion_line(&json!({"converted": null})), None);
     }
 
     #[test]

@@ -1771,6 +1771,7 @@ impl Daemon {
             if read_at.is_none_or(|t| t.elapsed() >= crate::hung::EVERY) {
                 read_at = Some(std::time::Instant::now());
                 crate::hung::check(&d, &mut tracker, now_ms());
+                crate::jobs::stop_overlong_runs(&d, now_ms());
                 crate::hostedcheck::stop_unwanted(&d);
                 crate::node_exec::keep_alive(&d);
                 crate::remote::reap_adopted(&d);
