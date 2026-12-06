@@ -1588,7 +1588,12 @@ fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
         write_prepared(c);
         return Ok(None);
     }
-    match git::catch_up(&c.wt, &base)? {
+    // Known resolvers (#1674) merge the files every task appends to; a project without a
+    // `[resolve]` section, or with a landing file that does not load, folds as before.
+    let (json, known) = crate::landing::load_config(&c.d, c.project_id)
+        .map(|l| (l.json_union, l.resolve))
+        .unwrap_or_default();
+    match git::catch_up_with(&c.wt, &base, &json, &known)? {
         CatchUp::Conflict(files) => Ok(Some(files.trim().to_string())),
         _ => {
             write_prepared(c);
