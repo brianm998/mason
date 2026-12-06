@@ -232,12 +232,17 @@ pub struct Urgency {
     pub marked: BTreeSet<u64>,
     /// A commit message has an `Update-Urgent:` line.
     pub urgent_line: bool,
+    /// The running build cannot read the base's landing configuration (#1735): why.
+    pub config_refused: Option<String>,
 }
 
 /// Why the range is urgent, if it is.
 pub fn urgent_reason(u: &Urgency) -> Option<String> {
     if u.urgent_line {
         return Some("a commit carries an Update-Urgent: line".into());
+    }
+    if let Some(e) = &u.config_refused {
+        return Some(config_reason(e));
     }
     let pick = |set: &BTreeSet<u64>| u.landed.iter().find(|t| set.contains(t)).copied();
     if let Some(t) = pick(&u.marked) {
@@ -247,6 +252,92 @@ pub fn urgent_reason(u: &Urgency) -> Option<String> {
         return Some(format!("#{t} fixes a red base or a landing freeze"));
     }
     pick(&u.urgent_tasks).map(|t| format!("urgent task #{t} landed"))
+}
+
+/// The reason an update is urgent when the running build refuses the base's landing file.
+pub fn config_reason(err: &str) -> String {
+    format!("the running build cannot read the base's landing configuration ({err}); landing is held until it updates")
+}
+
+/// What a landing hold for an unreadable configuration needs to know.
+#[derive(Clone, Debug, Default)]
+pub struct HoldFacts {
+    /// The project is MASON's own (`[self]`).
+    pub is_self: bool,
+    /// The running build's commit.
+    pub running: Option<String>,
+    /// A newer build whose range changes something the daemon or CLI runs.
+    pub newer: Option<String>,
+}
+
+/// Pure: the alert text when landing should be held instead of failed, else `None` (fail as
+/// today: not MASON's own project, or no newer build to wait for).
+pub fn config_hold(err: &str, f: &HoldFacts) -> Option<String> {
+    if !f.is_self {
+        return None;
+    }
+    let (running, newer) = (f.running.as_deref()?, f.newer.as_deref()?);
+    Some(format!(
+        "landing is held: the running build {} cannot read the base's configuration ({err}); waiting for the urgent update to {}",
+        &running[..running.len().min(8)],
+        &newer[..newer.len().min(8)]
+    ))
+}
+
+/// The newer build the channel has, if its range changes something the daemon runs.
+pub fn newer_daemon_build(d: &Daemon) -> Option<(String, String)> {
+    let running = d.cfg.runtime_sha.clone()?;
+    let c = d
+        .update_check
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if c.behind == 0 || c.channel == "release" || c.latest.is_empty() {
+        return None;
+    }
+    let cfg = UpdateCfg::load(&d.cfg.config_dir).ok()?;
+    let mirror = Runtimes::new(&d.cfg.data_dir).mirror();
+    let files: Vec<String> = git::run(&mirror, &["diff", "--name-only", &running, &c.latest])
+        .ok()?
+        .lines()
+        .map(String::from)
+        .collect();
+    let repo_file = git::run(
+        &mirror,
+        &["show", &format!("{}:.mason/update-priority.toml", c.latest)],
+    )
+    .ok();
+    let rules = Rules::resolve(&cfg.auto, repo_file.as_deref());
+    (classify_paths(&files, &rules) != Priority::None).then_some((running, c.latest))
+}
+
+/// Landing found the base's configuration refused: the hold's alert text if the update can
+/// fix it, and a fresh look at the range so the update is planned as urgent.
+pub fn landing_hold(
+    d: &Arc<Daemon>,
+    pid: mason_core::ProjectId,
+    err: &str,
+    first: bool,
+) -> Option<String> {
+    let is_self = crate::proposals::self_project(d).is_some_and(|(p, _)| p == pid);
+    if !is_self {
+        return None;
+    }
+    let (running, newer) = newer_daemon_build(d)?;
+    let text = config_hold(
+        err,
+        &HoldFacts {
+            is_self,
+            running: Some(running),
+            newer: Some(newer.clone()),
+        },
+    )?;
+    if first {
+        if let Ok(cfg) = UpdateCfg::load(&d.cfg.config_dir) {
+            found_newer(d, &cfg, &newer);
+        }
+    }
+    Some(text)
 }
 
 /// The task numbers a git log names: `Merge branch 'mason/<project>/t<N>'`.
@@ -535,6 +626,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Why the running build refuses MASON's own landing file on its base, if it does.
+fn refused_base_config(d: &Daemon) -> Option<String> {
+    let (pid, _) = crate::proposals::self_project(d)?;
+    match crate::landing::read_config(d, pid) {
+        Err(crate::landing::ConfigError::Refused(e)) => Some(e),
+        _ => None,
+    }
+}
+
 /// What the last look at the mirror says about `running..target`.
 pub fn assess_range(
     d: &Daemon,
@@ -563,6 +663,7 @@ pub fn assess_range(
             .lines()
             .any(|l| l.trim_start().starts_with("Update-Urgent:")),
         marked: marked_tasks(&d.cfg.data_dir),
+        config_refused: refused_base_config(d),
         landed: landed.clone(),
         ..Default::default()
     };
@@ -1229,6 +1330,44 @@ mod tests {
             ..Default::default()
         };
         assert!(urgent_reason(&u4).is_some());
+    }
+
+    #[test]
+    fn a_refused_base_config_with_a_newer_build_holds_and_is_urgent() {
+        let f = HoldFacts {
+            is_self: true,
+            running: Some("6d3b6553aaaa".into()),
+            newer: Some("f57eac712bbb".into()),
+        };
+        let text = config_hold("unknown key `resolve`", &f).unwrap();
+        assert!(text.contains("unknown key `resolve`") && text.contains("6d3b6553"));
+        assert!(text.contains("f57eac71"));
+        let u = Urgency {
+            config_refused: Some("unknown key `resolve`".into()),
+            ..Default::default()
+        };
+        assert!(urgent_reason(&u).unwrap().contains("unknown key `resolve`"));
+    }
+
+    #[test]
+    fn a_refused_config_with_no_newer_build_or_no_self_fails_as_before() {
+        let f = HoldFacts {
+            is_self: true,
+            running: Some("6d3b6553".into()),
+            newer: None,
+        };
+        assert_eq!(config_hold("x", &f), None);
+        let g = HoldFacts {
+            is_self: false,
+            running: Some("6d3b6553".into()),
+            newer: Some("f57eac71".into()),
+        };
+        assert_eq!(config_hold("x", &g), None);
+    }
+
+    #[test]
+    fn a_readable_config_is_not_urgent() {
+        assert_eq!(urgent_reason(&Urgency::default()), None);
     }
 
     #[test]

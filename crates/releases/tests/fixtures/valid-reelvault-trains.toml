@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ReelVault split into one train per client.
+schema = 1
+
+[[train]]
+name = "desktop"
+tag = "{train}-v{version}-{build}"
+legacy_tags = ["v{version}"]
+provider = "github-actions"
+scope = { paths = ["desktop", "shared"], exclude = ["**/*.md"] }
+destinations = [{ kind = "github-draft" }, { kind = "notarized" }]
+[train.version]
+files = [{ path = "desktop/package.json", pattern = '"version": "(\d+\.\d+\.\d+)"' }]
+[train.build]
+input = "build"
+[train.github]
+workflows = [{ file = ".github/workflows/desktop.yml", required = true }]
+build = "build"
+
+[[train]]
+name = "ios"
+tag = "{train}-v{version}-{build}"
+provider = "github-actions"
+scope = { paths = ["ios", "shared"] }
+destinations = [{ kind = "github-draft" }, { kind = "testflight" }]
+[train.version]
+files = [{ path = "ios/project.yml", pattern = 'MARKETING_VERSION: "?(\d+\.\d+\.\d+)' }]
+[train.build]
+floor = 120
+files = [{ path = "ios/project.yml", pattern = 'CURRENT_PROJECT_VERSION: "?(\d+)' }]
+[train.github]
+workflows = [{ file = ".github/workflows/ios-testflight.yml", required = true }]
+
+[[train]]
+name = "android"
+tag = "{train}-v{version}-{build}"
+provider = "github-actions"
+scope = { paths = ["android", "shared"] }
+destinations = [
+  { kind = "github-draft" },
+  { kind = "firebase" },
+  { kind = "play", track = "closed:testers" },
+]
+[train.version]
+files = [{ path = "android/app/build.gradle", pattern = 'versionName "(\d+\.\d+\.\d+)"' }]
+[train.build]
+files = [{ path = "android/app/build.gradle", pattern = 'versionCode (\d+)' }]
+[train.github]
+workflows = [{ file = ".github/workflows/android-play.yml", required = false }]

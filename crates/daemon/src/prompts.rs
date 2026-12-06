@@ -210,7 +210,9 @@ pub fn develop_prompt(
          for its answer. Do not run the whole workspace's tests yourself, in the background or \
          again while one is going, and do not sleep or poll for it: it takes a slot other tasks \
          are waiting for. By default run_check runs only the tests your change affects; narrow it \
-         further with `tests` (name filters) or `packages`. A green here is only for you; the test \
+         further with `tests` (name filters) or `packages`. Of the exit scripts, the `tests` check \
+         runs only the ones your change adds or edits and the ones that failed for you before; the \
+         test step runs the ones your change may affect. A green here is only for you; the test \
          step also runs what your change affects and the landing batch runs the whole workspace, \
          so `full: true` (everything, with a `why`) is rarely worth its wait. While you iterate, \
          use `build` and `unit`, or scope a `tests` check (`changed`, `tests`); make one unscoped \

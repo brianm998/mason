@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = 1
+
+[[train]]
+name = "x"
+tag = "v{version}-{build}"
+provider = "github-actions"
+
+[train.build]
+input = "build"
+
+[train.github]
+workflows = [{ file = ".github/workflows/release.yml", required = true }]
+
+[[train.destinations]]
+kind = "github-draft"
+publish = true
+
+[[train.destinations]]
+kind = "app-store"
