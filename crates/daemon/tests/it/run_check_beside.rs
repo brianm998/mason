@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
 
-//! #1609: `run_check` runs `exit-scripts` beside the cargo suite in an unscoped check, reports
+//! #1609: `run_check` runs `exit-scripts` beside the cargo suite in an unscoped check (of a change
+//! that adds an exit script, decision 1709), reports
 //! each suite on its own, runs again after cargo the scripts that run left unanswered, and
 //! carries no green from such a run. The suites are fixtures that wait on each other's marker
 //! files (bounded), never on a clock.
@@ -148,10 +149,15 @@ impl Fx {
     /// The task's logs once they hold `needle` (the check's reply is part of them).
     fn logs_with(&self, needle: &str) -> String {
         let mut logs = String::new();
-        wait_for(needle, 180, || {
-            logs = render_logs(&self.d, self.t.0);
-            logs.contains(needle)
-        });
+        wait_for_reporting(
+            needle,
+            180,
+            || {
+                logs = render_logs(&self.d, self.t.0);
+                logs.contains(needle)
+            },
+            || render_logs(&self.d, self.t.0),
+        );
         logs
     }
 }
@@ -163,7 +169,7 @@ fn start(flags: &[&str]) -> Fx {
         std::fs::write(g.path().join(f), "").unwrap();
     }
     let turns = json!([
-        {"sh": "echo hello > hello.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"},
+        {"sh": "mkdir -p scripts/exit && echo 'exit 0' > scripts/exit/s40.sh && echo hello > hello.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"},
         {"call": {"tool": "run_check", "args": {"name": "tests"}}},
         {"call": {"tool": "submit_change", "args": {"summary": "change", "head": "$HEAD"}}}
     ]);
@@ -203,9 +209,10 @@ fn exit_scripts_start_before_the_cargo_suite_ends_and_both_verdicts_are_in_the_r
     assert!(logs.contains("exit-scripts: passed"), "{logs}");
     let ev = fx.events();
     assert!(at(&ev, "exit-start", 0) < at(&ev, "cargo-end", 0), "{ev:?}");
-    // Both are greens of the tree, and the exit run was beside the cargo suite.
+    // The cargo suite is a green of the tree; the exit run, of the change's own script only, is not
+    // kept as one (decision 1709). It was beside the cargo suite.
     let greens = mason_daemon::greenreuse::load(&fx.d.task_dir(fx.t));
-    assert!(greens.contains_key("exit-scripts"), "{greens:?}");
+    assert!(!greens.contains_key("exit-scripts"), "{greens:?}");
     assert!(greens.contains_key("cargo-workspace"), "{greens:?}");
     let env = std::fs::read_to_string(fx.g.path().join("exit-env")).unwrap();
     assert!(
@@ -231,11 +238,14 @@ fn a_red_exit_run_and_a_green_cargo_suite_are_each_reported_and_the_check_is_red
 #[test]
 fn a_deferred_script_the_cargo_run_does_not_answer_runs_after_the_cargo_suite() {
     let fx = start(&["with-deferred"]);
-    let logs = fx.logs_with("exit-scripts: passed");
+    let logs = fx.logs_with("exit-scripts runs again after cargo-workspace");
     assert!(
         logs.contains("exit-scripts runs again after cargo-workspace"),
         "{logs}"
     );
+    wait_for("the run after the cargo suite", 180, || {
+        fx.events().iter().any(|e| e == "ran s9 here")
+    });
     let ev = fx.events();
     // The first run deferred s9; the run again, after cargo, ran it.
     assert!(at(&ev, "exit-start", 1) > at(&ev, "cargo-end", 0), "{ev:?}");
