@@ -1515,7 +1515,7 @@ pub enum Outcome {
     Stopped(StopWhy),
 }
 
-fn record_path(dir: &Path, id: &str) -> PathBuf {
+pub(crate) fn record_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.remote"))
 }
 
@@ -1903,6 +1903,29 @@ fn part_log(log: &Path, shard: u32) -> PathBuf {
     log.with_extension(format!("shard-{shard}.log"))
 }
 
+/// A run is pushed only while its grant holds its units (#1957): a grant that has a lease behind
+/// it and gave them back asks again first. `false`: told to stop while it waited. A grant with
+/// no lease behind it cannot ask; that is logged, so the path is findable.
+fn ensure_units_held(
+    grant: &Grant,
+    st: &State,
+    id: &str,
+    stop: &dyn Fn() -> Option<StopWhy>,
+) -> bool {
+    let units = units_for(&st.runs_on, st.shards.len().max(1) as u32);
+    if grant.holds_for(&units) {
+        return true;
+    }
+    if grant.giver().is_some() {
+        return grant.regain(units, stop);
+    }
+    tracing::warn!(
+        id,
+        "pushing a run whose grant holds no runner units and has no lease to ask with"
+    );
+    true
+}
+
 /// Run `spec` on GitHub, or collect the run a record in `dir` says is already made. `stop` is
 /// polled while the run waits and runs: `Some` cancels it. The log is written to
 /// `<dir>/<id>.log`, and the results file (when the suite has one) to `site.cwd`, where a
@@ -1991,6 +2014,10 @@ pub fn execute(
         if let Some(why) = stop() {
             let _ = std::fs::remove_file(&rec);
             return Ok(Outcome::Stopped(why));
+        }
+        if !ensure_units_held(grant, &st, &spec.id, stop) {
+            let _ = std::fs::remove_file(&rec);
+            return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Skipped)));
         }
         if let Err(e) = push(site, &st) {
             let _ = std::fs::remove_file(&rec);
@@ -3159,6 +3186,8 @@ struct GrantInner {
     /// The runner units were given back while the lease behind `giver` goes on holding other
     /// things (a landing batch's local slots): the next run asks for them again.
     given_up: bool,
+    /// Units were given back as jobs finished: the grant held some for this run once.
+    shrunk: bool,
 }
 
 impl std::fmt::Debug for Grant {
@@ -3180,6 +3209,7 @@ impl Grant {
                 owned: Some(lease),
                 hold: None,
                 given_up: false,
+                shrunk: false,
             })),
         }
     }
@@ -3240,6 +3270,22 @@ impl Grant {
     /// Say where the run's hold is recorded, so units given back are written there.
     pub fn note_hold(&self, dir: &Path, id: &str) {
         self.lock().hold = Some((dir.to_path_buf(), id.to_string()));
+        let mut live = live_grants().lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|_, w| w.strong_count() > 0);
+        live.insert(id.to_string(), Arc::downgrade(&self.inner));
+    }
+    /// Does the grant hold at least `units`?
+    pub fn holds_for(&self, units: &std::collections::BTreeMap<String, u32>) -> bool {
+        let g = self.lock();
+        units
+            .iter()
+            .all(|(k, n)| g.held.get(k).copied().unwrap_or(0) >= *n)
+    }
+    /// Does the grant count for the run it was noted on: it holds units, or held some and gave
+    /// them back as jobs finished?
+    fn counts_as_holder(&self) -> bool {
+        let g = self.lock();
+        g.shrunk || g.held.values().any(|n| *n > 0)
     }
     /// Who can give back and ask again for this grant's units; after [`Grant::ask_again`] it is
     /// the new lease's.
@@ -3270,6 +3316,7 @@ impl Grant {
             return;
         }
         giver.shrink(&give);
+        g.shrunk = true;
         for (k, n) in &give {
             if let Some(h) = g.held.get_mut(k) {
                 *h -= n;
@@ -4426,6 +4473,7 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
     if !any_remote(d) {
         return;
     }
+    reconcile_out_runs(d);
     // Runs a newer check took over are no longer counted but still owe a verdict (#1253); one
     // whose record and hold are both gone is forgotten.
     let holds_now = holds_dir(&d.cfg.hosts_dir());
@@ -4480,6 +4528,116 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
         }
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
     });
+}
+
+/// The grants of the runs this process follows, by run id (#1957).
+fn live_grants() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Weak<std::sync::Mutex<GrantInner>>>,
+> {
+    static LIVE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Weak<std::sync::Mutex<GrantInner>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    LIVE.get_or_init(Default::default)
+}
+
+/// Does a grant of this process hold the units of run `id`?
+fn grant_holds(id: &str) -> bool {
+    live_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(|w| w.upgrade())
+        .is_some_and(|inner| Grant { inner }.counts_as_holder())
+}
+
+/// The runner label and job count of the run behind `record` when it is dispatched and GitHub
+/// has not completed it: the run is out and must hold its units (#1957).
+pub fn out_run(record: &Path) -> Option<(String, u32, String)> {
+    let st = State::load(record)?;
+    if !st.dispatched || st.completed || st.collected || st.released {
+        return None;
+    }
+    Some((
+        st.runs_on.clone(),
+        st.shards.len().max(1) as u32,
+        st.tree_key.clone(),
+    ))
+}
+
+/// The label an adopted run is shown under: the task's check, from the record's place.
+pub(crate) fn out_label(record: &Path) -> String {
+    let id = record_id(record).unwrap_or_default();
+    let task = record
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let what = if id.contains("-check") { "check" } else { &id };
+    match task {
+        Some(t) => format!("#{t} {what}"),
+        None => id.clone(),
+    }
+}
+
+/// Count the units of the dispatched, uncompleted run behind `record` in the broker when
+/// neither a lease nor an earlier adoption holds them. `why` names the path that found it.
+/// Returns whether it adopted.
+pub fn adopt_out_run(d: &Daemon, record: &Path, label: &str, why: &str) -> bool {
+    adopt_out_run_in(&d.broker, record, label, why)
+}
+
+fn adopt_out_run_in(b: &crate::sched::Broker, record: &Path, label: &str, why: &str) -> bool {
+    let Some((runs_on, shards, _)) = out_run(record) else {
+        return false;
+    };
+    let id = record_id(record).unwrap_or_default();
+    // A run a newer call took over is the reaper's: it is cancelled, not counted.
+    if grant_holds(&id) || b.taken_over_remote().iter().any(|(_, r)| r == record) {
+        return false;
+    }
+    let label = format!("{label} (adopted: dispatched with no units held)");
+    let hold = RemoteHold {
+        key: id.clone(),
+        label: label.clone(),
+        units: units_for(&runs_on, shards),
+        record: record.to_path_buf(),
+        kind: "check".into(),
+        ..Default::default()
+    };
+    let adopted = b.adopt_out_remote(&hold);
+    if adopted {
+        tracing::warn!(
+            record = %record.display(),
+            "{label}: the run is dispatched and no units were held for it; counted now ({why})"
+        );
+    }
+    adopted
+}
+
+/// The guard (#1957): every record under `roots` that is dispatched, not completed, with no
+/// lease and no adoption behind it is counted with its `shards` units. Returns the records.
+pub fn reconcile_out_runs_in(b: &crate::sched::Broker, roots: &[PathBuf]) -> Vec<PathBuf> {
+    run_records(roots)
+        .into_iter()
+        .filter(|rec| adopt_out_run_in(b, rec, &out_label(rec), "found by the reconcile"))
+        .collect()
+}
+
+/// [`reconcile_out_runs_in`] over the tasks' directories, at most every 30 s.
+fn reconcile_out_runs(d: &Arc<Daemon>) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::SeqCst)) < 30_000 {
+        return;
+    }
+    LAST.store(now, std::sync::atomic::Ordering::SeqCst);
+    let mut roots = vec![];
+    if let Ok(rd) = std::fs::read_dir(d.cfg.data_dir.join("t")) {
+        roots.extend(rd.flatten().map(|e| e.path()));
+    }
+    reconcile_out_runs_in(&d.broker, &roots);
 }
 
 /// A hold that is written while a remote run is out and removed when this is dropped.
@@ -6694,6 +6852,99 @@ mod tests {
             .map(|h| h.record)
             .collect();
         assert_eq!(left, vec![kept]);
+    }
+
+    fn out_record(
+        logs: &Path,
+        id: &str,
+        shards: u32,
+        dispatched: bool,
+        completed: bool,
+    ) -> PathBuf {
+        let rec = record_path(logs, id);
+        State {
+            ref_name: format!("mason/run/proj/{id}"),
+            sha: "abc".into(),
+            runs_on: "ubuntu-latest".into(),
+            dispatched,
+            completed,
+            shards: (1..=shards).collect(),
+            ..Default::default()
+        }
+        .save(&rec);
+        rec
+    }
+
+    /// #1957: the guard counts a dispatched, uncompleted run no lease holds, with its shard
+    /// units; a completed, collected, released or undispatched one is left alone.
+    #[test]
+    fn reconcile_adopts_a_dispatched_uncompleted_run_with_no_holder() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("t").join("1688");
+        std::fs::create_dir_all(&logs).unwrap();
+        let out = out_record(&logs, "t1688r1-check-exit-scripts3", 4, true, false);
+        out_record(&logs, "t1688r1-check-done0", 2, true, true);
+        out_record(&logs, "t1688r1-check-fresh0", 2, false, false);
+        let gone = out_record(&logs, "t1688r1-check-gone0", 2, true, false);
+        let mut st = State::load(&gone).unwrap();
+        st.released = true;
+        st.save(&gone);
+        let col = out_record(&logs, "t1688r1-check-col0", 2, true, false);
+        let mut st = State::load(&col).unwrap();
+        st.collected = true;
+        st.save(&col);
+        let b = crate::sched::tests::runner_broker(root.path(), 18, 1, 0);
+        let found = reconcile_out_runs_in(&b, &[logs.clone()]);
+        assert_eq!(found, vec![out.clone()]);
+        assert_eq!(
+            b.adopted_remote(),
+            vec![("t1688r1-check-exit-scripts3".to_string(), out.clone())]
+        );
+        assert_eq!(
+            b.lease_units_of_adopted(&out),
+            units_for("ubuntu-latest", 4)
+        );
+        // A second pass counts nothing twice.
+        assert!(reconcile_out_runs_in(&b, &[logs.clone()]).is_empty());
+        // The run completing frees the units at the next probe.
+        let mut st = State::load(&out).unwrap();
+        st.collected = true;
+        st.save(&out);
+        b.probe_remote_for_test();
+        assert!(b.adopted_remote().is_empty());
+    }
+
+    /// #1957: a grant that holds the run's units (or gave some back as jobs finished) is a
+    /// holder, so the reconcile does not count the run twice; an empty one is not.
+    #[test]
+    fn a_grant_holding_units_is_a_holder_and_an_empty_one_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("t").join("7");
+        std::fs::create_dir_all(&logs).unwrap();
+        let id = "t7r1-check-held-grant0";
+        let out = out_record(&logs, id, 2, true, false);
+        let grant = Grant::borrowed(None, units_for("ubuntu-latest", 2));
+        grant.note_hold(&root.path().join("remote-holds"), id);
+        assert!(grant.holds_for(&units_for("ubuntu-latest", 2)));
+        let b = crate::sched::tests::runner_broker(root.path(), 18, 1, 0);
+        assert!(reconcile_out_runs_in(&b, &[logs.clone()]).is_empty());
+        let empty = Grant::attached();
+        empty.note_hold(&root.path().join("remote-holds"), id);
+        assert!(!empty.holds_for(&units_for("ubuntu-latest", 2)));
+        assert_eq!(reconcile_out_runs_in(&b, &[logs]), vec![out]);
+    }
+
+    /// #1957: an undispatched run is pushed only once its grant holds its units.
+    #[test]
+    fn a_grant_without_its_units_is_not_pushed_with() {
+        let st = State {
+            runs_on: "ubuntu-latest".into(),
+            shards: vec![1, 2],
+            ..Default::default()
+        };
+        let held = Grant::borrowed(None, units_for("ubuntu-latest", 2));
+        assert!(ensure_units_held(&held, &st, "x", &|| None));
+        assert!(!Grant::attached().holds_for(&units_for("ubuntu-latest", 2)));
     }
 
     #[test]

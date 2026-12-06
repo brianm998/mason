@@ -475,6 +475,19 @@ pub fn pending(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
     })
 }
 
+/// Is a run of `spec` (same tree) dispatched to GitHub and not completed? Such a call follows
+/// it and queues for nothing: its units are counted already, or are adopted by
+/// [`crate::remote::adopt_out_run`] (#1957).
+pub fn out_run_recorded(spec: &CheckSpec) -> bool {
+    (0u32..)
+        .map(|n| format!("{}{n}", spec.id_prefix))
+        .map_while(|id| {
+            let rec = crate::remote::record_path(&spec.log_dir, &id);
+            rec.exists().then_some(rec)
+        })
+        .any(|rec| crate::remote::out_run(&rec).is_some_and(|(_, _, tree)| tree == spec.tree))
+}
+
 /// The ids of the runs of `spec` (same tree and command) whose result nobody has been given.
 fn undelivered(spec: &CheckSpec) -> impl Iterator<Item = String> + '_ {
     let key = run_key(spec);
@@ -979,6 +992,12 @@ fn remote_check(
         place.and_then(|(t, _)| t).map_or(0, |t| t.0),
     );
     grant.note_hold(&rm::holds_dir(&d.cfg.hosts_dir()), &rs.id);
+    // A call replayed after a restart finds its run out at GitHub with a grant that holds
+    // nothing: the broker counts the run's units before it is followed (#1957).
+    if !grant.holds_for(&rm::units_for(&rs.runs_on, rs.shards.max(1))) {
+        let rec = rm::record_path(&spec.log_dir, &rs.id);
+        rm::adopt_out_run(d, &rec, &rm::out_label(&rec), "a replayed call");
+    }
     let note: Mutex<Option<String>> = Mutex::new(None);
     let stop = || {
         let asked = cancel_requests()

@@ -5104,7 +5104,8 @@ impl Want {
 /// What `spec` asks for: nothing if it attaches to a pending run, the runner units of its jobs
 /// if it goes to GitHub, else its local slots.
 pub fn want_of(d: &Arc<Daemon>, spec: &crate::hostedcheck::CheckSpec) -> Want {
-    if crate::hostedcheck::pending(d, spec) {
+    // A run already dispatched is followed, not queued for: its units stay counted (#1957).
+    if crate::hostedcheck::pending(d, spec) || crate::hostedcheck::out_run_recorded(spec) {
         Want::Nothing
     } else if let Some(u) = crate::hostedcheck::pool_units(d, spec) {
         match crate::hostedcheck::node_hop(d, spec) {
