@@ -1542,8 +1542,8 @@ pub struct ProjectCfg {
     pub park_context: Option<u64>,
     /// Hold urgent tasks too when the usage window will not last (`pace_urgent`) (#1526).
     pub pace_urgent: bool,
-    /// Tasks admitted and not yet landed, failed or canceled that a project may have at once
-    /// (`max_in_flight`; 0 or absent: no cap) (#1275).
+    /// Tasks admitted and not yet landed, failed or canceled, leaving out those waiting to land,
+    /// that a project may have at once (`max_in_flight`; 0 or absent: no cap) (#1275, #1715).
     pub max_in_flight: Option<u32>,
     /// Hours the oldest in-flight task of a priority may go without finishing a step while
     /// younger ones of the same priority do, before an alert (`stuck_after_h`, default 6;
@@ -1627,6 +1627,7 @@ pub struct AgentCfg {
     pub codex_bin: Option<PathBuf>,
     pub agy_bin: Option<PathBuf>,
     pub opencode_bin: Option<PathBuf>,
+    pub copilot_bin: Option<PathBuf>,
     /// Models weakest to strongest. A step that ends with no result, or crashes,
     /// is tried again from a fresh session on the next model up. Empty: no change.
     pub ladder: Vec<String>,
@@ -1823,6 +1824,7 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         codex_bin: s("codex_bin").map(PathBuf::from),
         agy_bin: s("agy_bin").map(PathBuf::from),
         opencode_bin: s("opencode_bin").map(PathBuf::from),
+        copilot_bin: s("copilot_bin").map(PathBuf::from),
         ladder,
         max_retries: doc
             .get("max_retries")
@@ -1860,7 +1862,9 @@ pub enum Holds {
     /// (test and review), not by a person at the end.
     #[default]
     Review,
-    /// The task waits for the owner's approval of the diff (the Stage 17 behavior).
+    /// The task waits for the owner's approval of the diff (the Stage 17 behavior), unless the
+    /// owner approved its protected file changes in advance (`mason task approve-protected`).
+    /// The advance approval never covers a weakening finding or an unreadable change.
     Owner,
 }
 

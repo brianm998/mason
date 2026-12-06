@@ -11,9 +11,69 @@ use crate::daemon::Daemon;
 use mason_core::{ProjectId, State, Task};
 use mason_engine::World;
 
-/// Admitted and not yet landed, failed or canceled.
+/// Admitted and not yet landed, failed or canceled: the set the stuck-oldest alert covers.
 pub fn counts(t: &Task) -> bool {
     t.state.is_step() || t.state == State::NeedsAttention
+}
+
+/// What takes a slot under `max_in_flight`: the same set minus a task waiting to land. It needs
+/// no agent and adds no checks of its own (its batch runs one at a time). A task sent back to
+/// develop counts again, so the count may then exceed the cap until tasks finish (#1715).
+pub fn takes_slot(t: &Task) -> bool {
+    state_takes_slot(t.state)
+}
+
+/// `takes_slot` by state alone.
+pub fn state_takes_slot(s: State) -> bool {
+    (s.is_step() || s == State::NeedsAttention) && s != State::Landing
+}
+
+/// `counts` by state alone.
+pub fn state_counts(s: State) -> bool {
+    s.is_step() || s == State::NeedsAttention
+}
+
+/// How long the cap must have been the only thing holding a queued task before the alert.
+pub const CAP_ALERT_AFTER_MS: u64 = 30 * 60_000;
+
+/// Runner capacity at one moment: nodes' `(name, free job slots)` and the `gha` pool's
+/// `(used, limit)`, and how many requests wait for any resource.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Runners {
+    pub nodes: Vec<(String, u32)>,
+    pub gha: (u32, u32),
+    pub waiting: usize,
+}
+
+impl Runners {
+    /// The free capacity in words, or `None` when there is none.
+    pub fn free_text(&self) -> Option<String> {
+        let mut parts: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, f)| *f > 0)
+            .map(|(n, f)| format!("{f} free job slot(s) on {n}"))
+            .collect();
+        if self.gha.0 < self.gha.1 {
+            parts.push(format!("{} of {} gha units in use", self.gha.0, self.gha.1));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
+/// Is the cap-held-work alert due? The cap has held at least one queued task since `since` for
+/// `after_ms`, a runner has room, and nothing waits for a resource.
+pub fn cap_alert_due(
+    held: usize,
+    since: Option<u64>,
+    now: u64,
+    after_ms: u64,
+    r: &Runners,
+) -> bool {
+    held > 0
+        && since.is_some_and(|s| now.saturating_sub(s) >= after_ms)
+        && r.waiting == 0
+        && r.free_text().is_some()
 }
 
 /// The cap's sentence, as shown in place of a wait for a session.
@@ -58,9 +118,57 @@ impl Daemon {
         let n = w
             .tasks
             .values()
-            .filter(|t| t.project == project && counts(t))
+            .filter(|t| t.project == project && takes_slot(t))
             .count();
         (n >= cap as usize).then_some(cap)
+    }
+
+    /// The cap-held-work alerts, as `(key, kind, text)`. `cap_held_since` remembers when each
+    /// project's cap first held a task; it forgets a project when that stops being true, so the
+    /// alert clears with it. It only informs: nothing raises the cap.
+    pub fn cap_alerts(&self, w: &World, now: u64) -> Vec<(String, String, String)> {
+        let runners = self.broker.runners();
+        let mut out = vec![];
+        let mut since = self
+            .cap_held_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut keep = vec![];
+        for (pid, p) in self.projects() {
+            let held = w
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.project == pid
+                        && t.state == State::Queued
+                        && self.in_flight_hold(w, pid).is_some()
+                        && self.check_hold(w, t).is_none()
+                        && self.file_hold(w, t).is_none()
+                })
+                .count();
+            let Some(cap) = p.max_in_flight.filter(|c| *c > 0) else {
+                continue;
+            };
+            if held == 0 {
+                continue;
+            }
+            keep.push(pid);
+            let first = *since.entry(pid).or_insert(now);
+            if cap_alert_due(held, Some(first), now, CAP_ALERT_AFTER_MS, &runners) {
+                out.push((
+                    format!("in-flight-cap:{}", p.id),
+                    "long_wait".into(),
+                    format!(
+                        "{}: the in-flight cap ({cap}) holds {held} queued task(s) while runners are free ({}) and nothing waits for a resource; `mason project set --project {} max_in_flight N` raises it",
+                        p.id,
+                        runners.free_text().unwrap_or_default(),
+                        p.id
+                    ),
+                ));
+            }
+        }
+        since.retain(|k, _| keep.contains(k));
+        out
     }
 
     /// The stuck-oldest alerts, as `(key, kind, text)`.
@@ -103,6 +211,50 @@ impl Daemon {
 mod tests {
     use super::*;
     const H: u64 = 3_600_000;
+
+    #[test]
+    fn a_task_waiting_to_land_takes_no_slot_but_is_still_in_flight() {
+        for s in [
+            State::Exploring,
+            State::Developing,
+            State::Testing,
+            State::Review,
+            State::NeedsAttention,
+        ] {
+            assert!(state_takes_slot(s) && state_counts(s), "{s:?}");
+        }
+        assert!(!state_takes_slot(State::Landing) && state_counts(State::Landing));
+        for s in [State::Queued, State::Landed, State::Failed, State::Canceled] {
+            assert!(!state_takes_slot(s), "{s:?}");
+        }
+    }
+
+    fn free() -> Runners {
+        Runners {
+            nodes: vec![("marmot".into(), 2)],
+            gha: (14, 14),
+            waiting: 0,
+        }
+    }
+
+    #[test]
+    fn the_cap_alert_needs_every_condition() {
+        let (since, now, after) = (Some(0), 2_000, 1_000);
+        assert!(cap_alert_due(1, since, now, after, &free()));
+        // Each condition false alone.
+        assert!(!cap_alert_due(0, since, now, after, &free()));
+        assert!(!cap_alert_due(1, None, now, after, &free()));
+        assert!(!cap_alert_due(1, since, 999, after, &free()));
+        let mut busy = free();
+        busy.waiting = 1;
+        assert!(!cap_alert_due(1, since, now, after, &busy));
+        let mut full = free();
+        full.nodes = vec![("marmot".into(), 0)];
+        assert!(!cap_alert_due(1, since, now, after, &full));
+        // A gha pool below its limit is free capacity too.
+        full.gha = (13, 14);
+        assert!(cap_alert_due(1, since, now, after, &full));
+    }
 
     #[test]
     fn the_oldest_that_stopped_while_younger_moved_is_stuck() {
