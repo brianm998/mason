@@ -7,6 +7,7 @@ pub mod bench;
 pub mod ci_infra;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
 pub mod devices;
 pub mod egress;
 pub mod fake;
