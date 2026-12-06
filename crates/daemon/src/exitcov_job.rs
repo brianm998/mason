@@ -534,13 +534,17 @@ pub fn request_main(data_dir: &Path) -> i32 {
 
 /// `masond exitcov-select [--map FILE] BASE HEAD`: in the repository of the current directory, print
 /// what a change from BASE to HEAD (any tree-ish) selects, and why, from the map in FILE (default:
-/// the daemon's, under `--data-dir D`). For checking a selection by hand; it changes nothing.
+/// the daemon's, under `--data-dir D`). With `--check`: what a develop check runs of the change
+/// (decision 1709), the scripts it adds or edits, whatever the map holds. For checking a selection
+/// by hand; it changes nothing.
 pub fn select_main(args: &[String], default_data: &Path) -> i32 {
     let mut map_file = file_in(&default_data.join("exitcov"));
     let mut rest = vec![];
+    let mut check = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--check" => check = true,
             "--map" => map_file = it.next().map(PathBuf::from).unwrap_or(map_file),
             "--data-dir" => {
                 map_file = it
@@ -551,7 +555,7 @@ pub fn select_main(args: &[String], default_data: &Path) -> i32 {
         }
     }
     let [base, head] = rest[..] else {
-        eprintln!("usage: masond exitcov-select [--map FILE | --data-dir D] BASE HEAD");
+        eprintln!("usage: masond exitcov-select [--check] [--map FILE | --data-dir D] BASE HEAD");
         return 2;
     };
     let map = std::fs::read_to_string(&map_file)
@@ -561,6 +565,38 @@ pub fn select_main(args: &[String], default_data: &Path) -> i32 {
         return 2;
     };
     let run = |a: &[&str], i: Option<&[u8]>| crate::exitcov::git_in_dir(&cwd, a, i);
+    if check {
+        let changed = run(
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=d",
+                base,
+                head,
+            ],
+            None,
+        );
+        return match changed {
+            Ok(o) => {
+                let own: Vec<String> = o
+                    .lines()
+                    .filter(|p| crate::exitcov::is_runnable(p))
+                    .map(String::from)
+                    .collect();
+                let sel = crate::exitcov::check_selection(&own, &[]);
+                println!("{}", crate::exitcov::check_words(&sel));
+                for p in sel.picked.keys() {
+                    println!("{p}");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("exitcov-select: {e}");
+                1
+            }
+        };
+    }
     match decide(&run, map.as_ref(), base, head, None) {
         Ok((sel, _)) => {
             println!("{}", sel.summary());
