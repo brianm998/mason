@@ -2085,7 +2085,6 @@ mod tests {
         );
     }
 
-<<<<<<< HEAD
     fn ex(names: &[(&str, u8)]) -> Vec<(String, String, u8)> {
         names
             .iter()
@@ -2141,7 +2140,8 @@ mod tests {
         assert_eq!(names(&wait), ["new2"]);
         let (run, _) = budget(100, &[], &[]).split(ex(&[("x", 1)]));
         assert_eq!(names(&run), ["x"]);
-=======
+    }
+
     #[test]
     fn unit_picks_libs_and_only_the_targets_the_change_edits() {
         let mut daemon = pkg("daemon", "crates/daemon", &["core"], &[]);
@@ -2177,6 +2177,5 @@ mod tests {
             &paths(&["crates/daemon/tests/nodes.rs"]),
         );
         assert_eq!(out, vec!["-p daemon --lib --test nodes"]);
->>>>>>> origin/develop
     }
 }
