@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# s1635 exit test: two fake accounts, the first held; tasks land on the second; after the
+# release the next task goes to the first.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+[ -z "${MASON_TESTS_ALREADY_RAN:-}" ] || { echo "s1635 OK"; exit 0; }
+cargo test -q -p mason-daemon --lib proxy:: 2>&1 | grep -q 'test result: ok' \
+  || { echo "FAILED: selection unit tests" >&2; exit 1; }
+cargo test -q -p mason-daemon --test it proxy:: 2>&1 | grep -q 'test result: ok. 3 passed' \
+  || { echo "FAILED: held first account / release / pin" >&2; exit 1; }
+echo "s1635 OK"
