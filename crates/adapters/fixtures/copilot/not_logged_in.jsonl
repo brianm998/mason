@@ -1,0 +1,2 @@
+{"type":"session.error","data":{"errorType":"authentication","message":"Not logged in. Run `copilot login` to authenticate."}}
+{"type":"result","exitCode":1,"error":{"message":"Not logged in. Run `copilot login` to authenticate."}}
