@@ -15,6 +15,7 @@
 
 use crate::host::{self, CallError, Launch, Plugin};
 use crate::rpc;
+use mason_adapter_api::release_provider::*;
 use mason_adapter_api::service::*;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -467,4 +468,203 @@ impl BuildSystemAdapter for PluginCi {
             Err(e) => vec![Problem(format!("the plugin could not be asked: {e}"))],
         }
     }
+}
+
+// ---- release -----------------------------------------------------------------------
+
+/// A release provider that is a plugin (`adapter:release:<name>`, task 1687).
+pub struct PluginRelease {
+    link: Link,
+    name: &'static str,
+}
+
+impl PluginRelease {
+    pub fn new(
+        launch: Launch,
+        plugin: &str,
+        protocol: u32,
+        adapter: &str,
+        timeout: Duration,
+    ) -> PluginRelease {
+        PluginRelease {
+            link: Link::new(
+                launch,
+                plugin,
+                protocol,
+                &format!("adapter:release:{adapter}"),
+                timeout,
+            ),
+            name: leak(format!("plugin:{adapter}")),
+        }
+    }
+
+    fn run_ref(v: &Value, what: &str) -> Result<RunRef, ApiError> {
+        v["run"]
+            .as_str()
+            .map(|s| RunRef(s.to_string()))
+            .ok_or_else(|| bad(what, "`run` must be a string"))
+    }
+
+    fn opt_run(v: &Value) -> Option<RunRef> {
+        v["run"].as_str().map(|s| RunRef(s.to_string()))
+    }
+}
+
+fn run_state(v: &Value, what: &str) -> Result<RunState, ApiError> {
+    match v.as_str() {
+        Some("pending") => Ok(RunState::Pending),
+        Some("running") => Ok(RunState::Running),
+        Some("succeeded") => Ok(RunState::Succeeded),
+        Some("failed") => Ok(RunState::Failed),
+        Some("cancelled") => Ok(RunState::Cancelled),
+        _ => Err(bad(
+            what,
+            "a state is pending, running, succeeded, failed or cancelled",
+        )),
+    }
+}
+
+fn named_states(v: &Value, k: &str, what: &str) -> Result<Vec<(String, RunState)>, ApiError> {
+    v[k].as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|x| Ok((text(x, "name"), run_state(&x["state"], what)?)))
+        .collect()
+}
+
+impl ReleaseProvider for PluginRelease {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn plan(&self, r: &ReleaseRef) -> Result<Plan, ApiError> {
+        let v = self.link.call("release.plan", release_args(r))?;
+        Ok(Plan {
+            would_run: strings(&v, "would_run"),
+            missing: strings(&v, "missing"),
+        })
+    }
+    fn start(&self, r: &ReleaseRef) -> Result<RunRef, ApiError> {
+        let v = self.link.call("release.start", release_args(r))?;
+        Self::run_ref(&v, "release.start")
+    }
+    fn locate(&self, tag: &str, sha: &str) -> Result<Option<RunRef>, ApiError> {
+        let v = self
+            .link
+            .call("release.locate", json!({"tag": tag, "sha": sha}))?;
+        Ok(Self::opt_run(&v))
+    }
+    fn poll(&self, run: &RunRef) -> Result<RunSnapshot, ApiError> {
+        let v = self.link.call("release.poll", json!({"run": run.0}))?;
+        let w = "release.poll";
+        Ok(RunSnapshot {
+            state: run_state(&v["state"], w)?,
+            steps: named_states(&v, "steps", w)?
+                .into_iter()
+                .map(|(name, state)| StepState { name, state })
+                .collect(),
+            jobs: named_states(&v, "jobs", w)?
+                .into_iter()
+                .map(|(name, state)| JobState { name, state })
+                .collect(),
+            log_tail: v["log_tail"].as_str().map(String::from),
+        })
+    }
+    fn artifacts(&self, run: &RunRef) -> Result<Vec<Artifact>, ApiError> {
+        let v = self.link.call("release.artifacts", json!({"run": run.0}))?;
+        Ok(v["artifacts"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|x| Artifact {
+                name: text(x, "name"),
+                url: text(x, "url"),
+            })
+            .collect())
+    }
+    fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {
+        let w = "release.outcome";
+        let v = self.link.call(w, json!({"run": run.0}))?;
+        let end = match v["run"].as_str() {
+            Some("running") => RunEnd::Running,
+            Some("succeeded") => RunEnd::Succeeded,
+            Some("failed") => RunEnd::Failed,
+            Some("cancelled") => RunEnd::Cancelled,
+            Some("unseen") => RunEnd::Unseen,
+            _ => {
+                return Err(bad(
+                    w,
+                    "`run` is running, succeeded, failed, cancelled or unseen",
+                ))
+            }
+        };
+        let mut destinations = vec![];
+        for d in v["destinations"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or_default()
+        {
+            let state =
+                match d["state"].as_str() {
+                    Some("not-attempted") => DestinationState::NotAttempted,
+                    Some("confirmed") => DestinationState::Confirmed,
+                    Some("unconfirmed") => DestinationState::Unconfirmed,
+                    Some("failed") => DestinationState::Failed,
+                    _ => return Err(bad(
+                        w,
+                        "a destination state is not-attempted, confirmed, unconfirmed or failed",
+                    )),
+                };
+            destinations.push(Destination {
+                name: text(d, "name"),
+                state,
+            });
+        }
+        Ok(RunEvidence {
+            run: end,
+            upload_started: flag(&v, "upload_started"),
+            destinations,
+            draft_complete: flag(&v, "draft_complete"),
+        })
+    }
+    fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
+        let v = self
+            .link
+            .call("release.rerun_failed", json!({"run": run.0}))?;
+        Self::run_ref(&v, "release.rerun_failed")
+    }
+    fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {
+        let v = self.link.call("release.cancel", json!({"run": run.0}))?;
+        Ok(flag(&v, "cancelled"))
+    }
+    fn resume(&self, tag: &str) -> Result<Option<RunRef>, ApiError> {
+        let v = self.link.call("release.resume", json!({"tag": tag}))?;
+        Ok(Self::opt_run(&v))
+    }
+    fn visibility(&self, tag: &str) -> Result<Visibility, ApiError> {
+        let v = self.link.call("release.visibility", json!({"tag": tag}))?;
+        match v["visibility"].as_str() {
+            Some("draft") => Ok(Visibility::Draft),
+            Some("published") => Ok(Visibility::Published),
+            Some("missing") => Ok(Visibility::Missing),
+            _ => Err(bad(
+                "release.visibility",
+                "`visibility` is draft, published or missing",
+            )),
+        }
+    }
+    fn delete_draft(&self, tag: &str, by: DeleteBy) -> Result<(), ApiError> {
+        let by = match by {
+            DeleteBy::Owner => "owner",
+            DeleteBy::RunnerFailedBeforeUpload => "runner-failed-before-upload",
+        };
+        self.link
+            .call("release.delete_draft", json!({"tag": tag, "by": by}))
+            .map(|_| ())
+    }
+}
+
+fn release_args(r: &ReleaseRef) -> Value {
+    json!({"version": r.version, "build": r.build, "sha": r.sha, "tag": r.tag})
 }

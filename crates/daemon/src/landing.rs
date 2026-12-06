@@ -2405,6 +2405,7 @@ impl Runner {
             remote,
             resolver: self.cfg.resolver.as_deref(),
             json_union: &self.cfg.json_union,
+            known: &self.cfg.resolve,
             max_fold: self.cfg.max_fold,
             push_backoff: &d.cfg.network_backoff,
         };
@@ -5816,7 +5817,9 @@ impl Runner {
         at: (&str, &str, &str),
         detail: &[CiRunJobs],
     ) -> bool {
-        use mason_core::ci_stuck::{never_started, no_runner, span, stuck_for, Look};
+        use mason_core::ci_stuck::{
+            never_started, no_runner, span, stuck_for, waiting_for_runner, Look,
+        };
         let mut sum = CiJobCounts::default();
         for w in detail {
             sum.merge(&w.jobs);
@@ -5857,7 +5860,29 @@ impl Runner {
             .map(|w| (w.jobs.total, w.jobs.queued))
             .collect();
         let empty = never_started(&workflows);
-        let starved = no_runner(&workflows) || empty;
+        let waiting = waiting_for_runner(&workflows, sum.running);
+        // A runner pool at its ceiling is a wait, not a fault (#1656): the alert names the pool,
+        // no diagnosis reads its key, and nothing is dispatched again.
+        if waiting {
+            if let Some(pool) = self.d.broker.runner_pool_full() {
+                let (branch, run, url) = at;
+                let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                let page = if url.is_empty() { run } else { url };
+                let text = format!(
+                    "{}: batch {batch}: CI on {branch} ({page}) has not changed for {}: {} queued, no runner yet; {pool}; MASON keeps waiting: the cause is outside the code",
+                    self.project().id,
+                    span(quiet - quiet % after_s),
+                    sum.queued
+                );
+                self.d.landing.clear(self.pid, key);
+                self.d
+                    .landing
+                    .raise(self.pid, &outside_key, "landing", &text);
+                self.d.poke();
+                return false;
+            }
+        }
+        let starved = no_runner(&workflows) || empty || waiting;
         let again = self
             .redispatched
             .lock()
@@ -6437,8 +6462,13 @@ impl Runner {
                     if folds > self.cfg.max_fold {
                         return Ok(PrEnd::BaseKeptMoving);
                     }
-                    if let git::CatchUp::Conflict(_) =
-                        git::catch_up(int_wt, &base_ref).map_err(|e| e.to_string())?
+                    if let git::CatchUp::Conflict(_) = git::catch_up_with(
+                        int_wt,
+                        &base_ref,
+                        &self.cfg.json_union,
+                        &self.cfg.resolve,
+                    )
+                    .map_err(|e| e.to_string())?
                     {
                         return Ok(PrEnd::Conflict);
                     }

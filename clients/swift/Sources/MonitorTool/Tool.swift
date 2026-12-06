@@ -55,7 +55,7 @@ struct Tool {
         if cmd == "remote" { await remote(args) }
         guard let port = Discovery.port(arguments: args) else { fail("--port P (or --data-dir D)") }
         var out = URL(fileURLWithPath: "/tmp")
-        if !["answer", "cancel", "skip", "approve", "reject"].contains(cmd) {
+        if !["answer", "cancel", "skip", "approve", "reject", "chat"].contains(cmd) {
             guard let o = args.firstIndex(of: "--out"), o + 1 < args.count else { fail("--out DIR") }
             out = URL(fileURLWithPath: args[o + 1])
             try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -72,6 +72,7 @@ struct Tool {
         case "snapshot": args.contains("--ipad") ? await ipadSnapshots(model, out) : await snapshots(model, out)
         case "task-page": await taskPage(model, args, out)
         case "answer": await answer(model, args)
+        case "chat": await chat(model, args)
         case "approve", "reject": await approval(model, cmd, args)
         case "dump":
             await settle(model)
@@ -183,6 +184,50 @@ struct Tool {
         await until("the result") { result != nil }
         guard result?.ok == true else { fail("the daemon refused: \(result?.error ?? "?")") }
         print(cmd == "cancel" ? "cancelled task #\(t)" : "skipped step \(opt("--step") ?? "test") of task #\(t)")
+    }
+
+    // MARK: chat (s1661)
+
+    /// The owner chat as the monitor drives it, against a real daemon with a scripted agent: open a
+    /// task's session, send a message, stop a turn, switch the model, send again.
+    /// `--task N --model M` (the model to switch to, one the account offers).
+    @MainActor
+    static func chat(_ model: MonitorModel, _ args: [String]) async {
+        func opt(_ n: String) -> String? {
+            args.firstIndex(of: n).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        }
+        guard let t = opt("--task").flatMap(UInt64.init) else { fail("--task N") }
+        guard let other = opt("--model") else { fail("--model M") }
+        model.openTaskChat(t)
+        await until("the session") { model.ownerSession?.id != nil && model.ownerSession?.id != 0 && model.chatChoices != nil }
+        let id = model.ownerSessionDialog ?? 0
+        print("opened session #\(id): \(ChatHeader.line(model.ownerSession!))")
+        func agentTexts() -> [String] { model.ownerSession?.messages.filter { $0.kind == "agent" }.map(\.text) ?? [] }
+        func say(_ text: String) { model.chatComposer.draft = text; model.submitChat() }
+
+        say("hello")
+        await until("the first answer") { agentTexts().count == 1 && model.ownerSession?.working == false }
+        print("agent: \(agentTexts()[0])")
+        let kinds = Set(model.ownerSession?.messages.map(\.kind) ?? [])
+        print("kinds: \(kinds.sorted().joined(separator: ","))")
+
+        say("a slow one")
+        await until("the turn to run") { model.ownerSession?.messages.contains { $0.kind == "status" } == true && ChatControls.canStop(model.ownerSession!) }
+        // A message typed now is queued, and sent after the stop.
+        say("after the stop")
+        print("queued: \(model.chatComposer.queued.count)")
+        model.stopOwnerSession()
+        await until("the stop") { model.ownerSession?.messages.contains { $0.kind == "notice" && $0.what == "stopped" } == true }
+        print("stopped: the session stays \(model.ownerSession?.ended == true ? "ended" : "open")")
+        await until("the queued message's answer") { agentTexts().count == 2 && model.ownerSession?.working == false }
+        print("agent: \(agentTexts()[1])")
+
+        model.changeSessionSettings(model: other)
+        await until("the model change") { model.ownerSession?.model == other }
+        print("switched model to \(other): \(ChatHeader.line(model.ownerSession!))")
+        say("once more")
+        await until("the last answer") { agentTexts().count == 3 && model.ownerSession?.working == false }
+        print("agent: \(agentTexts()[2])")
     }
 
     // MARK: answering

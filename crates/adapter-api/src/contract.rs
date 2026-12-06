@@ -559,7 +559,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
             "Run a named check. Short checks return their result. A long check returns at once and \
              tells you to end your turn; you will be resumed with the result.",
             json!({
-                "name": {"type": "string", "description": "Check name, such as 'unit'"},
+                "name": {"type": "string", "description": "Check name: 'build' (compile the affected tests, clippy), 'unit' (the affected crates' unit tests) or 'tests' (the full check)"},
                 "tests": {"type": "array", "items": {"type": "string"},
                     "description": "Optional. Run only tests whose names match these filters (at most 20), on a suite that can. A scoped green covers only those tests; the test step runs what your change affects."},
                 "packages": {"type": "array", "items": {"type": "string"},

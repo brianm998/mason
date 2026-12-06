@@ -226,6 +226,7 @@ public final class MonitorConnection {
         s.cpuSpanMs = model.cpu.span.ms
         s.rowBodies = model.search.wantsRowBodies
         s.diskSpanMs = model.disk.span.ms
+        s.session = model.ownerSessionDialog ?? 0
         var m = Mason_V1_ClientMessage()
         m.subscribe = s
         write(m)
