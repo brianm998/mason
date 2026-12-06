@@ -394,21 +394,50 @@ fn project_name(d: &Daemon, pid: ProjectId) -> String {
 
 /// End the running full test of a schedule, if one is recorded.
 fn finish_full(d: &Daemon, pid: ProjectId, schedule: &str, verdict: &str, link: &str) {
+    finish_full_of(d, pid, schedule, "", verdict, link, "");
+}
+
+/// The open row to end: the one of `commit` when it is named and has an open row, otherwise
+/// the first open one (a record that names no commit, or a run of another commit's row).
+fn open_row(rows: &[mason_store::FullTestRow], commit: &str) -> Option<u64> {
+    let open = || rows.iter().filter(|r| r.finished_ms == 0);
+    if !commit.is_empty() {
+        // Rows are newest first; the run being followed belongs to its own commit's row.
+        if let Some(r) = open().find(|r| r.commit == commit) {
+            return Some(r.id);
+        }
+    }
+    open().next().map(|r| r.id)
+}
+
+/// End the running full test of the run's commit (#1719), and keep `why` on its row.
+fn finish_full_of(
+    d: &Daemon,
+    pid: ProjectId,
+    schedule: &str,
+    commit: &str,
+    verdict: &str,
+    link: &str,
+    why: &str,
+) {
     let project = project_name(d, pid);
     let rows = d.store.full_tests(&project, schedule).unwrap_or_default();
-    if let Some(r) = rows.iter().find(|r| r.finished_ms == 0) {
+    if let Some(id) = open_row(&rows, commit) {
+        if !why.is_empty() {
+            let _ = d.store.append_full_test_note(id, why);
+        }
         let _ = d
             .store
-            .finish_full_test(r.id, crate::daemon::now_ms(), verdict, link);
+            .finish_full_test(id, crate::daemon::now_ms(), verdict, link);
     }
 }
 
-/// Keep the red jobs of the running full test of a schedule.
-fn record_red(d: &Daemon, pid: ProjectId, schedule: &str, red: &[full::RedJob]) {
+/// Keep the red jobs of the running full test of a schedule (of `commit` when named).
+fn record_red(d: &Daemon, pid: ProjectId, schedule: &str, commit: &str, red: &[full::RedJob]) {
     let project = project_name(d, pid);
     let rows = d.store.full_tests(&project, schedule).unwrap_or_default();
-    if let Some(r) = rows.iter().find(|r| r.finished_ms == 0) {
-        if let Err(e) = d.store.set_full_test_red(r.id, &encode_red(red)) {
+    if let Some(id) = open_row(&rows, commit) {
+        if let Err(e) = d.store.set_full_test_red(id, &encode_red(red)) {
             tracing::warn!(schedule, %e, "cannot keep the red jobs of a full test");
         }
     }
@@ -416,7 +445,15 @@ fn record_red(d: &Daemon, pid: ProjectId, schedule: &str, red: &[full::RedJob]) 
 
 /// The record says a test is running but nothing is followed (it was lost): it was cut off.
 fn cut_off_lost(d: &Daemon, pid: ProjectId, schedule: &str) {
-    finish_full(d, pid, schedule, full::CUT_OFF, "");
+    finish_full_of(
+        d,
+        pid,
+        schedule,
+        "",
+        full::CUT_OFF,
+        "",
+        "lost: nothing followed it",
+    );
 }
 
 /// The tip is fully tested, or a full test of it is running, or the changes since the last one
@@ -1038,18 +1075,29 @@ pub fn follow(
         (Step::Check, Some(r)) if r.conclusion.as_deref() == Some("cancelled") => {
             // Someone cancelled the run (a job cut off at its time limit leaves the run
             // `failure`, not `cancelled`): nothing failed, so nothing is rerun or filed.
-            finish_full(d, pid, name, full::CUT_OFF, "");
+            finish_full_of(d, pid, name, &r.sha, full::CUT_OFF, "", "cancelled");
             format!("run {} was cancelled; not rerun, nothing filed", f.run_id)
         }
         (Step::Check, Some(r)) => {
             let outdated = repo.fetch().is_ok() && repo.tip().is_ok_and(|t| t != r.sha);
-            match check(host, &mut f, outdated) {
+            match check(host, &mut f, outdated, &r.workflow, &ci.group_by) {
                 Ok(Checked::Rerunning(say)) => {
                     row.follow = encode(&f);
                     return say;
                 }
-                Ok(Checked::Superseded(say)) => {
-                    finish_full(d, pid, name, full::CUT_OFF, "");
+                Ok(Checked::Superseded(say, red)) => {
+                    // Not rerun and nothing filed, but the run did find these jobs red at
+                    // its own commit: that is a finished red full test (#1719).
+                    record_red(d, pid, name, &r.sha, &red);
+                    finish_full_of(
+                        d,
+                        pid,
+                        name,
+                        &r.sha,
+                        full::RED,
+                        &r.url,
+                        "first attempt red; develop had moved on, so not rerun",
+                    );
                     say
                 }
                 Ok(Checked::Green) => {
@@ -1065,7 +1113,7 @@ pub fn follow(
                 Err(e) => {
                     // Not asked again until it answers; give up when it never does.
                     if now.saturating_sub(f.at) > rules::GIVE_UP_MS {
-                        finish_full(d, pid, name, full::CUT_OFF, "");
+                        finish_full_of(d, pid, name, &r.sha, full::CUT_OFF, "", "given up");
                         row.follow.clear();
                         return format!("dropped run {}: {e}", f.run_id);
                     }
@@ -1078,13 +1126,13 @@ pub fn follow(
             match classify_and_file(d, pid, ci, name, host, &f, r, &branch) {
                 Ok((say, verdict, red)) => {
                     // Before the row ends, so a finished red is never seen without its jobs.
-                    record_red(d, pid, name, &red);
-                    finish_full(d, pid, name, verdict, &r.url);
+                    record_red(d, pid, name, &r.sha, &red);
+                    finish_full_of(d, pid, name, &r.sha, verdict, &r.url, "");
                     say
                 }
                 Err(e) => {
                     if now.saturating_sub(f.at) > rules::GIVE_UP_MS {
-                        finish_full(d, pid, name, full::CUT_OFF, "");
+                        finish_full_of(d, pid, name, &r.sha, full::CUT_OFF, "", "given up");
                         row.follow.clear();
                         return format!("dropped run {}: {e}", f.run_id);
                     }
@@ -1104,7 +1152,13 @@ pub fn follow(
 
 /// The first attempt finished. `Ok(None)` when it was green; otherwise the failures are taken
 /// (the rerun replaces them) and the failed jobs rerun.
-fn check(host: &dyn Host, f: &mut Follow, outdated: bool) -> Result<Checked, String> {
+fn check(
+    host: &dyn Host,
+    f: &mut Follow,
+    outdated: bool,
+    workflow: &str,
+    group_by: &rules::GroupBy,
+) -> Result<Checked, String> {
     let jobs = host.jobs(f.run_id)?;
     let red: Vec<&ActionsJob> = jobs
         .iter()
@@ -1116,11 +1170,27 @@ fn check(host: &dyn Host, f: &mut Follow, outdated: bool) -> Result<Checked, Str
     if outdated {
         // Develop has moved on: a rerun would spend runners on code that may be fixed. The
         // schedule dispatches on the current head at its next chance.
-        return Ok(Checked::Superseded(format!(
-            "run {}: {} job(s) failed, but develop has moved past its commit; superseded, not rerun, nothing filed",
-            f.run_id,
-            red.len()
-        )));
+        let red_jobs = red
+            .iter()
+            .map(|j| {
+                let log = host.log_long(j.id).unwrap_or_default();
+                full::RedJob {
+                    workflow: workflow.to_string(),
+                    job: j.name.clone(),
+                    group: group_by.split(&j.name).1,
+                    signatures: full::red_signatures(&log),
+                    ticket: None,
+                }
+            })
+            .collect();
+        return Ok(Checked::Superseded(
+            format!(
+                "run {}: {} job(s) failed, but develop has moved past its commit; recorded red, not rerun, nothing filed",
+                f.run_id,
+                red.len()
+            ),
+            red_jobs,
+        ));
     }
     f.failures = red
         .iter()
@@ -1152,7 +1222,8 @@ fn check(host: &dyn Host, f: &mut Follow, outdated: bool) -> Result<Checked, Str
 enum Checked {
     Green,
     Rerunning(String),
-    Superseded(String),
+    /// Red at an old commit: what to say, and the red jobs.
+    Superseded(String, Vec<full::RedJob>),
 }
 
 fn fence(s: &str) -> String {
