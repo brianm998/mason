@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The graphical editor, daemon side (Part 18). Each project may have a draft: the
-//! three files an edit can change (the pipeline, how it lands, the canvas layout)
+//! four files an edit can change (the pipeline, how it lands, the canvas layout, how it releases)
 //! with a history for undo and redo. Clients send small operations; the engine in
 //! `mason_definition::editor` applies them to the text with `toml_edit` and refuses
 //! those that make things worse; this module keeps the draft, builds the model a
@@ -85,6 +85,7 @@ pub fn base_files(d: &Daemon, p: &ProjectCfg, pid: ProjectId) -> Files {
         definition,
         landing: show(".mason/landing.toml").unwrap_or_default(),
         layout: show(".mason/layout.toml").unwrap_or_default(),
+        release: show(".mason/release.toml").unwrap_or_default(),
     }
 }
 
@@ -437,6 +438,7 @@ pub fn model(d: &Daemon, pid: ProjectId, selected: &str) -> Value {
         (".mason/mason.toml", &base.definition, &files.definition),
         (".mason/landing.toml", &base.landing, &files.landing),
         (".mason/layout.toml", &base.layout, &files.layout),
+        (".mason/release.toml", &base.release, &files.release),
     ] {
         diff.push_str(&ed::unified_diff(name, a, b));
     }
@@ -446,6 +448,9 @@ pub fn model(d: &Daemon, pid: ProjectId, selected: &str) -> Value {
     };
     if files.landing != base.landing {
         changes.push("changes how the project lands".into());
+    }
+    if files.release != base.release {
+        changes.push("changes how the project releases".into());
     }
     let by_step = tasks_by_step(d, pid);
     let affected: Vec<String> = match (&old, &def) {
@@ -550,6 +555,20 @@ pub fn apply(
             format!("the landing settings have problems: {}", e.join("; ")),
         ));
     }
+    if !files.release.trim().is_empty() {
+        if let Err(e) = mason_releases::parse(&files.release) {
+            return Err((
+                422,
+                format!(
+                    "the release settings have problems: {}",
+                    e.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            ));
+        }
+    }
     let cfg = crate::landing::load_config(d, pid).ok();
     let (remote, uses_pr) = match &cfg {
         Some(c) => (
@@ -571,6 +590,7 @@ pub fn apply(
     let now = base_files(d, &p, pid);
     if now.landing != base.landing
         || now.layout != base.layout
+        || now.release != base.release
         || (now.definition != base.definition
             && !matches!(d.current_origin(pid), crate::defs::Origin::Builtin))
     {
@@ -600,6 +620,7 @@ pub fn apply(
             (".mason/mason.toml", &files.definition),
             (".mason/landing.toml", &files.landing),
             (".mason/layout.toml", &files.layout),
+            (".mason/release.toml", &files.release),
         ] {
             if text.is_empty() && !wt.join(path).exists() {
                 continue;
