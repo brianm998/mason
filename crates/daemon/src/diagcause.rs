@@ -1509,6 +1509,26 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         lines.push(json!(refused.join("; ")));
         a["evidence_lines"] = json!(lines);
     }
+    // A red base: the fix is filed and the task waits for it without asking; `land_now` stays
+    // the owner's, as a card of its own (task 1713, behind `[recovery] second_stage`).
+    let plan = if d.cfg.second_stage {
+        crate::diagnose::red_base_plan(&a)
+    } else {
+        crate::diagnose::RedBase::No
+    };
+    let mut split_safe: Option<Vec<Value>> = None;
+    if let crate::diagnose::RedBase::Split { safe, card } = &plan {
+        split_safe = Some(safe.clone());
+        let mut lines = card["evidence_lines"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        lines.push(json!(
+            "the fix was filed and this task waits for it; only landing now is left to you"
+        ));
+        a = card.clone();
+        a["evidence_lines"] = json!(lines);
+    }
     let Ok(w) = d.world() else { return };
     let Some(t) = w.tasks.get(&primary) else {
         return;
@@ -1533,6 +1553,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         card_only: false,
         // A cause speaks for several tasks: a repair of one branch is for the task's own session.
         repaired_before: true,
+        red_base_safe: plan == crate::diagnose::RedBase::Whole,
     });
     drop(w);
     let status = if action == crate::diagnose::Action::Apply {
@@ -1551,6 +1572,21 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
     ) else {
         return;
     };
+    if let Some(safe) = split_safe {
+        let row = d
+            .store
+            .diagnoses(Some(primary.0))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|r| r.id == id);
+        if let Some(row) = row {
+            let args = json!({"actions": safe, "diagnosis": id});
+            match apply_all(d, &row, &tasks, "compound", &args, true) {
+                Ok(what) => tracing::info!("red base: #{id} applied its safe part: {what}"),
+                Err(e) => tracing::warn!("red base: the safe part could not be applied: {e}"),
+            }
+        }
+    }
     if action == crate::diagnose::Action::Apply {
         let _ = d.store.set_diagnosis_status(id, "applied", now);
         let row = d
@@ -1648,12 +1684,21 @@ pub fn apply_all(
     }
     let primary = tasks.first().copied().unwrap_or(row.task);
     let mut said: Vec<String> = vec![];
+    let mut filed: Option<u64> = None;
     for act in &acts {
         let name = act["action"].as_str().unwrap_or("none").to_string();
         let mut act = act.clone();
         act["diagnosis"] = json!(row.id);
+        // A wait that names no task waits for the task filed just before it.
+        if name == "wait_for" && act["task"].is_null() {
+            act["task"] = json!(filed);
+        }
         if matches!(name.as_str(), "file_task" | "open_session") {
-            said.push(crate::diagnose::apply_args(d, primary, &name, &act, auto)?);
+            let out = crate::diagnose::apply_args(d, primary, &name, &act, auto)?;
+            if name == "file_task" {
+                filed = filed_number(&out);
+            }
+            said.push(out);
             continue;
         }
         let mut oks = vec![];
@@ -1680,6 +1725,15 @@ fn s_of(a: &Value, k: &str) -> Option<String> {
         .map(str::trim)
         .filter(|x| !x.is_empty())
         .map(String::from)
+}
+
+/// The task number in what `file_task` said ("filed #12 in project").
+pub fn filed_number(said: &str) -> Option<u64> {
+    let rest = said.strip_prefix("filed #")?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// `file_task`: through `proposals::file`, with its dedupe, caps and evidence rule.

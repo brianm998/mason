@@ -130,6 +130,9 @@ pub struct DaemonConfig {
     pub idle_end_h: u64,
     /// The pipeline health check (`[health]` in `daemon.toml`, s432).
     pub health: HealthCfg,
+    /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
+    /// second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.
+    pub second_stage: bool,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,
     /// The commit of the runtime this process is (set when started from
@@ -1277,6 +1280,37 @@ pub fn load_health(config_dir: &std::path::Path) -> Result<Option<HealthCfg>, St
     }
 }
 
+/// `[recovery] second_stage = true` in `daemon.toml` (task 1713); absent means off.
+pub fn parse_second_stage(text: &str) -> Result<bool, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("recovery") else {
+        return Ok(false);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [recovery] must be a table")?;
+    let mut on = false;
+    for (k, v) in t.iter() {
+        match k {
+            "second_stage" => {
+                on = v
+                    .as_bool()
+                    .ok_or("daemon.toml: recovery.second_stage must be true or false")?
+            }
+            other => return Err(format!("daemon.toml: recovery.{other} is not a known key")),
+        }
+    }
+    Ok(on)
+}
+
+pub fn load_second_stage(config_dir: &std::path::Path) -> Result<bool, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_second_stage(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 pub fn load_idle_end_h(config_dir: &std::path::Path) -> Result<Option<u64>, String> {
     match std::fs::read_to_string(config_dir.join("daemon.toml")) {
         Ok(t) => parse_idle_end_h(&t),
@@ -1291,7 +1325,14 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
     for (key, item) in doc.iter() {
         if matches!(
             key,
-            "lan" | "targets" | "sessions" | "onboarding" | "node" | "nodes" | "telemetry"
+            "lan"
+                | "targets"
+                | "sessions"
+                | "onboarding"
+                | "node"
+                | "nodes"
+                | "telemetry"
+                | "recovery"
         ) {
             continue; // each read by its own `parse_…`
         }
@@ -1406,6 +1447,7 @@ impl DaemonConfig {
                 .unwrap_or_else(|_| "owner".into())],
             idle_end_h: DEFAULT_IDLE_END_H,
             health: HealthCfg::default(),
+            second_stage: false,
             onboarding: OnboardingCfg::default(),
         }
     }
@@ -2990,6 +3032,22 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn second_stage_is_off_unless_the_recovery_table_turns_it_on() {
+        assert_eq!(parse_second_stage(""), Ok(false));
+        assert_eq!(
+            parse_second_stage("[recovery]\nsecond_stage = true\n"),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_second_stage("[recovery]\nsecond_stage = false\n"),
+            Ok(false)
+        );
+        assert!(parse_second_stage("[recovery]\nsecond_stage = 3\n").is_err());
+        assert!(parse_second_stage("[recovery]\nbogus = true\n").is_err());
+        assert!(parse_daemon_port("[recovery]\nsecond_stage = true\n").is_ok());
+    }
+
     use super::*;
 
     #[test]
