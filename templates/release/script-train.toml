@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# A provisional release train for a project that releases from a script. MASON's .mason/release.toml
+# schema is not final; this shows the values every train must define and nothing more.
+
+[release]
+workflow = "release.yml"          # the workflow that builds; MASON creates the draft first
+tag = "v{version}-{build}"        # the tag and the build number travel together
+
+[version]
+file = "VERSION"                  # one line, X.Y.Z
+pattern = "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+
+[build]
+counter = "BUILD_NUMBER"          # a file MASON bumps for every build, never reused
+start = 1
+
+[draft]
+title = "{version} (build {build})"
+notes = "none"                    # MASON writes no notes body
+
+[script]
+run = "scripts/release.sh"        # called with --version, --build and --dry-run
+dry_run_default = true

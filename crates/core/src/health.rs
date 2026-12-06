@@ -54,6 +54,8 @@ pub struct Limits {
     pub queue_idle_ms: u64,
     /// A step host alive but silent for this long.
     pub host_silent_ms: u64,
+    /// A step host of a land batch running its suites, silent for this long.
+    pub suites_silent_ms: u64,
     /// A slot wait that long is overload.
     pub slot_wait_ms: u64,
     pub load_pct: u32,
@@ -102,6 +104,7 @@ impl Default for Limits {
             aged_wait_ms: 6 * H,
             queue_idle_ms: 15 * MIN,
             host_silent_ms: 30 * MIN,
+            suites_silent_ms: 240 * MIN,
             slot_wait_ms: 30 * MIN,
             load_pct: 95,
             stall_ms: 5_000,
@@ -154,6 +157,9 @@ pub struct TaskFact {
     /// A land-step task that only waits its turn: queued behind another batch, or held by a
     /// takeover drain or the network. It posts no progress; the landing findings judge the queue.
     pub queued_to_land: bool,
+    /// A land batch in `verifying` or `red` (running suites): its silent host is judged
+    /// against `suites_silent_ms`.
+    pub suites_running: bool,
     /// Of `in_state_ms`, a landing's CI time in which it completed jobs: `stuck:long` does not
     /// count it for a landing. Other states ignore it.
     pub ci_progress_ms: u64,
@@ -657,11 +663,14 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
         // A host waiting on a resource is reported by stuck:wait, not as silent.
         // A host held for the owner's approval waits for a decision, not a resource.
         // A land step queued to land waits its turn (s1611).
-        let waiting = x
-            .tasks
-            .iter()
-            .any(|k| k.id == *t && (k.waiting.is_some() || k.held || k.queued_to_land));
-        if *ms > l.host_silent_ms && !waiting {
+        let task = x.tasks.iter().find(|k| k.id == *t);
+        let waiting = task.is_some_and(|k| k.waiting.is_some() || k.held || k.queued_to_land);
+        let limit = if task.is_some_and(|k| k.suites_running) {
+            l.suites_silent_ms
+        } else {
+            l.host_silent_ms
+        };
+        if *ms > limit && !waiting {
             out.push(f(
                 format!("stuck:host:{t}"),
                 "stuck",
@@ -1022,6 +1031,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            suites_running: false,
             ci_progress_ms: 0,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
@@ -1076,6 +1086,7 @@ mod tests {
                 capacity_wait_ms: capacity_min * MIN,
                 held: false,
                 queued_to_land: false,
+                suites_running: false,
                 ci_progress_ms: 0,
             }],
             rounds: vec![RoundFact {
@@ -1187,6 +1198,7 @@ mod tests {
                 capacity_wait_ms: 0,
                 held: false,
                 queued_to_land: false,
+                suites_running: false,
                 ci_progress_ms: 0,
             }],
             rounds: vec![RoundFact {
@@ -1238,6 +1250,7 @@ mod tests {
                 capacity_wait_ms: 0,
                 held: false,
                 queued_to_land: false,
+                suites_running: false,
                 ci_progress_ms: 0,
             }],
             load_pct: Some(40),
@@ -1261,6 +1274,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            suites_running: false,
             ci_progress_ms: 0,
         };
         let x = Facts {
@@ -1332,6 +1346,37 @@ mod tests {
     }
 
     #[test]
+    fn a_land_step_running_suites_is_judged_by_the_suites_limit() {
+        let mk = |suites_running: bool| TaskFact {
+            id: 9,
+            state: "landing".into(),
+            is_step: true,
+            suites_running,
+            ..Default::default()
+        };
+        let host = |t: TaskFact, ms: u64| {
+            let x = Facts {
+                tasks: vec![t],
+                silent_hosts: vec![(9, ms)],
+                ..Default::default()
+            };
+            keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string())
+        };
+        assert!(!host(mk(true), 2 * H));
+        assert!(host(mk(true), 5 * H));
+        assert!(host(mk(false), 2 * H));
+        let mut t = mk(true);
+        t.queued_to_land = true;
+        assert!(!host(t.clone(), 5 * H));
+        t.queued_to_land = false;
+        t.held = true;
+        assert!(!host(t.clone(), 5 * H));
+        t.held = false;
+        t.waiting = Some(("slot".into(), 1));
+        assert!(!host(t, 5 * H));
+    }
+
+    #[test]
     fn a_task_far_past_its_usual_time_without_progress_is_stuck() {
         let mut t = TaskFact {
             id: 7,
@@ -1346,6 +1391,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            suites_running: false,
             ci_progress_ms: 0,
         };
         let x = Facts {
@@ -1384,6 +1430,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            suites_running: false,
             ci_progress_ms: 0,
         };
         let x = |t: &TaskFact| Facts {
@@ -1474,6 +1521,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            suites_running: false,
             ci_progress_ms: 0,
         }
     }
