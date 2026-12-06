@@ -1185,7 +1185,7 @@ fn check(
             .collect();
         return Ok(Checked::Superseded(
             format!(
-                "run {}: {} job(s) failed, but develop has moved past its commit; recorded red, not rerun, nothing filed",
+                "run {}: {} job(s) failed, but develop has moved past its commit; superseded, recorded red, not rerun, nothing filed",
                 f.run_id,
                 red.len()
             ),
