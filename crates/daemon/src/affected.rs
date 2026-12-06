@@ -59,6 +59,8 @@ pub struct Group {
     pub filters: BTreeMap<String, BTreeSet<String>>,
     /// One line per narrowed binary, how its tests were picked.
     pub notes: Vec<String>,
+    /// Impact picks the budget deferred to the landing batch, as `bin id/test name`.
+    pub deferred: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,6 +469,71 @@ struct Acc {
     /// Libtest filters (substrings of a test's full name): full names from the map, `module::`
     /// prefixes, and the bare names of tests the diff adds or changes.
     names: BTreeSet<String>,
+    /// With a budget: the map's impact picks, by exact test name to how close the map puts it
+    /// (0 a function-level hit, 1 file-level), ranked and cut by [`Budget`] (decision 1667).
+    extras: BTreeMap<String, u8>,
+}
+
+/// A time budget on the extra tests a selection adds (decision 1667). Tests in files the change
+/// edits, the unit tests of the changed files and the smoke set always run; the map's impact
+/// picks run in rank order while their recorded time fits `limit_ms`; the rest are deferred to
+/// the landing batch, which runs the whole workspace.
+#[derive(Clone, Debug, Default)]
+pub struct Budget {
+    pub limit_ms: u64,
+    /// Recorded time of a test by name (the store's `test_times` medians).
+    pub times: BTreeMap<String, u64>,
+    /// Tests that failed in their last recorded run.
+    pub failed: BTreeSet<String>,
+}
+
+/// A test placed by the budget: its bin id and name.
+pub type Placed = (String, String);
+
+impl Budget {
+    fn median(&self) -> u64 {
+        let mut v: Vec<u64> = self.times.values().copied().collect();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied().unwrap_or(0)
+    }
+
+    fn cost(&self, test: &str, median: u64) -> u64 {
+        self.times.get(test).copied().unwrap_or(median)
+    }
+
+    /// Split `extras` (bin id, test name, closeness) into the ones that run and the ones that
+    /// wait: failed-last-run first, then closeness, then cheapest, then name; added until the
+    /// next one would pass the limit.
+    pub fn split(&self, extras: Vec<(String, String, u8)>) -> (Vec<Placed>, Vec<Placed>) {
+        let median = self.median();
+        let mut ranked = extras;
+        ranked.sort_by(|a, b| {
+            let key = |x: &(String, String, u8)| {
+                (
+                    !self.failed.contains(&x.1),
+                    x.2,
+                    self.cost(&x.1, median),
+                    x.0.clone(),
+                    x.1.clone(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        let (mut run, mut wait) = (vec![], vec![]);
+        let mut used = 0u64;
+        let mut full = false;
+        for (id, name, _) in ranked {
+            let c = self.cost(&name, median);
+            if !full && used.saturating_add(c) <= self.limit_ms {
+                used += c;
+                run.push((id, name));
+            } else {
+                full = true;
+                wait.push((id, name));
+            }
+        }
+        (run, wait)
+    }
 }
 
 /// Shorten a long list of filters: every module whose tests the list picks entirely becomes one
@@ -538,6 +605,22 @@ pub fn select(
     old: &dyn Fn(&str) -> Old,
     named: &str,
     cov: Option<&CoverageMap>,
+) -> Pick {
+    select_budgeted(pkgs, changed, files, read, old, named, cov, None)
+}
+
+/// [`select`] with a time budget on the map's impact picks (decision 1667). With a budget a
+/// target is never run whole just because most of its tests were picked.
+#[allow(clippy::too_many_arguments)]
+pub fn select_budgeted(
+    pkgs: &[Pkg],
+    changed: &[String],
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    old: &dyn Fn(&str) -> Old,
+    named: &str,
+    cov: Option<&CoverageMap>,
+    budget: Option<&Budget>,
 ) -> Pick {
     let all_bins: Vec<(&Pkg, String, String)> = pkgs
         .iter()
@@ -658,8 +741,9 @@ pub fn select(
             }
             let a = acc.entry(id.clone()).or_default();
             let mut picked: BTreeSet<&str> = BTreeSet::new();
+            let mut near: BTreeSet<&str> = BTreeSet::new();
             if !keys.is_empty() {
-                picked.extend(c.tests_running(id, &keys));
+                near.extend(c.tests_running(id, &keys));
             }
             // The unit tests of a source file live in its package's own library and binaries.
             let hosts = owning.is_some()
@@ -707,7 +791,17 @@ pub fn select(
                     whole_pkgs.insert(p.name.as_str());
                 }
             }
-            a.names.extend(picked.into_iter().map(String::from));
+            if budget.is_some() {
+                for t in near {
+                    a.extras.insert(t.to_string(), 0);
+                }
+                for t in picked {
+                    a.extras.entry(t.to_string()).or_insert(1);
+                }
+            } else {
+                a.names.extend(near.into_iter().map(String::from));
+                a.names.extend(picked.into_iter().map(String::from));
+            }
         }
     }
     // What the map cannot vouch for runs along with whatever it picks in a binary: tests it
@@ -717,7 +811,7 @@ pub fn select(
         let cur = crate::covmap::Current::new(read);
         for (_, id, _) in &all_bins {
             let Some(a) = acc.get_mut(id) else { continue };
-            if a.whole || a.names.is_empty() || !c.covers(id) {
+            if a.whole || (a.names.is_empty() && a.extras.is_empty()) || !c.covers(id) {
                 continue;
             }
             let prefix = format!("{id}/");
@@ -739,8 +833,40 @@ pub fn select(
             }
         }
     }
+    // The budget: rank the map's impact picks and keep what fits.
+    let mut deferred: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(b) = budget {
+        let mut all: Vec<(String, String, u8)> = vec![];
+        for (id, a) in &acc {
+            if a.whole {
+                continue;
+            }
+            for (t, r) in &a.extras {
+                if !a.names.iter().any(|n| picks(n, t)) {
+                    all.push((id.clone(), t.clone(), *r));
+                }
+            }
+        }
+        let (run, wait) = b.split(all);
+        for (id, t) in run {
+            if let Some(a) = acc.get_mut(&id) {
+                a.names.insert(t);
+            }
+        }
+        for (id, t) in wait {
+            deferred.entry(id).or_default().push(t);
+        }
+    }
     // Into groups.
     let mut out: BTreeMap<String, Group> = BTreeMap::new();
+    for (p, id, _) in &all_bins {
+        if let Some(d) = deferred.get(id) {
+            out.entry(p.name.clone())
+                .or_default()
+                .deferred
+                .extend(d.iter().map(|t| format!("{id}/{t}")));
+        }
+    }
     for name in &whole_pkgs {
         out.entry(name.to_string()).or_default().whole = true;
         for q in pkgs
@@ -775,7 +901,7 @@ pub fn select(
             a.names.clone()
         };
         let too_long = names.iter().map(|n| n.len() + 1).sum::<usize>() > MAX_FILTER_CHARS;
-        let every_one = !all_tests.is_empty() && n_picked == all_tests.len();
+        let every_one = budget.is_none() && !all_tests.is_empty() && n_picked == all_tests.len();
         if a.whole || too_long || every_one {
             match sel.strip_prefix("--bin ") {
                 Some(b) => {
@@ -1957,6 +2083,65 @@ mod tests {
                 ("a-b/t1".to_string(), "--test t1".to_string()),
             ]
         );
+    }
+
+    fn ex(names: &[(&str, u8)]) -> Vec<(String, String, u8)> {
+        names
+            .iter()
+            .map(|(n, r)| ("p/test/it".to_string(), n.to_string(), *r))
+            .collect()
+    }
+
+    fn budget(limit_ms: u64, times: &[(&str, u64)], failed: &[&str]) -> Budget {
+        Budget {
+            limit_ms,
+            times: times.iter().map(|(n, t)| (n.to_string(), *t)).collect(),
+            failed: failed.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn names(v: &[(String, String)]) -> Vec<&str> {
+        v.iter().map(|(_, n)| n.as_str()).collect()
+    }
+
+    #[test]
+    fn budget_extras_stop_at_the_limit_cheapest_first() {
+        let b = budget(100, &[("a", 60), ("b", 30), ("c", 50)], &[]);
+        let (run, wait) = b.split(ex(&[("a", 1), ("b", 1), ("c", 1)]));
+        assert_eq!(names(&run), ["b", "c"]);
+        assert_eq!(names(&wait), ["a"]);
+    }
+
+    #[test]
+    fn budget_a_last_run_failure_jumps_the_queue() {
+        let b = budget(100, &[("far", 90), ("near", 10)], &["far"]);
+        let (run, wait) = b.split(ex(&[("near", 0), ("far", 1)]));
+        assert_eq!(names(&run), ["far", "near"]);
+        assert!(wait.is_empty());
+        let b = budget(95, &[("far", 90), ("near", 10), ("x", 1)], &["far"]);
+        let (run, wait) = b.split(ex(&[("near", 0), ("far", 1), ("x", 1)]));
+        // Extras stop at the first that does not fit (decision 1667).
+        assert_eq!(names(&run), ["far"]);
+        assert_eq!(names(&wait), ["near", "x"]);
+    }
+
+    #[test]
+    fn budget_function_level_hits_come_before_file_level() {
+        let b = budget(10, &[("fn", 10), ("file", 1)], &[]);
+        let (run, wait) = b.split(ex(&[("file", 1), ("fn", 0)]));
+        assert_eq!(names(&run), ["fn"]);
+        assert_eq!(names(&wait), ["file"]);
+    }
+
+    #[test]
+    fn budget_a_test_without_a_time_counts_as_the_median() {
+        let b = budget(25, &[("a", 10), ("b", 20), ("c", 30)], &[]);
+        assert_eq!(b.median(), 20);
+        let (run, wait) = b.split(ex(&[("new1", 1), ("new2", 1)]));
+        assert_eq!(names(&run), ["new1"]);
+        assert_eq!(names(&wait), ["new2"]);
+        let (run, _) = budget(100, &[], &[]).split(ex(&[("x", 1)]));
+        assert_eq!(names(&run), ["x"]);
     }
 
     #[test]

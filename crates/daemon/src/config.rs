@@ -1542,8 +1542,8 @@ pub struct ProjectCfg {
     pub park_context: Option<u64>,
     /// Hold urgent tasks too when the usage window will not last (`pace_urgent`) (#1526).
     pub pace_urgent: bool,
-    /// Tasks admitted and not yet landed, failed or canceled that a project may have at once
-    /// (`max_in_flight`; 0 or absent: no cap) (#1275).
+    /// Tasks admitted and not yet landed, failed or canceled, leaving out those waiting to land,
+    /// that a project may have at once (`max_in_flight`; 0 or absent: no cap) (#1275, #1715).
     pub max_in_flight: Option<u32>,
     /// Hours the oldest in-flight task of a priority may go without finishing a step while
     /// younger ones of the same priority do, before an alert (`stuck_after_h`, default 6;
@@ -1619,9 +1619,15 @@ pub struct AgentCfg {
     pub provider: Provider,
     /// `account` in the overlay: a name from providers.toml.
     pub account: Option<String>,
+    /// `accounts` in the overlay: the accounts the provider proxy may pick from; empty means
+    /// every account (task 1641). `account` pins the project to one instead.
+    pub accounts: Vec<String>,
+    /// `[min_tier]` in the overlay: step name -> the weakest tier its session may run on.
+    pub min_tier: std::collections::BTreeMap<String, String>,
     pub codex_bin: Option<PathBuf>,
     pub agy_bin: Option<PathBuf>,
     pub opencode_bin: Option<PathBuf>,
+    pub copilot_bin: Option<PathBuf>,
     /// Models weakest to strongest. A step that ends with no result, or crashes,
     /// is tried again from a fresh session on the next model up. Empty: no change.
     pub ladder: Vec<String>,
@@ -1740,6 +1746,36 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
                 .to_string(),
         ),
     };
+    let accounts: Vec<String> =
+        match doc.get("accounts") {
+            None => vec![],
+            Some(v) => {
+                v.as_array()
+                    .ok_or_else(|| format!("{id}: `accounts` must be a list of account names"))?
+                    .iter()
+                    .map(|x| {
+                        x.as_str().filter(|a| valid_id(a)).map(String::from).ok_or_else(|| {
+                    format!("{id}: `accounts` holds names of providers.toml accounts (strings)")
+                })
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+        };
+    let mut min_tier = std::collections::BTreeMap::new();
+    if let Some(item) = doc.get("min_tier") {
+        let t = item
+            .as_table_like()
+            .ok_or_else(|| format!("{id}: `[min_tier]` is a table of step = tier"))?;
+        for (step, v) in t.iter() {
+            let tier = v
+                .as_str()
+                .filter(|x| crate::providers::Tier::parse(x).is_some())
+                .ok_or_else(|| {
+                    format!("{id}: `[min_tier] {step}` is frontier, strong, basic or local")
+                })?;
+            min_tier.insert(step.to_string(), tier.to_string());
+        }
+    }
     let ladder: Vec<String> = match doc.get("ladder") {
         None => vec![],
         Some(v) => v
@@ -1783,9 +1819,12 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         provider,
         escalate_model,
         account,
+        accounts,
+        min_tier,
         codex_bin: s("codex_bin").map(PathBuf::from),
         agy_bin: s("agy_bin").map(PathBuf::from),
         opencode_bin: s("opencode_bin").map(PathBuf::from),
+        copilot_bin: s("copilot_bin").map(PathBuf::from),
         ladder,
         max_retries: doc
             .get("max_retries")
@@ -1823,7 +1862,9 @@ pub enum Holds {
     /// (test and review), not by a person at the end.
     #[default]
     Review,
-    /// The task waits for the owner's approval of the diff (the Stage 17 behavior).
+    /// The task waits for the owner's approval of the diff (the Stage 17 behavior), unless the
+    /// owner approved its protected file changes in advance (`mason task approve-protected`).
+    /// The advance approval never covers a weakening finding or an unreadable change.
     Owner,
 }
 
@@ -2807,7 +2848,7 @@ pub fn load_project(config_dir: &Path, id: &str) -> Result<ProjectCfg, String> {
     c.config_dir = config_dir.to_path_buf();
     let accounts = crate::providers::load(config_dir)?;
     let a = c.agent();
-    c.account = crate::providers::resolve_account(&accounts, a.provider, a.account.as_deref())
+    c.account = crate::providers::resolve_project_account(&accounts, &a)
         .map_err(|e| format!("{}: {e}", c.id))?;
     Ok(c)
 }
@@ -2840,11 +2881,7 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
                 Ok(mut c) => {
                     c.config_dir = config_dir.to_path_buf();
                     let a = c.agent();
-                    match crate::providers::resolve_account(
-                        &accounts,
-                        a.provider,
-                        a.account.as_deref(),
-                    ) {
+                    match crate::providers::resolve_project_account(&accounts, &a) {
                         Ok(n) => {
                             c.account = n;
                             out.push(c);

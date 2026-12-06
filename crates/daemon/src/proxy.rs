@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The provider proxy's choice (task 1641, decision 1625): which account a step that needs an
+//! LLM session uses. Pure: the caller gathers each account's state and passes it in, so the
+//! rules are tested without a daemon.
+//!
+//! Accounts are walked by `priority` (lower first, accounts without one last, ties in file
+//! order). An account is skipped, with a reason, when it is not in the project's allow list,
+//! has a different adapter than the project's agent, is below the step's tier floor, lacks a
+//! capability the request needs, holds the session of a resumed step elsewhere, is held, is
+//! paused, or has no free session. The first account left is the answer; if none is, the
+//! answer is to wait, with every reason.
+
+use crate::config::Provider;
+use crate::providers::{Account, Tier};
+use std::collections::BTreeMap;
+
+/// What the daemon knows of one account right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountState {
+    /// Why the account is held (any hold kind), if it is.
+    pub held: Option<String>,
+    /// Why the account is paused, if it is.
+    pub paused: Option<String>,
+    /// Sessions free to promise.
+    pub free: u32,
+}
+
+/// What a step asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// The step's name, for the tier floor.
+    pub step: String,
+    pub read_only: bool,
+    /// The weakest tier the step may run on; `None`: any.
+    pub min_tier: Option<Tier>,
+    /// The step resumes a session that lives on this account.
+    pub resume_on: Option<String>,
+    /// The project's agent adapter: sessions are built for it.
+    pub adapter: Provider,
+    /// The project's `account`: the only one to use.
+    pub pin: Option<String>,
+    /// The project's `accounts`; empty means every account.
+    pub allowed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// Use this account; the others before it were skipped for the reasons.
+    Use {
+        account: String,
+        skipped: Vec<(String, String)>,
+    },
+    /// No account will do now.
+    Wait { skipped: Vec<(String, String)> },
+}
+
+impl Choice {
+    pub fn account(&self) -> Option<&str> {
+        match self {
+            Choice::Use { account, .. } => Some(account),
+            Choice::Wait { .. } => None,
+        }
+    }
+
+    pub fn skipped(&self) -> &[(String, String)] {
+        match self {
+            Choice::Use { skipped, .. } | Choice::Wait { skipped } => skipped,
+        }
+    }
+}
+
+/// How strong a tier is, 0 the strongest.
+fn rank(t: Tier) -> u8 {
+    match t {
+        Tier::Frontier => 0,
+        Tier::Strong => 1,
+        Tier::Basic => 2,
+        Tier::Local => 3,
+    }
+}
+
+/// The accounts in the owner's order.
+pub fn by_priority(accounts: &[Account]) -> Vec<&Account> {
+    let mut v: Vec<&Account> = accounts.iter().collect();
+    // A stable sort keeps file order among equals.
+    v.sort_by_key(|a| a.priority.unwrap_or(i64::MAX));
+    v
+}
+
+/// The text of a list of skips: `a: held until 14:00; b: no free session`.
+pub fn skipped_text(skipped: &[(String, String)]) -> String {
+    skipped
+        .iter()
+        .map(|(a, why)| format!("{a}: {why}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// What a task that found no account says it waits for. One account that is only paced (a usage
+/// window or parked context) reads as that account's own sentence, as before the proxy; else
+/// every account is named with its reason.
+pub fn wait_sentence(skipped: &[(String, String)]) -> String {
+    let relevant: Vec<&(String, String)> = skipped
+        .iter()
+        .filter(|(_, w)| {
+            !w.starts_with("the project is pinned") && !w.starts_with("not in the project")
+        })
+        .collect();
+    if let [(_, why)] = relevant.as_slice() {
+        if let Some(p) = why.strip_prefix("paused: ") {
+            return p.to_string();
+        }
+    }
+    format!(
+        "Waiting for an LLM session; no account will do now ({})",
+        skipped_text(&relevant.into_iter().cloned().collect::<Vec<_>>())
+    )
+}
+
+/// Why an account cannot serve the request whatever its state: the project's choice of
+/// accounts, the adapter, the resumed session, a capability, the tier floor.
+fn structural_skip(a: &Account, req: &Request) -> Option<String> {
+    if let Some(p) = &req.pin {
+        if &a.name != p {
+            return Some(format!("the project is pinned to {p}"));
+        }
+    } else if !req.allowed.is_empty() && !req.allowed.contains(&a.name) {
+        return Some("not in the project's accounts".into());
+    }
+    if a.adapter != req.adapter {
+        return Some(format!(
+            "its adapter is {}, the project's agent is {}",
+            a.adapter.name(),
+            req.adapter.name()
+        ));
+    }
+    if let Some(on) = &req.resume_on {
+        if &a.name != on {
+            return Some(format!("the session being resumed lives on {on}"));
+        }
+    }
+    if req.resume_on.is_some() && !crate::adapter_registry::can_resume(a.adapter) {
+        return Some("its adapter cannot resume a session".into());
+    }
+    if req.read_only && !crate::adapter_registry::can_read_only(a.adapter) {
+        return Some("its adapter cannot run read-only".into());
+    }
+    if let Some(floor) = req.min_tier {
+        if rank(a.tier) > rank(floor) {
+            return Some(format!(
+                "tier {} is below the {} floor of {}",
+                a.tier.name(),
+                floor.name(),
+                req.step
+            ));
+        }
+    }
+    None
+}
+
+/// The account to queue on when every account the request may use is held and one of them has a
+/// free session: the task is admitted and waits at the hold's gate with its text, as it did
+/// before the proxy. `None` when any usable account is not held (the proxy waits for that one
+/// or sends the task elsewhere instead).
+pub fn held_fallback(
+    accounts: &[Account],
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+) -> Option<String> {
+    let usable: Vec<&Account> = by_priority(accounts)
+        .into_iter()
+        .filter(|a| structural_skip(a, req).is_none())
+        .collect();
+    let st = |a: &Account| states.get(&a.name).cloned().unwrap_or_default();
+    if usable.is_empty() || usable.iter().any(|a| st(a).held.is_none()) {
+        return None;
+    }
+    usable
+        .into_iter()
+        .find(|a| st(a).paused.is_none() && st(a).free > 0)
+        .map(|a| a.name.clone())
+}
+
+pub fn select(
+    accounts: &[Account],
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+) -> Choice {
+    let mut skipped: Vec<(String, String)> = vec![];
+    for a in by_priority(accounts) {
+        let mut skip = |why: String| skipped.push((a.name.clone(), why));
+        if let Some(why) = structural_skip(a, req) {
+            skip(why);
+            continue;
+        }
+        let st = states.get(&a.name).cloned().unwrap_or_default();
+        if let Some(h) = st.held {
+            skip(format!("held: {h}"));
+            continue;
+        }
+        if let Some(p) = st.paused {
+            skip(format!("paused: {p}"));
+            continue;
+        }
+        if st.free == 0 {
+            skip("full: no free session".into());
+            continue;
+        }
+        return Choice::Use {
+            account: a.name.clone(),
+            skipped,
+        };
+    }
+    Choice::Wait { skipped }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::Billing;
+
+    fn acct(name: &str, prio: Option<i64>, tier: Tier) -> Account {
+        let mut a = Account::plain(name, Provider::Claude, Billing::Subscription);
+        a.priority = prio;
+        a.tier = tier;
+        a
+    }
+
+    fn free(names: &[&str]) -> BTreeMap<String, AccountState> {
+        names
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    AccountState {
+                        free: 1,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn req() -> Request {
+        Request {
+            step: "develop".into(),
+            read_only: false,
+            min_tier: None,
+            resume_on: None,
+            adapter: Provider::Claude,
+            pin: None,
+            allowed: vec![],
+        }
+    }
+
+    fn three() -> Vec<Account> {
+        vec![
+            acct("late", None, Tier::Frontier),
+            acct("second", Some(2), Tier::Frontier),
+            acct("first", Some(1), Tier::Frontier),
+        ]
+    }
+
+    #[test]
+    fn the_lowest_priority_number_goes_first_and_no_priority_last() {
+        let c = select(&three(), &free(&["late", "second", "first"]), &req());
+        assert_eq!(c.account(), Some("first"));
+        let c = select(&three(), &free(&["late", "second"]), &req());
+        assert_eq!(c.account(), Some("second"));
+        let c = select(&three(), &free(&["late"]), &req());
+        assert_eq!(c.account(), Some("late"));
+    }
+
+    #[test]
+    fn equal_priorities_keep_file_order() {
+        let v = vec![
+            acct("b", Some(1), Tier::Strong),
+            acct("a", Some(1), Tier::Strong),
+        ];
+        assert_eq!(select(&v, &free(&["a", "b"]), &req()).account(), Some("b"));
+    }
+
+    #[test]
+    fn a_full_account_is_skipped_with_its_reason() {
+        let c = select(&three(), &free(&["second"]), &req());
+        assert_eq!(c.account(), Some("second"));
+        assert_eq!(c.skipped().len(), 1);
+        assert_eq!(c.skipped()[0].0, "first");
+        assert!(c.skipped()[0].1.contains("full"), "{:?}", c.skipped());
+    }
+
+    #[test]
+    fn a_held_or_paused_account_is_skipped_whatever_the_hold_kind() {
+        let mut s = free(&["late", "second", "first"]);
+        s.get_mut("first").unwrap().held = Some("limit until 14:00".into());
+        s.get_mut("second").unwrap().paused = Some("owner pause".into());
+        let c = select(&three(), &s, &req());
+        assert_eq!(c.account(), Some("late"));
+        let text = skipped_text(c.skipped());
+        assert!(text.contains("first: held: limit until 14:00"), "{text}");
+        assert!(text.contains("second: paused: owner pause"), "{text}");
+    }
+
+    #[test]
+    fn the_allow_list_and_the_pin_limit_the_accounts() {
+        let all = free(&["late", "second", "first"]);
+        let mut r = req();
+        r.allowed = vec!["second".into(), "late".into()];
+        let c = select(&three(), &all, &r);
+        assert_eq!(c.account(), Some("second"));
+        assert!(c.skipped()[0].1.contains("not in the project's accounts"));
+        r.pin = Some("late".into());
+        assert_eq!(select(&three(), &all, &r).account(), Some("late"));
+        // A pinned project waits for its account while another is free.
+        let c = select(&three(), &free(&["first", "second"]), &r);
+        assert_eq!(c.account(), None);
+        assert_eq!(c.skipped().len(), 3);
+    }
+
+    #[test]
+    fn a_tier_floor_skips_weaker_accounts() {
+        let v = vec![
+            acct("cheap", Some(1), Tier::Basic),
+            acct("mid", Some(2), Tier::Strong),
+            acct("top", Some(3), Tier::Frontier),
+        ];
+        let all = free(&["cheap", "mid", "top"]);
+        let mut r = req();
+        assert_eq!(select(&v, &all, &r).account(), Some("cheap"));
+        r.min_tier = Some(Tier::Strong);
+        let c = select(&v, &all, &r);
+        assert_eq!(c.account(), Some("mid"));
+        assert!(c.skipped()[0]
+            .1
+            .contains("below the strong floor of develop"));
+        r.min_tier = Some(Tier::Frontier);
+        assert_eq!(select(&v, &all, &r).account(), Some("top"));
+    }
+
+    #[test]
+    fn a_resumed_session_stays_on_its_account_even_when_it_is_full() {
+        let mut r = req();
+        r.resume_on = Some("late".into());
+        let c = select(&three(), &free(&["first", "second"]), &r);
+        assert_eq!(c.account(), None, "{c:?}");
+        assert!(c
+            .skipped()
+            .iter()
+            .any(|(a, w)| a == "first" && w.contains("lives on late")));
+        assert_eq!(
+            select(&three(), &free(&["first", "late"]), &r).account(),
+            Some("late")
+        );
+    }
+
+    #[test]
+    fn another_adapter_is_skipped() {
+        let mut x = Account::plain("x", Provider::Codex, Billing::Subscription);
+        x.priority = Some(0);
+        let v = vec![x, acct("c", Some(5), Tier::Frontier)];
+        let c = select(&v, &free(&["x", "c"]), &req());
+        assert_eq!(c.account(), Some("c"));
+        assert!(c.skipped()[0].1.contains("adapter is codex"));
+    }
+
+    #[test]
+    fn the_wait_sentence_names_every_relevant_account() {
+        let sk = |a: &str, w: &str| (a.to_string(), w.to_string());
+        assert_eq!(
+            wait_sentence(&[sk("a", "paused: Held: window out")]),
+            "Held: window out"
+        );
+        let t = wait_sentence(&[
+            sk("a", "held: limit"),
+            sk("b", "full: no free session"),
+            sk("c", "not in the project's accounts"),
+        ]);
+        assert!(t.contains("a: held: limit") && t.contains("b: full"), "{t}");
+        assert!(!t.contains("c:"), "{t}");
+    }
+
+    #[test]
+    fn when_every_usable_account_is_held_the_task_queues_on_the_first_with_a_session() {
+        let mut s = free(&["late", "second", "first"]);
+        let held = |s: &mut BTreeMap<String, AccountState>, n: &str| {
+            s.get_mut(n).unwrap().held = Some("limit".into())
+        };
+        for n in ["first", "second", "late"] {
+            held(&mut s, n);
+        }
+        assert_eq!(
+            held_fallback(&three(), &s, &req()).as_deref(),
+            Some("first")
+        );
+        // One usable account that is not held: no fallback, the proxy picks it.
+        s.get_mut("late").unwrap().held = None;
+        assert_eq!(held_fallback(&three(), &s, &req()), None);
+        // A pinned project's only usable account is held: it queues there.
+        let mut r = req();
+        r.pin = Some("second".into());
+        held(&mut s, "late");
+        assert_eq!(held_fallback(&three(), &s, &r).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn nothing_free_waits_with_a_reason_for_every_account() {
+        let c = select(&three(), &BTreeMap::new(), &req());
+        assert_eq!(c.account(), None);
+        assert_eq!(c.skipped().len(), 3);
+    }
+}

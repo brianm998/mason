@@ -4217,7 +4217,7 @@ fn narrow_step(
     if suite.narrow_packages {
         let red_since = since.and(reds);
         return package_step(red_since, fail_first, || {
-            narrow_packages_for_step(c, suite, since)
+            narrow_packages_for_step(c, suite, since, reds)
         });
     }
     let later = whole_later_holds(c, suite);
@@ -4642,6 +4642,7 @@ fn narrow_packages_for_step(
     c: &Ctx,
     suite: &Suite,
     since: Option<&Since>,
+    reds: Option<&Vec<String>>,
 ) -> Option<(Suite, String, Option<Vec<String>>)> {
     let dc = suite.dev_command.as_ref()?;
     let all = match since {
@@ -4661,9 +4662,27 @@ fn narrow_packages_for_step(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n");
-    let n = crate::scope::narrow_for(&c.wt, &paths, crate::scope::wants_tests(dc), true, &named);
-    let n = match n {
-        Ok(n) => n,
+    // `impact_budget`: the map's extra picks run in rank order up to the budget; the rest wait
+    // for the landing batch (decision 1667).
+    let budget = suite.impact_budget.map(|d| crate::affected::Budget {
+        limit_ms: d.as_millis() as u64,
+        times: c
+            .d
+            .store
+            .test_medians(&c.project.id, &suite.name)
+            .unwrap_or_default(),
+        failed: reds.into_iter().flatten().cloned().collect(),
+    });
+    let n = crate::scope::narrow_budgeted(
+        &c.wt,
+        &paths,
+        crate::scope::wants_tests(dc),
+        true,
+        &named,
+        budget.as_ref(),
+    );
+    let (n, deferred) = match n {
+        Ok((n, _, deferred)) => (n, deferred),
         Err(why) => {
             // A path that reaches every target (a root file) or no cargo: the suite runs whole.
             eprintln!(
@@ -4695,15 +4714,30 @@ fn narrow_packages_for_step(
             format!(" ({left})")
         }
     );
-    let note = match split_note {
+    let mut note = match split_note {
         Some(x) => format!("{note}; {x}"),
         None => note,
     };
+    if let Some(b) = suite.impact_budget.filter(|_| !deferred.is_empty()) {
+        let line = deferred_line(deferred.len(), b);
+        eprintln!("suite {}: {line}", suite.name);
+        note = format!("{note}; {line}");
+        let file = c.task_dir().join("deferred-tests.txt");
+        let _ = std::fs::write(file, deferred.join("\n") + "\n");
+    }
     let groups = match &n {
         crate::scope::Narrow::Targets(t) => Some(t.clone()),
         crate::scope::Narrow::Packages(_) => None,
     };
     Some((s, note, groups))
+}
+
+/// The log line for impact picks the budget deferred to landing.
+fn deferred_line(n: usize, budget: Duration) -> String {
+    format!(
+        "{n} impact-selected tests deferred to landing: over the {} min budget",
+        budget.as_secs() / 60
+    )
 }
 
 /// A batch suite narrowed to the union diff `base..HEAD` in `wt` (s804): its `dev_command` (and

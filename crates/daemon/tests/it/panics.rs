@@ -11,6 +11,13 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use support::*;
 
+/// The admit test's whole budget. A guard, not a pass condition: it sits under the 60-minute
+/// batch kill so a hang fails visibly.
+const TEST_DEADLINE: Duration = Duration::from_secs(1200);
+
+/// The longest any one CLI call in the admit test may take. A guard, not a pass condition.
+const CALL_LIMIT: Duration = Duration::from_secs(120);
+
 const CHECKS: &str = "#!/bin/sh\necho \"1..1\"\necho \"ok 1 - integration\"\n";
 
 const DEF: &str = r#"schema = 1
@@ -57,8 +64,49 @@ fn daemon(point: &str) -> (Scratch, Masond) {
     );
     sh(&s.repo, &["fetch", "-q", "origin"]);
     let mut m = s.masond(&[], &[("MASON_PANIC_AT", point)]);
-    s.wait_daemon(&mut m);
+    let start = Instant::now();
+    loop {
+        if let Ok(Some(st)) = m.child.try_wait() {
+            panic!("masond exited early: {st}");
+        }
+        if let Ok(o) = s.mason_within(&["status", "--json"], CALL_LIMIT) {
+            if o.status.success() {
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "masond did not answer within 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
     (s, m)
+}
+
+/// Poll `task show` until the task has landed or `end` passes; every call is bounded.
+fn wait_landed(s: &Scratch, id: u64, end: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= end {
+            let snap = s
+                .mason_within(&["status"], CALL_LIMIT)
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_else(|e| e);
+            panic!("task {id} never landed before the deadline; status:\n{snap}");
+        }
+        let limit = CALL_LIMIT.min(end - now);
+        let o = s
+            .mason_within(&["task", "show", &id.to_string(), "--json"], limit)
+            .unwrap_or_else(|e| panic!("task {id}: {e}"));
+        if let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) {
+            match v["state"].as_str() {
+                Some("landed") => return,
+                Some(st @ ("failed" | "canceled")) => panic!("task {id} {st}: {v:#}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn add(s: &Scratch, title: &str) {
@@ -121,11 +169,23 @@ fn a_panic_inside_admit_does_not_stop_admission() {
     // Which caller of `admit` gets the panic (the HTTP handler of the first `task add` or
     // the watcher) is a race, so a 500 from the add is allowed; the task is filed before
     // `admit` runs. Either way the flag must be clear again and the task admitted.
+    // Every call is bounded (task 1724): a hung CLI call fails the test instead of a batch kill.
     let (s, _m) = daemon("admit@2");
-    let _ = s.mason(&["task", "add", "first", "--body", "Do it.", "--explored"]);
-    s.wait_task(0, "landed", 240);
-    add(&s, "second");
-    s.wait_task(1, "landed", 240);
+    let end = Instant::now() + TEST_DEADLINE;
+    s.mason_within(
+        &["task", "add", "first", "--body", "Do it.", "--explored"],
+        CALL_LIMIT,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    wait_landed(&s, 0, end);
+    let o = s
+        .mason_within(
+            &["task", "add", "second", "--body", "Do it.", "--explored"],
+            CALL_LIMIT,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(o.status.success(), "second add failed");
+    wait_landed(&s, 1, end);
 }
 
 #[test]

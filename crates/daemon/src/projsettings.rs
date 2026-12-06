@@ -143,10 +143,13 @@ pub static KEYS: &[K] = &[
     // -- Models and agents
     k("provider", "models", Ty::Adapter, "\"claude\"", Plain, Step),
     k("account", "models", Str, "null", Plain, Step),
+    k("accounts", "models", List, "[]", Plain, Step),
+    k("min_tier.*", "models", Str, "null", Plain, Step),
     k("claude_bin", "models", Str, "null", Program, Step),
     k("codex_bin", "models", Str, "null", Program, Step),
     k("agy_bin", "models", Str, "null", Program, Step),
     k("opencode_bin", "models", Str, "null", Program, Step),
+    k("copilot_bin", "models", Str, "null", Program, Step),
     k("model", "models", Str, "null", Plain, Step),
     k("ladder", "models", List, "[]", Plain, Step),
     k("max_retries", "models", Int(0, 5), "1", Plain, Step),
@@ -908,6 +911,7 @@ fn effective_special(cfg: &crate::config::ProjectCfg, path: &str, legacy: &Value
     Some(match path {
         "provider" => json!(crate::tiermap::name(agent.provider)),
         "account" => json!(cfg.account),
+        "accounts" => json!(agent.accounts),
         "escalate_model" => json!(agent.escalate_model),
         "develop_attempts" => json!(agent.develop_attempts),
         "max_retries" => json!(agent.max_retries),
