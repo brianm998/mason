@@ -2119,8 +2119,10 @@ mod tests {
         assert_eq!(names(&run), ["far", "near"]);
         assert!(wait.is_empty());
         let b = budget(95, &[("far", 90), ("near", 10), ("x", 1)], &["far"]);
-        let (run, _) = b.split(ex(&[("near", 0), ("far", 1), ("x", 1)]));
-        assert_eq!(names(&run), ["far", "x"]);
+        let (run, wait) = b.split(ex(&[("near", 0), ("far", 1), ("x", 1)]));
+        // The budget stops at the first misfit: near would pass the limit, so x waits too.
+        assert_eq!(names(&run), ["far"]);
+        assert_eq!(names(&wait), ["near", "x"]);
     }
 
     #[test]
