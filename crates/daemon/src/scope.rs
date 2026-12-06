@@ -316,6 +316,38 @@ pub fn narrow_budgeted(
     Ok((Narrow::Targets(runs), notes, deferred))
 }
 
+/// What `run_check unit` runs (a suite whose `check` is `unit`): the library unit tests of the
+/// changed crates and their dependents, and the integration-test targets the change itself edits
+/// ([`crate::affected::own_unit_groups`]). `Err` says why nothing narrower than the suite's own
+/// command can be given.
+pub fn unit_narrow(wt: &Path, paths: &[String]) -> Result<Narrow, String> {
+    let libs = changed_packages(wt, paths)
+        .ok_or_else(|| "no packages found for your changes".to_string())?;
+    let out = std::process::Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
+        .current_dir(wt)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .ok_or_else(|| "cargo metadata gave no package list".to_string())?;
+    let meta: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| "cargo metadata gave no package list".to_string())?;
+    let root = std::fs::canonicalize(wt).map_err(|e| e.to_string())?;
+    let pkgs = crate::affected::packages(&meta, &root)
+        .ok_or_else(|| "cargo metadata gave no package list".to_string())?;
+    let groups = crate::affected::own_unit_groups(&pkgs, &libs, paths);
+    if groups.is_empty() {
+        return Err("no unit tests read what changed".to_string());
+    }
+    Ok(Narrow::Targets(groups))
+}
+
 /// What `path` held at `base`, the merge base with `origin/develop`: what the selection compares
 /// the worktree's text with to see which functions the change touches (decision 1656). A base or
 /// a path git cannot answer for is `Unknown`, which runs the path's package whole.

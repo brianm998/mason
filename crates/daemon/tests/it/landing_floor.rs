@@ -299,9 +299,21 @@ fn a_floor_set_to_github_goes_there() {
 
 #[test]
 fn a_floor_red_built_here_parks_the_task() {
-    let (w, github, _reqs) = floor_github_world("window = \"1s\"\n", &[]);
+    let (w, github, reqs) = floor_github_world("window = \"1s\"\n", &[]);
     let t = w.task("alpha does not build", &[("a/red.build.alpha", "x")]);
     wait_for("the task to be sent back", 90, || w.sent_back(t).is_some());
     assert!(!w.on_main("a/red.build.alpha"));
-    assert_eq!(github.load(Ordering::SeqCst), 0);
+    // The global switch is GitHub, so the task's own test run may reach the stub; only the
+    // floor's `-floor-` build must stay on this Mac.
+    wait_for("every request to be recorded", 30, || {
+        reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
+    });
+    let floor: Vec<String> = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains("-floor-"))
+        .cloned()
+        .collect();
+    assert!(floor.is_empty(), "the floor reached GitHub: {floor:?}");
 }

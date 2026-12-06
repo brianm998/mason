@@ -5816,7 +5816,9 @@ impl Runner {
         at: (&str, &str, &str),
         detail: &[CiRunJobs],
     ) -> bool {
-        use mason_core::ci_stuck::{never_started, no_runner, span, stuck_for, Look};
+        use mason_core::ci_stuck::{
+            never_started, no_runner, span, stuck_for, waiting_for_runner, Look,
+        };
         let mut sum = CiJobCounts::default();
         for w in detail {
             sum.merge(&w.jobs);
@@ -5857,7 +5859,29 @@ impl Runner {
             .map(|w| (w.jobs.total, w.jobs.queued))
             .collect();
         let empty = never_started(&workflows);
-        let starved = no_runner(&workflows) || empty;
+        let waiting = waiting_for_runner(&workflows, sum.running);
+        // A runner pool at its ceiling is a wait, not a fault (#1656): the alert names the pool,
+        // no diagnosis reads its key, and nothing is dispatched again.
+        if waiting {
+            if let Some(pool) = self.d.broker.runner_pool_full() {
+                let (branch, run, url) = at;
+                let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                let page = if url.is_empty() { run } else { url };
+                let text = format!(
+                    "{}: batch {batch}: CI on {branch} ({page}) has not changed for {}: {} queued, no runner yet; {pool}; MASON keeps waiting: the cause is outside the code",
+                    self.project().id,
+                    span(quiet - quiet % after_s),
+                    sum.queued
+                );
+                self.d.landing.clear(self.pid, key);
+                self.d
+                    .landing
+                    .raise(self.pid, &outside_key, "landing", &text);
+                self.d.poke();
+                return false;
+            }
+        }
+        let starved = no_runner(&workflows) || empty || waiting;
         let again = self
             .redispatched
             .lock()

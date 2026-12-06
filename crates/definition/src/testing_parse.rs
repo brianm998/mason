@@ -54,6 +54,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "dev_shard_command",
     "ci_jobs",
     "needs",
+    "check",
 ];
 const ENV_KEYS: &[&str] = &[
     "type",
@@ -265,6 +266,13 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                 "min_tests" => match v.as_integer() {
                     Some(n) if (0..=i64::from(u32::MAX)).contains(&n) => s.min_tests = n as u32,
                     _ => out.push(Problem::new(&path, "must be a whole number")),
+                },
+                "check" => match string(v, &path, out) {
+                    Some(k) if mason_testing::CHECK_KINDS.contains(&k.as_str()) => {
+                        s.check = Some(k)
+                    }
+                    Some(_) => out.push(Problem::new(&path, "must be \"build\" or \"unit\"")),
+                    None => {}
                 },
                 "build" => s.build = string(v, &path, out),
                 "level" => s.level = string(v, &path, out).unwrap_or_default(),

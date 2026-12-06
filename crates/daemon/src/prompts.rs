@@ -197,10 +197,15 @@ pub fn develop_prompt(
         "You are developing task #{task} in project {proj}. You are in your own git worktree on its own \
          branch; commit your work there (git add, git commit). Do not switch branches.\n\n{task_text}\n\n\
          The plan from exploration:\n{plan_text}\n{feedback_text}{tried_text}\n\
-         Make the change and run the project's tests with the run_check tool (name: \"tests\"). When \
-         the tests pass and everything is committed, call submit_change with the commit hash from \
-         `git rev-parse HEAD`. The tree must be clean and the branch must have at least one commit \
-         beyond the base. {progress}\n\n\
+         Make the change. While you iterate, use the light checks of the run_check tool: name \
+         \"build\" compiles the tests of the packages you touched and runs clippy over them, and \
+         name \"unit\" runs those crates' unit tests and the integration tests you edited, with no \
+         exit script and no daemon `it` binary unless you edited one of its modules. Iterate with \
+         those two. Before you submit, make one full check with the name \"tests\" (a project that \
+         names no `build` or `unit` check answers that those names are unknown: use \"tests\"). \
+         When the tests pass and everything is committed, call submit_change with the commit hash \
+         from `git rev-parse HEAD`. The tree must be clean and the branch must have at least one \
+         commit beyond the base. {progress}\n\n\
          run_check queues for the machine, so it can take a long time to answer; that is normal. Wait \
          for its answer. Do not run the whole workspace's tests yourself, in the background or \
          again while one is going, and do not sleep or poll for it: it takes a slot other tasks \
@@ -208,7 +213,8 @@ pub fn develop_prompt(
          further with `tests` (name filters) or `packages`. A green here is only for you; the test \
          step also runs what your change affects and the landing batch runs the whole workspace, \
          so `full: true` (everything, with a `why`) is rarely worth its wait. While you iterate, \
-         scope each check (`changed`, `tests`); make one unscoped check before you submit. A new \
+         use `build` and `unit`, or scope a `tests` check (`changed`, `tests`); make one unscoped \
+         `tests` check before you submit. A new \
          check cancels your earlier one of the same suite, and each reply says how many runner \
          minutes this round's checks used. If a suite fails only on a node because a tool or SDK \
          is missing there (exit 127, \"not found\", \"SDK location not found\", a `*-MISSING` \

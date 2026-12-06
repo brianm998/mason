@@ -944,6 +944,101 @@ pub fn select_budgeted(
     Pick::Some(out)
 }
 
+/// What `run_check unit` runs for a change: the library unit tests of the `lib_pkgs` (the changed
+/// crates and their dependents, named by the caller), and the integration-test targets the change
+/// itself edits. A file under a directory target (`tests/it/foo.rs`) runs that target's module
+/// (`-- foo::`), not the whole binary, so the daemon's `it` binary runs only for a change under
+/// `crates/daemon/tests/it/`, and then only the edited modules. Nothing here runs a target the
+/// change did not edit: the dependents' integration tests belong to the `tests` check.
+pub fn own_unit_groups(pkgs: &[Pkg], lib_pkgs: &[String], paths: &[String]) -> Vec<String> {
+    let mut libs: BTreeSet<&str> = lib_pkgs
+        .iter()
+        .filter(|n| pkgs.iter().any(|p| &p.name == *n && p.lib.is_some()))
+        .map(String::as_str)
+        .collect();
+    // Packages with no library target but a binary run their unit tests as `--bins`.
+    let bins: BTreeSet<&str> = lib_pkgs
+        .iter()
+        .filter(|n| {
+            pkgs.iter()
+                .any(|p| &p.name == *n && p.lib.is_none() && !p.bins.is_empty())
+        })
+        .map(String::as_str)
+        .collect();
+    let mut whole: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut modules: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
+    for path in paths {
+        let Some(p) = owner(pkgs, path) else { continue };
+        let Some(t) = p.tests.iter().find(|t| target_owns(t, path)) else {
+            continue;
+        };
+        match t.src.strip_suffix("/main.rs") {
+            Some(dir) if t.src != *path => {
+                let rel = path
+                    .strip_prefix(dir)
+                    .unwrap_or_default()
+                    .trim_start_matches('/');
+                let module = modules_of(rel);
+                match module {
+                    Some(m) => {
+                        modules
+                            .entry((p.name.as_str(), t.name.as_str()))
+                            .or_default()
+                            .insert(m);
+                    }
+                    None => {
+                        whole.entry(p.name.as_str()).or_default().insert(&t.name);
+                    }
+                }
+            }
+            _ => {
+                whole.entry(p.name.as_str()).or_default().insert(&t.name);
+            }
+        }
+    }
+    let mut out = vec![];
+    for name in pkgs.iter().map(|p| p.name.as_str()) {
+        let mut s = format!("-p {name}");
+        let mut any = false;
+        if libs.remove(name) {
+            s.push_str(" --lib");
+            any = true;
+        }
+        if bins.contains(name) {
+            s.push_str(" --bins");
+            any = true;
+        }
+        if let Some(ts) = whole.get(name) {
+            for t in ts {
+                s.push_str(&format!(" --test {t}"));
+            }
+            any = true;
+        }
+        if any {
+            out.push(s);
+        }
+    }
+    for ((name, target), mods) in &modules {
+        if whole.get(name).is_some_and(|w| w.contains(target)) {
+            continue;
+        }
+        let f: Vec<&str> = mods.iter().map(String::as_str).collect();
+        out.push(format!("-p {name} --test {target} -- {}", f.join(" ")));
+    }
+    out
+}
+
+/// The libtest filter of a file in a directory target (`foo.rs` is `foo::`, `a/mod.rs` and
+/// `a/b.rs` are `a::` and `a::b::`); `None` for `main.rs` and `support`-style shared files.
+fn modules_of(rel: &str) -> Option<String> {
+    let stem = rel.strip_suffix(".rs")?;
+    let stem = stem.strip_suffix("/mod").unwrap_or(stem);
+    if stem == "main" || stem.is_empty() {
+        return None;
+    }
+    Some(format!("{}::", stem.replace('/', "::")))
+}
+
 /// Modules of a version 1 map's `it` target whose text is not what the map hashed, or that it
 /// does not list: a `module::` filter for each (rule 1: a new or changed module runs).
 fn legacy_stale(
@@ -1990,6 +2085,7 @@ mod tests {
         );
     }
 
+<<<<<<< HEAD
     fn ex(names: &[(&str, u8)]) -> Vec<(String, String, u8)> {
         names
             .iter()
@@ -2045,5 +2141,42 @@ mod tests {
         assert_eq!(names(&wait), ["new2"]);
         let (run, _) = budget(100, &[], &[]).split(ex(&[("x", 1)]));
         assert_eq!(names(&run), ["x"]);
+=======
+    #[test]
+    fn unit_picks_libs_and_only_the_targets_the_change_edits() {
+        let mut daemon = pkg("daemon", "crates/daemon", &["core"], &[]);
+        daemon.tests = vec![
+            TestTarget {
+                name: "it".into(),
+                src: "crates/daemon/tests/it/main.rs".into(),
+            },
+            TestTarget {
+                name: "nodes".into(),
+                src: "crates/daemon/tests/nodes.rs".into(),
+            },
+        ];
+        let pkgs = vec![pkg("core", "crates/core", &[], &["own"]), daemon];
+        let libs: Vec<String> = vec!["core".into(), "daemon".into()];
+        let paths = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // A source change: libs only, no integration target of any crate.
+        assert_eq!(
+            own_unit_groups(&pkgs, &libs, &paths(&["crates/core/src/a.rs"])),
+            vec!["-p core --lib", "-p daemon --lib"]
+        );
+        // An edited `it` module runs that module, not the binary whole.
+        let out = own_unit_groups(
+            &pkgs,
+            &["daemon".into()],
+            &paths(&["crates/daemon/tests/it/foo.rs"]),
+        );
+        assert_eq!(out, vec!["-p daemon --lib", "-p daemon --test it -- foo::"]);
+        // An edited flat target runs itself.
+        let out = own_unit_groups(
+            &pkgs,
+            &["daemon".into()],
+            &paths(&["crates/daemon/tests/nodes.rs"]),
+        );
+        assert_eq!(out, vec!["-p daemon --lib --test nodes"]);
+>>>>>>> origin/develop
     }
 }
