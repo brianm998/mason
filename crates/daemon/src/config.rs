@@ -1239,6 +1239,7 @@ pub fn parse_health(text: &str) -> Result<Option<HealthCfg>, String> {
             "aged_wait_h" => l.aged_wait_ms = n * H,
             "queue_idle_m" => l.queue_idle_ms = n * M,
             "host_silent_m" => l.host_silent_ms = n * M,
+            "suites_silent_m" => l.suites_silent_ms = n * M,
             "slot_wait_m" => l.slot_wait_ms = n * M,
             "load_pct" => l.load_pct = n as u32,
             "stall_ms" => l.stall_ms = n,
@@ -1618,6 +1619,11 @@ pub struct AgentCfg {
     pub provider: Provider,
     /// `account` in the overlay: a name from providers.toml.
     pub account: Option<String>,
+    /// `accounts` in the overlay: the accounts the provider proxy may pick from; empty means
+    /// every account (task 1641). `account` pins the project to one instead.
+    pub accounts: Vec<String>,
+    /// `[min_tier]` in the overlay: step name -> the weakest tier its session may run on.
+    pub min_tier: std::collections::BTreeMap<String, String>,
     pub codex_bin: Option<PathBuf>,
     pub agy_bin: Option<PathBuf>,
     pub opencode_bin: Option<PathBuf>,
@@ -1739,6 +1745,36 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
                 .to_string(),
         ),
     };
+    let accounts: Vec<String> =
+        match doc.get("accounts") {
+            None => vec![],
+            Some(v) => {
+                v.as_array()
+                    .ok_or_else(|| format!("{id}: `accounts` must be a list of account names"))?
+                    .iter()
+                    .map(|x| {
+                        x.as_str().filter(|a| valid_id(a)).map(String::from).ok_or_else(|| {
+                    format!("{id}: `accounts` holds names of providers.toml accounts (strings)")
+                })
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+        };
+    let mut min_tier = std::collections::BTreeMap::new();
+    if let Some(item) = doc.get("min_tier") {
+        let t = item
+            .as_table_like()
+            .ok_or_else(|| format!("{id}: `[min_tier]` is a table of step = tier"))?;
+        for (step, v) in t.iter() {
+            let tier = v
+                .as_str()
+                .filter(|x| crate::providers::Tier::parse(x).is_some())
+                .ok_or_else(|| {
+                    format!("{id}: `[min_tier] {step}` is frontier, strong, basic or local")
+                })?;
+            min_tier.insert(step.to_string(), tier.to_string());
+        }
+    }
     let ladder: Vec<String> = match doc.get("ladder") {
         None => vec![],
         Some(v) => v
@@ -1782,6 +1818,8 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         provider,
         escalate_model,
         account,
+        accounts,
+        min_tier,
         codex_bin: s("codex_bin").map(PathBuf::from),
         agy_bin: s("agy_bin").map(PathBuf::from),
         opencode_bin: s("opencode_bin").map(PathBuf::from),
@@ -1875,6 +1913,8 @@ pub struct ServicesCfg {
     pub host: Option<HostCfg>,
     pub ci: Option<CiCfg>,
     pub tracker: Option<TrackerCfg>,
+    /// `[release]`: how a release is built (task 1687).
+    pub release: Option<ReleaseCfg>,
     /// `[remote_runs]`: where a run may go instead of this machine (#697).
     pub remote: Option<RemoteCfg>,
     /// `[placement] mode`: the placement mode of a project that need not have a
@@ -1883,6 +1923,12 @@ pub struct ServicesCfg {
     /// `[services.crash]`: the crash service whose new and regressed issues become
     /// proposed tasks (s1418).
     pub crash: Option<CrashCfg>,
+}
+
+/// `[release]` of the project file. A plugin is the only kind until the GitHub provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseCfg {
+    Plugin { name: String },
 }
 
 /// `[services.crash]` of the project file. Sentry is the only kind so far.
@@ -2070,6 +2116,18 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
         get(t, "api").unwrap_or_else(|| "https://api.github.com".into())
     };
     let mut out = ServicesCfg::default();
+    if let Some(t) = table("release") {
+        out.release = Some(match need(t, "release", "kind")?.as_str() {
+            o if plugin_name(o).is_some() => ReleaseCfg::Plugin {
+                name: plugin_name(o).unwrap_or_default().to_string(),
+            },
+            o => {
+                return Err(format!(
+                    "{id}: `[release] kind` is `plugin:<name>`, not {o:?}"
+                ))
+            }
+        });
+    }
     if let Some(t) = table("host") {
         out.host = Some(match need(t, "host", "kind")?.as_str() {
             "github" => HostCfg::Github {
@@ -2786,7 +2844,7 @@ pub fn load_project(config_dir: &Path, id: &str) -> Result<ProjectCfg, String> {
     c.config_dir = config_dir.to_path_buf();
     let accounts = crate::providers::load(config_dir)?;
     let a = c.agent();
-    c.account = crate::providers::resolve_account(&accounts, a.provider, a.account.as_deref())
+    c.account = crate::providers::resolve_project_account(&accounts, &a)
         .map_err(|e| format!("{}: {e}", c.id))?;
     Ok(c)
 }
@@ -2819,11 +2877,7 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
                 Ok(mut c) => {
                     c.config_dir = config_dir.to_path_buf();
                     let a = c.agent();
-                    match crate::providers::resolve_account(
-                        &accounts,
-                        a.provider,
-                        a.account.as_deref(),
-                    ) {
+                    match crate::providers::resolve_project_account(&accounts, &a) {
                         Ok(n) => {
                             c.account = n;
                             out.push(c);
@@ -3090,6 +3144,23 @@ mod tests {
         ] {
             let e = parse_project("p", &format!("{base}{extra}\n")).unwrap_err();
             assert!(e.contains(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn release_kind_is_a_plugin_and_others_name_the_choice() {
+        let base = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n";
+        let p = parse_project("p", &format!("{base}[release]\nkind=\"plugin:acme\"\n")).unwrap();
+        assert_eq!(
+            p.services.release,
+            Some(ReleaseCfg::Plugin {
+                name: "acme".into()
+            })
+        );
+        assert!(parse_project("p", base).unwrap().services.release.is_none());
+        for kind in ["gitlab", "plugin:", "plugin:Bad Name"] {
+            let e = parse_project("p", &format!("{base}[release]\nkind=\"{kind}\"\n")).unwrap_err();
+            assert!(e.contains("`plugin:<name>`"), "{kind}: {e}");
         }
     }
 

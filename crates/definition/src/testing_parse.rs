@@ -46,6 +46,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "narrow_map",
     "whole_later",
     "resume_after_loss",
+    "impact_budget",
     "remote",
     "runs_on",
     "shards",
@@ -53,6 +54,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "dev_shard_command",
     "ci_jobs",
     "needs",
+    "check",
 ];
 const ENV_KEYS: &[&str] = &[
     "type",
@@ -265,6 +267,13 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                     Some(n) if (0..=i64::from(u32::MAX)).contains(&n) => s.min_tests = n as u32,
                     _ => out.push(Problem::new(&path, "must be a whole number")),
                 },
+                "check" => match string(v, &path, out) {
+                    Some(k) if mason_testing::CHECK_KINDS.contains(&k.as_str()) => {
+                        s.check = Some(k)
+                    }
+                    Some(_) => out.push(Problem::new(&path, "must be \"build\" or \"unit\"")),
+                    None => {}
+                },
                 "build" => s.build = string(v, &path, out),
                 "level" => s.level = string(v, &path, out).unwrap_or_default(),
                 "uses" => s.uses = uses(v, &path, out),
@@ -320,6 +329,7 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                     Some(b) => s.resume_after_loss = b,
                     None => out.push(Problem::new(&path, "must be true or false")),
                 },
+                "impact_budget" => s.impact_budget = duration(v, &path, out),
                 "narrow_command" => nw[0] = string(v, &path, out),
                 "narrow_tests" => nw[1] = string(v, &path, out),
                 "narrow_root" => nw[2] = string(v, &path, out),

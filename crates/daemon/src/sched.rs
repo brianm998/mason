@@ -759,6 +759,9 @@ pub struct Broker {
     pass_count: std::sync::atomic::AtomicUsize,
     /// A waiter's pass interval in ms.
     tick_ms: std::sync::atomic::AtomicU64,
+    /// The heat shed has work stopped (`shed.rs`): a power or speed limit keeps holding new
+    /// work then, even with the CPU quiet, so stopping the heat does not let more in.
+    shed_holding: std::sync::atomic::AtomicBool,
     /// Test seam: called after the broker lock is released, before lock files are probed.
     #[cfg(test)]
     probe_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1201,6 +1204,7 @@ impl Broker {
             cpu_held_ms: Default::default(),
             pass_count: Default::default(),
             tick_ms: std::sync::atomic::AtomicU64::new(100),
+            shed_holding: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             probe_hook: Mutex::new(None),
             kernel_says_after: Mutex::new(KERNEL_WAIT_SAYS_AFTER),
@@ -1540,6 +1544,31 @@ impl Broker {
         }
     }
 
+    /// Whether a GitHub runner pool is at its ceiling (#1656): the text a landing batch shows
+    /// while one of its CI jobs waits for a runner. `gha-macos` is looked at first.
+    pub fn runner_pool_full(&self) -> Option<String> {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        for (pool, what) in [
+            (GHA_MACOS, "a GitHub macOS runner"),
+            (GHA, "a GitHub runner"),
+        ] {
+            let limit = st.ledger.capacity(pool).map_or(0, |c| c.units);
+            let used = snap.used.get(pool).copied().unwrap_or(0);
+            if limit > 0 && used >= limit {
+                let other = if st.other.label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", st.other.label)
+                };
+                return Some(format!(
+                    "waiting for {what}: {used} of {limit} in use{other}"
+                ));
+            }
+        }
+        None
+    }
+
     /// Units of the `gha` pool in use (MASON's and other workflows'), the pool's limit, and the
     /// percent share a full-CI run may start under.
     pub fn gha_use(&self) -> (u32, u32, u32) {
@@ -1765,6 +1794,19 @@ impl Broker {
         )
     }
 
+    /// Tell the thermal gate whether the heat shed has work stopped now.
+    pub fn set_shed_holding(&self, holding: bool) {
+        self.shed_holding
+            .store(holding, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The machine's CPU busy share, read afresh. `None` without a reading.
+    pub fn cpu_busy_pct(&self) -> Option<u32> {
+        let mut st = lock(&self.st);
+        self.cpu_gate(&mut st);
+        st.cpu_busy
+    }
+
     /// The die limit of the thermal gate in °C (0: the die is ignored), owner overrides applied.
     pub fn thermal_max_c(&self) -> u32 {
         lock(&self.st).thermal_max
@@ -1801,8 +1843,15 @@ impl Broker {
         st.thermal_limited_ms = readings.and_then(|r| r.2);
         // Hot when the speed limit is low, the die is at its maximum, or power limiting has gone
         // on for 30 s. The gate carries which, so every wait names the condition that holds it.
-        let hot =
-            readings.and_then(|(sp, die, lim)| crate::thermal::hot(sp, die, lim, min_pct, max_c));
+        // A power or speed limit counts only while the machine is busy (or work is already
+        // stopped for heat): with the CPU quiet the machine runs fine under it.
+        st.cpu_busy = st.cpu.busy_pct();
+        let loaded = crate::thermal::loaded(
+            st.cpu_busy,
+            self.shed_holding.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let hot = readings
+            .and_then(|(sp, die, lim)| crate::thermal::hot(sp, die, lim, loaded, min_pct, max_c));
         let thermal = readings
             .and_then(|(sp, _, _)| sp.or(hot.map(|_| 100)))
             .filter(|_| min_pct > 0 || max_c > 0)
@@ -1841,7 +1890,6 @@ impl Broker {
             }
             _ => st.policy_since = None,
         }
-        st.cpu_busy = st.cpu.busy_pct();
         if let Some(why) = Self::hold_text(st) {
             st.held_seen = Some((crate::daemon::now_ms(), why));
         }

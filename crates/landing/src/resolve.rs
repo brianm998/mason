@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Known resolvers for files where every task adds a line (task 1674): the store's migration
+//! list and its lock, sorted `pub mod` / `mod` blocks, and append-only text lists. A project
+//! names the files under `[resolve]` in its landing definition. JSON catalogues keep using
+//! [`crate::jsonunion`].
+//!
+//! The rules are pure ([`append_both`], [`sorted_union`]); [`resolve_known`] reads the three
+//! stages of a conflicted merge from git, writes the result and stages it. A result that
+//! lost a line either side added is refused ([`keeps_added`]), so the file stays conflicted.
+//!
+//! Order. A list that grows at the end (migrations, `migrations.lock`, append lists) keeps
+//! the base's additions first and the task's after them, whichever way git calls the sides:
+//! that is what the store's `migration_lock` test expects. `migrations.lock` holds one
+//! hash per step, independent of position, so appending both sides' hashes in the same order
+//! as the steps is the regenerated lock; the store test still checks it.
+
+use crate::git;
+use crate::jsonunion::glob_match;
+use std::path::Path;
+
+/// The files each known resolver may handle, as globs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resolvers {
+    /// Lists that only grow, at one point: migrations and their lock.
+    pub migrations: Vec<String>,
+    /// Sorted line lists (`pub mod` blocks, the integration tests' `main.rs`).
+    pub sorted_lines: Vec<String>,
+    /// Append-only text lists (`scripts/exit/weights.txt`).
+    pub append_lines: Vec<String>,
+}
+
+impl Resolvers {
+    pub fn is_empty(&self) -> bool {
+        self.migrations.is_empty() && self.sorted_lines.is_empty() && self.append_lines.is_empty()
+    }
+}
+
+/// Which side of the conflicted merge is the base (what the task is being merged into).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseSide {
+    /// Stage 2 ("ours") is the base: a task branch merged into an integration worktree.
+    Ours,
+    /// Stage 3 ("theirs") is the base: the base folded into a task branch.
+    Theirs,
+}
+
+fn lines(s: &str) -> Vec<&str> {
+    s.split_inclusive('\n').collect()
+}
+
+/// The single insertion `side` made into `base`: (index in `base`, inserted lines).
+/// `None` when the side changed or removed anything.
+fn insertion<'a>(base: &[&'a str], side: &[&'a str]) -> Option<(usize, Vec<&'a str>)> {
+    if side.len() < base.len() {
+        return None;
+    }
+    let pre = base.iter().zip(side).take_while(|(a, b)| a == b).count();
+    let suf = base[pre..]
+        .iter()
+        .rev()
+        .zip(side[pre..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (pre + suf == base.len()).then(|| (pre, side[pre..side.len() - suf].to_vec()))
+}
+
+/// Both sides inserted lines at the same point of `base`: the result has `first`'s lines,
+/// then `second`'s. `None` when either side did more than insert, or the points differ.
+pub fn append_both(base: &str, first: &str, second: &str) -> Option<String> {
+    let b = lines(base);
+    let (p1, a) = insertion(&b, &lines(first))?;
+    let (p2, c) = insertion(&b, &lines(second))?;
+    if p1 != p2 {
+        return None;
+    }
+    let mut r: String = b[..p1].concat();
+    for (i, s) in a.iter().chain(c.iter()).enumerate() {
+        r.push_str(s);
+        // An inserted block that ended the file without a newline needs one before more follows.
+        if i + 1 < a.len() + c.len() && !s.ends_with('\n') {
+            r.push('\n');
+        }
+    }
+    for l in &b[p1..] {
+        r.push_str(l);
+    }
+    Some(r)
+}
+
+/// The kind of a list line: its words but the last, like `pub mod` for `pub mod x;`.
+fn kind(line: &str) -> Option<String> {
+    let t = line.trim();
+    let mut w: Vec<&str> = t.split_whitespace().collect();
+    if w.len() < 2 || t.starts_with("//") {
+        return None;
+    }
+    w.pop();
+    Some(format!(
+        "{}{}",
+        &line[..line.len() - line.trim_start().len()],
+        w.join(" ")
+    ))
+}
+
+/// Merge two sides that each added or removed lines of a sorted list. `ours` is kept as is;
+/// each line `theirs` added goes into the run of lines of the same kind, before the first
+/// line that sorts after it; each line `theirs` removed (and `ours` left alone) is dropped.
+/// `None` when a line has no run to go in, or `theirs` removed a line `ours` changed.
+pub fn sorted_union(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let (b, o, t) = (lines(base), lines(ours), lines(theirs));
+    let added: Vec<&str> = t.iter().filter(|l| !b.contains(l)).copied().collect();
+    let removed: Vec<&str> = b.iter().filter(|l| !t.contains(l)).copied().collect();
+    let mut out: Vec<String> = o.iter().map(|s| s.to_string()).collect();
+    let ours_added = o.iter().any(|l| !b.contains(l));
+    for r in removed {
+        if !o.contains(&r) {
+            if ours_added {
+                return None; // ours may have changed it
+            }
+            continue; // both sides removed it
+        }
+        let i = out.iter().position(|l| l == r)?;
+        out.remove(i);
+    }
+    for a in added {
+        if out.iter().any(|l| l == a) {
+            continue;
+        }
+        let k = kind(a)?;
+        let first = out.iter().position(|l| kind(l).as_deref() == Some(&k))?;
+        let mut end = first;
+        while end < out.len() && kind(&out[end]).as_deref() == Some(&k) {
+            end += 1;
+        }
+        let at = (first..end).find(|&i| out[i].as_str() > a).unwrap_or(end);
+        let line = if a.ends_with('\n') {
+            a.to_string()
+        } else {
+            format!("{a}\n")
+        };
+        out.insert(at, line);
+    }
+    Some(out.concat())
+}
+
+/// Every non-blank line either side added to `base` is in `merged` (the resolver's own
+/// dropped-lines check; the pipeline's audit still runs after it).
+pub fn keeps_added(base: &str, ours: &str, theirs: &str, merged: &str) -> bool {
+    let have: std::collections::HashSet<&str> = merged.lines().collect();
+    let was: std::collections::HashSet<&str> = base.lines().collect();
+    ours.lines()
+        .chain(theirs.lines())
+        .filter(|l| !l.trim().is_empty() && !was.contains(l))
+        .all(|l| have.contains(l))
+}
+
+fn stage(wt: &Path, n: u8, path: &str) -> Option<String> {
+    let mut cmd = git::command();
+    cmd.args(["show", &format!(":{n}:{path}")]).current_dir(wt);
+    let o = crate::proc::output(&mut cmd, git::default_deadline()).ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    String::from_utf8(o.stdout).ok()
+}
+
+fn matches(globs: &[String], f: &str) -> bool {
+    globs.iter().any(|g| glob_match(g, f))
+}
+
+/// The merged text of one conflicted file, by the resolver that names it.
+pub fn merge_file(
+    r: &Resolvers,
+    path: &str,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    side: BaseSide,
+) -> Option<String> {
+    let (b_first, b_second) = match side {
+        BaseSide::Ours => (ours, theirs),
+        BaseSide::Theirs => (theirs, ours),
+    };
+    let merged = if matches(&r.migrations, path) || matches(&r.append_lines, path) {
+        append_both(base, b_first, b_second)?
+    } else if matches(&r.sorted_lines, path) {
+        sorted_union(base, ours, theirs)?
+    } else {
+        return None;
+    };
+    keeps_added(base, ours, theirs, &merged).then_some(merged)
+}
+
+/// Resolve the conflicted `files` (newline-separated) a known resolver names: the result is
+/// written and staged. Returns the files still conflicted.
+pub fn resolve_known(wt: &Path, r: &Resolvers, files: &str, side: BaseSide) -> Vec<String> {
+    let mut left = vec![];
+    for f in files.lines().map(str::trim).filter(|f| !f.is_empty()) {
+        let done = (|| {
+            let (ours, theirs) = (stage(wt, 2, f)?, stage(wt, 3, f)?);
+            let base = stage(wt, 1, f).unwrap_or_default();
+            let m = merge_file(r, f, &base, &ours, &theirs, side)?;
+            std::fs::write(wt.join(f), m).ok()?;
+            git::run(wt, &["add", "--", f]).ok()
+        })();
+        if done.is_none() {
+            left.push(f.to_string());
+        }
+    }
+    left
+}
+
+/// The prompt for a merge session: the conflicted hunks of each file and what the base
+/// changed in it since the merge base. (The agent step itself runs in the daemon.)
+pub fn session_prompt(wt: &Path, merge_base: &str, base_ref: &str, files: &[String]) -> String {
+    let mut p = String::from(
+        "Resolve the merge conflicts below. Resolve only: keep every line the base added, \
+         build what you touched, and commit. Do nothing else.\n",
+    );
+    for f in files {
+        p.push_str(&format!("\n== {f}\n"));
+        let log = git::run(
+            wt,
+            &[
+                "log",
+                "--oneline",
+                "-10",
+                &format!("{merge_base}..{base_ref}"),
+                "--",
+                f,
+            ],
+        )
+        .unwrap_or_default();
+        p.push_str(&format!("base changes:\n{log}\nconflicted hunks:\n"));
+        let text = std::fs::read_to_string(wt.join(f)).unwrap_or_default();
+        let mut inside = false;
+        for l in text.lines() {
+            if l.starts_with("<<<<<<<") {
+                inside = true;
+            }
+            if inside {
+                p.push_str(l);
+                p.push('\n');
+            }
+            if l.starts_with(">>>>>>>") {
+                inside = false;
+            }
+        }
+    }
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_keep_the_base_first_and_the_branch_after() {
+        let base = "const S: &[&str] = &[\n    \"a\",\n];\nfn x() {}\n";
+        let branch = "const S: &[&str] = &[\n    \"a\",\n    \"mine\",\n];\nfn x() {}\n";
+        let develop = "const S: &[&str] = &[\n    \"a\",\n    \"dev\",\n];\nfn x() {}\n";
+        let want =
+            "const S: &[&str] = &[\n    \"a\",\n    \"dev\",\n    \"mine\",\n];\nfn x() {}\n";
+        let r = Resolvers {
+            migrations: vec!["m.rs".into()],
+            ..Default::default()
+        };
+        // Folding the base into the branch: stage 2 is the branch, stage 3 the base.
+        assert_eq!(
+            merge_file(&r, "m.rs", base, branch, develop, BaseSide::Theirs).as_deref(),
+            Some(want)
+        );
+        // Merging the branch into the base: the other way round, the same result.
+        assert_eq!(
+            merge_file(&r, "m.rs", base, develop, branch, BaseSide::Ours).as_deref(),
+            Some(want)
+        );
+    }
+
+    #[test]
+    fn lock_hashes_append_in_the_same_order() {
+        let base = "# head\nh1\nh2\n";
+        let r = Resolvers {
+            migrations: vec!["*.lock".into()],
+            ..Default::default()
+        };
+        let m = merge_file(
+            &r,
+            "x.lock",
+            base,
+            "# head\nh1\nh2\nmine\n",
+            "# head\nh1\nh2\ndev\n",
+            BaseSide::Theirs,
+        );
+        assert_eq!(m.as_deref(), Some("# head\nh1\nh2\ndev\nmine\n"));
+    }
+
+    #[test]
+    fn a_changed_existing_line_is_not_an_append() {
+        assert_eq!(append_both("a\nb\n", "a\nB\n", "a\nb\nc\n"), None);
+        assert_eq!(append_both("a\nb\n", "a\n", "a\nb\nc\n"), None);
+    }
+
+    #[test]
+    fn insertions_at_different_points_are_left_to_git() {
+        assert_eq!(append_both("a\nb\n", "x\na\nb\n", "a\nb\ny\n"), None);
+    }
+
+    #[test]
+    fn a_missing_final_newline_does_not_join_lines() {
+        assert_eq!(
+            append_both("a\n", "a\nx", "a\ny\n").as_deref(),
+            Some("a\nx\ny\n")
+        );
+    }
+
+    #[test]
+    fn sorted_mod_lines_land_in_order() {
+        let base = "pub mod a;\npub mod d;\n\nfn f() {}\n";
+        let ours = "pub mod a;\npub mod b;\npub mod d;\n\nfn f() {}\n";
+        let theirs = "pub mod a;\npub mod c;\npub mod d;\npub mod e;\n\nfn f() {}\n";
+        assert_eq!(
+            sorted_union(base, ours, theirs).as_deref(),
+            Some("pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod e;\n\nfn f() {}\n")
+        );
+    }
+
+    #[test]
+    fn sorted_union_applies_a_removal_and_refuses_other_edits() {
+        let base = "mod a;\nmod b;\n";
+        assert_eq!(
+            sorted_union(base, "mod a;\nmod b;\nmod c;\n", "mod a;\n").as_deref(),
+            Some("mod a;\nmod c;\n")
+        );
+        // A new line that is not a list line has no run to go in.
+        assert_eq!(
+            sorted_union(
+                base,
+                "mod a;\nmod b;\nmod c;\n",
+                "mod a;\nmod b;\nfn x() {}\n"
+            ),
+            None
+        );
+        // Theirs removed a line ours changed.
+        assert_eq!(sorted_union(base, "mod a;\nmod bb;\n", "mod a;\n"), None);
+    }
+
+    #[test]
+    fn a_resolution_that_drops_an_added_line_is_refused() {
+        assert!(keeps_added("a\n", "a\nx\n", "a\ny\n", "a\nx\ny\n"));
+        assert!(!keeps_added("a\n", "a\nx\n", "a\ny\n", "a\nx\n"));
+    }
+
+    #[test]
+    fn unnamed_files_are_not_resolved() {
+        let r = Resolvers::default();
+        assert_eq!(
+            merge_file(&r, "f", "a\n", "a\nx\n", "a\ny\n", BaseSide::Ours),
+            None
+        );
+    }
+}

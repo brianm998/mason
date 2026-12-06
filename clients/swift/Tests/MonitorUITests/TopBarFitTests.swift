@@ -90,9 +90,9 @@ final class TopBarFitTests: XCTestCase {
         let dir = ProcessInfo.processInfo.environment["MASON_TOPBAR_IMAGES"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("topbar-s203")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        for (name, attention) in [("with-attention", UInt32(3)), ("without-attention", UInt32(0))] {
+        for (name, attention, width) in [("with-attention", UInt32(3), CGFloat(1000)), ("without-attention", UInt32(0), 1000), ("wide", UInt32(3), 2400)] {
             let view = TopBar(model: crowdedModel(attention: attention))
-                .environment(\.theme, Theme(dark: false, scale: 1)).frame(width: 1000)
+                .environment(\.theme, Theme(dark: false, scale: 1)).frame(width: width)
             let r = ImageRenderer(content: view)
             r.scale = 2
             let png = r.nsImage.flatMap { $0.tiffRepresentation }.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
@@ -131,7 +131,53 @@ final class TopBarFitTests: XCTestCase {
         XCTAssertNotNil(Mascot.illustration("testing"))
         let theme = Theme(dark: false, scale: 1)
         let side = topBarMascotSide(illustration: theme.illustration, bar: 1000)
-        XCTAssertEqual(side, theme.illustration * 0.85, accuracy: 0.001)
+        XCTAssertEqual(side, theme.illustration, accuracy: 0.001)
         XCTAssertEqual(topBarMascotSide(illustration: 96, bar: 50), 50)
+        XCTAssertEqual(topBarMascotMinSide, 48)
+    }
+
+    func testUsageSplitsAtTheResetAndKeepsLinesWithoutOne() {
+        let lines = ["claude 5-hour 14%, resets 4h 1m", "claude Weekly 40%, resets 4d 3h"].flatMap(topBarUsageSplit)
+        XCTAssertEqual(lines, ["claude 5-hour 14%,", " resets 4h 1m", "claude Weekly 40%,", " resets 4d 3h"])
+        XCTAssertEqual(topBarUsageSplit("codex: 1 of 4 sessions"), ["codex: 1 of 4 sessions"])
+        XCTAssertEqual(topBarUsageSplit("claude spend $3"), ["claude spend $3"])
+    }
+
+    // The laid-out frames of the mascot and tiles at a width, from the bar's probe.
+    private var probed: [String: CGRect] = [:]
+    private func laidOut(width: CGFloat, attention: UInt32 = 3) {
+        probed = [:]
+        let view = NSHostingView(rootView: AnyView(
+            TopBar(model: crowdedModel(attention: attention), onProbe: { [self] in probed = $0 })
+                .environment(\.theme, Theme(dark: false, scale: 1))))
+        view.frame = CGRect(x: 0, y: 0, width: width, height: 400)
+        for _ in 0..<5 {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+    }
+
+    private var tileRows: Int { Set(probed.filter { $0.key.hasPrefix("tile:") }.map { $0.value.minY.rounded() }).count }
+
+    func testMascotIsFullSizeWithRoomAndNeverUnder48AtTheMinimumWidth() {
+        let theme = Theme(dark: false, scale: 1)
+        laidOut(width: 2400)
+        XCTAssertEqual(probed["mascot"]?.width ?? 0, min(theme.illustration, theme.tileHeight * 2 + theme.spacingSmall), accuracy: 0.5)
+        XCTAssertEqual(tileRows, 1, "a wide bar keeps one tile row")
+        for attention: UInt32 in [0, 3] {
+            laidOut(width: 1000, attention: attention)
+            XCTAssertGreaterThanOrEqual(probed["mascot"]?.width ?? 0, 47.5, "attention \(attention)")
+            XCTAssertGreaterThanOrEqual(probed["mascot"]?.height ?? 0, 47.5, "attention \(attention)")
+        }
+    }
+
+    func testNarrowBarWrapsTilesIntoTwoRowsWithAllTilesPresent() {
+        laidOut(width: 1000)
+        XCTAssertEqual(probed.keys.filter { $0.hasPrefix("tile:") }.count, 9)
+        XCTAssertLessThanOrEqual(tileRows, 2)
+        laidOut(width: 700)
+        XCTAssertEqual(tileRows, 2)
+        XCTAssertEqual(probed.keys.filter { $0.hasPrefix("tile:") }.count, 9)
+        XCTAssertGreaterThanOrEqual(probed["mascot"]?.width ?? 0, 47.5)
     }
 }
