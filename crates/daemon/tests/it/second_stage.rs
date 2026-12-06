@@ -154,11 +154,12 @@ fn a_second_failure_with_the_same_signature_starts_no_second_stage() {
         )
         .unwrap();
     use mason_daemon::second_stage::{maybe_start, Start};
+    let before = count(&d, t, "second");
     match maybe_start(&d, t, "again") {
         Start::Skipped(why) => assert!(why.contains("already ran"), "{why}"),
         other => panic!("expected a skip, got {other:?}"),
     }
-    assert_eq!(count(&d, t, "second"), 1, "no second row");
+    assert_eq!(count(&d, t, "second"), before, "no second row");
     // The hand-off says why there was no second stage.
     recovery::handoff(&d, t, "stopped", None);
     let last = rows(&d, t)

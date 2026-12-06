@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 [ -z "${MASON_TESTS_ALREADY_RAN:-}" ] || { echo "OK s1670"; exit 0; }
-cargo test -q -p mason-daemon --lib triageguard second_stage 2>&1 | grep -q 'test result: ok' \
+cargo test -q -p mason-daemon --lib -- triageguard second_stage 2>&1 | grep -q 'test result: ok' \
   || { echo "FAILED: unit tests" >&2; exit 1; }
 cargo test -q -p mason-daemon --test it second_stage 2>&1 | grep -q 'test result: ok' \
   || { echo "FAILED: second_stage integration tests" >&2; exit 1; }
