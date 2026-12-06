@@ -820,6 +820,7 @@ pub enum Dialect {
     Codex,
     Antigravity,
     Opencode,
+    Copilot,
 }
 
 /// What the parser has learned so far from one invocation's stream.
@@ -1293,6 +1294,7 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
         Dialect::Codex => return crate::codex::parse_line(line, st),
         Dialect::Antigravity => return crate::antigravity::parse_line(line, st),
         Dialect::Opencode => return crate::opencode::parse_line(line, st),
+        Dialect::Copilot => return crate::copilot::parse_line(line, st),
         Dialect::Claude => {}
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
