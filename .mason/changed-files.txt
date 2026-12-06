@@ -1,0 +1,6 @@
+.mason/run.json
+docs/decisions/1696-exit-s1015-checks-the-coverage-note.md
+docs/stages/s1015.md
+docs/stages/s1706.md
+scripts/exit/s1015.sh
+scripts/exit/s1706.sh
