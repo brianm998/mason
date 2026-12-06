@@ -1445,6 +1445,7 @@ fn form_and_start(
     let cfg = match read_config(d, pid) {
         Ok(c) => {
             note_read(d, pid, None, UNREAD_ALERT_AFTER);
+            d.landing.clear(pid, "config-refused");
             c
         }
         Err(ConfigError::Unread(e)) => {
@@ -1456,6 +1457,20 @@ fn form_and_start(
             return (waiting.len(), Some(Duration::from_secs(2)));
         }
         Err(ConfigError::Refused(e)) => {
+            // MASON's own file may use a key only a newer build reads (#1735): hold, and
+            // update urgently. Nothing lands while the file is refused, so this loosens nothing.
+            let key = "config-refused";
+            let first = !d
+                .landing
+                .lock()
+                .attention
+                .contains_key(&(pid, key.to_string()));
+            if let Some(text) = crate::update_plan::landing_hold(d, pid, &e, first) {
+                d.landing.raise(pid, key, "landing-config-refused", &text);
+                d.landing.lock().idle_ms.remove(&pid);
+                return (waiting.len(), Some(Duration::from_secs(5)));
+            }
+            d.landing.clear(pid, key);
             // Nothing can land with a configuration that is refused: say so, once per look.
             for w in &waiting {
                 take(d, pid, w.task);
