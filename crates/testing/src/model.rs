@@ -148,7 +148,13 @@ pub struct Suite {
     /// a command found on a job's `PATH` or, after `env:`, a variable that is set. A node that
     /// does not report every one is not sent the suite (s1468). This Mac is not checked.
     pub needs: Vec<String>,
+    /// `check = "build"` or `"unit"`: the suite belongs to that `run_check` name and to no other
+    /// run. A project that names none keeps `run_check`'s one full check.
+    pub check: Option<String>,
 }
+
+/// The `run_check` names a suite's `check` key may take.
+pub const CHECK_KINDS: &[&str] = &["build", "unit"];
 
 /// The prefix of a `needs` entry that names an environment variable.
 pub const NEED_ENV: &str = "env:";
@@ -267,6 +273,7 @@ impl Suite {
             dev_shard_command: None,
             ci_jobs: vec![],
             needs: vec![],
+            check: None,
         }
     }
 }

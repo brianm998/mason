@@ -433,6 +433,14 @@ public final class MonitorModel {
     public var ownerSessionDialog: UInt64?
     public var ownerSession: OwnerSessionTranscript?
     public var ownerSessionError: String?
+    /// The chat's composer (s1661), the picker's choices, the ended sessions and the task whose
+    /// Chat button found its step running (it needs the owner's confirm).
+    public var chatComposer = ChatComposer()
+    public var chatChoices: ChatChoices?
+    public var sessionHistory: [SessionHistoryEntry]?
+    public var sessionHistoryOpen = false
+    public var chatStepRunning: UInt64?
+    public var chatOpenError: String?
     /// The step selected in the pipeline editor (for its inspector).
     public private(set) var editorStep = ""
     /// Called with every command result (the tools read them; the app shows errors).
@@ -962,18 +970,27 @@ public final class MonitorModel {
 
     public func closeCommand() { commandDialog = nil }
 
-    /// Open the owner-session dialog on a session (the health banner's and the sidebar's button).
-    public func openOwnerSession(_ id: UInt64) {
+    /// Open the owner-session dialog on a session (the health banner's, the sidebar's and the task
+    /// page's button). `seed` is a drafted first message, placed in the composer and not sent.
+    public func openOwnerSession(_ id: UInt64, seed: String? = nil) {
         ownerSessionDialog = id
         ownerSession = nil
         ownerSessionError = nil
+        chatComposer = ChatComposer()
+        if let seed, !seed.isEmpty { chatComposer.seed(seed) }
+        sessionHistoryOpen = false
+        // Subscribe first, then fetch once: the pushed updates carry the rest.
+        subscribe?()
         refreshOwnerSession()
+        if chatChoices == nil { raw("GET", "/sessions/choices", id: "osession-choices") }
     }
 
     public func closeOwnerSession() {
         ownerSessionDialog = nil
         ownerSession = nil
         ownerSessionError = nil
+        chatComposer = ChatComposer()
+        subscribe?()
     }
 
     func refreshOwnerSession() {
@@ -984,12 +1001,32 @@ public final class MonitorModel {
         send(c)
     }
 
+    /// Send a message now (the composer decides whether it is sent or queued: `submitChat`).
     public func sendOwnerMessage(_ text: String) {
         guard let id = ownerSessionDialog, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        ownerSession?.working = true
         var c = Mason_V1_Command()
         c.id = "osession-send:\(id)"
         c.raw = .with { $0.method = "POST"; $0.path = "/sessions/\(id)/messages"; $0.json = "{\"text\":\(Self.jsonString(text))}" }
         send(c)
+    }
+
+    /// Return in the composer: send the draft, or queue it while a turn is in flight.
+    public func submitChat() {
+        guard let s = ownerSession, ChatControls.canWrite(s) else { return }
+        if let text = chatComposer.submit(working: s.working) { sendOwnerMessage(text) }
+    }
+
+    /// Stop the turn in flight; the session stays open.
+    public func stopOwnerSession() {
+        guard let id = ownerSessionDialog, let s = ownerSession, ChatControls.canStop(s) else { return }
+        raw("POST", "/sessions/\(id)/stop", json: "{}", id: "osession-stop:\(id)")
+    }
+
+    /// Change account, model, effort or access between turns (only the keys given).
+    public func changeSessionSettings(account: String? = nil, model: String? = nil, effort: String? = nil, access: String? = nil) {
+        guard let id = ownerSessionDialog, let s = ownerSession, ChatControls.canChangeSettings(s) else { return }
+        raw("POST", "/sessions/\(id)/settings", json: ChatChoices.settingsBody(account: account, model: model, effort: effort, access: access), id: "osession-settings:\(id)")
     }
 
     public func endOwnerSession() {
@@ -998,6 +1035,74 @@ public final class MonitorModel {
         c.id = "osession-end:\(id)"
         c.raw = .with { $0.method = "POST"; $0.path = "/sessions/\(id)/end"; $0.json = "{}" }
         send(c)
+    }
+
+    /// The task page's Chat button: open the task's session (or create it) and show it.
+    public func openTaskChat(_ task: UInt64, confirm: Bool = false) {
+        chatStepRunning = nil
+        chatOpenError = nil
+        raw("POST", "/tasks/\(task)/owner-session", json: confirm ? "{\"confirm\":true}" : "{}", id: "osession-open:\(task)")
+    }
+
+    /// The Active sessions panel's History entry: the ended sessions.
+    public func showSessionHistory() {
+        sessionHistoryOpen = true
+        raw("GET", "/sessions?state=all", id: "osession-history")
+    }
+
+    public func reopenOwnerSession(_ id: UInt64) {
+        raw("POST", "/sessions/\(id)/reopen", json: "{}", id: "osession-reopen:\(id)")
+    }
+
+    /// The title of a task the sidebar lists ("" when it does not).
+    public func taskTitle(_ id: UInt64) -> String {
+        sidebar?.sections.lazy.flatMap { $0.rows }.first(where: { $0.id == id })?.title ?? ""
+    }
+
+    /// A session changed in the transcript: send the next queued message when the turn ended.
+    func chatChanged(wasWorking: Bool) {
+        guard let s = ownerSession else { return }
+        if s.ended { chatComposer.clearQueue(); return }
+        if wasWorking, !s.working, let next = chatComposer.turnEnded() { sendOwnerMessage(next) }
+    }
+
+    func handleChat(result r: Mason_V1_CommandResult) {
+        if r.id == "osession-choices", r.ok { chatChoices = ChatChoices(json: r.json) }
+        if r.id == "osession-history" { sessionHistory = r.ok ? SessionHistoryEntry.ended(json: r.json) : [] }
+        if r.id.hasPrefix("osession:"), r.ok {
+            // A late answer about another session is not this dialog's.
+            let t = OwnerSessionTranscript(json: r.json)
+            if t.id == ownerSessionDialog {
+                let was = ownerSession?.working ?? false
+                ownerSession = t
+                chatChanged(wasWorking: was)
+            }
+        }
+        if r.id.hasPrefix("osession:") || r.id.hasPrefix("osession-send:") || r.id.hasPrefix("osession-stop:")
+            || r.id.hasPrefix("osession-settings:") || r.id.hasPrefix("osession-reopen:"), !r.ok { ownerSessionError = r.error }
+        if r.id.hasPrefix("osession-send:") {
+            // The daemon accepted it (or refused); the truth is one fetch away.
+            refreshOwnerSession()
+        }
+        if r.id.hasPrefix("osession-stop:") || r.id.hasPrefix("osession-settings:"), r.ok {
+            ownerSessionError = nil
+            refreshOwnerSession()
+        }
+        if r.id.hasPrefix("osession-end:"), r.ok { closeOwnerSession() }
+        if r.id.hasPrefix("osession-open:") {
+            if r.ok, let o = OwnerSessionOpened(json: r.json) {
+                openOwnerSession(o.id, seed: o.created ? o.draft : nil)
+            } else if !r.ok, r.json.contains("\"step_running\"") {
+                chatStepRunning = UInt64(r.id.dropFirst("osession-open:".count))
+            } else if !r.ok {
+                ownerSessionError = r.error
+                chatOpenError = r.error
+            }
+        }
+        if r.id.hasPrefix("osession-reopen:") {
+            if r.ok, let o = OwnerSessionOpened(json: r.json) { openOwnerSession(o.id) }
+            else if !r.ok { chatOpenError = r.error }
+        }
     }
 
     public func closeSSHKeys() {
@@ -1344,6 +1449,14 @@ public final class MonitorModel {
             setSeq(max(lastSeq, u.seq))
             lastViewSeq = max(lastViewSeq, u.seq)
             apply(u.view)
+        case .sessionUpdate(let u)?:
+            if u.session == ownerSessionDialog, var t = ownerSession {
+                let was = t.working
+                let contiguous = t.apply(update: u)
+                ownerSession = t
+                if !contiguous { refreshOwnerSession() }
+                chatChanged(wasWorking: was)
+            }
         case .result(let r)?:
             let shown: String? = r.ok ? nil : r.error
             if lastResult != shown { lastResult = shown }
@@ -1392,8 +1505,6 @@ public final class MonitorModel {
                 heldHeader = x
             }
             noteMonitorBuild()
-            // An open dialog follows the session: a reply arrives as a new header.
-            if ownerSessionDialog != nil { refreshOwnerSession() }
         case .sidebar(let x)?:
             progress.reset(tasks: x.sections.flatMap { $0.rows.map(\.id) })
             if visible {
@@ -1446,10 +1557,7 @@ public final class MonitorModel {
             case .failed(let why): sessionNotice = why
             }
         }
-        if r.id.hasPrefix("osession:"), r.ok { ownerSession = OwnerSessionTranscript(json: r.json) }
-        if r.id.hasPrefix("osession:") || r.id.hasPrefix("osession-send:"), !r.ok { ownerSessionError = r.error }
-        if r.id.hasPrefix("osession-send:"), r.ok { refreshOwnerSession() }
-        if r.id.hasPrefix("osession-end:"), r.ok { closeOwnerSession() }
+        handleChat(result: r)
         if r.id.hasPrefix("ssh-keys:"), r.ok { sshKeys = SSHKeyList(json: r.json) }
         if r.id.hasPrefix("ssh-keys:"), !r.ok { sshKeyResult = r.error }
         if r.id.hasPrefix("ssh-key:") {

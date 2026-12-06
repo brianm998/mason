@@ -8,12 +8,12 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 cargo test -p mason-core -p mason-engine
 
-# Dependencies: core has none; engine depends only on core.
+# Dependencies (the build-only mason-workspace-hack crate is ignored): core has none; engine depends only on core.
 deps() { cargo metadata --format-version 1 --no-deps | python3 -c '
 import json,sys
 m=json.load(sys.stdin)
 for p in m["packages"]:
-    if p["name"]==sys.argv[1]: print(" ".join(sorted(d["name"] for d in p["dependencies"])))' "$1"; }
+    if p["name"]==sys.argv[1]: print(" ".join(sorted(d["name"] for d in p["dependencies"] if d["name"]!="mason-workspace-hack")))' "$1"; }
 [ -z "$(deps mason-core)" ] || { echo "mason-core must have no dependencies: $(deps mason-core)" >&2; exit 1; }
 [ "$(deps mason-engine)" = "mason-core" ] || { echo "mason-engine may depend only on mason-core: $(deps mason-engine)" >&2; exit 1; }
 

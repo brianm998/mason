@@ -3,14 +3,15 @@
 //! The project's outside services, built from its `[host]`, `[ci]` and
 //! `[tracker]` sections. One GitHub object serves all three roles.
 
-use crate::config::{CiCfg, CiKind, HostCfg, ProjectCfg, TrackerCfg};
+use crate::config::{CiCfg, CiKind, HostCfg, ProjectCfg, ReleaseCfg, TrackerCfg};
 use mason_adapter_api::http::Curl;
+use mason_adapter_api::release_provider::ReleaseProvider;
 use mason_adapter_api::service::*;
 use mason_adapters::fakehost::{CommandCi, FakeHost};
 use mason_adapters::generic::Generic;
 use mason_adapters::github::{GitHub, TokenRef};
 use mason_adapters::jenkins::Jenkins;
-use mason_plugins::adapters::{PluginCi, PluginHost, PluginTracker};
+use mason_plugins::adapters::{PluginCi, PluginHost, PluginRelease, PluginTracker};
 use std::sync::Arc;
 
 pub fn token(r: &str) -> Result<TokenRef, String> {
@@ -71,6 +72,23 @@ pub fn host(p: &ProjectCfg) -> Result<Option<Arc<dyn GitHostAdapter>>, String> {
             require_approval: *require_approval,
             merge_queue: *merge_queue,
         })),
+    })
+}
+
+/// The project's release provider, beside `ci` (task 1687).
+pub fn release(p: &ProjectCfg) -> Result<Option<Arc<dyn ReleaseProvider>>, String> {
+    Ok(match &p.services.release {
+        None => None,
+        Some(ReleaseCfg::Plugin { name }) => {
+            let (l, m) = plugin_parts(p, "release", name)?;
+            Some(Arc::new(PluginRelease::new(
+                l,
+                &m.name,
+                m.protocol,
+                name,
+                PLUGIN_CALL,
+            )))
+        }
     })
 }
 

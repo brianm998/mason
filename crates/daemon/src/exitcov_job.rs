@@ -80,16 +80,16 @@ fn strace_flags() -> Option<Vec<&'static str>> {
 
 /// Run `cmd` to its end or `limit`; on the limit its whole process group is killed.
 fn run_limited(cmd: &mut Command, limit: Duration) -> Result<Option<i32>, String> {
-    use std::os::unix::process::CommandExt;
-    let mut child = cmd.process_group(0).spawn().map_err(|e| e.to_string())?;
+    let mut child = mason_platform::process::spawn_group(cmd).map_err(|e| e.to_string())?;
     let end = Instant::now() + limit;
     loop {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(st) => return Ok(st.code()),
             None if Instant::now() >= end => {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{}", child.id())])
-                    .status();
+                let _ = mason_platform::process::signal_group(
+                    child.id(),
+                    mason_platform::process::Signal::Kill,
+                );
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(None);
