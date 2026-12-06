@@ -8122,6 +8122,7 @@ mod tests {
         steps: &[(&str, &str, &str)],
     ) -> mason_adapters::github::ActionJob {
         mason_adapters::github::ActionJob {
+            id: 0,
             name: name.into(),
             status: status.into(),
             started_at: None,
@@ -8134,6 +8135,7 @@ mod tests {
                     name: (*n).into(),
                     status: (*st).into(),
                     started_at: (!at.is_empty()).then(|| (*at).into()),
+                    conclusion: None,
                 })
                 .collect(),
         }
