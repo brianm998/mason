@@ -17,6 +17,7 @@ pub mod hosted;
 pub mod jenkins;
 pub mod opencode;
 pub mod plain;
+pub mod release_script;
 pub mod runner;
 pub mod runref;
 pub mod sandbox;

@@ -76,9 +76,27 @@ pub fn host(p: &ProjectCfg) -> Result<Option<Arc<dyn GitHostAdapter>>, String> {
 }
 
 /// The project's release provider, beside `ci` (task 1687).
-pub fn release(p: &ProjectCfg) -> Result<Option<Arc<dyn ReleaseProvider>>, String> {
+pub fn release(
+    p: &ProjectCfg,
+    data_dir: &std::path::Path,
+) -> Result<Option<Arc<dyn ReleaseProvider>>, String> {
     Ok(match &p.services.release {
         None => None,
+        Some(ReleaseCfg::Script {
+            command,
+            watch,
+            exit,
+        }) => Some(Arc::new(
+            mason_adapters::release_script::ScriptRelease::new(
+                &p.id,
+                command.clone(),
+                watch.clone(),
+                exit.clone(),
+                &data_dir.join("releases"),
+                &p.path,
+                p.remote.clone(),
+            ),
+        )),
         Some(ReleaseCfg::Plugin { name }) => {
             let (l, m) = plugin_parts(p, "release", name)?;
             Some(Arc::new(PluginRelease::new(

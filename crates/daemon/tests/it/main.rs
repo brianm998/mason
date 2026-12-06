@@ -136,6 +136,7 @@ mod row_bodies;
 mod run_check_beside;
 mod run_check_kinds;
 mod runner_limit;
+mod script_release;
 mod selfguard;
 mod settings;
 mod single;
