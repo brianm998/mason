@@ -184,6 +184,18 @@ impl Ledger {
         }
     }
 
+    /// Change what a waiting request asks for, keeping its id, rank and arrival: its place in
+    /// line stays where it was. `false` when it is no longer waiting (granted or withdrawn).
+    pub fn retarget(&mut self, id: u64, needs: Needs) -> bool {
+        match self.waiting.iter_mut().find(|r| r.id == id) {
+            Some(r) => {
+                r.needs = needs;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// A waiting request's rank, if it is still waiting.
     pub fn rank_of(&self, id: u64) -> Option<Rank> {
         self.waiting.iter().find(|r| r.id == id).map(|r| r.rank)
@@ -813,5 +825,23 @@ mod tests {
         let p = l.schedule(1, None, None);
         assert!(p.grants.is_empty());
         assert!(l.is_waiting(a) && l.is_waiting(b));
+    }
+
+    #[test]
+    fn a_retargeted_waiter_keeps_its_place_and_a_granted_one_cannot_be_retargeted() {
+        let mut l = Ledger::new();
+        l.set_capacity("gha", 1, Kind::Pool);
+        l.set_capacity("node:n", 1, Kind::Pool);
+        l.adopt(Needs::of(&[("gha", 1)]), "other", 0);
+        let a = l.submit(rank(1, 1, 1), Needs::of(&[("gha", 1)]), "#a", 5);
+        let b = l.submit(rank(1, 2, 2), Needs::of(&[("gha", 1)]), "#b", 6);
+        assert!(l.schedule(1, None, None).grants.is_empty());
+        assert!(l.retarget(a, Needs::of(&[("node:n", 1)])));
+        assert_eq!(l.rank_of(a), Some(rank(1, 1, 1)));
+        let order: Vec<u64> = l.snapshot().waiting.iter().map(|r| r.id).collect();
+        assert_eq!(order, vec![a, b]);
+        assert_eq!(l.schedule(2, None, None).grants, vec![a]);
+        assert!(!l.retarget(a, Needs::of(&[("node:n", 1)])));
+        assert!(l.is_waiting(b));
     }
 }

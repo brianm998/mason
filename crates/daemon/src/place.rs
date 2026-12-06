@@ -752,6 +752,30 @@ pub fn node_room_for(
     best_node(&f.nodes).cloned()
 }
 
+/// The node a suite request that waits for GitHub runner units may move to now, or `None`
+/// (`[nodes] prefer = "github"`, a suite that must stay on this machine or is placed here, a
+/// macOS suite and no node with Xcode, no node covering it or none with a unit left after
+/// `spoken_for` (the units already promised to other requests, by node id)). The node chosen is
+/// the one [`best_node`] picks, so a warm node comes first.
+pub fn hop_room(
+    d: &Daemon,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+    spoken_for: &dyn Fn(&str) -> u32,
+) -> Option<NodeRoom> {
+    let mut f = facts_for(d, project, task, suite);
+    if f.prefer_github || shared_stay(&f).is_some() || matches!(decide(&f), Place::Local { .. }) {
+        return None;
+    }
+    let macos = suite.runs_on.as_ref().is_some_and(|r| r.contains("macos"));
+    f.nodes.retain_mut(|n| {
+        n.free = n.free.saturating_sub(spoken_for(&n.nid));
+        n.free > 0 && (!macos || crate::nodes::has_xcode(d, &n.nid))
+    });
+    best_node(&f.nodes).cloned()
+}
+
 /// The decision when at least one node has room. A project need not have a `[remote_runs]`: a
 /// node is a target by itself. The modes keep their meaning, with "remote" read as "off this
 /// machine": `remote` is a node, else GitHub; `favor-local` stays here until this machine is
@@ -1414,6 +1438,12 @@ static STICKY: Mutex<BTreeMap<StickyKey, (Place, u64)>> = Mutex::new(BTreeMap::n
 
 /// Forget the standing placement of a run that is over, so the next one is decided afresh.
 pub fn forget(project: &str, task: Option<u64>, suite: &str, kind: &'static str) {
+    MOVED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(
+        project.to_string(),
+        task.unwrap_or(0),
+        suite.to_string(),
+        kind,
+    ));
     STICKY.lock().unwrap_or_else(|e| e.into_inner()).remove(&(
         project.to_string(),
         task.unwrap_or(0),
@@ -1449,6 +1479,45 @@ pub fn keep_or_move(prev: &(Place, u64), now: u64, f: &Facts) -> Option<Place> {
     }
 }
 
+/// How long a move from the GitHub line to a node stands: the run goes where it was moved, so the
+/// calls it makes agree with the unit its lease holds.
+const MOVED_MS: u64 = 600_000;
+
+static MOVED: Mutex<BTreeMap<StickyKey, (Place, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Record that a test step's run waiting for GitHub runner units was moved to node `nid`, after
+/// `waited_ms`. It is the run's placement from now on ([`place_of`]) and shows in [`seen`] with
+/// the reason. Returns the placement.
+pub fn moved_to_node(
+    project: &str,
+    task: Option<u64>,
+    suite: &str,
+    nid: &str,
+    name: &str,
+    waited_ms: u64,
+) -> Place {
+    let place = Place::Node {
+        nid: nid.to_string(),
+        name: name.to_string(),
+        from: Source::Suite,
+        why: format!(
+            "moved from the GitHub line to node {name}: it had room after {} min",
+            waited_ms / 60_000
+        ),
+    };
+    MOVED.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        (
+            project.to_string(),
+            task.unwrap_or(0),
+            suite.to_string(),
+            "suite",
+        ),
+        (place.clone(), now_ms()),
+    );
+    note(project, task, suite, "suite", &place);
+    place
+}
+
 /// Decide for a suite of a project and remember it.
 pub fn place_of(
     d: &Daemon,
@@ -1466,6 +1535,16 @@ pub fn place_of(
     );
     let balanced = f.spill.is_some() || f.remote_spill.is_some();
     let now = now_ms();
+    let moved = MOVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|(_, at)| now.saturating_sub(*at) <= MOVED_MS)
+        .map(|(p, _)| p.clone());
+    if let Some(p) = moved {
+        note(project, task, &suite.name, kind, &p);
+        return p;
+    }
     if balanced {
         let prev = STICKY
             .lock()
@@ -2531,5 +2610,39 @@ mod tests {
         assert_eq!(why, "this machine held for heat (die 94 C)");
         // A slot the run does not use is not looked at.
         assert_eq!(cannot_run_here(&at(None, 0, 3), &BTreeMap::new()), None);
+    }
+
+    /// #1956: a run moved from the GitHub line to a node is a node placement that says why, is
+    /// the one `seen` lists, and is forgotten with the run.
+    #[test]
+    fn a_run_moved_to_a_node_says_so_and_is_forgotten_with_the_run() {
+        let p = moved_to_node(
+            "pmv",
+            Some(9_001),
+            "cargo-workspace",
+            "n1",
+            "marmot",
+            7 * 60_000,
+        );
+        assert!(matches!(&p, Place::Node { nid, .. } if nid == "n1"));
+        assert!(
+            p.text()
+                .ends_with("moved from the GitHub line to node marmot: it had room after 7 min"),
+            "{}",
+            p.text()
+        );
+        let seen = seen(Some(9_001));
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["where"], "node");
+        assert!(seen[0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("moved from the GitHub line"));
+        forget("pmv", Some(9_001), "cargo-workspace", "suite");
+        assert!(MOVED
+            .lock()
+            .unwrap()
+            .get(&("pmv".into(), 9_001, "cargo-workspace".into(), "suite"))
+            .is_none());
     }
 }

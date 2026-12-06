@@ -60,6 +60,7 @@ mod fetch_alert;
 mod fetch_stall;
 mod foreign_instructions;
 mod gates;
+mod gha_hop;
 mod health;
 mod history_cap;
 mod host_loss;
