@@ -1862,7 +1862,9 @@ pub enum Holds {
     /// (test and review), not by a person at the end.
     #[default]
     Review,
-    /// The task waits for the owner's approval of the diff (the Stage 17 behavior).
+    /// The task waits for the owner's approval of the diff (the Stage 17 behavior), unless the
+    /// owner approved its protected file changes in advance (`mason task approve-protected`).
+    /// The advance approval never covers a weakening finding or an unreadable change.
     Owner,
 }
 

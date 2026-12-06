@@ -4363,6 +4363,44 @@ impl Store {
         Ok(self.hold(task)?.expect("just written"))
     }
 
+    /// Turn the owner's "approve protected file changes" for a task on or off (task 1714).
+    /// Keyed by task, so a restart or a retry keeps it and `clear_hold` leaves it.
+    pub fn set_protected_approval(
+        &self,
+        task: u64,
+        on: bool,
+        who: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let w = who.to_string();
+        self.write(move |c| {
+            if on {
+                c.execute(
+                    "INSERT OR REPLACE INTO protected_approvals(task, by, at) VALUES (?1,?2,?3)",
+                    params![task as i64, w, now_ms as i64],
+                )?;
+            } else {
+                c.execute(
+                    "DELETE FROM protected_approvals WHERE task = ?1",
+                    params![task as i64],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Who approved the task's protected-file change in advance, if anyone.
+    pub fn protected_approval(&self, task: u64) -> Result<Option<String>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT by FROM protected_approvals WHERE task = ?1",
+                params![task as i64],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
     pub fn hold(&self, task: u64) -> Result<Option<HoldRow>, StoreError> {
         self.read(move |c| {
             c.query_row(
