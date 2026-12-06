@@ -6894,7 +6894,7 @@ mod tests {
         st.collected = true;
         st.save(&col);
         let b = crate::sched::tests::runner_broker(root.path(), 18, 1, 0);
-        let found = reconcile_out_runs_in(&b, &[logs.clone()]);
+        let found = reconcile_out_runs_in(&b, std::slice::from_ref(&logs));
         assert_eq!(found, vec![out.clone()]);
         assert_eq!(
             b.adopted_remote(),
@@ -6905,7 +6905,7 @@ mod tests {
             units_for("ubuntu-latest", 4)
         );
         // A second pass counts nothing twice.
-        assert!(reconcile_out_runs_in(&b, &[logs.clone()]).is_empty());
+        assert!(reconcile_out_runs_in(&b, std::slice::from_ref(&logs)).is_empty());
         // The run completing frees the units at the next probe.
         let mut st = State::load(&out).unwrap();
         st.collected = true;
@@ -6927,7 +6927,7 @@ mod tests {
         grant.note_hold(&root.path().join("remote-holds"), id);
         assert!(grant.holds_for(&units_for("ubuntu-latest", 2)));
         let b = crate::sched::tests::runner_broker(root.path(), 18, 1, 0);
-        assert!(reconcile_out_runs_in(&b, &[logs.clone()]).is_empty());
+        assert!(reconcile_out_runs_in(&b, std::slice::from_ref(&logs)).is_empty());
         let empty = Grant::attached();
         empty.note_hold(&root.path().join("remote-holds"), id);
         assert!(!empty.holds_for(&units_for("ubuntu-latest", 2)));

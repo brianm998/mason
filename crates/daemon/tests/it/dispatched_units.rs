@@ -62,7 +62,8 @@ fn a_dispatched_run_with_no_holder_is_counted_until_its_record_ends() {
     let rec = dir.join("t1688r1-check-exit-scripts3.remote");
     record(&rec, false);
     let before = w.d.broker.used("gha");
-    let found = mason_daemon::remote::reconcile_out_runs_in(&w.d.broker, &[dir.clone()]);
+    let found =
+        mason_daemon::remote::reconcile_out_runs_in(&w.d.broker, std::slice::from_ref(&dir));
     assert_eq!(found, vec![rec.clone()]);
     assert_eq!(
         w.d.broker.used("gha"),
@@ -70,7 +71,10 @@ fn a_dispatched_run_with_no_holder_is_counted_until_its_record_ends() {
         "the run's four jobs are counted"
     );
     // Counted once, however many times it is looked at.
-    assert!(mason_daemon::remote::reconcile_out_runs_in(&w.d.broker, &[dir.clone()]).is_empty());
+    assert!(
+        mason_daemon::remote::reconcile_out_runs_in(&w.d.broker, std::slice::from_ref(&dir))
+            .is_empty()
+    );
     assert_eq!(w.d.broker.used("gha"), before + 4);
     // The run ends: its units are freed by the broker's own probe.
     record(&rec, true);
