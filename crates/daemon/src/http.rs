@@ -2532,6 +2532,8 @@ async fn update_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     "advice": a.advice, "headline": a.headline, "why": a.why, "next_cycle": a.next_cycle,
                 })),
                 "phase": s.phase, "target": s.target, "error": s.error, "log": s.log,
+                // Where the build ran and how long it took (#1953).
+                "build_where": s.build_where, "build_secs": s.build_secs,
                 // Where each paired node's update stands (`node_fleet`).
                 "nodes": crate::node_fleet::states_json(&d2),
             })
