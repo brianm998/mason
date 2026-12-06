@@ -2105,6 +2105,17 @@ pub(crate) const CARGO_ONLY_PASSED_ENV: &str = "MASON_CARGO_ONLY_PASSED";
 /// filters go to the end of the template, so the addition cannot live in the template. The helper
 /// is optional: a project without scripts/cargo-only.sh gets nothing added to its status.
 pub(crate) fn with_cargo_only(cmd: &str) -> String {
+    with_cargo_only_for(cmd, None)
+}
+
+/// [`with_cargo_only`] for a run whose exit scripts are named (`only`, space-separated paths): the
+/// helper reads them as the runner reads `MASON_EXIT_ONLY`, so the cargo tests it adds are those of
+/// the scripts that run (a develop check's own, decision 1709). Set for the helper alone, not for
+/// the cargo run, whose tests drive the runner themselves.
+pub(crate) fn with_cargo_only_for(cmd: &str, only: Option<&str>) -> String {
+    let only = only.map_or(String::new(), |o| {
+        format!("MASON_EXIT_ONLY='{}' ", o.replace('\'', "'\\''"))
+    });
     // The run's stdout is copied to a file for cargo-only.sh, which answers a line from the tests
     // that passed in this run (#1584); the status is kept through a file, as a pipe loses it. A
     // run that ends without writing it counts as red.
@@ -2114,7 +2125,7 @@ pub(crate) fn with_cargo_only(cmd: &str) -> String {
          {{ {{ {cmd}\n}}; echo $? > \"$mason_wrap_rc\"; }} | tee \"$mason_wrap_log\"; \
          mason_wrap_co=$(cat \"$mason_wrap_rc\"); \
          if [ -f scripts/cargo-only.sh ]; then \
-         MASON_CARGO_ONLY_RUN_LOG=\"$mason_wrap_log\" MASON_CARGO_ONLY_CARGO_ARGS=\"{args}\" \
+         {only}MASON_CARGO_ONLY_RUN_LOG=\"$mason_wrap_log\" MASON_CARGO_ONLY_CARGO_ARGS=\"{args}\" \
          bash scripts/cargo-only.sh run || mason_wrap_co=$?; fi; \
          rm -f \"$mason_wrap_log\" \"$mason_wrap_rc\"; exit $mason_wrap_co"
     )
@@ -10581,6 +10592,26 @@ mod debt_units_tests {
         );
         assert!(c.contains("bash scripts/cargo-only.sh run"), "{c}");
         assert!(c.ends_with("exit $mason_wrap_co"), "{c}");
+        assert!(!c.contains("MASON_EXIT_ONLY"), "{c}");
+    }
+
+    #[test]
+    fn a_checks_own_scripts_are_given_to_the_cargo_only_helper_alone() {
+        let c = with_cargo_only_for(
+            "cargo test -p x",
+            Some("scripts/exit/s1.sh scripts/exit/s2.sh"),
+        );
+        // Set for the helper's call, after the cargo run has ended: not for the run's tests.
+        let at = c
+            .find(
+                "MASON_EXIT_ONLY='scripts/exit/s1.sh scripts/exit/s2.sh' MASON_CARGO_ONLY_RUN_LOG",
+            )
+            .unwrap();
+        assert!(at > c.find("{ cargo test -p x\n}").unwrap(), "{c}");
+        assert_eq!(
+            with_cargo_only_for("cargo test -p x", None),
+            with_cargo_only("cargo test -p x")
+        );
     }
 
     #[test]
