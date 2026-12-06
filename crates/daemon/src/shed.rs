@@ -9,8 +9,12 @@
 //! at 07:18 and 07:40 (as on 2026-11-17, 11-18, 11-25 and 11-26). So while the package has been
 //! power-limited for [`SHED_AFTER_MS`], or the die is over the gate's hard ceiling (its limit
 //! plus 2 °C), every running local step host that is not an agent session has its process tree
-//! stopped (SIGSTOP), and so do the commands of tasks' `mason run`s. A person's own `mason run`
-//! and the agents' sessions are left alone. Once neither has held for [`CLEAR_MS`], they are
+//! stopped (SIGSTOP), and so do the commands of tasks' `mason run`s, but only a tree that is
+//! making heat: one that used at least [`HEAVY_PERMILLE`] of a core since the last look. A tree
+//! that mostly waits (a test sleeping on a timer, a step blocked on the network) goes on. A
+//! power limit alone starts a hold only while the machine is busy ([`crate::thermal::loaded`]):
+//! the SMC can keep the package power-limited for hours with the CPU quiet, and the machine runs
+//! fine like that. A person's own `mason run` and the agents' sessions are left alone. Once neither has held for [`CLEAR_MS`], they are
 //! continued (SIGCONT). One hold lasts at most [`MAX_HOLD_MS`]: if the heat outlasts it with
 //! MASON's work stopped, the heat is not MASON's, and the work goes on, with no new hold for
 //! [`REST_MS`].
@@ -39,6 +43,9 @@ pub const MAX_HOLD_MS: u64 = 20 * 60_000;
 pub const REST_MS: u64 = 10 * 60_000;
 /// How often the shed looks.
 pub const EVERY: Duration = Duration::from_secs(5);
+/// A tree is stopped for heat only when it used at least this much CPU since the last look, in
+/// thousandths of one core: a whole core.
+pub const HEAVY_PERMILLE: u64 = 1000;
 
 /// Why the machine is too hot for the work running on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,9 +66,15 @@ impl Why {
 }
 
 /// The reading that calls for stopping running work, if any. `max_c` is the gate's die limit
-/// (0: the die is ignored); the ceiling is 2 °C over it, as for the self-update build.
-pub fn why_hot(die_c: Option<f32>, limited_ms: Option<u64>, max_c: u32) -> Option<Why> {
-    if let Some(ms) = limited_ms.filter(|ms| *ms >= SHED_AFTER_MS) {
+/// (0: the die is ignored); the ceiling is 2 °C over it, as for the self-update build. A power
+/// limit counts only while the machine is `loaded` ([`crate::thermal::loaded`]).
+pub fn why_hot(
+    die_c: Option<f32>,
+    limited_ms: Option<u64>,
+    loaded: bool,
+    max_c: u32,
+) -> Option<Why> {
+    if let Some(ms) = limited_ms.filter(|ms| loaded && *ms >= SHED_AFTER_MS) {
         return Some(Why::Limited(ms));
     }
     let ceiling = max_c + 2;
@@ -141,6 +154,29 @@ pub fn to_stop(procs: &[Proc], t: &Target, own: u32) -> Vec<u32> {
         .collect()
 }
 
+/// The CPU `t`'s tree used since the last look, in thousandths of a core: `prev` is each
+/// process's CPU time then, `elapsed_ms` the time since. A process new since then counts all its
+/// CPU time; a tree already stopped uses none. `None` without an earlier look. Pure.
+pub fn tree_permille(
+    procs: &[Proc],
+    prev: Option<&BTreeMap<u32, u64>>,
+    root: u32,
+    elapsed_ms: u64,
+) -> Option<u64> {
+    let prev = prev?;
+    if elapsed_ms == 0 {
+        return None;
+    }
+    let used: u64 = tree_of(procs, root)
+        .iter()
+        .map(|p| {
+            p.cpu_ms
+                .saturating_sub(prev.get(&p.pid).copied().unwrap_or(0))
+        })
+        .sum();
+    Some(used * 1000 / elapsed_ms)
+}
+
 /// A process the shed stopped: its start time, so a reused pid is never continued.
 #[derive(Clone, Debug)]
 struct Held {
@@ -169,6 +205,8 @@ struct Inner {
     hosts: BTreeMap<PathBuf, HostHold>,
     /// While a hold is on: what began it, and when.
     status: Option<Status>,
+    /// The last look: when, and each process's CPU time then.
+    last: Option<(u64, BTreeMap<u32, u64>)>,
 }
 
 /// The shed's state, shared with the stall watchers and the alerts.
@@ -303,9 +341,16 @@ fn record_hosts(hosts: &BTreeMap<PathBuf, HostHold>, now: u64) {
 /// One reading: decide, then stop or continue.
 pub fn tick(d: &Daemon, shed: &Shed, now: u64) {
     let (die, limited_ms, _) = d.broker.thermal_smc();
-    let hot = why_hot(die, limited_ms, d.broker.thermal_max_c());
+    // Read before taking the shed's lock: the broker's lock is never taken under it.
+    let busy = d.broker.cpu_busy_pct();
     let mut st = shed.lock();
+    // Once work is stopped the machine goes quiet; that must not end the hold by itself.
+    let loaded = crate::thermal::loaded(busy, !st.held.is_empty());
+    let hot = why_hot(die, limited_ms, loaded, d.broker.thermal_max_c());
     let was = st.status.is_some();
+    let procs = read_ps();
+    let last = st.last.take();
+    st.last = Some((now, procs.iter().map(|p| (p.pid, p.cpu_ms)).collect()));
     match st.decider.next(now, hot) {
         Decision::Idle => {}
         Decision::Hold { since } => {
@@ -318,9 +363,15 @@ pub fn tick(d: &Daemon, shed: &Shed, now: u64) {
                     why,
                 });
             }
-            let procs = read_ps();
             let own = std::process::id();
             for t in targets(d) {
+                // Only a tree making heat; one that mostly waits goes on.
+                let rate = last.as_ref().and_then(|(at, prev)| {
+                    tree_permille(&procs, Some(prev), t.root, now.saturating_sub(*at))
+                });
+                if rate.is_none_or(|r| r < HEAVY_PERMILLE) {
+                    continue;
+                }
                 let pids = to_stop(&procs, &t, own);
                 if pids.is_empty() {
                     continue;
@@ -367,7 +418,9 @@ pub fn tick(d: &Daemon, shed: &Shed, now: u64) {
         }
     }
     let changed = was != st.status.is_some();
+    let holding = !st.held.is_empty();
     drop(st);
+    d.broker.set_shed_holding(holding);
     // The alert came or went: wake the sockets.
     if changed {
         d.poke();
@@ -414,18 +467,78 @@ mod tests {
 
     #[test]
     fn work_is_held_only_after_a_minute_of_power_limiting_or_over_the_ceiling() {
-        assert_eq!(why_hot(Some(80.0), Some(30_000), 90), None);
+        assert_eq!(why_hot(Some(80.0), Some(30_000), true, 90), None);
         assert_eq!(
-            why_hot(Some(80.0), Some(SHED_AFTER_MS), 90),
+            why_hot(Some(80.0), Some(SHED_AFTER_MS), true, 90),
             Some(Why::Limited(SHED_AFTER_MS))
         );
-        assert_eq!(why_hot(Some(92.0), None, 90), None, "at the ceiling");
+        assert_eq!(why_hot(Some(92.0), None, true, 90), None, "at the ceiling");
         assert_eq!(
-            why_hot(Some(92.6), None, 90),
+            why_hot(Some(92.6), None, true, 90),
             Some(Why::Die { c: 93, ceiling: 92 })
         );
-        assert_eq!(why_hot(Some(120.0), None, 0), None, "die limit off");
-        assert_eq!(why_hot(None, None, 90), None);
+        assert_eq!(why_hot(Some(120.0), None, true, 0), None, "die limit off");
+        assert_eq!(why_hot(None, None, true, 90), None);
+    }
+
+    #[test]
+    fn a_power_limit_with_the_cpu_quiet_stops_nothing_but_a_hot_die_does() {
+        let quiet = crate::thermal::loaded(Some(5), false);
+        assert!(!quiet);
+        assert_eq!(why_hot(Some(77.0), Some(60 * MIN), quiet, 90), None);
+        assert_eq!(
+            why_hot(Some(93.0), Some(60 * MIN), quiet, 90),
+            Some(Why::Die { c: 93, ceiling: 92 })
+        );
+        let busy = crate::thermal::loaded(Some(crate::thermal::HEAT_BUSY_PCT), false);
+        assert_eq!(
+            why_hot(Some(77.0), Some(SHED_AFTER_MS), busy, 90),
+            Some(Why::Limited(SHED_AFTER_MS))
+        );
+        // Quiet because the shed stopped the heat: the limit still counts.
+        let holding = crate::thermal::loaded(Some(5), true);
+        assert_eq!(
+            why_hot(Some(77.0), Some(SHED_AFTER_MS), holding, 90),
+            Some(Why::Limited(SHED_AFTER_MS))
+        );
+        assert!(crate::thermal::loaded(None, false), "no reading: as before");
+    }
+
+    fn pc(pid: u32, ppid: u32, cpu_ms: u64) -> Proc {
+        Proc {
+            pid,
+            ppid,
+            pgid: pid,
+            cpu_ms,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn only_a_tree_burning_a_core_counts_as_heavy() {
+        // 10 -> 11, 12; 20 alone. Five seconds pass.
+        let prev: BTreeMap<u32, u64> = [(10, 0), (11, 1_000), (20, 500)].into_iter().collect();
+        let procs = [
+            pc(10, 1, 100),
+            pc(11, 10, 5_000),
+            pc(12, 11, 2_000), // new since the last look: all of it counts
+            pc(20, 1, 600),
+        ];
+        // 100 + 4000 + 2000 ms in 5 s: 1.22 cores.
+        assert_eq!(tree_permille(&procs, Some(&prev), 10, 5_000), Some(1_220));
+        // 100 ms in 5 s: a waiting test.
+        assert_eq!(tree_permille(&procs, Some(&prev), 20, 5_000), Some(20));
+        assert!(tree_permille(&procs, Some(&prev), 20, 5_000).unwrap() < HEAVY_PERMILLE);
+        assert_eq!(
+            tree_permille(&procs, None, 10, 5_000),
+            None,
+            "no earlier look"
+        );
+        assert_eq!(
+            tree_permille(&procs, Some(&prev), 99, 5_000),
+            Some(0),
+            "gone"
+        );
     }
 
     #[test]
