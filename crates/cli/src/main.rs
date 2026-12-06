@@ -55,6 +55,7 @@ mod progress;
 mod prompts;
 mod provider_bench;
 mod provider_test;
+mod release;
 mod remote;
 mod remove;
 mod resources;
@@ -93,6 +94,8 @@ mason: command-line client for the MASON pipeline
   mason task brief <id>               the recovery brief a hand-off left on a failed or stuck task (what failed, what was tried, how to resume)
   mason task diagnosis <id> [apply|dismiss N]   what the diagnosis agent said about a failed task;
                                       apply (its recommended option) or dismiss a pending one
+  mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
+                                      advance (holds = owner), or stop doing so
   mason task waive-weakening <id>           owner only: accept the branch's weakening findings for
                                       its current diff (a later commit needs a new waiver)
   mason task approve <id> [--priority P]   let a proposed or deferred task start (queued at P: urgent,
@@ -209,7 +212,7 @@ mason: command-line client for the MASON pipeline
   mason editor show|op|undo|redo|discard|simulate|apply [--project P]   the pipeline editor, without a screen
   mason definition show [--project P] | reload [--project P]
   mason project reload [--project P]      re-read ~/.config/mason/projects/P.toml, no restart
-  mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10; VALUE `none` unsets it); applies at once
+  mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10, the tasks in flight not counting those waiting to land; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
   mason node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]
@@ -223,6 +226,8 @@ mason: command-line client for the MASON pipeline
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
+  mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
+  mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
   mason self                          MASON on its own repository: limits, and changes held for you
@@ -834,6 +839,10 @@ fn main() {
             outside_args(&mut a).unwrap_or_else(|| die("name the pipeline: --pipeline starpipe"));
         finish(&a);
         resources::hold(&d, uses, &label, pid, &outside).unwrap_or_else(|e| die(&e));
+        return;
+    }
+    if cmd == "release" {
+        release::run(&mut a, &d, json_out);
         return;
     }
     if cmd == "node" {
@@ -4415,6 +4424,26 @@ fn main() {
                         Some(p) => println!("Approved task #{id} at priority {p}"),
                         None => println!("Approved task #{id}"),
                     }
+                }
+                "approve-protected" => {
+                    let id = task_id(&mut a);
+                    let off = a.flag("--off");
+                    finish(&a);
+                    if std::env::var("MASON_AS").is_err() {
+                        if let Ok(u) = std::env::var("USER") {
+                            std::env::set_var("MASON_AS", u);
+                        }
+                    }
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/approve-protected"),
+                        Some(&json!({"on": !off})),
+                    ));
+                    println!(
+                        "Task #{id}: approve protected file changes {} ({})",
+                        if off { "off" } else { "on" },
+                        r["effect"].as_str().unwrap_or("")
+                    );
                 }
                 "waive-weakening" => {
                     let id = task_id(&mut a);

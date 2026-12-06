@@ -1,0 +1,761 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The `github-actions` release provider (task 1689, decision 1674).
+//!
+//! A release build is the runs of the train's workflows on the tag. [`GitHubRelease`] starts
+//! them (a `workflow_dispatch` of each, or nothing when the tag push the workflows listen to
+//! is the start), then finds each workflow's run by **file, `head_sha`, tag ref and start
+//! time**, never by the tag name alone: a reused tag name would otherwise latch onto an old
+//! red run. Jobs and steps are mapped onto the release steps through the train's table;
+//! `::release-step` lines in a finished job's log are read for display only and decide
+//! nothing. Required workflows decide the evidence, best-effort ones only add warnings.
+//!
+//! Nothing here publishes: `delete_draft` refuses a published release, and no request sets
+//! `draft` to false.
+
+use crate::github::{iso_ms, ActionJob, GitHub, WorkflowRun};
+use mason_adapter_api::release_provider::*;
+use mason_adapter_api::service::{ApiError, ErrorKind};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// The eight steps of a build run (`docs/releases.md`).
+pub const STEPS: [&str; 8] = [
+    "releasable",
+    "gate",
+    "version",
+    "bump",
+    "push",
+    "build",
+    "destinations",
+    "draft",
+];
+
+/// Most bytes of an artifact or asset downloaded to be hashed.
+const HASH_CAP: u64 = 512 * 1024 * 1024;
+/// Most bytes of a job log read.
+const LOG_CAP: u64 = 4 * 1024 * 1024;
+/// A run may be created a little before the clock MASON noted at the start.
+const SLACK_MS: u64 = 60_000;
+
+/// One workflow of the train.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrainWorkflow {
+    /// The file under `.github/workflows`, `ios.yml`.
+    pub file: String,
+    /// A required workflow decides the outcome; a best-effort one only warns.
+    pub required: bool,
+}
+
+/// The names of the dispatch inputs the train's workflows take. `None`: not sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrainInputs {
+    pub version: Option<String>,
+    pub build: Option<String>,
+    pub git_ref: Option<String>,
+    pub dry_run: Option<String>,
+}
+
+/// How a build is started and how its jobs and steps read as release steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Train {
+    pub workflows: Vec<TrainWorkflow>,
+    /// `true`: dispatch each workflow. `false`: the tag push starts them.
+    pub dispatch: bool,
+    pub inputs: TrainInputs,
+    /// A job or step name, and the release step it is: one of [`STEPS`], or
+    /// `destinations:<name>` for one destination.
+    pub steps: Vec<(String, String)>,
+}
+
+/// Whether `s` names a release step (`destinations:<name>` included).
+pub fn valid_step(s: &str) -> bool {
+    STEPS.contains(&s)
+        || s.strip_prefix("destinations:")
+            .is_some_and(|n| !n.trim().is_empty())
+}
+
+impl Train {
+    /// What is wrong with the table, naming the key.
+    pub fn check(&self) -> Result<(), String> {
+        if !self.workflows.iter().any(|w| w.required) {
+            return Err("`workflows` must list at least one required workflow".into());
+        }
+        for (k, v) in &self.steps {
+            if !valid_step(v) {
+                return Err(format!(
+                    "`steps` maps {k:?} to {v:?}, which is not a release step ({} or `destinations:<name>`)",
+                    STEPS.join(", ")
+                ));
+            }
+        }
+        if !self.steps.iter().any(|(_, v)| v == "draft") {
+            return Err("`steps` has no entry mapped to `draft`".into());
+        }
+        Ok(())
+    }
+
+    fn step_of(&self, name: &str) -> Option<&str> {
+        self.steps
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// The address `start` returns: enough to find the runs again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Run {
+    tag: String,
+    sha: String,
+    since_ms: u64,
+}
+
+impl Run {
+    fn parse(r: &RunRef) -> Result<Run, ApiError> {
+        let v: Value = serde_json::from_str(&r.0)
+            .map_err(|_| ApiError::new(ErrorKind::Invalid, "the run address is not ours"))?;
+        let s = |k: &str| v[k].as_str().map(String::from);
+        match (s("tag"), s("sha")) {
+            (Some(tag), Some(sha)) => Ok(Run {
+                tag,
+                sha,
+                since_ms: v["since_ms"].as_u64().unwrap_or(0),
+            }),
+            _ => Err(ApiError::new(
+                ErrorKind::Invalid,
+                "the run address has no tag or sha",
+            )),
+        }
+    }
+
+    fn to_ref(&self) -> RunRef {
+        RunRef(json!({"tag": self.tag, "sha": self.sha, "since_ms": self.since_ms}).to_string())
+    }
+}
+
+/// A workflow of the train and the run found for it.
+struct Seen {
+    wf: TrainWorkflow,
+    run: Option<WorkflowRun>,
+    jobs: Vec<ActionJob>,
+}
+
+/// A job or step that is a release step, as it stands.
+struct Item {
+    step: String,
+    state: RunState,
+    started: bool,
+}
+
+pub struct GitHubRelease {
+    pub gh: GitHub,
+    pub train: Train,
+    /// Where downloads to be hashed go; removed after use.
+    pub scratch: PathBuf,
+    /// Per finished job: its `::release-step` lines and the end of its log.
+    logs: Mutex<HashMap<u64, (Vec<String>, String)>>,
+    hash_warnings: Mutex<Vec<String>>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn invalid(m: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorKind::Invalid, m)
+}
+
+fn state_of(status: &str, conclusion: Option<&str>) -> RunState {
+    match status {
+        "completed" => match conclusion {
+            Some("success") => RunState::Succeeded,
+            Some("failure" | "timed_out" | "startup_failure" | "action_required") => {
+                RunState::Failed
+            }
+            Some("cancelled") => RunState::Cancelled,
+            // skipped, neutral, stale: it did not run.
+            _ => RunState::Pending,
+        },
+        "in_progress" => RunState::Running,
+        _ => RunState::Pending,
+    }
+}
+
+fn started(status: &str, conclusion: Option<&str>) -> bool {
+    status == "in_progress" || (status == "completed" && conclusion != Some("skipped"))
+}
+
+/// The worse of two displayed states.
+fn worse(a: RunState, b: RunState) -> RunState {
+    let rank = |s: RunState| match s {
+        RunState::Failed => 4,
+        RunState::Cancelled => 3,
+        RunState::Running => 2,
+        RunState::Pending => 1,
+        RunState::Succeeded => 0,
+    };
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// `::release-step <name> [started|succeeded|failed]` lines of a log, as `name state`.
+fn release_step_lines(log: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|l| {
+            let at = l.find("::release-step")?;
+            let mut w = l[at + "::release-step".len()..].split_whitespace();
+            let name = w.next()?;
+            let st = w.next().unwrap_or("succeeded");
+            Some(format!("{name} {st}"))
+        })
+        .collect()
+}
+
+fn hex_sha256(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl GitHubRelease {
+    pub fn new(gh: GitHub, train: Train, scratch: PathBuf) -> GitHubRelease {
+        GitHubRelease {
+            gh,
+            train,
+            scratch,
+            logs: Mutex::new(HashMap::new()),
+            hash_warnings: Mutex::new(vec![]),
+        }
+    }
+
+    /// The run of each workflow of the train for this build: on the tag, at the sha, created
+    /// no earlier than the start (less the slack). The newest such run.
+    fn seen(&self, r: &Run) -> Result<Vec<Seen>, ApiError> {
+        let mut out = vec![];
+        for wf in &self.train.workflows {
+            let run = self
+                .gh
+                .workflow_file_runs(&wf.file, &r.tag)?
+                .into_iter()
+                .find(|x| {
+                    x.sha == r.sha
+                        && matches!(x.event.as_str(), "push" | "workflow_dispatch")
+                        && x.created_ms + SLACK_MS >= r.since_ms
+                });
+            let jobs = match &run {
+                Some(x) => self.gh.remote_run_jobs(x.id)?,
+                None => vec![],
+            };
+            out.push(Seen {
+                wf: wf.clone(),
+                run,
+                jobs,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The jobs and steps of a run that are release steps.
+    fn items(&self, jobs: &[ActionJob]) -> Vec<Item> {
+        let mut v = vec![];
+        for j in jobs {
+            let c = j.conclusion.as_deref();
+            if let Some(s) = self.train.step_of(&j.name) {
+                v.push(Item {
+                    step: s.into(),
+                    state: state_of(&j.status, c),
+                    started: started(&j.status, c),
+                });
+            }
+            for st in &j.steps {
+                let c = st.conclusion.as_deref();
+                if let Some(s) = self.train.step_of(&st.name) {
+                    v.push(Item {
+                        step: s.into(),
+                        state: state_of(&st.status, c),
+                        started: started(&st.status, c),
+                    });
+                }
+            }
+        }
+        v
+    }
+
+    fn end_of(run: &WorkflowRun) -> Option<RunEnd> {
+        if run.status != "completed" {
+            return None;
+        }
+        Some(match run.conclusion.as_deref() {
+            Some("success") => RunEnd::Succeeded,
+            Some("failure" | "timed_out" | "startup_failure") => RunEnd::Failed,
+            Some("cancelled") => RunEnd::Cancelled,
+            _ => RunEnd::Unseen,
+        })
+    }
+
+    fn evidence_of(&self, seen: &[Seen]) -> RunEvidence {
+        let mut ends = vec![];
+        let mut running = false;
+        let mut upload_started = false;
+        let mut dests: Vec<(String, Vec<RunState>, bool)> = vec![];
+        let mut draft_complete = false;
+        for s in seen {
+            for it in self.items(&s.jobs) {
+                if it.step.starts_with("destinations") && it.started {
+                    upload_started = true;
+                }
+                if !s.wf.required {
+                    continue;
+                }
+                if it.step == "draft" && it.state == RunState::Succeeded {
+                    draft_complete = true;
+                }
+                if it.step.starts_with("destinations") {
+                    let name = it
+                        .step
+                        .strip_prefix("destinations:")
+                        .unwrap_or("destinations")
+                        .to_string();
+                    match dests.iter_mut().find(|d| d.0 == name) {
+                        Some(d) => {
+                            d.1.push(it.state);
+                            d.2 |= it.started;
+                        }
+                        None => dests.push((name, vec![it.state], it.started)),
+                    }
+                }
+            }
+            if !s.wf.required {
+                continue;
+            }
+            match s.run.as_ref().map(Self::end_of) {
+                Some(Some(e)) => ends.push(e),
+                _ => running = true,
+            }
+        }
+        let run = if running {
+            RunEnd::Running
+        } else if ends.contains(&RunEnd::Failed) {
+            RunEnd::Failed
+        } else if ends.contains(&RunEnd::Cancelled) {
+            RunEnd::Cancelled
+        } else if ends.contains(&RunEnd::Unseen) {
+            RunEnd::Unseen
+        } else {
+            RunEnd::Succeeded
+        };
+        let destinations = dests
+            .into_iter()
+            .map(|(name, states, any_started)| {
+                let state = if states.contains(&RunState::Failed) {
+                    DestinationState::Failed
+                } else if !any_started {
+                    DestinationState::NotAttempted
+                } else if states.iter().all(|s| *s == RunState::Succeeded) {
+                    DestinationState::Confirmed
+                } else {
+                    DestinationState::Unconfirmed
+                };
+                Destination { name, state }
+            })
+            .collect();
+        RunEvidence {
+            run,
+            upload_started,
+            destinations,
+            draft_complete,
+        }
+    }
+
+    /// `::release-step` lines and the log end of a finished job, read once.
+    fn job_log(&self, id: u64) -> Option<(Vec<String>, String)> {
+        if let Some(c) = self.logs.lock().ok()?.get(&id) {
+            return Some(c.clone());
+        }
+        let _ = std::fs::create_dir_all(&self.scratch);
+        let p = self.scratch.join(format!("job-{id}.log"));
+        let ok = self.gh.job_log_capped(id, &p, LOG_CAP).ok()?;
+        let text = ok.then(|| std::fs::read_to_string(&p).ok()).flatten();
+        let _ = std::fs::remove_file(&p);
+        let text = text?;
+        let v = (release_step_lines(&text), tail(&text, 20));
+        self.logs.lock().ok()?.insert(id, v.clone());
+        Some(v)
+    }
+
+    fn releases_of(&self, tag: &str) -> Result<Vec<Value>, ApiError> {
+        Ok(self
+            .gh
+            .releases()?
+            .into_iter()
+            .filter(|r| r["tag_name"].as_str() == Some(tag))
+            .collect())
+    }
+
+    fn warn_hash(&self, m: String) {
+        if let Ok(mut w) = self.hash_warnings.lock() {
+            if !w.contains(&m) {
+                w.push(m);
+            }
+        }
+    }
+
+    /// The sha256 of a download, and the file removed after.
+    fn hash_download(
+        &self,
+        name: &str,
+        get: impl FnOnce(&std::path::Path) -> Result<bool, ApiError>,
+    ) -> Option<String> {
+        let _ = std::fs::create_dir_all(&self.scratch);
+        let p = self.scratch.join("hash.part");
+        let r = get(&p);
+        let out = match r {
+            Ok(true) => hex_sha256(&p).ok(),
+            Ok(false) => {
+                self.warn_hash(format!("{name}: larger than the hash limit, no sha256"));
+                None
+            }
+            Err(e) => {
+                self.warn_hash(format!("{name}: no sha256 ({})", e.detail));
+                None
+            }
+        };
+        let _ = std::fs::remove_file(&p);
+        out
+    }
+}
+
+fn digest_hex(d: Option<&str>) -> Option<String> {
+    d.and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64)
+        .map(|h| h.to_ascii_lowercase())
+}
+
+impl ReleaseProvider for GitHubRelease {
+    fn name(&self) -> &'static str {
+        "github-actions"
+    }
+
+    fn plan(&self, r: &ReleaseRef) -> Result<Plan, ApiError> {
+        let mut p = Plan::default();
+        for w in &self.train.workflows {
+            let how = if self.train.dispatch {
+                format!("dispatch {} on {}", w.file, r.tag)
+            } else {
+                format!("the push of {} runs {}", r.tag, w.file)
+            };
+            p.would_run.push(if w.required {
+                how
+            } else {
+                format!("{how} (best effort)")
+            });
+            if let Err(e) = self.gh.workflow_active(&w.file) {
+                p.missing.push(format!("workflow {}: {}", w.file, e.detail));
+            }
+        }
+        Ok(p)
+    }
+
+    fn start(&self, r: &ReleaseRef) -> Result<RunRef, ApiError> {
+        let run = Run {
+            tag: r.tag.clone(),
+            sha: r.sha.clone(),
+            since_ms: now_ms(),
+        };
+        if self.train.dispatch {
+            let i = &self.train.inputs;
+            let mut inputs = vec![];
+            for (name, v) in [
+                (&i.version, r.version.clone()),
+                (&i.build, r.build.to_string()),
+                (&i.git_ref, r.tag.clone()),
+                (&i.dry_run, "false".to_string()),
+            ] {
+                if let Some(n) = name {
+                    inputs.push((n.clone(), v));
+                }
+            }
+            for w in &self.train.workflows {
+                self.gh.dispatch_workflow(&w.file, &r.tag, &inputs)?;
+            }
+        }
+        Ok(run.to_ref())
+    }
+
+    fn locate(&self, tag: &str, sha: &str) -> Result<Option<RunRef>, ApiError> {
+        let run = Run {
+            tag: tag.into(),
+            sha: sha.into(),
+            since_ms: 0,
+        };
+        let any = self.seen(&run)?.iter().any(|s| s.run.is_some());
+        Ok(any.then(|| run.to_ref()))
+    }
+
+    fn poll(&self, run: &RunRef) -> Result<RunSnapshot, ApiError> {
+        let r = Run::parse(run)?;
+        let seen = self.seen(&r)?;
+        let ev = self.evidence_of(&seen);
+        let mut steps: Vec<(String, RunState)> = vec![];
+        let mut jobs = vec![];
+        let mut warnings = vec![];
+        let mut log_tail = None;
+        for s in &seen {
+            for it in self.items(&s.jobs) {
+                match steps.iter_mut().find(|x| x.0 == it.step) {
+                    Some(x) => x.1 = worse(x.1, it.state),
+                    None => steps.push((it.step, it.state)),
+                }
+            }
+            for j in &s.jobs {
+                jobs.push(JobState {
+                    name: format!("{} / {}", s.wf.file, j.name),
+                    state: state_of(&j.status, j.conclusion.as_deref()),
+                });
+            }
+            if let Some(x) = &s.run {
+                if !s.wf.required {
+                    if let Some(RunEnd::Failed | RunEnd::Cancelled) = Self::end_of(x) {
+                        warnings.push(format!(
+                            "best-effort workflow {} ended {}",
+                            s.wf.file,
+                            x.conclusion.as_deref().unwrap_or("unknown")
+                        ));
+                    }
+                }
+            } else if s.wf.required {
+                warnings.push(format!("no run of {} seen yet", s.wf.file));
+            }
+            // Reported steps and the end of a failed job's log, from finished jobs.
+            for j in &s.jobs {
+                if j.status != "completed" || j.id == 0 {
+                    continue;
+                }
+                if let Some((lines, t)) = self.job_log(j.id) {
+                    for l in lines {
+                        let (n, st) = l.split_once(' ').unwrap_or((&l, "succeeded"));
+                        let state = match st {
+                            "failed" => RunState::Failed,
+                            "started" => RunState::Running,
+                            _ => RunState::Succeeded,
+                        };
+                        steps.push((format!("{n} (reported)"), state));
+                    }
+                    if j.conclusion.as_deref() == Some("failure") && log_tail.is_none() {
+                        log_tail = Some(t);
+                    }
+                }
+            }
+        }
+        steps.sort_by_key(|(n, _)| {
+            let base = n.split(':').next().unwrap_or(n);
+            STEPS.iter().position(|s| *s == base).unwrap_or(STEPS.len())
+        });
+        warnings.extend(
+            self.hash_warnings
+                .lock()
+                .map(|w| w.clone())
+                .unwrap_or_default(),
+        );
+        let state = match ev.run {
+            RunEnd::Running if seen.iter().all(|s| s.run.is_none()) => RunState::Pending,
+            RunEnd::Running => RunState::Running,
+            RunEnd::Succeeded => RunState::Succeeded,
+            RunEnd::Failed => RunState::Failed,
+            RunEnd::Cancelled => RunState::Cancelled,
+            RunEnd::Unseen => RunState::Pending,
+        };
+        Ok(RunSnapshot {
+            state,
+            steps: steps
+                .into_iter()
+                .map(|(name, state)| StepState { name, state })
+                .collect(),
+            jobs,
+            log_tail,
+            warnings,
+        })
+    }
+
+    fn artifacts(&self, run: &RunRef) -> Result<Vec<Artifact>, ApiError> {
+        let r = Run::parse(run)?;
+        let mut out = vec![];
+        for s in self.seen(&r)? {
+            let Some(x) = s.run else { continue };
+            for a in self
+                .gh
+                .run_artifacts(x.id)?
+                .into_iter()
+                .filter(|a| !a.expired)
+            {
+                let sha256 = digest_hex(a.digest.as_deref()).or_else(|| {
+                    self.hash_download(&a.name, |p| self.gh.artifact_capped(a.id, p, HASH_CAP))
+                });
+                out.push(Artifact {
+                    url: format!("{}/artifacts/{}", x.url, a.id),
+                    name: a.name,
+                    size: a.size,
+                    sha256,
+                });
+            }
+        }
+        for rel in self.releases_of(&r.tag)? {
+            for a in rel["assets"].as_array().into_iter().flatten() {
+                let name = a["name"].as_str().unwrap_or_default().to_string();
+                let sha256 = digest_hex(a["digest"].as_str()).or_else(|| {
+                    let id = a["id"].as_u64()?;
+                    self.hash_download(&name, |p| self.gh.download_release_asset(id, p, HASH_CAP))
+                });
+                out.push(Artifact {
+                    url: a["browser_download_url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    size: a["size"].as_u64().unwrap_or(0),
+                    name,
+                    sha256,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {
+        let r = Run::parse(run)?;
+        Ok(self.evidence_of(&self.seen(&r)?))
+    }
+
+    fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
+        let r = Run::parse(run)?;
+        for s in self.seen(&r)? {
+            if let Some(x) = s.run {
+                if Self::end_of(&x) == Some(RunEnd::Failed) {
+                    self.gh.rerun_failed(x.id)?;
+                }
+            }
+        }
+        Ok(run.clone())
+    }
+
+    fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {
+        let r = Run::parse(run)?;
+        let mut any = false;
+        for s in self.seen(&r)? {
+            if let Some(x) = s.run.filter(|x| x.status != "completed") {
+                self.gh.cancel_run(x.id)?;
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    /// The newest run of any train workflow on the tag. It has no start time to go by, so a
+    /// reused tag can still be answered with an old run: the caller holds the sha.
+    fn resume(&self, tag: &str) -> Result<Option<RunRef>, ApiError> {
+        let mut newest: Option<WorkflowRun> = None;
+        for w in &self.train.workflows {
+            if let Some(x) = self.gh.workflow_file_runs(&w.file, tag)?.into_iter().next() {
+                if newest.as_ref().is_none_or(|n| x.id > n.id) {
+                    newest = Some(x);
+                }
+            }
+        }
+        Ok(newest.map(|x| {
+            Run {
+                tag: tag.into(),
+                sha: x.sha,
+                since_ms: 0,
+            }
+            .to_ref()
+        }))
+    }
+
+    fn visibility(&self, tag: &str) -> Result<Visibility, ApiError> {
+        let rels = self.releases_of(tag)?;
+        let draft = |r: &Value| r["draft"].as_bool() == Some(true);
+        Ok(if rels.iter().any(|r| !draft(r)) {
+            Visibility::Published
+        } else if !rels.is_empty() {
+            Visibility::Draft
+        } else {
+            Visibility::Missing
+        })
+    }
+
+    fn delete_draft(&self, tag: &str, by: DeleteBy) -> Result<(), ApiError> {
+        let rels = self.releases_of(tag)?;
+        let draft = |r: &Value| r["draft"].as_bool() == Some(true);
+        if rels.iter().any(|r| !draft(r)) {
+            return Err(invalid(format!(
+                "the release of {tag} is published: it is never deleted"
+            )));
+        }
+        if rels.is_empty() {
+            return Err(ApiError::new(
+                ErrorKind::NotFound,
+                format!("{tag} has no draft"),
+            ));
+        }
+        if by == DeleteBy::RunnerFailedBeforeUpload {
+            for r in &rels {
+                let sha = r["target_commitish"].as_str().unwrap_or_default();
+                if !is_sha(sha) {
+                    return Err(invalid(format!(
+                        "the draft of {tag} does not name a commit: cannot tell its build failed before upload"
+                    )));
+                }
+                let run = Run {
+                    tag: tag.into(),
+                    sha: sha.into(),
+                    since_ms: 0,
+                };
+                if classify(&self.evidence_of(&self.seen(&run)?))
+                    != Some(Outcome::FailedBeforeUpload)
+                {
+                    return Err(invalid(format!(
+                        "the build of {tag} did not fail before upload: only the owner deletes its draft"
+                    )));
+                }
+            }
+        }
+        for r in &rels {
+            let id = r["id"]
+                .as_u64()
+                .ok_or_else(|| invalid("a release without an id"))?;
+            self.gh.delete_release(id)?;
+        }
+        Ok(())
+    }
+}
+
+/// `2026-12-05T10:00:00Z` in milliseconds, for fixtures and callers.
+pub fn ms_of(iso: &str) -> u64 {
+    iso_ms(iso)
+}

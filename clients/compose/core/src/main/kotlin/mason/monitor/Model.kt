@@ -951,6 +951,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         }
     }
 
+    /** The owner's "approve protected file changes" for one task (#1714). */
+    fun setProtectedApproval(task: Long, on: Boolean) =
+        raw("POST", "/tasks/$task/approve-protected", json = "{\"on\":$on}")
+
     fun raw(method: String, path: String, id: String = "", json: String = "") =
         send(Command(id = id, raw = Raw(method = method, path = path, json = json)))
 

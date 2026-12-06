@@ -352,6 +352,16 @@ pub enum AgentEvent {
         truncated: bool,
         turn: u32,
     },
+    /// A file write (`Edit` or `Write`) the harness refused: its permission mode denied it, so
+    /// nothing was written. Sent after the call's result arrives, with the change that was
+    /// asked for (`old` is `None` for a `Write`) and the harness's own words.
+    Denied {
+        tool: String,
+        path: String,
+        old: Option<String>,
+        new: String,
+        detail: String,
+    },
     /// The agent's own todo list, whole, each time it changes.
     Plan {
         items: Vec<PlanItem>,

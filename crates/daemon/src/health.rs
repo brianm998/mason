@@ -1449,6 +1449,7 @@ fn make_fix(
         files.len()
     );
     if !protected.is_empty() {
+        // The daemon never lands this fix: it waits for the owner to push it, in every mode.
         line.push_str(&format!(
             "; it changes protected paths and waits for your approval: {}",
             protected.join(", ")
