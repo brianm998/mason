@@ -1138,7 +1138,11 @@ pub fn snapshot(
             )?;
             // The exit scripts the coverage map selects for this change (decision 1658): the
             // runner cannot read the map, so the daemon decides here, where the history is.
-            if run_json.contains("run-changed-exit-scripts") {
+            // A command that names its scripts (a develop check's own, decision 1709, or a fast
+            // track) needs no selection.
+            if run_json.contains("run-changed-exit-scripts")
+                && !run_json.contains("MASON_EXIT_ONLY=")
+            {
                 let tree = g(&["write-tree"], None)?;
                 let map = crate::exitcov::load_fresh(crate::exitcov::now_secs());
                 if let Ok((sel, _)) = crate::exitcov::decide(&g, map.as_ref(), &mb, &tree, None) {
