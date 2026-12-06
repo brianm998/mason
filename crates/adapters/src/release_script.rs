@@ -440,6 +440,7 @@ impl ReleaseProvider for ScriptRelease {
             state,
             steps,
             jobs: Vec::new(),
+            warnings: Vec::new(),
             log_tail,
         })
     }
