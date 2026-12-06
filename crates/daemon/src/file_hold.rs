@@ -233,8 +233,12 @@ impl Daemon {
         if let Some(cap) = self.in_flight_hold(w, t.project) {
             return Some(crate::inflight::sentence(cap));
         }
-        if let Some(why) = self.pacing_hold(w, t, crate::usage::now_secs()) {
-            return Some(why);
+        // No account the provider proxy may use is free, held or unpaced (task 1641).
+        // Accounts that are only full keep the plain "waiting for a session" text.
+        if let crate::proxy::Choice::Wait { skipped } = self.proxy_choice(w, t) {
+            if skipped.iter().any(|(_, why)| !why.starts_with("full")) {
+                return Some(crate::proxy::wait_sentence(&skipped));
+            }
         }
         let (other, file) = self.file_hold(w, t)?;
         let limit = self.project(t.project).map_or(0, |p| p.hold_back_secs);

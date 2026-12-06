@@ -247,8 +247,7 @@ impl Daemon {
             .clone();
         let (mut n, mut tokens) = (0u32, 0u64);
         for t in w.tasks.values() {
-            if parked.contains(&t.id) && t.state.is_step() && self.account_of(t.project) == account
-            {
+            if parked.contains(&t.id) && t.state.is_step() && self.account_of_task(t) == account {
                 n += 1;
                 tokens += self
                     .store
@@ -304,28 +303,6 @@ impl Daemon {
             }
         }
         self.context_hold(w, account)
-    }
-
-    /// `pacing_hold` with the per-account facts looked up once per admission pass.
-    pub(crate) fn pacing_hold_cached(
-        &self,
-        w: &World,
-        t: &Task,
-        now: u64,
-        cache: &mut std::collections::HashMap<String, (Option<String>, Option<String>)>,
-    ) -> Option<String> {
-        let account = self.account_of(t.project);
-        let (pace, ctx) = cache
-            .entry(account.to_string())
-            .or_insert_with(|| (self.pace_hold(account, now), self.context_hold(w, account)));
-        let exempt = t.priority == Priority::Urgent
-            && !self.project(t.project).is_some_and(|p| p.pace_urgent);
-        if !exempt {
-            if let Some(p) = pace {
-                return Some(p.clone());
-            }
-        }
-        ctx.clone()
     }
 
     /// One line for `mason usage`: rate, projection, live and parked contexts, and why
