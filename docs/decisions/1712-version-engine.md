@@ -1,0 +1,21 @@
+# 1712: Version and build engine
+
+Status: implemented in task 1685.
+
+- **Pure engine, daemon facts.** The rules live in `crates/releases` and take their input as
+  data (tags, records, provider visibility, file values, floor, hook output). The daemon does
+  every read and runs the hooks (60 s limit; a failing hook is an error, never a silent skip).
+- **Tags by pattern.** A tag is an anchored match of the train's `tag` or `legacy_tags`
+  pattern (`{version}` = `X.Y.Z`, `{build}` = digits). Plain semver would read `-17` as a
+  pre-release.
+- **N.** The newest build is the highest build number's; with no numbers (a legacy history)
+  the highest version.
+- **Records.** Public and superseded records count as public; a record outranks the
+  provider. A tag with neither is public.
+- **No remote.** A project with no remote uses its local tags as the history; with a remote,
+  an unreadable remote is an error (the remote is the authority).
+- **Cargo.lock.** A Cargo.toml write changes the lock's entries that have no `source` and the
+  old version, then reads back; no such entry is an error.
+- **Crash lookup.** Core cannot see `mason-releases`, so the daemon fills the train's tag
+  names into `revision_candidates_with`; `revision_candidates` is unchanged.
+- `calver` default is the UTC date as `YYYY.MM.DD`.

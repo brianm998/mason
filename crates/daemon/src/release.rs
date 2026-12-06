@@ -16,57 +16,9 @@ pub const DEFAULT_API: &str = "https://api.github.com/repos/brianm998/mason";
 /// The page that picks the right installer for a visitor.
 pub const DEFAULT_PAGE: &str = "https://brianm998.github.io/mason/";
 
-/// A version, `X.Y.Z` with an optional `-pre` part (which sorts before the release).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version {
-    nums: (u64, u64, u64),
-    /// A pre-release is older than the same numbers without one.
-    final_release: bool,
-    pre: String,
-}
-
-impl Version {
-    /// `1.2.3`, `v1.2.3`, `1.2.3-rc1`. Anything else, including build metadata, is not one.
-    pub fn parse(s: &str) -> Option<Version> {
-        let s = s.strip_prefix('v').unwrap_or(s);
-        let (core, pre) = match s.split_once('-') {
-            Some((c, p)) => (c, Some(p)),
-            None => (s, None),
-        };
-        if let Some(p) = pre {
-            if p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
-                return None;
-            }
-        }
-        let mut it = core.split('.');
-        let mut n = || -> Option<u64> {
-            let p = it.next()?;
-            if p.is_empty() || p.len() > 9 || !p.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            p.parse().ok()
-        };
-        let nums = (n()?, n()?, n()?);
-        if it.next().is_some() {
-            return None;
-        }
-        Some(Version {
-            nums,
-            final_release: pre.is_none(),
-            pre: pre.unwrap_or_default().into(),
-        })
-    }
-
-    /// The name used for directories and `--runtime-sha`: without the `v`.
-    pub fn text(&self) -> String {
-        let (a, b, c) = self.nums;
-        if self.final_release {
-            format!("{a}.{b}.{c}")
-        } else {
-            format!("{a}.{b}.{c}-{}", self.pre)
-        }
-    }
-}
+/// A version, `X.Y.Z` with an optional `-pre` part; defined in `mason-releases`, which the
+/// release engine shares, and re-exported here so the update channel keeps its path.
+pub use mason_releases::Version;
 
 /// This build's own version, for a daemon that does not run from a runtime yet.
 pub fn own_version() -> String {
@@ -404,20 +356,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn versions_compare_as_numbers_and_prereleases_sort_first() {
-        let v = |s| Version::parse(s).unwrap();
-        assert!(v("0.10.0") > v("0.9.9"));
-        assert!(v("v1.0.0") > v("1.0.0-rc1"));
-        assert!(v("1.0.0-rc2") > v("1.0.0-rc1"));
-        assert_eq!(v("v1.2.3").text(), "1.2.3");
-        for bad in [
-            "", "1.2", "1.2.3.4", "../1.2.3", "1.2.x", "1.2.3-", "1.2.3+b",
-        ] {
-            assert!(Version::parse(bad).is_none(), "{bad}");
-        }
-    }
 
     #[test]
     fn the_checksum_is_found_by_exact_name() {
