@@ -1,0 +1,24 @@
+[
+ {
+  "method": "GET",
+  "url": "/actions/workflows/ios.yml",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "state": "active"
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/actions/workflows/store.yml",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "state": "disabled_manually"
+   }
+  }
+ }
+]

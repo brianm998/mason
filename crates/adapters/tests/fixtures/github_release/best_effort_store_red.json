@@ -1,0 +1,110 @@
+[
+ {
+  "method": "GET",
+  "url": "/actions/workflows/ios.yml/runs",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "workflow_runs": [
+     {
+      "id": 101,
+      "name": "ios",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "head_branch": "v1.0-1",
+      "event": "push",
+      "created_at": "2026-12-05T10:00:00Z",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/o/r/actions/runs/101",
+      "run_attempt": 1
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/actions/runs/101/jobs",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "jobs": [
+     {
+      "id": 501,
+      "name": "build",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+       {
+        "name": "Build",
+        "status": "completed",
+        "conclusion": "success"
+       },
+       {
+        "name": "Upload to TestFlight",
+        "status": "completed",
+        "conclusion": "success"
+       },
+       {
+        "name": "Create draft",
+        "status": "completed",
+        "conclusion": "success"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/actions/workflows/store.yml/runs",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "workflow_runs": [
+     {
+      "id": 102,
+      "name": "store",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "head_branch": "v1.0-1",
+      "event": "push",
+      "created_at": "2026-12-05T10:00:00Z",
+      "status": "completed",
+      "conclusion": "failure",
+      "html_url": "https://github.com/o/r/actions/runs/102",
+      "run_attempt": 1
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/actions/runs/102/jobs",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "jobs": [
+     {
+      "id": 601,
+      "name": "store",
+      "status": "completed",
+      "conclusion": "failure",
+      "steps": [
+       {
+        "name": "Upload to store",
+        "status": "completed",
+        "conclusion": "failure"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ }
+]

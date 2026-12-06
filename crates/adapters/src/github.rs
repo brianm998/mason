@@ -1435,6 +1435,7 @@ pub type JobsAnswer = (Vec<ActionJob>, Option<String>);
 /// A job of a run: whether a runner has taken it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActionJob {
+    pub id: u64,
     pub name: String,
     pub status: String,
     pub started_at: Option<String>,
@@ -1454,6 +1455,8 @@ pub struct ActionStep {
     pub name: String,
     pub status: String,
     pub started_at: Option<String>,
+    /// success, failure, skipped, cancelled... once the step is done.
+    pub conclusion: Option<String>,
 }
 
 fn action_jobs(v: &Value) -> Vec<ActionJob> {
@@ -1462,6 +1465,7 @@ fn action_jobs(v: &Value) -> Vec<ActionJob> {
         .into_iter()
         .flatten()
         .map(|j| ActionJob {
+            id: j["id"].as_u64().unwrap_or(0),
             name: j["name"].as_str().unwrap_or_default().to_string(),
             status: j["status"].as_str().unwrap_or_default().to_string(),
             started_at: j["started_at"].as_str().map(String::from),
@@ -1481,6 +1485,7 @@ fn action_jobs(v: &Value) -> Vec<ActionJob> {
                     name: s["name"].as_str().unwrap_or_default().to_string(),
                     status: s["status"].as_str().unwrap_or_default().to_string(),
                     started_at: s["started_at"].as_str().map(String::from),
+                    conclusion: s["conclusion"].as_str().map(String::from),
                 })
                 .collect(),
         })
@@ -1814,12 +1819,21 @@ impl GitHub {
     }
 
     fn download_request(&self, url: &str, with_token: bool) -> Result<Request, ApiError> {
+        self.download_request_as(url, with_token, "application/vnd.github+json")
+    }
+
+    fn download_request_as(
+        &self,
+        url: &str,
+        with_token: bool,
+        accept: &str,
+    ) -> Result<Request, ApiError> {
         let mut r = Request::get(url);
         if with_token {
             let token = self.token.read()?;
             r = r
                 .with("Authorization", &format!("Bearer {token}"))
-                .with("Accept", "application/vnd.github+json")
+                .with("Accept", accept)
                 .with("X-GitHub-Api-Version", "2022-11-28")
                 .with("User-Agent", "mason");
         }
@@ -1856,6 +1870,7 @@ impl GitHub {
                     name: a["name"].as_str()?.to_string(),
                     size: a["size_in_bytes"].as_u64().unwrap_or(0),
                     expired: a["expired"].as_bool() == Some(true),
+                    digest: a["digest"].as_str().map(String::from),
                 })
             })
             .collect())
@@ -1866,6 +1881,42 @@ impl GitHub {
         self.capped(&format!("/actions/artifacts/{id}/zip"), dest, max)
     }
 
+    /// The repository's releases, drafts included (a draft is not found by its tag), newest
+    /// first, up to 10 pages of 100.
+    pub fn releases(&self) -> Result<Vec<Value>, ApiError> {
+        let mut out = vec![];
+        for page in 1..=10 {
+            let v = self.json(Request::get(
+                &self.url(&format!("/releases?per_page=100&page={page}")),
+            ))?;
+            let a = v.as_array().ok_or_else(|| {
+                ApiError::new(ErrorKind::Unavailable, "a list of releases was expected")
+            })?;
+            let n = a.len();
+            out.extend(a.iter().cloned());
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete a release by id (`DELETE /releases/{id}`). The caller has checked it is a draft.
+    pub fn delete_release(&self, id: u64) -> Result<(), ApiError> {
+        self.send(Request::get(&self.url(&format!("/releases/{id}"))).method("DELETE"))
+            .map(|_| ())
+    }
+
+    /// A release asset's bytes to `dest`, at most `max`. `false`: it is larger.
+    pub fn download_release_asset(&self, id: u64, dest: &Path, max: u64) -> Result<bool, ApiError> {
+        self.capped_as(
+            &format!("/releases/assets/{id}"),
+            dest,
+            max,
+            "application/octet-stream",
+        )
+    }
+
     /// A job's whole log to `dest`, at most `max` bytes. `false`: it is larger.
     pub fn job_log_capped(&self, job: u64, dest: &Path, max: u64) -> Result<bool, ApiError> {
         self.capped(&format!("/actions/jobs/{job}/logs"), dest, max)
@@ -1874,8 +1925,12 @@ impl GitHub {
     /// A download of one of this repository's paths. The redirect GitHub answers with is
     /// followed once, without the token. Errors name no address: a signed one is a key.
     fn capped(&self, path: &str, dest: &Path, max: u64) -> Result<bool, ApiError> {
+        self.capped_as(path, dest, max, "application/vnd.github+json")
+    }
+
+    fn capped_as(&self, path: &str, dest: &Path, max: u64, accept: &str) -> Result<bool, ApiError> {
         let ask = |url: &str, with_token: bool| -> Result<Option<Response>, ApiError> {
-            let r = self.download_request(url, with_token)?;
+            let r = self.download_request_as(url, with_token, accept)?;
             self.http
                 .download_capped(&r, dest, max)
                 .map_err(|_| ApiError::new(ErrorKind::Unavailable, "the download did not complete"))
@@ -1949,4 +2004,6 @@ pub struct RunArtifact {
     /// Its size in bytes, as GitHub gives it (`0` if it does not).
     pub size: u64,
     pub expired: bool,
+    /// `sha256:<hex>`, when GitHub gives one.
+    pub digest: Option<String>,
 }
