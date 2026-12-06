@@ -226,6 +226,8 @@ pub struct StepReport {
     pub tool_calls: Vec<String>,
     pub progress: Vec<String>,
     pub proposals: Vec<Value>,
+    /// Writes the harness refused: `{tool, path, old, new, detail}` each (task 1713).
+    pub denied: Vec<Value>,
 }
 
 impl StepReport {
@@ -242,6 +244,7 @@ impl StepReport {
             tool_calls: vec![],
             progress: vec![],
             proposals: vec![],
+            denied: vec![],
         }
     }
 }
@@ -390,6 +393,17 @@ impl<'a> StepRunner<'a> {
                         if let AgentEvent::ToolCall { name, .. } = ev {
                             r.tool_calls.push(name);
                         }
+                    }
+                    Some(AgentEvent::Denied {
+                        tool,
+                        path,
+                        old,
+                        new,
+                        detail,
+                    }) => {
+                        r.denied.push(serde_json::json!({
+                            "tool": tool, "path": path, "old": old, "new": new, "detail": detail
+                        }));
                     }
                     Some(
                         ev @ (AgentEvent::Plan { .. }
