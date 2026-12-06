@@ -491,6 +491,7 @@ fn a_paired_owner_may_set_plain_keys_but_never_the_program_or_guard_keys() {
         "codex_bin",
         "agy_bin",
         "opencode_bin",
+        "copilot_bin",
         "sandbox",
         "network",
         "network_hosts",

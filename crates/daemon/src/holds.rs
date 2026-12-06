@@ -55,7 +55,7 @@ impl Probes {
         }
     }
 
-    fn owner(&self, account: &str) -> Option<u64> {
+    pub(crate) fn owner(&self, account: &str) -> Option<u64> {
         let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         m.get(account)
             .filter(|(_, at)| at.elapsed() < PROBE_STALE)
@@ -765,6 +765,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     // The oldest in-flight task of a priority that stopped moving (#1275).
     if let Ok(w) = d.world() {
         out.extend(d.stuck_alerts(&w, now));
+        out.extend(d.cap_alerts(&w, now));
     }
     // A usage window that will not last: one alert per account (#1526).
     for a in &d.accounts {

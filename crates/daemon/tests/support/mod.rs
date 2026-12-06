@@ -1130,14 +1130,42 @@ impl Scratch {
         });
     }
 
-    pub fn mason(&self, args: &[&str]) -> Output {
-        Command::new(bin("mason-pipeline", "mason"))
-            .env("MASON_UPDATE_WAIT_S", "8")
+    fn mason_cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(bin("mason-pipeline", "mason"));
+        c.env("MASON_UPDATE_WAIT_S", "8")
             .args(["--data-dir", &self.data_dir.display().to_string()])
             .args(["--config-dir", &self.config_dir.display().to_string()])
-            .args(args)
-            .output()
-            .expect("mason runs")
+            .args(args);
+        c
+    }
+
+    pub fn mason(&self, args: &[&str]) -> Output {
+        self.mason_cmd(args).output().expect("mason runs")
+    }
+
+    /// Like `mason`, but a call that does not return within `limit` is killed and reported
+    /// as an error instead of blocking the test (task 1724).
+    pub fn mason_within(&self, args: &[&str], limit: Duration) -> Result<Output, String> {
+        let child = self
+            .mason_cmd(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("mason runs");
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        match rx.recv_timeout(limit) {
+            Ok(r) => r.map_err(|e| format!("mason {args:?} failed to run: {e}")),
+            Err(_) => {
+                let _ = Command::new("/bin/kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+                Err(format!("mason {args:?} did not answer within {limit:?}"))
+            }
+        }
     }
 
     pub fn mason_ok(&self, args: &[&str]) -> String {
