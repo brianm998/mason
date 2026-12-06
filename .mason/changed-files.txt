@@ -1,0 +1,14 @@
+.mason/mason.toml
+.mason/run.json
+crates/daemon/src/greenreuse.rs
+crates/daemon/src/jobs.rs
+crates/daemon/src/prompts.rs
+crates/daemon/src/suites.rs
+crates/daemon/tests/it/main.rs
+crates/daemon/tests/it/submit_gate.rs
+crates/definition/src/model.rs
+crates/definition/src/parse.rs
+crates/definition/src/validate.rs
+docs/decisions/1680-submit-gate.md
+docs/stages/s1690.md
+scripts/exit/s1690.sh
