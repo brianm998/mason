@@ -22,3 +22,22 @@ proposed, and takes the landing mode and base branch from your answers.
 Not a workflow pipeline: the GitHub Actions workflow MASON uses to run a suite or a check on a
 GitHub-hosted runner (the `[remote_runs]` section of a project file). Put it at
 `.github/workflows/mason-run.yml` on the base branch and fill in its setup step.
+
+## `release/`
+
+Release starting points for the setup agent to adapt, harvested from projects that already
+release. Each meets the release contract: MASON creates one draft per build, the workflow
+attaches files to that draft only, the build number is written wherever a store compares it,
+`dry_run` (default true) skips every upload, and nothing becomes public. Each file has a README
+beside it with the products it fits, its secrets and its destinations.
+`scripts/tests/release_templates.py` checks them.
+
+| File | Fits |
+| --- | --- |
+| `cli-multi-os.yml` | Rust command-line tools, one archive per platform |
+| `macos-app.yml` | Mac apps outside the store: Developer ID, notarised, stapled |
+| `macos-appstore.yml` | Mac apps sent to App Store Connect and TestFlight |
+| `ios-testflight.yml` | iPhone and iPad apps sent to TestFlight |
+| `android-firebase.yml` | Android: Firebase App Distribution and the Play internal track |
+| `compose-desktop.yml` | Compose Multiplatform desktop apps (`.deb`, `.msi`) |
+| `script-train.toml` | Projects that release from their own script (provisional train file) |

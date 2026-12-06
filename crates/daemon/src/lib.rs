@@ -122,6 +122,7 @@ pub mod prompts_eval;
 pub mod proposals;
 pub mod protect;
 pub mod providers;
+pub mod proxy;
 pub mod reboot;
 pub mod recovery;
 pub mod redwatch;

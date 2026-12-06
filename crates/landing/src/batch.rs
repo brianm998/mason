@@ -53,6 +53,8 @@ pub struct Batch<'a> {
     pub resolver: Option<&'a str>,
     /// Globs of JSON files merged key-wise before the resolver (#1550).
     pub json_union: &'a [String],
+    /// Files the known resolvers merge (#1674).
+    pub known: &'a crate::resolve::Resolvers,
     pub max_fold: u32,
     /// Waits between tries of a develop push the remote rejects transiently (#1247).
     pub push_backoff: &'a [std::time::Duration],
@@ -311,6 +313,18 @@ impl Batch<'_> {
             }
             files = left.join("\n");
         }
+        if !self.known.is_empty() {
+            let left = crate::resolve::resolve_known(
+                self.int_wt,
+                self.known,
+                &files,
+                crate::resolve::BaseSide::Ours,
+            );
+            if left.is_empty() {
+                return self.conclude();
+            }
+            files = left.join("\n");
+        }
         let Some(cmd) = self.resolver else {
             return false;
         };
@@ -405,7 +419,7 @@ impl Batch<'_> {
                 if tip != seen {
                     // The base moved while the batch was verified: fold it in.
                     if let CatchUp::Conflict(files) =
-                        git::catch_up_with(wt, &base_ref, self.json_union)?
+                        git::catch_up_with(wt, &base_ref, self.json_union, self.known)?
                     {
                         return Ok(Ok(Finish::Conflict(files)));
                     }
