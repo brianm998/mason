@@ -133,6 +133,61 @@ pub struct Facts {
     pub nodes: Vec<NodeRoom>,
     /// `[nodes] prefer = "github"`: GitHub is tried before a node.
     pub prefer_github: bool,
+    /// What a `build` or `unit` check weighs (#1677); `None` for every other run.
+    pub warm: Option<Warm>,
+}
+
+/// What a `build` or `unit` check weighs when it is placed: the host of the task's last check
+/// and this machine's load. Those checks go to a host with a warm build before GitHub.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Warm {
+    /// The node that ran the task's last such check.
+    pub last_nid: Option<String>,
+    /// This machine's load for the slots the check needs.
+    pub local: LocalLoad,
+}
+
+/// The `build` or `unit` check's place, or `None` to decide as for any run: the node that ran the
+/// task's last check if it has room, then the best node with room, then this machine when it has
+/// room (no hold for heat or CPU, a free slot), and only then (`None`) GitHub's turn. Not under
+/// `remote` (where the run goes off this machine), `local` (always here), a nodes-only project, or
+/// a suite that must stay here. Pure.
+pub fn warm_place(f: &Facts) -> Option<Place> {
+    let w = f.warm.as_ref()?;
+    let (mode, from) = f.effective();
+    if mode == Mode::Remote
+        || mode == Mode::Local
+        || (f.project_runs_on.is_none() && f.project.is_some())
+        || shared_stay(f).is_some()
+    {
+        return None;
+    }
+    let node = |n: &NodeRoom, why: String| Place::Node {
+        nid: n.nid.clone(),
+        name: n.name.clone(),
+        from,
+        why,
+    };
+    if let Some(n) = w
+        .last_nid
+        .as_ref()
+        .and_then(|l| f.nodes.iter().find(|n| &n.nid == l))
+    {
+        return Some(node(
+            n,
+            format!("warm build: node {} ran its last check", n.name),
+        ));
+    }
+    if let Some(n) = best_node(&f.nodes) {
+        return Some(node(
+            n,
+            format!("build/unit check: node {} had room", n.name),
+        ));
+    }
+    w.local.no_room(false).is_none().then(|| Place::Local {
+        why: "build/unit check: this machine had room".into(),
+        from,
+    })
 }
 
 /// A node with room for a run (the multi-machine plan, §3.9).
@@ -426,6 +481,7 @@ impl Facts {
             remote_spill: None,
             nodes: vec![],
             prefer_github: false,
+            warm: None,
         }
     }
 
@@ -709,6 +765,9 @@ pub fn decide(f: &Facts) -> Place {
     }
     if f.project_runs_on.is_none() && f.project.is_some() {
         return decide_nodes_only(f, mode, from);
+    }
+    if let Some(p) = warm_place(f) {
+        return p;
     }
     if !f.nodes.is_empty() {
         return decide_with_nodes(f, mode, from);
@@ -1218,10 +1277,21 @@ pub fn facts_for(
         remote_spill: None,
         nodes: vec![],
         prefer_github: false,
+        warm: None,
     };
     let (nodes, prefer_github) = crate::nodes::rooms_for(d, project, Some(suite));
     f.nodes = nodes;
     f.prefer_github = prefer_github;
+    // A `build` or `unit` check belongs to its own suites (`check = ...`).
+    if suite.check.is_some() {
+        f.warm = Some(Warm {
+            last_nid: task.and_then(|t| last_warm_node(project, t)),
+            local: LocalLoad::from_reading(
+                &d.broker.load_reading(now_ms()),
+                &local_needs(&suite.uses),
+            ),
+        });
+    }
     match f.effective().0 {
         Mode::FavorLocal => f.spill = spill_for(d, project, suite, !f.nodes.is_empty()),
         Mode::FavorRemote => f.remote_spill = remote_spill_for(d, project, suite),
@@ -1412,6 +1482,26 @@ const STICKY_MS: u64 = 600_000;
 type StickyKey = (String, u64, String, &'static str);
 static STICKY: Mutex<BTreeMap<StickyKey, (Place, u64)>> = Mutex::new(BTreeMap::new());
 
+/// The node that ran each task's last `build` or `unit` check, for the next one's warm build.
+static LAST_WARM: Mutex<BTreeMap<(String, u64), String>> = Mutex::new(BTreeMap::new());
+
+/// The node that ran `task`'s last `build` or `unit` check (#1677).
+pub fn last_warm_node(project: &str, task: u64) -> Option<String> {
+    LAST_WARM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(project.to_string(), task))
+        .cloned()
+}
+
+/// Drop what is remembered of `task`'s checks: its worktree, and so its warm build, is gone.
+pub fn forget_task(task: u64) {
+    LAST_WARM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, t), _| *t != task);
+}
+
 /// Forget the standing placement of a run that is over, so the next one is decided afresh.
 pub fn forget(project: &str, task: Option<u64>, suite: &str, kind: &'static str) {
     STICKY.lock().unwrap_or_else(|e| e.into_inner()).remove(&(
@@ -1464,6 +1554,17 @@ pub fn place_of(
         suite.name.clone(),
         kind,
     );
+    // A `build` or `unit` check with a warm host is not a balanced run: it stays with its build.
+    if let Some(p) = warm_place(&f) {
+        if let (Place::Node { nid, .. }, Some(t)) = (&p, task) {
+            LAST_WARM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((project.to_string(), t), nid.clone());
+        }
+        note(project, task, &suite.name, kind, &p);
+        return p;
+    }
     let balanced = f.spill.is_some() || f.remote_spill.is_some();
     let now = now_ms();
     if balanced {
@@ -2531,5 +2632,71 @@ mod tests {
         assert_eq!(why, "this machine held for heat (die 94 C)");
         // A slot the run does not use is not looked at.
         assert_eq!(cannot_run_here(&at(None, 0, 3), &BTreeMap::new()), None);
+    }
+
+    // ---- build and unit checks go to a warm host first (#1677) ----
+
+    fn warm_facts(mode: Mode, nodes: Vec<NodeRoom>, last: Option<&str>, local_free: u32) -> Facts {
+        Facts {
+            task: Some(mode),
+            nodes,
+            warm: Some(Warm {
+                last_nid: last.map(|n| format!("id-{n}")),
+                local: LocalLoad {
+                    free: BTreeMap::from([("compile".to_string(), local_free)]),
+                    ..LocalLoad::default()
+                },
+            }),
+            ..Facts::plain(Mode::Local)
+        }
+    }
+
+    #[test]
+    fn a_build_check_prefers_the_last_host_then_a_node_then_this_machine_then_github() {
+        let rooms = vec![room("a", 1, false, None), room("b", 3, true, None)];
+        let p = decide(&warm_facts(Mode::FavorRemote, rooms.clone(), Some("a"), 2));
+        assert_eq!(node_name(&p), Some("a"), "{p:?}");
+        let p = decide(&warm_facts(
+            Mode::FavorRemote,
+            vec![rooms[1].clone()],
+            Some("a"),
+            2,
+        ));
+        assert_eq!(node_name(&p), Some("b"), "{p:?}");
+        let p = decide(&warm_facts(Mode::FavorRemote, vec![], None, 2));
+        assert!(matches!(p, Place::Local { .. }), "{p:?}");
+        let p = decide(&warm_facts(Mode::FavorRemote, vec![], None, 0));
+        assert!(p.is_github(), "{p:?}");
+    }
+
+    #[test]
+    fn a_held_machine_has_no_room_for_a_build_check() {
+        let mut f = warm_facts(Mode::FavorRemote, vec![], None, 2);
+        f.warm.as_mut().unwrap().local.held = Some("held for heat (die 99 C)".into());
+        assert!(decide(&f).is_github());
+    }
+
+    #[test]
+    fn remote_mode_sends_a_build_check_to_github() {
+        let p = decide(&warm_facts(Mode::Remote, vec![], None, 2));
+        assert!(p.is_github(), "{p:?}");
+    }
+
+    #[test]
+    fn a_run_that_is_no_build_check_is_placed_as_before() {
+        let mut f = warm_facts(Mode::FavorRemote, vec![], None, 2);
+        f.warm = None;
+        assert!(decide(&f).is_github());
+    }
+
+    #[test]
+    fn the_last_warm_node_is_forgotten_with_its_task() {
+        LAST_WARM
+            .lock()
+            .unwrap()
+            .insert(("p".into(), 987_654), "id-x".into());
+        assert_eq!(last_warm_node("p", 987_654).as_deref(), Some("id-x"));
+        forget_task(987_654);
+        assert_eq!(last_warm_node("p", 987_654), None);
     }
 }

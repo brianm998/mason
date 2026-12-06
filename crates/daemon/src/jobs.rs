@@ -3006,8 +3006,13 @@ impl TestChecks {
                                         .and_then(|m| crate::targettimes::upper_estimate_ms(g, &m)),
                                     _ => None,
                                 };
-                                suite.dev_shard_command =
-                                    crate::suites::dev_shard_for_long(&suite, &n, est);
+                                // A `build` or `unit` check is not split: it runs whole on one host
+                                // with a warm build (#1677).
+                                suite.dev_shard_command = if kind.is_some() {
+                                    None
+                                } else {
+                                    crate::suites::dev_shard_for_long(&suite, &n, est)
+                                };
                                 // Split across the suite's runners on GitHub (#880, #873).
                                 if suite.dev_shard_command.is_some() && suite.shards > 1 {
                                     suite.narrowed = true;
@@ -8756,6 +8761,7 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
         return;
     };
     let landed = t.state == State::Landed;
+    crate::place::forget_task(task.0);
     // The owner's retry notes end with the task (task 988).
     if landed || t.state == State::Canceled {
         crate::ownernotes::clear(&d.task_dir(task));
