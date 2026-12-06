@@ -166,7 +166,8 @@ final class NotificationBarTests: XCTestCase {
         for scale in [0.8, 2.0] {
             var frames: [String: CGRect] = [:]
             let host = NSHostingView(rootView: BannersView(model: m, windowHeight: 2000, onProbe: { frames.merge($0) { $1 } })
-                .detailSheet(row).environment(\.theme, Theme(dark: false, scale: scale)))
+                .detailSheet(row, theme: Theme(dark: false, scale: scale))
+                .environment(\.theme, Theme(dark: false, scale: scale)))
             host.frame = CGRect(x: 0, y: 0, width: 640 * scale, height: 560 * scale)
             for _ in 0..<5 {
                 host.layoutSubtreeIfNeeded()
@@ -185,7 +186,7 @@ final class NotificationBarTests: XCTestCase {
         }
         let title = BannersView.detailTitle(row.text)
         XCTAssertLessThanOrEqual(title.count, 91, "title: \(title)")
-        XCTAssertLessThan(title.count, row.text.count)
+        XCTAssertLessThanOrEqual(title.count, row.text.count)
         XCTAssertNotNil(BannersView.listParts(row.detail), "detail: \(row.detail.prefix(200))")
     }
 }

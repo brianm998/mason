@@ -353,7 +353,7 @@ struct BannersView: View {
     }
 
     /// The text of the dialog: paragraphs, and a long list one item per line.
-    @ViewBuilder private func detailBody(_ text: String, id: String) -> some View {
+    @ViewBuilder private func detailBody(_ text: String, id: String, theme: Theme) -> some View {
         if let p = Self.listParts(text) {
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
                 Text(p.head)
@@ -368,7 +368,8 @@ struct BannersView: View {
     }
 
     /// The dialog: a short title on top, the detail and task actions scrolling, the actions and Close below.
-    func detailSheet(_ row: NotificationRow) -> some View {
+    func detailSheet(_ row: NotificationRow, theme themeOverride: Theme? = nil) -> some View {
+        let theme = themeOverride ?? self.theme
         let close = { model.notificationDetailKey = nil }
         let body = row.detail.isEmpty ? row.text : row.detail
         let confirm = row.clientID == "daemon-update" && model.canUpdateDaemon && model.downloadURL.isEmpty
@@ -380,7 +381,7 @@ struct BannersView: View {
                 .accessibilityIdentifier("notification-detail-summary")
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                    detailBody(body, id: "notification-detail-text")
+                    detailBody(body, id: "notification-detail-text", theme: theme)
                         .font(theme.body(.regular)).textSelection(.enabled)
                     if !confirm.isEmpty {
                         Text(confirm).font(theme.small()).textSelection(.enabled)
