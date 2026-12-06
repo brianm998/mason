@@ -57,8 +57,16 @@ class TopBarTest {
         val m = model("testing" to 7, "developing" to 3, "landed" to 40)
         assertEquals("testing", m.topBarMascot?.id)
         assertNotNull(Mascot.illustration("testing"))
-        assertEquals(85f, topBarMascotSide(100.dp, 1000.dp).value, 0.01f)
+        assertEquals(100f, topBarMascotSide(100.dp, 1000.dp).value, 0.01f)
+        assertEquals(48f, TOP_BAR_MASCOT_MIN.value, 0.01f)
         assertEquals(50f, topBarMascotSide(96.dp, 50.dp).value, 0.01f)
+    }
+
+    @Test
+    fun usageSplitsAtTheResetAndKeepsLinesWithoutOne() {
+        val lines = listOf("claude 5-hour 14%, resets 4h 1m", "claude Weekly 40%, resets 4d 3h").flatMap { topBarUsageSplit(it) }
+        assertEquals(listOf("claude 5-hour 14%,", " resets 4h 1m", "claude Weekly 40%,", " resets 4d 3h"), lines)
+        assertEquals(listOf("codex: 1 of 4 sessions"), topBarUsageSplit("codex: 1 of 4 sessions"))
     }
 
     @Test
