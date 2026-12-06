@@ -727,6 +727,13 @@ struct LandingPage: View {
                     Text(l.note).font(theme.body()).foregroundStyle(l.frozen ? theme.attention : theme.muted)
                         .padding(.horizontal, theme.spacingLarge)
                 }
+                if l.queue.isEmpty {
+                    VStack(spacing: theme.spacing) {
+                        MascotPicture(id: "nothing_landing", points: MasonTokens.sizeMascotEmpty)
+                        Text("Nothing is landing.").font(theme.body()).foregroundStyle(theme.muted)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
                 let lay = LandingCards.layout(l.cards)
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: theme.spacingLarge) {
