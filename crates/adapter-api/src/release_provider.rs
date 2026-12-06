@@ -58,12 +58,19 @@ pub struct RunSnapshot {
     pub steps: Vec<StepState>,
     pub jobs: Vec<JobState>,
     pub log_tail: Option<String>,
+    /// Things the owner should see that decide nothing: a best-effort job that failed, a
+    /// hash that could not be made. For display only.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artifact {
     pub name: String,
     pub url: String,
+    /// Bytes, `0` when the provider does not say.
+    pub size: u64,
+    /// Lower-case hex, when the provider could hash it.
+    pub sha256: Option<String>,
 }
 
 /// What the forge reports about the build's release.

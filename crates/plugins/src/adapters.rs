@@ -568,6 +568,12 @@ impl ReleaseProvider for PluginRelease {
                 .map(|(name, state)| JobState { name, state })
                 .collect(),
             log_tail: v["log_tail"].as_str().map(String::from),
+            warnings: v["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|w| w.as_str().map(String::from))
+                .collect(),
         })
     }
     fn artifacts(&self, run: &RunRef) -> Result<Vec<Artifact>, ApiError> {
@@ -580,6 +586,8 @@ impl ReleaseProvider for PluginRelease {
             .map(|x| Artifact {
                 name: text(x, "name"),
                 url: text(x, "url"),
+                size: x["size"].as_u64().unwrap_or(0),
+                sha256: x["sha256"].as_str().map(String::from),
             })
             .collect())
     }

@@ -847,6 +847,23 @@ pub struct ParseState {
     /// The id of the message whose cache figures were last sent: one message is streamed as
     /// several lines that repeat its usage.
     last_cache_msg: Option<String>,
+    /// The `Edit` and `Write` calls not yet answered, by `tool_use` id: what a denial refused.
+    writes: std::collections::BTreeMap<String, (String, Value)>,
+}
+
+/// Whether a tool result's text says the harness's permission mode refused the call. Written
+/// from the shapes Claude Code is known to use ("Permission to use Edit has been denied",
+/// "... requires approval", don't-ask mode); not checked against every CLI version.
+pub fn is_permission_denial(text: &str) -> bool {
+    let t = text.to_lowercase();
+    let perm = t.contains("permission") || t.contains("don't ask") || t.contains("dontask");
+    let no = t.contains("denied")
+        || t.contains("not allowed")
+        || t.contains("haven't granted")
+        || t.contains("has not been granted")
+        || t.contains("requires approval")
+        || t.contains("was blocked");
+    perm && no
 }
 
 /// What a main-conversation message read from the prompt cache and wrote to it, once per
@@ -1369,9 +1386,64 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
                             name: name.clone(),
                         });
                         out.extend(file_edits(&name, input, st.turns));
+                        if let (true, Some(id)) = (
+                            matches!(name.as_str(), "Edit" | "Write"),
+                            block["id"].as_str(),
+                        ) {
+                            if st.writes.len() < 64 {
+                                st.writes
+                                    .insert(id.to_string(), (name.clone(), input.clone()));
+                            }
+                        }
                     }
                     _ => {}
                 }
+            }
+        }
+        (Some("user"), _) => {
+            for block in v["message"]["content"].as_array().into_iter().flatten() {
+                if block["type"].as_str() != Some("tool_result") {
+                    continue;
+                }
+                let Some((tool, input)) = block["tool_use_id"]
+                    .as_str()
+                    .and_then(|id| st.writes.remove(id))
+                else {
+                    continue;
+                };
+                if block["is_error"].as_bool() != Some(true) {
+                    continue;
+                }
+                let text = match &block["content"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(a) => a
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                };
+                if !is_permission_denial(&text) {
+                    continue;
+                }
+                let Some(path) = input["file_path"].as_str() else {
+                    continue;
+                };
+                let (old, new) = if tool == "Edit" {
+                    (
+                        Some(input["old_string"].as_str().unwrap_or("").to_string()),
+                        input["new_string"].as_str().unwrap_or("").to_string(),
+                    )
+                } else {
+                    (None, input["content"].as_str().unwrap_or("").to_string())
+                };
+                out.push(AgentEvent::Denied {
+                    tool,
+                    path: path.to_string(),
+                    old,
+                    new,
+                    detail: clip(text.trim(), 300),
+                });
             }
         }
         (Some("stream_event"), _) => {
@@ -2617,5 +2689,31 @@ mod tests {
             .env
             .iter()
             .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v == "inherited"));
+    }
+    #[test]
+    fn a_refused_write_is_reported_with_the_change_it_asked_for() {
+        let mut st = ParseState::new(Dialect::Claude);
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w1","name":"Edit","input":{"file_path":"gradle/wrapper/gradle-wrapper.properties","old_string":"8.5","new_string":"8.7"}}]}}"#;
+        let denied = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w1","is_error":true,"content":"Permission to use Edit has been denied because Claude Code is running in don't ask mode."}]}}"#;
+        assert!(!parse_line(call, &mut st)
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Denied { .. })));
+        let evs = parse_line(denied, &mut st);
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AgentEvent::Denied { path, old, new, .. }
+                if path == "gradle/wrapper/gradle-wrapper.properties"
+                    && old.as_deref() == Some("8.5") && new == "8.7")),
+            "{evs:?}"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_tool_error_is_not_a_denial() {
+        let mut st = ParseState::new(Dialect::Claude);
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w2","name":"Edit","input":{"file_path":"a","old_string":"x","new_string":"y"}}]}}"#;
+        let bad = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w2","is_error":true,"content":"String to replace not found in file."}]}}"#;
+        parse_line(call, &mut st);
+        assert!(parse_line(bad, &mut st).is_empty());
     }
 }

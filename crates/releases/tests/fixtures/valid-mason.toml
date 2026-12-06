@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# MASON: one train, CLI binaries for three OSes plus the monitor apps; release.yml on v* tags.
+schema = 1
+
+[[train]]
+name = "mason"
+tag = "v{version}-{build}"
+provider = "github-actions"
+destinations = [{ kind = "github-draft" }]
+secrets = [{ name = "APPLE_NOTARY_KEY", scope = "repo" }]
+
+[train.version]
+scheme = "semver"
+files = [
+  { path = "Cargo.toml", pattern = '^version = "(\d+\.\d+\.\d+)"$' },
+]
+
+[train.build]
+input = "build"
+
+[train.github]
+workflows = [{ file = ".github/workflows/release.yml", required = true }]
+version = "version"
+build = "build"
+dry_run = "dry_run"
+
+[train.assets]
+patterns = [
+  "mason-{version}-aarch64-apple-darwin.tar.gz",
+  "mason-{version}-x86_64-unknown-linux-gnu.tar.gz",
+  "mason-{version}-x86_64-pc-windows-msvc.zip",
+  "MasonMonitor-{version}.zip",
+]
+require_signed = true
+
+[train.notes]
+style = "changelog"
