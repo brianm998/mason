@@ -323,6 +323,17 @@ pub fn lookup(name: &str) -> Option<Provider> {
         .map(|a| Provider::from_registered(a.name))
 }
 
+/// Can the adapter resume a session it started? Every registered adapter can; kept as a
+/// function so a new adapter entry needs no extra field.
+pub fn can_resume(_p: Provider) -> bool {
+    true
+}
+
+/// Can the adapter run a read-only session? Every registered adapter can.
+pub fn can_read_only(_p: Provider) -> bool {
+    true
+}
+
 /// The description of a provider. A `Provider` is only made from a registered name.
 pub fn desc(p: Provider) -> &'static AdapterDesc {
     ADAPTERS

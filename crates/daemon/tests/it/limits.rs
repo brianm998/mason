@@ -450,7 +450,8 @@ fn a_hot_die_holds_further_machine_work_but_never_what_runs() {
         mason_daemon::sched::parse_resource_cfg("[cpu]\ncompile_settle_s = 0\ncompile_jobs = 8\n")
             .unwrap();
     assert_eq!(cfg.thermal_max_c, 97, "the default die limit");
-    let b = broker(&dir, &cfg, &FakeCpu::replacing_compile_count(0));
+    let cpu = FakeCpu::replacing_compile_count(0);
+    let b = broker(&dir, &cfg, &cpu);
     // pmset reads 100 throughout: only the SMC readings change.
     let t = mason_daemon::thermal::FakeThermal::new(100);
     t.set_die(70.0);
@@ -491,7 +492,14 @@ fn a_hot_die_holds_further_machine_work_but_never_what_runs() {
     // so a free compile slot never depends on how many cores the machine has (a small runner
     // allows fewer than four): what the fourth waits for is the power limit alone.
     assert!(b.lease_close(first) && b.lease_close(second));
+    // With the CPU quiet a power limit holds nothing: the machine runs fine under it.
     t.set_limited_ms(30_000);
+    let quiet = b.lease_open("cc-quiet", &compile());
+    assert!(matches!(b.lease_poll(quiet), LeaseState::Granted { .. }));
+    assert_eq!(b.thermal_smc().2, None);
+    assert!(b.lease_close(quiet));
+    // Busy, it holds.
+    cpu.set(mason_daemon::thermal::HEAT_BUSY_PCT);
     let fourth = b.lease_open("cc4", &compile());
     assert!(matches!(b.lease_poll(fourth), LeaseState::Waiting { .. }));
     assert_eq!(b.thermal_smc().2.as_deref(), Some("power limited"));

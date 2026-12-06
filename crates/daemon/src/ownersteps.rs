@@ -254,7 +254,7 @@ pub fn open_session(
     let (session, created) = match existing {
         Some(s) => (s, false),
         None => {
-            let account = d.account_of(t.project).to_string();
+            let account = d.account_of_task(t);
             let id = d
                 .store
                 .add_owner_session(Some(task.0), KIND, &account, who, now_ms())
