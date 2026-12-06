@@ -180,7 +180,7 @@ final class NotificationBarTests: XCTestCase {
             for n in row.taskNumbers {
                 guard let f = frames["open-task:\(n)"] else { XCTFail("no action for #\(n)"); continue }
                 XCTAssertGreaterThanOrEqual(f.width, 16, "#\(n) button collapsed at scale \(scale)")
-                XCTAssertLessThanOrEqual(f.maxX, fit.width + 0.5, "#\(n) outside the dialog at scale \(scale)")
+                XCTAssertLessThanOrEqual(f.maxX, host.frame.width + 0.5, "#\(n) outside the dialog at scale \(scale)")
             }
         }
         let title = BannersView.detailTitle(row.text)
