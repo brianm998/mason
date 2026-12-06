@@ -1619,6 +1619,11 @@ pub struct AgentCfg {
     pub provider: Provider,
     /// `account` in the overlay: a name from providers.toml.
     pub account: Option<String>,
+    /// `accounts` in the overlay: the accounts the provider proxy may pick from; empty means
+    /// every account (task 1641). `account` pins the project to one instead.
+    pub accounts: Vec<String>,
+    /// `[min_tier]` in the overlay: step name -> the weakest tier its session may run on.
+    pub min_tier: std::collections::BTreeMap<String, String>,
     pub codex_bin: Option<PathBuf>,
     pub agy_bin: Option<PathBuf>,
     pub opencode_bin: Option<PathBuf>,
@@ -1740,6 +1745,36 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
                 .to_string(),
         ),
     };
+    let accounts: Vec<String> =
+        match doc.get("accounts") {
+            None => vec![],
+            Some(v) => {
+                v.as_array()
+                    .ok_or_else(|| format!("{id}: `accounts` must be a list of account names"))?
+                    .iter()
+                    .map(|x| {
+                        x.as_str().filter(|a| valid_id(a)).map(String::from).ok_or_else(|| {
+                    format!("{id}: `accounts` holds names of providers.toml accounts (strings)")
+                })
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+        };
+    let mut min_tier = std::collections::BTreeMap::new();
+    if let Some(item) = doc.get("min_tier") {
+        let t = item
+            .as_table_like()
+            .ok_or_else(|| format!("{id}: `[min_tier]` is a table of step = tier"))?;
+        for (step, v) in t.iter() {
+            let tier = v
+                .as_str()
+                .filter(|x| crate::providers::Tier::parse(x).is_some())
+                .ok_or_else(|| {
+                    format!("{id}: `[min_tier] {step}` is frontier, strong, basic or local")
+                })?;
+            min_tier.insert(step.to_string(), tier.to_string());
+        }
+    }
     let ladder: Vec<String> = match doc.get("ladder") {
         None => vec![],
         Some(v) => v
@@ -1783,6 +1818,8 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         provider,
         escalate_model,
         account,
+        accounts,
+        min_tier,
         codex_bin: s("codex_bin").map(PathBuf::from),
         agy_bin: s("agy_bin").map(PathBuf::from),
         opencode_bin: s("opencode_bin").map(PathBuf::from),
@@ -2893,7 +2930,7 @@ pub fn load_project(config_dir: &Path, id: &str) -> Result<ProjectCfg, String> {
     c.config_dir = config_dir.to_path_buf();
     let accounts = crate::providers::load(config_dir)?;
     let a = c.agent();
-    c.account = crate::providers::resolve_account(&accounts, a.provider, a.account.as_deref())
+    c.account = crate::providers::resolve_project_account(&accounts, &a)
         .map_err(|e| format!("{}: {e}", c.id))?;
     Ok(c)
 }
@@ -2926,11 +2963,7 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
                 Ok(mut c) => {
                     c.config_dir = config_dir.to_path_buf();
                     let a = c.agent();
-                    match crate::providers::resolve_account(
-                        &accounts,
-                        a.provider,
-                        a.account.as_deref(),
-                    ) {
+                    match crate::providers::resolve_project_account(&accounts, &a) {
                         Ok(n) => {
                             c.account = n;
                             out.push(c);

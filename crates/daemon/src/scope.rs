@@ -232,9 +232,22 @@ pub fn narrow_noted(
     smoke: bool,
     named: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
+    narrow_budgeted(wt, paths, tests, smoke, named, None).map(|(n, notes, _)| (n, notes))
+}
+
+/// [`narrow_noted`] with a time budget on the map's impact picks; also gives the picks the budget
+/// deferred to the landing batch (`bin id/test name`, decision 1667).
+pub fn narrow_budgeted(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+    budget: Option<&crate::affected::Budget>,
+) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
     if !tests {
         return changed_packages(wt, paths)
-            .map(|p| (Narrow::Packages(p), vec![]))
+            .map(|p| (Narrow::Packages(p), vec![], vec![]))
             .ok_or_else(|| "no packages found for your changes".to_string());
     }
     // No path left for this suite (docs and client files only) runs the smoke set alone.
@@ -273,7 +286,16 @@ pub fn narrow_noted(
         .ok()
         .map(|b| b.trim().to_string());
     let old = |p: &str| old_text(wt, base.as_deref(), p);
-    let picked = crate::affected::select(&pkgs, paths, &files, &read, &old, named, cov.as_ref());
+    let picked = crate::affected::select_budgeted(
+        &pkgs,
+        paths,
+        &files,
+        &read,
+        &old,
+        named,
+        cov.as_ref(),
+        budget,
+    );
     let mut groups = match picked {
         crate::affected::Pick::Some(g) => g,
         crate::affected::Pick::All { because } => return Err(because),
@@ -285,12 +307,13 @@ pub fn narrow_noted(
         }
     }
     let notes: Vec<String> = groups.values().flat_map(|g| g.notes.clone()).collect();
+    let deferred: Vec<String> = groups.values().flat_map(|g| g.deferred.clone()).collect();
     let mut runs = crate::affected::render(&groups);
     runs.extend(raw);
     if runs.is_empty() {
         return Err("no test target reads what changed".to_string());
     }
-    Ok((Narrow::Targets(runs), notes))
+    Ok((Narrow::Targets(runs), notes, deferred))
 }
 
 /// What `run_check unit` runs (a suite whose `check` is `unit`): the library unit tests of the
