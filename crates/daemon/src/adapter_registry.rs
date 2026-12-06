@@ -96,6 +96,22 @@ fn build_agy(b: &Build) -> Box<dyn AgentAdapter> {
     Box::new(a)
 }
 
+fn copilot_bin(p: &ProjectCfg) -> Option<PathBuf> {
+    p.agent().copilot_bin
+}
+
+fn build_copilot(b: &Build) -> Box<dyn AgentAdapter> {
+    use mason_adapters::copilot::CopilotAdapter;
+    let bin = copilot_bin(b.project).unwrap_or_else(|| PathBuf::from("copilot"));
+    let mut a = CopilotAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
+    if let Some(h) = b.host.clone() {
+        a = a.with_host(h);
+    }
+    a.sandbox = b.sandbox.clone();
+    a.egress = b.egress.clone();
+    Box::new(a)
+}
+
 fn opencode_bin(p: &ProjectCfg) -> Option<PathBuf> {
     p.agent().opencode_bin
 }
@@ -256,6 +272,34 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         env_file: false,
         endpoint_env: "OPENCODE_BASE_URL",
     },
+    // GitHub Copilot CLI on the Copilot Free plan (monthly credit allowance). Not checked
+    // against the real CLI (docs/stages/s1659.md). The host is the Copilot API's, never
+    // github.com's API: the session has no GitHub access, MASON is the only bridge to it.
+    AdapterDesc {
+        name: "copilot",
+        bin_key: "copilot_bin",
+        default_host: "api.githubcopilot.com",
+        billing: &[Billing::Free],
+        skills: false,
+        bin: copilot_bin,
+        effort_levels: || {
+            mason_adapters::copilot::EFFORT_LEVELS
+                .map(String::from)
+                .to_vec()
+        },
+        bare: || {
+            Box::new(mason_adapters::copilot::CopilotAdapter::new(
+                "copilot", "", "",
+            ))
+        },
+        build: build_copilot,
+        login_note: "a step that finds the Copilot CLI logged out (`copilot login`) stops with \"Not logged in\"",
+        default_tier: Tier::Basic,
+        default_context: 128_000,
+        default_where: Where::Remote,
+        env_file: false,
+        endpoint_env: "COPILOT_PROVIDER_BASE_URL",
+    },
 ];
 
 /// The registered names, in the form an error text lists them: `` `claude`, `codex` or `agy` ``.
@@ -309,10 +353,10 @@ mod tests {
             assert!(!a.default_host.is_empty(), "{} has no network host", a.name);
             assert!(!a.bin_key.is_empty(), "{} has no binary key", a.name);
             assert!(!a.billing.is_empty(), "{} has no billing kind", a.name);
-            // An adapter whose CLI has no effort setting (agy) lists none: any effort an
+            // An adapter whose CLI has no effort setting (agy, copilot) lists none: any effort an
             // account names for it is refused.
             assert!(
-                !(a.effort_levels)().is_empty() || a.name == "agy",
+                !(a.effort_levels)().is_empty() || a.name == "agy" || a.name == "copilot",
                 "{} has no efforts",
                 a.name
             );
