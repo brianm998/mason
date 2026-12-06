@@ -353,9 +353,14 @@ mod tests {
             tick(&mut st, &TH, 1000, &procs, 10, 0, &waiting),
             Some(Action::Spared)
         );
+        // The wait ended: the clock restarted at 1000.
         assert_eq!(
-            tick(&mut st, &TH, 1000, &procs, 10, 0, &HashSet::new()),
-            Some(Action::Kill(1000))
+            tick(&mut st, &TH, 1299, &procs, 10, 0, &HashSet::new()),
+            None
+        );
+        assert_eq!(
+            tick(&mut st, &TH, 1300, &procs, 10, 0, &HashSet::new()),
+            Some(Action::Kill(300))
         );
     }
 
@@ -365,7 +370,10 @@ mod tests {
         let mut st = State::new(0);
         let waiting = HashSet::from([11]);
         tick(&mut st, &TH, 0, &procs, 10, 0, &waiting);
-        assert_eq!(tick(&mut st, &TH, 1000, &procs, 10, 0, &waiting), None);
+        assert_eq!(
+            tick(&mut st, &TH, 1000, &procs, 10, 0, &waiting),
+            Some(Action::Spared)
+        );
         let none = HashSet::new();
         assert_eq!(tick(&mut st, &TH, 1099, &procs, 10, 0, &none), None);
         assert_eq!(
@@ -460,9 +468,9 @@ mod tests {
             }
             // The hold ends: the tree gets the whole kill_after again.
             assert_eq!(tick(&mut st, &th, 9001, &procs, 10, 0, &none), None);
-            assert_eq!(tick(&mut st, &th, 9300, &procs, 10, 0, &none), None);
+            assert_eq!(tick(&mut st, &th, 9299, &procs, 10, 0, &none), None);
             assert_eq!(
-                tick(&mut st, &th, 9301, &procs, 10, 0, &none),
+                tick(&mut st, &th, 9300, &procs, 10, 0, &none),
                 Some(Action::Kill(300))
             );
         }
@@ -473,6 +481,7 @@ mod tests {
         let procs = [p(10, 1, 5, false), p(11, 10, 0, true)];
         let none = HashSet::new();
         let mut st = State::new(0);
+        tick(&mut st, &TH, 0, &procs, 10, 0, &none);
         assert_eq!(tick(&mut st, &TH, 99, &procs, 10, 0, &none), None);
         assert_eq!(
             tick(&mut st, &TH, 100, &procs, 10, 0, &none),
