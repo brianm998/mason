@@ -89,7 +89,7 @@ fn provider(w: &World, command: String, watch: String) -> ScriptRelease {
 fn stub(w: &World, name: &str, body: &str) -> String {
     let p = w.stubs.join(name);
     fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    p.display().to_string()
+    format!("sh {}", p.display())
 }
 
 fn rel(w: &World, tag: &str) -> ReleaseRef {
