@@ -1172,7 +1172,11 @@ fn a_full_account_does_not_block_another_accounts_task() {
     )
     .unwrap();
     s.write_project("scratch", "test -f hello.txt", "account = \"a\"");
-    s.write_project("other", "test -f hello.txt", "account = \"b\"");
+    s.write_project(
+        "other",
+        "test -f hello.txt",
+        "account = \"b\"\nllm_policy = \"speed\"",
+    );
     let d = s.start();
     assert_eq!(d.broker.limit("llm:a"), Some(1));
     assert_eq!(d.broker.limit("llm:b"), Some(1));

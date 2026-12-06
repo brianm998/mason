@@ -196,7 +196,12 @@ fn an_api_account_shows_spend_against_its_budget_and_no_windows() {
         "[provider.apiacct]\nadapter = \"claude\"\nbilling = \"api\"\nmonthly_budget_usd = 50\n",
     )
     .unwrap();
-    s.write_project("scratch", "test -f hello.txt", "account = \"apiacct\"");
+    // An api account costs money per token: the project says speed so the session may start.
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "account = \"apiacct\"\nllm_policy = \"speed\"",
+    );
     let d = s.start();
     let t = file_task(&d, "Spend something");
     wait_state(&d, t, State::Landed, 60);

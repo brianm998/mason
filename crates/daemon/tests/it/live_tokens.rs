@@ -180,7 +180,7 @@ fn cost_seen(account: &str, providers: &str, expect_cost: bool) -> Option<bool> 
         s.write_project(
             "scratch",
             "test -f hello.txt",
-            &format!("account = \"{account}\""),
+            &format!("account = \"{account}\"\nllm_policy = \"speed\""),
         );
     }
     let d = s.start();
