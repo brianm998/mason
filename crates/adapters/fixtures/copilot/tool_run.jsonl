@@ -1,0 +1,7 @@
+{"type":"session.start","data":{"sessionId":"copilot-session-2","selectedModel":"gpt-5-mini"}}
+{"type":"session.warning","data":{"message":"Custom instructions were not found"}}
+{"type":"tool.execution_start","data":{"toolCallId":"t1","toolName":"shell"}}
+{"type":"tool.execution_complete","data":{"toolCallId":"t1","success":true}}
+{"type":"tool.execution_start","data":{"toolCallId":"t2","toolName":"submit_plan","mcpServerName":"mason"}}
+{"type":"tool.execution_complete","data":{"toolCallId":"t2","success":true}}
+{"type":"result","sessionId":"copilot-session-2","exitCode":0,"usage":{"premiumRequests":0}}

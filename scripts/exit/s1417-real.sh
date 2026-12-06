@@ -121,4 +121,4 @@ print("   trace %s; metrics: %s" % (task[0]["traceId"], ", ".join(sorted(metrics
 PY
 python3 -I "$root/sink/check.py" "$root/otlp.jsonl" "$root/agent-env" "$task"
 m digest --days 1 | grep "Tokens per landed task: [0-9]"
-echo "OK s1417-real"
+echo "RESULT s1417-real: one task's trace reached the local OTLP sink"

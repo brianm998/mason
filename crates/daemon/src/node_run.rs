@@ -1587,8 +1587,21 @@ fn drive(jobs: &Arc<Jobs>, d: &Arc<Daemon>, h: &Arc<Handle>) {
                 job.prepared = true;
                 job.phase = if job.build.is_some() { "build" } else { "run" }.into();
                 if let Ok(mut j) = h.job.lock() {
-                    *j = job.clone();
+                    // Only what prepare set: a cancel or lease renewal that landed meanwhile
+                    // keeps its reason and time.
+                    j.base_state = job.base_state.clone();
+                    j.prepared = true;
+                    j.phase = job.phase.clone();
                     jobs.persist(&j);
+                }
+                if h.cancel.load(Ordering::SeqCst) {
+                    finish(jobs, h, |j| {
+                        j.state = JobState::Cancelled;
+                        if j.why.is_empty() {
+                            j.why = "cancelled".into();
+                        }
+                    });
+                    return;
                 }
             }
             Err(e) => {
