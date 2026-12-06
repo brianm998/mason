@@ -571,10 +571,14 @@ mod tests {
             let a = c.args.join(" ");
             assert!(a.contains("--disable-builtin-mcps"), "{a}");
             assert!(a.contains("--disable-mcp-server github-mcp-server"), "{a}");
-            assert!(
-                a.contains("--additional-mcp-config @/state/copilot-mcp/"),
-                "{a}"
+            let want = format!(
+                "--additional-mcp-config @{}",
+                PathBuf::from("/state")
+                    .join("copilot-mcp")
+                    .join(format!("{}-", step.name()))
+                    .display()
             );
+            assert!(a.contains(&want), "{a}");
             assert!(!c.env.iter().any(|(k, _)| k == WORKSPACE_MCP_VAR));
             assert!(!c.env.iter().any(|(k, _)| k.starts_with("GH")));
             for t in ["shell(gh)", "shell(git push)", "url"] {

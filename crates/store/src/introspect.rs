@@ -376,6 +376,19 @@ impl Store {
         })
     }
 
+    /// Add a sentence to what a full test's row says (#1719), after what is already there.
+    pub fn append_full_test_note(&self, id: u64, note: &str) -> Result<(), StoreError> {
+        let n = note.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE full_tests SET note = CASE WHEN note = '' THEN ?2 ELSE note || '; ' || ?2 END
+                 WHERE id = ?1",
+                params![id as i64, n],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// A schedule's full tests, newest first.
     pub fn full_tests(
         &self,
