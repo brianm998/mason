@@ -346,48 +346,40 @@ struct ActiveSessionsPanel: View {
                     .buttonStyle(.plain).touchTarget()
                     .accessibilityIdentifier("active-session:\(s.id)")
                 }
+                Button { model.showSessionHistory() } label: {
+                    Text("History…").font(theme.small()).foregroundStyle(theme.link)
+                        .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacing / 2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).touchTarget()
+                .accessibilityIdentifier("active-sessions-history")
             }
             .padding(.bottom, theme.spacing)
         }
     }
 }
 
-/// The owner-session dialog (s364): the transcript, a field to write in and the End button.
+/// The owner-session dialog (s364, s1661): the chat, then End session and Close.
 struct OwnerSessionSheet: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
-    @State private var draft = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(model.ownerSession?.kind == "health" ? "Pipeline health" : "Session").font(theme.title())
-            ScrollView {
-                VStack(alignment: .leading, spacing: theme.spacing / 2) {
-                    ForEach(model.ownerSession?.messages ?? []) { m in
-                        Text("\(m.role == "owner" ? "you" : (m.role == "agent" ? "agent" : "·")): \(m.text)")
-                            .font(m.role == "tool" ? theme.small() : theme.body())
-                            .foregroundStyle(m.role == "tool" ? theme.muted : Color.primary)
-                            .textSelection(.enabled)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(minHeight: 240)
-            if let e = model.ownerSessionError { Text(e).font(theme.small()).foregroundStyle(theme.attention) }
+            ChatView(model: model)
             HStack {
-                TextField("Write to the agent", text: $draft).onSubmit(send).accessibilityIdentifier("session-input")
-                Button("Send", action: send).disabled(model.ownerSession?.working == true)
+                Spacer(minLength: 0)
                 Button("End session") { model.endOwnerSession() }
-                Button("Close") { model.closeOwnerSession() }.keyboardShortcut(.cancelAction)
+                    .disabled(!(model.ownerSession.map(ChatControls.canEnd) ?? false))
+                    .accessibilityIdentifier("chat-end")
+                // While a turn runs Esc is Stop's.
+                Button("Close") { model.closeOwnerSession() }
+                    .keyboardShortcut(model.ownerSession.map(ChatControls.escapeStops) == true ? nil : .cancelAction)
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 560)
+        .frame(minWidth: 600, minHeight: 520)
         .accessibilityIdentifier("owner-session-sheet")
-    }
-
-    private func send() {
-        model.sendOwnerMessage(draft)
-        draft = ""
     }
 }
 

@@ -48,6 +48,13 @@ pub fn no_runner(workflows: &[(u64, u64)]) -> bool {
             .all(|&(total, queued)| total > 0 && queued == total)
 }
 
+/// The run waits only for a runner: no job runs and at least one is queued, whatever else has
+/// finished (#1656). Wider than [`no_runner`], which needs every job queued.
+/// `workflows` is `(jobs listed, jobs queued)` per workflow run; `running` is the jobs running.
+pub fn waiting_for_runner(workflows: &[(u64, u64)], running: u64) -> bool {
+    running == 0 && workflows.iter().any(|&(_, queued)| queued > 0)
+}
+
 /// The CI shows no job at all: no workflow run exists, or none lists a job (s1610, decision
 /// 1600). Told apart from [`no_runner`]: nothing is queued, nothing started.
 /// `workflows` is `(jobs listed, jobs queued)` per workflow run, as for [`no_runner`].
@@ -133,6 +140,16 @@ mod tests {
         assert!(!no_runner(&[(2, 2), (4, 0)]));
         // A finished workflow lists no job in the pending detail.
         assert!(!no_runner(&[(2, 2), (0, 0)]));
+    }
+
+    #[test]
+    fn a_run_whose_last_job_waits_for_a_runner_is_waiting() {
+        // 3 jobs, 1 queued, the other 2 done, none running.
+        assert!(waiting_for_runner(&[(3, 1)], 0));
+        assert!(!waiting_for_runner(&[(3, 1)], 1));
+        assert!(!waiting_for_runner(&[(3, 0)], 0));
+        assert!(!waiting_for_runner(&[], 0));
+        assert!(waiting_for_runner(&[(2, 0), (1, 1)], 0));
     }
 
     #[test]

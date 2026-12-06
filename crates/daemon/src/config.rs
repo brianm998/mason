@@ -1239,6 +1239,7 @@ pub fn parse_health(text: &str) -> Result<Option<HealthCfg>, String> {
             "aged_wait_h" => l.aged_wait_ms = n * H,
             "queue_idle_m" => l.queue_idle_ms = n * M,
             "host_silent_m" => l.host_silent_ms = n * M,
+            "suites_silent_m" => l.suites_silent_ms = n * M,
             "slot_wait_m" => l.slot_wait_ms = n * M,
             "load_pct" => l.load_pct = n as u32,
             "stall_ms" => l.stall_ms = n,
@@ -1875,6 +1876,8 @@ pub struct ServicesCfg {
     pub host: Option<HostCfg>,
     pub ci: Option<CiCfg>,
     pub tracker: Option<TrackerCfg>,
+    /// `[release]`: how a release is built (task 1687).
+    pub release: Option<ReleaseCfg>,
     /// `[remote_runs]`: where a run may go instead of this machine (#697).
     pub remote: Option<RemoteCfg>,
     /// `[placement] mode`: the placement mode of a project that need not have a
@@ -1883,6 +1886,12 @@ pub struct ServicesCfg {
     /// `[services.crash]`: the crash service whose new and regressed issues become
     /// proposed tasks (s1418).
     pub crash: Option<CrashCfg>,
+}
+
+/// `[release]` of the project file. A plugin is the only kind until the GitHub provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseCfg {
+    Plugin { name: String },
 }
 
 /// `[services.crash]` of the project file. Sentry is the only kind so far.
@@ -2070,6 +2079,18 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
         get(t, "api").unwrap_or_else(|| "https://api.github.com".into())
     };
     let mut out = ServicesCfg::default();
+    if let Some(t) = table("release") {
+        out.release = Some(match need(t, "release", "kind")?.as_str() {
+            o if plugin_name(o).is_some() => ReleaseCfg::Plugin {
+                name: plugin_name(o).unwrap_or_default().to_string(),
+            },
+            o => {
+                return Err(format!(
+                    "{id}: `[release] kind` is `plugin:<name>`, not {o:?}"
+                ))
+            }
+        });
+    }
     if let Some(t) = table("host") {
         out.host = Some(match need(t, "host", "kind")?.as_str() {
             "github" => HostCfg::Github {
@@ -3090,6 +3111,23 @@ mod tests {
         ] {
             let e = parse_project("p", &format!("{base}{extra}\n")).unwrap_err();
             assert!(e.contains(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn release_kind_is_a_plugin_and_others_name_the_choice() {
+        let base = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n";
+        let p = parse_project("p", &format!("{base}[release]\nkind=\"plugin:acme\"\n")).unwrap();
+        assert_eq!(
+            p.services.release,
+            Some(ReleaseCfg::Plugin {
+                name: "acme".into()
+            })
+        );
+        assert!(parse_project("p", base).unwrap().services.release.is_none());
+        for kind in ["gitlab", "plugin:", "plugin:Bad Name"] {
+            let e = parse_project("p", &format!("{base}[release]\nkind=\"{kind}\"\n")).unwrap_err();
+            assert!(e.contains("`plugin:<name>`"), "{kind}: {e}");
         }
     }
 

@@ -34,7 +34,7 @@ const KEYS: &[&str] = &[
 /// The categories a plugin step may sit in.
 /// The adapter kinds a plugin may provide. `agent` is accepted in a manifest but nothing
 /// loads it yet (decision 0286).
-pub const ADAPTER_KINDS: &[&str] = &["tracker", "host", "ci", "agent"];
+pub const ADAPTER_KINDS: &[&str] = &["tracker", "host", "ci", "release", "agent"];
 pub const CATEGORIES: &[&str] = &["exploring", "developing", "testing", "review", "landing"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
