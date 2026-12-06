@@ -71,6 +71,9 @@ pub struct Facts<'a> {
     pub card_only: bool,
     /// A `repair` was already made for a failure with this signature: it may not repair again.
     pub repaired_before: bool,
+    /// The cause is a red base and the recommended option only files a fix and waits for it
+    /// (`file_task`, `wait_for`): safe to apply without asking (task 1713, second stage on).
+    pub red_base_safe: bool,
 }
 
 /// Only a `retry` is applied by itself, and then only when the failure was not the task's code
@@ -82,6 +85,9 @@ pub fn decide(f: Facts) -> Action {
     }
     // The recovery session's own fixes (task 1111): a repair of the task's branch, once per
     // signature, and the health actions aimed at this one task.
+    if f.red_base_safe {
+        return Action::Apply;
+    }
     match f.verdict {
         "repair" => {
             return if f.repaired_before {
@@ -108,6 +114,74 @@ pub fn decide(f: Facts) -> Action {
 /// Whether one more session may run for a task that has had `so_far`.
 pub fn may_run(so_far: usize) -> bool {
     so_far < MAX_PER_TASK
+}
+
+/// What a red-base cause diagnosis allows by itself (task 1713).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RedBase {
+    /// Not a red-base card, or its recommended option does something other than file a fix and
+    /// wait for it.
+    No,
+    /// The whole recommended option is `file_task` and `wait_for`: apply it.
+    Whole,
+    /// The recommended option also holds `land_now`: apply the safe actions, and leave a card
+    /// that offers `land_now` alone. Carries the safe actions and the card as it should stand.
+    Split { safe: Vec<Value>, card: Value },
+}
+
+/// Read a submission's red-base plan. `land_now` is never applied by itself; any other action in
+/// the recommended option keeps the whole card for the owner.
+pub fn red_base_plan(a: &Value) -> RedBase {
+    if a["cause"].as_str() != Some("base_red") {
+        return RedBase::No;
+    }
+    let Some(opts) = a["options"].as_array() else {
+        return RedBase::No;
+    };
+    let Some(at) = opts
+        .iter()
+        .position(|o| o["recommended"].as_bool() == Some(true))
+    else {
+        return RedBase::No;
+    };
+    let o = &opts[at];
+    let acts: Vec<Value> = match o["actions"].as_array().filter(|l| !l.is_empty()) {
+        Some(l) => l.clone(),
+        None => vec![pick_keys_with_action(o)],
+    };
+    let name = |x: &Value| x["action"].as_str().unwrap_or("").to_string();
+    let safe: Vec<Value> = acts
+        .iter()
+        .filter(|x| matches!(name(x).as_str(), "file_task" | "wait_for"))
+        .cloned()
+        .collect();
+    let land: Vec<Value> = acts
+        .iter()
+        .filter(|x| name(x) == "land_now")
+        .cloned()
+        .collect();
+    if safe.is_empty() || safe.len() + land.len() != acts.len() {
+        return RedBase::No;
+    }
+    if land.is_empty() {
+        return RedBase::Whole;
+    }
+    let mut card = a.clone();
+    card["options"][at]["actions"] = json!(land);
+    card["options"][at]["recommended"] = json!(false);
+    card["options"][at]["label"] = json!(format!(
+        "Land now, with a debt: {}",
+        o["label"].as_str().unwrap_or("")
+    ));
+    RedBase::Split { safe, card }
+}
+
+fn pick_keys_with_action(o: &Value) -> Value {
+    let mut v = pick_keys(o);
+    if let Some(a) = o["action"].as_str() {
+        v["action"] = json!(a);
+    }
+    v
 }
 
 /// Whether the failure that began at `failed_at` may be diagnosed, given the task's rows: not
@@ -185,7 +259,7 @@ impl Drop for RunMark {
 }
 
 /// The keys an option's action carries.
-const ACTION_KEYS: [&str; 17] = [
+const ACTION_KEYS: [&str; 21] = [
     "action",
     "step",
     "note",
@@ -203,6 +277,10 @@ const ACTION_KEYS: [&str; 17] = [
     "brief",
     "summary",
     "to_step",
+    "path",
+    "old",
+    "new",
+    "hash",
 ];
 
 fn pick_keys(o: &Value) -> Value {
@@ -995,6 +1073,7 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         auto_retry_pending: crate::autoretry::pending(d, t),
         card_only: crate::recovery::card_only(d, task.0, failed_at),
         repaired_before: crate::recovery::repaired_before(d, task.0, &signature),
+        red_base_safe: false,
     });
     drop(w);
     let task = task.0;
@@ -1102,13 +1181,22 @@ pub fn apply_args(
         // Several actions of one option, in order; the first that fails stops the rest.
         "compound" => {
             let mut said = vec![];
+            let mut filed: Option<u64> = None;
             for act in a["actions"].as_array().into_iter().flatten() {
                 let name = act["action"].as_str().unwrap_or("none");
                 let mut act = act.clone();
                 if act["diagnosis"].is_null() {
                     act["diagnosis"] = a["diagnosis"].clone();
                 }
-                said.push(apply_args(d, task, name, &act, auto)?);
+                // A wait that names no task waits for the task filed just before it.
+                if name == "wait_for" && act["task"].is_null() {
+                    act["task"] = json!(filed);
+                }
+                let out = apply_args(d, task, name, &act, auto)?;
+                if name == "file_task" {
+                    filed = crate::diagcause::filed_number(&out);
+                }
+                said.push(out);
             }
             Ok(said.join(" | "))
         }
@@ -1125,6 +1213,7 @@ pub fn apply_args(
             !auto,
         ),
         "file_task" => crate::diagcause::file_task(d, task, a),
+        "apply_patch" => crate::second_stage::apply_patch(d, task, a),
         "land_now" => crate::diagcause::land_now(d, task, a),
         "wait_for" => crate::diagcause::wait_for(d, task, a),
         "open_session" => crate::diagcause::open_session(d, task, a),
@@ -1466,7 +1555,57 @@ mod tests {
             auto_retry_pending: false,
             card_only: false,
             repaired_before: false,
+            red_base_safe: false,
         }
+    }
+
+    #[test]
+    fn a_red_base_that_files_and_waits_applies_and_land_now_stays_a_card() {
+        let card = |actions: Value| {
+            json!({"cause": "base_red", "options": [
+                {"label": "Fix the base", "recommended": true, "actions": actions},
+                {"label": "Cancel", "recommended": false, "action": "cancel"}]})
+        };
+        let file = json!({"action": "file_task", "project": "p", "title": "t", "body": "b"});
+        let wait = json!({"action": "wait_for"});
+        let land = json!({"action": "land_now"});
+        assert_eq!(
+            red_base_plan(&card(json!([file.clone(), wait.clone()]))),
+            RedBase::Whole
+        );
+        match red_base_plan(&card(json!([file.clone(), wait.clone(), land.clone()]))) {
+            RedBase::Split { safe, card } => {
+                assert_eq!(safe.len(), 2);
+                assert_eq!(card["options"][0]["actions"], json!([land.clone()]));
+                assert_eq!(card["options"][0]["recommended"], false);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Land now alone, or anything else beside the safe pair, keeps the whole card.
+        assert_eq!(red_base_plan(&card(json!([land.clone()]))), RedBase::No);
+        assert_eq!(
+            red_base_plan(&card(json!([file.clone(), json!({"action": "cancel"})]))),
+            RedBase::No
+        );
+        let mut other = card(json!([file, wait]));
+        other["cause"] = json!("code_defect");
+        assert_eq!(red_base_plan(&other), RedBase::No);
+        // decide: the safe pair is applied, with no other fact needed.
+        let mut f = facts(false, FailClass::Code, "compound");
+        f.red_base_safe = true;
+        assert_eq!(decide(f), Action::Apply);
+        f.card_only = true;
+        assert_eq!(
+            decide(f),
+            Action::Card,
+            "the owner's own call is still a card"
+        );
+        let land_only = facts(false, FailClass::Code, "land_now");
+        assert_eq!(
+            decide(land_only),
+            Action::Card,
+            "land_now is never applied by itself"
+        );
     }
 
     #[test]
