@@ -49,3 +49,10 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect"]
 [[tier]]
 name   = "lint"
 suites = ["lint"]
+
+# Files every task appends to (task 1674): merged at the test-step fold and at landing instead
+# of sending the task back to develop. Migrations keep the base's steps first; the lock gets
+# the hashes in the same order (the store's migration_lock test still checks it).
+[resolve]
+migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
+sorted_lines = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
