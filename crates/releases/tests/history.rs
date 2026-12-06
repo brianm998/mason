@@ -54,8 +54,7 @@ fn mason_with_no_tags_takes_the_version_from_its_files() {
         },
     );
     assert_eq!(p.default_version.as_deref(), Some("0.1.0"));
-    // Its floor is 41: build numbers start above it.
-    assert_eq!(p.next_build, 42);
+    assert_eq!(p.next_build, 1);
     assert_eq!(p.last_public, None);
     assert_eq!(p.newest, None);
     let mut t = train(MASON);
@@ -115,7 +114,7 @@ fn drafts_keep_the_version_until_a_build_is_public() {
     assert_eq!(p.last_public.as_ref().unwrap().version, "3.0.3");
     assert_eq!(p.newest.as_ref().unwrap().tag, "v3.0.4-13");
     assert_eq!(p.default_version.as_deref(), Some("3.0.4"));
-    assert_eq!(p.next_build, 42.max(14));
+    assert_eq!(p.next_build, 14);
 
     let mut t = train(MASON);
     t.build.floor = None;
