@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: MIT
+name: Release (CLI, several operating systems)
+
+# Builds one archive per platform and attaches them, with a signed SHA256SUMS, to the draft.
+# MASON creates the DRAFT release and starts this workflow; this file only builds, signs,
+# verifies and uploads. It never creates, edits or publishes a release. See the README next to it.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Marketing version, for example 1.4.0"
+        required: true
+        type: string
+      build:
+        description: "Build number; must be higher than any build the stores have seen"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and verify only: upload nothing to any store or release"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.build }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BIN_NAME: mytool   # the binary your Cargo package builds
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Fails first, naming every missing secret, before any runner is spent on a build.
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      signed: ${{ steps.check.outputs.signed }}
+    steps:
+      - name: Check secrets
+        id: check
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PUBLIC_KEY: ${{ secrets.MINISIGN_PUBLIC_KEY }}
+        run: |
+          echo "::release-step name=releasable status=start"
+          missing=0
+          set_n=0; all_n=0; gap=""
+          for n in MINISIGN_SECRET_KEY MINISIGN_PASSWORD MINISIGN_PUBLIC_KEY; do
+            all_n=$((all_n + 1))
+            if [ -n "${!n}" ]; then set_n=$((set_n + 1)); else gap="$gap $n"; fi
+          done
+          if [ "$set_n" -gt 0 ] && [ "$set_n" -lt "$all_n" ]; then
+            echo "::error::missing secret(s)$gap: the others for signed are set"; missing=1
+          fi
+          if [ "$set_n" = "$all_n" ]; then echo "signed=true" >> "$GITHUB_OUTPUT"; else echo "signed=false" >> "$GITHUB_OUTPUT"; fi
+          [ "$missing" = 0 ] || exit 1
+          echo "::release-step name=releasable status=done"
+
+  # The tag is v<version>-<build>. A manual run takes both from the inputs.
+  version:
+    needs: secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_BUILD: ${{ inputs.build }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            rest=${REF_NAME#v}; version=${rest%-*}; build=${rest##*-}
+          else
+            version=$IN_VERSION; build=$IN_BUILD
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version '$version' is not X.Y.Z"; exit 1; }
+          [[ "$build" =~ ^[0-9]+$ ]] || { echo "::error::build '$build' is not a number"; exit 1; }
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "tag=v$version-$build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [secrets, version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and package
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BUILD: ${{ needs.version.outputs.build }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          echo "::release-step name=build status=start"
+          rustup target add "$TARGET"
+          BUILD_NUMBER="$BUILD" cargo build --release --locked --target "$TARGET"
+          mkdir dist
+          stage="$BIN_NAME-$VERSION-$BUILD-$TARGET"
+          mkdir "$stage"
+          cp "target/$TARGET/release/$BIN_NAME"* "$stage/" 2>/dev/null || true
+          rm -f "$stage"/*.d "$stage"/*.pdb
+          tar -czf "dist/$stage.tar.gz" "$stage"
+          ls -l dist
+          echo "::release-step name=build status=done"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cli-${{ matrix.target }}-${{ needs.version.outputs.build }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The draft MASON created is the only release this workflow touches. It must still be a draft;
+  # files are added with --clobber so a rerun of the same build replaces them.
+  draft:
+    needs: [secrets, version, build]
+    if: ${{ !inputs.dry_run && needs.secrets.outputs.signed == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - run: sudo apt-get install -y minisign
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: cli-*-${{ needs.version.outputs.build }}
+          path: dist
+          merge-multiple: true
+      - name: Attach to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          SIGNED: ${{ needs.secrets.outputs.signed }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PUBLIC_KEY: ${{ secrets.MINISIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          echo "::release-step name=draft status=start"
+          is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          [ "$is_draft" = true ] || { echo "::error::release $TAG is not a draft; nothing attached"; exit 1; }
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          if [ "$SIGNED" = true ]; then
+            key=$(mktemp); umask 077
+            printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+            printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$key" -m SHA256SUMS -x SHA256SUMS.minisig
+            rm -f "$key"
+            minisign -Vm SHA256SUMS -P "$MINISIGN_PUBLIC_KEY" -x SHA256SUMS.minisig
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*
+          echo "::release-step name=draft status=done"
