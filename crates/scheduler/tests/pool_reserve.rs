@@ -67,3 +67,25 @@ fn without_a_bound_the_reservation_holds() {
     let p = l.schedule(100 * MIN, None, None);
     assert!(p.grants.is_empty(), "{p:?}");
 }
+
+#[test]
+fn a_debt_never_passes_a_waiting_request_of_work_even_after_the_reservation_lapses() {
+    let (mut l, _) = nearly_full();
+    l.set_capacity("gha-debt", 4, Kind::Pool);
+    let head = l.submit(rank(1, 1), gha(8), "check #1624", 0);
+    let debt = l.submit(
+        rank(2, 2).debt(),
+        Needs::of(&[("gha", 4), ("gha-debt", 4)]),
+        "debt #9 (behind task work)",
+        1,
+    );
+    let p = l.schedule(11 * MIN, None, None);
+    assert!(p.grants.is_empty(), "the debt waits: {p:?}");
+    assert_eq!(p.waits[&head].reserve_lapsed_ms, Some(11 * MIN));
+    assert_eq!(p.waits[&head].passed_by, 0);
+    assert!(p.waits.contains_key(&debt));
+    // A request of work that fits in what is free still passes the lapsed head.
+    let step = l.submit(rank(3, 3), gha(4), "test step", 2);
+    let p = l.schedule(11 * MIN, None, None);
+    assert_eq!(p.grants, vec![step], "{p:?}");
+}
