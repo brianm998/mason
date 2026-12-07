@@ -46,6 +46,24 @@ pub(super) fn output_of(feedback: &str) -> &str {
         .map_or(feedback, |(_, o)| o)
 }
 
+/// The file beside a base worktree that names the run host using it.
+fn host_marker(wt: &Path) -> PathBuf {
+    let mut p = wt.as_os_str().to_owned();
+    p.push(".host");
+    PathBuf::from(p)
+}
+
+/// The id of the step host that still runs in the base worktree `wt`, if one does: the marker names
+/// it, its directory under `hosts_dir` holds a `host.kv`, and the checkout is there (#1962).
+pub(super) fn live_base_host(hosts_dir: &Path, wt: &Path) -> Option<String> {
+    if !wt.is_dir() {
+        return None;
+    }
+    let id = std::fs::read_to_string(host_marker(wt)).ok()?;
+    let id = id.trim();
+    (!id.is_empty() && hosts_dir.join(id).join("host.kv").exists()).then(|| id.to_string())
+}
+
 /// The suite at `base`: from the cache, or by building and running it in a throwaway worktree.
 /// `None` when it could not be told (no device, the run was stopped).
 fn profile(
@@ -66,21 +84,31 @@ fn profile(
     }
     let dev = lease_dev(who, &c.def, suite).ok()?;
     let wt = who.log_dir.join(format!("base-{}", suite.name));
-    {
-        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        git::remove_worktree(&c.project.path, &wt);
-        git::run(
-            &c.project.path,
-            &["worktree", "add", "--detach", &wt.to_string_lossy(), base],
-        )
-        .ok()?;
-    }
-    // A base that could not be set up says nothing about the base: not cached.
-    if let Err(e) = crate::jobs::setup_checkout(&c.def, &wt) {
-        tracing::warn!("base profile of {} at {base}: {e}", suite.name);
-        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        git::remove_worktree(&c.project.path, &wt);
-        return None;
+    // A run of this base that a live step host still holds (a restarted daemon resuming the step,
+    // or a second caller) owns the directory: it is neither removed nor set up again, and the run
+    // below attaches to that host's result (#1962).
+    let live = live_base_host(&d.cfg.hosts_dir(), &wt);
+    let run_id = live
+        .clone()
+        .unwrap_or_else(|| format!("{}-bp{}-{}", who.id_prefix, short(base), suite.name));
+    if live.is_none() {
+        {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::remove_worktree(&c.project.path, &wt);
+            git::run(
+                &c.project.path,
+                &["worktree", "add", "--detach", &wt.to_string_lossy(), base],
+            )
+            .ok()?;
+        }
+        // A base that could not be set up says nothing about the base: not cached.
+        if let Err(e) = crate::jobs::setup_checkout(&c.def, &wt) {
+            tracing::warn!("base profile of {} at {base}: {e}", suite.name);
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::remove_worktree(&c.project.path, &wt);
+            return None;
+        }
+        let _ = std::fs::write(host_marker(&wt), &run_id);
     }
     let mut who = who.clone();
     // Placed as the task's own suite is (#1608): on GitHub or a node the build is the first part
@@ -93,7 +121,7 @@ fn profile(
     )
     .is_off_machine();
     let result = (|| {
-        if let Some(b) = suite.build.as_ref().filter(|_| !off) {
+        if let Some(b) = suite.build.as_ref().filter(|_| !off && live.is_none()) {
             let needs = needs_of(&crate::jobs::build_uses(), None);
             who.env = held_env(c, &needs);
             if !lease(c, needs) {
@@ -135,7 +163,7 @@ fn profile(
             let ran = run_hosted(
                 &who.d,
                 &who.project,
-                &format!("{}-bp{}-{}", who.id_prefix, short(base), suite.name),
+                &run_id,
                 &crate::jobs::pty_wrap(
                     suite.pty,
                     &lifecycle::with_device(&suite.command, dev_id(dev.as_ref())),
@@ -189,6 +217,7 @@ fn profile(
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&c.project.path, &wt);
+        let _ = std::fs::remove_file(host_marker(&wt));
     }
     let p = result?;
     let _ = d
@@ -395,5 +424,34 @@ pub(super) fn gate(
             text: text.clone(),
             at_ms: now_ms(),
         });
+    }
+}
+
+#[cfg(test)]
+mod live_host_tests {
+    use super::*;
+
+    #[test]
+    fn a_live_host_on_the_base_path_is_found_and_the_directory_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let hosts = t.path().join("hosts");
+        let wt = t.path().join("base-exit-scripts");
+        assert_eq!(live_base_host(&hosts, &wt), None);
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("Cargo.toml"), "x").unwrap();
+        std::fs::write(host_marker(&wt), "t1-bpabc-exit-scripts\n").unwrap();
+        // The marker alone is not a live host.
+        assert_eq!(live_base_host(&hosts, &wt), None);
+        std::fs::create_dir_all(hosts.join("t1-bpabc-exit-scripts")).unwrap();
+        std::fs::write(hosts.join("t1-bpabc-exit-scripts/host.kv"), "pid=1").unwrap();
+        // A second caller gets the first run's id, so it attaches; nothing removes the checkout.
+        assert_eq!(
+            live_base_host(&hosts, &wt).as_deref(),
+            Some("t1-bpabc-exit-scripts")
+        );
+        assert!(wt.join("Cargo.toml").exists());
+        // Once the host is gone the directory is free to be replaced.
+        std::fs::remove_dir_all(hosts.join("t1-bpabc-exit-scripts")).unwrap();
+        assert_eq!(live_base_host(&hosts, &wt), None);
     }
 }

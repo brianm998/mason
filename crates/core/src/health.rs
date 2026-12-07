@@ -339,6 +339,9 @@ pub struct Facts {
     pub landed: u32,
     pub launch_blocked: bool,
     pub update_blocked: bool,
+    /// The path `masond` runs from, when a coordinator bundle is configured and it is not that
+    /// bundle's `masond` (a stale launchd loader, or a bundle that could not be installed).
+    pub off_bundle: Option<String>,
     /// Processes in uninterruptible wait (see [`parse_ps`]), for the stalled-compile finding.
     pub procs: Vec<ProcFact>,
 }
@@ -910,6 +913,19 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             vec![],
         ));
     }
+    if let Some(exe) = &x.off_bundle {
+        out.push(f(
+            "daemon:off-bundle".into(),
+            "daemon",
+            Severity::Warn,
+            "masond is not running from the coordinator bundle".into(),
+            vec![format!(
+                "it runs from {exe}; macOS may not apply its Local Network permission there \
+                 (docs/nodes.md, \"The coordinator\"). The launchd loader in bootstrap/ may be \
+                 older than the bundle support"
+            )],
+        ));
+    }
     if x.late_loops >= l.late_loops {
         out.push(f(
             "daemon:late-loop".into(),
@@ -1238,6 +1254,17 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn running_outside_the_bundle_is_a_finding_and_inside_it_is_not() {
+        let mut x = Facts::default();
+        assert!(judge(&x, &l()).is_empty());
+        x.off_bundle = Some("/Volumes/sp/runtimes/abc/masond".into());
+        let v = judge(&x, &l());
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].key, "daemon:off-bundle");
+        assert!(v[0].evidence[0].contains("/Volumes/sp/runtimes/abc/masond"));
     }
 
     #[test]

@@ -143,4 +143,51 @@ final class PendingCommandTests: XCTestCase {
         XCTAssertTrue(sent.commands.isEmpty)
         XCTAssertTrue(m.pending.isEmpty)
     }
+
+    // MARK: Skip testing (task #1971)
+
+    private func skipFixture() -> (MonitorModel, Sent) {
+        let m = MonitorModel()
+        m.connected = true
+        m.isOwner = true
+        m.apply(sidebar([10, 11, 12].map { row($0, state: "testing", actions: ["skip_test"]) }))
+        let sent = Sent()
+        m.sender = { sent.commands.append($0) }
+        return (m, sent)
+    }
+
+    func testSkipTestIsPendingAcceptedThenClear() {
+        let (m, sent) = skipFixture()
+        m.skipTest(10, step: "")
+        XCTAssertEqual(m.pendingLabel(task: 10, action: "skip_test"), "Skipping…")
+        XCTAssertTrue(m.isBusy(task: 10))
+        m.apply(result(sent.commands[0].id, ok: true))
+        XCTAssertEqual(m.pendingLabel(task: 10, action: "skip_test"), "Skipped, waiting for the pipeline…")
+        m.apply(sidebar([row(10, state: "testing", actions: []), row(11, state: "testing", actions: ["skip_test"])]))
+        XCTAssertNil(m.pendingLabel(task: 10, action: "skip_test"))
+        XCTAssertFalse(m.isBusy(task: 10))
+    }
+
+    func testSkipRefusalClearsAndSetsTheActionError() {
+        let (m, sent) = skipFixture()
+        m.skipTest(10, step: "")
+        m.apply(result(sent.commands[0].id, ok: false, error: "no"))
+        XCTAssertFalse(m.isBusy(task: 10))
+        XCTAssertEqual(m.actionError(task: 10), "no")
+    }
+
+    func testSkipAllCountsDownAndNamesTheRefused() {
+        let (m, sent) = skipFixture()
+        let rows = m.sectionRows("testing")
+        m.skipAllTests(rows)
+        XCTAssertTrue(m.anySkipPending(rows))
+        XCTAssertEqual(m.skipAllLabel(rows), "Skipping testing for 3 tasks…")
+        XCTAssertNil(m.skipNotice)
+        m.apply(result(sent.commands[0].id, ok: true))
+        m.apply(result(sent.commands[1].id, ok: true))
+        XCTAssertEqual(m.skipAllLabel(rows), "Skipped 2 of 3, waiting for the pipeline…")
+        XCTAssertNil(m.skipNotice)
+        m.apply(result(sent.commands[2].id, ok: false, error: "no"))
+        XCTAssertEqual(m.skipNotice, "Skipped testing for 2 of 3; refused: #12")
+    }
 }

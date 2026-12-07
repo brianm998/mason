@@ -69,8 +69,43 @@ extension MonitorModel {
             skipNotice = "Nothing to skip: no task here allows it"
             return
         }
+        skipBatch = targets.map(\.id)
+        skipBatchOpen = true
+        skipNotice = nil
         for r in targets { skipTest(r.id, step: r.step) }
-        skipNotice = "Skipped testing for \(targets.count) task\(targets.count == 1 ? "" : "s")"
+        finishSkipBatch()
+    }
+
+    /// True while any of these rows has a skip pending: Skip testing for all is disabled then.
+    public func anySkipPending(_ rows: [TaskRow]) -> Bool {
+        rows.contains { pendingCommand(task: $0.id, action: "skip_test") != nil }
+    }
+
+    /// What Skip testing for all says instead of its name while skips are pending; nil otherwise.
+    public func skipAllLabel(_ rows: [TaskRow]) -> String? {
+        guard anySkipPending(rows) else { return nil }
+        let total = skipBatch.isEmpty ? rows.filter { pendingCommand(task: $0.id, action: "skip_test") != nil }.count : skipBatch.count
+        let answered = skipBatch.filter { t in
+            let p = pendingCommand(task: t, action: "skip_test")
+            return (p == nil || p?.stage == .accepted) && actionErrors[t] == nil
+        }.count
+        if skipBatch.isEmpty || answered == 0 { return "Skipping testing for \(total) task\(total == 1 ? "" : "s")…" }
+        return "Skipped \(answered) of \(total), waiting for the pipeline…"
+    }
+
+    /// Once masond has answered every skip of the batch, says what happened: all accepted, or which were refused.
+    func finishSkipBatch() {
+        guard skipBatchOpen, !skipBatch.isEmpty else { return }
+        if skipBatch.contains(where: { pendingCommand(task: $0, action: "skip_test")?.stage == .sending }) { return }
+        let refused = skipBatch.filter { actionErrors[$0] != nil }
+        let n = skipBatch.count
+        if refused.isEmpty {
+            skipNotice = "Skipped testing for \(n) task\(n == 1 ? "" : "s")"
+        } else {
+            let names = refused.map { "#\($0)" }.joined(separator: ", ")
+            skipNotice = "Skipped testing for \(n - refused.count) of \(n); refused: \(names)"
+        }
+        skipBatchOpen = false
     }
 
     /// Why Skip testing cannot be used, or nil when it can; the button is disabled with this as its help.
