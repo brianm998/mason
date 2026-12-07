@@ -11,7 +11,11 @@
 //! `parse` refuses anything that would make a build public.
 
 pub mod config;
+<<<<<<< HEAD
 pub mod history;
+=======
+pub mod downloads;
+>>>>>>> origin/develop
 pub mod pattern;
 pub mod tags;
 pub mod version;
@@ -22,5 +26,9 @@ pub use config::{
     FileRule, Github, NotesStyle, PlayTrack, Problem, Provider, Scheme, Scope, Script, Secret,
     SecretScope, Train, VersionConfig, Workflow,
 };
+<<<<<<< HEAD
 pub use history::{plan, Entry, Facts, Plan, Record, Refusal, Rule, Verdict};
 pub use version::Version;
+=======
+pub use downloads::{classify_tag, platform_of, Platform, PlatformRule, ReleaseClass};
+>>>>>>> origin/develop

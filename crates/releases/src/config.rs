@@ -203,6 +203,8 @@ pub struct Secret {
 pub struct Assets {
     pub patterns: Vec<String>,
     pub require_signed: bool,
+    /// `[train.assets] platforms`: asset name globs that override the default platform.
+    pub platforms: Vec<crate::downloads::PlatformRule>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -930,7 +932,7 @@ impl<'s> Cx<'s> {
             return a;
         };
         let p = join(f, "assets");
-        self.unknown_keys(s, &p, &["patterns", "require_signed"]);
+        self.unknown_keys(s, &p, &["patterns", "require_signed", "platforms"]);
         for (i, (x, sp)) in self
             .strings(s, &p, "patterns")
             .unwrap_or_default()
@@ -943,6 +945,33 @@ impl<'s> Cx<'s> {
             a.patterns.push(x);
         }
         a.require_signed = self.boolean(s, &p, "require_signed").unwrap_or(false);
+        if let Some(rows) = self.rows(s, &p, "platforms") {
+            for (rf, r, _) in rows {
+                self.unknown_keys(r, &rf, &["glob", "platform"]);
+                let glob = self.string(r, &rf, "glob");
+                let plat = self.string(r, &rf, "platform");
+                if glob.is_none() && r.get("glob").is_none() {
+                    self.missing(None, &rf, "glob");
+                }
+                if plat.is_none() && r.get("platform").is_none() {
+                    self.missing(None, &rf, "platform");
+                }
+                if let (Some(glob), Some(name)) = (glob, plat) {
+                    match crate::downloads::Platform::parse(&name) {
+                        Some(platform) => a
+                            .platforms
+                            .push(crate::downloads::PlatformRule { glob, platform }),
+                        None => self.bad(
+                            Self::val_span(r, "platform"),
+                            &join(&rf, "platform"),
+                            format!(
+                                "unknown platform `{name}`; the platforms are macos, windows, linux, other"
+                            ),
+                        ),
+                    }
+                }
+            }
+        }
         a
     }
 
