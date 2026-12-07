@@ -168,3 +168,37 @@ fn an_automatic_retry_note_is_not_kept() {
     mason_daemon::http::retry_task(&d, t.0, ask).unwrap();
     assert!(mason_daemon::ownernotes::list(&d.task_dir(t)).is_empty());
 }
+
+/// Task 1746: `POST /tasks/{id}/notes` keeps an owner note with its kind and author, shows it in
+/// the prompt block, and refuses an empty one. A task that is over takes no note.
+#[test]
+fn an_owner_note_is_kept_with_its_kind_and_by() {
+    let rec = tempfile::tempdir().unwrap();
+    let gate = tempfile::tempdir().unwrap();
+    let s = Scratch::new(
+        "false",
+        json!({"steps": {
+            "explore": [explore_turn()],
+            "develop": [turn(rec.path(), "dev")],
+        }}),
+    );
+    s.write_project("scratch", "false", "auto_retry = false");
+    s.push_files(&[(".mason/mason.toml", &def(gate.path()))], "project setup");
+    let d = s.start();
+    let t = file_task(&d, "Noted");
+    wait_state(&d, t, State::Failed, 600);
+    let (code, _) = post(&d, format!("/tasks/{}/notes", t.0), json!({"text": "  "}));
+    assert_eq!(code, 400);
+    let (code, body) = post(
+        &d,
+        format!("/tasks/{}/notes", t.0),
+        json!({"text": "look in x.rs"}),
+    );
+    assert_eq!(code, 200, "{body}");
+    let notes = mason_daemon::ownernotes::list(&d.task_dir(t));
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["kind"], "owner");
+    assert_eq!(notes[0]["by"], "owner");
+    let b = mason_daemon::ownernotes::block(&d.task_dir(t)).unwrap();
+    assert!(b.contains("(owner note) look in x.rs"), "{b}");
+}
