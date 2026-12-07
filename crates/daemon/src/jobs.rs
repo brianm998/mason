@@ -7047,7 +7047,7 @@ fn settle_holds(
         crate::holds::observe_end(&c.d, account, c.task.0, reason);
         crate::holds::session_ended(&c.d, account, c.task.0, true);
         // A usage limit is shown as the wait it is, with when it should pass (task 1645).
-        if !c.alt && matches!(reason, HoldReason::UsageLimit { .. }) {
+        if !c.alt && matches!(reason, mason_adapters::runner::HoldReason::UsageLimit { .. }) {
             c.d.provider_waits.begin(
                 c.task.0,
                 crate::moves::ProviderWait {
