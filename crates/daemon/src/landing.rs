@@ -7182,7 +7182,7 @@ impl Runner {
         // A half that passed while its sibling is red lands now, before the red half is searched
         // further; what it could not do (see `land_early`) it leaves to the ordinary landing.
         let mut early = early;
-        let mut gone: Vec<u64> = vec![];
+        let gone: std::cell::RefCell<Vec<u64>> = Default::default();
         let mut passed = |half: &[u64]| {
             let Some((tested, on_early)) = early.as_mut() else {
                 return;
@@ -7200,13 +7200,13 @@ impl Runner {
             // The members still in the batch: what already landed holds nobody back.
             let rest: Vec<BatchTask> = active
                 .iter()
-                .filter(|t| !gone.contains(&t.id))
+                .filter(|t| !gone.borrow().contains(&t.id))
                 .cloned()
                 .collect();
             if let Some((commit, onto)) = self.land_early(
                 def, batch, lock, &rest, log_dir, batch_id, rounds, &k, &a, tested,
             ) {
-                gone.extend_from_slice(&k);
+                gone.borrow_mut().extend_from_slice(&k);
                 on_early(&k, commit, onto);
             }
         };
@@ -7222,7 +7222,7 @@ impl Runner {
         // group is red together may be from before the move: it is blamed only when it is
         // still red on the base as it is now. One that is not stays for the next round.
         let found = match found {
-            plan::Pin::Groups(mut g) if !gone.is_empty() => {
+            plan::Pin::Groups(mut g) if !gone.borrow().is_empty() => {
                 g.retain(|g| g.len() == 1 || red(g));
                 plan::Pin::Groups(g)
             }
