@@ -358,6 +358,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn versions_compare_as_numbers_and_prereleases_sort_first() {
+        // `Version` is defined in mason-releases; the update channel's path still holds.
+        let v = |s| Version::parse(s).unwrap();
+        assert!(v("0.10.0") > v("0.9.9"));
+        assert!(v("v1.0.0") > v("1.0.0-rc1"));
+        assert!(v("1.0.0-rc2") > v("1.0.0-rc1"));
+        assert_eq!(v("v1.2.3").text(), "1.2.3");
+        for bad in [
+            "", "1.2", "1.2.3.4", "../1.2.3", "1.2.x", "1.2.3-", "1.2.3+b",
+        ] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_checksum_is_found_by_exact_name() {
         let s = "AA11  mason-1.0.0-x.tar.gz\nbb22  other\n";
         assert_eq!(
