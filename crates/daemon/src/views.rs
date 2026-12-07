@@ -783,6 +783,27 @@ impl<'a> Ctx<'a> {
                     continue;
                 }
             }
+            // `notice:<project>/<name>`: an extension's notice, with its button (s1752).
+            let notice = a
+                .key
+                .strip_prefix("notice:")
+                .and_then(|r| r.split_once('/'));
+            if let Some((np, _)) = notice {
+                if !project.is_empty() && np != project {
+                    continue;
+                }
+            }
+            let notice_project = a
+                .key
+                .strip_prefix("notice-failed:")
+                .or_else(|| a.key.strip_prefix("notice-approval:"))
+                .and_then(|r| r.split_once('/'))
+                .map(|(p, _)| p);
+            if let Some(np) = notice_project {
+                if !project.is_empty() && np != project {
+                    continue;
+                }
+            }
             let mut b = Banner {
                 kind: a.kind.clone(),
                 text: a.text.clone(),
@@ -794,6 +815,21 @@ impl<'a> Ctx<'a> {
                 ..Default::default()
             };
             if agent_bin.is_some() {
+                b.level = "action".into();
+            }
+            if let Some((np, nn)) = notice {
+                let ans = crate::notices::answer(self.d, np, nn).unwrap_or_default();
+                b.level = "action".into();
+                b.target = String::new();
+                b.detail = ans.detail;
+                b.action = a.key.clone();
+                b.action_label = if ans.action_label.is_empty() {
+                    "Open".into()
+                } else {
+                    ans.action_label
+                };
+            }
+            if notice_project.is_some() && a.kind == "needs_you" {
                 b.level = "action".into();
             }
             if a.kind == "tracker" && a.text.contains(crate::tracker::STOPPED) {

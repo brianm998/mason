@@ -55,6 +55,7 @@ mod downtime;
 mod e2e;
 mod editor;
 mod escalate;
+mod extension_notices;
 mod fallback_lease;
 mod fdlimit;
 mod fetch_alert;

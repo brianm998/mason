@@ -102,6 +102,7 @@ pub mod node_serve;
 pub mod node_split;
 pub mod nodes;
 pub mod nodewait;
+pub mod notices;
 pub mod notify;
 pub mod numbers;
 pub mod onboarding;

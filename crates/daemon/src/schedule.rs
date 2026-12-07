@@ -585,7 +585,10 @@ pub fn run_at(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, now: u64) -> S
     } else if spec.kind == "suites" {
         crate::ci_schedule::run_suites(d, project, spec, now)
     } else if spec.kind == "command" {
-        crate::command_schedule::run(d, project, spec, &mut row, now)
+        let say = crate::command_schedule::run(d, project, spec, &mut row, now);
+        // What the command brought in (downloads, say) shows in the notices at once.
+        crate::notices::request(d, &project.id);
+        say
     } else if spec.kind == "ci" {
         let (say, decided) = crate::ci_schedule::run(d, project, spec, &mut row, now);
         if !decided {
