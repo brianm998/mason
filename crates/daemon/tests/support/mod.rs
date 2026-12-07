@@ -1130,7 +1130,7 @@ impl Scratch {
         });
     }
 
-    pub fn mason_cmd(&self, args: &[&str]) -> Command {
+    fn mason_cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(bin("mason-pipeline", "mason"));
         c.env("MASON_UPDATE_WAIT_S", "8")
             .args(["--data-dir", &self.data_dir.display().to_string()])
