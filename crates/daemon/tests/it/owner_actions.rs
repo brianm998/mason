@@ -290,8 +290,12 @@ fn no_agent_claims_an_owner_action_task() {
     );
     // Sessions are free, and still nothing is claimed.
     assert!(w.d.admission(&world_now).is_none());
-    // An ordinary task filed beside it is the one claimed.
+    // The daemon claims an ordinary task filed beside it, and leaves this one alone.
     let other = file_task(&w.d, "ordinary");
-    let world_now = w.d.world().unwrap();
-    assert_eq!(w.d.admission(&world_now).map(|(id, _)| id), Some(other));
+    wait_for("the ordinary task to be claimed", 120, || {
+        task_of(&w.d, other).state != State::Queued
+    });
+    let mine = task_of(&w.d, t);
+    assert_eq!(mine.state, State::Queued);
+    assert!(mine.started_at.is_none());
 }
