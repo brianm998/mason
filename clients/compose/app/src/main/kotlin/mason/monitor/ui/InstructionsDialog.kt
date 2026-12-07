@@ -117,7 +117,7 @@ private fun InstructionStepView(model: MonitorModel, index: Int, step: OwnerStep
             Pill("Copy as one line", modifier = Modifier.testTag("instructions-step:$index:copy-line")) { copy(OwnerStepsRules.oneLine(step)) }
         }
         if (step.why.isNotEmpty()) Text(step.why, style = theme.small())
-        if (step.expect.isNotEmpty()) Text("Expect: ${step.expect}", style = theme.small())
+        if (step.expect_.isNotEmpty()) Text("Expect: ${step.expect_}", style = theme.small())
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
             tick(model, index, "Done", StepStatus.DONE, progress)
             tick(model, index, "Skipped", StepStatus.SKIPPED, progress)

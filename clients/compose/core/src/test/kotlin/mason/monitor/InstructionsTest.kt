@@ -15,7 +15,7 @@ import mason.v1.ServerMessage
 
 /** s1685 in Compose (task 1625): which options open the Instructions dialog, the per-step state machine, ticks across a revision, the `steps_run` sent and the one-line copy. */
 class InstructionsTest {
-    private fun step(host: String, run: String, dir: String = "") = OwnerStep(host = host, run = run, dir = dir, why = "why", expect = "ok")
+    private fun step(host: String, run: String, dir: String = "") = OwnerStep(host = host, run = run, dir = dir, why = "why", expect_ = "ok")
 
     private fun card(version: Int = 0, steps: List<OwnerStep>? = null, hash: String = "h1") = DecisionCard(
         ask = "Fix the relay?",
