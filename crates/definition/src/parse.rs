@@ -47,6 +47,9 @@ pub const STEP_KEYS: &[&str] = &[
     "policy",
     "gates",
     "repeat_new",
+    "submit_gate",
+    "submit_gate_reds",
+    "submit_gate_suites",
     "extends",
     "pty",
 ];
@@ -277,6 +280,19 @@ fn parse_step(
                 Some("enforce") => step.repeat_new = Some(RepeatMode::Enforce),
                 _ => out.push(Problem::new(&path, "must be \"report\" or \"enforce\"")),
             },
+            "submit_gate" => match v.as_bool() {
+                Some(b) => step.submit_gate = Some(b),
+                None => out.push(Problem::new(&path, "must be true or false")),
+            },
+            "submit_gate_reds" => match v.as_integer() {
+                Some(n) if n >= 1 && n <= i64::from(u32::MAX) => {
+                    step.submit_gate_reds = Some(n as u32)
+                }
+                _ => out.push(Problem::new(&path, "must be a whole number, 1 or more")),
+            },
+            "submit_gate_suites" => {
+                step.submit_gate_suites = strings(v, &path, out).unwrap_or_default()
+            }
             "join" => {
                 if let Some(s) = string(v, &path, out) {
                     match s.as_str() {

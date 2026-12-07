@@ -141,6 +141,11 @@ pub struct World<'a> {
     /// freeze (s552): ordinary work may start again as long as it is done before the machine
     /// has drained. `None`: the freeze has no bound.
     pub exclusive_max_wait: Option<u64>,
+    /// A waiting non-flexible runner request (`gha`, `gha-macos`, `gha-debt` only) that does not
+    /// fit sets its units aside for this long (same unit as `now`, #1960). After it, later
+    /// requests that fit in what is free may pass it, in rank order; the waiter keeps its place
+    /// and is granted as soon as enough is free. `None`: the reservation has no bound.
+    pub pool_reserve_max: Option<u64>,
     /// Set while the die is over the hard ceiling: even a hold-exempt request waits.
     pub heat_ceiling: Option<HeatCeiling>,
 }
@@ -627,6 +632,10 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
     // Holders as the plan goes: those granted earlier in it count as held.
     let mut holders: Vec<Holder> = world.holders.to_vec();
     let mut last_compile_start = world.compile_pace.and_then(|p| p.last_start);
+    // Waiting runner requests whose reservation has lapsed (#1960), with what they need, and how
+    // many requests were granted past each.
+    let mut lapsed: Vec<(u64, BTreeMap<String, u32>)> = vec![];
+    let mut passed: BTreeMap<u64, u32> = BTreeMap::new();
 
     for r in order {
         // A flexible request is taken at what is free for it now (at least its one unit).
@@ -771,6 +780,11 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     expected_ms: r.expected_ms,
                 });
                 out.grants.push(r.id);
+                for (id, amounts) in &lapsed {
+                    if needs.amounts.keys().any(|k| amounts.contains_key(k)) {
+                        *passed.entry(*id).or_insert(0) += 1;
+                    }
+                }
                 if compiles {
                     last_compile_start = Some(world.now);
                 }
@@ -818,9 +832,20 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     wait.thawed_ms = Some(world.now.saturating_sub(r.since));
                     wait.thawed_compile = !r.needs.exclusive;
                 }
+                // A runner request that has set its units aside past the bound stops doing so (#1960).
+                let reserve_lapsed = matches!(fitted, Fit::Full(_))
+                    && is_runner_request(&r.needs)
+                    && !r.needs.flex
+                    && world
+                        .pool_reserve_max
+                        .is_some_and(|m| world.now.saturating_sub(r.since) >= m);
+                if reserve_lapsed {
+                    wait.reserve_lapsed_ms = Some(world.now.saturating_sub(r.since));
+                    lapsed.push((r.id, r.needs.amounts.clone()));
+                }
                 out.waits.insert(r.id, wait);
                 // A request that can never fit must not hold up the others.
-                if !matches!(fitted, Fit::Never(_)) {
+                if !matches!(fitted, Fit::Never(_)) && !reserve_lapsed {
                     blocked.add(
                         capacity,
                         &usage,
@@ -833,6 +858,11 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     ahead.push((r, cause));
                 }
             }
+        }
+    }
+    for (id, n) in passed {
+        if let Some(w) = out.waits.get_mut(&id) {
+            w.passed_by = n;
         }
     }
     out
@@ -966,5 +996,7 @@ fn build_wait(
         held_by,
         thawed_ms: None,
         thawed_compile: false,
+        reserve_lapsed_ms: None,
+        passed_by: 0,
     }
 }
