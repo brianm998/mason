@@ -305,6 +305,8 @@ pub struct Jobs {
     root: PathBuf,
     live: Mutex<BTreeMap<String, Arc<Handle>>>,
     busy: Mutex<BTreeSet<(String, String, u32)>>,
+    /// The slot each task's last job used, by (coordinator, project, the task's cache path).
+    task_slots: Mutex<BTreeMap<(String, String, String), u32>>,
     /// The `needs` each coordinator (its directory name) last asked about (s1468). Memory only:
     /// every poll says them again.
     needs: Mutex<BTreeMap<String, BTreeSet<String>>>,
@@ -379,6 +381,7 @@ impl Jobs {
             root: data_dir.join("node"),
             live: Mutex::new(BTreeMap::new()),
             busy: Mutex::new(BTreeSet::new()),
+            task_slots: Mutex::new(BTreeMap::new()),
             needs: Default::default(),
         }
     }
@@ -662,7 +665,17 @@ impl Jobs {
             return Err(StartError::Missing(req.sha));
         }
         let slot = self
-            .take_slot(coord, &req.project, settings.max_jobs)
+            .take_slot(
+                coord,
+                &req.project,
+                settings.max_jobs,
+                // The coordinator's per-task directory names the task: the same task's next job
+                // goes back to the slot its last one built in.
+                req.env
+                    .iter()
+                    .find(|(k, _)| k == "MASON_TASK_CACHE")
+                    .map(|(_, v)| v.as_str()),
+            )
             .ok_or_else(|| {
                 StartError::Busy(format!("all {} job slots are in use", settings.max_jobs))
             })?;
@@ -711,7 +724,7 @@ impl Jobs {
     }
 
     /// The least recently used slot of `project` that is free, up to `max` slots.
-    fn take_slot(&self, coord: &str, project: &str, max: u32) -> Option<u32> {
+    fn take_slot(&self, coord: &str, project: &str, max: u32, prefer: Option<&str>) -> Option<u32> {
         let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         let taken: BTreeSet<u32> = busy
             .iter()
@@ -723,8 +736,24 @@ impl Jobs {
                 .and_then(|m| m.modified())
                 .ok()
         };
-        let k = pick_slot(&taken, max, used_at)?;
+        // The slot that built this task's last check, when it is free: its `target` is warm.
+        let k = prefer
+            .and_then(|key| {
+                self.task_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(coord.to_string(), project.to_string(), key.to_string()))
+                    .copied()
+            })
+            .filter(|k| (1..=max).contains(k) && !taken.contains(k))
+            .or_else(|| pick_slot(&taken, max, used_at))?;
         busy.insert((coord.to_string(), project.to_string(), k));
+        if let Some(key) = prefer {
+            self.task_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((coord.to_string(), project.to_string(), key.to_string()), k);
+        }
         Some(k)
     }
 

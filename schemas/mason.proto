@@ -254,6 +254,9 @@ message Answer {
   string card_hash = 3;
   // The owner's added words (the card's "Add context" field); empty: none. Additive (#1046).
   string context = 4;
+  // What the owner did with the picked option's owner steps, as a JSON object
+  // `{version, session?, steps: [{status, note?}]}`; empty: none. Additive (#1624).
+  string steps_run = 5;
 }
 
 message ApproveHold {
