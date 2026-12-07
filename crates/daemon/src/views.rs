@@ -2193,10 +2193,18 @@ impl<'a> Ctx<'a> {
         }
         if self.d.landing().draining() {
             let checks = crate::update::running_check_lines(self.d);
+            // Why this project's batch is held: what it takes against what the wait has left.
+            let why = crate::drainfill::hold_reason(
+                self.d.landing().drain_work_window(),
+                crate::drainfill::typical_batch(self.d, project),
+            );
             return if checks.is_empty() {
-                "held for the takeover".into()
+                format!("held for the takeover ({why})")
             } else {
-                format!("held for the takeover; waiting for: {}", checks.join(", "))
+                format!(
+                    "held for the takeover ({why}); waiting for: {}",
+                    checks.join(", ")
+                )
             };
         }
         let running: Vec<u64> = self
