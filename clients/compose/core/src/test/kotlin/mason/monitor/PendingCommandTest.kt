@@ -107,4 +107,50 @@ class PendingCommandTest {
         assertEquals(listOf("approve", "reject"), r?.allowed_actions)
         assertNull(f.m.sidebarRow(99))
     }
+
+    // Task #1971: Skip testing.
+    private fun skipFixture(): Fixture {
+        val m = MonitorModel()
+        m.connected = true
+        m.isOwner = true
+        m.apply(sidebar(row(10, "testing", "skip_test"), row(11, "testing", "skip_test"), row(12, "testing", "skip_test")))
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        return Fixture(m, sent)
+    }
+
+    @Test fun skipTestIsPendingAcceptedThenClear() {
+        val f = skipFixture()
+        f.m.skipTest(10, "")
+        assertEquals("Skipping…", f.m.pendingLabel(10, "skip_test"))
+        assertTrue(f.m.isBusy(10))
+        f.m.apply(result(f.sent[0].id, true))
+        assertEquals("Skipped, waiting for the pipeline…", f.m.pendingLabel(10, "skip_test"))
+        f.m.apply(sidebar(row(10, "testing"), row(11, "testing", "skip_test")))
+        assertNull(f.m.pendingLabel(10, "skip_test"))
+        assertFalse(f.m.isBusy(10))
+    }
+
+    @Test fun skipRefusalClearsAndSetsTheActionError() {
+        val f = skipFixture()
+        f.m.skipTest(10, "")
+        f.m.apply(result(f.sent[0].id, false, "no"))
+        assertFalse(f.m.isBusy(10))
+        assertEquals("no", f.m.actionError(10))
+    }
+
+    @Test fun skipAllCountsDownAndNamesTheRefused() {
+        val f = skipFixture()
+        val rows = f.m.sectionRows("testing")
+        f.m.skipAllTests(rows)
+        assertTrue(f.m.anySkipPending(rows))
+        assertEquals("Skipping testing for 3 tasks…", f.m.skipAllLabel(rows))
+        assertNull(f.m.skipNotice)
+        f.m.apply(result(f.sent[0].id, true))
+        f.m.apply(result(f.sent[1].id, true))
+        assertEquals("Skipped 2 of 3, waiting for the pipeline…", f.m.skipAllLabel(rows))
+        assertNull(f.m.skipNotice)
+        f.m.apply(result(f.sent[2].id, false, "no"))
+        assertEquals("Skipped testing for 2 of 3; refused: #12", f.m.skipNotice)
+    }
 }
