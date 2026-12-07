@@ -28,12 +28,14 @@ grep -q 'showSessionHistory' "$app/Sidebar.kt"
 grep -q 'session = model.ownerSessionDialog' clients/compose/core/src/main/kotlin/mason/monitor/Connection.kt
 
 # Each of the four features is done in both desktop clients.
-python3 -I - clients/features.toml <<'PY'
-import sys, tomllib
-f = tomllib.load(open(sys.argv[1], "rb"))["feature"]
-for n in ("chat-view", "task-page-chat", "instructions-dialog", "session-history"):
-    assert f[n]["swift"] == "done" and f[n]["compose"] == "done", n
-PY
+for n in chat-view task-page-chat instructions-dialog session-history; do
+    awk -v n="[feature.$n]" '
+        $0 == n { on = 1; next }
+        /^\[/ { on = 0 }
+        on && $0 == "swift = \"done\"" { s = 1 }
+        on && $0 == "compose = \"done\"" { c = 1 }
+        END { exit !(s && c) }' clients/features.toml || { echo "$n is not done in both desktop clients" >&2; exit 1; }
+done
 cargo run -q -p mason-conformance -- features clients/features.toml | tail -1
 
 # The Compose core tests (the Swift ones are run by the Swift suite).
