@@ -72,6 +72,9 @@ public final class MonitorModel {
     public var settings: SettingsSnapshot?
     public var notifySettings: NotifySettings?
     public var settingsNotice: String?
+    /// An extension notice's button is running its action (s1789), and what it answered.
+    public var noticeWorking = false
+    public var noticeResult: String?
     public var remoteSettings: RemoteSettings?
     public var reviewSettings: ReviewSettings?
     /// Running work on other Macs: this Mac's own switch (a node), and the nodes (a coordinator).
@@ -1649,6 +1652,13 @@ public final class MonitorModel {
         }
     }
 
+    /// The `message` of a notice action's answer `{ok, message}`.
+    static func noticeMessage(_ json: String) -> String {
+        guard let d = json.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return "Done." }
+        let m = o["message"] as? String ?? ""
+        return m.isEmpty ? "Done." : m
+    }
+
     func handle(result r: Mason_V1_CommandResult) {
         handleLanding(result: r)
         if r.id.hasPrefix("onb-") { handleOnboarding(r) }
@@ -1705,6 +1715,10 @@ public final class MonitorModel {
         if r.id == "nodes", r.ok { nodes = NodesSnapshot(json: r.json) }
         if r.id == "node-accept" || r.id == "nodes-use" || r.id == "node-update" {
             if r.ok { loadNodes() } else { settingsNotice = r.error }
+        }
+        if r.id == "notice-act" {
+            noticeWorking = false
+            noticeResult = r.ok ? Self.noticeMessage(r.json) : r.error
         }
         if r.id == "remote-save" {
             if r.ok { settingsNotice = Self.settingsDone(r.id); raw("GET", "/remote", id: "remote") } else { settingsNotice = r.error }
