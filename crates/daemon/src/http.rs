@@ -903,6 +903,81 @@ async fn owner_notes(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res
     ))
 }
 
+/// The owner adds a note to a task, imported or not (task 1746). `post` also comments on the
+/// task's issue, best effort. The tracker never touches the note store.
+async fn owner_note_add(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "add a note to a task")?;
+    let text = b["text"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "the note is empty"));
+    }
+    let post = b["post"].as_bool().unwrap_or(false);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let t = w
+                .tasks
+                .get(&TaskId(id))
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no task #{id}")))?;
+            if t.state.is_terminal() {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!("task #{id} is over ({:?})", t.state),
+                ));
+            }
+            crate::ownernotes::append_as(
+                &d2.task_dir(TaskId(id)),
+                crate::daemon::now_ms(),
+                crate::ownernotes::NOTE_STEP,
+                &text,
+                "owner",
+                &who,
+            );
+            let mut posted = Value::Null;
+            if post {
+                posted = json!(false);
+                if let Some(p) = d2.project(t.project) {
+                    let row = d2
+                        .store
+                        .tracker_items(&p.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|r| r.task == id);
+                    if let (Some(row), Ok(Some((adapter, _)))) = (row, crate::services::tracker(p))
+                    {
+                        let item = mason_adapter_api::service::Item {
+                            id: String::new(),
+                            number: row.number,
+                            title: row.title.clone(),
+                            body: row.body.clone(),
+                            priority: row.priority.clone(),
+                            labels: vec![],
+                            author: String::new(),
+                            open: row.open,
+                            is_pr: false,
+                        };
+                        match adapter.mirror(&item, &text) {
+                            Ok(()) => posted = json!(true),
+                            Err(e) => tracing::warn!(task = id, "posting the note failed: {e}"),
+                        }
+                    }
+                }
+            }
+            Ok::<Value, (StatusCode, Json<Value>)>(json!({"ok": true, "posted": posted}))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
 /// The agent's file edits, per step run (task 1130); `?run=N` for one run.
 async fn task_edits(
     Shared(d): Shared<Arc<Daemon>>,
@@ -5210,6 +5285,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/cancel", post(cancel))
         .route("/tasks/{id}/edits", get(task_edits))
         .route("/tasks/{id}/owner-notes", get(owner_notes))
+        .route("/tasks/{id}/notes", post(owner_note_add))
         .route("/tasks/{id}/owner-notes/clear", post(owner_notes_clear))
         .route("/tasks/{id}/retry", post(retry))
         .route("/tasks/{id}/diagnose", post(diagnose_now))
