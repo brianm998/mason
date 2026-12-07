@@ -2233,13 +2233,13 @@ fn settle_beside_keep(
 }
 
 /// The script an exit-scripts result line is about: the first word of its name (`s12 (not run: ...)`).
-fn exit_id(name: &str) -> &str {
+pub(crate) fn exit_id(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or("")
 }
 
 /// Is this the id of a script under scripts/exit (`s123`)? Other lines (`select-exit-scripts`) are
 /// not scripts that can be run alone.
-fn is_script_id(id: &str) -> bool {
+pub(crate) fn is_script_id(id: &str) -> bool {
     id.strip_prefix('s')
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
