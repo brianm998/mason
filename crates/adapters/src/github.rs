@@ -1869,10 +1869,7 @@ impl GitHub {
     /// Like [`releases`](Self::releases), but the first page is asked for with `If-None-Match`.
     /// `None`: GitHub answered 304, nothing changed. Otherwise the releases and the first
     /// page's ETag, to send next time.
-    pub fn releases_if(
-        &self,
-        etag: Option<&str>,
-    ) -> Result<Option<ReleasesRead>, ApiError> {
+    pub fn releases_if(&self, etag: Option<&str>) -> Result<Option<ReleasesRead>, ApiError> {
         let mut r = Request::get(&self.url("/releases?per_page=100&page=1"));
         if let Some(e) = etag {
             r = r.with("If-None-Match", e);
