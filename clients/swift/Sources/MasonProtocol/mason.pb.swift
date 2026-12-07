@@ -2399,6 +2399,13 @@ public nonisolated struct Mason_V1_Banner: Sendable {
   /// May be empty. Additive.
   public var target: String = String()
 
+  /// An extension notice's button (s1752): its title, and what it runs, `notice:<project>/<name>`;
+  /// a client's button calls `POST /notices/<project>/<name>/act`. Both empty for any other
+  /// banner. Additive.
+  public var actionLabel: String = String()
+
+  public var action: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -9558,7 +9565,7 @@ nonisolated extension Mason_V1_StateCount: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension Mason_V1_Banner: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Banner"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{1}text\0\u{1}project\0\u{1}mode\0\u{1}session\0\u{1}level\0\u{1}detail\0\u{1}target\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{1}text\0\u{1}project\0\u{1}mode\0\u{1}session\0\u{1}level\0\u{1}detail\0\u{1}target\0\u{3}action_label\0\u{1}action\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9574,6 +9581,8 @@ nonisolated extension Mason_V1_Banner: SwiftProtobuf.Message, SwiftProtobuf._Mes
       case 6: try { try decoder.decodeSingularStringField(value: &self.level) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.detail) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.target) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.actionLabel) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.action) }()
       default: break
       }
     }
@@ -9604,6 +9613,12 @@ nonisolated extension Mason_V1_Banner: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if !self.target.isEmpty {
       try visitor.visitSingularStringField(value: self.target, fieldNumber: 8)
     }
+    if !self.actionLabel.isEmpty {
+      try visitor.visitSingularStringField(value: self.actionLabel, fieldNumber: 9)
+    }
+    if !self.action.isEmpty {
+      try visitor.visitSingularStringField(value: self.action, fieldNumber: 10)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -9616,6 +9631,8 @@ nonisolated extension Mason_V1_Banner: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if lhs.level != rhs.level {return false}
     if lhs.detail != rhs.detail {return false}
     if lhs.target != rhs.target {return false}
+    if lhs.actionLabel != rhs.actionLabel {return false}
+    if lhs.action != rhs.action {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

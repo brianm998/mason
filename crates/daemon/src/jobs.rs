@@ -1173,7 +1173,7 @@ pub(crate) fn acquire_needs_while(
     needs: mason_scheduler::Needs,
     wanted: &dyn Fn() -> bool,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
-    acquire_needs_as(c, needs, wanted, false, None, None, None)
+    acquire_needs_as(c, needs, wanted, false, None, None, None, false)
 }
 
 /// [`acquire_needs_while`] with how long the work is expected to hold the lease (s385);
@@ -1187,7 +1187,7 @@ pub(crate) fn acquire_needs_expecting(
     expected_ms: Option<u64>,
     suite: Option<&mason_testing::Suite>,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
-    acquire_needs_as(c, needs, wanted, beside, expected_ms, None, suite)
+    acquire_needs_as(c, needs, wanted, beside, expected_ms, None, suite, false)
 }
 
 /// [`acquire_needs_expecting`] with a `label` that starts the wait text ("small run, est. 70 s").
@@ -1200,9 +1200,21 @@ pub(crate) fn acquire_needs_labeled(
     label: Option<&str>,
     suite: Option<&mason_testing::Suite>,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
-    acquire_needs_as(c, needs, wanted, beside, expected_ms, label, suite)
+    acquire_needs_as(c, needs, wanted, beside, expected_ms, label, suite, false)
 }
 
+/// A slot of this machine for work that runs on it whatever the project's placement says, held
+/// beside the step's own lease: a base check's run (decision 1770). Never converted to GitHub
+/// runner units, so the heat hold and the slot limits are the ones of the Mac it runs on.
+pub(crate) fn acquire_needs_local(
+    c: &Ctx,
+    needs: mason_scheduler::Needs,
+    wanted: &dyn Fn() -> bool,
+) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
+    acquire_needs_as(c, needs, wanted, true, None, Some("base check"), None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn acquire_needs_as(
     c: &Ctx,
     needs: mason_scheduler::Needs,
@@ -1211,6 +1223,7 @@ fn acquire_needs_as(
     expected_ms: Option<u64>,
     label: Option<&str>,
     suite: Option<&mason_testing::Suite>,
+    local: bool,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
     let d = &c.d;
     // Never in the step's own place: the first attempt holds that.
@@ -1222,6 +1235,7 @@ fn acquire_needs_as(
     // Where a suite goes is its own placement, and what it holds is the units of the jobs it
     // starts (#818); only a step with no suite follows the task's mode as a whole.
     let pooled = match suite {
+        _ if local => None,
         Some(s) => crate::remote::suite_pool_needs(d, &c.project.id, Some(c.task), &needs, s, true),
         None => crate::remote::pool_needs(d, &c.project.id, &needs, Some(c.task)),
     };
@@ -1269,25 +1283,52 @@ fn acquire_needs_as(
     };
     let mut waited = false;
     let asked = needs.clone();
-    let lease = d.broker.acquire_expecting(
-        c.task,
-        &format!("#{}", c.task.0),
-        rank,
-        needs,
-        &alive,
-        &mut |why| {
-            waited = c.emit(EventKind::WaitStarted {
-                task: c.task,
-                on: match label {
-                    Some(l) => format!("{l}: {}", crate::targets::wait_text(d, &asked, why)),
-                    None => crate::targets::wait_text(d, &asked, why),
-                },
-                class: Some(crate::targets::wait_class(d, &asked, c.task)),
-            });
-        },
-        beside,
-        expected_ms,
-    )?;
+    let mut on_wait = |why: &str| {
+        waited = c.emit(EventKind::WaitStarted {
+            task: c.task,
+            on: match label {
+                Some(l) => format!("{l}: {}", crate::targets::wait_text(d, &asked, why)),
+                None => crate::targets::wait_text(d, &asked, why),
+            },
+            class: Some(crate::targets::wait_class(d, &asked, c.task)),
+        });
+    };
+    // A suite waiting for runner units may move to a node's unit while it waits (#1956).
+    let hop = suite
+        .filter(|_| {
+            needs
+                .amounts
+                .keys()
+                .any(|k| mason_scheduler::is_gha_pool(k))
+        })
+        .map(|s| crate::sched::HopTarget {
+            project: c.project.id.clone(),
+            task: Some(c.task),
+            suite: Arc::new(s.clone()),
+        });
+    let lease = match hop {
+        Some(h) => d.broker.acquire_hopping(
+            c.task,
+            &format!("#{}", c.task.0),
+            rank,
+            needs,
+            &alive,
+            &mut on_wait,
+            beside,
+            expected_ms,
+            h,
+        )?,
+        None => d.broker.acquire_expecting(
+            c.task,
+            &format!("#{}", c.task.0),
+            rank,
+            needs,
+            &alive,
+            &mut on_wait,
+            beside,
+            expected_ms,
+        )?,
+    };
     if waited {
         c.emit(EventKind::WaitEnded { task: c.task });
     }
@@ -5329,6 +5370,9 @@ pub fn want_of(d: &Arc<Daemon>, spec: &crate::hostedcheck::CheckSpec) -> Want {
         }
     } else if let Some(u) = crate::hostedcheck::node_units(d, spec) {
         Want::Node(u)
+    } else if crate::place::coordinator_only(d) {
+        // A check nothing can place yet holds nothing of this Mac; it waits and says why.
+        Want::Nothing
     } else {
         Want::Slots
     }
@@ -6311,10 +6355,13 @@ fn agent_job(c: &Ctx) {
 
     // With the task's checks on GitHub, the agent's own shell refuses test runs (#704).
     // The shims are POSIX sh scripts: never on Windows (#704, #743).
-    let remote_shims = cfg!(unix)
+    // With `[nodes] coordinator_only`, every such agent's shell refuses builds as well.
+    let shims_on = cfg!(unix)
         && std::env::var("MASON_REMOTE_SHIM").as_deref() != Ok("off")
-        && matches!(kind, StepKind::Develop | StepKind::Review)
-        && crate::place::task_checks_on_github(&c.d, &c.project.id, c.task.0);
+        && matches!(kind, StepKind::Develop | StepKind::Review);
+    let coordinator_only = shims_on && c.d.nodes.cfg(&c.d.cfg.config_dir).coordinator_only;
+    let remote_shims = coordinator_only
+        || (shims_on && crate::place::task_checks_on_github(&c.d, &c.project.id, c.task.0));
     // How to wait for a command of its own (decision 1485).
     let prompt = if kind == StepKind::Develop && !review_task {
         format!("{prompt}\n\n{}", crate::ownwait::PROMPT_LINE)
@@ -6322,7 +6369,12 @@ fn agent_job(c: &Ctx) {
         prompt
     };
     let prompt = if remote_shims && kind == StepKind::Develop {
-        format!("{prompt}\n\n{}", crate::agentshim::PROMPT_LINE)
+        let line = if coordinator_only {
+            crate::agentshim::PROMPT_LINE_COORDINATOR
+        } else {
+            crate::agentshim::PROMPT_LINE
+        };
+        format!("{prompt}\n\n{line}")
     } else {
         prompt
     };
@@ -6348,6 +6400,7 @@ fn agent_job(c: &Ctx) {
         review_task,
         plan: plan.as_ref(),
         remote_shims,
+        coordinator_only,
         keep_note: &keep_note,
         parks: true,
     };
@@ -6391,6 +6444,8 @@ struct SessionInput<'a> {
     review_task: bool,
     plan: Option<&'a Value>,
     remote_shims: bool,
+    /// `[nodes] coordinator_only`: the shims refuse builds too.
+    coordinator_only: bool,
     /// Puts the one-shot retry note back when no session was launched.
     keep_note: &'a (dyn Fn() + Sync),
     /// May the session give its slot back while it waits on a command of its own? Not with
@@ -6451,6 +6506,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         review_task,
         plan,
         remote_shims,
+        coordinator_only,
         keep_note,
         parks,
     } = *input;
@@ -6743,7 +6799,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         spec.env.push((var.to_string(), e.clone()));
     }
     if remote_shims {
-        crate::agentshim::apply(&mut spec.env, &c.d.cfg.data_dir);
+        crate::agentshim::apply(&mut spec.env, &c.d.cfg.data_dir, coordinator_only);
     }
     // Only when the owner set a collector: the session exports its own spans and token counts
     // into this task's trace (s1417).
@@ -8044,21 +8100,38 @@ fn command_job(c: &Ctx) {
                             );
                         }
                         if !rest.is_empty() {
-                            let base_cmd = if filter_off {
-                                cmd.clone()
-                            } else {
-                                crate::rerun::command(&cmd, filter, &rest)
-                            };
-                            if let Some(e) = crate::basecheck::excuse(
-                                c,
-                                suffix,
-                                builds_first(c).as_deref(),
-                                &base_cmd,
-                                &rest,
-                            ) {
-                                rest.retain(|t| !e.tests.contains(t));
-                                excused_names.extend(e.tests);
-                                not_yours.extend(e.lines);
+                            // Only what really failed goes to the base, and a command that
+                            // runs exit scripts goes there by script id (decision 1770).
+                            let mut notes: Vec<String> = vec![];
+                            match crate::basecheck::base_plan(&cmd, filter, filter_off, &rest) {
+                                crate::basecheck::BasePlan::Skip(why) => notes.push(why),
+                                crate::basecheck::BasePlan::Run {
+                                    cmd: base_cmd,
+                                    tests,
+                                } => {
+                                    if let Some(e) = crate::basecheck::excuse(
+                                        c,
+                                        suffix,
+                                        builds_first(c).as_deref(),
+                                        &base_cmd,
+                                        &tests,
+                                        &mut notes,
+                                    ) {
+                                        rest.retain(|t| !e.tests.contains(t));
+                                        excused_names.extend(e.tests);
+                                        not_yours.extend(e.lines);
+                                    }
+                                }
+                            }
+                            if !notes.is_empty() {
+                                use std::io::Write as _;
+                                if let Ok(mut f) =
+                                    std::fs::OpenOptions::new().append(true).open(&log)
+                                {
+                                    for n in &notes {
+                                        let _ = writeln!(f, "\n== MASON: base check: {n}");
+                                    }
+                                }
                             }
                         }
                         rest_new = rest.clone();
@@ -8085,13 +8158,8 @@ fn command_job(c: &Ctx) {
                     crate::exhausted::record_round(c, &rest_new);
                     let repeated = crate::exhausted::record_persistent(c, &c.step.name, &rest_new);
                     let build = builds_first(c);
-                    let cmd_for = |t: &[String]| {
-                        if filter_off {
-                            cmd.clone()
-                        } else {
-                            crate::rerun::command(&cmd, filter, t)
-                        }
-                    };
+                    let cmd_for =
+                        |t: &[String]| crate::basecheck::base_command(&cmd, filter, filter_off, t);
                     if !crate::exhausted::is_last_round(c) && !repeated.is_empty() {
                         // Failing in many tasks is not proof: known red only if red at the
                         // base too (s416).

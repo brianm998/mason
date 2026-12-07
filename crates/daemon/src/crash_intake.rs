@@ -102,21 +102,32 @@ fn sentry(c: &CrashCfg) -> Result<Sentry, String> {
 
 /// The commit of a release in the project's checkout, if it has it. Nothing is fetched.
 fn commit_of(p: &ProjectCfg, r: &Release) -> Option<String> {
-    rules::revision_candidates(r).into_iter().find_map(|c| {
-        git::run(
-            &p.path,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &format!("{c}^{{commit}}"),
-            ],
-        )
-        .ok()
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
-    })
+    // The train's own tag names (`release/1.0.0`, `v1.0.0-17`) come from its patterns.
+    let extra: Vec<String> = crate::releases::version::config_of(p)
+        .map(|c| {
+            c.trains
+                .iter()
+                .flat_map(|t| mason_releases::tags::names_for(t, &r.version))
+                .collect()
+        })
+        .unwrap_or_default();
+    rules::revision_candidates_with(r, &extra)
+        .into_iter()
+        .find_map(|c| {
+            git::run(
+                &p.path,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &format!("{c}^{{commit}}"),
+                ],
+            )
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+        })
 }
 
 /// The commits in `release` that are not in `previous`, newest first.

@@ -595,6 +595,28 @@ it. `mason node list`/`show`, the alerts and the monitors show the reason as "no
 The node keeps what it was sent in memory only. When several coordinators are paired, the
 strictest value of each setting applies.
 
+### A coordinator that only coordinates
+
+```toml
+[nodes]
+coordinator_only = true   # default false; read live, no restart
+```
+
+With this on, the Mac the coordinator runs on runs none of the pipeline's work: no check
+(`run_check`), test-step suite, landing batch check or build, debt run, base check or coverage map.
+Each goes to a node or to GitHub and, when neither can take it, waits for one with a backoff; its
+status says "waiting for a node or GitHub: this Mac only coordinates ([nodes] coordinator_only)".
+Waiting is never a red verdict. It holds whatever a project's `[remote_runs]` `mode`/`fallback`
+says, a task's `run_on` pin (`local`, `favor-*`), a project with no `[remote_runs]` (then it is
+nodes only), a node giving a job back, and GitHub not picking a run up within `pickup_timeout`.
+A suite with `remote = false` means "not GitHub" here: it goes to a node the project may use.
+A suite that is `exclusive` or leases a device has no node that fits it and waits with that reason.
+
+A run placed off this Mac holds none of its `compile`, `test-suite` or `test-small` slots, so those
+limits can be set to 0 without stopping anything. What the Mac still does is coordinate: the
+agents' sessions, git, the store and the monitors, plus a few commands that are not pipeline runs
+(a project's checkout setup, scheduled commands, the in-place monitor build).
+
 ## 4. Taking a coordinator away
 
 On the Studio: `mason node coordinators remove <name>` (as the node user). On the iMac:
