@@ -16,7 +16,7 @@ macro_rules! id {
 
 id!(
     ProjectId, TaskId, StepRunId, DecisionId, VerdictId, BatchId, ProposalId, AlertId, OverrideId,
-    DebtId
+    DebtId, ReleaseId
 );
 
 /// Milliseconds since the Unix epoch, supplied by whoever creates an event.

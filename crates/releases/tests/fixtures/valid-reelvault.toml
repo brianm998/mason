@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ReelVault as it is: one train, VERSION plus four version files, build numbers in
+# CFBundleVersion and versionCode, three workflows on the tag.
+schema = 1
+
+[[train]]
+name = "reelvault"
+tag = "v{version}-{build}"
+legacy_tags = ["v{version}"]
+provider = "github-actions"
+
+[train.version]
+files = [
+  { path = "VERSION", pattern = '^(\d+\.\d+\.\d+)$' },
+  { path = "desktop/package.json", pattern = '"version": "(\d+\.\d+\.\d+)"' },
+  { path = "ios/project.yml", pattern = 'MARKETING_VERSION: "?(\d+\.\d+\.\d+)' },
+  { path = "android/app/build.gradle", pattern = 'versionName "(\d+\.\d+\.\d+)"' },
+  { path = "mac/Info.plist", pattern = '<key>CFBundleShortVersionString</key>\s*<string>(\d+\.\d+\.\d+)' },
+]
+
+[train.build]
+floor = 41
+store_hook = "scripts/highest-store-build.sh"
+files = [
+  { path = "ios/project.yml", pattern = 'CURRENT_PROJECT_VERSION: "?(\d+)' },
+  { path = "mac/Info.plist", pattern = '<key>CFBundleVersion</key>\s*<string>(\d+)' },
+  { path = "android/app/build.gradle", pattern = 'versionCode (\d+)' },
+]
+
+[train.github]
+workflows = [
+  { file = ".github/workflows/desktop.yml", required = true },
+  { file = ".github/workflows/ios-testflight.yml" },
+  { file = ".github/workflows/android-play.yml", required = false },
+]
+
+[[train.secrets]]
+name = "APP_STORE_CONNECT_KEY"
+scope = "repo"
+
+[[train.secrets]]
+name = "PLAY_SERVICE_ACCOUNT"
+scope = "env:release"
+
+[train.assets]
+patterns = [
+  "ReelVault-{version}-*.dmg",
+  "ReelVault-{version}-*.AppImage",
+  "ReelVault-{version}-*.msi",
+  "ReelVault-mac-{version}.zip",
+  "ReelVault-{version}.ipa",
+  "ReelVault-{version}.aab",
+]
+require_signed = true
+
+[train.notes]
+style = "user-facing"
+
+[[train.destinations]]
+kind = "github-draft"
+
+[[train.destinations]]
+kind = "testflight"
+
+[[train.destinations]]
+kind = "play"
+track = "internal"

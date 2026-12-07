@@ -434,23 +434,93 @@ fn run_repair(d: &Arc<Daemon>, r: Repair) {
         return fail(format!("the repair session could not start: {said}"));
     }
     let StepEnd::Accepted { submission, .. } = report.end else {
-        return fail("the repair session ended without a committed change".into());
+        return ended_short(
+            d,
+            r.task,
+            r.failed_at,
+            report.end,
+            &report.denied,
+            "the repair session ended without a committed change",
+        );
     };
     let head = submission["head"].as_str().unwrap_or_default().to_string();
-    // What the repair did, in the task's history: the note the next round is shown once.
-    let line = format!("repaired by recovery: {}", r.summary);
+    if let Err(why) = retry_after_repair(
+        d,
+        r.task,
+        r.failed_at,
+        &format!("repair:{}", r.sig),
+        &format!("repaired by recovery: {}", r.summary),
+        &head,
+        to,
+        r.auto,
+    ) {
+        fail(why);
+    }
+}
+
+/// A repair or second-stage session ended with no committed change. With second-stage recovery
+/// on: a write the harness refused leaves a card whose option the daemon can carry out, a session
+/// that asked leaves a card, and anything else is a hand-off (which starts the second stage,
+/// once). With it off, the hand-off alone, as before.
+pub(crate) fn ended_short(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    failed_at: u64,
+    end: StepEnd,
+    denied: &[Value],
+    what: &str,
+) {
+    if d.cfg.second_stage {
+        if !denied.is_empty() && crate::second_stage::denial_card(d, task, failed_at, denied) {
+            return;
+        }
+        if let StepEnd::Asked { question } = &end {
+            crate::second_stage::card_from_question(d, task, failed_at, question);
+            return;
+        }
+    }
+    let refused: Vec<String> = denied
+        .iter()
+        .filter_map(|x| x["path"].as_str())
+        .map(String::from)
+        .collect();
+    if refused.is_empty() {
+        handoff(d, task, what, None);
+    } else {
+        handoff(
+            d,
+            task,
+            &format!("{what}; writes the harness refused: {}", refused.join(", ")),
+            None,
+        );
+    }
+}
+
+/// Retry a task from `to` after its worktree was changed (by a repair, a second stage or an
+/// approved patch), and log it as `repaired` under `cause`. `Err` says why it could not.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn retry_after_repair(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    failed_at: u64,
+    cause: &str,
+    line: &str,
+    head: &str,
+    to: Option<String>,
+    auto: bool,
+) -> Result<(), String> {
     let latest = d
         .world()
-        .map(|w| crate::http::latest_run(&w, r.task))
+        .map(|w| crate::http::latest_run(&w, task))
         .unwrap_or(0);
     let asked = crate::http::retry_task(
         d,
-        r.task.0,
+        task.0,
         crate::http::RetryAsk {
-            to: to.clone(),
+            to,
             seen: Some(latest),
-            auto: r.auto,
-            message: Some(line.clone()),
+            auto,
+            message: Some(line.to_string()),
             ..Default::default()
         },
     );
@@ -461,29 +531,18 @@ fn run_repair(d: &Arc<Daemon>, r: Repair) {
                 &head[..head.len().min(12)],
                 mason_store::state_name(state)
             );
-            let _ = d.store.add_recovery(
-                r.task.0,
-                &format!("repair:{}", r.sig),
-                "repaired",
-                &what,
-                r.failed_at,
-                now_ms(),
-            );
-            crate::attention::intervene(
-                d,
-                "recovery_repaired",
-                Some(r.task),
-                "recovery",
-                &what,
-                "",
-            );
+            let _ = d
+                .store
+                .add_recovery(task.0, cause, "repaired", &what, failed_at, now_ms());
+            crate::attention::intervene(d, "recovery_repaired", Some(task), "recovery", &what, "");
             d.poke();
+            Ok(())
         }
         Err((_, e)) => {
             let why = e.0["error"].as_str().unwrap_or("refused").to_string();
-            fail(format!(
-                "the repair was made but the task could not be retried: {why}"
-            ));
+            Err(format!(
+                "the change was made but the task could not be retried: {why}"
+            ))
         }
     }
 }
@@ -573,6 +632,14 @@ pub fn handoff(d: &Arc<Daemon>, task: TaskId, why: &str, session_brief: Option<&
     let now = now_ms();
     let brief = build_brief(d, task, why, session_brief);
     let _ = d.store.set_recovery_brief(task.0, &brief, now);
+    // Recovery ended short: one more session first, at the deep tier (task 1713), unless it is
+    // off or a bound is spent. The owner hears of a hand-off only when that does not start.
+    let why = match crate::second_stage::maybe_start(d, task, why) {
+        crate::second_stage::Start::Started => return,
+        crate::second_stage::Start::Skipped(no) => format!("{why} (no second stage: {no})"),
+        crate::second_stage::Start::Off => why.to_string(),
+    };
+    let why = why.as_str();
     let failed_at = d
         .world()
         .ok()
@@ -765,23 +832,40 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// `recovery: {state, why, at}` for the task view: what the entry point last decided for the
-/// task's current failure or stall.
+/// `recovery: {state, why, at, ran, owner_decision}` for the task view: what the entry point last
+/// decided for the task's current failure or stall; `ran` lists every decision made for it in
+/// order, and `owner_decision` is the one thing the owner must decide while a card or a hand-off
+/// waits (null otherwise).
 pub fn view(d: &Daemon, t: &Task) -> Option<Value> {
     let rows = d.store.recoveries(Some(t.id.0)).unwrap_or_default();
-    let r = rows
+    let mine: Vec<&mason_store::RecoveryRow> = rows
         .iter()
-        .rev()
-        .find(|r| r.failed_at == t.state_entered_at.0)?;
+        .filter(|r| r.failed_at == t.state_entered_at.0)
+        .collect();
+    let r = mine.last()?;
+    let pending = crate::diagnose::pending_for(d, t);
     let state = match r.decision.as_str() {
-        "session" if crate::diagnose::pending_for(d, t).is_some() => "card",
-        "session" => "running",
+        "session" if pending.is_some() => "card",
+        "session" | "second" => "running",
         "repaired" => "repaired",
         "card" => "card",
         "handoff" => "handoff",
         _ => "waiting",
     };
-    Some(json!({"state": state, "why": r.why, "at": r.at_ms}))
+    let ran: Vec<Value> = mine
+        .iter()
+        .map(|r| json!({"decision": r.decision, "cause": r.cause, "why": r.why, "at": r.at_ms}))
+        .collect();
+    let owner_decision = match state {
+        "card" => pending
+            .and_then(|p| crate::diagnose::row_card(&p))
+            .map(|(c, _)| c.ask)
+            .or_else(|| Some("choose an option on the card".to_string())),
+        "handoff" => Some(r.why.clone()),
+        _ => None,
+    };
+    Some(json!({"state": state, "why": r.why, "at": r.at_ms,
+                "ran": ran, "owner_decision": owner_decision}))
 }
 
 /// Whether a recovery row says why a task has no diagnosis yet (a decision to wait counts).

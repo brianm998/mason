@@ -223,6 +223,9 @@ struct State {
     /// While draining for checks only: how long the longest of them is expected to run still
     /// (#1601). `None`: unknown, so no batch is admitted.
     drain_window: Option<Duration>,
+    /// While draining: how long a new check or suite may be expected to run and still start
+    /// ([`crate::drainfill::work_window`]). `None`: none starts.
+    drain_work: Option<Duration>,
     /// Projects whose batch was admitted during the drain because it is expected to end before
     /// the drain would; it runs to its end and the takeover waits for it.
     admitted: HashSet<ProjectId>,
@@ -351,6 +354,7 @@ impl Landing {
             let mut g = self.lock();
             g.draining = on;
             g.drain_window = None;
+            g.drain_work = None;
             g.admitted.clear();
         }
         self.wake();
@@ -367,6 +371,18 @@ impl Landing {
         if changed {
             self.wake();
         }
+    }
+
+    /// The window new checks and suites must fit while the drain waits.
+    pub fn set_drain_work_window(&self, w: Option<Duration>) {
+        self.lock().drain_work = w;
+    }
+
+    /// Does the drain hold a check or suite that has not begun and is `expected` to run this
+    /// long? Not one that fits the work window; one of unknown length is always held.
+    pub fn holds_work(&self, expected: Option<Duration>) -> bool {
+        let g = self.lock();
+        g.draining && !crate::drainfill::admits(g.drain_work, expected)
     }
 
     /// While draining: may a batch start in `p` now? Only with no batch running there and one
@@ -1445,6 +1461,7 @@ fn form_and_start(
     let cfg = match read_config(d, pid) {
         Ok(c) => {
             note_read(d, pid, None, UNREAD_ALERT_AFTER);
+            d.landing.clear(pid, "config-refused");
             c
         }
         Err(ConfigError::Unread(e)) => {
@@ -1456,6 +1473,20 @@ fn form_and_start(
             return (waiting.len(), Some(Duration::from_secs(2)));
         }
         Err(ConfigError::Refused(e)) => {
+            // MASON's own file may use a key only a newer build reads (#1735): hold, and
+            // update urgently. Nothing lands while the file is refused, so this loosens nothing.
+            let key = "config-refused";
+            let first = !d
+                .landing
+                .lock()
+                .attention
+                .contains_key(&(pid, key.to_string()));
+            if let Some(text) = crate::update_plan::landing_hold(d, pid, &e, first) {
+                d.landing.raise(pid, key, "landing-config-refused", &text);
+                d.landing.lock().idle_ms.remove(&pid);
+                return (waiting.len(), Some(Duration::from_secs(5)));
+            }
+            d.landing.clear(pid, key);
             // Nothing can land with a configuration that is refused: say so, once per look.
             for w in &waiting {
                 take(d, pid, w.task);

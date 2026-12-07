@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A script train: release/{version}-{build}, annotated, released from a script.
+schema = 1
+
+[[train]]
+name = "star"
+tag = "release/{version}-{build}"
+annotated = true
+legacy_tags = ["release/{version}"]
+branch_model = "tag-only"
+provider = "script"
+
+[train.version]
+scheme = "script"
+next = "scripts/next-version.sh"
+
+[train.build]
+input = "BUILD_NUMBER"
+store_hook = "scripts/store-build.sh"
+
+[train.script]
+command = "scripts/release.sh"
+watch = ["dist/*.log"]
+dry_run_command = "scripts/release.sh --dry-run"
+exit_codes = { "0" = "success", "2" = "blocked", "75" = "retry" }
+
+[train.assets]
+patterns = ["Star-{version}.zip"]
+
+[[train.destinations]]
+kind = "github-draft"
+
+[[train.destinations]]
+kind = "notarized"

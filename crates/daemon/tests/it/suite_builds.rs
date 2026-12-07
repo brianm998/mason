@@ -661,9 +661,15 @@ when = ["development", "test_step"]
 
 [impact]
 "hello.txt" = {selected}
+"scripts/exit/**" = {selected}
 "#
     );
-    let turns = commit("echo hello > hello.txt", "change", true);
+    // The change adds an exit script: a check runs only a change's own (decision 1709).
+    let turns = commit(
+        "mkdir -p scripts/exit && echo 'exit 0' > scripts/exit/s40.sh && echo hello > hello.txt",
+        "change",
+        true,
+    );
     let s = Scratch::new("false", json!({"steps": {"develop": [turns]}}));
     s.push_files(
         &[
