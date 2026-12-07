@@ -734,7 +734,7 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     let exec = match spec.place.as_ref() {
         Some((t, s)) => rm::executor_for(d, &project, rm::Kind::Check, Some((*t, &**s))),
         None if spec.global => rm::executor_global(d, &project),
-        None => rm::Executor::Local,
+        None => rm::executor_for(d, &project, rm::Kind::Check, None),
     };
     match exec {
         rm::Executor::GitHub { .. } => "on GitHub Actions".to_string(),
@@ -759,7 +759,8 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
 /// Can any run leave this machine at all: a project has `[remote_runs]`, or nodes are on or a
 /// project is nodes only? Cheap: lets a seam skip finding its project.
 fn may_leave(d: &Daemon) -> bool {
-    crate::remote::any_remote(d)
+    crate::place::coordinator_only(d)
+        || crate::remote::any_remote(d)
         || d.projects()
             .values()
             .any(|p| p.services.placement.is_some())
@@ -1185,7 +1186,11 @@ fn node_check(
         Err(rm::Fail::Environmental(why)) => {
             // Jobs of it still out are cancelled: the check is run somewhere else.
             crate::node_exec::drop_jobs(d, &spec.log_dir, id);
-            tracing::warn!(check = %id, "{why}; running it here instead");
+            if crate::place::coordinator_only(d) {
+                tracing::warn!(check = %id, "{why}; waiting for a node or GitHub: {}", crate::place::COORDINATES);
+            } else {
+                tracing::warn!(check = %id, "{why}; running it here instead");
+            }
             // The result of wherever it runs next says why it left the node (#1197).
             if crate::node_exec::is_base_failure(&why) {
                 *node_failed = Some(why);
@@ -1309,6 +1314,9 @@ fn with_node_failure(r: Shared, failed: Option<String>) -> Shared {
 /// else the global one) and whose fallback is not `local`. A project without `[remote_runs]`
 /// keeps the way back here that a node gives it.
 fn stays_off_this_mac(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
+    if crate::place::coordinator_only(d) {
+        return true;
+    }
     let Some(project) = crate::remote::project_of(d, &spec.cwd) else {
         return false;
     };
@@ -1328,6 +1336,10 @@ pub(crate) fn stays_off_for(
     github: bool,
 ) -> bool {
     use crate::place::Mode;
+    // `[nodes] coordinator_only`: nothing runs here, for any project, mode, pin or fallback.
+    if crate::place::coordinator_only(d) {
+        return true;
+    }
     if !github {
         return false;
     }
@@ -1468,7 +1480,8 @@ fn collect_placed(
             // Nothing took it. Where this project may not run a check here (`remote` mode with a
             // `[remote_runs]`, fallback none), it does not: a node that gave it back is asked
             // again, and a GitHub that cannot take it is an outage, not a verdict.
-            if !bound_remote || !stays_off_this_mac(d, spec) {
+            let coordinator = crate::place::coordinator_only(d);
+            if !coordinator && (!bound_remote || !stays_off_this_mac(d, spec)) {
                 break;
             }
             // A node without the job's base is not waited for in silence (#1197): the check
@@ -1478,6 +1491,14 @@ fn collect_placed(
             }
             if node_for(d, spec).is_none() {
                 if runs_on_github(d, spec).is_none() {
+                    if coordinator {
+                        // Nothing can place it (no project to name a node or a runner for): it
+                        // is not run here either, and it is no verdict on the code.
+                        return Err(crate::remote::env_err(&format!(
+                            "no node or GitHub runner can take the check yet: {}",
+                            crate::place::COORDINATES
+                        )));
+                    }
                     break;
                 }
                 return Err(crate::remote::env_err(

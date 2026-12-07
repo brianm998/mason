@@ -97,6 +97,11 @@ pub fn executor_for(
         }
     }
     let Some((task, suite)) = place else {
+        // A coordinator runs nothing itself: a run no suite describes is placed like a landing
+        // check, by the global rules, and never comes out as `Local`.
+        if crate::place::coordinator_only(d) {
+            return executor_global(d, project);
+        }
         return Executor::Local;
     };
     let kind = match kind {
@@ -464,9 +469,11 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         pickup_timeout: Duration::from_secs(r.pickup_timeout_s),
         // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
         // task or project sets it or follows the global mode. Plain `remote` does not (#833).
-        fallback_local: crate::place::task_choice(d, task)
-            .unwrap_or_else(|| crate::place::project_effective(d, project).0)
-            == crate::place::Mode::FavorRemote,
+        // Never under `[nodes] coordinator_only`: this Mac takes no run back.
+        fallback_local: !crate::place::coordinator_only(d)
+            && crate::place::task_choice(d, task)
+                .unwrap_or_else(|| crate::place::project_effective(d, project).0)
+                == crate::place::Mode::FavorRemote,
         spill_after: None,
         local_room: None,
         local_barred: None,
