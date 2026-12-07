@@ -50,8 +50,37 @@ fun MonitorModel.skipAllTests(rows: List<TaskRow>) {
         return
     }
     // An empty step is sent as it is: the daemon reads it as the task's test step.
+    skipBatch = targets.map { it.id }
+    skipBatchOpen = true
+    skipNotice = null
     targets.forEach { skipTest(it.id, it.step) }
-    skipNotice = "Skipped testing for ${targets.size} task${if (targets.size == 1) "" else "s"}"
+    finishSkipBatch()
+}
+
+/** True while any of these rows has a skip pending: Skip testing for all is disabled then. */
+fun MonitorModel.anySkipPending(rows: List<TaskRow>): Boolean = rows.any { pendingCommand(it.id, "skip_test") != null }
+
+/** What Skip testing for all says instead of its name while skips are pending; null otherwise. */
+fun MonitorModel.skipAllLabel(rows: List<TaskRow>): String? {
+    if (!anySkipPending(rows)) return null
+    val total = if (skipBatch.isEmpty()) rows.count { pendingCommand(it.id, "skip_test") != null } else skipBatch.size
+    val answered = skipBatch.count { t ->
+        val p = pendingCommand(t, "skip_test")
+        (p == null || p.stage == PendingStage.ACCEPTED) && actionErrors[t] == null
+    }
+    if (skipBatch.isEmpty() || answered == 0) return "Skipping testing for $total task${if (total == 1) "" else "s"}…"
+    return "Skipped $answered of $total, waiting for the pipeline…"
+}
+
+/** Once masond has answered every skip of the batch, says what happened: all accepted, or which were refused. */
+internal fun MonitorModel.finishSkipBatch() {
+    if (!skipBatchOpen || skipBatch.isEmpty()) return
+    if (skipBatch.any { pendingCommand(it, "skip_test")?.stage == PendingStage.SENDING }) return
+    val refused = skipBatch.filter { actionErrors[it] != null }
+    val n = skipBatch.size
+    skipNotice = if (refused.isEmpty()) "Skipped testing for $n task${if (n == 1) "" else "s"}"
+    else "Skipped testing for ${n - refused.size} of $n; refused: ${refused.joinToString(", ") { "#$it" }}"
+    skipBatchOpen = false
 }
 
 /** Why Skip testing cannot be used, or null when it can; the button is disabled with this beside it. */
