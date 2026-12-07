@@ -22,6 +22,7 @@ import SwiftUI
 ///     monitor-tool mascot-check                     load every mascot image; exit 1 if one is missing
 ///     monitor-tool usage --port P --out DIR         write what the LLM usage page shows (the demo daemon), as items
 ///     monitor-tool remote --host H --port P --fp HEX --token T   connect through PinnedSocket and RemoteDiscovery, print the snapshot
+///     monitor-tool instructions --port P --task N --option K --say TEXT   open the Instructions dialog on option K, tick, write to the steps chat, follow the revision, send the answer
 ///     monitor-tool cancel --port P --task N         cancel a task as the Cancel button does
 ///     monitor-tool skip --port P --task N [--step S]  skip a test step as the Skip button does
 @main
@@ -55,7 +56,7 @@ struct Tool {
         if cmd == "remote" { await remote(args) }
         guard let port = Discovery.port(arguments: args) else { fail("--port P (or --data-dir D)") }
         var out = URL(fileURLWithPath: "/tmp")
-        if !["answer", "cancel", "skip", "approve", "reject", "chat"].contains(cmd) {
+        if !["answer", "cancel", "skip", "approve", "reject", "chat", "instructions"].contains(cmd) {
             guard let o = args.firstIndex(of: "--out"), o + 1 < args.count else { fail("--out DIR") }
             out = URL(fileURLWithPath: args[o + 1])
             try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -73,6 +74,7 @@ struct Tool {
         case "task-page": await taskPage(model, args, out)
         case "answer": await answer(model, args)
         case "chat": await chat(model, args)
+        case "instructions": await instructions(model, args)
         case "approve", "reject": await approval(model, cmd, args)
         case "dump":
             await settle(model)
@@ -184,6 +186,51 @@ struct Tool {
         await until("the result") { result != nil }
         guard result?.ok == true else { fail("the daemon refused: \(result?.error ?? "?")") }
         print(cmd == "cancel" ? "cancelled task #\(t)" : "skipped step \(opt("--step") ?? "test") of task #\(t)")
+    }
+
+    // MARK: instructions (s1685)
+
+    /// The Instructions dialog as the monitor drives it, against a real daemon with a scripted
+    /// agent: open the option's dialog (1-based `--option`), tick the second step, write to the
+    /// steps chat so the agent revises the steps, follow the revision (ticks stay for steps whose
+    /// command did not change), tick the rest, and send "Done: send answer".
+    @MainActor
+    static func instructions(_ model: MonitorModel, _ args: [String]) async {
+        func opt(_ n: String) -> String? {
+            args.firstIndex(of: n).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        }
+        guard let t = opt("--task").flatMap(UInt64.init), let o = opt("--option").flatMap(Int.init), o >= 1 else { fail("--task N --option K --say TEXT") }
+        guard let say = opt("--say") else { fail("--say TEXT") }
+        func card() -> Mason_V1_DecisionCard? { model.home?.attention.first { $0.task.id == t && $0.hasCard }?.card }
+        await until("task #\(t)'s decision card") { card() != nil }
+        guard model.canAct else { fail("not the owner") }
+        let c = card()!
+        print("card: \(c.ask)")
+        print("option \(o): \(c.options[o - 1].label) [\(OwnerStepsRules.marker(c.options[o - 1]) ?? "no steps")]")
+        guard model.openInstructions(task: t, card: c, option: o - 1) else { fail("option \(o) has no steps, so no dialog opens") }
+        var s = model.instructions!
+        print("dialog: version \(s.version), \(s.steps.count) steps, done enabled: \(s.canSend)")
+        // The second step does not change in the revision, so its tick must survive it.
+        model.mutateInstructions { $0.set(1, .done) }
+        print("ticked step 2: \(model.instructions!.remaining) to go")
+        // Writing opens the steps session; the agent's revise_steps makes version 1 on the card.
+        model.writeToStepsChat(say)
+        await until("the revised steps", seconds: 60) {
+            if let c = card() { model.followInstructions(card: c) }
+            return (model.instructions?.version ?? 0) > s.version
+        }
+        s = model.instructions!
+        print("revised: version \(s.version), \(s.steps.count) steps, previous version \(s.previous?.version ?? 0)")
+        print("ticks carried: \(s.progress.map(\.status.rawValue).joined(separator: ","))")
+        for i in s.steps.indices where s.progress[i].status == .pending { model.mutateInstructions { $0.set(i, i == 0 ? .changed : .done) } }
+        model.mutateInstructions { $0.setNote(0, "used the other label") }
+        print("done enabled: \(model.instructions!.canSend)")
+        var result: Mason_V1_CommandResult?
+        model.onResult = { r in if r.id == "answer-steps:\(t)" { result = r } }
+        model.sendInstructionsAnswer()
+        await until("the answer's result") { result != nil }
+        guard result?.ok == true else { fail("the daemon refused the answer (\(result?.status ?? 0)): \(result?.error ?? "?")") }
+        print("answered task #\(t) with steps_run version \(s.version)")
     }
 
     // MARK: chat (s1661)
