@@ -150,6 +150,46 @@ pub fn check_file_pattern(s: &str) -> Result<(), String> {
     }
 }
 
+/// What a tag matched by a pattern carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagMatch {
+    pub version: String,
+    pub build: Option<u64>,
+    pub train: Option<String>,
+}
+
+/// Match `tag` against a tag pattern. `{version}` is a semver-ish number with an optional
+/// `-pre` part, `{build}` digits, `{train}` a lower-case name. The whole tag must match.
+/// `None` when it does not, or when the pattern has no `{version}`.
+pub fn match_tag(pattern: &str, tag: &str) -> Option<TagMatch> {
+    let mut re = String::from("^");
+    let mut rest = pattern;
+    while let Some(i) = rest.find('{') {
+        re.push_str(&regex::escape(&rest[..i]));
+        let j = rest[i..].find('}')? + i;
+        match &rest[i + 1..j] {
+            "version" => {
+                re.push_str(r"(?P<version>\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z][0-9A-Za-z.]*)?)")
+            }
+            "build" => re.push_str(r"(?P<build>\d+)"),
+            "train" => re.push_str(r"(?P<train>[a-z0-9_-]+)"),
+            _ => return None,
+        }
+        rest = &rest[j + 1..];
+    }
+    re.push_str(&regex::escape(rest));
+    re.push('$');
+    let caps = Regex::new(&re).ok()?.captures(tag)?;
+    Some(TagMatch {
+        version: caps.name("version")?.as_str().to_string(),
+        build: match caps.name("build") {
+            Some(b) => Some(b.as_str().parse().ok()?),
+            None => None,
+        },
+        train: caps.name("train").map(|t| t.as_str().to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +246,17 @@ mod tests {
         assert_eq!(check_asset("mason-{version}-*.tar.gz"), Ok(()));
         assert!(check_asset("a/b").is_err());
         assert!(check_asset("{what}").is_err());
+    }
+
+    #[test]
+    fn match_tag_cases() {
+        let m = match_tag("v{version}-{build}", "v3.0.4-17").unwrap();
+        assert_eq!((m.version.as_str(), m.build), ("3.0.4", Some(17)));
+        let m = match_tag("release/{version}", "release/0.12.7").unwrap();
+        assert_eq!((m.version.as_str(), m.build), ("0.12.7", None));
+        assert_eq!(match_tag("release/{version}", "release/x"), None);
+        assert_eq!(match_tag("v{version}-{build}", "v3.0.4"), None);
+        let m = match_tag("{train}/{version}", "app/1.2").unwrap();
+        assert_eq!(m.train.as_deref(), Some("app"));
     }
 }
