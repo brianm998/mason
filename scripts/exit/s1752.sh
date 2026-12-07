@@ -20,5 +20,5 @@ cargo test -q -p mason-daemon --test it extension_notices::
 cargo test -q -p mason-daemon --lib -- notices::
 cargo test -q -p mason-plugins --lib -- manifest::
 cargo test -q -p mason-plugins --test kit -- notice
-cargo test -q -p mason --test notice
+cargo test -q -p mason-pipeline --bin mason -- notice_tests::
 echo "OK s1752"
