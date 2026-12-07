@@ -1,3 +1,71 @@
+/// The store rows of the batches the landing state is running now: the set the takeover
+/// waits for (`busy_projects`). A row left unfinished by a dead daemon is not one (#2014).
+fn live_batches(d: &Daemon) -> Vec<mason_store::BatchRow> {
+    let busy: Vec<String> = d
+        .landing
+        .busy_projects()
+        .into_iter()
+        .filter_map(|p| d.project(p).map(|c| c.id.clone()))
+        .collect();
+    d.store
+        .batches(None, 200)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| b.finished_at.is_none() && busy.contains(&b.project))
+        .collect()
+}
+
+/// The running landing batches, as `<project> #<batch> (<phase>)`.
+pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
+    live_batches(d)
+        .into_iter()
+        .map(|b| {
+            let ci = d
+                .landing
+                .ci
+                .get(b.id)
+                .map(|c| format!(", {}", crate::batch_ci::wait_text(&c)))
+                .unwrap_or_default();
+            format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
+        })
+        .collect()
+}
+
+/// The running batches already landing (`promoting`), as `<project> #<batch>`.
+fn promoting_batches(d: &Daemon) -> Vec<String> {
+    live_batches(d)
+        .into_iter()
+        .filter(|b| b.phase == "promoting")
+        .map(|b| format!("{} #{}", b.project, b.id))
+        .collect()
+}
+
+/// Where a takeover whose wait has run out stands with the batches already promoting.
+#[derive(Debug, PartialEq, Eq)]
+enum Grace {
+    /// None is promoting: take over.
+    None,
+    /// The grace has just begun or still runs.
+    Waiting(Duration),
+    /// The grace is over: abandon.
+    Over,
+}
+
+/// The grace of a takeover past its deadline (`takeover_promote_grace_s`). `started` holds the
+/// moment it began; `now` is given, so tests need no clock.
+fn grace_step(started: &mut Option<Instant>, now: Instant, grace: Duration, promoting: bool) -> Grace {
+    if !promoting {
+        return Grace::None;
+    }
+    let t = *started.get_or_insert(now);
+    let spent = now.saturating_duration_since(t);
+    if spent >= grace {
+        Grace::Over
+    } else {
+        Grace::Waiting(grace - spent)
+    }
+}
+
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Self-reload and updates (Part 15). New code runs from an immutable build in
@@ -88,6 +156,10 @@ pub struct UpdateCfg {
     pub update_wait_max_s: u64,
     /// How long a takeover waits for running landing batches, in seconds; then it goes anyway.
     pub takeover_wait_s: u64,
+    /// How long a takeover whose wait ran out still lets a batch already `promoting` finish,
+    /// in seconds (`takeover_promote_grace_s`, default 600); then it abandons it. Update now
+    /// does not wait.
+    pub takeover_promote_grace_s: u64,
     /// The code-signing identity installed binaries are signed with (macOS): a certificate's
     /// SHA-1 or its name, e.g. "Developer ID Application: Name (TEAMID)". None signs ad hoc.
     /// A real identity gives the binaries a stable designated requirement (team + identifier),
@@ -110,6 +182,8 @@ pub const DEFAULT_UPDATE_WAIT_MAX_S: u64 = 1800;
 
 /// An hour: longer than a batch's verify and CI usually take.
 pub const DEFAULT_TAKEOVER_WAIT_S: u64 = 3600;
+/// The default of `takeover_promote_grace_s`.
+pub const DEFAULT_TAKEOVER_PROMOTE_GRACE_S: u64 = 600;
 
 impl UpdateCfg {
     pub fn parse(text: &str) -> Result<UpdateCfg, String> {
@@ -166,6 +240,10 @@ impl UpdateCfg {
                 .get("takeover_wait_s")
                 .and_then(|v| v.as_integer())
                 .map_or(DEFAULT_TAKEOVER_WAIT_S, |n| n.max(0) as u64),
+            takeover_promote_grace_s: doc
+                .get("takeover_promote_grace_s")
+                .and_then(|v| v.as_integer())
+                .map_or(DEFAULT_TAKEOVER_PROMOTE_GRACE_S, |n| n.max(0) as u64),
             sign_identity: s("sign_identity").filter(|v| !v.trim().is_empty()),
             app_dir: s("app_dir").filter(|v| !v.trim().is_empty()),
             release_api: s("release_api").unwrap_or_else(|| crate::release::DEFAULT_API.into()),
@@ -2071,6 +2149,12 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             .unwrap_or_else(|e| e.into_inner())
             .wait = None;
     };
+    let grace = Duration::from_secs(UpdateCfg::load(&d.cfg.config_dir).map_or(
+        DEFAULT_TAKEOVER_PROMOTE_GRACE_S,
+        |c| c.takeover_promote_grace_s,
+    ));
+    let mut grace_at: Option<Instant> = None;
+    let mut grace_said: Option<String> = None;
     let mut window_at: Option<Instant> = None;
     loop {
         // A landing batch, check or suite that ends before the drain would end anyway may start
@@ -2108,12 +2192,41 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             return;
         }
         if Instant::now() >= deadline {
+            let promoting = promoting_batches(d);
+            let step = grace_step(&mut grace_at, Instant::now(), grace, !promoting.is_empty());
+            if let Grace::Waiting(left) = step {
+                let text = format!(
+                    "the wait of {}s is over; giving {} already promoting up to {}s more to land: {}",
+                    cap.as_secs(),
+                    promoting.join(", "),
+                    left.as_secs(),
+                    wait_text(&checks, &lines)
+                );
+                if grace_said.is_none() {
+                    grace_said = Some(promoting.join(", "));
+                    d.update_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .wait = Some(wait_info(d, &deadline_label, since_ms));
+                    say(d, "waiting for landing", &text);
+                }
+                d.landing.wait_idle_once(Duration::from_secs(1));
+                continue;
+            }
             done(d);
+            let after = match (&step, &grace_said) {
+                (Grace::Over, Some(g)) => format!(
+                    " ({g} got a grace of {}s to finish landing and did not)",
+                    grace.as_secs()
+                ),
+                (Grace::None, Some(g)) => format!(" ({g} landed within its grace)"),
+                _ => String::new(),
+            };
             say(
                 d,
                 "taking over",
                 &format!(
-                    "the wait of {}s is over; taking over anyway, which abandons: {abandons}",
+                    "the wait of {}s is over; taking over anyway{after}, which abandons: {abandons}",
                     cap.as_secs(),
                 ),
             );
@@ -2134,12 +2247,8 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
 
 /// The unfinished batches with their tasks and windows.
 fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
-    let batches = d
-        .store
-        .batches(None, 200)
-        .unwrap_or_default()
+    let batches = live_batches(d)
         .into_iter()
-        .filter(|b| b.finished_at.is_none())
         .map(|b| WaitBatch {
             window_min: d
                 .project_id_by_name(&b.project)
@@ -2875,6 +2984,29 @@ mod tests {
         // Only a check: nothing to say about batches, and Update now still names it.
         s.wait.as_mut().unwrap().batches.clear();
         assert!(button_for(&s, true).1.contains(&check));
+    }
+
+    #[test]
+    fn a_promoting_batch_gets_a_bounded_grace_then_is_abandoned() {
+        let t0 = Instant::now();
+        let g = Duration::from_secs(600);
+        let mut at = None;
+        // Nothing promoting: no grace, and nothing is remembered.
+        assert_eq!(grace_step(&mut at, t0, g, false), Grace::None);
+        assert!(at.is_none());
+        assert_eq!(grace_step(&mut at, t0, g, true), Grace::Waiting(g));
+        let mid = t0 + Duration::from_secs(200);
+        assert_eq!(
+            grace_step(&mut at, mid, g, true),
+            Grace::Waiting(Duration::from_secs(400))
+        );
+        // The batch finished within the grace: take over.
+        assert_eq!(grace_step(&mut at, mid, g, false), Grace::None);
+        let end = t0 + g;
+        assert_eq!(grace_step(&mut at, end, g, true), Grace::Over);
+        // A zero grace is no grace.
+        let mut z = None;
+        assert_eq!(grace_step(&mut z, t0, Duration::ZERO, true), Grace::Over);
     }
 
     #[test]

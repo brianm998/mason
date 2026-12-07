@@ -1199,6 +1199,37 @@ fn deliver(d: &Daemon, task: TaskId, v: Verdict) {
     d.landing.wake();
 }
 
+/// At daemon start, for every registered project (paused or not): the batches a dead daemon
+/// left unfinished are abandoned, their step hosts stopped and their tasks told they wait to
+/// land again. A project's coordinator starts only when a task submits to land, and a paused
+/// project's land step never does, so doing this on the coordinator's first pass left such a
+/// batch unfinished for the whole pause (#2014).
+pub fn abandon_left_behind(d: &Arc<Daemon>) {
+    for p in d.projects().into_values() {
+        for b in d.store.batches(Some(p.id.as_str()), 50).unwrap_or_default() {
+            if b.finished_at.is_none() {
+                let tasks: Vec<u64> = b
+                    .tasks
+                    .split(',')
+                    .filter_map(|t| t.trim().parse().ok())
+                    .collect();
+                let _ = d.store.set_progress_message(
+                    &tasks,
+                    &format!(
+                        "waiting to land again (batch #{} stopped for an update; its results are kept)",
+                        b.id
+                    ),
+                );
+            }
+        }
+        // The abandoned batches' results are thrown away: stop their step hosts, which would
+        // otherwise run on for ever holding test worlds.
+        for id in d.store.abandon_batches(&p.id, now_ms()).unwrap_or_default() {
+            d.stop_hosts(&format!("b{id}-"));
+        }
+    }
+}
+
 // ---- the coordinator ----------------------------------------------------------------
 
 fn spawn_coordinator(d: &Arc<Daemon>, pid: ProjectId) {
@@ -1219,30 +1250,8 @@ fn coordinate(weak: &Weak<Daemon>, pid: ProjectId, first: &mut bool, last: &mut 
         return false;
     };
     if std::mem::take(first) {
-        // Batches from a daemon that died did not finish; their tasks are back in the queue.
-        if let Some(p) = d.project(pid) {
-            // The dead batch's tasks showed its last line: say they wait to land again.
-            for b in d.store.batches(Some(p.id.as_str()), 50).unwrap_or_default() {
-                if b.finished_at.is_none() {
-                    let tasks: Vec<u64> = b
-                        .tasks
-                        .split(',')
-                        .filter_map(|t| t.trim().parse().ok())
-                        .collect();
-                    let _ = d.store.set_progress_message(
-                        &tasks,
-                        &format!(
-                            "waiting to land again (batch #{} stopped for an update; its results are kept)",
-                            b.id
-                        ),
-                    );
-                }
-            }
-            // The abandoned batches' results are thrown away: stop their step hosts, which
-            // would otherwise run on for ever holding test worlds.
-            for id in d.store.abandon_batches(&p.id, now_ms()).unwrap_or_default() {
-                d.stop_hosts(&format!("b{id}-"));
-            }
+        // Batches from a daemon that died were abandoned at start (`abandon_left_behind`).
+        if d.project(pid).is_some() {
             let _ = d
                 .store
                 .prune_batch_runs(now_ms().saturating_sub(2 * 24 * 3600 * 1000));
@@ -1954,6 +1963,7 @@ fn run_batch(
                     floor_red: std::sync::atomic::AtomicBool::new(false),
                     reused: std::sync::atomic::AtomicUsize::new(0),
                     yielded: std::sync::atomic::AtomicBool::new(false),
+                    pin_cut: std::sync::atomic::AtomicBool::new(false),
                     lint_files: Mutex::new(vec![]),
                     lint_where: Mutex::new(String::new()),
                     host,
@@ -2121,6 +2131,9 @@ struct Runner {
     reused: std::sync::atomic::AtomicUsize,
     /// Set when a split search stopped at a run boundary because an update is taking over.
     yielded: std::sync::atomic::AtomicBool,
+    /// A split stopped before it had an answer because an update is waiting (it is read and
+    /// cleared by [`Runner::pin_cut`]); an answer it did reach is settled first (#2014).
+    pin_cut: std::sync::atomic::AtomicBool,
     /// The files the last lint red named (rustfmt's `Diff in`, clippy's `-->`): the ladder
     /// parks the tasks whose diff touches one, before it reruns or splits anything (s691).
     lint_files: Mutex<Vec<String>>,
@@ -3056,7 +3069,7 @@ impl Runner {
                         if let Some(e) = self.take_service_error() {
                             break 'outer Err(e);
                         }
-                        if self.yield_now() {
+                        if self.take_pin_cut() {
                             yield_batch!('outer);
                         }
                         match self.settle_pin(found, &runs, &mut parked, &mut active, batch_id, &vr)
@@ -3408,7 +3421,7 @@ impl Runner {
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
-                            if self.yield_now() {
+                            if self.take_pin_cut() {
                                 yield_batch!('outer);
                             }
                             match self.settle_pin(
@@ -5650,6 +5663,12 @@ impl Runner {
         Ok((lease, cover))
     }
 
+    /// Did a split stop for an update before it had an answer? Clears the mark.
+    fn take_pin_cut(&self) -> bool {
+        self.pin_cut
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// An update is waiting to take over: a batch between runs stops at the next boundary
     /// with its results kept (s705).
     fn yield_now(&self) -> bool {
@@ -6925,6 +6944,8 @@ impl Runner {
         early: Option<EarlyLand<'_>>,
     ) -> (plan::Pin, Vec<SplitRun>) {
         let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
+        self.pin_cut
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let runs: Vec<SplitRun> = vec![];
         // Subsets that passed the same verification a batch of just them gets (#1396), with the
         // tree that was verified. Only a split of whole suites over a real subset qualifies: a
@@ -6970,6 +6991,8 @@ impl Runner {
             };
             if self.yield_now() {
                 // The search stops here; the caller sees it and leaves the batch.
+                self.pin_cut
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 return Prep::Done(false, None);
             }
             let run_key = mason_store::batch_run_key(
@@ -7205,6 +7228,22 @@ impl Runner {
             }
             f => f,
         };
+        // An update is waiting and the search reached its answer (#2014): what remains after
+        // the blamed tasks lands now when the split's own runs proved exactly it green over this
+        // base; otherwise the batch yields with the verdicts kept.
+        if self.yield_now() && !self.pin_cut.load(std::sync::atomic::Ordering::SeqCst) {
+            if let plan::Pin::Groups(g) = &found {
+                let blamed: Vec<u64> = g.iter().flatten().copied().collect();
+                let rest: Vec<u64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|i| !blamed.contains(i))
+                    .collect();
+                if !rest.is_empty() {
+                    passed(&rest);
+                }
+            }
+        }
         (found, runs.into_inner())
     }
 
@@ -7235,7 +7274,6 @@ impl Runner {
             || self.forced()
             || self.cfg.mode.uses_pr()
             || self.land_now()
-            || self.yield_now()
             || !self
                 .stopped
                 .lock()

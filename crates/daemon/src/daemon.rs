@@ -452,6 +452,7 @@ impl Daemon {
                 crate::shed::spawn(&d);
             }
             d.recover();
+            crate::landing::abandon_left_behind(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
             d.spawn_compile_watch();
