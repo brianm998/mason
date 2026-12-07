@@ -4134,12 +4134,14 @@ fn lease_suite(
         Stop::Gone => return Leased::Gone,
         Stop::No => {}
     }
-    // The door of a takeover (#1329): a suite that has not begun waits while one drains.
+    // The door of a takeover (#1329): a suite that has not begun waits while one drains,
+    // unless it is expected to end inside the drain's own wait.
     let d = &c.d;
+    let expected = expected_ms.map(Duration::from_millis);
     // A landing batch admitted during the drain (#1601) is not held at the door.
     let held = || match batch {
         Some(p) => d.landing.holds_batch_work(p),
-        None => d.landing.draining(),
+        None => d.landing.holds_work(expected),
     };
     let open = crate::livework::Live::hold_new(&held, &|| check() == Stop::No);
     if !open {

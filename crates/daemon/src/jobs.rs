@@ -4922,7 +4922,13 @@ impl CheckSlots {
             .has_begun(crate::livework::Kind::Check, task, run)
         {
             let d = &self.d;
-            let ok = crate::livework::Live::hold_new(&|| d.landing.draining(), &|| {
+            // One expected to end inside the drain's own wait starts all the same.
+            let expected = d
+                .landing
+                .draining()
+                .then(|| crate::drainfill::typical_check(d, self.task))
+                .flatten();
+            let ok = crate::livework::Live::hold_new(&|| d.landing.holds_work(expected), &|| {
                 d.world()
                     .map(|w| w.open_run(self.task) == Some(self.run))
                     .unwrap_or(true)
@@ -5144,7 +5150,8 @@ impl Want {
 /// What `spec` asks for: nothing if it attaches to a pending run, the runner units of its jobs
 /// if it goes to GitHub, else its local slots.
 pub fn want_of(d: &Arc<Daemon>, spec: &crate::hostedcheck::CheckSpec) -> Want {
-    if crate::hostedcheck::pending(d, spec) {
+    // A run already dispatched is followed, not queued for: its units stay counted (#1957).
+    if crate::hostedcheck::pending(d, spec) || crate::hostedcheck::out_run_recorded(spec) {
         Want::Nothing
     } else if let Some(u) = crate::hostedcheck::pool_units(d, spec) {
         match crate::hostedcheck::node_hop(d, spec) {
@@ -5159,7 +5166,7 @@ pub fn want_of(d: &Arc<Daemon>, spec: &crate::hostedcheck::CheckSpec) -> Want {
 }
 
 /// How often a check waiting for runner units looks for a node with room.
-const HOP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const HOP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A check queued for GitHub waits for runner units, and moves to a node when one has room.
 /// `wait_pool` waits for the runner units; it is handed a `leave` function that ends the wait
