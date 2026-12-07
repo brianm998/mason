@@ -4949,7 +4949,13 @@ impl CheckSlots {
             .has_begun(crate::livework::Kind::Check, task, run)
         {
             let d = &self.d;
-            let ok = crate::livework::Live::hold_new(&|| d.landing.draining(), &|| {
+            // One expected to end inside the drain's own wait starts all the same.
+            let expected = d
+                .landing
+                .draining()
+                .then(|| crate::drainfill::typical_check(d, self.task))
+                .flatten();
+            let ok = crate::livework::Live::hold_new(&|| d.landing.holds_work(expected), &|| {
                 d.world()
                     .map(|w| w.open_run(self.task) == Some(self.run))
                     .unwrap_or(true)
