@@ -734,7 +734,13 @@ fn a_blocking_filing_the_weekly_cap_refuses_is_proposed_and_a_normal_one_is_held
 
     let normal = proposals::file(
         d,
-        &filing(p.client, pid(d, CLIENT), "Something else is odd", &ev, false),
+        &filing(
+            p.client,
+            pid(d, CLIENT),
+            "Something else is odd",
+            &ev,
+            false,
+        ),
     )
     .unwrap_err();
     assert!(normal.contains("#H"), "held: {normal}");
