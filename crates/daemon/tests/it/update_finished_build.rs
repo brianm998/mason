@@ -20,23 +20,6 @@ fn bindir() -> PathBuf {
     m.parent().unwrap().to_path_buf()
 }
 
-fn port(s: &Scratch) -> u64 {
-    let t = std::fs::read_to_string(s.data_dir.join("daemon.json")).unwrap();
-    serde_json::from_str::<Value>(&t).unwrap()["port"]
-        .as_u64()
-        .unwrap()
-}
-
-fn curl(s: &Scratch, method: &str, path: &str, body: &str) -> Value {
-    let out = Command::new("curl")
-        .args(["-s", "-X", method])
-        .args(["-H", "content-type: application/json", "-d", body])
-        .arg(format!("http://127.0.0.1:{}{path}", port(s)))
-        .output()
-        .unwrap();
-    serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
-}
-
 fn status(s: &Scratch) -> Value {
     serde_json::from_str(&s.mason_ok(&["update", "status", "--json"])).unwrap()
 }
@@ -76,32 +59,28 @@ fn an_update_waiting_for_compile_uses_a_runtime_that_appears_and_builds_nothing(
     let mut m = s.masond(&["--managed", "--healthy-after-ms", "1500"], &[]);
     s.wait_daemon(&mut m);
 
-    // One compile slot, held by someone else for the whole test.
+    // One compile slot, held by someone else for the whole test: a `mason run` that holds it
+    // (and so takes the kernel lock that tells the broker its holder is alive) while it sleeps.
     s.mason_ok(&["resources", "limit", "compile", "1"]);
-    let held = curl(
-        &s,
-        "POST",
-        "/leases",
-        r#"{"uses": {"compile": 1}, "label": "holder"}"#,
-    );
-    let id = held["id"].as_u64().expect("a lease id");
-    wait_for("the holder to be granted compile", 30, || {
-        curl(&s, "GET", &format!("/leases/{id}"), "")["state"] == "granted"
-    });
+    let started = s.root.path().join("holder-started");
+    let mut holder = s
+        .mason_cmd(&[
+            "run",
+            "--needs",
+            "compile",
+            "--origin",
+            "hook",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch '{}'; sleep 600", started.display()),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the holder to be granted compile", 60, || started.exists());
 
-    // An external lease that is not polled is reaped, so the holder keeps polling until the end.
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let keeper = {
-        let (stop, port) = (stop.clone(), port(&s));
-        std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = Command::new("curl")
-                    .args(["-s", &format!("http://127.0.0.1:{port}/leases/{id}")])
-                    .output();
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-        })
-    };
     // The update waits for the slot.
     let child = s
         .mason_cmd(&["update", "--check"])
@@ -148,13 +127,13 @@ fn an_update_waiting_for_compile_uses_a_runtime_that_appears_and_builds_nothing(
     );
     assert_eq!(v["build_where"], "found");
     assert!(!marker.exists(), "the build never ran");
-    // The slot was never freed for it: the holder has it still.
-    assert_eq!(
-        curl(&s, "GET", &format!("/leases/{id}"), "")["state"],
-        "granted"
+    // The slot was never freed for it: the holder runs still.
+    assert!(
+        holder.try_wait().unwrap().is_none(),
+        "the holder still has the slot"
     );
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    keeper.join().unwrap();
+    let _ = holder.kill();
+    let _ = holder.wait();
 }
 
 // ---- a build handed to a node, with a fake node ------------------------------------------------------
@@ -251,48 +230,13 @@ mod fake_node {
         (w, fake, cfg)
     }
 
-    /// The compile slot held by someone else; an external lease that is not polled is reaped, so
-    /// a thread polls it until this goes out of scope.
-    struct Holder {
-        id: u64,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        keeper: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl Drop for Holder {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(k) = self.keeper.take() {
-                let _ = k.join();
-            }
-        }
-    }
-
-    fn hold_compile(w: &W) -> Holder {
+    /// The compile slot, held by someone else until the returned lease is dropped.
+    fn hold_compile(w: &W) -> mason_daemon::sched::Lease {
         w.d.broker.set_limit("compile", 1).unwrap();
         let uses = std::collections::BTreeMap::from([("compile".to_string(), 1u32)]);
-        let id = w.d.broker.lease_open("holder", &uses);
-        wait_for("the holder to be granted compile", 30, || {
-            matches!(
-                w.d.broker.lease_poll(id),
-                mason_daemon::sched::LeaseState::Granted { .. }
-            )
-        });
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let keeper = {
-            let (stop, broker) = (stop.clone(), w.d.broker.clone());
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    let _ = broker.lease_poll(id);
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            })
-        };
-        Holder {
-            id,
-            stop,
-            keeper: Some(keeper),
-        }
+        mason_daemon::remote::fallback_lease(&w.d, "scratch", None, &uses, "holder")
+            .unwrap()
+            .expect("a lease")
     }
 
     fn go(w: &W, cfg: &UpdateCfg, would_wait: bool) -> Option<String> {
@@ -367,7 +311,7 @@ mod fake_node {
         .unwrap();
         let rt = Runtimes::new(&w.d.cfg.data_dir);
         std::fs::create_dir_all(&rt.root).unwrap();
-        let holder = hold_compile(&w);
+        let _holder = hold_compile(&w);
         let h = {
             let (d, cfg, rt) = (w.d.clone(), cfg.clone(), rt.clone());
             std::thread::spawn(move || mason_daemon::update::build_leased(&d, &cfg, &rt, SHA, true))
@@ -396,10 +340,6 @@ mod fake_node {
         assert_eq!(s.build_where.as_deref(), Some("found"));
         // The slot is still the holder's, and the update's request is gone.
         assert_eq!(w.d.broker.compile_holders().len(), 1);
-        assert!(matches!(
-            w.d.broker.lease_poll(holder.id),
-            mason_daemon::sched::LeaseState::Granted { .. }
-        ));
     }
 
     #[test]
