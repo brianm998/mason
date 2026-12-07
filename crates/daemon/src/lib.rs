@@ -70,6 +70,7 @@ pub mod fixsync;
 pub mod greenreuse;
 pub mod hangs;
 pub mod health;
+pub mod health_repeat;
 pub mod holds;
 pub mod hostarchive;
 pub mod hostedcheck;

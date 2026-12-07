@@ -499,7 +499,7 @@ fn a_needs_owner_session_does_not_block_a_new_finding_and_times_out() {
         !tick.fresh.contains(&format!("stuck:task:{}", t.0)),
         "still held"
     );
-    // Past needs_owner_repeat_h (12) the key is fresh again.
+    // Past health_repeat::REPEAT_MS (12 h) the key is fresh again.
     let tick = health::tick(&d, now + 16 * H);
     for id in [sid, sid2] {
         assert_eq!(d.store.owner_session(id).unwrap().unwrap().state, "ended");
