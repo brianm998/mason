@@ -826,6 +826,101 @@ public final class MonitorModel {
     public func answer(task: UInt64, _ text: String, cardHash: String, context: String = "") {
         command { $0.answer = .with { $0.task = task; $0.answer = text; $0.cardHash = cardHash; $0.context = context } }
     }
+    // MARK: Instructions dialog (s1685)
+
+    /// The card option the Instructions dialog is open on.
+    public var instructions: InstructionsState?
+    /// Ticks kept for a card while the monitor runs, so Close does not lose them.
+    var instructionTicks: [String: InstructionsState] = [:]
+    /// The owner's first words to a steps session, sent once the session is open.
+    var stepsChatFirstMessage: String?
+    public var instructionsError: String?
+
+    /// Click on (or Return on) an option: open the dialog when it has steps, and say whether it did.
+    @discardableResult
+    public func openInstructions(task: UInt64, card: Mason_V1_DecisionCard, option: Int) -> Bool {
+        guard var s = InstructionsState(task: task, card: card, option: option) else { return false }
+        if let kept = instructionTicks[s.key] { s = kept; s.follow(card) }
+        instructions = s
+        instructionsError = nil
+        return true
+    }
+
+    /// Read the card's current steps into the open dialog (a revision replaces the list).
+    public func followInstructions(card: Mason_V1_DecisionCard) {
+        guard var s = instructions else { return }
+        s.follow(card)
+        instructions = s
+        instructionTicks[s.key] = s
+    }
+
+    /// A tick, skip or change in the dialog.
+    public func mutateInstructions(_ f: (inout InstructionsState) -> Void) {
+        guard var s = instructions else { return }
+        f(&s)
+        instructions = s
+        instructionTicks[s.key] = s
+    }
+
+    /// Close keeps the ticks for this card; the steps chat, if one is open, is closed with it.
+    public func closeInstructions() {
+        if let s = instructions { instructionTicks[s.key] = s }
+        instructions = nil
+        stepsChatFirstMessage = nil
+        if ownerSessionDialog != nil { closeOwnerSession() }
+    }
+
+    /// "Done: send answer": the answer with `steps_run`. Nothing is sent until every step is ticked.
+    public func sendInstructionsAnswer(context: String = "") {
+        guard let s = instructions, s.canSend else { return }
+        finishInstructions(s, withSteps: true, context: context)
+    }
+
+    /// "Answer without doing them", after the dialog's confirmation.
+    public func answerWithoutSteps(context: String = "") {
+        guard let s = instructions else { return }
+        finishInstructions(s, withSteps: false, context: context)
+    }
+
+    private func finishInstructions(_ s: InstructionsState, withSteps: Bool, context: String) {
+        var c = Mason_V1_Command()
+        c.id = "answer-steps:\(s.task)"
+        c.answer = s.answer(context: context, withSteps: withSteps)
+        send(c)
+    }
+
+    /// The owner writes in the dialog's chat: the steps session is opened now (the first time),
+    /// and the message goes into it once it is open.
+    public func writeToStepsChat(_ text: String) {
+        guard let s = instructions, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let id = s.session, ownerSessionDialog == id { sendOwnerMessage(text); return }
+        stepsChatFirstMessage = text
+        raw("POST", "/cards/\(s.task)/\(s.option)/steps-session", json: "{}", id: "steps-session:\(s.task)")
+    }
+
+    func handleInstructions(result r: Mason_V1_CommandResult) {
+        if r.id.hasPrefix("answer-steps:") {
+            if r.ok {
+                if let s = instructions { instructionTicks[s.key] = nil }
+                instructions = nil
+                instructionsError = nil
+                if ownerSessionDialog != nil { closeOwnerSession() }
+            } else {
+                instructionsError = r.error
+            }
+        }
+        if r.id.hasPrefix("steps-session:") {
+            if r.ok, let o = OwnerSessionOpened(json: r.json) {
+                mutateInstructions { $0.session = o.id }
+                openOwnerSession(o.id)
+                if let first = stepsChatFirstMessage { stepsChatFirstMessage = nil; sendOwnerMessage(first) }
+            } else if !r.ok {
+                stepsChatFirstMessage = nil
+                instructionsError = r.error
+            }
+        }
+    }
+
     public func answer(task: UInt64, _ r: AnswerRequest, cardHash: String) {
         answer(task: task, r.answer, cardHash: cardHash, context: r.context)
     }
@@ -1563,6 +1658,7 @@ public final class MonitorModel {
             }
         }
         handleChat(result: r)
+        handleInstructions(result: r)
         if r.id.hasPrefix("ssh-keys:"), r.ok { sshKeys = SSHKeyList(json: r.json) }
         if r.id.hasPrefix("ssh-keys:"), !r.ok { sshKeyResult = r.error }
         if r.id.hasPrefix("ssh-key:") {
