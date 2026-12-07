@@ -211,7 +211,7 @@ fn a_suite_the_node_refused_lately_does_not_move_to_it() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    assert!(d.nodes.refuse(NID, "scratch", "cargo test", "t7r1-a", now));
+    assert!(d.nodes.refuse(NID, "scratch", "cargo-workspace", "t7r1-a", now));
     let rx = ask(&d, 7, suite(None), &[("gha", 1)]);
     queued(&d, 1);
     assert_eq!(mason_daemon::gha_hop::sweep(&d), 0);
