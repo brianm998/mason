@@ -716,9 +716,16 @@ fn a_branch_that_no_longer_merges_asks_the_same_question() {
 
 #[test]
 fn a_blocking_filing_the_weekly_cap_refuses_is_proposed_and_a_normal_one_is_held() {
-    let p = setup("per_week = 0\n", "", false);
+    let p = setup("per_week = 1\n", "", false);
     let d = &p.w.d;
     let ev = format!("{MASON_FILE}:1 the base is red for everyone");
+    // The one self-task of the week.
+    let first = proposals::file(
+        d,
+        &filing(p.client, pid(d, CLIENT), "Spends the week", &ev, false),
+    )
+    .unwrap();
+    assert!(!first.proposed, "queued, so it counts");
     let blocking = proposals::file(
         d,
         &filing(p.client, pid(d, CLIENT), "The base is red", &ev, true),
