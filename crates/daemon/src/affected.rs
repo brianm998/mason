@@ -948,7 +948,9 @@ pub fn select_budgeted(
 /// crates and their dependents, named by the caller), and the integration-test targets the change
 /// itself edits. A file under a directory target (`tests/it/foo.rs`) runs that target's module
 /// (`-- foo::`), not the whole binary, so the daemon's `it` binary runs only for a change under
-/// `crates/daemon/tests/it/`, and then only the edited modules. Nothing here runs a target the
+/// `crates/daemon/tests/it/`, and then only the edited modules. An edit to such a target's own
+/// `main.rs` (the `mod` list) selects nothing by itself, so adding a module does not run the
+/// binary whole; the `tests` check and the test step do. Nothing here runs a target the
 /// change did not edit: the dependents' integration tests belong to the `tests` check.
 pub fn own_unit_groups(pkgs: &[Pkg], lib_pkgs: &[String], paths: &[String]) -> Vec<String> {
     let mut libs: BTreeSet<&str> = lib_pkgs
@@ -973,6 +975,9 @@ pub fn own_unit_groups(pkgs: &[Pkg], lib_pkgs: &[String], paths: &[String]) -> V
             continue;
         };
         match t.src.strip_suffix("/main.rs") {
+            // The file that only lists a directory target's modules (`tests/it/main.rs`): a task
+            // that adds a module edits it too, and the module's own file names what to run.
+            Some(dir) if t.src == *path && dir.ends_with(&format!("/{}", t.name)) => {}
             Some(dir) if t.src != *path => {
                 let rel = path
                     .strip_prefix(dir)
@@ -2179,5 +2184,22 @@ mod tests {
             &paths(&["crates/daemon/tests/nodes.rs"]),
         );
         assert_eq!(out, vec!["-p daemon --lib --test nodes"]);
+        // A new module and its line in the target's `main.rs`: the module, not the binary whole.
+        let out = own_unit_groups(
+            &pkgs,
+            &["daemon".into()],
+            &paths(&[
+                "crates/daemon/tests/it/main.rs",
+                "crates/daemon/tests/it/foo.rs",
+            ]),
+        );
+        assert_eq!(out, vec!["-p daemon --lib", "-p daemon --test it -- foo::"]);
+        // The `mod` list alone selects no integration target.
+        let out = own_unit_groups(
+            &pkgs,
+            &["daemon".into()],
+            &paths(&["crates/daemon/tests/it/main.rs"]),
+        );
+        assert_eq!(out, vec!["-p daemon --lib"]);
     }
 }
