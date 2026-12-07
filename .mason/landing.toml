@@ -47,8 +47,12 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect"]
 # `command` of each suite named here, in the batch's worktree (so its build directory is reused).
 # A red parks the batch with the files and lines in its note. Separate from the `batch` tier above (s429).
 [[tier]]
+# 2026-12-06 (owner): the Mac running masond is a coordinator only; its lint took 5-36 min "on this
+# Mac" and waited behind heat holds and compile slots. `where = "github"` sends it to the runners
+# (or a node), placed by the suite's own `remote`/`runs_on` rules, none of which keep `lint` here.
 name   = "lint"
 suites = ["lint"]
+where  = "github"
 
 # Files every task appends to (task 1674): merged at the test-step fold and at landing instead
 # of sending the task back to develop. Migrations keep the base's steps first; the lock gets

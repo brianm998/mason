@@ -475,6 +475,19 @@ pub fn pending(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
     })
 }
 
+/// Is a run of `spec` (same tree) dispatched to GitHub and not completed? Such a call follows
+/// it and queues for nothing: its units are counted already, or are adopted by
+/// [`crate::remote::adopt_out_run`] (#1957).
+pub fn out_run_recorded(spec: &CheckSpec) -> bool {
+    (0u32..)
+        .map(|n| format!("{}{n}", spec.id_prefix))
+        .map_while(|id| {
+            let rec = crate::remote::record_path(&spec.log_dir, &id);
+            rec.exists().then_some(rec)
+        })
+        .any(|rec| crate::remote::out_run(&rec).is_some_and(|(_, _, tree)| tree == spec.tree))
+}
+
 /// The ids of the runs of `spec` (same tree and command) whose result nobody has been given.
 fn undelivered(spec: &CheckSpec) -> impl Iterator<Item = String> + '_ {
     let key = run_key(spec);
@@ -726,7 +739,19 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     match exec {
         rm::Executor::GitHub { .. } => "on GitHub Actions".to_string(),
         rm::Executor::Node { name, .. } if name.is_empty() => "on a node".to_string(),
-        rm::Executor::Node { name, .. } => format!("on node {name}"),
+        rm::Executor::Node { nid, name } => {
+            // A `build` or `unit` check says whether its node already held the project (#1677).
+            let warm = spec.place.as_ref().is_some_and(|(_, s)| s.check.is_some())
+                && d.nodes
+                    .view(&nid)
+                    .and_then(|v| v.status)
+                    .is_some_and(|s| s["mirrors"][&project].is_object());
+            if warm {
+                format!("on node {name}, warm build")
+            } else {
+                format!("on node {name}")
+            }
+        }
         rm::Executor::Local => local(),
     }
 }
@@ -979,6 +1004,12 @@ fn remote_check(
         place.and_then(|(t, _)| t).map_or(0, |t| t.0),
     );
     grant.note_hold(&rm::holds_dir(&d.cfg.hosts_dir()), &rs.id);
+    // A call replayed after a restart finds its run out at GitHub with a grant that holds
+    // nothing: the broker counts the run's units before it is followed (#1957).
+    if !grant.holds_for(&rm::units_for(&rs.runs_on, rs.shards.max(1))) {
+        let rec = rm::record_path(&spec.log_dir, &rs.id);
+        rm::adopt_out_run(d, &rec, &rm::out_label(&rec), "a replayed call");
+    }
     let note: Mutex<Option<String>> = Mutex::new(None);
     let stop = || {
         let asked = cancel_requests()
@@ -1344,16 +1375,67 @@ fn collect_placed(
                 if let (Some(units), Some(project)) =
                     (pool_units(d, spec), crate::remote::project_of(d, &spec.cwd))
                 {
-                    let lease = crate::remote::fallback_lease_under(
+                    // Asked for as a flexible request (#1960): it is granted what is free, so
+                    // it neither holds back the requests behind it nor waits for all of its
+                    // units. While it waits it looks for a node with room and takes that
+                    // instead, whichever comes first.
+                    let task = check_owner(id).map(|(t, _)| mason_core::TaskId(t));
+                    let label = format!("{} (its node gave it back)", spec.label);
+                    let hop = node_hop(d, spec);
+                    let found: std::cell::RefCell<Option<std::collections::BTreeMap<String, u32>>> =
+                        Default::default();
+                    let looked: std::cell::Cell<Option<std::time::Instant>> = Default::default();
+                    let stop = || spec.stop.as_ref().is_some_and(|f| f().is_some());
+                    let leave = || {
+                        let Some(hop) = &hop else { return false };
+                        if found.borrow().is_some() {
+                            return true;
+                        }
+                        if looked
+                            .get()
+                            .is_some_and(|t| t.elapsed() < crate::jobs::HOP_EVERY)
+                        {
+                            return false;
+                        }
+                        looked.set(Some(std::time::Instant::now()));
+                        let units = hop();
+                        let some = units.is_some();
+                        *found.borrow_mut() = units;
+                        some
+                    };
+                    match crate::remote::fallback_lease_flexible(
                         d,
                         &project,
-                        check_owner(id).map(|(t, _)| mason_core::TaskId(t)),
+                        task,
                         &units,
-                        &format!("{} (its node gave it back)", spec.label),
+                        &label,
                         grant,
-                        &|| spec.stop.as_ref().is_some_and(|f| f().is_some()),
-                    )?;
-                    own = lease.map(crate::remote::Grant::of);
+                        &|| stop() || leave(),
+                    ) {
+                        Ok(lease) => own = lease.map(crate::remote::Grant::of),
+                        Err(e) => {
+                            let Some(node_units) = found.take() else {
+                                return Err(e);
+                            };
+                            if let Ok(l) = crate::remote::take_node_unit(
+                                d,
+                                &project,
+                                task,
+                                &node_units,
+                                &label,
+                            ) {
+                                let g = crate::remote::Grant::of(l);
+                                if let Some(r) =
+                                    node_check(d, spec, id, progress, g.node(), &g, node_failed)
+                                {
+                                    return r;
+                                }
+                            }
+                            // The node's unit went to another request first: look again.
+                            std::thread::sleep(step);
+                            continue;
+                        }
+                    }
                 }
             }
             if let Some(r) = remote_check(d, spec, id, progress, own.as_ref().unwrap_or(grant)) {

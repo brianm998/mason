@@ -94,6 +94,9 @@ pub struct ResourceCfg {
     /// Seconds a waiting exclusive request freezes ordinary work before it gives that up, and
     /// work runs again until the machine drains (0: no bound), `[order] exclusive_max_wait_s`.
     pub exclusive_max_wait_s: u64,
+    /// How long a waiting runner-pool request sets its units aside before smaller requests that
+    /// fit may pass it (0: no bound), `[order] pool_reserve_max_s` (#1960).
+    pub pool_reserve_max_s: u64,
     /// Origins (`[order] exclusive_origins`) that may take the whole machine with `--exclusive`
     /// when they are not a person. Any other non-person request is bounded to all `compile`
     /// units instead.
@@ -105,6 +108,12 @@ pub struct ResourceCfg {
 
 /// The default `order.unblock_credit_s`: half an hour.
 pub const DEFAULT_UNBLOCK_CREDIT_S: u64 = 1800;
+
+/// The size of the `gha-debt` pool until a payment sets the project's `[remote_runs] debt_units`.
+pub const DEFAULT_DEBT_CAP_UNITS: u32 = 4;
+
+/// The default `order.pool_reserve_max_s`: ten minutes.
+pub const DEFAULT_POOL_RESERVE_MAX_S: u64 = 600;
 
 /// The default `order.exclusive_max_wait_s`: ten minutes.
 pub const DEFAULT_EXCLUSIVE_MAX_WAIT_S: u64 = 600;
@@ -219,6 +228,7 @@ impl Default for ResourceCfg {
             thermal_max_c: DEFAULT_THERMAL_MAX_C,
             from_file: Default::default(),
             exclusive_max_wait_s: DEFAULT_EXCLUSIVE_MAX_WAIT_S,
+            pool_reserve_max_s: DEFAULT_POOL_RESERVE_MAX_S,
             exclusive_origins: vec![],
             unblock_credit_s: DEFAULT_UNBLOCK_CREDIT_S,
         }
@@ -240,6 +250,12 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
             if key == "order" && name == "exclusive_max_wait_s" {
                 c.exclusive_max_wait_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.exclusive_max_wait_s must be a whole number".to_string()
+                })? as u64;
+                continue;
+            }
+            if key == "order" && name == "pool_reserve_max_s" {
+                c.pool_reserve_max_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                    "resources.toml: order.pool_reserve_max_s must be a whole number".to_string()
                 })? as u64;
                 continue;
             }
@@ -1134,6 +1150,9 @@ impl Broker {
         if cfg.exclusive_max_wait_s > 0 {
             ledger.set_exclusive_max_wait(Some(cfg.exclusive_max_wait_s.saturating_mul(1000)));
         }
+        if cfg.pool_reserve_max_s > 0 {
+            ledger.set_pool_reserve_max(Some(cfg.pool_reserve_max_s.saturating_mul(1000)));
+        }
         let b = Broker {
             st: Mutex::new(State {
                 ledger,
@@ -1461,6 +1480,35 @@ impl Broker {
     }
 
     /// How many requests wait for GitHub runner units: a debt payment starts only when this is 0.
+    /// The waiting requests of task work (not a debt's, not the scheduled full test) that ask
+    /// for runner units and nothing else, in rank order, and the units free in each runner pool
+    /// (capacity less what is held, other workflows' jobs included). For
+    /// [`crate::debtyield`].
+    pub fn runner_waiters(&self) -> (Vec<crate::debtyield::Waiter>, BTreeMap<String, u32>) {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        let free = [GHA, GHA_MACOS]
+            .into_iter()
+            .map(|p| {
+                let cap = snap.capacity.get(p).map_or(0, |c| c.units);
+                let used = snap.used.get(p).copied().unwrap_or(0);
+                (p.to_string(), cap.saturating_sub(used))
+            })
+            .collect();
+        let waiters = snap
+            .waiting
+            .iter()
+            .filter(|r| !r.rank.is_debt() && mason_scheduler::is_runner_request(&r.needs))
+            .filter(|r| gha_kind(&r.label) != "debt")
+            .map(|r| crate::debtyield::Waiter {
+                label: mason_scheduler::label_parts(&r.label).0.to_string(),
+                needs: r.needs.amounts.clone(),
+                flex: r.needs.flex,
+            })
+            .collect();
+        (waiters, free)
+    }
+
     pub fn gha_waiting(&self) -> usize {
         let st = lock(&self.st);
         st.ledger
@@ -2424,13 +2472,34 @@ impl Broker {
         }
     }
 
+    /// A debt payment's `gha` units count against the `gha-debt` cap too, as the lease that held
+    /// them did before a restart (#821). The cap's pool may not exist yet at a start (it is made
+    /// when the first payment asks); it gets the default size here, and the payment sets the
+    /// project's own when it asks. Adopted debts may together exceed the cap, being already out:
+    /// no new payment is granted until they end.
+    fn count_against_debt_cap(st: &mut State, kind: &str, amounts: &mut BTreeMap<String, u32>) {
+        let Some(gha) = amounts.get(GHA).copied() else {
+            return;
+        };
+        if kind != "debt" {
+            return;
+        }
+        let name = mason_scheduler::GHA_DEBT;
+        if st.ledger.capacity(name).is_none() {
+            st.ledger
+                .set_capacity(name, DEFAULT_DEBT_CAP_UNITS, Kind::Pool);
+            st.pools.insert(name.to_string());
+        }
+        amounts.insert(name.to_string(), gha);
+    }
+
     /// Count, as held, the runner units of every remote run whose record says it is still in
     /// progress (#700). Called with [`Broker::adopt_hosts`], before the first grant.
     pub fn adopt_remote(&self, holds: &[crate::remote::RemoteHold]) {
         let mut st = lock(&self.st);
         let now = crate::daemon::now_ms();
         for h in holds {
-            let amounts: BTreeMap<String, u32> = h
+            let mut amounts: BTreeMap<String, u32> = h
                 .units
                 .iter()
                 .filter(|(k, n)| **n > 0 && st.pools.contains(*k))
@@ -2439,6 +2508,7 @@ impl Broker {
             if amounts.is_empty() {
                 continue;
             }
+            Self::count_against_debt_cap(&mut st, &h.kind, &mut amounts);
             let id = st.ledger.adopt(
                 Needs {
                     exclusive: false,
@@ -2456,6 +2526,87 @@ impl Broker {
                 },
             );
         }
+    }
+
+    /// Count as held the runner units of a dispatched run that no lease holds (#1957): a run
+    /// out at GitHub must be counted so the test steps that wait are not passed by it. Held
+    /// until the record ends. Nothing if a hold for this record is already counted. Returns
+    /// whether it adopted. Apart from [`Broker::adopt_remote`], which counts the holds of a start.
+    pub fn adopt_out_remote(&self, h: &crate::remote::RemoteHold) -> bool {
+        let mut st = lock(&self.st);
+        let counted = st
+            .meta
+            .values()
+            .any(|m| matches!(m, Meta::Remote { record, .. } if *record == h.record));
+        if counted {
+            return false;
+        }
+        let mut amounts: BTreeMap<String, u32> = h
+            .units
+            .iter()
+            .filter(|(k, n)| **n > 0 && st.pools.contains(*k))
+            .map(|(k, n)| (k.clone(), *n))
+            .collect();
+        if amounts.is_empty() {
+            return false;
+        }
+        Self::count_against_debt_cap(&mut st, &h.kind, &mut amounts);
+        let id = st.ledger.adopt(
+            Needs {
+                exclusive: false,
+                amounts,
+                flex: false,
+            },
+            &h.label,
+            crate::daemon::now_ms(),
+        );
+        st.meta.insert(
+            id,
+            Meta::Remote {
+                key: h.key.clone(),
+                record: h.record.clone(),
+            },
+        );
+        true
+    }
+
+    /// The units counted for the adopted run behind `record` (for the tests).
+    #[cfg(test)]
+    pub(crate) fn lease_units_of_adopted(&self, record: &std::path::Path) -> BTreeMap<String, u32> {
+        let st = lock(&self.st);
+        let id = st.meta.iter().find_map(|(id, m)| match m {
+            Meta::Remote { record: r, .. } if r == record => Some(*id),
+            _ => None,
+        });
+        id.map(|id| {
+            st.ledger
+                .snapshot()
+                .holders
+                .iter()
+                .find(|h| h.id == id)
+                .map(|h| h.needs.amounts.clone())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The holders' labels (for the tests).
+    #[cfg(test)]
+    pub(crate) fn holder_labels(&self) -> Vec<String> {
+        lock(&self.st)
+            .ledger
+            .snapshot()
+            .holders
+            .iter()
+            .map(|h| h.label.clone())
+            .collect()
+    }
+
+    /// One probe of the adopted runs' records (for the tests).
+    #[cfg(test)]
+    pub(crate) fn probe_remote_for_test(&self) {
+        let mut st = lock(&self.st);
+        Self::release_ended_remote(&mut st);
     }
 
     /// The (key, record) of each adopted remote run still counted as held.
@@ -5704,6 +5855,130 @@ pub(crate) mod tests {
         assert_eq!(used(&b), 3);
         lock(&b.st).ledger.release(id);
         assert_eq!(used(&b), 0);
+    }
+
+    #[test]
+    fn an_adopted_out_run_shows_under_the_checks_label_and_holds_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 2, 1, 0);
+        let record = dir.path().join("t1688r1-check-x0.remote");
+        mason_step_host::registry::write_kv(
+            &record,
+            &[("sha", "abc".to_string()), ("collected", "0".to_string())],
+        )
+        .unwrap();
+        let hold = crate::remote::RemoteHold {
+            key: "t1688r1-check-x0".into(),
+            label: "#1688 check (adopted: dispatched with no units held)".into(),
+            units: BTreeMap::from([("gha".to_string(), 2)]),
+            record: record.clone(),
+            ..Default::default()
+        };
+        assert!(b.adopt_out_remote(&hold));
+        assert!(!b.adopt_out_remote(&hold), "counted once");
+        assert_eq!(
+            b.holder_labels(),
+            vec!["#1688 check (adopted: dispatched with no units held)".to_string()]
+        );
+        // With the pool full, a test step waits; it is granted only after the run ends.
+        let waiting = queue_gha(&b, 9);
+        assert!(!held(&b, waiting));
+        mason_step_host::registry::write_kv(
+            &record,
+            &[("sha", "abc".to_string()), ("collected", "1".to_string())],
+        )
+        .unwrap();
+        b.probe_remote_for_test();
+        drop(b.pass(lock(&b.st)));
+        assert!(held(&b, waiting));
+    }
+
+    /// A debt run still out after a restart counts against the `gha-debt` cap as its lease did,
+    /// so a payment asking now waits for it instead of adding to it; a check's run does not.
+    /// Only requests of task work are looked at for debt runs to stop: a waiting debt payment
+    /// is not, and the free units are the pool's less what any holder keeps.
+    #[test]
+    fn runner_waiters_are_task_work_only_with_the_free_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 2, 1, 0);
+        let first = queue_gha(&b, 1);
+        let second = queue_gha(&b, 2);
+        assert!(held(&b, first) && held(&b, second));
+        let _debt = {
+            let mut st = lock(&b.st);
+            st.rank_seq += 1;
+            let rank = Rank::new(false, 0, 0, 9, st.rank_seq, false).debt();
+            let id = st.ledger.submit(
+                rank,
+                needs_of(&gha(1), None),
+                "debt #9 (behind task work)",
+                9,
+            );
+            st.meta.insert(id, Meta::Task);
+            drop(b.pass(st));
+            id
+        };
+        let waiting = queue_gha(&b, 3);
+        assert!(!held(&b, waiting));
+        let (waiters, free) = b.runner_waiters();
+        assert_eq!(waiters.len(), 1, "{waiters:?}");
+        assert_eq!(waiters[0].needs, gha(1));
+        assert_eq!(free["gha"], 0);
+    }
+
+    #[test]
+    fn an_adopted_debt_run_counts_against_the_debt_cap_and_a_check_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 16, 1, 0);
+        let live = |name: &str| {
+            let record = dir.path().join(format!("{name}.remote"));
+            mason_step_host::registry::write_kv(
+                &record,
+                &[("sha", "abc".to_string()), ("collected", "0".to_string())],
+            )
+            .unwrap();
+            record
+        };
+        let hold = |name: &str, kind: &str, n: u32| crate::remote::RemoteHold {
+            key: name.into(),
+            label: name.into(),
+            units: BTreeMap::from([("gha".to_string(), n)]),
+            record: live(name),
+            kind: kind.into(),
+            ..Default::default()
+        };
+        let debt = hold("debt7-u-x", "debt", 4);
+        let check = hold("t5r1-check-x0", "check", 2);
+        b.adopt_remote(&[debt.clone(), check.clone()]);
+        assert_eq!(
+            b.lease_units_of_adopted(&debt.record),
+            BTreeMap::from([("gha".to_string(), 4), ("gha-debt".to_string(), 4)])
+        );
+        assert_eq!(b.lease_units_of_adopted(&check.record), gha(2));
+        // The cap is full: a payment waits though the pool has room, a test step does not.
+        b.set_pool_units(mason_scheduler::GHA_DEBT, 4);
+        let pay = {
+            let mut st = lock(&b.st);
+            st.rank_seq += 1;
+            let rank = Rank::new(false, 0, 0, 9, st.rank_seq, false).debt();
+            let both = Needs::of(&[("gha", 4), (mason_scheduler::GHA_DEBT, 4)]);
+            let id = st.ledger.submit(rank, both, "debt #9", 9);
+            st.meta.insert(id, Meta::Task);
+            drop(b.pass(st));
+            id
+        };
+        let step = queue_gha(&b, 10);
+        assert!(held(&b, step));
+        assert!(!held(&b, pay), "the adopted debt run holds the whole cap");
+        // A run the reconcile finds that is a debt's is counted against the cap too.
+        let found = hold("ledger3-u-y~ledger", "debt", 1);
+        assert!(b.adopt_out_remote(&found));
+        assert_eq!(
+            b.lease_units_of_adopted(&found.record)
+                .get("gha-debt")
+                .copied(),
+            Some(1)
+        );
     }
 
     #[test]
