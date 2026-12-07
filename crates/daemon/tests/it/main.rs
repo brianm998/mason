@@ -168,6 +168,7 @@ mod stuck;
 mod submit_gate;
 mod suite_budget;
 mod suite_builds;
+mod suite_github;
 mod suites_schedule;
 mod sweep;
 mod takeover_drain;
