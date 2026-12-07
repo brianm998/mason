@@ -1165,6 +1165,25 @@ const STEPS: &[&str] = &[
         observed TEXT NOT NULL,
         UNIQUE(project, train, build)
      );",
+    // (#1974) release download snapshots: one row per asset whenever its cumulative count
+    // changed, and the time each repo was last polled. Additive.
+    "CREATE TABLE release_downloads (
+        project TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        release_id INTEGER NOT NULL,
+        tag TEXT NOT NULL,
+        published_at INTEGER NOT NULL,
+        asset_id INTEGER NOT NULL,
+        asset_name TEXT NOT NULL,
+        count INTEGER NOT NULL,
+        seen_at INTEGER NOT NULL
+     );
+     CREATE INDEX release_downloads_asset ON release_downloads(repo, asset_id, seen_at);
+     CREATE INDEX release_downloads_project ON release_downloads(project, seen_at);
+     CREATE TABLE release_downloads_polls (
+        repo TEXT PRIMARY KEY,
+        polled_at INTEGER NOT NULL
+     );",
     // (#1646) which adapter ran an attempt and how long it took, beside the account and model
     // `usage_runs` already keeps. Empty / 0: not recorded (rows from before). Additive.
     "ALTER TABLE usage_runs ADD COLUMN adapter TEXT NOT NULL DEFAULT '';
