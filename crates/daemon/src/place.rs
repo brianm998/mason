@@ -135,6 +135,9 @@ pub struct Facts {
     pub prefer_github: bool,
     /// What a `build` or `unit` check weighs (#1677); `None` for every other run.
     pub warm: Option<Warm>,
+    /// `[nodes] coordinator_only`: this Mac only coordinates, so it is never a target. See
+    /// [`decide`].
+    pub coordinator_only: bool,
 }
 
 /// What a `build` or `unit` check weighs when it is placed: the host of the task's last check
@@ -153,6 +156,10 @@ pub struct Warm {
 /// `remote` (where the run goes off this machine), `local` (always here), a nodes-only project, or
 /// a suite that must stay here. Pure.
 pub fn warm_place(f: &Facts) -> Option<Place> {
+    // This Mac is never a target, and the decision for a coordinator is the one for `remote`.
+    if f.coordinator_only {
+        return None;
+    }
     let w = f.warm.as_ref()?;
     let (mode, from) = f.effective();
     if mode == Mode::Remote
@@ -482,6 +489,7 @@ impl Facts {
             nodes: vec![],
             prefer_github: false,
             warm: None,
+            coordinator_only: false,
         }
     }
 
@@ -752,6 +760,61 @@ fn off_machine(f: &Facts, project_runs_on: &String, mode: Mode, from: Source) ->
 /// Two questions follow, in this order: may the run leave this machine (`may_leave`), and where
 /// off it (`off_machine`). The reason is always given.
 pub fn decide(f: &Facts) -> Place {
+    if f.coordinator_only {
+        return decide_off_mac(f);
+    }
+    decide_here_or_off(f)
+}
+
+/// Is `[nodes] coordinator_only` on: this Mac only coordinates and runs nothing of the pipeline?
+/// Read live, like the rest of `[nodes]`.
+pub fn coordinator_only(d: &Daemon) -> bool {
+    d.nodes.cfg(&d.cfg.config_dir).coordinator_only
+}
+
+/// What every wait of a run that this Mac must not take says first.
+pub const COORDINATES: &str = "this Mac only coordinates ([nodes] coordinator_only)";
+
+/// [`decide`] under `[nodes] coordinator_only`: never [`Place::Local`]. The run is placed as in
+/// `remote` mode whatever the task, the project or the global switch say (a `local` pin, a
+/// `favor-*` mode, a project with no `[remote_runs]`), with the project read as nodes only when
+/// the suite says `remote = false` (that rule then means "not GitHub", not "this Mac"). A run
+/// that no node or GitHub can ever take (a device, `exclusive`) waits for a node, with why. The
+/// level that set the mode is kept as the source, so the views still say where the choice came
+/// from. Pure.
+fn decide_off_mac(f: &Facts) -> Place {
+    let (_, from) = f.effective();
+    let mut g = f.clone();
+    g.coordinator_only = false;
+    g.task = None;
+    g.project = Some(Mode::Remote);
+    g.global = Mode::Remote;
+    g.spill = None;
+    g.remote_spill = None;
+    if !g.suite_remote {
+        // "Not GitHub": a node the project may use is the only target.
+        g.suite_remote = true;
+        g.project_runs_on = None;
+        g.suite_runs_on = None;
+    }
+    match decide_here_or_off(&g) {
+        Place::Local { why, .. } => Place::Node {
+            nid: wait_nid(""),
+            name: String::new(),
+            from,
+            why: format!("{COORDINATES}; it would have stayed here: {why}"),
+        },
+        Place::GitHub { runs_on, why, .. } => Place::GitHub { runs_on, from, why },
+        Place::Node { nid, name, why, .. } => Place::Node {
+            nid,
+            name,
+            from,
+            why,
+        },
+    }
+}
+
+fn decide_here_or_off(f: &Facts) -> Place {
     let (mode, from) = f.effective();
     if mode == Mode::Local {
         return Place::Local {
@@ -808,6 +871,30 @@ pub fn node_room_for(
     if shared_stay(&f).is_some() {
         return None;
     }
+    best_node(&f.nodes).cloned()
+}
+
+/// The node a suite request that waits for GitHub runner units may move to now, or `None`
+/// (`[nodes] prefer = "github"`, a suite that must stay on this machine or is placed here, a
+/// macOS suite and no node with Xcode, no node covering it or none with a unit left after
+/// `spoken_for` (the units already promised to other requests, by node id)). The node chosen is
+/// the one [`best_node`] picks, so a warm node comes first.
+pub fn hop_room(
+    d: &Daemon,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+    spoken_for: &dyn Fn(&str) -> u32,
+) -> Option<NodeRoom> {
+    let mut f = facts_for(d, project, task, suite);
+    if f.prefer_github || shared_stay(&f).is_some() || matches!(decide(&f), Place::Local { .. }) {
+        return None;
+    }
+    let macos = suite.runs_on.as_ref().is_some_and(|r| r.contains("macos"));
+    f.nodes.retain_mut(|n| {
+        n.free = n.free.saturating_sub(spoken_for(&n.nid));
+        n.free > 0 && (!macos || crate::nodes::has_xcode(d, &n.nid))
+    });
     best_node(&f.nodes).cloned()
 }
 
@@ -977,7 +1064,9 @@ pub fn project_mode(d: &Daemon, project: &str) -> Option<Mode> {
 
 /// Is `project` nodes only (#1150): no `[remote_runs]`, but a `[placement] mode`?
 pub fn nodes_only(d: &Daemon, project: &str) -> bool {
-    !has_remote(d, project) && project_mode(d, project).is_some()
+    // A coordinator has no local way to run anything, so a project with no `[remote_runs]` is
+    // nodes only whatever it says.
+    !has_remote(d, project) && (project_mode(d, project).is_some() || coordinator_only(d))
 }
 
 /// The project's effective mode and where it came from, before any task's choice: for
@@ -1185,6 +1274,7 @@ pub fn plain_place(d: &Daemon, project: &str, task: Option<u64>) -> Place {
     let (nodes, prefer_github) = crate::nodes::rooms_for(d, project, None);
     f.nodes = nodes;
     f.prefer_github = prefer_github;
+    f.coordinator_only = coordinator_only(d);
     decide(&f)
 }
 
@@ -1204,6 +1294,14 @@ pub fn effective_line(d: &Daemon, task: u64) -> Value {
         .and_then(|w| w.tasks.get(&mason_core::TaskId(task)).map(|t| t.project))
         .and_then(|p| d.project(p))
         .map(|p| p.id.clone());
+    if coordinator_only(d) {
+        return json!({
+            "mode": Mode::Remote.name(),
+            "where": "node",
+            "from": Source::Global.key(),
+            "line": format!("runs on: a node or GitHub, never this Mac ({COORDINATES})"),
+        });
+    }
     let choice = task_choice(d, Some(task));
     let mut f = Facts::plain(read_global(d).0);
     f.task = choice;
@@ -1278,6 +1376,7 @@ pub fn facts_for(
         nodes: vec![],
         prefer_github: false,
         warm: None,
+        coordinator_only: coordinator_only(d),
     };
     let (nodes, prefer_github) = crate::nodes::rooms_for(d, project, Some(suite));
     f.nodes = nodes;
@@ -1504,6 +1603,12 @@ pub fn forget_task(task: u64) {
 
 /// Forget the standing placement of a run that is over, so the next one is decided afresh.
 pub fn forget(project: &str, task: Option<u64>, suite: &str, kind: &'static str) {
+    MOVED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(
+        project.to_string(),
+        task.unwrap_or(0),
+        suite.to_string(),
+        kind,
+    ));
     STICKY.lock().unwrap_or_else(|e| e.into_inner()).remove(&(
         project.to_string(),
         task.unwrap_or(0),
@@ -1539,6 +1644,45 @@ pub fn keep_or_move(prev: &(Place, u64), now: u64, f: &Facts) -> Option<Place> {
     }
 }
 
+/// How long a move from the GitHub line to a node stands: the run goes where it was moved, so the
+/// calls it makes agree with the unit its lease holds.
+const MOVED_MS: u64 = 600_000;
+
+static MOVED: Mutex<BTreeMap<StickyKey, (Place, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Record that a test step's run waiting for GitHub runner units was moved to node `nid`, after
+/// `waited_ms`. It is the run's placement from now on ([`place_of`]) and shows in [`seen`] with
+/// the reason. Returns the placement.
+pub fn moved_to_node(
+    project: &str,
+    task: Option<u64>,
+    suite: &str,
+    nid: &str,
+    name: &str,
+    waited_ms: u64,
+) -> Place {
+    let place = Place::Node {
+        nid: nid.to_string(),
+        name: name.to_string(),
+        from: Source::Suite,
+        why: format!(
+            "moved from the GitHub line to node {name}: it had room after {} min",
+            waited_ms / 60_000
+        ),
+    };
+    MOVED.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        (
+            project.to_string(),
+            task.unwrap_or(0),
+            suite.to_string(),
+            "suite",
+        ),
+        (place.clone(), now_ms()),
+    );
+    note(project, task, suite, "suite", &place);
+    place
+}
+
 /// Decide for a suite of a project and remember it.
 pub fn place_of(
     d: &Daemon,
@@ -1565,8 +1709,18 @@ pub fn place_of(
         note(project, task, &suite.name, kind, &p);
         return p;
     }
-    let balanced = f.spill.is_some() || f.remote_spill.is_some();
+    let balanced = !f.coordinator_only && (f.spill.is_some() || f.remote_spill.is_some());
     let now = now_ms();
+    let moved = MOVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|(_, at)| now.saturating_sub(*at) <= MOVED_MS)
+        .map(|(p, _)| p.clone());
+    if let Some(p) = moved {
+        note(project, task, &suite.name, kind, &p);
+        return p;
+    }
     if balanced {
         let prev = STICKY
             .lock()
@@ -2634,6 +2788,40 @@ mod tests {
         assert_eq!(cannot_run_here(&at(None, 0, 3), &BTreeMap::new()), None);
     }
 
+    /// #1956: a run moved from the GitHub line to a node is a node placement that says why, is
+    /// the one `seen` lists, and is forgotten with the run.
+    #[test]
+    fn a_run_moved_to_a_node_says_so_and_is_forgotten_with_the_run() {
+        let p = moved_to_node(
+            "pmv",
+            Some(9_001),
+            "cargo-workspace",
+            "n1",
+            "marmot",
+            7 * 60_000,
+        );
+        assert!(matches!(&p, Place::Node { nid, .. } if nid == "n1"));
+        assert!(
+            p.text()
+                .ends_with("moved from the GitHub line to node marmot: it had room after 7 min"),
+            "{}",
+            p.text()
+        );
+        let seen = seen(Some(9_001));
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["where"], "node");
+        assert!(seen[0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("moved from the GitHub line"));
+        forget("pmv", Some(9_001), "cargo-workspace", "suite");
+        assert!(MOVED
+            .lock()
+            .unwrap()
+            .get(&("pmv".into(), 9_001, "cargo-workspace".into(), "suite"))
+            .is_none());
+    }
+
     // ---- build and unit checks go to a warm host first (#1677) ----
 
     fn warm_facts(mode: Mode, nodes: Vec<NodeRoom>, last: Option<&str>, local_free: u32) -> Facts {
@@ -2698,5 +2886,140 @@ mod tests {
         assert_eq!(last_warm_node("p", 987_654).as_deref(), Some("id-x"));
         forget_task(987_654);
         assert_eq!(last_warm_node("p", 987_654), None);
+    }
+
+    fn coordinator(mut f: Facts) -> Facts {
+        f.coordinator_only = true;
+        f
+    }
+
+    /// `[nodes] coordinator_only`: whatever the modes, pins, project setup and suite rules say,
+    /// the decision is never this Mac.
+    #[test]
+    fn a_coordinator_never_places_a_run_on_this_mac() {
+        let idle = load(None, 2, 0, 0);
+        for mode in Mode::ALL {
+            for pin in [None, Some(Mode::Local), Some(mode)] {
+                for runs_on in [Some("ubuntu-latest".to_string()), None] {
+                    for nodes in [vec![], vec![room("marmot", 2, false, None)]] {
+                        for (suite_remote, device, exclusive) in [
+                            (true, false, false),
+                            (false, false, false),
+                            (true, true, false),
+                            (true, false, true),
+                        ] {
+                            let f = coordinator(Facts {
+                                task: pin,
+                                project: Some(mode),
+                                project_runs_on: runs_on.clone(),
+                                suite_remote,
+                                device,
+                                exclusive,
+                                nodes: nodes.clone(),
+                                spill: Some(Spill {
+                                    load: idle.clone(),
+                                    github_room: true,
+                                    spill_after_ms: 1,
+                                }),
+                                remote_spill: Some(RemoteSpill {
+                                    local: idle.clone(),
+                                    remote: remote_load(0, 3, None, None),
+                                    queue_max: 4,
+                                    spill_after_s: 1,
+                                }),
+                                ..Facts::plain(mode)
+                            });
+                            let p = decide(&f);
+                            assert!(
+                                !matches!(p, Place::Local { .. }),
+                                "{mode:?} pin {pin:?} remote_runs {} nodes {} suite_remote \
+                                 {suite_remote} device {device} exclusive {exclusive}: {}",
+                                runs_on.is_some(),
+                                nodes.len(),
+                                p.text()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_coordinator_sends_a_remote_false_suite_to_a_node_and_never_to_github() {
+        let f = coordinator(Facts {
+            suite_remote: false,
+            nodes: vec![room("marmot", 2, false, None)],
+            ..Facts::plain(Mode::Local)
+        });
+        assert!(
+            matches!(decide(&f), Place::Node { ref name, .. } if name == "marmot"),
+            "{:?}",
+            decide(&f)
+        );
+        // No node has room: it waits for one, it is not given to GitHub.
+        let f = coordinator(Facts {
+            suite_remote: false,
+            ..Facts::plain(Mode::Remote)
+        });
+        let p = decide(&f);
+        assert!(p.waits_for_node(), "{p:?}");
+    }
+
+    #[test]
+    fn a_coordinator_places_a_project_without_remote_runs_on_a_node_or_waits() {
+        let f = coordinator(Facts {
+            project_runs_on: None,
+            ..Facts::plain(Mode::Local)
+        });
+        let p = decide(&f);
+        assert!(p.waits_for_node(), "{p:?}");
+        let f = coordinator(Facts {
+            project_runs_on: None,
+            nodes: vec![room("marmot", 2, false, None)],
+            ..Facts::plain(Mode::Local)
+        });
+        assert!(matches!(decide(&f), Place::Node { .. }));
+    }
+
+    #[test]
+    fn a_coordinator_ignores_a_local_pin_and_favor_remote_room_here() {
+        let f = coordinator(Facts {
+            task: Some(Mode::Local),
+            ..Facts::plain(Mode::Local)
+        });
+        assert!(decide(&f).is_github());
+        // GitHub is full and this machine has room: favor-remote would come back here.
+        let f = coordinator(favor_remote(
+            load(None, 2, 0, 0),
+            remote_load(0, 19, None, None),
+        ));
+        assert!(decide(&f).is_github(), "{:?}", decide(&f));
+    }
+
+    #[test]
+    fn a_coordinator_says_why_a_run_waits() {
+        let f = coordinator(Facts {
+            exclusive: true,
+            ..Facts::plain(Mode::Remote)
+        });
+        let p = decide(&f);
+        assert!(p.waits_for_node(), "{p:?}");
+        let t = p.text();
+        assert!(t.contains(COORDINATES) && t.contains("exclusive"), "{t}");
+    }
+
+    #[test]
+    fn without_the_switch_the_decision_is_what_it_was() {
+        let f = Facts {
+            task: Some(Mode::Local),
+            ..Facts::plain(Mode::Remote)
+        };
+        assert!(matches!(decide(&f), Place::Local { .. }));
+        let f = Facts {
+            suite_remote: false,
+            ..Facts::plain(Mode::Remote)
+        };
+        assert!(matches!(decide(&f), Place::Local { .. }));
     }
 }

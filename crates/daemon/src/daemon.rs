@@ -74,6 +74,8 @@ pub struct Daemon {
     pub(crate) branch_files: Mutex<HashMap<TaskId, (Instant, Vec<String>)>>,
     /// The projects whose agent CLI cannot be started (see `agentbin`).
     pub(crate) agent_holds: crate::agentbin::Holds,
+    /// What the extensions' notices last said (see `notices`).
+    pub(crate) notices: crate::notices::Notices,
     /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
     /// When each agent was last parked on a check, epoch ms (#1526).
@@ -355,6 +357,7 @@ impl Daemon {
             file_held: Mutex::default(),
             branch_files: Mutex::default(),
             agent_holds: Default::default(),
+            notices: Default::default(),
             parked: Mutex::default(),
             parked_at: Mutex::default(),
             task_accts: Mutex::default(),
@@ -456,6 +459,7 @@ impl Daemon {
             d.spawn_sweeper();
             d.spawn_compile_watch();
             d.spawn_red_watch();
+            crate::notices::spawn(&d);
             crate::usersession::on_start(&d);
             crate::health::on_start(&d);
             // A daemon whose CPU reading is injected is a test's: it would add a

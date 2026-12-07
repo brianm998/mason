@@ -255,9 +255,10 @@ def main():
     if not selected:
         rc, out = run(flags + ["--doc"] + filters + ["--", "--list"], root, env)
         docs = listing(out) if rc == 0 else None
-        # A package with only binaries has no doc tests: cargo says so and exits 1.
+        # A package with no library (the cli is only a binary) has no doc tests: cargo says so
+        # with an error, which is not a failing test.
         no_lib = rc != 0 and "no library targets found" in out
-    if selected or no_lib:
+    if selected or (not selected and no_lib):
         doc_cmd = []
     elif docs is None:
         doc_cmd = [] if shard_of([], "doc-tests", shards) != shard else \

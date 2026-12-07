@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# An example notice plugin (s1752): one line in MASON's notification bar and one button.
+# Put a folder like this in `.mason/extensions/` on the base branch, then approve it:
+#   mason extension approve notice-demo
+# There is nothing to switch on in the project file: once approved, it is active.
+name = "notice-demo"
+version = "1.0.0"
+protocol = 3   # notices need protocol 3
+description = "Shows the first line of <project>/.notice-demo/pending while that file exists."
+provides = ["notice:demo"]
+run = "./notice.py"
+categories = ["review"]
