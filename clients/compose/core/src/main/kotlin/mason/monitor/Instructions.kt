@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package mason.monitor
+
+import mason.v1.Answer
+import mason.v1.CardOption
+import mason.v1.DecisionCard
+import mason.v1.OwnerStep
+
+// The Instructions dialog's logic (s1685), with no window: which options open it, the state of
+// each step, when "Done" is enabled, what carries over when the agent revises the steps, and the
+// JSON the answer sends. The names and rules are those of the Swift MonitorCore (Instructions.swift).
+
+/** What the owner did with one step. */
+enum class StepStatus(val wire: String) { PENDING("pending"), DONE("done"), SKIPPED("skipped"), CHANGED("changed") }
+
+data class OwnerStepProgress(
+    val status: StepStatus = StepStatus.PENDING,
+    /** The owner's note; meant for "changed", kept for any status. */
+    val note: String = "",
+)
+
+object OwnerStepsRules {
+    /** An option with steps opens the dialog instead of answering. */
+    fun opensDialog(o: CardOption): Boolean = o.steps.isNotEmpty()
+
+    /** The machines an option's steps are on, in order, each once. */
+    fun hosts(o: CardOption): List<String> = o.steps.map { it.host }.distinct()
+
+    /** How a host is named: "any" is any machine. */
+    fun hostName(host: String): String = when (host) {
+        "any", "" -> "any machine"
+        "coordinator" -> "the coordinator"
+        else -> host
+    }
+
+    /** "needs you on marmot", "needs you on marmot and the coordinator"; null for an option without steps. */
+    fun marker(o: CardOption): String? {
+        val h = hosts(o).map(::hostName)
+        if (h.isEmpty()) return null
+        val list = if (h.size == 1) h[0] else h.dropLast(1).joinToString(", ") + " and " + h.last()
+        return "needs you on $list"
+    }
+
+    /** The command with its directory in front, as one line to paste: `cd <dir> && <run>`. */
+    fun oneLine(s: OwnerStep): String = if (s.dir.isEmpty()) s.run else "cd ${OpenSession.quote(s.dir)} && ${s.run}"
+}
+
+/**
+ * One open Instructions dialog: the option, its steps at a version, the owner's state per step,
+ * and the previous version after a revision.
+ */
+data class InstructionsState(
+    val task: Long,
+    val option: Int,
+    val cardHash: String,
+    val question: String,
+    val label: String,
+    val version: Int,
+    val steps: List<OwnerStep>,
+    val progress: List<OwnerStepProgress>,
+    /** The version before the latest revision, for "see the previous version". */
+    val previous: Previous? = null,
+    /** The steps session, once the owner first wrote. */
+    val session: Long? = null,
+) {
+    data class Previous(val version: Int, val steps: List<OwnerStep>)
+
+    /** The key the ticks are kept under while the monitor runs. */
+    val key: String get() = key(task, cardHash, option)
+
+    val revised: Boolean get() = previous != null
+
+    /** "Done: send answer" waits until every step is ticked, skipped or changed. */
+    val canSend: Boolean get() = progress.isNotEmpty() && progress.all { it.status != StepStatus.PENDING }
+
+    val remaining: Int get() = progress.count { it.status == StepStatus.PENDING }
+
+    /** Tick a step; ticking the state it already has clears it. */
+    fun set(i: Int, status: StepStatus): InstructionsState {
+        if (i !in progress.indices) return this
+        val now = if (progress[i].status == status) StepStatus.PENDING else status
+        return copy(progress = progress.toMutableList().also { it[i] = it[i].copy(status = now) })
+    }
+
+    fun setNote(i: Int, note: String): InstructionsState {
+        if (i !in progress.indices) return this
+        return copy(progress = progress.toMutableList().also { it[i] = it[i].copy(note = note) })
+    }
+
+    /**
+     * The card now carries another version of the steps: a newer one replaces the list (ticks
+     * stay for steps whose command did not change), an equal or older one is ignored (the same
+     * state comes back).
+     */
+    fun update(version: Int, steps: List<OwnerStep>): InstructionsState {
+        if (version <= this.version || steps.isEmpty()) return this
+        val free = this.steps.indices.toMutableList()
+        val next = steps.map { s ->
+            val at = free.indexOfFirst { this.steps[it].run == s.run && this.steps[it].host == s.host && this.steps[it].dir == s.dir }
+            if (at >= 0) progress[free.removeAt(at)] else OwnerStepProgress()
+        }
+        return copy(version = version, steps = steps, progress = next, previous = Previous(this.version, this.steps))
+    }
+
+    /** Read the card as it stands now; this state when the option is gone or has the same version. */
+    fun follow(card: DecisionCard): InstructionsState {
+        val o = card.options.getOrNull(option) ?: return this
+        return update(o.steps_version, o.steps)
+    }
+
+    /**
+     * `steps_run` as the daemon reads it: the version followed, the steps session when there was
+     * one, and each step's state and note.
+     */
+    fun stepsRunJson(): String {
+        val steps = progress.map { p ->
+            val s = sortedMapOf<String, Any?>("status" to (if (p.status == StepStatus.PENDING) "skipped" else p.status.wire))
+            val n = p.note.trim()
+            if (n.isNotEmpty()) s["note"] = n
+            s
+        }
+        val o = sortedMapOf<String, Any?>("version" to version, "steps" to steps)
+        session?.let { o["session"] = it }
+        return Codec.body(o)
+    }
+
+    /**
+     * The answer for "Done: send answer", or for "Answer without doing them" (`withSteps` false:
+     * the plain option answer). The daemon takes the actor from the connection, so the typed
+     * `Answer` is sent and not a raw POST.
+     */
+    fun answer(context: String = "", withSteps: Boolean = true): Answer =
+        Answer(
+            task = task, answer = (option + 1).toString(), card_hash = cardHash,
+            context = contextText(context) ?: "", steps_run = if (withSteps) stepsRunJson() else "",
+        )
+
+    companion object {
+        fun key(task: Long, hash: String, option: Int) = "$task:$hash:$option"
+
+        /** The state for an option, or null when it has no steps (or is no option). */
+        fun open(task: Long, card: DecisionCard, option: Int): InstructionsState? {
+            val o = card.options.getOrNull(option) ?: return null
+            if (!OwnerStepsRules.opensDialog(o)) return null
+            return InstructionsState(
+                task = task, option = option, cardHash = card.hash, question = card.ask, label = o.label,
+                version = o.steps_version, steps = o.steps, progress = List(o.steps.size) { OwnerStepProgress() },
+            )
+        }
+    }
+}

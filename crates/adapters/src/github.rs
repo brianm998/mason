@@ -954,6 +954,9 @@ pub struct ActionsJob {
     pub status: String,
 }
 
+/// The releases of a repository and the ETag of the first page.
+pub type ReleasesRead = (Vec<Value>, Option<String>);
+
 /// `2026-11-11T12:30:00Z` as milliseconds since the epoch; `0` if it is not that shape.
 pub fn iso_ms(s: &str) -> u64 {
     let b = s.as_bytes();
@@ -2039,6 +2042,43 @@ impl GitHub {
             }
         }
         Ok(out)
+    }
+
+    /// Like [`releases`](Self::releases), but the first page is asked for with `If-None-Match`.
+    /// `None`: GitHub answered 304, nothing changed. Otherwise the releases and the first
+    /// page's ETag, to send next time.
+    pub fn releases_if(&self, etag: Option<&str>) -> Result<Option<ReleasesRead>, ApiError> {
+        let mut r = Request::get(&self.url("/releases?per_page=100&page=1"));
+        if let Some(e) = etag {
+            r = r.with("If-None-Match", e);
+        }
+        let resp = self.send(r)?;
+        if resp.status == 304 {
+            return Ok(None);
+        }
+        let new_etag = resp.header("etag").map(String::from);
+        let bad = |m: String| ApiError::new(ErrorKind::Unavailable, m);
+        let first: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| bad(format!("the answer is not JSON: {e}")))?;
+        let a = first
+            .as_array()
+            .ok_or_else(|| bad("a list of releases was expected".into()))?;
+        let mut out: Vec<Value> = a.clone();
+        let mut n = a.len();
+        for page in 2..=10 {
+            if n < 100 {
+                break;
+            }
+            let v = self.json(Request::get(
+                &self.url(&format!("/releases?per_page=100&page={page}")),
+            ))?;
+            let a = v
+                .as_array()
+                .ok_or_else(|| bad("a list of releases was expected".into()))?;
+            n = a.len();
+            out.extend(a.iter().cloned());
+        }
+        Ok(Some((out, new_etag)))
     }
 
     /// Delete a release by id (`DELETE /releases/{id}`). The caller has checked it is a draft.

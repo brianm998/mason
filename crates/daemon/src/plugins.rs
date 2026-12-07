@@ -585,7 +585,7 @@ pub fn approved_provider(p: &ProjectCfg, what: &str) -> Result<(Launch, Manifest
 }
 
 /// Start the approved extension that provides `what`, run `f` on it, shut it down.
-fn with_provider<T>(
+pub(crate) fn with_provider<T>(
     p: &ProjectCfg,
     what: &str,
     f: impl FnOnce(&mut host::Plugin) -> Result<T, String>,

@@ -1379,3 +1379,24 @@ fn the_page_cap_is_reported() {
     g.gh.list(None).unwrap();
     assert_eq!(g.gh.page_cap_hit(), Some(mason_adapters::github::MAX_PAGES));
 }
+
+#[test]
+fn releases_if_sends_the_etag_and_a_304_is_none() {
+    let g = inline_gh(
+        r#"[
+        {"method": "GET", "url": "/releases?per_page=100&page=1", "response": {"status": 200,
+          "headers": {"etag": "\"r1\""},
+          "body": [{"id": 1, "tag_name": "v1", "draft": false, "assets": []}]}},
+        {"method": "GET", "url": "/releases?per_page=100&page=1", "response": {"status": 304}}
+    ]"#,
+    );
+    let (rel, etag) = g.gh.releases_if(None).unwrap().unwrap();
+    assert_eq!(rel.len(), 1);
+    assert_eq!(etag.as_deref(), Some("\"r1\""));
+    assert!(g.gh.releases_if(etag.as_deref()).unwrap().is_none());
+    let sent = g.http.requests();
+    assert!(sent[1]
+        .headers
+        .iter()
+        .any(|(k, v)| k == "If-None-Match" && v == "\"r1\""));
+}
