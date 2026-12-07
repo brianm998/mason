@@ -6,7 +6,7 @@
 # hold in the pure tests.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-grep -q 'pacing_hold_cached' crates/daemon/src/daemon.rs
+grep -q 'pace_hold' crates/daemon/src/daemon.rs
 grep -q 'pace_resume' crates/daemon/src/jobs.rs
 grep -q 'pace_resume' crates/daemon/src/ownwait.rs
 # Pacing must not appear on any path that stops a running step.
