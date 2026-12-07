@@ -5329,6 +5329,9 @@ pub fn want_of(d: &Arc<Daemon>, spec: &crate::hostedcheck::CheckSpec) -> Want {
         }
     } else if let Some(u) = crate::hostedcheck::node_units(d, spec) {
         Want::Node(u)
+    } else if crate::place::coordinator_only(d) {
+        // A check nothing can place yet holds nothing of this Mac; it waits and says why.
+        Want::Nothing
     } else {
         Want::Slots
     }

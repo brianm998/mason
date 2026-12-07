@@ -397,8 +397,21 @@ fn probe(
         // run bound for GitHub waits in the broker for its runner units and is pushed once they
         // are granted, behind every ranked request; one that runs here takes the suite's slots
         // as owed work. Nothing runs outside the queue.
-        let units = crate::hostedcheck::pool_units(d, &spec)
-            .filter(|_| !crate::hostedcheck::pending(d, &spec));
+        let coordinator = crate::place::coordinator_only(d);
+        let pending = crate::hostedcheck::pending(d, &spec);
+        let units = if coordinator {
+            // A coordinator takes no slot of this Mac: a run for GitHub holds runner units, one
+            // for a node that node's unit, and one already out or unplaced nothing.
+            Some(if pending {
+                Default::default()
+            } else {
+                crate::hostedcheck::pool_units(d, &spec)
+                    .or_else(|| crate::hostedcheck::node_units(d, &spec))
+                    .unwrap_or_default()
+            })
+        } else {
+            crate::hostedcheck::pool_units(d, &spec).filter(|_| !pending)
+        };
         let mut uses = suite.uses.clone();
         if suite.build.is_some() {
             *uses

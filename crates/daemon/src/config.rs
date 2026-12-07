@@ -780,6 +780,11 @@ pub struct NodesCfg {
     /// `reconnect = "<command>"` of `[nodes.<name>]`: run by the daemon, as the owner, when that
     /// node is lost. It comes only from the owner's own `daemon.toml`.
     pub reconnect: std::collections::BTreeMap<String, String>,
+    /// `coordinator_only = true`: this Mac only coordinates. No check, suite, landing run, debt
+    /// or build runs on it: each goes to a node or to GitHub and, when neither can take it, waits
+    /// there. It holds whatever the project's `[remote_runs]` mode, fallback or a task's pin say,
+    /// and no local `compile`, `test-suite` or `test-small` slot is taken for such a run.
+    pub coordinator_only: bool,
 }
 
 impl Default for NodesCfg {
@@ -797,6 +802,7 @@ impl Default for NodesCfg {
             per_node: std::collections::BTreeMap::new(),
             llm: std::collections::BTreeMap::new(),
             reconnect: std::collections::BTreeMap::new(),
+            coordinator_only: false,
         }
     }
 }
@@ -926,6 +932,11 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                 cfg.push_runtime = v
                     .as_bool()
                     .ok_or("daemon.toml: nodes.push_runtime must be true or false")?
+            }
+            "coordinator_only" => {
+                cfg.coordinator_only = v
+                    .as_bool()
+                    .ok_or("daemon.toml: nodes.coordinator_only must be true or false")?
             }
             sub => {
                 let t = v.as_table_like().ok_or_else(|| {

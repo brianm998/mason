@@ -683,7 +683,26 @@ pub(crate) fn run_at_base_on(
         Some((text, passed))
     };
     let ran_out = match node {
-        Some(n) => on_node(c, &wt, build, cmd, suite, n),
+        Some(n) => on_node(
+            c,
+            &wt,
+            build,
+            cmd,
+            suite,
+            &crate::place::only_nid(n.nid),
+            n.scope,
+        ),
+        // A coordinator runs nothing itself: the base is checked on whichever node has room,
+        // or not at all (no result excuses nothing).
+        None if crate::place::coordinator_only(&c.d) => on_node(
+            c,
+            &wt,
+            build,
+            cmd,
+            suite,
+            &crate::place::wait_nid(""),
+            "base",
+        ),
         None => here(),
     };
     let result = ran_out.map(|(text, passed)| {
@@ -726,7 +745,8 @@ fn on_node(
     build: Option<&str>,
     cmd: &str,
     suite: Option<&mason_testing::Suite>,
-    n: &OnNode,
+    want: &str,
+    scope: &str,
 ) -> Option<(String, bool)> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = format!(
@@ -751,7 +771,7 @@ fn on_node(
         "node",
         "",
     );
-    spec.suite = n.scope.to_string();
+    spec.suite = scope.to_string();
     spec.results_file = suite.and_then(|s| s.results_file.clone());
     spec.build = build.map(|b| pty_wrap(c.step.pty, b));
     let dir = c.task_dir();
@@ -768,7 +788,7 @@ fn on_node(
     let _bound = crate::node_exec::bound_to_node(&id);
     let out = crate::node_exec::execute(
         &c.d,
-        Some(&crate::place::only_nid(n.nid)),
+        Some(want),
         &spec,
         wt,
         &c.project.base_ref(),
