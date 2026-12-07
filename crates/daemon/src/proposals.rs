@@ -183,6 +183,9 @@ pub enum Lookback {
 }
 
 /// How a duplicate refusal starts; the number of the task it duplicates follows.
+/// The start of the `decided_by` rule of a blocking filing the weekly cap sent to the owner.
+pub const CAP_PROPOSED: &str = "blocks_task: self-task cap spent, proposed instead of held";
+
 pub const DUPLICATE_OF: &str = "duplicate of #";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,7 +381,7 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
         disposition = Disposition::Proposed;
         rule = "review: always proposed".into();
     }
-    let proposed = disposition == Disposition::Proposed;
+    let mut proposed = disposition == Disposition::Proposed;
     if tproj.self_cfg.is_some() {
         // A review filing only waits for the owner, so it spends none of the self-task
         // limits (decision 0046); the cooldown after a rollback still refuses it.
@@ -406,8 +409,18 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
             crate::selfguard::check_filing_health(d, tid)
                 .map_err(|e| hold(d, f, &tproj.id, "health", e, now))?;
         } else {
-            crate::selfguard::check_filing_as(d, tid, TrustSource::OwnerAgent)
-                .map_err(|e| hold(d, f, &tproj.id, "agent", e, now))?;
+            if let Err(e) = crate::selfguard::check_filing_as(d, tid, TrustSource::OwnerAgent) {
+                // A blocking filing the cap refuses waits for the owner instead of being held
+                // (#1721): it spends no limit, the rollback cooldown still refuses it, and the
+                // filer is retried when it lands (`resume_filers`).
+                if f.blocks_task && f.from_task.is_some() && !proposed {
+                    crate::selfguard::check_filing_proposal(d, tid)?;
+                    proposed = true;
+                    rule = format!("{CAP_PROPOSED}: {e}");
+                } else {
+                    return Err(hold(d, f, &tproj.id, "agent", e, now));
+                }
+            }
         }
     }
     let appended = d
@@ -463,6 +476,43 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
         proposed,
         project: tproj.id.clone(),
     })
+}
+
+/// A task that failed waiting on a blocking proposal the cap sent to the owner (#1721) is retried
+/// from its failed step once that proposal has landed, as a task held behind a blocker resumes.
+/// Returns the tasks retried.
+pub fn resume_filers(d: &Arc<Daemon>, w: &mason_engine::World) -> Vec<u64> {
+    let mut out = vec![];
+    let rows: Vec<ProposalRow> = d
+        .store
+        .proposals()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.decided_by.starts_with(CAP_PROPOSED) && r.filed_by.is_some())
+        .collect();
+    if rows.is_empty() {
+        return out;
+    }
+    for t in w.tasks.values().filter(|t| t.state == State::Failed) {
+        let landed = rows.iter().any(|r| {
+            r.filed_by == Some(t.id.0)
+                && w.tasks.get(&TaskId(r.task)).is_some_and(|p| {
+                    p.state == State::Landed && p.state_entered_at.0 >= t.state_entered_at.0
+                })
+        });
+        if !landed {
+            continue;
+        }
+        let ask = crate::http::RetryAsk {
+            seen: Some(crate::http::latest_run(w, t.id)),
+            auto: true,
+            ..Default::default()
+        };
+        if crate::http::retry_task(d, t.id.0, ask).is_ok() {
+            out.push(t.id.0);
+        }
+    }
+    out
 }
 
 /// Keep a proposal a cap refused (#1494): merge it into an earlier held one with the same

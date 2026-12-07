@@ -117,6 +117,9 @@ pub struct Suite {
     /// In a task's test step, run `dev_command` for the changed crates and their dependents
     /// (s396), as `run_check` does. The landing batch runs `command` whole.
     pub narrow_packages: bool,
+    /// The command picks its own tests from the change (`selects = "change"`): a task's green run
+    /// of it proves what it ran, not the suite, so it records no suite green and pays no debt.
+    pub selects_by_change: bool,
     /// The suite runs whole again after the test step (`whole_later`): the step then narrows
     /// harder, running only `narrow_smoke` plus the picked units where it would run whole.
     pub whole_later: Option<WholeLater>,
@@ -272,6 +275,7 @@ impl Suite {
             narrow: None,
             narrowed: false,
             narrow_packages: false,
+            selects_by_change: false,
             whole_later: None,
             resume_after_loss: false,
             impact_budget: None,

@@ -120,6 +120,30 @@ A train must meet these items. The setup session's gap analysis walks this list.
 - When it releases (triggers, webhook URLs, token refs) lives in the machine-local
   registration, as `[schedule.*]` does today (`crates/daemon/src/ci_schedule.rs`).
 
+## Version and build rules
+
+`crates/releases` (`history.rs`, `tags.rs`, `write.rs`) turns facts into answers; the daemon
+gathers the facts (`GET /releases/version`, `mason release version <project> [--train T]
+[--check X.Y.Z] [--json]`). Clients never compute any of it.
+
+- **History** is the remote's tags (a local clone can be stale). A tag is read with the
+  train's `tag` and `legacy_tags` patterns, never as plain semver: `v1.0.0-17` is version
+  1.0.0, build 17. A tag that matches no pattern (`opencv-prebuilt`) is ignored. A tag with a
+  record is as public as the record says; a tag MASON did not create is public, unless the
+  provider reports its release as a draft.
+- **Default version** (semver): N is the newest build's version. If no build of N is public,
+  the default is N; otherwise the last public version's patch + 1. With no history, the
+  version in the train's files, else 0.1.0. `calver` gives the date, `script` the hook's output.
+- **Next build number**: one above the highest of the train's tags (local and remote), its
+  build files, MASON's records, the `floor` and the `store_hook`'s output. It is never reused
+  and never reset by a version change.
+- **Validation** of a typed version, with the rule that refused it named: `well-formed`
+  (`X.Y.Z`), `above-last-public`, `not-below-newest`, `tag-taken` (the tag with the new build
+  number exists locally or on the remote).
+- **Writers** replace the capture group of each file rule and read it back; a failure writes
+  nothing. A `Cargo.toml` write also changes the workspace's own `Cargo.lock` entries.
+- A crash report's release string resolves to its commit through the train's patterns.
+
 ## Names
 
 The pure crate is `crates/releases`; the daemon module is `crates/daemon/src/releases/`.

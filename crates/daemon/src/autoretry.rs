@@ -249,6 +249,8 @@ pub fn pass(d: &Arc<Daemon>) {
     crate::diagcause::pass(d);
     let Ok(w) = d.world() else { return };
     let now = now_ms();
+    // Tasks that failed waiting on a blocking proposal that has since landed (#1721).
+    crate::proposals::resume_filers(d, &w);
     let cands = candidates(d, &w);
     let failed: Vec<Failed> = cands.iter().map(|(f, _)| f.clone()).collect();
     // A burst of failed fetches is held until one fetch works.

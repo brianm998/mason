@@ -128,6 +128,13 @@ fn is_tag_name(s: &str) -> bool {
 /// holds, then tags. Nothing else is tried (a branch name would give the branch's head today,
 /// and the text comes from outside).
 pub fn revision_candidates(r: &Release) -> Vec<String> {
+    revision_candidates_with(r, &[])
+}
+
+/// [`revision_candidates`], and also the tag names in `extra`: the release's tags under the
+/// train's own patterns (`release/1.0.0`, `v1.0.0-17`), which the caller fills in because it
+/// holds the patterns and this crate does not.
+pub fn revision_candidates_with(r: &Release, extra: &[String]) -> Vec<String> {
     let mut out: Vec<String> = [r.commit.as_deref(), r.git_ref.as_deref()]
         .into_iter()
         .flatten()
@@ -135,6 +142,7 @@ pub fn revision_candidates(r: &Release) -> Vec<String> {
         .map(String::from)
         .collect();
     let mut tags: Vec<String> = r.git_ref.iter().cloned().collect();
+    tags.extend(extra.iter().cloned());
     tags.push(r.version.clone());
     // `app@1.2.3+45` is often tagged `v1.2.3`.
     if let Some((_, v)) = r.version.rsplit_once('@') {
@@ -406,6 +414,18 @@ mod tests {
         assert!(revision_candidates(&bad)
             .iter()
             .all(|c| c.starts_with("refs/tags/v--")));
+    }
+
+    #[test]
+    fn a_trains_own_tag_names_resolve() {
+        let r = Release {
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        assert!(!revision_candidates(&r).contains(&"refs/tags/release/1.0.0".to_string()));
+        let c = revision_candidates_with(&r, &["release/1.0.0".into(), "--bad..".into()]);
+        assert!(c.contains(&"refs/tags/release/1.0.0".to_string()), "{c:?}");
+        assert!(c.iter().all(|t| !t.contains("--bad")), "{c:?}");
     }
 
     #[test]

@@ -55,7 +55,7 @@ pub struct Train {
     pub legacy_tags: Vec<String>,
     pub annotated: bool,
     pub branch_model: BranchModel,
-    pub version: Version,
+    pub version: VersionConfig,
     pub build: Build,
     pub provider: Provider,
     pub secrets: Vec<Secret>,
@@ -104,7 +104,7 @@ pub struct FileRule {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Version {
+pub struct VersionConfig {
     pub scheme: Scheme,
     /// Where the version is written; empty means tag-only.
     pub files: Vec<FileRule>,
@@ -613,8 +613,8 @@ impl<'s> Cx<'s> {
         Some(out)
     }
 
-    fn version(&mut self, t: &dyn TableLike, f: &str) -> Version {
-        let mut v = Version {
+    fn version(&mut self, t: &dyn TableLike, f: &str) -> VersionConfig {
+        let mut v = VersionConfig {
             scheme: Scheme::default(),
             files: vec![],
             next: None,

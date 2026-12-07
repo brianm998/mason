@@ -876,3 +876,19 @@ fn repeat_new_is_a_gate_with_a_report_or_enforce_mode() {
         "{stray:?}"
     );
 }
+
+#[test]
+fn selects_change_parses_and_rejects_other_values() {
+    // #1720: a self-selecting suite is declared, so a task's run of it pays no debt.
+    let d = parse(&with(
+        r#"parser = "playwright""#,
+        "parser = \"playwright\"\nselects = \"change\"",
+    ))
+    .unwrap();
+    assert!(d.testing.suite("e2e").is_some_and(|s| s.selects_by_change));
+    let p = problems(&with(
+        r#"parser = "playwright""#,
+        "parser = \"playwright\"\nselects = \"all\"",
+    ));
+    assert!(p.iter().any(|x| x.contains("must be")), "{p:?}");
+}
