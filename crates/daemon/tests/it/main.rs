@@ -59,6 +59,7 @@ mod editor;
 mod escalate;
 mod exit_follow_up;
 mod exitcov_carry;
+mod extension_notices;
 mod fallback_lease;
 mod fdlimit;
 mod fetch_alert;
