@@ -4570,6 +4570,8 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
         return;
     }
     reconcile_out_runs(d);
+    // Debt runs give way to waiting work (see `debtyield`).
+    crate::debtyield::yield_debts(d);
     // Runs a newer check took over are no longer counted but still owe a verdict (#1253); one
     // whose record and hold are both gone is forgotten.
     let holds_now = holds_dir(&d.cfg.hosts_dir());
@@ -4699,7 +4701,13 @@ fn adopt_out_run_in(b: &crate::sched::Broker, record: &Path, label: &str, why: &
         label: label.clone(),
         units: units_for(&runs_on, shards),
         record: record.to_path_buf(),
-        kind: "check".into(),
+        // A debt payment's or ledger re-run's run is counted against the debt cap, not as a check.
+        kind: if id.starts_with("debt") || id.starts_with("ledger") {
+            "debt"
+        } else {
+            "check"
+        }
+        .into(),
         ..Default::default()
     };
     let adopted = b.adopt_out_remote(&hold);
