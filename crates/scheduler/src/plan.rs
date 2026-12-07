@@ -636,6 +636,10 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
     // many requests were granted past each.
     let mut lapsed: Vec<(u64, BTreeMap<String, u32>)> = vec![];
     let mut passed: BTreeMap<u64, u32> = BTreeMap::new();
+    // The runner pools that a lapsed request which is not a debt's waits for. Debts are ranked
+    // behind every other request, so a debt reaches them last: it never passes such a request,
+    // whatever the bound says. A debt is owed work, and waiting checks and test steps are not.
+    let mut lapsed_for_work: Vec<String> = vec![];
 
     for r in order {
         // A flexible request is taken at what is free for it now (at least its one unit).
@@ -766,6 +770,20 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
             }
             (Fit::Yes, None, None) => None,
         };
+        // A debt's runner request waits behind a waiting request of work that has let its
+        // reservation lapse, for the pool they both ask for.
+        let cause = cause.or_else(|| {
+            if !r.rank.is_debt() || !is_runner_request(&r.needs) {
+                return None;
+            }
+            needs
+                .amounts
+                .keys()
+                .find(|k| lapsed_for_work.contains(k))
+                .map(|k| WaitCause::Behind {
+                    resource: k.clone(),
+                })
+        });
         match cause {
             None => {
                 usage.add(capacity, &needs);
@@ -842,6 +860,9 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                 if reserve_lapsed {
                     wait.reserve_lapsed_ms = Some(world.now.saturating_sub(r.since));
                     lapsed.push((r.id, r.needs.amounts.clone()));
+                    if !r.rank.is_debt() {
+                        lapsed_for_work.extend(r.needs.amounts.keys().cloned());
+                    }
                 }
                 out.waits.insert(r.id, wait);
                 // A request that can never fit must not hold up the others.
