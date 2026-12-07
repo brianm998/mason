@@ -69,7 +69,12 @@ fn setup(self_extra: &str, client_extra: &str, host: bool) -> P {
                 String::new()
             };
             let se = se.replace("__ORIGIN__", &s.origin.display().to_string());
-            format!("[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n{se}\n{hostsec}")
+            let per_week = if se.contains("per_week") {
+                ""
+            } else {
+                "per_week = 50\n"
+            };
+            format!("[self]\nmax_open = 50\n{per_week}max_steps = 500\n{se}\n{hostsec}")
         },
         &[(MASON_FILE, "// engine\n"), ("docs/notes.md", "notes\n")],
     );
@@ -707,4 +712,44 @@ fn a_branch_that_no_longer_merges_asks_the_same_question() {
         .unwrap()
         .iter()
         .any(|r| r.key == format!("carry:{}", lt.0)));
+}
+
+#[test]
+fn a_blocking_filing_the_weekly_cap_refuses_is_proposed_and_a_normal_one_is_held() {
+    let p = setup("per_week = 1\n", "", false);
+    let d = &p.w.d;
+    let ev = format!("{MASON_FILE}:1 the base is red for everyone");
+    // The one self-task of the week.
+    let first = proposals::file(
+        d,
+        &filing(p.client, pid(d, CLIENT), "Spends the week", &ev, false),
+    )
+    .unwrap();
+    assert!(!first.proposed, "queued, so it counts");
+    let blocking = proposals::file(
+        d,
+        &filing(p.client, pid(d, CLIENT), "The base is red", &ev, true),
+    )
+    .unwrap();
+    assert!(blocking.proposed, "waits for the owner");
+    let w = d.world().unwrap();
+    assert_eq!(w.tasks[&blocking.task].state, State::Proposed);
+    let row = d.store.proposal(blocking.task.0).unwrap().unwrap();
+    assert_eq!(row.filed_by, Some(p.client.0));
+    assert!(row.decided_by.starts_with(proposals::CAP_PROPOSED));
+    assert!(d.store.held_proposals().unwrap().is_empty());
+
+    let normal = proposals::file(
+        d,
+        &filing(
+            p.client,
+            pid(d, CLIENT),
+            "Something else is odd",
+            &ev,
+            false,
+        ),
+    )
+    .unwrap_err();
+    assert!(normal.contains("#H"), "held: {normal}");
+    assert_eq!(d.store.held_proposals().unwrap().len(), 1);
 }

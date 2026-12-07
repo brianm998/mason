@@ -459,6 +459,26 @@ pub struct TaskRun {
     pub held_ms: u64,
 }
 
+/// What a suite's request for runner units needs to be told where else it could run: the
+/// project and task it is for and the suite. Registered with the request
+/// ([`Broker::acquire_hopping`]) so that [`crate::gha_hop`] can move it to a node's unit while it
+/// still waits for GitHub.
+#[derive(Clone)]
+pub struct HopTarget {
+    pub project: String,
+    pub task: Option<TaskId>,
+    pub suite: Arc<mason_testing::Suite>,
+}
+
+/// A request waiting for runner units that may be moved to a node ([`Broker::hop_candidates`]).
+#[derive(Clone)]
+pub struct HopCandidate {
+    pub id: u64,
+    pub target: HopTarget,
+    /// When the request began to wait, in ms.
+    pub since_ms: u64,
+}
+
 /// A waiting request MASON closed with its lost session: its place, for the same command asked
 /// again by the same task.
 struct KeptPlace {
@@ -533,6 +553,8 @@ struct State {
     wait_credit: HashMap<TaskId, mason_adapter_api::DeadlineExtra>,
     /// Places in line kept for a restarted agent step, by task, until the step ends.
     kept_places: HashMap<TaskId, Vec<KeptPlace>>,
+    /// Waiting requests for runner units that could move to a node, by request id.
+    hops: HashMap<u64, HopTarget>,
     /// Resources whose limit was set by the owner (config or live) and so are
     /// not changed by a definition that happens to declare the same name.
     fixed: HashSet<String>,
@@ -870,6 +892,11 @@ impl Lease {
     }
 
     /// The runner units (`gha`, `gha-macos`) this lease holds.
+    /// Does the lease hold `resource` (a slot of this machine, say), as it was asked for?
+    pub fn holds(&self, resource: &str) -> bool {
+        self.amounts.get(resource).is_some_and(|n| *n > 0)
+    }
+
     pub fn units(&self) -> BTreeMap<String, u32> {
         self.amounts
             .iter()
@@ -962,6 +989,7 @@ impl Giver {
             None,
             false,
             Some((self.rank, self.asked_ms)),
+            None,
             None,
         )
     }
@@ -1181,6 +1209,7 @@ impl Broker {
                 origins: HashMap::new(),
                 wait_credit: HashMap::new(),
                 kept_places: HashMap::new(),
+                hops: HashMap::new(),
                 idle: HashMap::new(),
                 compile_idle_kill_s: cfg.compile_idle_kill_s,
                 notes: vec![],
@@ -2899,7 +2928,108 @@ impl Broker {
             nowait,
             None,
             blocks,
+            None,
         )
+    }
+
+    /// [`Broker::acquire_expecting`] for a suite's request for runner units, which may be moved to
+    /// a node's unit while it waits ([`Broker::retarget_to_node`]): it is registered under `hop`
+    /// from the moment it queues until it is granted or withdrawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_hopping(
+        self: &Arc<Self>,
+        task: TaskId,
+        label: &str,
+        rank: Rank,
+        needs: Needs,
+        alive: &dyn Fn() -> bool,
+        on_wait: &mut dyn FnMut(&str),
+        beside: bool,
+        expected_ms: Option<u64>,
+        hop: HopTarget,
+    ) -> Result<Lease, Cancelled> {
+        self.acquire_at(
+            task,
+            label,
+            rank,
+            needs,
+            alive,
+            on_wait,
+            beside,
+            expected_ms,
+            false,
+            None,
+            None,
+            Some(hop),
+        )
+    }
+
+    /// The requests waiting for runner units that were made with [`Broker::acquire_hopping`], in
+    /// the order the broker would grant them.
+    pub fn hop_candidates(&self) -> Vec<HopCandidate> {
+        let st = lock(&self.st);
+        if st.hops.is_empty() {
+            return vec![];
+        }
+        st.ledger
+            .snapshot()
+            .waiting
+            .iter()
+            .filter(|r| {
+                r.needs
+                    .amounts
+                    .keys()
+                    .any(|k| mason_scheduler::is_gha_pool(k))
+            })
+            .filter_map(|r| {
+                st.hops.get(&r.id).map(|t| HopCandidate {
+                    id: r.id,
+                    target: t.clone(),
+                    since_ms: r.since,
+                })
+            })
+            .collect()
+    }
+
+    /// How many requests wait for units of `resource` (a node's, say).
+    pub fn waiting_for(&self, resource: &str) -> u32 {
+        let st = lock(&self.st);
+        st.ledger
+            .snapshot()
+            .waiting
+            .iter()
+            .filter(|r| r.needs.amounts.get(resource).is_some_and(|n| *n > 0))
+            .count() as u32
+    }
+
+    /// Change a waiting request for runner units into one for `units` (a node's), keeping its
+    /// place in line: same id, rank and arrival, so it does not lose its turn to newer work for
+    /// the node. Its other needs stay; its runner units (and a debt's cap share) go. Only a
+    /// request that has not been granted moves: `None` once it holds anything, was withdrawn, or
+    /// was not made with [`Broker::acquire_hopping`]. Otherwise when it began to wait, in ms.
+    pub fn retarget_to_node(&self, id: u64, units: BTreeMap<String, u32>) -> Option<u64> {
+        let mut st = lock(&self.st);
+        st.hops.get(&id)?;
+        let req = st
+            .ledger
+            .snapshot()
+            .waiting
+            .into_iter()
+            .find(|r| r.id == id)?;
+        let mut needs = req.needs.clone();
+        needs
+            .amounts
+            .retain(|k, _| !mason_scheduler::is_gha_pool(k) && k != mason_scheduler::GHA_DEBT);
+        needs.amounts.extend(units);
+        needs.flex = false;
+        if !st.ledger.retarget(id, needs) {
+            return None;
+        }
+        st.hops.remove(&id);
+        self.quick_pass(&mut st);
+        drop(st);
+        self.cv.notify_all();
+        Some(req.since)
     }
 
     /// [`Broker::acquire_as`]. `again`: a request made again for a lease that gave its units
@@ -2919,6 +3049,7 @@ impl Broker {
         nowait: bool,
         again: Option<(Rank, u64)>,
         blocks: Option<u64>,
+        hop: Option<HopTarget>,
     ) -> Result<Lease, Cancelled> {
         let (rank, asked_ms) = {
             match again {
@@ -2939,6 +3070,9 @@ impl Broker {
             let id = st.ledger.submit(rank, needs.clone(), label, asked_ms);
             st.ledger.set_expected(id, expected_ms);
             st.meta.insert(id, Meta::Task);
+            if let Some(h) = hop {
+                st.hops.insert(id, h);
+            }
             if let Some(held) = blocks {
                 st.self_waits.insert(id, held);
             }
@@ -2967,6 +3101,7 @@ impl Broker {
                 st = self.pass(st);
             }
             if st.ledger.holds(id) {
+                st.hops.remove(&id);
                 break;
             }
             // Withdrawn from outside (released, or sent back to GitHub, #1025): the wait is over.
@@ -3254,6 +3389,7 @@ impl Broker {
         let mut st = lock(&self.st);
         st.ledger.release(id);
         st.meta.remove(&id);
+        st.hops.remove(&id);
         st.lease_tasks.remove(&id);
         st.self_waits.remove(&id);
         if let Some(t) = task {
@@ -6076,6 +6212,97 @@ pub(crate) mod tests {
             assert!(began.elapsed().as_secs() < 60, "{n} never queued");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn hop_target(task: u64) -> HopTarget {
+        HopTarget {
+            project: "p".into(),
+            task: Some(TaskId(task)),
+            suite: Arc::new(mason_testing::Suite::new(
+                "cargo-workspace",
+                "cargo test",
+                mason_testing::ParserKind::Regex,
+            )),
+        }
+    }
+
+    /// Ask for a runner unit as a suite step would (#1956); the lease comes back once granted.
+    fn ask_hopping(
+        b: &Arc<Broker>,
+        name: &'static str,
+        task: u64,
+        tx: std::sync::mpsc::Sender<(&'static str, Lease)>,
+    ) {
+        let b = b.clone();
+        std::thread::spawn(move || {
+            let lease = b
+                .acquire_hopping(
+                    TaskId(task),
+                    name,
+                    Rank::new(false, 3, 2, task, task, false),
+                    Needs::of(&[("gha", 1)]).flexible(),
+                    &|| true,
+                    &mut |_| {},
+                    false,
+                    None,
+                    hop_target(task),
+                )
+                .unwrap();
+            let _ = tx.send((name, lease));
+        });
+    }
+
+    fn node_unit() -> BTreeMap<String, u32> {
+        BTreeMap::from([("node:n".to_string(), 1)])
+    }
+
+    /// #1956: with 3 steps waiting for a full runner pool and 2 free units on a node, the first
+    /// two in rank order are re-opened for the node's unit, keep their place, and are granted it;
+    /// the third goes on waiting for GitHub. A request already granted cannot be moved.
+    #[test]
+    fn waiting_runner_requests_move_to_a_node_in_rank_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 1, 1, 0);
+        b.set_pool_units("node:n", 2);
+        let held = queue_gha(&b, 100);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (name, t) in [("a", 1), ("b", 2), ("c", 3)] {
+            ask_hopping(&b, name, t, tx.clone());
+            wait_for_waiting(&b, t as usize);
+        }
+        let order: Vec<u64> = b
+            .hop_candidates()
+            .iter()
+            .map(|c| c.target.task.unwrap().0)
+            .collect();
+        assert_eq!(order, vec![1, 2, 3], "rank order");
+        // The node frees: two units, so two move.
+        let mut moved = vec![];
+        for c in b.hop_candidates() {
+            if moved.len() < 2 {
+                assert!(b.retarget_to_node(c.id, node_unit()).is_some());
+                moved.push(c.target.task.unwrap().0);
+            }
+        }
+        assert_eq!(moved, vec![1, 2]);
+        let mut got = vec![];
+        for _ in 0..2 {
+            let (name, lease) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(
+                lease.node().as_deref(),
+                Some("n"),
+                "{name} holds the node's unit"
+            );
+            assert!(lease.units().is_empty(), "{name} holds no runner unit");
+            got.push((name, lease));
+        }
+        assert_eq!(b.hop_candidates().len(), 1, "c still waits for GitHub");
+        // Granted requests are no longer candidates and cannot be retargeted.
+        assert!(b.retarget_to_node(1, node_unit()).is_none());
+        b.release_for_test(held, TaskId(100));
+        let (name, lease) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(name, "c");
+        assert!(lease.node().is_none() && !lease.units().is_empty());
     }
 
     /// A check that gave its unit back and asks again keeps its rank (#1273): it goes behind a

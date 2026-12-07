@@ -505,8 +505,8 @@ pub fn working_session(d: &Daemon) -> Option<mason_store::owner_sessions::OwnerS
 }
 
 /// End a health session that has waited for the owner longer than `[health] needs_owner_ttl_m`
-/// as `timed_out`, with an alert. Its keys are fresh again: `tick` ignores `handled` rows of
-/// a timed-out session.
+/// as `timed_out`, with an alert. Its keys are fresh again, except that `tick` keeps a key
+/// handled for `health_repeat::REPEAT_MS` while the finding's text is unchanged (task 1986).
 pub fn expire_waiting(d: &Arc<Daemon>, now: u64) {
     let ttl = d.cfg.health.needs_owner_ttl_m.saturating_mul(60_000);
     for s in d.store.open_owner_sessions().unwrap_or_default() {
@@ -571,6 +571,11 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         .into_iter()
         .filter(|r| !timed_out.contains(&r.session))
         .map(|r| (r.key, r.at_ms))
+        .chain(
+            crate::health_repeat::unanswered_keys(d, &findings, now)
+                .into_iter()
+                .map(|k| (k, now)),
+        )
         .collect();
     // A task that is stuck on its own gets its own agent once its finding has stood a whole
     // cooldown (task 1111); the pipeline-wide session below still sees the finding.
@@ -630,6 +635,13 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         let _ = d
             .store
             .add_health("handled", &f.key, Some(sid), &f.summary, now);
+        let _ = d.store.add_health(
+            "evidence",
+            &f.key,
+            Some(sid),
+            &crate::health_repeat::finding_text(f),
+            now,
+        );
     }
     let _ = d.store.add_health(
         "session",
@@ -847,6 +859,8 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
         );
     }
     s.push_str(&crate::proposals::held_prompt(d));
+    let keys: Vec<&str> = fresh.iter().map(|f| f.key.as_str()).collect();
+    s.push_str(&crate::health_repeat::unanswered_prompt(d, &keys, now));
     s.push_str("\n# New since the last session\n");
     for f in fresh {
         s.push_str(&format!("- `{}`\n", f.key));

@@ -13,6 +13,7 @@ const NO_BUILD: &str = include_str!("fixtures/bad-tag-without-build.toml");
 const PLAY_PROD: &str = include_str!("fixtures/bad-play-production.toml");
 const PROVIDER_KEY: &str = include_str!("fixtures/bad-provider-key.toml");
 const LEGACY_BUILD: &str = include_str!("fixtures/bad-legacy-tag-with-build.toml");
+const BAD_PLATFORM: &str = include_str!("fixtures/bad-platform.toml");
 const PUBLIC: &str = include_str!("fixtures/bad-public-destination.toml");
 
 fn ok(text: &str) -> Config {
@@ -297,4 +298,21 @@ fn one_parse_reports_every_problem() {
     }
     assert_eq!(p.iter().find(|p| p.field == "schema").unwrap().line, 1);
     assert_eq!(p.iter().find(|p| p.field == "bogus").unwrap().line, 2);
+}
+
+#[test]
+fn bad_platform_names_line_and_field() {
+    let p = bad(BAD_PLATFORM);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].field, "train[0].assets.platforms[1].platform");
+    assert_eq!(p[0].line, 22);
+    assert!(p[0].message.contains("beos"));
+}
+
+#[test]
+fn platforms_parse() {
+    let t = BAD_PLATFORM.replace("beos", "linux");
+    let c = ok(&t);
+    assert_eq!(c.trains[0].assets.platforms.len(), 2);
+    assert_eq!(c.trains[0].assets.platforms[1].platform, Platform::Linux);
 }

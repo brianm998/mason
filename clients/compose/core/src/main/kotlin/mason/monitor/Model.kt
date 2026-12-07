@@ -404,6 +404,18 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var ownerSessionDialog by mutableStateOf<Long?>(null)
     var ownerSession by mutableStateOf<OwnerSessionTranscript?>(null)
     var ownerSessionError by mutableStateOf<String?>(null)
+    /** The chat's composer (s1661), the picker's choices, the ended sessions and the task whose Chat button found its step running (it needs the owner's confirm). */
+    var chatComposer by mutableStateOf(ChatComposer())
+    var chatChoices by mutableStateOf<ChatChoices?>(null)
+    var sessionHistory by mutableStateOf<List<SessionHistoryEntry>?>(null)
+    var sessionHistoryOpen by mutableStateOf(false)
+    var chatStepRunning by mutableStateOf<Long?>(null)
+    var chatOpenError by mutableStateOf<String?>(null)
+    /** The card option the Instructions dialog is open on (s1685), the ticks kept per card while the monitor runs, and the owner's first words to a steps session. */
+    var instructions by mutableStateOf<InstructionsState?>(null)
+    private val instructionTicks = HashMap<String, InstructionsState>()
+    private var stepsChatFirstMessage: String? = null
+    var instructionsError by mutableStateOf<String?>(null)
 
     /** The step selected in the pipeline editor (for its inspector). */
     var editorStep by mutableStateOf("")
@@ -856,18 +868,28 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         raw("POST", "/projects/$project/ssh-key", id = "ssh-key:$project", json = EditorJson.text(mapOf("path" to path)))
     }
 
-    /** Open the owner-session dialog on a session (the health banner's and the sidebar's button). */
-    fun openOwnerSession(id: Long) {
+    /**
+     * Open the owner-session dialog on a session (the health banner's, the sidebar's and the task
+     * page's button). [seed] is a drafted first message, placed in the composer and not sent.
+     */
+    fun openOwnerSession(id: Long, seed: String? = null) {
         ownerSessionDialog = id
         ownerSession = null
         ownerSessionError = null
+        chatComposer = ChatComposer().let { if (!seed.isNullOrEmpty()) it.seed(seed) else it }
+        sessionHistoryOpen = false
+        // Subscribe first, then fetch once: the pushed updates carry the rest.
+        subscribe?.invoke()
         refreshOwnerSession()
+        if (chatChoices == null) raw("GET", "/sessions/choices", id = "osession-choices")
     }
 
     fun closeOwnerSession() {
         ownerSessionDialog = null
         ownerSession = null
         ownerSessionError = null
+        chatComposer = ChatComposer()
+        subscribe?.invoke()
     }
 
     private fun refreshOwnerSession() {
@@ -875,15 +897,209 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         raw("GET", "/sessions/$id", id = "osession:$id")
     }
 
+    /** Send a message now (the composer decides whether it is sent or queued: [submitChat]). */
     fun sendOwnerMessage(text: String) {
         val id = ownerSessionDialog ?: return
         if (text.isBlank()) return
+        ownerSession = ownerSession?.copy(working = true)
         raw("POST", "/sessions/$id/messages", id = "osession-send:$id", json = EditorJson.text(mapOf("text" to text)))
+    }
+
+    /** Return in the composer: send the draft, or queue it while a turn is in flight. */
+    fun submitChat() {
+        val s = ownerSession ?: return
+        if (!ChatControls.canWrite(s)) return
+        val step = chatComposer.submit(working = s.working)
+        chatComposer = step.composer
+        step.send?.let { sendOwnerMessage(it) }
+    }
+
+    /** The composer's field changed (a paste of terminal output is fenced). */
+    fun editChatDraft(new: String) {
+        val old = chatComposer.draft
+        if (old != new) chatComposer = chatComposer.draftChanged(old, new)
+    }
+
+    /** Stop the turn in flight; the session stays open. */
+    fun stopOwnerSession() {
+        val id = ownerSessionDialog ?: return
+        val s = ownerSession ?: return
+        if (!ChatControls.canStop(s)) return
+        raw("POST", "/sessions/$id/stop", id = "osession-stop:$id", json = "{}")
+    }
+
+    /** Change account, model, effort or access between turns (only the keys given). */
+    fun changeSessionSettings(account: String? = null, model: String? = null, effort: String? = null, access: String? = null) {
+        val id = ownerSessionDialog ?: return
+        val s = ownerSession ?: return
+        if (!ChatControls.canChangeSettings(s)) return
+        raw("POST", "/sessions/$id/settings", id = "osession-settings:$id", json = ChatChoices.settingsBody(account, model, effort, access))
     }
 
     fun endOwnerSession() {
         val id = ownerSessionDialog ?: return
         raw("POST", "/sessions/$id/end", id = "osession-end:$id", json = "{}")
+    }
+
+    /** The task page's Chat button: open the task's session (or create it) and show it. */
+    fun openTaskChat(task: Long, confirm: Boolean = false) {
+        chatStepRunning = null
+        chatOpenError = null
+        raw("POST", "/tasks/$task/owner-session", id = "osession-open:$task", json = if (confirm) "{\"confirm\":true}" else "{}")
+    }
+
+    /** The Active sessions panel's History entry: the ended sessions. */
+    fun showSessionHistory() {
+        sessionHistoryOpen = true
+        raw("GET", "/sessions?state=all", id = "osession-history")
+    }
+
+    fun reopenOwnerSession(id: Long) = raw("POST", "/sessions/$id/reopen", id = "osession-reopen:$id", json = "{}")
+
+    /** The title of a task the sidebar lists ("" when it does not). */
+    fun taskTitle(id: Long): String = sidebar?.sections?.firstNotNullOfOrNull { s -> s.rows.firstOrNull { it.id == id } }?.title ?: ""
+
+    /** A pushed `SessionUpdate`: rows by id, the live text, the turn's state. */
+    private fun applySessionUpdate(u: SessionUpdate) {
+        val t = ownerSession ?: return
+        if (u.session != ownerSessionDialog) return
+        val applied = t.apply(u)
+        ownerSession = applied.transcript
+        if (!applied.contiguous) refreshOwnerSession()
+        chatChanged(t.working)
+    }
+
+    /** A session changed in the transcript: send the next queued message when the turn ended. */
+    private fun chatChanged(wasWorking: Boolean) {
+        val s = ownerSession ?: return
+        if (s.ended) { chatComposer = chatComposer.clearQueue(); return }
+        if (wasWorking && !s.working) {
+            val step = chatComposer.turnEnded()
+            chatComposer = step.composer
+            step.send?.let { sendOwnerMessage(it) }
+        }
+    }
+
+    private fun handleChat(r: CommandResult) {
+        val id = r.id
+        if (id == "osession-choices" && r.ok) chatChoices = ChatChoices.parse(r.json)
+        if (id == "osession-history") sessionHistory = if (r.ok) SessionHistoryEntry.ended(r.json) else emptyList()
+        if (id.startsWith("osession:") && r.ok) {
+            // A late answer about another session is not this dialog's.
+            val t = OwnerSessionTranscript.parse(r.json)
+            if (t.id == ownerSessionDialog) {
+                val was = ownerSession?.working ?: false
+                ownerSession = t
+                chatChanged(was)
+            }
+        }
+        if (!r.ok && listOf("osession:", "osession-send:", "osession-stop:", "osession-settings:", "osession-reopen:").any { id.startsWith(it) }) ownerSessionError = r.error
+        // The daemon accepted it (or refused); the truth is one fetch away.
+        if (id.startsWith("osession-send:")) refreshOwnerSession()
+        if ((id.startsWith("osession-stop:") || id.startsWith("osession-settings:")) && r.ok) {
+            ownerSessionError = null
+            refreshOwnerSession()
+        }
+        if (id.startsWith("osession-end:") && r.ok) closeOwnerSession()
+        if (id.startsWith("osession-open:")) {
+            val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
+            if (opened != null) {
+                openOwnerSession(opened.id, seed = if (opened.created) opened.draft else null)
+            } else if (!r.ok && r.json.contains("\"step_running\"")) {
+                chatStepRunning = id.removePrefix("osession-open:").toLongOrNull()
+            } else if (!r.ok) {
+                ownerSessionError = r.error
+                chatOpenError = r.error
+            }
+        }
+        if (id.startsWith("osession-reopen:")) {
+            val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
+            if (opened != null) openOwnerSession(opened.id) else if (!r.ok) chatOpenError = r.error
+        }
+    }
+
+    // ---- Instructions dialog (s1685) ----
+
+    /** Click on (or Return on) an option: open the dialog when it has steps, and say whether it did. */
+    fun openInstructions(task: Long, card: DecisionCard, option: Int): Boolean {
+        var s = InstructionsState.open(task, card, option) ?: return false
+        instructionTicks[s.key]?.let { s = it.follow(card) }
+        instructions = s
+        instructionsError = null
+        return true
+    }
+
+    /** Read the card's current steps into the open dialog (a revision replaces the list). */
+    fun followInstructions(card: DecisionCard) {
+        val s = instructions ?: return
+        val next = s.follow(card)
+        instructions = next
+        instructionTicks[next.key] = next
+    }
+
+    /** A tick, skip or change in the dialog. */
+    fun mutateInstructions(f: (InstructionsState) -> InstructionsState) {
+        val s = instructions ?: return
+        val next = f(s)
+        instructions = next
+        instructionTicks[next.key] = next
+    }
+
+    /** Close keeps the ticks for this card; the steps chat, if one is open, is closed with it. */
+    fun closeInstructions() {
+        instructions?.let { instructionTicks[it.key] = it }
+        instructions = null
+        stepsChatFirstMessage = null
+        if (ownerSessionDialog != null) closeOwnerSession()
+    }
+
+    /** "Done: send answer": the answer with `steps_run`. Nothing is sent until every step is ticked. */
+    fun sendInstructionsAnswer(context: String = "") {
+        val s = instructions ?: return
+        if (s.canSend) finishInstructions(s, true, context)
+    }
+
+    /** "Answer without doing them", after the dialog's confirmation. */
+    fun answerWithoutSteps(context: String = "") {
+        val s = instructions ?: return
+        finishInstructions(s, false, context)
+    }
+
+    private fun finishInstructions(s: InstructionsState, withSteps: Boolean, context: String) =
+        send(Command(id = "answer-steps:${s.task}", answer = s.answer(context, withSteps)))
+
+    /** The owner writes in the dialog's chat: the steps session is opened now (the first time), and the message goes into it once it is open. */
+    fun writeToStepsChat(text: String) {
+        val s = instructions ?: return
+        if (text.isBlank()) return
+        val open = s.session
+        if (open != null && ownerSessionDialog == open) { sendOwnerMessage(text); return }
+        stepsChatFirstMessage = text
+        raw("POST", "/cards/${s.task}/${s.option}/steps-session", id = "steps-session:${s.task}", json = "{}")
+    }
+
+    private fun handleInstructions(r: CommandResult) {
+        if (r.id.startsWith("answer-steps:")) {
+            if (r.ok) {
+                instructions?.let { instructionTicks.remove(it.key) }
+                instructions = null
+                instructionsError = null
+                if (ownerSessionDialog != null) closeOwnerSession()
+            } else {
+                instructionsError = r.error
+            }
+        }
+        if (r.id.startsWith("steps-session:")) {
+            val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
+            if (opened != null) {
+                mutateInstructions { it.copy(session = opened.id) }
+                openOwnerSession(opened.id)
+                stepsChatFirstMessage?.let { stepsChatFirstMessage = null; sendOwnerMessage(it) }
+            } else if (!r.ok) {
+                stepsChatFirstMessage = null
+                instructionsError = r.error
+            }
+        }
     }
 
     fun closeSshKeys() {
@@ -1173,6 +1389,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             lastSeq = max(lastSeq, s.seq)
             s.views.forEach(::apply)
         }
+        m.session_update?.let(::applySessionUpdate)
         m.events?.let { e -> e.events.lastOrNull()?.let { lastSeq = max(lastSeq, it.seq) } }
         m.view?.let { u ->
             // A view older than one already applied (out-of-order arrival) is stale: drop it.
@@ -1195,10 +1412,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                     is OpenSession.Decision.Failed -> sessionNotice = d.why
                 }
             }
-            if (r.id.startsWith("osession:") && r.ok) ownerSession = OwnerSessionTranscript.parse(r.json)
-            if ((r.id.startsWith("osession:") || r.id.startsWith("osession-send:")) && !r.ok) ownerSessionError = r.error
-            if (r.id.startsWith("osession-send:") && r.ok) refreshOwnerSession()
-            if (r.id.startsWith("osession-end:") && r.ok) closeOwnerSession()
+            handleChat(r)
+            handleInstructions(r)
             if (r.id.startsWith("ssh-keys:")) { if (r.ok) sshKeys = SshKeyList.parse(r.json) else sshKeyResult = r.error }
             if (r.id.startsWith("ssh-key:")) {
                 sshKeyBusy = false
@@ -1271,8 +1486,6 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.header_?.let {
             header = it
             noteMonitorBuild()
-            // An open dialog follows the session: a reply arrives as a new header.
-            if (ownerSessionDialog != null) refreshOwnerSession()
         }
         v.sidebar?.let { sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {

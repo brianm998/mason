@@ -1,0 +1,14 @@
+# 1770: A base check runs what really failed, in a slot, and ends with its task
+
+Status: accepted (stage 1780, made by hand while the pipeline was stalled).
+
+On 2026-12-07 four test steps waited for one base check: another task's, which ran all 953 exit scripts one at a time on this Mac at about 2800% CPU while the Mac was held for heat, long after that task had gone back to developing. Its "failures" were mostly `FAIL sNNN (not run: out of time; ...)`: not failures, and not script ids, so the rerun filter could not narrow and the whole command ran. Killed at its limit it cached nothing, so each waiting task would have repeated it.
+
+## What changed
+
+- **Not run is not a failure.** Such results are never sent to the base check or excused (`exhausted::ran` is the one test, and now also reads `NOT RUN sNNN`). They stay in the step's verdict as before.
+- **Exit scripts by id.** A command that runs `run-changed-exit-scripts.sh` is run at the base only as `MASON_EXIT_ONLY` of the real failed script ids (a list the command already has is replaced). With no id left the base check is skipped and the step log says so. The same command builder serves the last-round and repeat checks. Any other command is run as the step's own rerun is (narrowed by `rerun_filter`, else whole): the step already ran that same whole command, so a base run is no bigger than one of its runs. That case is kept on purpose.
+- **Slot and heat.** A base run on this Mac takes a `test-suite` slot first (never converted to GitHub runner units), so the heat hold and the limits of the machine apply and it appears in `mason resources`; it is listed in `mason hosts`. A step whose own lease already holds that slot does not take another. A run on a node where the red was found (suites) is unchanged. Not done: running a command-step's base check on GitHub; its red has no recorded node, and that is a larger change.
+- **Ends with its task.** A waiting task polls whether its step run is still the task's open one and gives up; a running base command is killed (process group) once it is not, the worktree removed and the lock released.
+- **Lock per key.** One lock for each (project, base commit, command key) replaces the global one, in the command path, the last-round check and the suite base profile. Tasks with the same key still wait for one run and share its cached result, with the same "Waiting for the base check: #N is running ..." text. Different keys run at once, bounded by the slots.
+- **Out of time.** A run stopped at its limit records that, in memory, under its key, which contains the base commit. The next task with that key skips the excuse with a log line instead of starting the same run. The base moving makes a new key. A restart forgets it, so one more try then; that is deliberate, to keep the record from outliving a changed command or machine.

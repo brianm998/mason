@@ -18,12 +18,21 @@ fn path(dir: &Path) -> PathBuf {
 
 /// Append an owner's note, with the time and the step the retry started from.
 pub fn append(dir: &Path, at_ms: u64, step: &str, note: &str) {
+    append_as(dir, at_ms, step, note, "owner", "");
+}
+
+/// The step an owner's `mason task note` is filed under (not tied to a retry).
+pub const NOTE_STEP: &str = "note";
+
+/// Append a note with its kind (`owner`, later `refine` and `reporter`) and who wrote it.
+pub fn append_as(dir: &Path, at_ms: u64, step: &str, note: &str, kind: &str, by: &str) {
     let note = note.trim();
     if note.is_empty() {
         return;
     }
     let _ = std::fs::create_dir_all(dir);
-    let line = json!({"at_ms": at_ms, "step": step, "note": note}).to_string();
+    let line =
+        json!({"at_ms": at_ms, "step": step, "note": note, "kind": kind, "by": by}).to_string();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -56,6 +65,11 @@ pub fn block(dir: &Path) -> Option<String> {
 }
 
 pub fn render(notes: &[Value]) -> Option<String> {
+    // A reporter's words are outside text: they are never in the owner section.
+    let notes: Vec<&Value> = notes
+        .iter()
+        .filter(|n| n["kind"].as_str() != Some("reporter"))
+        .collect();
     if notes.is_empty() {
         return None;
     }
@@ -63,11 +77,15 @@ pub fn render(notes: &[Value]) -> Option<String> {
         "=== Owner decisions on this task ===\nThe owner gave these notes when retrying this task. They are the owner's decisions: where one conflicts with the task text above, the note wins (a reduced scope, an accepted deviation). Judge and work against them.\n",
     );
     for n in notes {
-        s.push_str(&format!(
-            "- (at the `{}` step) {}\n",
-            n["step"].as_str().unwrap_or("?"),
-            n["note"].as_str().unwrap_or("").trim()
-        ));
+        let text = n["note"].as_str().unwrap_or("").trim();
+        if n["step"].as_str() == Some(NOTE_STEP) {
+            s.push_str(&format!("- (owner note) {text}\n"));
+        } else {
+            s.push_str(&format!(
+                "- (at the `{}` step) {text}\n",
+                n["step"].as_str().unwrap_or("?")
+            ));
+        }
     }
     s.push_str("=== end of owner decisions ===");
     Some(s)
@@ -90,7 +108,13 @@ mod tests {
         assert!(b.contains("Owner decisions on this task"));
         assert!(b.contains("the note wins"));
         assert!(b.find("scope is reduced") < b.find("deviation accepted"));
-        assert_eq!(clear(d.path()), 2);
+        append_as(d.path(), 4, NOTE_STEP, "look in x.rs", "owner", "me");
+        append_as(d.path(), 5, NOTE_STEP, "from outside", "reporter", "them");
+        let b = block(d.path()).unwrap();
+        assert!(b.contains("- (owner note) look in x.rs"));
+        assert!(!b.contains("from outside"));
+        assert_eq!(list(d.path()).len(), 4);
+        assert_eq!(clear(d.path()), 4);
         assert!(block(d.path()).is_none());
     }
 }

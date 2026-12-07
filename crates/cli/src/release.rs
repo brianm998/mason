@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json]";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json]";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -19,6 +19,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
         "list" => list(a, d, json_out),
         "show" => show(a, d, json_out),
         "secrets" => secrets(a, d, json_out),
+        "version" => version(a, d, json_out),
         other => die(&format!("no release command {other:?}\n       {COMMANDS}")),
     }
 }
@@ -137,6 +138,32 @@ pub fn format_secrets(r: &Value) -> String {
         out.push_str("no trains\n");
     }
     out
+}
+
+fn version(a: &mut Args, d: &Daemon, json_out: bool) {
+    let train = a.opt("--train");
+    let check = a.opt("--check");
+    let project = a
+        .pos()
+        .unwrap_or_else(|| die("which project? mason release version <project>"));
+    finish(a);
+    let mut path = format!("/releases/version?project={}", enc(&project));
+    if let Some(t) = &train {
+        path.push_str(&format!("&train={}", enc(t)));
+    }
+    if let Some(c) = &check {
+        path.push_str(&format!("&check={}", enc(c)));
+    }
+    let r = or_die(d.call("GET", &path, None));
+    if json_out {
+        println!("{r:#}");
+    } else {
+        print!("{}", mason_pipeline::format_version(&r));
+    }
+    // A refused typed version is a failed command, so a script can test it.
+    if r["check"]["ok"] == Value::Bool(false) {
+        std::process::exit(1);
+    }
 }
 
 fn s(v: &Value) -> &str {
