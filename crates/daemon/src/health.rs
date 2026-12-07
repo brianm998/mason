@@ -505,8 +505,8 @@ pub fn working_session(d: &Daemon) -> Option<mason_store::owner_sessions::OwnerS
 }
 
 /// End a health session that has waited for the owner longer than `[health] needs_owner_ttl_m`
-/// as `timed_out`, with an alert. Its keys are fresh again: `tick` ignores `handled` rows of
-/// a timed-out session.
+/// as `timed_out`, with an alert. Its keys are fresh again, except that `tick` keeps a key
+/// handled for `[health] needs_owner_repeat_h` while the finding's text is unchanged (task 1986).
 pub fn expire_waiting(d: &Arc<Daemon>, now: u64) {
     let ttl = d.cfg.health.needs_owner_ttl_m.saturating_mul(60_000);
     for s in d.store.open_owner_sessions().unwrap_or_default() {
@@ -541,6 +541,105 @@ pub fn expire_waiting(d: &Arc<Daemon>, now: u64) {
     }
 }
 
+/// What a finding says, for telling whether it changed since a session handled it. Runs of
+/// digits are folded to `N`: ages and counts grow every check and are not a change of fact.
+fn finding_text(f: &Finding) -> String {
+    let raw = format!(
+        "{}\n{}\n{}",
+        f.severity.name(),
+        f.summary,
+        f.evidence.join("\n")
+    );
+    let mut out = String::with_capacity(raw.len());
+    let mut in_num = false;
+    for c in raw.chars() {
+        if c.is_ascii_digit() {
+            if !in_num {
+                out.push('N');
+            }
+            in_num = true;
+        } else {
+            out.push(c);
+            in_num = false;
+        }
+    }
+    out
+}
+
+/// Keys of timed-out `needs_owner` sessions that are still unchanged and inside the repeat
+/// horizon: they stay handled, so the owner is not asked the same question again.
+fn unanswered_keys(d: &Daemon, findings: &[Finding], now: u64) -> Vec<String> {
+    let horizon = d.cfg.health.needs_owner_repeat_h.saturating_mul(3_600_000);
+    let timed: Vec<(Option<u64>, u64)> = d
+        .store
+        .health_since(&["timed_out"], now.saturating_sub(horizon))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.session, r.at_ms))
+        .collect();
+    if timed.is_empty() {
+        return vec![];
+    }
+    let rows = d
+        .store
+        .health_since(
+            &["evidence"],
+            now.saturating_sub(horizon.saturating_add(DAY_MS)),
+        )
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for f in findings {
+        let text = finding_text(f);
+        let held = rows.iter().any(|r| {
+            r.key == f.key
+                && r.detail == text
+                && timed
+                    .iter()
+                    .any(|(s, at)| *s == r.session && now.saturating_sub(*at) < horizon)
+        });
+        if held {
+            out.push(f.key.clone());
+        }
+    }
+    out
+}
+
+/// The questions earlier sessions asked about `keys` that nobody answered.
+fn unanswered_questions(d: &Daemon, keys: &[&str], now: u64) -> Vec<(u64, String)> {
+    let horizon = d.cfg.health.needs_owner_repeat_h.saturating_mul(3_600_000);
+    let since = now.saturating_sub(horizon);
+    let timed: Vec<Option<u64>> = d
+        .store
+        .health_since(&["timed_out"], since)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.session)
+        .collect();
+    let handled = d.store.health_since(&["handled"], 0).unwrap_or_default();
+    let mut out: Vec<(u64, String)> = Vec::new();
+    for v in d
+        .store
+        .health_since(&["verdict"], since)
+        .unwrap_or_default()
+    {
+        if !timed.contains(&v.session)
+            || !handled
+                .iter()
+                .any(|h| h.session == v.session && keys.contains(&h.key.as_str()))
+        {
+            continue;
+        }
+        let j: Value = serde_json::from_str(&v.detail).unwrap_or(Value::Null);
+        if let Some(q) = j["question"].as_str().filter(|q| !q.is_empty()) {
+            if !out.iter().any(|(_, o)| o == q) {
+                out.push((v.at_ms, q.to_string()));
+            }
+        }
+    }
+    let n = out.len();
+    out.split_off(n.saturating_sub(3))
+}
+
 /// One check at `now`. Callable directly: tests drive it with a time of their own.
 pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
     let (_facts, findings) = report(d, now);
@@ -571,6 +670,11 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         .into_iter()
         .filter(|r| !timed_out.contains(&r.session))
         .map(|r| (r.key, r.at_ms))
+        .chain(
+            unanswered_keys(d, &findings, now)
+                .into_iter()
+                .map(|k| (k, now)),
+        )
         .collect();
     // A task that is stuck on its own gets its own agent once its finding has stood a whole
     // cooldown (task 1111); the pipeline-wide session below still sees the finding.
@@ -630,6 +734,9 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         let _ = d
             .store
             .add_health("handled", &f.key, Some(sid), &f.summary, now);
+        let _ = d
+            .store
+            .add_health("evidence", &f.key, Some(sid), &finding_text(f), now);
     }
     let _ = d.store.add_health(
         "session",
@@ -847,6 +954,21 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
         );
     }
     s.push_str(&crate::proposals::held_prompt(d));
+    let keys: Vec<&str> = fresh.iter().map(|f| f.key.as_str()).collect();
+    let asked = unanswered_questions(d, &keys, now);
+    if !asked.is_empty() {
+        s.push_str("\n# Questions already asked, with no answer\n");
+        for (at, q) in &asked {
+            s.push_str(&format!(
+                "Already asked {} min ago, no answer: {q}\n",
+                now.saturating_sub(*at) / 60_000
+            ));
+        }
+        s.push_str(
+            "Do not ask the owner again unless the facts changed: choose `proposed`, `acted` or \
+             `false_alarm`.\n",
+        );
+    }
     s.push_str("\n# New since the last session\n");
     for f in fresh {
         s.push_str(&format!("- `{}`\n", f.key));

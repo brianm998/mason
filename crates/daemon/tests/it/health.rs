@@ -495,6 +495,12 @@ fn a_needs_owner_session_does_not_block_a_new_finding_and_times_out() {
     // Past the TTL both waiting sessions end as timed_out and their keys are fresh again.
     let late = now + 3 * H;
     let tick = health::tick(&d, late);
+    assert!(
+        !tick.fresh.contains(&format!("stuck:task:{}", t.0)),
+        "still held"
+    );
+    // Past needs_owner_repeat_h (12) the key is fresh again.
+    let tick = health::tick(&d, now + 16 * H);
     for id in [sid, sid2] {
         assert_eq!(d.store.owner_session(id).unwrap().unwrap().state, "ended");
     }
@@ -504,6 +510,33 @@ fn a_needs_owner_session_does_not_block_a_new_finding_and_times_out() {
         "{:?}",
         tick.fresh
     );
+}
+
+#[test]
+fn a_timed_out_question_is_not_asked_again_and_the_prompt_names_it() {
+    let ask = submit(json!({"summary": "s",
+        "needs_owner": {"question": "Cancel the slow one?", "recommendation": "Cancel it"}}));
+    let (_s, d, t, _g) = world_cfg(
+        json!([ask.clone(), ask]),
+        "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
+        |c| c.health.needs_owner_ttl_m = 0,
+    );
+    let now = later();
+    let sid = health::tick(&d, now).session.unwrap();
+    wait_verdict(&d, sid);
+    // The session times out on the next tick; its key stays handled.
+    let tick = health::tick(&d, now + H);
+    assert_eq!(d.store.owner_session(sid).unwrap().unwrap().state, "ended");
+    assert!(tick.session.is_none(), "{tick:?}");
+    assert!(!tick.fresh.contains(&format!("stuck:task:{}", t.0)));
+    let tick = health::tick(&d, now + 2 * H);
+    assert!(tick.session.is_none());
+    // The prompt for a later session carries the earlier question.
+    let (_x, findings) = health::report(&d, now + 2 * H);
+    let key = format!("stuck:task:{}", t.0);
+    let fresh: Vec<_> = findings.iter().filter(|f| f.key == key).cloned().collect();
+    let p = health::prompt(&d, &findings, &fresh, now + 2 * H);
+    assert!(p.contains("no answer: Cancel the slow one?"), "{p}");
 }
 
 #[test]
