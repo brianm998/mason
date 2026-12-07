@@ -3,9 +3,9 @@
 
 //! Decision 1709: a develop check (`run_check` name `tests`) runs, of the exit scripts, only the
 //! ones its own change adds or edits and the ones that were red for the task; the test step runs
-//! its own selection as before. The exit runner here is a fixture that records the
-//! `MASON_EXIT_ONLY` it was started with, one line per run, so a run of the check and a run of the
-//! test step are told apart by order and by the line, never by time.
+//! the same list since decision 1762 (`test_step_own_exits`). The exit runner here is a fixture
+//! that records the `MASON_EXIT_ONLY` it was started with, one line per run, so a run of the check
+//! and a run of the test step are told apart by order and by the line, never by time.
 
 use crate::support;
 use mason_core::*;
@@ -128,13 +128,13 @@ fn a_check_runs_only_the_scripts_its_change_adds_and_the_test_step_selects_for_i
     let fx = start(ADDS_A_SCRIPT, json!({"name": "tests"}));
     let logs = fx.logs_with("exit-scripts: passed");
     assert!(
-        logs.contains("exit-scripts: 1 script(s): your own (s40). The scripts your change may affect run in the test step, not here."),
+        logs.contains("exit-scripts: 1 script(s): your own (s40). The test step runs the same; the scripts your change may affect run in the landing batch."),
         "{logs}"
     );
-    // The check's run was told its script; the test step's run (the second) was not.
+    // The check's run was told its script, and so was the test step's (the second, decision 1762).
     let runs = fx.runs_when(2);
     assert_eq!(runs[0], "only=scripts/exit/s40.sh", "{runs:?}");
-    assert_eq!(runs[1], "only=unset", "{runs:?}");
+    assert_eq!(runs[1], "only=scripts/exit/s40.sh", "{runs:?}");
     // A few scripts are not kept as the suite's green.
     let greens = mason_daemon::greenreuse::load(&fx.d.task_dir(fx.t));
     assert!(!greens.contains_key("exit-scripts"), "{greens:?}");
@@ -144,13 +144,10 @@ fn a_check_runs_only_the_scripts_its_change_adds_and_the_test_step_selects_for_i
 fn a_check_of_a_change_with_no_exit_script_runs_none_and_says_the_test_step_does() {
     let fx = start("echo hello > hello.txt", json!({"name": "tests"}));
     let logs = fx.logs_with("exit-scripts: not run here, your change adds or edits no exit script");
-    assert!(
-        logs.contains("the test step runs the ones it may affect."),
-        "{logs}"
-    );
-    // The only run is the test step's own selection.
+    assert!(logs.contains("the test step runs none either"), "{logs}");
+    // The only run is the test step's, told it has no script to run.
     let runs = fx.runs_when(1);
-    assert_eq!(runs, ["only=unset"], "{runs:?}");
+    assert_eq!(runs, ["only=scripts/exit/(none)"], "{runs:?}");
 }
 
 #[test]
@@ -160,6 +157,8 @@ fn a_check_that_asks_for_everything_keeps_the_suites_own_selection() {
         json!({"name": "tests", "full": true, "why": "test"}),
     );
     fx.logs_with("exit-scripts: passed");
-    let runs = fx.runs_when(1);
+    // The check keeps the suite's own selection; the test step's run follows its own list.
+    let runs = fx.runs_when(2);
     assert_eq!(runs[0], "only=unset", "{runs:?}");
+    assert_eq!(runs[1], "only=scripts/exit/(none)", "{runs:?}");
 }
