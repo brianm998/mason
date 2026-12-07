@@ -410,6 +410,12 @@ fn batch_counts(batches: &[(String, String)]) -> Value {
         "red": batches.iter().filter(|(p, n)| p != "landed" && matches!(p.as_str(), "red" | "parked" | "failed") && !timed(n)).count(),
         "timed_out": batches.iter().filter(|(_, n)| timed(n)).count(),
         "timed_out_twice": batches.iter().filter(|(_, n)| held(n)).count(),
+        // Landings by mode (#1673): alone under `verify = "after"`, or in a batch.
+        "landed_by_mode": {
+            "alone": batches.iter().filter(|(p, n)| p == "landed" && n.contains(crate::landing::LANDED_ALONE)).count(),
+            "batched": batches.iter().filter(|(p, n)| p == "landed" && !n.contains(crate::landing::LANDED_ALONE)).count(),
+        },
+        "post_land_reds": batches.iter().filter(|(_, n)| n.contains(crate::landing::POST_LAND_RED)).count(),
     })
 }
 

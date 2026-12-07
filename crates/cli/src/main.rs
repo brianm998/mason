@@ -4926,6 +4926,15 @@ fn print_report(r: &serde_json::Value) {
             "landing batches: {}  landed {}  red {}  timed out {} (twice {})",
             b["total"], b["landed"], b["red"], b["timed_out"], b["timed_out_twice"]
         );
+        let m = &b["landed_by_mode"];
+        if m["alone"].as_u64().is_some_and(|n| n > 0)
+            || b["post_land_reds"].as_u64().is_some_and(|n| n > 0)
+        {
+            println!(
+                "  landed alone (verify after) {}  in a batch {}  post-land reds {}",
+                m["alone"], m["batched"], b["post_land_reds"]
+            );
+        }
     }
     println!(
         "host losses {}  flaky sightings {}  open debts {}",

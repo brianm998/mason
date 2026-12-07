@@ -993,6 +993,10 @@ public nonisolated struct Mason_V1_Answer: Sendable {
   /// The owner's added words (the card's "Add context" field); empty: none. Additive (#1046).
   public var context: String = String()
 
+  /// What the owner did with the picked option's owner steps, as a JSON object
+  /// `{version, session?, steps: [{status, note?}]}`; empty: none. Additive (#1624).
+  public var stepsRun: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -6846,7 +6850,7 @@ nonisolated extension Mason_V1_Reject: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Answer"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}answer\0\u{3}card_hash\0\u{1}context\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}answer\0\u{3}card_hash\0\u{1}context\0\u{3}steps_run\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -6858,6 +6862,7 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
       case 2: try { try decoder.decodeSingularStringField(value: &self.answer) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.cardHash) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.context) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.stepsRun) }()
       default: break
       }
     }
@@ -6876,6 +6881,9 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if !self.context.isEmpty {
       try visitor.visitSingularStringField(value: self.context, fieldNumber: 4)
     }
+    if !self.stepsRun.isEmpty {
+      try visitor.visitSingularStringField(value: self.stepsRun, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -6884,6 +6892,7 @@ nonisolated extension Mason_V1_Answer: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if lhs.answer != rhs.answer {return false}
     if lhs.cardHash != rhs.cardHash {return false}
     if lhs.context != rhs.context {return false}
+    if lhs.stepsRun != rhs.stepsRun {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
