@@ -44,7 +44,10 @@ fn live_tokens(
     d: &std::sync::Arc<mason_daemon::Daemon>,
     t: TaskId,
 ) -> Option<mason_core::progress::Tokens> {
-    d.progress_of_task(t).iter().find_map(|p| p.token_total())
+    d.progress_of_task(t)
+        .iter()
+        .find(|p| p.step == "develop")
+        .and_then(|p| p.token_total())
 }
 
 #[test]
@@ -72,15 +75,19 @@ fn a_running_steps_cell_gains_tokens_before_it_ends() {
     );
     assert_eq!((seen.input, seen.output), (Some(4), Some(50)), "{seen:?}");
     // The cell the monitors get carries it, with the output figures free of stream events.
-    let p = d.progress_of_task(t).pop().unwrap();
+    let p = d
+        .progress_of_task(t)
+        .into_iter()
+        .find(|p| p.step == "develop")
+        .expect("the develop step's record");
     let cell = mason_daemon::progress::cell_of(&p, mason_protocol::CellState::Part, "running");
     let k = cell.tokens.expect("the cell has tokens");
     assert!(k.has_input && k.has_output && k.has_cache_read && k.has_cache_write);
     assert!(!k.has_cost, "a subscription account has no cost");
     assert!(
-        !p.partial
-            .values()
-            .any(|b| b.starts_with(b"{\"type\":\"stream_event\"")),
+        !p.pending_log
+            .iter()
+            .any(|l| l.starts_with("{\"type\":\"stream_event\"")),
         "stream events are not kept as output"
     );
     // Let the step finish.
