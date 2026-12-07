@@ -1802,6 +1802,11 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             crate::remote::executor_global(d, &p.id),
             crate::remote::Executor::GitHub { .. }
         ) && crate::remote::site_for(d, &p.id, &p.path).is_some();
+        // `[nodes] coordinator_only`: a map that GitHub does not make is not made here.
+        if !remote && crate::place::coordinator_only(d) {
+            tracing::debug!("coverage map: not started: {}", crate::place::COORDINATES);
+            continue;
+        }
         let c = d.broker.compilation();
         if remote {
             if d.broker

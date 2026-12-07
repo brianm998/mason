@@ -425,8 +425,9 @@ fn remote_only_projects(d: &Daemon) -> (Vec<String>, usize) {
         .values()
         .filter(|p| {
             let (mode, _) = crate::place::project_effective(d, &p.id);
-            mode == crate::place::Mode::Remote
-                && !p.services.remote.as_ref().is_some_and(|r| r.fallback_local)
+            crate::place::coordinator_only(d)
+                || (mode == crate::place::Mode::Remote
+                    && !p.services.remote.as_ref().is_some_and(|r| r.fallback_local))
         })
         .map(|p| p.id.clone())
         .collect();

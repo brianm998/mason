@@ -83,20 +83,28 @@ pub fn key(workflow: &str, job: &str) -> String {
 
 /// The shard prefix of a matrix job named `name (os, N)`: `name (os, `. `None` for a job that
 /// does not end in a shard number.
-fn shard_prefix(job: &str) -> Option<&str> {
+fn shard_prefix(job: &str) -> Option<(&str, &'static str)> {
+    // `name · shard N: <features>`: the group is `name · shard *`.
+    if let Some(i) = job.find(" · shard ") {
+        let rest = &job[i + " · shard ".len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && (rest[digits..].is_empty() || rest[digits..].starts_with(':')) {
+            return Some((&job[..i + " · shard ".len()], ""));
+        }
+    }
     let inner = job.strip_suffix(')')?;
     let (head, n) = inner.rsplit_once(", ")?;
     if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(&job[..head.len() + 2])
+    Some((&job[..head.len() + 2], ")"))
 }
 
 /// The key shared by the shards of one matrix job: `CI/exit-scripts (ubuntu-latest, *)` for
 /// `CI/exit-scripts (ubuntu-latest, 5)`; any other job's own key.
 pub fn group_key(workflow: &str, job: &str) -> String {
     match shard_prefix(job) {
-        Some(p) => format!("{workflow}/{p}*)"),
+        Some((p, tail)) => format!("{workflow}/{p}*{tail}"),
         None => key(workflow, job),
     }
 }
@@ -107,7 +115,9 @@ fn names_job(text: &str, workflow: &str, job: &str) -> bool {
         return true;
     }
     match shard_prefix(job) {
-        Some(p) => text.contains(&format!("{workflow}/{p}")),
+        // The group key, or an old per-shard key (`workflow/name · shard N`) of any shard.
+        // (The group key starts with the same prefix, so one test covers both.)
+        Some((p, _)) => text.contains(&format!("{workflow}/{p}")),
         None => false,
     }
 }
@@ -2428,6 +2438,56 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].also.len(), 2);
         assert!(f[0].auto);
+    }
+
+    const D1: &str = "desktop (windows-2022) · shard 1: a, b";
+    const D3: &str = "desktop (windows-2022) · shard 3: c";
+
+    #[test]
+    fn dot_shard_jobs_share_a_group_key() {
+        assert_eq!(group_key("CI", D1), "CI/desktop (windows-2022) · shard *");
+        assert_eq!(group_key("CI", D1), group_key("CI", D3));
+        assert_ne!(
+            group_key("CI", D1),
+            group_key("CI", "desktop (macos-14) · shard 1: a, b")
+        );
+        assert_eq!(group_key("CI", "x (ubuntu, 5)"), "CI/x (ubuntu, *)");
+        assert_eq!(group_key("CI", "plain"), "CI/plain");
+    }
+
+    #[test]
+    fn two_red_dot_shards_give_one_filing() {
+        let mut s = State::default();
+        let green = [(D1, "success"), (D3, "success")];
+        let red = [(D1, "failure"), (D3, "failure")];
+        auto_go(&mut s, &[run(1, "CI", "success", &green)], &none(), 0);
+        auto_go(&mut s, &[run(2, "CI", "failure", &red)], &none(), 0);
+        let f = auto_go(&mut s, &[run(3, "CI", "failure", &red)], &none(), 0);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].also, vec![D3.to_string()]);
+    }
+
+    #[test]
+    fn dot_shards_of_different_systems_stay_separate() {
+        let mut s = State::default();
+        let m1 = "desktop (macos-14) · shard 1: a, b";
+        let green = [(D1, "success"), (m1, "success")];
+        let red = [(D1, "failure"), (m1, "failure")];
+        auto_go(&mut s, &[run(1, "CI", "success", &green)], &none(), 0);
+        auto_go(&mut s, &[run(2, "CI", "failure", &red)], &none(), 0);
+        let f = auto_go(&mut s, &[run(3, "CI", "failure", &red)], &none(), 0);
+        assert_eq!(f.len(), 2);
+    }
+
+    #[test]
+    fn a_title_with_an_old_per_shard_key_covers_the_job() {
+        let old = "CI/desktop (windows-2022) · shard 1 red";
+        assert!(names_job(old, "CI", D3));
+        assert!(names_job(old, "CI", D1));
+        let group = "CI/desktop (windows-2022) · shard * red";
+        assert!(names_job(group, "CI", D3));
+        assert!(!names_job("CI/desktop (macos-14) · shard 1", "CI", D1));
+        assert!(names_job("CI/x (ubuntu, 2) red", "CI", "x (ubuntu, 5)"));
     }
 
     #[test]

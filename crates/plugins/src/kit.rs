@@ -13,6 +13,9 @@
 //! 7. `refuses bad config`: settings the schema forbids get an error answer;
 //! 8. `shutdown`: it answers `shutdown` and exits.
 //!
+//! A plugin that provides `notice:<name>` also gets `notice.check` (called with an empty project
+//! folder, the answer's shape checked); `notice.act` is reported as not applicable.
+//!
 //! A check that cannot run because an earlier one failed is reported as failed, saying why.
 
 use crate::host::{self, CallError, Launch, Plugin, StepRequest};
@@ -189,6 +192,53 @@ pub fn plugin_kit(dir: &Path, timeout: Duration) -> Vec<Check> {
         ));
     }
 
+    // notices: `notice.check` on an empty project folder must answer in shape. `notice.act`
+    // does what the button means, so the kit never calls it.
+    let notices: Vec<&str> = m
+        .extras
+        .iter()
+        .filter_map(|e| e.strip_prefix("notice:"))
+        .collect();
+    let mut alive = true;
+    if !notices.is_empty() {
+        // An empty folder of its own, so a check that looks around finds nothing.
+        let empty = std::env::temp_dir().join(format!(
+            "mason-notice-kit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::create_dir_all(&empty);
+        let project_dir = empty.to_string_lossy().into_owned();
+        for n in &notices {
+            match p.call(
+                "notice.check",
+                &json!({"project": "kit", "project_dir": project_dir}),
+                timeout,
+            ) {
+                Ok(v) => match crate::rpc::check_notice(&v) {
+                    Ok(()) => out.push(pass("notice.check", format!("{n}: {v}"))),
+                    Err(e) => out.push(fail("notice.check", format!("{n}: {e}; it said {v}"))),
+                },
+                Err(e) => {
+                    if matches!(e, CallError::Timeout(_) | CallError::Closed(_)) {
+                        alive = false;
+                    }
+                    out.push(fail("notice.check", format!("{n}: {e}")));
+                    if !alive {
+                        break;
+                    }
+                }
+            }
+            out.push(pass(
+                "notice.act",
+                format!("{n}: not applicable; it has side effects, so the kit does not call it"),
+            ));
+        }
+        let _ = std::fs::remove_dir(&empty);
+    }
+
     // A plugin that provides adapters, a parser or an environment and no step type has no
     // `step.run` to try; its methods are exercised by the adapter kits.
     if m.step_types.is_empty() {
@@ -198,9 +248,13 @@ pub fn plugin_kit(dir: &Path, timeout: Duration) -> Vec<Check> {
                 "provides no step type; the adapter kits exercise it",
             ));
         }
-        match p.shutdown(timeout) {
-            Ok(()) => out.push(pass("shutdown", "answered and exited")),
-            Err(e) => out.push(fail("shutdown", e)),
+        if alive {
+            match p.shutdown(timeout) {
+                Ok(()) => out.push(pass("shutdown", "answered and exited")),
+                Err(e) => out.push(fail("shutdown", e)),
+            }
+        } else {
+            out.push(blocked("shutdown", "the plugin stopped answering earlier"));
         }
         return out;
     }
@@ -216,7 +270,6 @@ pub fn plugin_kit(dir: &Path, timeout: Duration) -> Vec<Check> {
         env: json!({}),
     };
     let good = schema::sample_config(&declared);
-    let mut alive = true;
     let mut notes: Vec<Value> = vec![];
     let ran = host::step_run_noting(&mut p, &req(good.clone()), timeout, &mut |v| {
         notes.push(v.clone())

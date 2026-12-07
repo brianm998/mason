@@ -731,7 +731,9 @@ fn run_hosted_resuming(
         }
         // A project that may not run this here (`remote` mode, fallback none) does not: GitHub,
         // then a node with room, then a wait. Nothing takes a local slot or starts a step host.
-        if let Some((task, suite)) = place {
+        // Under `[nodes] coordinator_only` that holds for every run, a suite or not.
+        if place.is_some() || crate::place::coordinator_only(d) {
+            let task = place.and_then(|(t, _)| t);
             if crate::hostedcheck::stays_off_for(d, project, task.map(|t| t.0)) {
                 let ran = off_machine_until_placed(
                     d,
@@ -748,7 +750,7 @@ fn run_hosted_resuming(
                     place,
                     cover,
                     &mut refused,
-                    suite,
+                    place.map(|(_, s)| s),
                 )?;
                 return Ok(ran);
             }
@@ -881,10 +883,10 @@ fn off_machine_until_placed(
     place: Option<(Option<TaskId>, &Suite)>,
     cover: &Cover,
     refused: &mut Option<String>,
-    suite: &Suite,
+    suite: Option<&Suite>,
 ) -> Result<Ran, String> {
     use crate::remote as rm;
-    let build = suite.build.as_deref();
+    let build = suite.and_then(|s| s.build.as_deref());
     let step = crate::node_exec::poll_interval();
     let mut failed = 0u32;
     loop {
@@ -913,43 +915,17 @@ fn off_machine_until_placed(
                 cover.units_held(),
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
-                d,
-                project,
-                id,
-                build,
-                cmd,
-                cwd,
-                limit,
-                log_dir,
-                check,
-                run,
-                watch,
-                env,
-                nid,
-                refused,
-                Some(suite),
+                d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env, nid,
+                refused, suite,
             )?,
             rm::Executor::Local => None,
         };
         cover.release_units();
         if ran.is_none() && refused.is_none() {
-            if let Some(room) = crate::nodes::best_room(d, project, Some(suite)) {
+            if let Some(room) = crate::nodes::best_room(d, project, suite) {
                 ran = run_on_node(
-                    d,
-                    project,
-                    id,
-                    build,
-                    cmd,
-                    cwd,
-                    limit,
-                    log_dir,
-                    check,
-                    run,
-                    watch,
-                    env,
-                    &room.nid,
-                    refused,
-                    Some(suite),
+                    d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env,
+                    &room.nid, refused, suite,
                 )?;
             }
         }
@@ -959,7 +935,18 @@ fn off_machine_until_placed(
         if let Some(why) = refused.take() {
             return Err(rm::env_err(&why));
         }
-        if !matches!(exec, rm::Executor::Node { .. }) && !crate::nodes::may_take(d, project) {
+        let coordinator = crate::place::coordinator_only(d);
+        if coordinator {
+            // Nothing here is run on this Mac: it waits for a node or GitHub, and says so.
+            if let Some(r) = run {
+                let t = format!(
+                    "waiting for a node or GitHub: {}",
+                    crate::place::COORDINATES
+                );
+                d.progress_report(r, |p, now| p.set_message(&t, now));
+            }
+        } else if !matches!(exec, rm::Executor::Node { .. }) && !crate::nodes::may_take(d, project)
+        {
             return Err(rm::env_err(
                 "no GitHub runner or node could take the suite, and this project's mode does not \
                  run it on this Mac",
@@ -2233,13 +2220,13 @@ fn settle_beside_keep(
 }
 
 /// The script an exit-scripts result line is about: the first word of its name (`s12 (not run: ...)`).
-fn exit_id(name: &str) -> &str {
+pub(crate) fn exit_id(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or("")
 }
 
 /// Is this the id of a script under scripts/exit (`s123`)? Other lines (`select-exit-scripts`) are
 /// not scripts that can be run alone.
-fn is_script_id(id: &str) -> bool {
+pub(crate) fn is_script_id(id: &str) -> bool {
     id.strip_prefix('s')
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -3169,7 +3156,9 @@ fn failing_at_base(
 /// The record of a green run of `suite` on `tree`. A narrowed run proves only the tests it ran: no
 /// evidence for the tree, and no record that the suite is green at its base (s386).
 fn record_proof(who: &Who, def_hash: &str, suite: &Suite, tree: &Tree, results: &Results) {
-    if suite.narrowed {
+    // A suite whose command selects by change proves only what a task's run executed (#1720):
+    // no suite green at the base, so no debt is paid by it.
+    if suite.narrowed || (suite.selects_by_change && who.task.is_some()) {
         return;
     }
     let d = &who.d;
