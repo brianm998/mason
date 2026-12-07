@@ -7,6 +7,7 @@ import XCTest
 
 /// s1685: which options open the Instructions dialog, the per-step state machine, ticks across a
 /// revision, the `steps_run` sent and the one-line copy. No window, no timing.
+@MainActor
 final class InstructionsTests: XCTestCase {
     private func step(_ host: String, _ run: String, dir: String = "") -> Mason_V1_OwnerStep {
         .with { $0.host = host; $0.run = run; $0.dir = dir; $0.why = "why"; $0.expect = "ok" }
