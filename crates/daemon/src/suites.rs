@@ -7236,7 +7236,7 @@ fn cap_debt_shards(suites: &mut [Suite], debt_units: u32) {
 }
 
 /// `[remote_runs] debt_units` when a project has no `[remote_runs]`.
-const DEFAULT_DEBT_UNITS: u32 = 4;
+const DEFAULT_DEBT_UNITS: u32 = crate::sched::DEFAULT_DEBT_CAP_UNITS;
 
 /// Hold what the definition's test step `uses` (`compile` and `test-suite` for MASON) while a
 /// debt runs, ranked in the debts band (behind all task work), so a payment queues like a
@@ -7251,6 +7251,8 @@ fn hold_for_debt(
     at: u64,
     suite: Option<&Suite>,
     debt_units: u32,
+    what: &str,
+    goes_on: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
         .steps
@@ -7310,10 +7312,10 @@ fn hold_for_debt(
     d.broker
         .acquire_beside(
             task,
-            &format!("debt #{debt} (behind task work)"),
+            &format!("{what} (behind task work)"),
             rank,
             needs,
-            &|| debt_wait_goes_on(d, debt),
+            goes_on,
             &mut |_| {},
         )
         .map(Some)
@@ -7526,9 +7528,9 @@ pub fn run_idle_debts(d: &Arc<Daemon>) {
         ran.push((row.project.clone(), tip, unit.clone()));
         match pay_with(d, row.id, pick.suite.as_deref()) {
             Ok(m) => tracing::info!(debt = row.id, "idle run: {m}"),
-            Err(e) if e == PAY_CANCELLED => {
+            Err(e) if e == PAY_CANCELLED || e == PAY_YIELDED => {
                 tracing::info!(debt = row.id, "idle run: {e}");
-                if d.is_shutting_down() {
+                if d.is_shutting_down() || e == PAY_YIELDED {
                     return;
                 }
             }
@@ -7692,6 +7694,92 @@ impl Drop for Paying {
     }
 }
 
+/// The error of a payment whose run was stopped to let waiting work through: not a result, the
+/// debt stays open and is not marked tried.
+pub const PAY_YIELDED: &str = "stopped to let waiting work through; the debt stays open";
+
+/// A debt payment's or ledger re-run's stop flag, by the id prefix of its runs.
+struct YieldEntry {
+    prefix: String,
+    debt: u64,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+static YIELDABLE: std::sync::Mutex<Vec<YieldEntry>> = std::sync::Mutex::new(Vec::new());
+/// Debts whose run was stopped for waiting work, and what it gave way to, until they run again.
+static YIELDED: std::sync::Mutex<std::collections::BTreeMap<u64, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Registers the stop flag of a run's debt until dropped.
+struct Yieldable(String);
+
+impl Yieldable {
+    fn new(prefix: &str, debt: u64) -> (Yieldable, Arc<std::sync::atomic::AtomicBool>) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut g) = YIELDABLE.lock() {
+            g.push(YieldEntry {
+                prefix: format!("{prefix}-"),
+                debt,
+                flag: flag.clone(),
+            });
+        }
+        if debt > 0 {
+            if let Ok(mut g) = YIELDED.lock() {
+                g.remove(&debt);
+            }
+        }
+        (Yieldable(format!("{prefix}-")), flag)
+    }
+}
+
+impl Drop for Yieldable {
+    fn drop(&mut self) {
+        if let Ok(mut g) = YIELDABLE.lock() {
+            g.retain(|e| e.prefix != self.0);
+        }
+    }
+}
+
+/// Tell the run `key` (the id of a GitHub run of a debt payment or ledger re-run of this
+/// daemon) to stop for the request `to`; its payment then ends with [`PAY_YIELDED`]. `false`:
+/// no payment of this daemon owns the run.
+pub fn yield_run(key: &str, to: &str) -> bool {
+    let Ok(g) = YIELDABLE.lock() else {
+        return false;
+    };
+    let Some(e) = g.iter().find(|e| key.starts_with(&e.prefix)) else {
+        return false;
+    };
+    e.flag.store(true, Ordering::SeqCst);
+    if e.debt > 0 {
+        if let Ok(mut y) = YIELDED.lock() {
+            y.insert(e.debt, to.to_string());
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn yield_test_register(
+    prefix: &str,
+    debt: u64,
+) -> (impl Drop, Arc<std::sync::atomic::AtomicBool>) {
+    Yieldable::new(prefix, debt)
+}
+
+/// Has the run `key` been told to stop, and not ended yet?
+pub fn yield_pending(key: &str) -> bool {
+    YIELDABLE.lock().is_ok_and(|g| {
+        g.iter()
+            .any(|e| key.starts_with(&e.prefix) && e.flag.load(Ordering::SeqCst))
+    })
+}
+
+/// What the debt's last run was stopped for, while it has not run again.
+pub fn debt_yielded(debt: u64) -> Option<String> {
+    YIELDED.lock().ok().and_then(|g| g.get(&debt).cloned())
+}
+
 pub fn pay(d: &Arc<Daemon>, debt: u64) -> Result<String, String> {
     pay_with(d, debt, None)
 }
@@ -7775,6 +7863,8 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         row.at,
         suites.first(),
         debt_units,
+        &format!("debt #{debt}"),
+        &|| debt_wait_goes_on(d, debt),
     )?;
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
@@ -7798,6 +7888,7 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         git::remove_worktree(&p.path, &wt);
         return Err(e);
     }
+    let (_yieldable, yield_flag) = Yieldable::new(&format!("debt{debt}"), debt);
     let who = Who {
         d: d.clone(),
         task: None,
@@ -7811,7 +7902,7 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         members: Members::default(),
         reuse: None,
         fail_first: false,
-        stop: None,
+        stop: Some(yield_flag.clone()),
         cover: Cover {
             giver: _lease.as_ref().map(|l| l.giver()),
             runners: _lease.as_ref().and_then(|l| l.granted_runners()),
@@ -7869,6 +7960,11 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&p.path, &wt);
+    }
+    // Stopped for waiting work and nothing red came first: no result, the debt stays open and
+    // is not marked tried.
+    if yield_flag.load(Ordering::SeqCst) && red_suite.is_none() {
+        return Err(PAY_YIELDED.into());
     }
     if let Some(name) = &red_suite {
         let _ = d
@@ -8498,6 +8594,31 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         .ok_or("no such task")?;
     let p = d.project(pid).ok_or("its project is gone")?.clone();
     let def = d.current_def(pid);
+    // The re-run is owed work, like a debt payment: its runner units come out of the `gha-debt`
+    // cap and are asked for in the debts band, behind every task's checks and test steps. Held
+    // for the whole re-run, under the first suite's needs.
+    let debt_units =
+        crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
+    let first = rows
+        .first()
+        .and_then(|r| def.testing.suite(&r.suite))
+        .cloned()
+        .map(|mut s| {
+            s.shards = s.shards.min(debt_units.max(1));
+            s
+        });
+    let _lease = hold_for_debt(
+        d,
+        &def,
+        &p.id,
+        task,
+        task.0,
+        now_ms(),
+        first.as_ref(),
+        debt_units,
+        &format!("debt ledger re-run for #{}", task.0),
+        &|| !d.is_shutting_down(),
+    )?;
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
@@ -8523,6 +8644,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         return Err(e);
     }
     let floor_s = ledger_floor(std::env::var("MASON_LEDGER_MIN_WAIT_S").ok().as_deref());
+    let (_yieldable, yield_flag) = Yieldable::new(&format!("ledger{}", task.0), 0);
     let who = Who {
         d: d.clone(),
         task: None,
@@ -8536,8 +8658,12 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         members: Members::default(),
         reuse: None,
         fail_first: false,
-        stop: None,
-        cover: Cover::default(),
+        stop: Some(yield_flag.clone()),
+        cover: Cover {
+            giver: _lease.as_ref().map(|l| l.giver()),
+            runners: _lease.as_ref().and_then(|l| l.granted_runners()),
+            ..Cover::default()
+        },
     };
     let tree = Tree {
         tree: git::run(&wt, &["rev-parse", "HEAD^{tree}"])
@@ -8611,6 +8737,10 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
             SuiteRun::Product { feedback, .. } => feedback,
             SuiteRun::Gone => {
                 report.push(format!("{name}: stopped"));
+                // Stopped for waiting work: the ledger entries stay as they are.
+                if yield_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 continue;
             }
             SuiteRun::Network { line, .. } => {
