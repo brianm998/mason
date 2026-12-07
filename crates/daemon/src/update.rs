@@ -2041,8 +2041,9 @@ pub fn wait_text(checks: &[String], batches: &[String]) -> String {
 }
 
 /// Wait until no project has a landing batch running and no check or test-step suite is
-/// running, so the takeover abandons none. While it waits no new batch, check or suite
-/// starts and queued tasks keep their place. Gives up after
+/// running, so the takeover abandons none. While it waits queued tasks keep their place, and a
+/// new batch, check or suite starts only if it is expected to end before the wait would
+/// (`drainfill`); the takeover waits for those too. Gives up after
 /// `takeover_wait_s` (update.toml) and says which batches will be abandoned. The flag is left
 /// set: [`drain_and_take_over`] clears it if the takeover fails.
 pub fn drain(d: &Arc<Daemon>) {
@@ -2076,6 +2077,13 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
         // every few seconds: it costs a pass over the step history.
         if window_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
             d.landing.set_drain_window(crate::drainfill::window_now(d));
+            // A check or suite that ends before the drain would end anyway may start too.
+            d.landing
+                .set_drain_work_window(crate::drainfill::work_window_now(
+                    d,
+                    since_ms,
+                    deadline.saturating_duration_since(Instant::now()),
+                ));
             window_at = Some(Instant::now());
         }
         let checks = running_check_lines(d);
