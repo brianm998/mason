@@ -6,7 +6,6 @@
 #![cfg(unix)]
 
 use crate::support::lw::*;
-use crate::support::*;
 use mason_daemon::{landing, update};
 
 const LANDING: &str = "window = \"0s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
