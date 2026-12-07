@@ -11,7 +11,8 @@
 //! runners, asks for the runs, and merges what comes back with the entries it carries over.
 
 use crate::exitcov::{
-    decide, executed, file_in, is_runnable, now_secs, script_hash, traced_reads, Entry, ExitMap,
+    decide, executed, file_in, is_runnable, now_secs, script_hash, script_hashes, traced_reads,
+    Entry, ExitMap, Skip, MAX_AGE_SECS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,8 +23,9 @@ use std::time::{Duration, Instant};
 /// Runners at once for one map, so the account's job limit is not eaten.
 const WAVE: usize = 4;
 
-/// Most runners one map uses.
-const MAX_SHARDS: usize = 12;
+/// Most runners one map uses. They run [`WAVE`] at a time and each wave's results are kept before
+/// the next starts, so more of them cost wall time, not work already done (decision 1763).
+const MAX_SHARDS: usize = 24;
 
 /// Runner time one shard is planned for, in seconds. A script under coverage and `strace` runs
 /// about half as long again as its weight says.
@@ -39,6 +41,19 @@ const BUDGET_SECS: u64 = 85 * 60;
 
 /// How long one remote run may last.
 const REMOTE_LIMIT: Duration = Duration::from_secs(2 * 3600);
+
+/// A script that ran over its limit is not tried again for this long (seconds): it ran over it
+/// once and nothing says it will not again, and each try costs a runner its whole limit.
+const OVER_LIMIT_HOLD_SECS: u64 = 3 * 24 * 3600;
+
+/// A script that exited red under measurement is not tried again for this long (seconds).
+const RED_HOLD_SECS: u64 = 24 * 3600;
+
+/// An entry measured longer ago than this is measured again, after the scripts with no entry.
+const REFRESH_AFTER_SECS: u64 = MAX_AGE_SECS / 2;
+
+/// The least time between two rebuilds while the map still lacks scripts (seconds).
+const INCOMPLETE_GAP_SECS: u64 = 2 * 3600;
 
 /// The file listing what to measure: `<shard> <script>` per line.
 pub const TODO: &str = "exitcov-todo.txt";
@@ -179,7 +194,8 @@ pub fn run_job(j: &JobCfg) -> Result<ExitMap, String> {
             ));
             break;
         }
-        match measure(
+        let began = Instant::now();
+        let r = measure(
             &root,
             script,
             n,
@@ -189,18 +205,34 @@ pub fn run_job(j: &JobCfg) -> Result<ExitMap, String> {
             &cov,
             trace_flags.as_deref(),
             &tracked,
-        ) {
-            Ok(e) => {
+        );
+        let secs = began.elapsed().as_secs();
+        match r {
+            Ok(mut e) => {
                 (j.say)(&format!(
-                    "{script}: {} functions, {} files, {} opened",
+                    "{script}: {} functions, {} files, {} opened ({secs} s)",
                     e.fns.len(),
                     e.files.len(),
                     e.reads.len()
                 ));
+                e.commit = j.commit.to_string();
+                e.at = now_secs();
+                e.secs = secs;
                 map.scripts.insert(script.clone(), e);
             }
             Err(e) => {
-                (j.say)(&format!("{script}: not measured: {e}"));
+                (j.say)(&format!("{script}: not measured: {e} ({secs} s)"));
+                if let Ok(text) = std::fs::read_to_string(root.join(script)) {
+                    map.skipped.insert(
+                        script.clone(),
+                        Skip {
+                            hash: script_hash(&text),
+                            at: now_secs(),
+                            secs,
+                            why: e.chars().take(300).collect(),
+                        },
+                    );
+                }
                 failures.push(format!("{script}: {e}"));
             }
         }
@@ -211,7 +243,11 @@ pub fn run_job(j: &JobCfg) -> Result<ExitMap, String> {
         failures.len(),
         started.elapsed().as_secs()
     ));
-    if map.scripts.is_empty() && !j.todo.is_empty() {
+    // The scripts that cannot be measured are listed, so they can be seen (and found in the log).
+    for (p, k) in &map.skipped {
+        (j.say)(&format!("not measurable: {p}: {}", k.why));
+    }
+    if map.scripts.is_empty() && !j.todo.is_empty() && !map.skipped.values().any(Skip::over_limit) {
         return Err(format!(
             "no script could be measured; first: {}",
             failures.first().map_or("none ran", String::as_str)
@@ -347,6 +383,7 @@ fn measure(
         fns,
         files,
         reads,
+        ..Entry::default()
     })
 }
 
@@ -421,43 +458,212 @@ pub fn weights(read: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, u64> {
     w
 }
 
-/// Split `todo` over runners, heaviest first onto the lightest: (shard count, `(shard, script)`
-/// lines with shards from 1).
+/// Why a script is on a rebuild's list, in the order a rebuild takes them: a script with no entry
+/// first, then one whose text changed, then one a code change since its entry may have altered,
+/// then an entry that has grown old, and last one that was tried and could not be measured and
+/// is due another try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Why {
+    Unmapped,
+    Edited,
+    Affected,
+    Aged,
+    Retry,
+}
+
+impl Why {
+    pub fn word(self) -> &'static str {
+        match self {
+            Why::Unmapped => "not in the map",
+            Why::Edited => "text changed",
+            Why::Affected => "code it ran changed",
+            Why::Aged => "entry is old",
+            Why::Retry => "could not be measured before",
+        }
+    }
+}
+
+/// What a rebuild has to do: the current text hash of every script, what to measure and why, and
+/// what is held back.
+#[derive(Debug, Default)]
+pub struct Assess {
+    /// Every runnable script of the tip -> [`script_hash`].
+    pub hashes: BTreeMap<String, u64>,
+    pub todo: BTreeMap<String, Why>,
+    /// Scripts whose entry may be out of date after a change since it was measured. They are in
+    /// `todo` unless held back; the merge keeps such an entry at its old commit unless it is
+    /// measured again.
+    pub affected: BTreeSet<String>,
+    /// Scripts not tried, because a try failed recently: path -> why that try failed.
+    pub held: BTreeMap<String, String>,
+}
+
+/// The part of [`assess`] that needs no repository history: scripts with no entry or a changed
+/// text, entries that have grown old, and tried-and-failed scripts coming due again.
+pub fn needs(
+    old: Option<&ExitMap>,
+    hashes: &BTreeMap<String, u64>,
+    now: u64,
+) -> (BTreeMap<String, Why>, BTreeMap<String, String>) {
+    let (mut todo, mut held) = (BTreeMap::new(), BTreeMap::new());
+    for (p, h) in hashes {
+        let entry = old.and_then(|m| m.scripts.get(p));
+        let mut why = match entry {
+            Some(e) if e.hash == *h => {
+                if now.saturating_sub(e.at) >= REFRESH_AFTER_SECS {
+                    Some(Why::Aged)
+                } else {
+                    None
+                }
+            }
+            Some(_) => Some(Why::Edited),
+            None => Some(Why::Unmapped),
+        };
+        if let (Some(w), Some(k)) = (why, old.and_then(|m| m.skipped.get(p))) {
+            // The same text was tried and could not be measured.
+            if k.hash == *h {
+                let hold = if k.over_limit() {
+                    OVER_LIMIT_HOLD_SECS
+                } else {
+                    RED_HOLD_SECS
+                };
+                if now.saturating_sub(k.at) < hold {
+                    held.insert(p.clone(), k.why.clone());
+                    why = None;
+                } else if w == Why::Unmapped {
+                    why = Some(Why::Retry);
+                }
+            }
+        }
+        if let Some(w) = why {
+            todo.insert(p.clone(), w);
+        }
+    }
+    (todo, held)
+}
+
+/// Decide what the rebuild of `tip` measures, from the last map (`old`). A script with an entry is
+/// asked, by the rules a selection uses, whether a change since the commit the entry stands at
+/// reaches it; the entries do not all stand at one commit, since a rebuild that did not reach a
+/// script leaves its entry where it was. `Err` when git cannot say.
+pub fn assess(
+    run: crate::exitcov::Git,
+    old: Option<&ExitMap>,
+    tip: &str,
+    now: u64,
+) -> Result<Assess, String> {
+    let hashes = script_hashes(run, tip)?;
+    let every: BTreeSet<String> = hashes.keys().cloned().collect();
+    let mut a = Assess {
+        hashes,
+        ..Assess::default()
+    };
+    if let Some(m) = old {
+        let mut groups: BTreeMap<&str, BTreeMap<String, Entry>> = BTreeMap::new();
+        for (p, e) in &m.scripts {
+            if a.hashes.get(p) == Some(&e.hash) {
+                groups
+                    .entry(e.commit.as_str())
+                    .or_default()
+                    .insert(p.clone(), e.clone());
+            }
+        }
+        for (c, es) in groups {
+            if c == tip {
+                continue;
+            }
+            let sub = ExitMap {
+                commit: c.to_string(),
+                made_at: m.made_at,
+                traced: m.traced,
+                scripts: es.clone(),
+                skipped: BTreeMap::new(),
+            };
+            match decide(run, Some(&sub), c, tip, None) {
+                Ok((sel, _)) => a.affected.extend(
+                    sel.scripts(&every)
+                        .into_iter()
+                        .filter(|s| es.contains_key(s)),
+                ),
+                Err(_) => a.affected.extend(es.keys().cloned()),
+            }
+        }
+    }
+    let (mut todo, held) = needs(old, &a.hashes, now);
+    for s in &a.affected {
+        if !held.contains_key(s) {
+            todo.entry(s.clone()).or_insert(Why::Affected);
+        }
+    }
+    a.todo = todo;
+    a.held = held;
+    Ok(a)
+}
+
+/// Split `todo` over runners by the seconds each is expected to take, heaviest first onto the
+/// lightest: (shard count, `(shard, script)` lines with shards from 1). A runner measures its
+/// lines in the order given and stops when its time is spent, so within a runner they are in the
+/// order of [`Why`], and the quick ones before the slow ones of a kind.
+///
+/// `known`: seconds a script took to measure before (traced), which beats the weights files' plain
+/// run time, itself scaled by [`SLOWDOWN`]; a script in neither weighs a minute.
 pub fn plan(
-    todo: &BTreeSet<String>,
+    todo: &BTreeMap<String, Why>,
     weights: &BTreeMap<String, u64>,
+    known: &BTreeMap<String, u64>,
 ) -> (usize, Vec<(usize, String)>) {
     let weight = |p: &str| -> f64 {
+        if let Some(s) = known.get(p).filter(|s| **s > 0) {
+            return *s as f64;
+        }
         let name = p.rsplit('/').next().unwrap_or(p).trim_end_matches(".sh");
         weights.get(name).copied().unwrap_or(60) as f64 * SLOWDOWN
     };
-    let total: f64 = todo.iter().map(|p| weight(p)).sum();
+    let total: f64 = todo.keys().map(|p| weight(p)).sum();
     let n = ((total / SHARD_SECS).ceil() as usize).clamp(1, MAX_SHARDS);
-    let mut order: Vec<&String> = todo.iter().collect();
+    let mut order: Vec<&String> = todo.keys().collect();
     order.sort_by(|a, b| weight(b).total_cmp(&weight(a)).then(a.cmp(b)));
     let mut load = vec![0f64; n];
-    let mut out = vec![];
+    let mut shards: Vec<Vec<&String>> = vec![vec![]; n];
     for p in order {
         let i = (0..n)
             .min_by(|a, b| load[*a].total_cmp(&load[*b]))
             .unwrap_or(0);
         load[i] += weight(p);
-        out.push((i + 1, p.clone()));
+        shards[i].push(p);
     }
-    out.sort();
+    let mut out = vec![];
+    for (i, mut s) in shards.into_iter().enumerate() {
+        s.sort_by(|a, b| {
+            todo[*a]
+                .cmp(&todo[*b])
+                .then(weight(a).total_cmp(&weight(b)))
+                .then(a.cmp(b))
+        });
+        out.extend(s.into_iter().map(|p| (i + 1, p.clone())));
+    }
     (n, out)
 }
 
-/// The map of `tip` from what is carried over and what the shards measured. A carried entry is
-/// kept only for a script that still exists.
+/// The map of `tip` from the last map, what was assessed and what the shards measured.
+///
+/// - An entry of the last map is kept when its script still exists with the same text and it was
+///   measured less than [`MAX_AGE_SECS`] ago, whether or not this rebuild reached the script
+///   (decision 1763); a script with a changed text or none is dropped. A script measured now takes
+///   the new entry.
+/// - A kept entry that nothing since changed (not in `assess.affected`) moves up to `tip`. One
+///   that a change may have altered and was not measured again stays at the commit it was
+///   measured at; while there is one, the map's own commit stays where the last map's was, so that
+///   a selection counts every file changed since as moved.
+/// - `made_at` is `now`; each entry has its own `at`, and it is that which ages it out.
 pub fn merge(
     tip: &str,
     now: u64,
-    prior: Option<&ExitMap>,
-    every: &BTreeSet<String>,
+    old: Option<&ExitMap>,
+    asm: &Assess,
     measured: &[ExitMap],
-    todo: &BTreeSet<String>,
 ) -> ExitMap {
+    let fresh_now = |p: &str| measured.iter().any(|x| x.scripts.contains_key(p));
     let mut m = ExitMap {
         commit: tip.to_string(),
         made_at: now,
@@ -465,25 +671,86 @@ pub fn merge(
         ..ExitMap::default()
     };
     if measured.is_empty() {
-        m.traced = prior.is_some_and(|p| p.traced);
+        m.traced = old.is_some_and(|p| p.traced);
     }
-    if let Some(p) = prior {
+    let mut stale = false;
+    if let Some(p) = old {
         // Everything measured with tracing and carried keeps it; a mixed map is untraced.
         if !measured.is_empty() && !p.traced {
             m.traced = false;
         }
         for (s, e) in &p.scripts {
-            if every.contains(s) && !todo.contains(s) {
-                m.scripts.insert(s.clone(), e.clone());
+            if asm.hashes.get(s) != Some(&e.hash)
+                || fresh_now(s)
+                || now.saturating_sub(e.at) > MAX_AGE_SECS
+            {
+                continue;
+            }
+            let mut e = e.clone();
+            if asm.affected.contains(s) {
+                stale = true;
+            } else {
+                e.commit = tip.to_string();
+            }
+            m.scripts.insert(s.clone(), e);
+        }
+        if stale {
+            m.commit = p.commit.clone();
+        }
+        for (s, k) in &p.skipped {
+            if asm.hashes.get(s) == Some(&k.hash) {
+                m.skipped.insert(s.clone(), k.clone());
             }
         }
     }
     for x in measured {
         for (s, e) in &x.scripts {
             m.scripts.insert(s.clone(), e.clone());
+            m.skipped.remove(s);
+        }
+        for (s, k) in &x.skipped {
+            if asm.hashes.get(s) == Some(&k.hash) && !m.scripts.contains_key(s) {
+                m.skipped.insert(s.clone(), k.clone());
+            }
         }
     }
     m
+}
+
+/// What `mason status`-style readers show of the map: how many scripts it answers for, and the
+/// ones that cannot be measured with the reason. `total`: the runnable scripts of the commit it
+/// was made for, when known.
+pub fn status_text(m: &ExitMap, total: Option<usize>, now: u64) -> String {
+    let mut s = match total {
+        Some(n) => format!(
+            "exit coverage map at {}: {} of {n} scripts measured\n",
+            &m.commit[..m.commit.len().min(12)],
+            m.scripts.len()
+        ),
+        None => format!(
+            "exit coverage map at {}: {} scripts measured\n",
+            &m.commit[..m.commit.len().min(12)],
+            m.scripts.len()
+        ),
+    };
+    if let Some(t) = m.oldest_at() {
+        s.push_str(&format!(
+            "oldest measurement {} h ago, map last updated {} h ago\n",
+            now.saturating_sub(t) / 3600,
+            now.saturating_sub(m.made_at) / 3600
+        ));
+    }
+    s.push_str(&format!(
+        "{} scripts could not be measured (they run in every selection):\n",
+        m.skipped.len()
+    ));
+    for (p, k) in &m.skipped {
+        s.push_str(&format!("  {p}: {} ({} s)\n", k.why, k.secs));
+    }
+    if m.skipped.is_empty() {
+        s.push_str("  none\n");
+    }
+    s
 }
 
 // ---- the daemon's pass --------------------------------------------------------------------------
@@ -674,12 +941,17 @@ pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
     });
 }
 
-/// A map is due: none yet, one asked for, or one a day old with changes to code, scripts or build
-/// inputs since its commit.
-pub fn due(old: Option<&ExitMap>, now: u64, changed: bool, asked: bool) -> bool {
+/// A map is due: none yet, one asked for, one a day old with changes to code, scripts or build
+/// inputs since its commit (or with entries that have grown old), or one that lacks scripts and
+/// was last made [`INCOMPLETE_GAP_SECS`] ago, so a map the runners' time cannot finish in one
+/// rebuild fills up over a few.
+pub fn due(old: Option<&ExitMap>, now: u64, changed: bool, asked: bool, incomplete: bool) -> bool {
     match old {
         None => true,
-        Some(m) => asked || (now.saturating_sub(m.made_at) >= 24 * 3600 && changed),
+        Some(m) => {
+            let age = now.saturating_sub(m.made_at);
+            asked || (age >= 24 * 3600 && changed) || (incomplete && age >= INCOMPLETE_GAP_SECS)
+        }
     }
 }
 
@@ -733,7 +1005,21 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
             )
             .map_or(true, |o| !o.trim().is_empty())
         });
-        if !due(old.as_ref(), now_secs(), changed, asked) {
+        let now = now_secs();
+        let grown_old = old
+            .as_ref()
+            .and_then(ExitMap::oldest_at)
+            .is_some_and(|t| now.saturating_sub(t) >= REFRESH_AFTER_SECS);
+        let incomplete = old.as_ref().is_some_and(|m| {
+            let run = |a: &[&str], i: Option<&[u8]>| crate::exitcov::git_in_dir(&p.path, a, i);
+            script_hashes(&run, &tip).is_ok_and(|h| {
+                needs(Some(m), &h, now)
+                    .0
+                    .values()
+                    .any(|w| matches!(w, Why::Unmapped | Why::Edited | Why::Retry))
+            })
+        });
+        if !due(old.as_ref(), now, changed || grown_old, asked, incomplete) {
             continue;
         }
         if let Err(why) = load_state(&dir).may_start(if asked { u64::MAX / 2 } else { now_secs() })
@@ -903,7 +1189,8 @@ pub fn store(dir: &Path, m: &ExitMap) {
 }
 
 /// Decide what to measure, run the shards and merge. `Ok((map, failure))`: the map to keep, and a
-/// failure text when some shard did not finish (the map holds what did).
+/// failure text when some shard did not finish (the map holds what did). The map is kept after
+/// each wave of shards, so a stop or a lost run keeps what the waves before it measured.
 #[allow(clippy::too_many_arguments)]
 fn plan_and_run(
     d: &std::sync::Arc<crate::daemon::Daemon>,
@@ -917,31 +1204,43 @@ fn plan_and_run(
     node: Option<&str>,
 ) -> Result<(ExitMap, Option<String>), String> {
     let run = |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(repo, args, stdin);
-    // What the old map no longer answers for, by the rules a selection uses: from its commit to the tip.
-    let (todo, every): (BTreeSet<String>, BTreeSet<String>) = match old {
-        Some(m) => match decide(&run, Some(m), &m.commit, tip, None) {
-            Ok((sel, every)) => (sel.scripts(&every).into_iter().collect(), every),
-            Err(_) => all_scripts(&run, tip)?,
-        },
-        None => all_scripts(&run, tip)?,
-    };
-    if todo.is_empty() {
-        return Ok((merge(tip, now_secs(), old, &every, &[], &todo), None));
+    // What the old map no longer answers for, by the rules a selection uses, from the commit each
+    // entry stands at to the tip; and what it has no entry for.
+    let asm = assess(&run, old, tip, now_secs())?;
+    if asm.todo.is_empty() {
+        let map = merge(tip, now_secs(), old, &asm, &[]);
+        write_status(dir, &map, asm.hashes.len());
+        return Ok((map, None));
     }
     let w = weights(&|f| std::fs::read_to_string(wt.join(f)).ok());
-    let (n, lines) = plan(&todo, &w);
+    let mut known: BTreeMap<String, u64> = BTreeMap::new();
+    if let Some(m) = old {
+        known.extend(m.scripts.iter().map(|(p, e)| (p.clone(), e.secs)));
+        known.extend(m.skipped.iter().map(|(p, k)| (p.clone(), k.secs)));
+    }
+    let (n, lines) = plan(&asm.todo, &w, &known);
+    let count = |why: Why| asm.todo.values().filter(|w| **w == why).count();
     tracing::info!(
-        "exit-script coverage map: measuring {} of {} scripts on {n} runners",
-        todo.len(),
-        every.len()
+        "exit-script coverage map: measuring {} of {} scripts on {n} runners ({} unmapped, {} \
+         edited, {} affected, {} old, {} retried; {} held back as not measurable)",
+        asm.todo.len(),
+        asm.hashes.len(),
+        count(Why::Unmapped),
+        count(Why::Edited),
+        count(Why::Affected),
+        count(Why::Aged),
+        count(Why::Retry),
+        asm.held.len()
     );
     let text: String = lines.iter().map(|(i, p)| format!("{i} {p}\n")).collect();
     std::fs::write(wt.join(TODO), text).map_err(|e| e.to_string())?;
     let stop = || d.is_shutting_down().then_some(crate::remote::StopWhy::Gone);
-    let results: std::sync::Mutex<Vec<(usize, Result<ExitMap, String>)>> =
-        std::sync::Mutex::new(vec![]);
+    let mut maps: Vec<ExitMap> = vec![];
+    let mut errors = vec![];
     let shards: Vec<usize> = (1..=n).collect();
     for wave in shards.chunks(WAVE) {
+        let results: std::sync::Mutex<Vec<(usize, Result<ExitMap, String>)>> =
+            std::sync::Mutex::new(vec![]);
         std::thread::scope(|sc| {
             for &i in wave {
                 let (results, stop) = (&results, &stop);
@@ -954,33 +1253,127 @@ fn plan_and_run(
                 });
             }
         });
+        let mut done = results.into_inner().unwrap_or_else(|e| e.into_inner());
+        done.sort_by_key(|(i, _)| *i);
+        for (i, r) in done {
+            match r {
+                Ok(m) => maps.push(m),
+                Err(e) => errors.push(format!("shard {i}/{n}: {e}")),
+            }
+        }
         if d.is_shutting_down() {
             return Err("stopped".into());
         }
-    }
-    let mut done = results.into_inner().unwrap_or_else(|e| e.into_inner());
-    done.sort_by_key(|(i, _)| *i);
-    let mut maps = vec![];
-    let mut errors = vec![];
-    for (i, r) in done {
-        match r {
-            Ok(m) => maps.push(m),
-            Err(e) => errors.push(format!("shard {i}/{n}: {e}")),
+        if !maps.is_empty() {
+            // Keep what the waves so far measured.
+            store(dir, &merge(tip, now_secs(), old, &asm, &maps));
         }
     }
     if maps.is_empty() {
         return Err(errors.join("; "));
     }
-    let map = merge(tip, now_secs(), old, &every, &maps, &todo);
+    let map = merge(tip, now_secs(), old, &asm, &maps);
+    write_status(dir, &map, asm.hashes.len());
     Ok((map, (!errors.is_empty()).then(|| errors.join("; "))))
 }
 
-fn all_scripts(
-    run: crate::exitcov::Git,
-    tip: &str,
-) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
-    let (_, every) = decide(run, None, tip, tip, None)?;
-    Ok((every.clone(), every))
+/// Write `status.txt` next to the map: what [`status_text`] says of it.
+fn write_status(dir: &Path, m: &ExitMap, total: usize) {
+    let _ = std::fs::write(
+        dir.join("status.txt"),
+        status_text(m, Some(total), now_secs()),
+    );
+}
+
+/// `masond exitcov-status [--data-dir D]`: what the map covers and the scripts that cannot be
+/// measured, from the map on disk. Changes nothing.
+pub fn status_main(default_data: &Path, map_file: Option<&Path>) -> i32 {
+    let file = map_file.map_or_else(|| file_in(&default_data.join("exitcov")), PathBuf::from);
+    match std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| ExitMap::decode(&t))
+    {
+        Some(m) => {
+            print!("{}", status_text(&m, None, now_secs()));
+            0
+        }
+        None => {
+            eprintln!("exitcov-status: no usable map at {}", file.display());
+            1
+        }
+    }
+}
+
+/// `masond exitcov-merge --old FILE --tip REV [--now SECS] [--out FILE] SHARD...`: in the
+/// repository of the current directory, make what a rebuild of REV would keep from the old map
+/// and the shard results (files in the format a runner returns), and print or write it. For
+/// checking a rebuild by hand, and what the exit test drives.
+pub fn merge_main(args: &[String]) -> i32 {
+    let (mut old, mut tip, mut now, mut out) = (None, None, now_secs(), None);
+    let mut shards = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--old" => old = it.next().map(PathBuf::from),
+            "--tip" => tip = it.next().cloned(),
+            "--now" => now = it.next().and_then(|v| v.parse().ok()).unwrap_or(now),
+            "--out" => out = it.next().map(PathBuf::from),
+            f => shards.push(PathBuf::from(f)),
+        }
+    }
+    let Some(tip) = tip else {
+        eprintln!(
+            "usage: masond exitcov-merge [--old FILE] --tip REV [--now SECS] [--out FILE] SHARD..."
+        );
+        return 2;
+    };
+    let read = |f: &Path| {
+        std::fs::read_to_string(f)
+            .ok()
+            .and_then(|t| ExitMap::decode(&t))
+    };
+    let old = old.as_deref().and_then(read);
+    let measured: Vec<ExitMap> = shards.iter().filter_map(|f| read(f)).collect();
+    let Ok(cwd) = std::env::current_dir() else {
+        return 2;
+    };
+    let run = |a: &[&str], i: Option<&[u8]>| crate::exitcov::git_in_dir(&cwd, a, i);
+    let tip = match run(&["rev-parse", &tip], None) {
+        Ok(t) => t.trim().to_string(),
+        Err(e) => {
+            eprintln!("exitcov-merge: {e}");
+            return 1;
+        }
+    };
+    let asm = match assess(&run, old.as_ref(), &tip, now) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("exitcov-merge: {e}");
+            return 1;
+        }
+    };
+    let m = merge(&tip, now, old.as_ref(), &asm, &measured);
+    eprintln!(
+        "todo before: {}",
+        asm.todo
+            .iter()
+            .map(|(p, w)| format!("{p}={}", w.word()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    match out {
+        Some(f) => match std::fs::write(&f, m.encode()) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("exitcov-merge: cannot write {}: {e}", f.display());
+                1
+            }
+        },
+        None => {
+            print!("{}", m.encode());
+            0
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1083,13 +1476,33 @@ mod tests {
             commit: commit.into(),
             made_at: 1,
             traced,
-            scripts: s.iter().map(|(p, h)| (p.to_string(), e(*h))).collect(),
+            scripts: s
+                .iter()
+                .map(|(p, h)| {
+                    let mut x = e(*h);
+                    x.commit = commit.into();
+                    x.at = 1;
+                    (p.to_string(), x)
+                })
+                .collect(),
+            skipped: BTreeMap::new(),
         }
+    }
+
+    fn todo_of(v: &[(&str, Why)]) -> BTreeMap<String, Why> {
+        v.iter().map(|(p, w)| (p.to_string(), *w)).collect()
     }
 
     #[test]
     fn the_plan_splits_by_weight_heaviest_first_and_counts_runners_from_the_total() {
-        let todo: BTreeSet<String> = (1..=6).map(|i| format!("scripts/exit/s{i}.sh")).collect();
+        let todo = todo_of(&[
+            ("scripts/exit/s1.sh", Why::Unmapped),
+            ("scripts/exit/s2.sh", Why::Unmapped),
+            ("scripts/exit/s3.sh", Why::Unmapped),
+            ("scripts/exit/s4.sh", Why::Unmapped),
+            ("scripts/exit/s5.sh", Why::Unmapped),
+            ("scripts/exit/s6.sh", Why::Unmapped),
+        ]);
         let w: BTreeMap<String, u64> = [
             ("s1", 3000),
             ("s2", 1500),
@@ -1100,7 +1513,7 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_string(), v))
         .into();
-        let (n, lines) = plan(&todo, &w);
+        let (n, lines) = plan(&todo, &w, &BTreeMap::new());
         // 6300 s * 1.5 = 9450 s of work over 4200 s a shard: three runners.
         assert_eq!(n, 3);
         assert_eq!(lines.len(), 6);
@@ -1109,10 +1522,47 @@ mod tests {
         assert_ne!(shard_of("s1.sh"), shard_of("s2.sh"));
         assert_ne!(shard_of("s2.sh"), shard_of("s3.sh"));
         // An empty todo is one runner with nothing.
-        assert_eq!(plan(&BTreeSet::new(), &w).0, 1);
-        // Unlisted scripts weigh a minute: 905 of them need the most runners there are.
-        let many: BTreeSet<String> = (0..905).map(|i| format!("scripts/exit/s{i}.sh")).collect();
-        assert_eq!(plan(&many, &BTreeMap::new()).0, MAX_SHARDS);
+        assert_eq!(plan(&BTreeMap::new(), &w, &BTreeMap::new()).0, 1);
+        // Unlisted scripts weigh a minute: 1500 of them need the most runners there are.
+        let many: BTreeMap<String, Why> = (0..1500)
+            .map(|i| (format!("scripts/exit/s{i}.sh"), Why::Unmapped))
+            .collect();
+        assert_eq!(
+            plan(&many, &BTreeMap::new(), &BTreeMap::new()).0,
+            MAX_SHARDS
+        );
+        // Seconds measured before beat the weights file: s4 took 5000 s, so it fills a runner.
+        let known: BTreeMap<String, u64> = [("scripts/exit/s4.sh".to_string(), 5000)].into();
+        let (_, lines) = plan(&todo, &w, &known);
+        let on_s4 = lines.iter().find(|(_, p)| p.ends_with("s4.sh")).unwrap().0;
+        assert_eq!(lines.iter().filter(|(i, _)| *i == on_s4).count(), 1);
+    }
+
+    #[test]
+    fn a_runner_gets_its_scripts_unmapped_first_and_quick_ones_before_slow() {
+        let todo = todo_of(&[
+            ("scripts/exit/s1.sh", Why::Aged),
+            ("scripts/exit/s2.sh", Why::Unmapped),
+            ("scripts/exit/s3.sh", Why::Unmapped),
+            ("scripts/exit/s4.sh", Why::Retry),
+            ("scripts/exit/s5.sh", Why::Edited),
+        ]);
+        let w: BTreeMap<String, u64> = [("s2", 30), ("s3", 10)]
+            .map(|(k, v)| (k.to_string(), v))
+            .into();
+        let (n, lines) = plan(&todo, &w, &BTreeMap::new());
+        assert_eq!(n, 1);
+        let order: Vec<&str> = lines.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "scripts/exit/s3.sh",
+                "scripts/exit/s2.sh",
+                "scripts/exit/s5.sh",
+                "scripts/exit/s1.sh",
+                "scripts/exit/s4.sh"
+            ]
+        );
     }
 
     #[test]
@@ -1126,68 +1576,186 @@ mod tests {
         assert_eq!((w["s1"], w["s2"]), (10, 99));
     }
 
+    fn hashes(v: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        v.iter().map(|(p, h)| (p.to_string(), *h)).collect()
+    }
+
+    fn assessed(h: &BTreeMap<String, u64>, affected: &[&str]) -> Assess {
+        Assess {
+            hashes: h.clone(),
+            affected: affected.iter().map(|s| s.to_string()).collect(),
+            ..Assess::default()
+        }
+    }
+
     #[test]
-    fn a_merged_map_carries_what_is_not_measured_again_and_takes_what_is() {
+    fn a_merge_keeps_what_is_not_measured_again_and_takes_what_is() {
         let prior = map(
             "old",
             true,
             &[
                 ("scripts/exit/s1.sh", 1),
                 ("scripts/exit/s2.sh", 2),
+                ("scripts/exit/s4.sh", 4),
                 ("scripts/exit/s9.sh", 9),
             ],
         );
-        let every: BTreeSet<String> = ["s1", "s2", "s3"]
-            .map(|s| format!("scripts/exit/{s}.sh"))
-            .into();
-        let todo: BTreeSet<String> = ["scripts/exit/s2.sh", "scripts/exit/s3.sh"]
-            .map(String::from)
-            .into();
-        let measured = map(
-            "new",
-            true,
-            &[("scripts/exit/s2.sh", 22), ("scripts/exit/s3.sh", 3)],
-        );
-        let m = merge("new", 5, Some(&prior), &every, &[measured], &todo);
-        let hashes: Vec<(&str, u64)> = m
+        // s1 and s2 as they were, s3 is new, s4's text changed, s9 is gone.
+        let h = hashes(&[
+            ("scripts/exit/s1.sh", 1),
+            ("scripts/exit/s2.sh", 2),
+            ("scripts/exit/s3.sh", 3),
+            ("scripts/exit/s4.sh", 44),
+        ]);
+        let asm = assessed(&h, &["scripts/exit/s2.sh"]);
+        // This rebuild reached s3 only.
+        let measured = map("new", true, &[("scripts/exit/s3.sh", 3)]);
+        let m = merge("new", 5, Some(&prior), &asm, &[measured]);
+        let got: Vec<(&str, u64, &str)> = m
             .scripts
             .iter()
-            .map(|(p, e)| (p.as_str(), e.hash))
+            .map(|(p, e)| (p.as_str(), e.hash, e.commit.as_str()))
             .collect();
-        // s1 carried, s2 re-measured, s3 new, s9 (deleted) gone.
+        // s1 is carried and moves to the tip; s2 is carried but stays where it was measured, since
+        // the change since may have altered it; s3 is new; s4 and s9 are dropped.
         assert_eq!(
-            hashes,
+            got,
             [
-                ("scripts/exit/s1.sh", 1),
-                ("scripts/exit/s2.sh", 22),
-                ("scripts/exit/s3.sh", 3)
+                ("scripts/exit/s1.sh", 1, "new"),
+                ("scripts/exit/s2.sh", 2, "old"),
+                ("scripts/exit/s3.sh", 3, "new")
             ]
         );
-        assert_eq!((m.commit.as_str(), m.made_at, m.traced), ("new", 5, true));
+        // The map's commit stays at the old one while a stale entry is kept.
+        assert_eq!((m.commit.as_str(), m.made_at, m.traced), ("old", 5, true));
+        // With nothing stale it is the tip.
+        let asm = assessed(&h, &[]);
+        let m = merge("new", 5, Some(&prior), &asm, &[]);
+        assert_eq!(m.commit, "new");
         // Carrying a map made without tracing into a traced one makes it untraced.
         let prior = map("old", false, &[("scripts/exit/s1.sh", 1)]);
-        let m = merge(
-            "new",
-            5,
-            Some(&prior),
-            &every,
-            &[map("new", true, &[])],
-            &todo,
-        );
+        let m = merge("new", 5, Some(&prior), &asm, &[map("new", true, &[])]);
         assert!(!m.traced);
         // Nothing to measure: the carried map moves to the tip as it was.
-        let m = merge("new", 5, Some(&prior), &every, &[], &BTreeSet::new());
+        let m = merge("new", 5, Some(&prior), &asm, &[]);
         assert!(!m.traced && m.scripts.len() == 1);
+    }
+
+    #[test]
+    fn carried_entries_age_out_by_their_own_time_not_the_maps() {
+        let mut prior = map(
+            "old",
+            true,
+            &[("scripts/exit/s1.sh", 1), ("scripts/exit/s2.sh", 2)],
+        );
+        prior.scripts.get_mut("scripts/exit/s2.sh").unwrap().at = MAX_AGE_SECS + 100;
+        let h = hashes(&[("scripts/exit/s1.sh", 1), ("scripts/exit/s2.sh", 2)]);
+        let asm = assessed(&h, &[]);
+        let m = merge("new", MAX_AGE_SECS + 200, Some(&prior), &asm, &[]);
+        // s1 was measured at 1: more than a week before; s2 not.
+        assert_eq!(m.scripts.keys().collect::<Vec<_>>(), ["scripts/exit/s2.sh"]);
+        // The rebuild's own time does not renew an entry: s2 is a week old a week later.
+        assert_eq!(m.scripts["scripts/exit/s2.sh"].at, MAX_AGE_SECS + 100);
+    }
+
+    #[test]
+    fn needs_orders_unmapped_before_the_rest_and_holds_back_what_failed_lately() {
+        let mut old = map(
+            "c",
+            true,
+            &[
+                ("scripts/exit/s1.sh", 1),
+                ("scripts/exit/s2.sh", 2),
+                ("scripts/exit/s3.sh", 3),
+            ],
+        );
+        let now = 10 * 24 * 3600;
+        old.scripts.get_mut("scripts/exit/s1.sh").unwrap().at = now - 100;
+        old.scripts.get_mut("scripts/exit/s2.sh").unwrap().at = now - REFRESH_AFTER_SECS - 1;
+        old.scripts.get_mut("scripts/exit/s3.sh").unwrap().at = now - 100;
+        let skip = |hash, at, why: &str| Skip {
+            hash,
+            at,
+            secs: 900,
+            why: why.into(),
+        };
+        old.skipped.insert(
+            "scripts/exit/s5.sh".into(),
+            skip(5, now - 100, "over 900 s"),
+        );
+        old.skipped.insert(
+            "scripts/exit/s6.sh".into(),
+            skip(6, now - OVER_LIMIT_HOLD_SECS - 1, "over 900 s"),
+        );
+        old.skipped
+            .insert("scripts/exit/s7.sh".into(), skip(7, now - 100, "exited 1"));
+        old.skipped.insert(
+            "scripts/exit/s8.sh".into(),
+            skip(80, now - 100, "over 900 s"),
+        );
+        let h = hashes(&[
+            ("scripts/exit/s1.sh", 1),  // as measured, recent
+            ("scripts/exit/s2.sh", 2),  // as measured, old
+            ("scripts/exit/s3.sh", 33), // text changed
+            ("scripts/exit/s4.sh", 4),  // never seen
+            ("scripts/exit/s5.sh", 5),  // timed out a moment ago
+            ("scripts/exit/s6.sh", 6),  // timed out long ago
+            ("scripts/exit/s7.sh", 7),  // red a moment ago
+            ("scripts/exit/s8.sh", 8),  // timed out, but it was other text
+        ]);
+        let (todo, held) = needs(Some(&old), &h, now);
+        assert_eq!(
+            todo,
+            todo_of(&[
+                ("scripts/exit/s2.sh", Why::Aged),
+                ("scripts/exit/s3.sh", Why::Edited),
+                ("scripts/exit/s4.sh", Why::Unmapped),
+                ("scripts/exit/s6.sh", Why::Retry),
+                ("scripts/exit/s8.sh", Why::Unmapped),
+            ])
+        );
+        assert_eq!(
+            held.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["scripts/exit/s5.sh", "scripts/exit/s7.sh"]
+        );
+        // No map: everything is unmapped.
+        let (todo, _) = needs(None, &h, now);
+        assert!(todo.values().all(|w| *w == Why::Unmapped) && todo.len() == 8);
+    }
+
+    #[test]
+    fn a_job_that_could_not_measure_a_script_says_so_in_what_it_returns() {
+        let mut m = map("c", true, &[("scripts/exit/s1.sh", 1)]);
+        m.skipped.insert(
+            "scripts/exit/s2.sh".into(),
+            Skip {
+                hash: 2,
+                at: 7,
+                secs: 900,
+                why: "over 900 s".into(),
+            },
+        );
+        let back = ExitMap::decode(&m.encode()).unwrap();
+        assert_eq!(back, m);
+        let text = status_text(&back, Some(3), 3600 * 5);
+        assert!(text.contains("1 of 3 scripts measured"), "{text}");
+        assert!(
+            text.contains("scripts/exit/s2.sh: over 900 s (900 s)"),
+            "{text}"
+        );
     }
 
     #[test]
     fn a_map_is_due_when_none_exists_or_one_is_asked_for_or_a_day_old_with_changes() {
         let m = map("c", true, &[]);
-        assert!(due(None, 5, false, false));
-        assert!(due(Some(&m), 5, false, true));
-        assert!(!due(Some(&m), 100, true, false));
-        assert!(due(Some(&m), 24 * 3600 + 1, true, false));
-        assert!(!due(Some(&m), 24 * 3600 + 1, false, false));
+        assert!(due(None, 5, false, false, false));
+        assert!(due(Some(&m), 5, false, true, false));
+        assert!(!due(Some(&m), 100, true, false, false));
+        assert!(due(Some(&m), 24 * 3600 + 1, true, false, false));
+        assert!(!due(Some(&m), 24 * 3600 + 1, false, false, false));
+        // A map that lacks scripts is made again after the gap, changes or none.
+        assert!(!due(Some(&m), INCOMPLETE_GAP_SECS - 1, false, false, true));
+        assert!(due(Some(&m), 1 + INCOMPLETE_GAP_SECS, false, false, true));
     }
 
     #[test]

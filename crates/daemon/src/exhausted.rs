@@ -189,7 +189,7 @@ pub fn across_tasks(
 /// filed 90 "fails at the merge base" tasks and known-red entries that way. Such a name is
 /// never recorded, compared at the base or added to the ledger.
 pub fn ran(name: &str) -> bool {
-    !name.contains("(not run:")
+    !name.contains("(not run:") && !name.starts_with("NOT RUN ")
 }
 
 /// Is this the last round the step may go back for (so another red fails the task)?
@@ -421,24 +421,49 @@ fn check_at_base(
             break;
         }
         done += 1;
+        let base_cmd = cmd_for(&left);
+        let run_key = basecheck::run_key(
+            &c.project.id,
+            &base,
+            &basecheck::key_of(&match build {
+                Some(b) => format!("{b}\n{base_cmd}"),
+                None => base_cmd.clone(),
+            }),
+        );
         let r = {
-            let _g = basecheck::BASE_RUN.take(
+            let lock = basecheck::BASE_RUNS.lock_for(&run_key);
+            let Some(_g) = lock.take(
                 c,
                 &format!(
                     "{} at {}{at}",
-                    basecheck::command_label(&cmd_for(&left)),
+                    basecheck::command_label(&base_cmd),
                     basecheck::short(&base)
                 ),
-            );
-            basecheck::run_at_base_on(
-                c,
-                &base,
-                build,
-                &cmd_for(&left),
-                &left,
-                suite,
-                node.as_ref(),
-            )
+            ) else {
+                // The task left testing while it waited.
+                break;
+            };
+            if basecheck::ran_out_of_time(&run_key) {
+                None
+            } else {
+                match basecheck::run_at_base_why(
+                    c,
+                    &base,
+                    build,
+                    &base_cmd,
+                    &left,
+                    suite,
+                    node.as_ref(),
+                ) {
+                    Ok(r) => Some(r),
+                    Err(basecheck::NoBase::OutOfTime) => {
+                        basecheck::note_out_of_time(&run_key);
+                        None
+                    }
+                    Err(basecheck::NoBase::Gone) => break,
+                    Err(basecheck::NoBase::Failed) => None,
+                }
+            }
         };
         let Some((failing, t, ran)) = r else {
             runs.push(None);

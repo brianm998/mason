@@ -14,7 +14,7 @@ config_schema = "schema.json"     # optional: JSON Schema for the step's setting
 categories = ["testing", "review"] # where the step may sit (default developing, testing)
 ```
 
-Unknown keys are mistakes. `provides` may also list (protocol 3 only) `adapter:tracker:<name>`, `adapter:host:<name>`, `adapter:ci:<name>`, `parser:<name>` and `environment:<name>`; a protocol 1 or 2 manifest that lists one is refused, with that reason, and the rest of the project loads. `adapter:agent:<name>` is accepted in a manifest but nothing loads it yet (see decision 0286).
+Unknown keys are mistakes. `provides` may also list (protocol 3 only) `adapter:tracker:<name>`, `adapter:host:<name>`, `adapter:ci:<name>`, `parser:<name>`, `environment:<name>` and `notice:<name>`; a protocol 1 or 2 manifest that lists one is refused, with that reason, and the rest of the project loads. `adapter:agent:<name>` is accepted in a manifest but nothing loads it yet (see decision 0286).
 
 ## Messages
 
@@ -56,6 +56,9 @@ Every method's params and result are JSON objects. A JSON-RPC error answer's `co
 | `adapter:ci:<n>` | `ci.capabilities {}` -> `{arbitrary_ref, per_job_results}`; `ci.trigger {ref, sha}` -> `{run}`; `ci.status {run}` -> `{state, failed, summary}` (state pending, green or red); `ci.doctor {repo}` -> `{problems: [string]}` |
 | `parser:<n>` | `parser.parse {text}` -> `{tests: [{name, passed?, status?, detail?}]}` (status pass, fail or skip). The verdict is judged from these cases exactly as for a built-in parser. |
 | `environment:<n>` | `environment.setup`, `environment.health`, `environment.teardown` `{config}` -> `{ok, detail?}`. Health is asked again until it says ok or `health_timeout` is spent. |
+| `notice:<n>` | `notice.check {project, project_dir}` -> `{show, text?, detail?, action_label?}`: `project_dir` is the project's registered `path` (its main checkout); `text` is one line (MASON cuts it to 80 characters). `notice.act {project, project_dir}` -> `{ok, message?}`: does what the button means and returns promptly (a long job starts in the background). |
+
+A notice is a line in the owner's notification bar that only the project understands, with one button. MASON calls `notice.check` every 5 minutes and right after a `command` schedule of the project finishes; while the answer says `show: true` the bar shows `text` with a button titled `action_label` (default "Open"), and `notice.act` runs when the owner presses it (`mason notice act <project>/<name>`, owner only), after which MASON checks again at once. A failed check keeps the previous answer; three in a row raise an alert. A notice provider is active as soon as an approved extension on the base branch provides it: no project-file entry is needed. An unapproved provider runs nothing and raises an alert with the approve command (see decision 1742).
 
 The tracker, host and CI kits in `crates/adapter-api/src/kit.rs` run against these wrappers (`mason_plugins::adapters`) unchanged.
 
