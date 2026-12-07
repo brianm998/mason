@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package mason.monitor
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import mason.v1.CardOption
+import mason.v1.CommandResult
+import mason.v1.DecisionCard
+import mason.v1.OwnerStep
+import mason.v1.ServerMessage
+
+/** s1685 in Compose (task 1625): which options open the Instructions dialog, the per-step state machine, ticks across a revision, the `steps_run` sent and the one-line copy. */
+class InstructionsTest {
+    private fun step(host: String, run: String, dir: String = "") = OwnerStep(host = host, run = run, dir = dir, why = "why", expect_ = "ok")
+
+    private fun card(version: Int = 0, steps: List<OwnerStep>? = null, hash: String = "h1") = DecisionCard(
+        ask = "Fix the relay?",
+        hash = hash,
+        options = listOf(
+            CardOption(label = "Restart it", steps_version = version, steps = steps ?: listOf(step("marmot", "unlock"), step("coordinator", "mason node doctor marmot"), step("marmot", "kick"))),
+            CardOption(label = "Leave it"),
+        ),
+    )
+
+    @Test
+    fun onlyAnOptionWithStepsOpensTheDialog() {
+        val c = card()
+        assertTrue(OwnerStepsRules.opensDialog(c.options[0]))
+        assertFalse(OwnerStepsRules.opensDialog(c.options[1]))
+        assertNotNull(InstructionsState.open(3, c, 0))
+        assertNull(InstructionsState.open(3, c, 1))
+        assertNull(InstructionsState.open(3, c, 5))
+        val m = MonitorModel()
+        assertFalse(m.openInstructions(3, c, 1))
+        assertNull(m.instructions)
+        assertTrue(m.openInstructions(3, c, 0))
+        assertEquals(3, m.instructions?.steps?.size)
+    }
+
+    @Test
+    fun theMarkerNamesTheHostsOnce() {
+        val c = card()
+        assertEquals(listOf("marmot", "coordinator"), OwnerStepsRules.hosts(c.options[0]))
+        assertEquals("needs you on marmot and the coordinator", OwnerStepsRules.marker(c.options[0]))
+        assertEquals("needs you on marmot", OwnerStepsRules.marker(card(steps = listOf(step("marmot", "x"))).options[0]))
+        assertEquals("needs you on any machine", OwnerStepsRules.marker(card(steps = listOf(step("any", "x"))).options[0]))
+        assertNull(OwnerStepsRules.marker(c.options[1]))
+    }
+
+    @Test
+    fun doneIsEnabledOnceEveryStepIsTickedSkippedOrChanged() {
+        var s = InstructionsState.open(3, card(), 0)!!
+        assertFalse(s.canSend)
+        s = s.set(0, StepStatus.DONE).set(1, StepStatus.SKIPPED)
+        assertFalse(s.canSend)
+        assertEquals(1, s.remaining)
+        s = s.set(2, StepStatus.CHANGED)
+        assertTrue(s.canSend)
+        // Ticking the same state again clears it.
+        s = s.set(2, StepStatus.CHANGED)
+        assertFalse(s.canSend)
+        s = s.set(2, StepStatus.DONE)
+        assertTrue(s.canSend)
+        // Another state replaces the one there was.
+        s = s.set(0, StepStatus.SKIPPED)
+        assertEquals(StepStatus.SKIPPED, s.progress[0].status)
+    }
+
+    @Test
+    fun aRevisionReplacesTheListAndTicksStayForUnchangedCommands() {
+        var s = InstructionsState.open(3, card(), 0)!!.set(0, StepStatus.DONE).set(1, StepStatus.SKIPPED).setNote(1, "was up")
+        assertFalse(s.revised)
+        val revised = listOf(step("marmot", "unlock -db"), step("coordinator", "mason node doctor marmot"), step("marmot", "kick"))
+        s = s.update(1, revised)
+        assertTrue(s.revised)
+        assertEquals(0, s.previous?.version)
+        assertEquals(3, s.previous?.steps?.size)
+        assertEquals(listOf(StepStatus.PENDING, StepStatus.SKIPPED, StepStatus.PENDING), s.progress.map { it.status })
+        assertEquals("was up", s.progress[1].note)
+        // The same or an older version changes nothing.
+        assertEquals(3, s.update(1, listOf(step("any", "other"))).steps.size)
+        // A revision that moves a step keeps its tick with it.
+        s = s.update(2, listOf(revised[2], revised[1], revised[0]))
+        assertEquals(listOf(StepStatus.PENDING, StepStatus.SKIPPED, StepStatus.PENDING), s.progress.map { it.status })
+    }
+
+    @Test
+    fun theOpenDialogFollowsTheCardAndCloseKeepsTheTicks() {
+        val m = MonitorModel()
+        assertTrue(m.openInstructions(3, card(), 0))
+        m.mutateInstructions { it.set(0, StepStatus.DONE) }
+        val next = listOf(step("marmot", "unlock"), step("any", "new"))
+        m.followInstructions(card(version = 1, steps = next))
+        assertEquals(1, m.instructions?.version)
+        assertEquals(listOf(StepStatus.DONE, StepStatus.PENDING), m.instructions?.progress?.map { it.status })
+        m.closeInstructions()
+        assertNull(m.instructions)
+        // Opened again on the same card hash: the ticks and the revision are still there.
+        assertTrue(m.openInstructions(3, card(version = 1, steps = next), 0))
+        assertEquals(listOf(StepStatus.DONE, StepStatus.PENDING), m.instructions?.progress?.map { it.status })
+        // Another card hash starts again.
+        m.closeInstructions()
+        assertTrue(m.openInstructions(3, card(hash = "h2"), 0))
+        assertEquals(List(3) { StepStatus.PENDING }, m.instructions?.progress?.map { it.status })
+    }
+
+    @Test
+    fun theStepsRunSentCarriesTheVersionAndEachStep() {
+        var s = InstructionsState.open(3, card(version = 2), 0)!!
+        s = s.set(0, StepStatus.DONE).set(1, StepStatus.CHANGED).setNote(1, "  used sudo ").set(2, StepStatus.SKIPPED).copy(session = 41)
+        val a = s.answer(context = " ctx ")
+        assertEquals(3L, a.task)
+        assertEquals("1", a.answer)
+        assertEquals("h1", a.card_hash)
+        assertEquals("ctx", a.context)
+        val run = Codec.json(a.steps_run)!!
+        assertEquals(2.0, run["version"])
+        assertEquals(41.0, run["session"])
+        val steps = (run["steps"] as List<*>).map { it as Map<*, *> }
+        assertEquals(listOf("done", "changed", "skipped"), steps.map { it["status"] })
+        assertNull(steps[0]["note"])
+        assertEquals("used sudo", steps[1]["note"])
+        assertEquals("""{"session":41,"steps":[{"status":"done"},{"note":"used sudo","status":"changed"},{"status":"skipped"}],"version":2}""", a.steps_run)
+        // Without the steps it is the plain option answer.
+        assertEquals("", s.answer(withSteps = false).steps_run)
+        // No session: the key is left out.
+        assertFalse(s.copy(session = null).stepsRunJson().contains("session"))
+        // A step still pending is reported as skipped.
+        assertTrue(InstructionsState.open(3, card(), 0)!!.stepsRunJson().contains(""""status":"skipped""""))
+    }
+
+    @Test
+    fun doneSendsTheTypedAnswerWithStepsRunAndTheResultClosesTheDialog() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        m.openInstructions(3, card(), 0)
+        m.sendInstructionsAnswer()
+        assertTrue(sent.isEmpty())
+        for (i in 0 until 3) m.mutateInstructions { it.set(i, StepStatus.DONE) }
+        m.sendInstructionsAnswer()
+        assertEquals("answer-steps:3", sent.single().id)
+        assertTrue(sent.single().answer!!.steps_run.contains(""""version":0"""))
+        m.apply(ServerMessage(result = CommandResult(id = "answer-steps:3", ok = false, error = "stale card")))
+        assertEquals("stale card", m.instructionsError)
+        assertNotNull(m.instructions)
+        m.apply(ServerMessage(result = CommandResult(id = "answer-steps:3", ok = true)))
+        assertNull(m.instructions)
+    }
+
+    @Test
+    fun theStepsChatOpensOnTheFirstMessage() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        m.openInstructions(3, card(), 0)
+        m.writeToStepsChat("this step is wrong")
+        assertEquals("/cards/3/0/steps-session", sent.single().raw!!.path)
+        m.apply(ServerMessage(result = CommandResult(id = "steps-session:3", ok = true, json = """{"session":{"id":41}}""")))
+        assertEquals(41L, m.instructions?.session)
+        assertEquals(41L, m.ownerSessionDialog)
+        assertTrue(sent.any { it.raw?.path == "/sessions/41/messages" && it.raw!!.json.contains("this step is wrong") })
+    }
+
+    @Test
+    fun copyAsOneLineQuotesTheDirectory() {
+        assertEquals("make test", OwnerStepsRules.oneLine(step("marmot", "make test")))
+        assertEquals("cd /srv/mason && make test", OwnerStepsRules.oneLine(step("marmot", "make test", dir = "/srv/mason")))
+        assertEquals("cd '/Users/me/my dir'\\''s' && ls", OwnerStepsRules.oneLine(step("marmot", "ls", dir = "/Users/me/my dir's")))
+    }
+}
