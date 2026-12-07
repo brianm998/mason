@@ -8,5 +8,5 @@ cd "$(dirname "$0")/../.."
 grep -q '^Summary: ' docs/stages/s1713.md
 cargo test -q -p mason-daemon --test origin_rank
 cargo test -q -p mason-daemon --test it task_run_hold
-cargo test -q -p mason-cli task_exclusive_line
+cargo test -q -p mason-pipeline task_exclusive_line
 echo "OK s1713"

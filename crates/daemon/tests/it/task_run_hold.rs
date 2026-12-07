@@ -15,10 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use support::*;
 
-fn compile() -> std::collections::BTreeMap<String, u32> {
-    [("compile".to_string(), 1)].into()
-}
-
 #[test]
 fn a_task_run_held_past_the_limit_while_a_test_waits_is_stopped_and_the_test_is_granted() {
     let s = Scratch::new("true", json!({"steps": {}}));
