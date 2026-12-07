@@ -128,3 +128,25 @@ fn nothing_to_change_and_an_empty_body_are_refused() {
         400
     );
 }
+
+#[test]
+fn a_body_only_edit_of_a_long_titled_task_works_on_both_paths() {
+    let (_s, d) = start();
+    let long = "x".repeat(150);
+    let t = file_task_as(&d, &long, "old criteria", true, TrustSource::Owner, true);
+    taskedit::edit(&d, "brian", t.0, None, Some("new criteria"), "body").unwrap();
+    let task = task_of(&d, t);
+    assert_eq!(
+        (task.title.as_str(), task.body.as_str()),
+        (long.as_str(), "new criteria")
+    );
+    mason_daemon::proposals::edit(&d, t.0, None, Some("newer criteria"), None).unwrap();
+    let task = task_of(&d, t);
+    assert_eq!(
+        (task.title.as_str(), task.body.as_str()),
+        (long.as_str(), "newer criteria")
+    );
+    let too_long = "y".repeat(121);
+    assert!(taskedit::edit(&d, "brian", t.0, Some(&too_long), None, "t").is_err());
+    assert!(mason_daemon::proposals::edit(&d, t.0, Some(&too_long), None, None).is_err());
+}
