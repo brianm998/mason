@@ -2954,7 +2954,9 @@ fn failing_at_base(
 /// The record of a green run of `suite` on `tree`. A narrowed run proves only the tests it ran: no
 /// evidence for the tree, and no record that the suite is green at its base (s386).
 fn record_proof(who: &Who, def_hash: &str, suite: &Suite, tree: &Tree, results: &Results) {
-    if suite.narrowed {
+    // A suite whose command selects by change proves only what a task's run executed (#1720):
+    // no suite green at the base, so no debt is paid by it.
+    if suite.narrowed || (suite.selects_by_change && who.task.is_some()) {
         return;
     }
     let d = &who.d;
