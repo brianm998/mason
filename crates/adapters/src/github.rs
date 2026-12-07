@@ -64,7 +64,7 @@ pub struct GitHub {
     /// The repository's workflows, by id and by file path, read once and again on a miss.
     names: Arc<std::sync::Mutex<WorkflowNames>>,
     /// The open pages of the last listing (ETag and items), for a page that answers 304.
-    pages: Arc<std::sync::Mutex<std::collections::BTreeMap<usize, (Option<String>, Vec<Item>)>>>,
+    pages: Arc<std::sync::Mutex<KeptPages>>,
     /// Set to the cap when the last listing stopped at it.
     cap_hit: Arc<std::sync::atomic::AtomicUsize>,
     /// The runs and jobs the last unfinished `status_detail` read, for the `progress` that the
@@ -592,6 +592,9 @@ fn fold_reviews(reviews: &Value, mergeable_state: &str, checks: Checks) -> Revie
         Review::Satisfied
     }
 }
+
+/// The last listing's open pages by number: ETag and items.
+type KeptPages = std::collections::BTreeMap<usize, (Option<String>, Vec<Item>)>;
 
 /// The open pages read in one listing at most (100 issues each).
 pub const MAX_PAGES: usize = 30;
