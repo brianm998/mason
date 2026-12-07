@@ -157,7 +157,7 @@ private fun SectionPage(model: MonitorModel, name: String, open: (Page) -> Unit)
     model.sectionCountText(name)?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
     if (rows.isEmpty()) Text("Nothing here.", Modifier.padding(16.dp))
     if (name == "testing" && rows.isNotEmpty()) {
-        OutlinedButton(onClick = { model.skipAllTests(rows) }, Modifier.padding(horizontal = 16.dp), enabled = model.skipDisabledReason == null) { Text("Skip testing for all") }
+        OutlinedButton(onClick = { model.skipAllTests(rows) }, Modifier.padding(horizontal = 16.dp), enabled = model.skipDisabledReason == null && !model.anySkipPending(rows)) { Text(model.skipAllLabel(rows) ?: "Skip testing for all") }
         (model.skipDisabledReason ?: model.skipNotice ?: model.lastResult)?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
     }
     if (name == "landing" && rows.isNotEmpty()) {
@@ -295,13 +295,14 @@ private fun TaskActions(model: MonitorModel, row: TaskRow, failedPage: mason.mon
     // Behind a diagnosis, Cancel folds into a collapsed "Other actions" row.
     val folded = failedPage?.hidesUnderOther("cancel") == true
     Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if ("diagnose" in row.allowed_actions) OutlinedButton(onClick = { model.diagnose(row.id) }) { Text("Diagnose") }
+        if ("diagnose" in row.allowed_actions) OutlinedButton(onClick = { model.diagnose(row.id) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "diagnose") ?: "Diagnose") }
         if (folded && "cancel" in row.allowed_actions) {
             TextButton(onClick = { otherOpen = !otherOpen }) { Text(if (otherOpen) "Other actions ▾" else "Other actions ▸") }
             if (otherOpen) OutlinedButton(onClick = askCancel) { Text("Cancel") }
         } else if ("cancel" in row.allowed_actions) OutlinedButton(onClick = askCancel) { Text("Cancel") }
-        if ("skip_test" in row.allowed_actions) OutlinedButton(onClick = { model.skipTest(row.id, row.step) }) { Text("Skip testing") }
-        if ("land_now" in row.allowed_actions) OutlinedButton(onClick = { model.landNow(row.id) }) { Text("Land now") }
+        model.actionError(row.id)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        if ("skip_test" in row.allowed_actions) OutlinedButton(onClick = { model.skipTest(row.id, row.step) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "skip_test") ?: "Skip testing") }
+        if ("land_now" in row.allowed_actions) OutlinedButton(onClick = { model.landNow(row.id) }, enabled = !model.isBusy(row.id)) { Text(model.pendingLabel(row.id, "land_now") ?: "Land now") }
     }
 }
 
