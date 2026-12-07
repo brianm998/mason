@@ -135,7 +135,7 @@ PY
     --say "the keychain file is login.keychain-db" --switch-account "$second" $partial \
     --say-again "go on" --say-after "continue from where you were") || fail "monitor-tool instructions failed: $out"
   echo "$out"
-  case "$out" in *"[needs you on the marmot machine]"*) ;; *) fail "the option has no needs-you marker";; esac
+  case "$out" in *"[needs you on marmot]"*) ;; *) fail "the option has no needs-you marker";; esac
   case "$out" in *"dialog: version 0, 2 steps, done enabled: false"*) ;; *) fail "the dialog did not open at version 0";; esac
   if [ -n "$partial" ]; then
     case "$out" in *"partial: Checking the keychain file name."*) ;; *) fail "no live partial text";; esac
