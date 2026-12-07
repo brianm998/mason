@@ -95,6 +95,7 @@ pub mod modelbench;
 pub mod monitor_inplace;
 pub mod net;
 pub mod newtests;
+pub mod node_builddirs;
 pub mod node_client;
 pub mod node_doctor;
 pub mod node_exec;
