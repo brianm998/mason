@@ -133,6 +133,10 @@ pub struct Suite {
     pub impact_budget: Option<Duration>,
     /// `remote = false` keeps the suite on this machine whatever the global switch says (#698).
     pub remote: bool,
+    /// `github = false` rules GitHub Actions out and nothing else: a usable node may take the
+    /// suite, otherwise it runs on this Mac. Together with `remote = false` the stricter one
+    /// wins: the suite runs on this Mac. Default true.
+    pub github: bool,
     /// `runs_on = "macos-15"`: the runner kind when the suite runs on GitHub Actions; without
     /// it the project's `[remote_runs] runs_on`.
     pub runs_on: Option<String>,
@@ -276,6 +280,7 @@ impl Suite {
             resume_after_loss: false,
             impact_budget: None,
             remote: true,
+            github: true,
             runs_on: None,
             shards: 0,
             shard_command: None,
