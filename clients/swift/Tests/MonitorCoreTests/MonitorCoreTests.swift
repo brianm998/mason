@@ -425,6 +425,12 @@ final class MonitorCoreTests: XCTestCase {
         m.skipAllTests(m.sectionRows("testing"))
         XCTAssertEqual(sent.map { $0.skip.task }, [20, 21])
         XCTAssertEqual(sent.map { $0.skip.step }, ["", ""], "the daemon reads an empty step as the test step")
+        XCTAssertNil(m.skipNotice, "nothing is said before masond has answered")
+        for c in sent {
+            var r = Mason_V1_CommandResult(); r.id = c.id; r.ok = true
+            var msg = Mason_V1_ServerMessage(); msg.result = r
+            m.apply(msg)
+        }
         XCTAssertEqual(m.skipNotice, "Skipped testing for 2 tasks")
     }
 

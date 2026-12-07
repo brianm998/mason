@@ -147,6 +147,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let holders = d.broker.waits_holders();
     let diagnoses = d.store.diagnoses(None).unwrap_or_default();
     let self_pid = crate::proposals::self_project(d).map(|(p, _)| p);
+    let mut landing_ids: Vec<(String, u64)> = Vec::new();
     let mut landing_failed = 0;
     let mut landed = 0;
     // The wait events since the oldest running step entered its state, for `capacity_wait_ms`.
@@ -210,6 +211,11 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             _ => {}
         }
         if t.state.is_step() {
+            if t.state == State::Landing {
+                if let Some(p) = d.project(t.project) {
+                    landing_ids.push((p.id.to_string(), t.id.0));
+                }
+            }
             let running = d.has_job_for_task(t.id);
             if running {
                 x.running += 1;
@@ -355,6 +361,17 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             format!("landing:{}", f.project),
             now.saturating_sub(f.since),
         ));
+        x.freezes.push(mason_core::health::FreezeFact {
+            tasks: landing_ids
+                .iter()
+                .filter(|(p, _)| *p == f.project)
+                .map(|(_, id)| *id)
+                .collect(),
+            project: f.project.clone(),
+            reason: f.reason.clone(),
+            fix_task: f.fix_task,
+            since_ms: f.since,
+        });
     }
     // Overload.
     x.load_assumed = d
@@ -392,6 +409,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         x.syspolicyd_down = crate::attention::syspolicyd_running() == Some(false);
     }
     x.launch_blocked = frozen;
+    x.off_bundle = crate::stable_app::off_bundle(&d.cfg);
     // Compiles stuck in the kernel (a build directory too big to list), from one process table.
     if let Ok(o) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,stat=,etime=,time=,command="])

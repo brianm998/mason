@@ -2212,17 +2212,155 @@ fn has_deferred(results: &Results) -> bool {
 /// An exit-scripts run that went beside the cargo suite, settled against the cargo run's passes.
 /// `Err` names the deferred scripts the cargo run did not answer: the suite has to be run again,
 /// after it, so that they run. A run that failed on its own stays as it was.
-fn settle_beside(mut ran: SuiteRun, passed: &[String]) -> Result<SuiteRun, Vec<String>> {
+#[cfg(test)]
+fn settle_beside(ran: SuiteRun, passed: &[String]) -> Result<SuiteRun, Vec<String>> {
+    settle_beside_keep(ran, passed).map_err(|(_, unpassed)| unpassed)
+}
+
+/// [`settle_beside`] that hands the settled run back with the unanswered scripts, so the follow-up
+/// run can keep what the first run passed (#1962).
+fn settle_beside_keep(
+    mut ran: SuiteRun,
+    passed: &[String],
+) -> Result<SuiteRun, (SuiteRun, Vec<String>)> {
     if let SuiteRun::Done {
         results: Some(r), ..
     } = &mut ran
     {
         let unpassed = settle_deferred(r, passed);
         if !unpassed.is_empty() {
-            return Err(unpassed);
+            return Err((ran, unpassed));
         }
     }
     Ok(ran)
+}
+
+/// The script an exit-scripts result line is about: the first word of its name (`s12 (not run: ...)`).
+fn exit_id(name: &str) -> &str {
+    name.split_whitespace().next().unwrap_or("")
+}
+
+/// Is this the id of a script under scripts/exit (`s123`)? Other lines (`select-exit-scripts`) are
+/// not scripts that can be run alone.
+fn is_script_id(id: &str) -> bool {
+    id.strip_prefix('s')
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `command` run on the named scripts alone: the runner reads `MASON_EXIT_ONLY` (#1962).
+pub(crate) fn exit_only_command(command: &str, ids: &[String]) -> String {
+    let paths: Vec<String> = ids.iter().map(|i| format!("scripts/exit/{i}.sh")).collect();
+    format!(
+        "MASON_EXIT_ONLY='{}' {command}",
+        paths.join(" ").replace('\'', "'\\''")
+    )
+}
+
+/// The command that reruns the exit scripts named by `tests` (result names) and nothing else, or
+/// `None` when one of them is not a script id.
+fn exit_rerun_command(suite: &Suite, tests: &[String]) -> Option<String> {
+    let mut ids: Vec<String> = tests.iter().map(|t| exit_id(t).to_string()).collect();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() || !ids.iter().all(|i| is_script_id(i)) {
+        return None;
+    }
+    Some(exit_only_command(&suite.command, &ids))
+}
+
+/// What a follow-up run of an exit-scripts suite has left to answer after its first run (#1962).
+#[derive(Debug, Default, PartialEq)]
+struct ExitLeft {
+    /// Every script to run, sorted: the three groups below, once each.
+    ids: Vec<String>,
+    /// Deferred to the cargo suite, which did not answer them.
+    unanswered: Vec<String>,
+    /// Never started (`not run: out of time`).
+    not_run: Vec<String>,
+    /// Failed.
+    red: Vec<String>,
+}
+
+fn exit_left(first: &Results, unpassed: &[String]) -> ExitLeft {
+    let mut left = ExitLeft {
+        unanswered: unpassed.to_vec(),
+        ..Default::default()
+    };
+    for c in &first.cases {
+        if c.status == mason_testing::Status::Pass || c.name.contains(DEFERRED_SUFFIX) {
+            continue;
+        }
+        let id = exit_id(&c.name).to_string();
+        if !is_script_id(&id) {
+            continue;
+        }
+        if c.name.contains("(not run:") {
+            left.not_run.push(id);
+        } else {
+            left.red.push(id);
+        }
+    }
+    for v in [&mut left.unanswered, &mut left.not_run, &mut left.red] {
+        v.sort();
+        v.dedup();
+    }
+    left.ids = [&left.unanswered, &left.not_run, &left.red]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    left.ids.sort();
+    left.ids.dedup();
+    left
+}
+
+/// The first run's results with the follow-up's in place of its lines for `ids`: every pass of the
+/// first run is kept, and each script has one line.
+fn merge_follow_up(first: &Results, second: &Results, ids: &[String]) -> Results {
+    let mut cases: Vec<mason_testing::Case> = first
+        .cases
+        .iter()
+        .filter(|c| !ids.iter().any(|i| i == exit_id(&c.name)))
+        .cloned()
+        .collect();
+    cases.extend(second.cases.iter().cloned());
+    Results::new(cases)
+}
+
+/// The scripts that failed in the first run and passed in the follow-up: flaky, not red. A script
+/// that never started is not one of them.
+fn flaky_after_follow_up(first: &Results, second: &Results) -> Vec<String> {
+    let mut v: Vec<String> = first
+        .cases
+        .iter()
+        .filter(|c| c.status != mason_testing::Status::Pass && !c.name.contains("(not run:"))
+        .map(|c| exit_id(&c.name).to_string())
+        .filter(|id| {
+            second
+                .cases
+                .iter()
+                .any(|c| c.status == mason_testing::Status::Pass && exit_id(&c.name) == id)
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// What the first run of an exit-scripts suite left for the run after the cargo suite.
+struct FollowUp {
+    first: Results,
+    left: ExitLeft,
+}
+
+fn follow_up_note(name: &str, left: &ExitLeft) -> String {
+    format!(
+        "{name}: ran {} left after the first run: {} unanswered by {CARGO_SUITE}, {} not run, {} red",
+        left.ids.len(),
+        left.unanswered.len(),
+        left.not_run.len(),
+        left.red.len()
+    )
 }
 
 /// Run `main` on this thread and `other` on a second one, both started before either is waited
@@ -3873,13 +4011,32 @@ fn rerun_failing(
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
     note_attempt(who, "r", &suite.name, &id, &key);
-    run_tests_alone(who, suite, cwd, failures, &id, false, dev)
+    let still = run_tests_alone(who, suite, cwd, failures, &id, false, dev)?;
+    if runs_changed_exit_scripts(suite) && exit_rerun_command(suite, failures).is_some() {
+        // The rerun's lines may be worded differently (`over 900 s` against `over 412 s`): a
+        // script is still red when its id is.
+        let still_ids: Vec<&str> = still.iter().map(|t| exit_id(t)).collect();
+        return Some(
+            failures
+                .iter()
+                .filter(|f| still_ids.contains(&exit_id(f)))
+                .cloned()
+                .collect(),
+        );
+    }
+    Some(still)
 }
 
 /// The suite's `rerun` template with `{tests}` filled in; one test at a time (`serial`) adds
 /// libtest's `--test-threads=1` after a `--`, so a red that came from load shows as green.
 fn rerun_command(suite: &Suite, tests: &[String], serial: bool) -> String {
     let Some(t) = &suite.rerun else {
+        // The exit scripts rerun the named scripts, not the whole selection (#1962).
+        if runs_changed_exit_scripts(suite) {
+            if let Some(c) = exit_rerun_command(suite, tests) {
+                return c;
+            }
+        }
         return suite.command.clone();
     };
     let mut cmd = t.replace(
@@ -5462,6 +5619,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .unwrap_or_default()
         .into_iter()
         .collect();
+    // What the submit gate proved on this very tree (#1670): the same suites with the same
+    // commands, so the step has nothing new to prove for them.
+    let gate_greens = crate::greenreuse::load(&c.task_dir());
     for sel in &sels {
         let name = sel.suite.name.clone();
         if !sel.selected {
@@ -5473,6 +5633,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Ok(s) => s,
             Err(why) => return c.fail(why),
         };
+        if let Some(g) = crate::greenreuse::gate_green(&gate_greens, &name, &tree.tree) {
+            let note = crate::greenreuse::gate_line(&name, g);
+            details.push(note.clone());
+            notes.push(note);
+            d.progress_sub(c.run, &name, None, forget_whole_total);
+            outcomes.push((name, SuiteOutcome::Reused));
+            continue;
+        }
         if let Some(s) = &since {
             // An identical tree is left to the exact-tree reuse below (#677).
             if (!s.paths.is_empty() || s.base_only > 0)
@@ -5545,22 +5713,33 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             )
         };
         // An exit-scripts run that went beside the cargo suite is settled against its result.
+        let mut follow_up: Option<FollowUp> = None;
         let ran_beside = match side.remove(&name) {
             Some(r) if runs_changed_exit_scripts(&suite) => {
-                match settle_beside(r, &cargo_passes()) {
+                match settle_beside_keep(r, &cargo_passes()) {
                     Ok(r) => {
                         record_settled(&who, &c.def, &suite, &tree, &r);
                         Some(r)
                     }
-                    // Run after the cargo suite instead: it answers what it passed, and the
-                    // rest run here.
-                    Err(unpassed) => {
+                    // Run after the cargo suite instead: it answers what it passed, and only
+                    // what is left runs here (#1962); the first run's passes are kept.
+                    Err((first, unpassed)) => {
                         let note = format!(
                             "{name}: run again after {CARGO_SUITE}, which did not answer: {}",
                             unpassed.join(", ")
                         );
                         details.push(note.clone());
                         notes.push(note);
+                        if let SuiteRun::Done {
+                            results: Some(res), ..
+                        } = first
+                        {
+                            let left = exit_left(&res, &unpassed);
+                            let note = follow_up_note(&name, &left);
+                            details.push(note.clone());
+                            notes.push(note);
+                            follow_up = Some(FollowUp { first: res, left });
+                        }
                         None
                     }
                 }
@@ -5568,6 +5747,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             r => r,
         };
         let mut suite = suite;
+        if let Some(f) = &follow_up {
+            suite.command = exit_only_command(&suite.command, &f.left.ids);
+            suite.shard_command = suite
+                .shard_command
+                .as_deref()
+                .map(|sc| exit_only_command(sc, &f.left.ids));
+            suite.narrowed = true;
+        }
         let mut reused_whole: Option<usize> = None;
         if per_suite && ran_beside.is_none() {
             c.release_lease();
@@ -5897,6 +6084,27 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     );
                 }
                 notes.extend(n);
+                let results = match (results, follow_up.take()) {
+                    (Some(second), Some(f)) => {
+                        let flaky = flaky_after_follow_up(&f.first, &second);
+                        if !flaky.is_empty() {
+                            for t in &flaky {
+                                let _ = d.store.record_flaky(
+                                    &name,
+                                    t,
+                                    who.task.map_or(0, |t| t.0 .0),
+                                    now_ms(),
+                                );
+                            }
+                            notes.push(format!(
+                                "{name}: flaky, passed on the follow-up run: {}",
+                                flaky.join(", ")
+                            ));
+                        }
+                        Some(merge_follow_up(&f.first, &second, &f.left.ids))
+                    }
+                    (r, _) => r,
+                };
                 if let Some(r) = results {
                     if runs_changed_exit_scripts(&suite) {
                         let n = from_cargo_count(r.cases.iter().map(|c| c.name.as_str()));
@@ -7225,7 +7433,7 @@ fn cap_debt_shards(suites: &mut [Suite], debt_units: u32) {
 }
 
 /// `[remote_runs] debt_units` when a project has no `[remote_runs]`.
-const DEFAULT_DEBT_UNITS: u32 = 4;
+const DEFAULT_DEBT_UNITS: u32 = crate::sched::DEFAULT_DEBT_CAP_UNITS;
 
 /// Hold what the definition's test step `uses` (`compile` and `test-suite` for MASON) while a
 /// debt runs, ranked in the debts band (behind all task work), so a payment queues like a
@@ -7240,6 +7448,8 @@ fn hold_for_debt(
     at: u64,
     suite: Option<&Suite>,
     debt_units: u32,
+    what: &str,
+    goes_on: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
         .steps
@@ -7299,10 +7509,10 @@ fn hold_for_debt(
     d.broker
         .acquire_beside(
             task,
-            &format!("debt #{debt} (behind task work)"),
+            &format!("{what} (behind task work)"),
             rank,
             needs,
-            &|| debt_wait_goes_on(d, debt),
+            goes_on,
             &mut |_| {},
         )
         .map(Some)
@@ -7515,9 +7725,9 @@ pub fn run_idle_debts(d: &Arc<Daemon>) {
         ran.push((row.project.clone(), tip, unit.clone()));
         match pay_with(d, row.id, pick.suite.as_deref()) {
             Ok(m) => tracing::info!(debt = row.id, "idle run: {m}"),
-            Err(e) if e == PAY_CANCELLED => {
+            Err(e) if e == PAY_CANCELLED || e == PAY_YIELDED => {
                 tracing::info!(debt = row.id, "idle run: {e}");
-                if d.is_shutting_down() {
+                if d.is_shutting_down() || e == PAY_YIELDED {
                     return;
                 }
             }
@@ -7681,6 +7891,92 @@ impl Drop for Paying {
     }
 }
 
+/// The error of a payment whose run was stopped to let waiting work through: not a result, the
+/// debt stays open and is not marked tried.
+pub const PAY_YIELDED: &str = "stopped to let waiting work through; the debt stays open";
+
+/// A debt payment's or ledger re-run's stop flag, by the id prefix of its runs.
+struct YieldEntry {
+    prefix: String,
+    debt: u64,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+static YIELDABLE: std::sync::Mutex<Vec<YieldEntry>> = std::sync::Mutex::new(Vec::new());
+/// Debts whose run was stopped for waiting work, and what it gave way to, until they run again.
+static YIELDED: std::sync::Mutex<std::collections::BTreeMap<u64, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Registers the stop flag of a run's debt until dropped.
+struct Yieldable(String);
+
+impl Yieldable {
+    fn new(prefix: &str, debt: u64) -> (Yieldable, Arc<std::sync::atomic::AtomicBool>) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut g) = YIELDABLE.lock() {
+            g.push(YieldEntry {
+                prefix: format!("{prefix}-"),
+                debt,
+                flag: flag.clone(),
+            });
+        }
+        if debt > 0 {
+            if let Ok(mut g) = YIELDED.lock() {
+                g.remove(&debt);
+            }
+        }
+        (Yieldable(format!("{prefix}-")), flag)
+    }
+}
+
+impl Drop for Yieldable {
+    fn drop(&mut self) {
+        if let Ok(mut g) = YIELDABLE.lock() {
+            g.retain(|e| e.prefix != self.0);
+        }
+    }
+}
+
+/// Tell the run `key` (the id of a GitHub run of a debt payment or ledger re-run of this
+/// daemon) to stop for the request `to`; its payment then ends with [`PAY_YIELDED`]. `false`:
+/// no payment of this daemon owns the run.
+pub fn yield_run(key: &str, to: &str) -> bool {
+    let Ok(g) = YIELDABLE.lock() else {
+        return false;
+    };
+    let Some(e) = g.iter().find(|e| key.starts_with(&e.prefix)) else {
+        return false;
+    };
+    e.flag.store(true, Ordering::SeqCst);
+    if e.debt > 0 {
+        if let Ok(mut y) = YIELDED.lock() {
+            y.insert(e.debt, to.to_string());
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn yield_test_register(
+    prefix: &str,
+    debt: u64,
+) -> (impl Drop, Arc<std::sync::atomic::AtomicBool>) {
+    Yieldable::new(prefix, debt)
+}
+
+/// Has the run `key` been told to stop, and not ended yet?
+pub fn yield_pending(key: &str) -> bool {
+    YIELDABLE.lock().is_ok_and(|g| {
+        g.iter()
+            .any(|e| key.starts_with(&e.prefix) && e.flag.load(Ordering::SeqCst))
+    })
+}
+
+/// What the debt's last run was stopped for, while it has not run again.
+pub fn debt_yielded(debt: u64) -> Option<String> {
+    YIELDED.lock().ok().and_then(|g| g.get(&debt).cloned())
+}
+
 pub fn pay(d: &Arc<Daemon>, debt: u64) -> Result<String, String> {
     pay_with(d, debt, None)
 }
@@ -7764,6 +8060,8 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         row.at,
         suites.first(),
         debt_units,
+        &format!("debt #{debt}"),
+        &|| debt_wait_goes_on(d, debt),
     )?;
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
@@ -7787,6 +8085,7 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         git::remove_worktree(&p.path, &wt);
         return Err(e);
     }
+    let (_yieldable, yield_flag) = Yieldable::new(&format!("debt{debt}"), debt);
     let who = Who {
         d: d.clone(),
         task: None,
@@ -7800,7 +8099,7 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         members: Members::default(),
         reuse: None,
         fail_first: false,
-        stop: None,
+        stop: Some(yield_flag.clone()),
         cover: Cover {
             giver: _lease.as_ref().map(|l| l.giver()),
             runners: _lease.as_ref().and_then(|l| l.granted_runners()),
@@ -7858,6 +8157,11 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&p.path, &wt);
+    }
+    // Stopped for waiting work and nothing red came first: no result, the debt stays open and
+    // is not marked tried.
+    if yield_flag.load(Ordering::SeqCst) && red_suite.is_none() {
+        return Err(PAY_YIELDED.into());
     }
     if let Some(name) = &red_suite {
         let _ = d
@@ -8487,6 +8791,31 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         .ok_or("no such task")?;
     let p = d.project(pid).ok_or("its project is gone")?.clone();
     let def = d.current_def(pid);
+    // The re-run is owed work, like a debt payment: its runner units come out of the `gha-debt`
+    // cap and are asked for in the debts band, behind every task's checks and test steps. Held
+    // for the whole re-run, under the first suite's needs.
+    let debt_units =
+        crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
+    let first = rows
+        .first()
+        .and_then(|r| def.testing.suite(&r.suite))
+        .cloned()
+        .map(|mut s| {
+            s.shards = s.shards.min(debt_units.max(1));
+            s
+        });
+    let _lease = hold_for_debt(
+        d,
+        &def,
+        &p.id,
+        task,
+        task.0,
+        now_ms(),
+        first.as_ref(),
+        debt_units,
+        &format!("debt ledger re-run for #{}", task.0),
+        &|| !d.is_shutting_down(),
+    )?;
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
@@ -8512,6 +8841,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         return Err(e);
     }
     let floor_s = ledger_floor(std::env::var("MASON_LEDGER_MIN_WAIT_S").ok().as_deref());
+    let (_yieldable, yield_flag) = Yieldable::new(&format!("ledger{}", task.0), 0);
     let who = Who {
         d: d.clone(),
         task: None,
@@ -8525,8 +8855,12 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         members: Members::default(),
         reuse: None,
         fail_first: false,
-        stop: None,
-        cover: Cover::default(),
+        stop: Some(yield_flag.clone()),
+        cover: Cover {
+            giver: _lease.as_ref().map(|l| l.giver()),
+            runners: _lease.as_ref().and_then(|l| l.granted_runners()),
+            ..Cover::default()
+        },
     };
     let tree = Tree {
         tree: git::run(&wt, &["rev-parse", "HEAD^{tree}"])
@@ -8600,6 +8934,10 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
             SuiteRun::Product { feedback, .. } => feedback,
             SuiteRun::Gone => {
                 report.push(format!("{name}: stopped"));
+                // Stopped for waiting work: the ledger entries stay as they are.
+                if yield_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 continue;
             }
             SuiteRun::Network { line, .. } => {
@@ -9494,6 +9832,96 @@ mod reuse_tests {
         commit(dir.path(), "other/z");
         let t3 = tree_of(dir.path());
         assert_eq!(got(&b, &def, 7, &t3), None);
+    }
+
+    mod follow_up_1962 {
+        use super::*;
+        use mason_testing::{Case, Results, Status};
+
+        fn pass(n: &str) -> Case {
+            Case::pass(n)
+        }
+        fn fail(n: &str) -> Case {
+            Case::fail(n, "failed")
+        }
+
+        fn first() -> Results {
+            Results::new(vec![
+                pass("s1"),
+                pass("s2 (cached)"),
+                pass("s10 (deferred to cargo-workspace)"),
+                pass("s11 (deferred to cargo-workspace)"),
+                pass("s12 (deferred to cargo-workspace)"),
+                pass("s20 (from cargo-workspace)"),
+                fail("s30 (not run: out of time; run the check again to continue)"),
+                fail("s31 (not run: out of time; run the check again to continue)"),
+                fail("s40"),
+            ])
+        }
+
+        #[test]
+        fn follow_up_lists_unanswered_not_run_and_red_and_keeps_passes() {
+            let unpassed = strs(&["s10", "s11", "s12"]);
+            let left = exit_left(&first(), &unpassed);
+            assert_eq!(left.ids, strs(&["s10", "s11", "s12", "s30", "s31", "s40"]));
+            assert_eq!(left.not_run, strs(&["s30", "s31"]));
+            assert_eq!(left.red, strs(&["s40"]));
+            let cmd = exit_only_command("bash scripts/run-changed-exit-scripts.sh", &left.ids);
+            assert!(cmd.starts_with(
+                "MASON_EXIT_ONLY='scripts/exit/s10.sh scripts/exit/s11.sh scripts/exit/s12.sh scripts/exit/s30.sh scripts/exit/s31.sh scripts/exit/s40.sh' bash"
+            ));
+            let second = Results::new(vec![
+                pass("s10"),
+                pass("s11"),
+                pass("s12"),
+                pass("s30"),
+                pass("s31"),
+                pass("s40"),
+            ]);
+            let merged = merge_follow_up(&first(), &second, &left.ids);
+            let names: Vec<&str> = merged.cases.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec![
+                    "s1",
+                    "s2 (cached)",
+                    "s20 (from cargo-workspace)",
+                    "s10",
+                    "s11",
+                    "s12",
+                    "s30",
+                    "s31",
+                    "s40"
+                ]
+            );
+            assert!(merged.cases.iter().all(|c| c.status == Status::Pass));
+        }
+
+        #[test]
+        fn a_first_run_red_that_passes_again_is_flaky_and_one_that_fails_again_is_not() {
+            let second = Results::new(vec![pass("s40"), pass("s30")]);
+            // s30 never started in the first run: it ran once, so it is not a flake.
+            assert_eq!(flaky_after_follow_up(&first(), &second), strs(&["s40"]));
+            let again = Results::new(vec![fail("s40"), pass("s30")]);
+            assert!(flaky_after_follow_up(&first(), &again).is_empty());
+        }
+
+        #[test]
+        fn rerun_command_runs_exactly_the_given_scripts() {
+            let s = Suite::new(
+                "exit-scripts",
+                "bash scripts/run-changed-exit-scripts.sh",
+                mason_testing::ParserKind::Regex,
+            );
+            let c = rerun_command(&s, &strs(&["s244", "s299 (over 900 s)"]), false);
+            assert_eq!(
+                c,
+                "MASON_EXIT_ONLY='scripts/exit/s244.sh scripts/exit/s299.sh' bash scripts/run-changed-exit-scripts.sh"
+            );
+            // Not a script id: the whole command, as before.
+            let c = rerun_command(&s, &strs(&["select-exit-scripts"]), false);
+            assert_eq!(c, s.command);
+        }
     }
 
     #[test]

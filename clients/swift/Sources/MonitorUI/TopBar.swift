@@ -229,6 +229,31 @@ private struct ButtonWidth: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
+/// Lays its children out left to right, wrapping onto new lines at the proposed width, so a long run of task buttons never widens the dialog.
+struct TaskFlow: Layout {
+    var spacing: CGFloat = 4
+    private func place(_ subviews: Subviews, width: CGFloat) -> (frames: [CGRect], size: CGSize) {
+        var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
+        var frames: [CGRect] = []
+        for v in subviews {
+            let s = v.sizeThatFits(.unspecified)
+            if x > 0, x + s.width > width { x = 0; y += line + spacing; line = 0 }
+            frames.append(CGRect(x: x, y: y, width: s.width, height: s.height))
+            x += s.width + spacing; line = max(line, s.height); widest = max(widest, x - spacing)
+        }
+        return (frames, CGSize(width: widest, height: y + line))
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        place(subviews, width: proposal.width ?? .infinity).size
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let r = place(subviews, width: bounds.width)
+        for (v, f) in zip(subviews, r.frames) {
+            v.place(at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY), proposal: .unspecified)
+        }
+    }
+}
+
 /// Where the parts of the bar are, by accessibility id, for tests that render it offscreen.
 private struct Probe: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
@@ -259,7 +284,7 @@ struct BannersView: View {
             .sheet(isPresented: Binding(get: { model.sshKeyProject != nil }, set: { if !$0 { model.closeSSHKeys() } })) {
                 SSHKeySheet(model: model)
             }
-            .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil }, set: { if !$0 { model.closeOwnerSession() } })) {
+            .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil && model.instructions == nil }, set: { if !$0 { model.closeOwnerSession() } })) {
                 OwnerSessionSheet(model: model)
             }
             .sheet(isPresented: Binding(get: { model.sessionHistoryOpen }, set: { if !$0 { model.sessionHistoryOpen = false } })) {
@@ -272,7 +297,7 @@ struct BannersView: View {
                 Button("Update now") { model.confirmDaemonUpdate() }
                 Button("Keep waiting", role: .cancel) { model.cancelDaemonUpdate() }
             } message: {
-                Text(model.daemonUpdateConfirm)
+                Text(BannersView.compactConfirm(model.daemonUpdateConfirm, listedIn: nil))
             }
     }
 
@@ -289,19 +314,99 @@ struct BannersView: View {
         return row.hasDetails
     }
 
-    /// The dialog: the full summary, the detail, and the row's actions.
-    func detailSheet(_ row: NotificationRow) -> some View {
+    /// Width and height bounds of the "?" dialog, in points before the theme scale.
+    static let detailMinWidth: CGFloat = 420
+    static let detailMaxWidth: CGFloat = 640
+    static let detailMaxHeight: CGFloat = 560
+
+    /// A short title: the text itself when short, else its first clause, at most two lines.
+    static func detailTitle(_ text: String) -> String {
+        if text.count <= 90 { return text }
+        if let r = text.range(of: ": "), text.distance(from: text.startIndex, to: r.lowerBound) <= 90 {
+            return String(text[..<r.lowerBound])
+        }
+        return String(text.prefix(90)) + "…"
+    }
+
+    /// A long "head: a, b, c, …" sentence as its head, one item per line and a closing tail.
+    static func listParts(_ s: String) -> (head: String, items: [String], tail: String)? {
+        guard let colon = s.range(of: ": ") else { return nil }
+        var rest = String(s[colon.upperBound...])
+        var tail = ""
+        if let t = rest.range(of: ", or ", options: .backwards) {
+            tail = "Or " + rest[t.upperBound...]
+            rest = String(rest[..<t.lowerBound])
+        }
+        let items = rest.components(separatedBy: ", ").filter { !$0.isEmpty }
+        guard items.count >= 4 else { return nil }
+        return (String(s[..<colon.lowerBound]) + ":", items, tail)
+    }
+
+    /// The update warning without a check list the reader already has (`listedIn`), or, with no
+    /// such text, without a list of more than five checks.
+    static func compactConfirm(_ c: String, listedIn: String?) -> String {
+        guard let colon = c.range(of: ": "), let semi = c.range(of: "; ", range: colon.upperBound..<c.endIndex) else { return c }
+        let list = String(c[colon.upperBound..<semi.lowerBound])
+        let long = listedIn.map { $0.contains(list) } ?? (list.components(separatedBy: ", ").count > 5)
+        guard long else { return c }
+        return String(c[..<colon.lowerBound]) + " (listed in the details); " + String(c[semi.upperBound...])
+    }
+
+    /// The text of the dialog: paragraphs, and a long list one item per line.
+    @ViewBuilder private func detailBody(_ text: String, id: String, theme: Theme) -> some View {
+        if let p = Self.listParts(text) {
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                Text(p.head)
+                ForEach(Array(p.items.enumerated()), id: \.offset) { _, item in Text("• " + item) }
+                if !p.tail.isEmpty { Text(p.tail).padding(.top, theme.spacingSmall) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier(id)
+        } else {
+            Text(text).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier(id)
+        }
+    }
+
+    /// The dialog: a short title on top, the detail and task actions scrolling, the actions and Close below.
+    func detailSheet(_ row: NotificationRow, theme themeOverride: Theme? = nil) -> some View {
+        let theme = themeOverride ?? self.theme
         let close = { model.notificationDetailKey = nil }
+        let body = row.detail.isEmpty ? row.text : row.detail
+        let confirm = row.clientID == "daemon-update" && model.canUpdateDaemon && model.downloadURL.isEmpty
+            ? Self.compactConfirm(model.daemonUpdateConfirm, listedIn: body) : ""
+        let k = CGFloat(theme.scale)
         return VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(row.text).font(theme.title())
+            Text(Self.detailTitle(row.text)).font(theme.title()).lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("notification-detail-summary")
-            if !row.detail.isEmpty {
-                Text(row.detail).font(theme.body(.regular)).textSelection(.enabled)
-                    .accessibilityIdentifier("notification-detail-text")
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: theme.spacingLarge) {
+                    detailBody(body, id: "notification-detail-text", theme: theme)
+                        .font(theme.body(.regular)).textSelection(.enabled)
+                    if !confirm.isEmpty {
+                        Text(confirm).font(theme.small()).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !row.taskNumbers.isEmpty {
+                        TaskFlow(spacing: theme.spacingSmall) {
+                            ForEach(row.taskNumbers, id: \.self) { n in
+                                Button("#\(n)") {
+                                    close()
+                                    if let url = URL(string: "mason://task/\(n)") { model.open(url: url) }
+                                }
+                                .fixedSize()
+                                .accessibilityLabel("Open task #\(n)")
+                                .accessibilityIdentifier("open-task:\(n)")
+                                .probe("open-task:\(n)")
+                            }
+                        }
+                        .accessibilityIdentifier("notification-detail-tasks")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if row.clientID == "daemon-update", model.canUpdateDaemon, model.downloadURL.isEmpty, !model.daemonUpdateConfirm.isEmpty {
-                Text(model.daemonUpdateConfirm).font(theme.small())
-            }
+            .frame(maxHeight: .infinity)
+            .layoutPriority(0)
             HStack(spacing: theme.spacing) {
                 if let button = row.button {
                     Button(button) { close(); press(row) }.accessibilityIdentifier("notification-detail-action")
@@ -310,19 +415,16 @@ struct BannersView: View {
                     Button("Resume") { close(); model.resumePause(project: b.project, mode: b.mode) }
                         .accessibilityIdentifier("notification-detail-resume")
                 }
-                ForEach(row.taskNumbers, id: \.self) { n in
-                    Button("Open task #\(n)") {
-                        close()
-                        if let url = URL(string: "mason://task/\(n)") { model.open(url: url) }
-                    }.accessibilityIdentifier("open-task:\(n)")
-                }
                 Spacer()
                 Button("Close") { close() }.keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("notification-detail-close")
+                    .probe("notification-detail-close")
             }
         }
+        .onPreferenceChange(Probe.self) { onProbe?($0) }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 420)
+        .frame(minWidth: Self.detailMinWidth, maxWidth: Self.detailMaxWidth * k,
+               minHeight: 0, maxHeight: Self.detailMaxHeight * k)
         .accessibilityIdentifier("notification-detail")
     }
 
@@ -500,6 +602,7 @@ struct BannersView: View {
                             .accessibilityIdentifier("daemon-update-why-text")
                     }
                     .padding(theme.spacingLarge).frame(minWidth: 420, maxWidth: 560)
+                    .frame(maxHeight: 480 * CGFloat(theme.scale))
                 }
         }
     }

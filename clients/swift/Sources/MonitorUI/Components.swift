@@ -462,6 +462,8 @@ struct DecisionCardView: View {
     }
 
     private func sendOption(_ i: Int) {
+        // An option with owner steps opens the Instructions dialog; the answer is sent from there.
+        if model.openInstructions(task: task, card: card, option: i) { return }
         model.answer(task: task, .option(i, context: context), cardHash: card.hash)
         context = ""
     }
@@ -615,6 +617,10 @@ struct DecisionCardView: View {
         }
         .onAppear { resetSelection() }
         .onChange(of: card.hash) { _, _ in resetSelection() }
+        // The Instructions dialog of an option with owner steps (s1685), on the card it belongs to.
+        .sheet(isPresented: Binding(get: { model.instructions?.task == task }, set: { if !$0 { model.closeInstructions() } })) {
+            InstructionsDialog(model: model)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("card:\(task)")
     }
@@ -623,6 +629,10 @@ struct DecisionCardView: View {
         HStack {
             Text("\(i + 1).")
             Text(o.label)
+            if let m = OwnerStepsRules.marker(o) {
+                Text(m).font(theme.small(.semibold))
+                    .accessibilityIdentifier("card:\(task):option:\(i + 1):needs-you")
+            }
             if o.recommended {
                 Text("recommended").font(theme.small()).foregroundStyle(Color.white.opacity(0.85))
             }
