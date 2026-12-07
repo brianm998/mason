@@ -176,13 +176,51 @@ pub struct BuiltFile {
 /// The build of the daemon's binaries for `triple`, as `cargo` leaves them under `out_rel`.
 pub fn runtime_job(cfg: &UpdateCfg, sha: &str, triple: &str) -> Result<BuildJob, String> {
     let out_rel = cross_out_dir(&cfg.out_dir, triple)?;
+    let paths: Vec<String> = cfg.bins.iter().map(|b| format!("{out_rel}/{b}")).collect();
     Ok(BuildJob {
         label: format!("runtime for {triple}"),
         sha: sha.into(),
-        build: format!("{} --target {triple}", cfg.build),
-        results: cfg.bins.iter().map(|b| format!("{out_rel}/{b}")).collect(),
+        // The binaries come back gzipped (and are unpacked here by `run_on_node`): together
+        // they can be larger than a job's results may be.
+        build: format!(
+            "{} --target {triple} && for f in {}; do if [ -f \"$f\" ]; then gzip -9 -c \"$f\" > \"$f.gz\"; fi; done",
+            cfg.build,
+            paths.join(" ")
+        ),
+        results: paths.iter().map(|p| format!("{p}.gz")).collect(),
         limit_s: 3600,
     })
+}
+
+/// `gzip -d` of `bytes`.
+pub fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new("gzip")
+        .args(["-dc"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run gzip: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let input = bytes.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let mut out = vec![];
+    child
+        .stdout
+        .take()
+        .ok_or("no stdout")?
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    let _ = writer.join();
+    let st = child.wait().map_err(|e| e.to_string())?;
+    if st.success() {
+        Ok(out)
+    } else {
+        Err("a file the node sent is not valid gzip".into())
+    }
 }
 
 fn sh_quote(s: &str) -> String {
@@ -712,7 +750,13 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
         let path = f["path"].as_str().unwrap_or_default().to_string();
         let bytes = crate::node_run::base64_decode(f["b64"].as_str().unwrap_or_default())
             .ok_or("a result file is not base64")?;
-        out.push(BuiltFile { path, bytes });
+        match path.strip_suffix(".gz") {
+            Some(plain) => out.push(BuiltFile {
+                path: plain.to_string(),
+                bytes: gunzip(&bytes)?,
+            }),
+            None => out.push(BuiltFile { path, bytes }),
+        }
     }
     Ok(out)
 }
@@ -971,13 +1015,28 @@ mod tests {
     fn the_jobs_ask_for_the_builds_the_local_ones_make() {
         let c = cfg();
         let j = runtime_job(&c, SHA, "x86_64-apple-darwin").unwrap();
-        assert_eq!(
-            j.build,
-            "cargo build --release --bins --target x86_64-apple-darwin"
+        assert!(
+            j.build
+                .starts_with("cargo build --release --bins --target x86_64-apple-darwin && "),
+            "{}",
+            j.build
         );
         assert!(j
             .results
-            .contains(&"target/x86_64-apple-darwin/release/masond".to_string()));
+            .contains(&"target/x86_64-apple-darwin/release/masond.gz".to_string()));
+        assert!(j.build.contains("gzip -9"), "{}", j.build);
+        // Packed with the system gzip, unpacked the same way.
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("x");
+        std::fs::write(&f, b"hello hello hello").unwrap();
+        let z = std::process::Command::new("gzip")
+            .args(["-9", "-c"])
+            .arg(&f)
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(gunzip(&z).unwrap(), b"hello hello hello");
+        assert!(gunzip(b"not gzip").is_err());
         let m = monitor_job(SHA, "arm64");
         assert!(
             m.build.contains("--arch arm64 --product MasonMonitor"),

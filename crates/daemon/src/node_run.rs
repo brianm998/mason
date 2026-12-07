@@ -39,7 +39,7 @@ const KEEP: [&str; 8] = [
 pub const LOG_CHUNK: usize = 4 * 1024 * 1024;
 
 /// The most result files a job's artifact carries, in bytes.
-const ARTIFACT_MAX: u64 = 512 * 1024 * 1024;
+const ARTIFACT_MAX: u64 = 64 * 1024 * 1024;
 
 /// `[A-Za-z0-9._-]`, 1 to 120 characters, not starting with a dot: a name that is safe as one
 /// path component.

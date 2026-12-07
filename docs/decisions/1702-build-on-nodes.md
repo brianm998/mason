@@ -15,4 +15,4 @@ Protected paths touched, and why (needs the owner's approval): `crates/daemon/sr
 (`with_compile_lease` gains the `done` check and returns `Option`; `build_leased` uses it, tries a
 node first, and records where the build ran; `UpdateCfg` reads `build_on_nodes`). The scheduler
 (`sched.rs`) is untouched; the "would the lease wait" probe opens and closes an ordinary lease.
-`ARTIFACT_MAX` in `node_run.rs` rises from 64 to 512 MiB so a runtime fits in a job's result.
+The binaries come back gzipped so a runtime fits in a job's 64 MiB result; no limit is changed.
