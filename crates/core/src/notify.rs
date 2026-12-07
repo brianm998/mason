@@ -126,6 +126,7 @@ pub const ALERT_KINDS: &[&str] = &[
     "tracker",
     "paused",
     "debt",
+    "notice",
     "stalled",
     "review",
 ];
@@ -133,7 +134,7 @@ pub const ALERT_KINDS: &[&str] = &[
 /// Kinds that are deliberately shown on the monitor and nothing else: the owner did these
 /// themselves (`paused`, `provider_hold` set by hand) or they stop nothing (`debt`: a skipped
 /// check still owed). Every other kind in `ALERT_KINDS` has a route that makes noise.
-pub const MONITOR_ONLY: &[&str] = &["paused", "debt", "provider_hold"];
+pub const MONITOR_ONLY: &[&str] = &["paused", "debt", "provider_hold", "notice"];
 
 /// Kinds that mean the whole pipeline has stopped: their reminder repeats every
 /// `Routing::repeat_ms` until the alert is acknowledged or clears. Every other kind is
@@ -566,6 +567,9 @@ const SHOWN_ELSEWHERE: &[(&str, Place)] = &[
     ("account-hold:", Place::Banner),
     ("extra-billing:", Place::Banner),
     ("usage-warn:", Place::Banner),
+    // An extension notice that fails or needs approving has no task: a bar row of its own.
+    ("notice-failed:", Place::Header),
+    ("notice-approval:", Place::Header),
 ];
 
 /// Where the open alert `key` of `kind` shows in the monitors.

@@ -484,6 +484,29 @@ impl Nodes {
         self.lock().views.insert(nid.to_string(), v);
     }
 
+    /// A test seam: a paired node `nid` named `name` that last said `status`, as a poll leaves
+    /// it. Tests stand in for the poll with it (and for what it does to the broker's pool of the
+    /// node: [`crate::sched::Broker::set_pool_units`]).
+    pub fn seed(&self, nid: &str, name: &str, status: Value) {
+        let mut g = self.lock();
+        g.paired.retain(|r| r.nid != nid);
+        g.paired.push(mason_store::NodeRow {
+            nid: nid.to_string(),
+            name: name.to_string(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "fp".into(),
+            paired_at: 0,
+        });
+        g.views.insert(
+            nid.to_string(),
+            View {
+                status: Some(status),
+                ..View::default()
+            },
+        );
+    }
+
     fn forget_view(&self, nid: &str) {
         self.lock().views.remove(nid);
     }
@@ -669,6 +692,8 @@ pub async fn poll_once(d: &Arc<Daemon>) {
             maybe_reconnect(d, &cfg, r, now_ms());
         }
     }
+    // A unit a node freed may take a step that waits for a GitHub runner (#1956).
+    crate::gha_hop::sweep(d);
     push_runtimes(d, &cfg);
 }
 
@@ -1006,6 +1031,19 @@ pub fn covers_run(status: &Value, suite_name: &str, command: &str, needs: &[Stri
             .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(v.as_str()))),
         None => true,
     }
+}
+
+/// Does node `nid` report an Xcode? A macOS suite moves only to such a node.
+pub fn has_xcode(d: &Daemon, nid: &str) -> bool {
+    let (_, views) = d.nodes.snapshot();
+    views
+        .get(nid)
+        .and_then(|v| v.status.as_ref())
+        .is_some_and(|s| {
+            s["toolchains"]["xcode"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        })
 }
 
 /// Does `command` run `xcodebuild test` (or `test-without-building`)? A build alone does not

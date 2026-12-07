@@ -811,6 +811,11 @@ message Banner {
   // detail (for example `mason://landing`). A client shows an Open button that follows it.
   // May be empty. Additive.
   string target = 8;
+  // An extension notice's button (s1752): its title, and what it runs, `notice:<project>/<name>`;
+  // a client's button calls `POST /notices/<project>/<name>/act`. Both empty for any other
+  // banner. Additive.
+  string action_label = 9;
+  string action = 10;
 }
 
 message HeaderView {
