@@ -112,7 +112,8 @@ struct InstructionsSteps: View {
             }
             if let p = state.previous {
                 Button(showPrevious ? "Hide the previous version" : "Show the previous version (\(p.version))") { showPrevious.toggle() }
-                    .buttonStyle(.link)
+                    .buttonStyle(.plain)
+                    .font(theme.small(.semibold)).underline()
                     .accessibilityIdentifier("instructions-previous")
                 if showPrevious {
                     VStack(alignment: .leading, spacing: theme.spacingSmall) {
