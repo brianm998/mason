@@ -2150,11 +2150,9 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
     };
     let mut window_at: Option<Instant> = None;
     loop {
-        // Landing may start a batch that ends before the checks do (#1601). The window is read
-        // every few seconds: it costs a pass over the step history.
+        // A landing batch, check or suite that ends before the drain would end anyway may start
+        // (#1601). The window is read every few seconds: it costs a pass over the step history.
         if window_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-            d.landing.set_drain_window(crate::drainfill::window_now(d));
-            // A check or suite that ends before the drain would end anyway may start too.
             d.landing
                 .set_drain_work_window(crate::drainfill::work_window_now(
                     d,
