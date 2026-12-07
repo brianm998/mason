@@ -251,13 +251,14 @@ def main():
             failed.append(item["name"])
     # Doc tests, with cargo's own run so the lines are cargo's.
     docs = None
+    no_lib = False
     if not selected:
         rc, out = run(flags + ["--doc"] + filters + ["--", "--list"], root, env)
         docs = listing(out) if rc == 0 else None
-        # A package with only binaries has no doc tests: cargo says so and exits non-zero.
-        if docs is None and "no library targets found" in out:
-            docs = []
-    if selected:
+        # A package with no library (the cli is only a binary) has no doc tests: cargo says so
+        # with an error, which is not a failing test.
+        no_lib = rc != 0 and "no library targets found" in out
+    if selected or (not selected and no_lib):
         doc_cmd = []
     elif docs is None:
         doc_cmd = [] if shard_of([], "doc-tests", shards) != shard else \

@@ -124,6 +124,23 @@ pub fn check_progress(p: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a `notice.check` answer is well formed: `show` a boolean, `text`, `detail` and
+/// `action_label` strings when given, and `text` present while it shows.
+pub fn check_notice(v: &Value) -> Result<(), String> {
+    if !v["show"].is_boolean() {
+        return Err("`show` must be true or false".into());
+    }
+    for k in ["text", "detail", "action_label"] {
+        if !v[k].is_null() && !v[k].is_string() {
+            return Err(format!("`{k}` must be a string"));
+        }
+    }
+    if v["show"] == true && v["text"].as_str().is_none_or(|t| t.trim().is_empty()) {
+        return Err("`show` is true but `text` is empty".into());
+    }
+    Ok(())
+}
+
 /// What `initialize` says, checked for shape.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Initialized {

@@ -886,6 +886,14 @@ impl<'a> Waiting<'a> {
                 None,
                 now,
             );
+            let text = if crate::place::coordinator_only(self.d) {
+                format!(
+                    "waiting for a node or GitHub: {}; {text}",
+                    crate::place::COORDINATES
+                )
+            } else {
+                text
+            };
             self.on = self
                 .d
                 .emit(mason_core::EventKind::WaitStarted {

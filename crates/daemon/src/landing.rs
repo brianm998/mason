@@ -5238,7 +5238,8 @@ impl Runner {
             // `floor_where = "remote"` (or `"github"`), or the suite names a runner of another OS
             // than this Mac's. Then the suite's own placement (#815) decides, as before: GitHub
             // or a paired node.
-            let here = !self.cfg.floor_remote()
+            let here = !crate::place::coordinator_only(d)
+                && !self.cfg.floor_remote()
                 && suite
                     .runs_on
                     .as_deref()
@@ -5284,6 +5285,7 @@ impl Runner {
             // over. A build is the same anywhere, so it is built on this Mac rather than failing
             // the batch for GitHub's queue.
             if !here
+                && !crate::place::coordinator_only(d)
                 && result
                     .as_ref()
                     .is_err_and(|e| crate::hostedcheck::is_outage(e))
@@ -5536,6 +5538,8 @@ impl Runner {
                     lease.map_or_else(crate::remote::Grant::attached, crate::remote::Grant::of),
                 )
             }
+            // A coordinator holds nothing of this Mac for a run: it waits for a node or GitHub.
+            None if crate::place::coordinator_only(d) => (None, crate::remote::Grant::attached()),
             None => (
                 self.hold(def, local, true)?,
                 crate::remote::Grant::attached(),

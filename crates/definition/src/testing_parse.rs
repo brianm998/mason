@@ -42,6 +42,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "narrow_each",
     "narrow_never",
     "narrow_packages",
+    "selects",
     "narrow_smoke",
     "narrow_map",
     "whole_later",
@@ -297,6 +298,10 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                 "narrow_packages" => match v.as_bool() {
                     Some(b) => s.narrow_packages = b,
                     None => out.push(Problem::new(&path, "must be true or false")),
+                },
+                "selects" => match v.as_str() {
+                    Some("change") => s.selects_by_change = true,
+                    _ => out.push(Problem::new(&path, "must be \"change\"")),
                 },
                 "remote" => match v.as_bool() {
                     Some(b) => s.remote = b,

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = 1
+
+[[train]]
+name = "star"
+tag = "release/{version}-{build}"
+provider = "script"
+
+[train.version]
+scheme = "script"
+next = "scripts/next-version.sh"
+
+[train.build]
+input = "BUILD_NUMBER"
+
+[train.script]
+command = "scripts/release.sh"
+
+[train.assets]
+platforms = [
+  { glob = "*.pkg", platform = "macos" },
+  { glob = "*.bin", platform = "beos" },
+]

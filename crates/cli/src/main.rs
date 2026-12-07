@@ -215,6 +215,7 @@ mason: command-line client for the MASON pipeline
   mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10, the tasks in flight not counting those waiting to land; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
+  mason notice list [--project P] | act <project>/<name>   extension notices in the bar; act runs the notice's button (the owner's)
   mason node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]
                                       this Mac as a node, taking compile and test runs from a coordinator
   mason node list | add [NAME | --host H:PORT --fp F] [--code C] | remove NAME | use on|off
@@ -228,6 +229,7 @@ mason: command-line client for the MASON pipeline
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
+  mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
   mason self                          MASON on its own repository: limits, and changes held for you
@@ -382,6 +384,12 @@ fn print_review(r: &Value) {
     if let Some(st) = r["last_status"].as_str().filter(|s| !s.is_empty()) {
         println!("  status: {st}");
     }
+}
+
+/// `<project>/<name>` of `mason notice act`.
+fn split_notice(s: &str) -> Option<(&str, &str)> {
+    let (p, n) = s.split_once('/')?;
+    (!p.is_empty() && !n.is_empty() && !n.contains('/')).then_some((p, n))
 }
 
 fn die(msg: &str) -> ! {
@@ -1309,6 +1317,71 @@ fn main() {
                 other => die(&format!(
                     "editor {other}? use show, op, undo, redo, discard, simulate or apply"
                 )),
+            }
+        }
+        "notice" => {
+            let sub = a
+                .pos()
+                .unwrap_or_else(|| die("notice what? list or act <project>/<name>"));
+            match sub.as_str() {
+                "list" => {
+                    let q = a
+                        .opt("--project")
+                        .map(|p| format!("?project={p}"))
+                        .unwrap_or_default();
+                    finish(&a);
+                    let r = or_die(d.call("GET", &format!("/notices{q}"), None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    let rows = r["notices"].as_array().cloned().unwrap_or_default();
+                    if rows.is_empty() {
+                        println!("no notices");
+                    }
+                    for n in rows {
+                        println!(
+                            "{}/{}  {}  {}",
+                            n["project"].as_str().unwrap_or(""),
+                            n["name"].as_str().unwrap_or(""),
+                            if n["showing"].as_bool() == Some(true) {
+                                "showing"
+                            } else {
+                                "quiet"
+                            },
+                            n["text"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                "act" => {
+                    let target = a
+                        .pos()
+                        .unwrap_or_else(|| die("notice act <project>/<name>"));
+                    let Some((project, name)) = split_notice(&target) else {
+                        die("notice act <project>/<name>")
+                    };
+                    // Running the button is the owner's act: say who.
+                    if std::env::var("MASON_AS").is_err() {
+                        if let Ok(u) = std::env::var("USER") {
+                            std::env::set_var("MASON_AS", u);
+                        }
+                    }
+                    finish(&a);
+                    let r = or_die(d.call("POST", &format!("/notices/{project}/{name}/act"), None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    let msg = r["message"].as_str().unwrap_or("");
+                    if r["ok"].as_bool() == Some(true) {
+                        println!("{}", if msg.is_empty() { "done" } else { msg });
+                    } else {
+                        die(if msg.is_empty() {
+                            "the notice's action failed"
+                        } else {
+                            msg
+                        });
+                    }
+                }
+                other => die(&format!("notice {other}? use list or act")),
             }
         }
         "extension" => {
@@ -4573,6 +4646,41 @@ fn main() {
                     or_die(d.call("POST", &format!("/tasks/{id}/overrides"), Some(&json!({"key": key, "value": value, "owner": std::env::var("USER").unwrap_or_else(|_| "owner".into())}))));
                     println!("Task #{id}: {key} = {value}");
                 }
+                "note" => {
+                    let id = task_id(&mut a);
+                    let post = a.flag("--post");
+                    let text = if let Some(t) = a.opt("--text") {
+                        t
+                    } else if let Some(f) = a.opt("--file") {
+                        std::fs::read_to_string(&f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")))
+                    } else if a.flag("-") {
+                        let mut s = String::new();
+                        let _ = std::io::stdin().read_to_string(&mut s);
+                        s
+                    } else {
+                        die("give --text T, --file F or - (stdin)")
+                    };
+                    finish(&a);
+                    if std::env::var("MASON_AS").is_err() {
+                        if let Ok(u) = std::env::var("USER") {
+                            std::env::set_var("MASON_AS", u);
+                        }
+                    }
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/notes"),
+                        Some(&json!({"text": text, "post": post})),
+                    ));
+                    println!("Task #{id}: note added");
+                    if post {
+                        if r["posted"].as_bool() == Some(true) {
+                            println!("  posted to the issue");
+                        } else {
+                            println!("  not posted (no issue, or the tracker refused)");
+                        }
+                    }
+                }
                 "notes" => {
                     let id = task_id(&mut a);
                     let clear = a.flag("--clear");
@@ -5744,6 +5852,22 @@ mod answer_tests {
             Some("13 of 16 runners: 7 checks, 4 test steps, 2 debts; macOS 2 of 4")
         );
         assert_eq!(super::github_line(&serde_json::Value::Null), None);
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::split_notice;
+
+    #[test]
+    fn a_notice_is_project_slash_name() {
+        assert_eq!(
+            split_notice("star/horizon-review"),
+            Some(("star", "horizon-review"))
+        );
+        for bad in ["star", "/x", "star/", "a/b/c", ""] {
+            assert_eq!(split_notice(bad), None, "{bad}");
+        }
     }
 }
 
