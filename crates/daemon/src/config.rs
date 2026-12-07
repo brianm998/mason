@@ -1993,6 +1993,13 @@ pub enum ReleaseCfg {
     Plugin {
         name: String,
     },
+    /// `kind = "script"`: the project's own release script (task 1688). `exit` is
+    /// `[release.exit]`: exit code to outcome.
+    Script {
+        command: String,
+        watch: String,
+        exit: mason_adapter_api::release_script::ExitTable,
+    },
     /// Release workflows on GitHub Actions (task 1689).
     GithubActions {
         api: String,
@@ -2161,6 +2168,33 @@ fn plugin_name(kind: &str) -> Option<&str> {
         .filter(|n| crate::config::valid_id(n))
 }
 
+/// `[release.exit]`: integer codes 0-255 to `done`, `failed-before-upload`,
+/// `failed-after-upload` or `unconfirmed`. Required, and not empty.
+fn parse_exit_table(
+    id: &str,
+    t: &dyn toml_edit::TableLike,
+) -> Result<mason_adapter_api::release_script::ExitTable, String> {
+    use mason_adapter_api::release_script::{ExitTable, ScriptOutcome};
+    let x = t
+        .get("exit")
+        .and_then(|v| v.as_table_like())
+        .filter(|x| x.iter().next().is_some())
+        .ok_or_else(|| format!("{id}: `[release.exit]` is required (exit code = outcome)"))?;
+    let mut rows = Vec::new();
+    for (k, v) in x.iter() {
+        let code: i32 = k
+            .parse()
+            .ok()
+            .filter(|c| (0..=255).contains(c))
+            .ok_or_else(|| format!("{id}: `[release.exit]` key {k:?} is not an exit code 0-255"))?;
+        let o = v.as_str().and_then(ScriptOutcome::parse).ok_or_else(|| {
+            format!("{id}: `[release.exit] {k}` is `done`, `failed-before-upload`, `failed-after-upload` or `unconfirmed`")
+        })?;
+        rows.push((code, o));
+    }
+    Ok(ExitTable(rows))
+}
+
 /// The train of `[release] kind = "github-actions"`: `workflows` (required) and `best_effort`
 /// (file names), `trigger` (`dispatch`, the default, or `tag`), `[release.inputs]` (the names
 /// of the dispatch inputs `version`, `build`, `ref`, `dry_run`) and `[release.steps]` (a job
@@ -2260,6 +2294,11 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
     let mut out = ServicesCfg::default();
     if let Some(t) = table("release") {
         out.release = Some(match need(t, "release", "kind")?.as_str() {
+            "script" => ReleaseCfg::Script {
+                command: need(t, "release", "command")?,
+                watch: need(t, "release", "watch")?,
+                exit: parse_exit_table(id, t)?,
+            },
             o if plugin_name(o).is_some() => ReleaseCfg::Plugin {
                 name: plugin_name(o).unwrap_or_default().to_string(),
             },
@@ -2271,7 +2310,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             },
             o => {
                 return Err(format!(
-                    "{id}: `[release] kind` is `plugin:<name>` or `github-actions`, not {o:?}"
+                    "{id}: `[release] kind` is `script`, `plugin:<name>` or `github-actions`, not {o:?}"
                 ))
             }
         });
@@ -3373,6 +3412,38 @@ mod tests {
             ),
         ] {
             let e = parse_project("p", &GHA_RELEASE.replace(from, to)).unwrap_err();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
+    fn release_script_kind_parses_and_rejects_bad_fields() {
+        use mason_adapter_api::release_script::{ExitTable, ScriptOutcome as S};
+        let base = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n";
+        let ok = "[release]\nkind=\"script\"\ncommand=\"./r.sh {version} {build}\"\nwatch=\"./w.sh {tag}\"\n[release.exit]\n0=\"done\"\n1=\"failed-before-upload\"\n5=\"failed-after-upload\"\n6=\"unconfirmed\"\n";
+        let p = parse_project("p", &format!("{base}{ok}")).unwrap();
+        assert_eq!(
+            p.services.release,
+            Some(ReleaseCfg::Script {
+                command: "./r.sh {version} {build}".into(),
+                watch: "./w.sh {tag}".into(),
+                exit: ExitTable(vec![
+                    (0, S::Done),
+                    (1, S::FailedBeforeUpload),
+                    (5, S::FailedAfterUpload),
+                    (6, S::Unconfirmed)
+                ]),
+            })
+        );
+        for (from, to, want) in [
+            ("command=\"./r.sh {version} {build}\"\n", "", "`[release] command` is required"),
+            ("watch=\"./w.sh {tag}\"\n", "", "`[release] watch` is required"),
+            ("[release.exit]\n0=\"done\"\n1=\"failed-before-upload\"\n5=\"failed-after-upload\"\n6=\"unconfirmed\"\n", "", "`[release.exit]` is required"),
+            ("6=\"unconfirmed\"", "6=\"ready\"", "`[release.exit] 6`"),
+            ("5=", "300=", "not an exit code"),
+            ("5=", "x=", "not an exit code"),
+        ] {
+            let e = parse_project("p", &format!("{base}{}", ok.replace(from, to))).unwrap_err();
             assert!(e.contains(want), "{want}: {e}");
         }
     }

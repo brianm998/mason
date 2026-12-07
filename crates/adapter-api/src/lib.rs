@@ -20,6 +20,7 @@ pub mod netguard;
 pub mod notify_channels;
 pub mod notify_kit;
 pub mod release_provider;
+pub mod release_script;
 pub mod service;
 pub mod usage;
 pub mod webhook;
