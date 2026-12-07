@@ -79,7 +79,7 @@ fn the_tracker_passes_its_conformance_kit_and_sees_prs_as_prs() {
     // The conditional request carried the ETag.
     g.gh.list(Some("\"v1\"")).unwrap();
     let reqs = g.http.requests();
-    assert!(reqs[1]
+    assert!(reqs[2]
         .headers
         .iter()
         .any(|(k, v)| k == "If-None-Match" && v == "\"v1\""));
