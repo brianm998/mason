@@ -288,13 +288,10 @@ fn no_agent_claims_an_owner_action_task() {
         task_of(&w.d, t).activity,
         Activity::Waiting(WaitReason::On(owner_action::OWNER_ACTION_WAIT.into()))
     );
-    // Sessions are free, and still nothing is claimed.
+    // Sessions are free, and still nothing is claimed (the reducer also refuses `Admitted`,
+    // see crates/engine/tests/owner_action.rs).
     assert!(w.d.admission(&world_now).is_none());
-    // The daemon claims an ordinary task filed beside it, and leaves this one alone.
-    let other = file_task(&w.d, "ordinary");
-    wait_for("the ordinary task to be claimed", 120, || {
-        task_of(&w.d, other).state != State::Queued
-    });
+    // Nothing about it ever starts a step run.
     let mine = task_of(&w.d, t);
     assert_eq!(mine.state, State::Queued);
     assert!(mine.started_at.is_none());

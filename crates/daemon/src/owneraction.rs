@@ -76,10 +76,7 @@ fn rscope(s: &ActionScope) -> SecretScope {
 }
 
 /// An open owner-action task: queued, with a checklist.
-fn open_tasks<'a>(
-    w: &'a World,
-    pid: ProjectId,
-) -> impl Iterator<Item = (TaskId, &'a Vec<ActionItem>)> {
+fn open_tasks(w: &World, pid: ProjectId) -> impl Iterator<Item = (TaskId, &Vec<ActionItem>)> {
     w.owner_actions
         .iter()
         .filter(move |(id, _)| {
