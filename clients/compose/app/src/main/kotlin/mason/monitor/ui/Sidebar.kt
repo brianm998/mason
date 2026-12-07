@@ -101,6 +101,11 @@ fun ActiveSessionsPanel(model: MonitorModel) {
                 if (marker.isNotEmpty()) Text(marker, style = theme.small(color = if (s.working) theme.accent else theme.attention))
             }
         }
+        Text(
+            "History…", style = theme.small(color = theme.link),
+            modifier = Modifier.clickable { model.showSessionHistory() }
+                .padding(horizontal = theme.spacing, vertical = theme.spacing / 2).testTag("active-sessions-history"),
+        )
     }
 }
 

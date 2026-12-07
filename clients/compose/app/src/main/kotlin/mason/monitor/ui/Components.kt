@@ -69,6 +69,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import mason.monitor.OpenSession
+import mason.monitor.OwnerStepsRules
 import mason.monitor.MultiSelection
 import mason.monitor.OptionSelection
 import mason.monitor.OtherKey
@@ -407,6 +408,10 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
     /** Return (or a click) on the selected option, sent with the context field's text. */
     fun sendSelected(): Boolean {
         val a = (if (card.multi_select) multi.answer else selection.answer) ?: return false
+        if (!card.multi_select) {
+            val i = selection.index
+            if (i != null && model.openInstructions(task, card, i)) return true
+        }
         model.answer(task, AnswerRequest.multi(a, context.text), card.hash)
         sent()
         return true
@@ -440,7 +445,8 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
         if (card.why.isNotEmpty()) LinkedText(model, card.why, theme.body(color = theme.muted))
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             card.options.forEachIndexed { i, o ->
-                val label = "${i + 1}.  ${o.label}${if (o.recommended) "   recommended" else ""}"
+                val needs = OwnerStepsRules.marker(o)
+                val label = "${i + 1}.  ${o.label}${if (needs != null) "   $needs" else ""}${if (o.recommended) "   recommended" else ""}"
                 if (model.canAct && card.multi_select) {
                     // Several answers: a checkbox per option; Send sends the checked ones.
                     Row(
@@ -460,7 +466,10 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                         modifier = Modifier.fillMaxWidth()
                             .border(BorderStroke(if (selection.index == i) 2.dp else 0.dp, theme.text), shape)
                             .testTag("card:$task:option:${i + 1}"),
-                    ) { model.answer(task, AnswerRequest.option(i, context.text), card.hash); sent() }
+                    ) {
+                        // An option with owner steps opens the Instructions dialog; the answer is sent from there.
+                        if (!model.openInstructions(task, card, i)) { model.answer(task, AnswerRequest.option(i, context.text), card.hash); sent() }
+                    }
                 } else {
                     Text(label, style = theme.body())
                 }
@@ -552,6 +561,8 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
             Text("Only the owner can answer. You are connected as ${model.identity}.", style = theme.small(), modifier = Modifier.testTag("card:$task:not-owner"))
         }
         model.lastResult?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("card:$task:refused")) }
+        // The Instructions dialog of an option with owner steps (s1685), on the card it belongs to.
+        if (model.instructions?.task == task) InstructionsDialog(model)
     }
 }
 
@@ -645,6 +656,8 @@ fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = 
     val theme = LocalTheme.current
     var otherOpen by remember { mutableStateOf(false) }
     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+        // Chat is for the owner, on every task (s1661).
+        if (model.canAct) Pill("Chat", modifier = Modifier.testTag("action:${row.id}:chat")) { model.openTaskChat(row.id) }
         // Approve and Reject have their own view wherever there is one; a non-owner sees no
         // buttons at all for what only the owner may do.
         row.allowed_actions.filter {
@@ -670,8 +683,20 @@ fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = 
         model.actionError(row.id)?.let {
             Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("action:${row.id}:error"))
         }
+        model.chatOpenError?.let {
+            Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("action:${row.id}:chat:error"))
+        }
         model.sessionNotice?.let {
             Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("action:${row.id}:open_session:notice"))
+        }
+        if (model.chatStepRunning == row.id) {
+            AlertDialog(
+                onDismissRequest = { model.chatStepRunning = null },
+                title = { Text("The step is running. Chat anyway?") },
+                text = { Text("A session beside the running step may collide with it.", style = theme.body()) },
+                confirmButton = { TextButton(onClick = { model.openTaskChat(row.id, confirm = true) }, modifier = Modifier.testTag("chat-anyway")) { Text("Chat anyway") } },
+                dismissButton = { TextButton(onClick = { model.chatStepRunning = null }) { Text("Cancel") } },
+            )
         }
         if (model.sessionPrompt == row.id) {
             AlertDialog(
@@ -699,7 +724,7 @@ private fun label(a: String, state: String) = when (a) {
     "skip_all_tests" -> "Skip all testing"
     "land_now" -> "Land now"
     "explore_anyway" -> "Explore anyway"
-    "open_session" -> "Open session"
+    "open_session" -> "Open in terminal"
     else -> a.replaceFirstChar { it.uppercase() }
 }
 

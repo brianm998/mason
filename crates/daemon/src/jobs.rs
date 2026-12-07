@@ -1173,7 +1173,7 @@ pub(crate) fn acquire_needs_while(
     needs: mason_scheduler::Needs,
     wanted: &dyn Fn() -> bool,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
-    acquire_needs_as(c, needs, wanted, false, None, None, None)
+    acquire_needs_as(c, needs, wanted, false, None, None, None, false)
 }
 
 /// [`acquire_needs_while`] with how long the work is expected to hold the lease (s385);
@@ -1187,7 +1187,7 @@ pub(crate) fn acquire_needs_expecting(
     expected_ms: Option<u64>,
     suite: Option<&mason_testing::Suite>,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
-    acquire_needs_as(c, needs, wanted, beside, expected_ms, None, suite)
+    acquire_needs_as(c, needs, wanted, beside, expected_ms, None, suite, false)
 }
 
 /// [`acquire_needs_expecting`] with a `label` that starts the wait text ("small run, est. 70 s").
@@ -1200,9 +1200,21 @@ pub(crate) fn acquire_needs_labeled(
     label: Option<&str>,
     suite: Option<&mason_testing::Suite>,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
-    acquire_needs_as(c, needs, wanted, beside, expected_ms, label, suite)
+    acquire_needs_as(c, needs, wanted, beside, expected_ms, label, suite, false)
 }
 
+/// A slot of this machine for work that runs on it whatever the project's placement says, held
+/// beside the step's own lease: a base check's run (decision 1770). Never converted to GitHub
+/// runner units, so the heat hold and the slot limits are the ones of the Mac it runs on.
+pub(crate) fn acquire_needs_local(
+    c: &Ctx,
+    needs: mason_scheduler::Needs,
+    wanted: &dyn Fn() -> bool,
+) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
+    acquire_needs_as(c, needs, wanted, true, None, Some("base check"), None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn acquire_needs_as(
     c: &Ctx,
     needs: mason_scheduler::Needs,
@@ -1211,6 +1223,7 @@ fn acquire_needs_as(
     expected_ms: Option<u64>,
     label: Option<&str>,
     suite: Option<&mason_testing::Suite>,
+    local: bool,
 ) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
     let d = &c.d;
     // Never in the step's own place: the first attempt holds that.
@@ -1222,6 +1235,7 @@ fn acquire_needs_as(
     // Where a suite goes is its own placement, and what it holds is the units of the jobs it
     // starts (#818); only a step with no suite follows the task's mode as a whole.
     let pooled = match suite {
+        _ if local => None,
         Some(s) => crate::remote::suite_pool_needs(d, &c.project.id, Some(c.task), &needs, s, true),
         None => crate::remote::pool_needs(d, &c.project.id, &needs, Some(c.task)),
     };
@@ -8029,21 +8043,38 @@ fn command_job(c: &Ctx) {
                             );
                         }
                         if !rest.is_empty() {
-                            let base_cmd = if filter_off {
-                                cmd.clone()
-                            } else {
-                                crate::rerun::command(&cmd, filter, &rest)
-                            };
-                            if let Some(e) = crate::basecheck::excuse(
-                                c,
-                                suffix,
-                                builds_first(c).as_deref(),
-                                &base_cmd,
-                                &rest,
-                            ) {
-                                rest.retain(|t| !e.tests.contains(t));
-                                excused_names.extend(e.tests);
-                                not_yours.extend(e.lines);
+                            // Only what really failed goes to the base, and a command that
+                            // runs exit scripts goes there by script id (decision 1770).
+                            let mut notes: Vec<String> = vec![];
+                            match crate::basecheck::base_plan(&cmd, filter, filter_off, &rest) {
+                                crate::basecheck::BasePlan::Skip(why) => notes.push(why),
+                                crate::basecheck::BasePlan::Run {
+                                    cmd: base_cmd,
+                                    tests,
+                                } => {
+                                    if let Some(e) = crate::basecheck::excuse(
+                                        c,
+                                        suffix,
+                                        builds_first(c).as_deref(),
+                                        &base_cmd,
+                                        &tests,
+                                        &mut notes,
+                                    ) {
+                                        rest.retain(|t| !e.tests.contains(t));
+                                        excused_names.extend(e.tests);
+                                        not_yours.extend(e.lines);
+                                    }
+                                }
+                            }
+                            if !notes.is_empty() {
+                                use std::io::Write as _;
+                                if let Ok(mut f) =
+                                    std::fs::OpenOptions::new().append(true).open(&log)
+                                {
+                                    for n in &notes {
+                                        let _ = writeln!(f, "\n== MASON: base check: {n}");
+                                    }
+                                }
                             }
                         }
                         rest_new = rest.clone();
@@ -8070,13 +8101,8 @@ fn command_job(c: &Ctx) {
                     crate::exhausted::record_round(c, &rest_new);
                     let repeated = crate::exhausted::record_persistent(c, &c.step.name, &rest_new);
                     let build = builds_first(c);
-                    let cmd_for = |t: &[String]| {
-                        if filter_off {
-                            cmd.clone()
-                        } else {
-                            crate::rerun::command(&cmd, filter, t)
-                        }
-                    };
+                    let cmd_for =
+                        |t: &[String]| crate::basecheck::base_command(&cmd, filter, filter_off, t);
                     if !crate::exhausted::is_last_round(c) && !repeated.is_empty() {
                         // Failing in many tasks is not proof: known red only if red at the
                         // base too (s416).

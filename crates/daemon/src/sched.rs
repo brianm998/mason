@@ -870,6 +870,11 @@ impl Lease {
     }
 
     /// The runner units (`gha`, `gha-macos`) this lease holds.
+    /// Does the lease hold `resource` (a slot of this machine, say), as it was asked for?
+    pub fn holds(&self, resource: &str) -> bool {
+        self.amounts.get(resource).is_some_and(|n| *n > 0)
+    }
+
     pub fn units(&self) -> BTreeMap<String, u32> {
         self.amounts
             .iter()

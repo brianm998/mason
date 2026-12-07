@@ -11,6 +11,7 @@
 //! `parse` refuses anything that would make a build public.
 
 pub mod config;
+pub mod downloads;
 pub mod pattern;
 
 pub use config::{
@@ -18,3 +19,4 @@ pub use config::{
     FileRule, Github, NotesStyle, PlayTrack, Problem, Provider, Scheme, Scope, Script, Secret,
     SecretScope, Train, Version, Workflow,
 };
+pub use downloads::{classify_tag, platform_of, Platform, PlatformRule, ReleaseClass};
