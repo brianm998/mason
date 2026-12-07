@@ -201,3 +201,38 @@ fn a_missing_program_and_a_bad_manifest_are_named() {
     std::fs::write(t.path().join("manifest.toml"), "name = 1").unwrap();
     assert_eq!(failing(&plugin_kit(t.path(), T))[0].0, "manifest");
 }
+
+fn notice_example() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/plugins/notice-demo")
+}
+
+#[test]
+fn a_notice_plugin_passes_and_its_action_is_not_called() {
+    prime(&notice_example().join("notice.py"));
+    let checks = plugin_kit(&notice_example(), T);
+    assert_eq!(failing(&checks), vec![], "{checks:?}");
+    let act = checks.iter().find(|c| c.name == "notice.act").unwrap();
+    assert!(act.detail.contains("not applicable"), "{act:?}");
+    assert!(checks.iter().any(|c| c.name == "notice.check" && c.ok));
+}
+
+#[test]
+fn a_malformed_notice_check_names_the_check() {
+    let t = tempfile::tempdir().unwrap();
+    for f in ["manifest.toml", "notice.py"] {
+        std::fs::copy(notice_example().join(f), t.path().join(f)).unwrap();
+    }
+    let p = t.path().join("notice.py");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let from = "return {\"show\": False}";
+    assert!(text.contains(from));
+    std::fs::write(&p, text.replace(from, "return {\"show\": \"no\"}")).unwrap();
+    prime(&p);
+    let f = failing(&plugin_kit(t.path(), T));
+    assert_eq!(
+        f.iter().map(|x| x.0).collect::<Vec<_>>(),
+        ["notice.check"],
+        "{f:?}"
+    );
+    assert!(f[0].1.contains("show"), "{f:?}");
+}

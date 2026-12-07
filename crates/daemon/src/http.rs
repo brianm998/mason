@@ -865,6 +865,36 @@ async fn releases_last(
         .map_err(missing)
 }
 
+/// `?project=NAME&train=T&check=X.Y.Z`: the last public release, the newest build, the default
+/// version and the next build number, and the verdict on a typed version. The train may be
+/// left out when the project has one.
+async fn releases_version(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let Some(project) = q.get("project").cloned() else {
+        return Err(fail(StatusCode::BAD_REQUEST, "project is required"));
+    };
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            crate::releases::version::version_json(
+                &d2,
+                &project,
+                q.get("train").map(String::as_str),
+                q.get("check").map(String::as_str),
+            )
+        })
+        .await
+        .map_err(pool_err)?;
+    match v {
+        Ok(v) => Ok(Json(v)),
+        Err(crate::releases::version::Error::Missing(m)) => Err(missing(m)),
+        Err(crate::releases::version::Error::Cannot(e)) => Err(fail(StatusCode::BAD_REQUEST, e)),
+    }
+}
+
 async fn releases_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     let w = d.world().map_err(store_err)?;
     crate::releases::show_json(&w, id)
@@ -2035,6 +2065,40 @@ async fn extension_approve(
     Ok(Json(v))
 }
 
+/// The button of an extension notice (s1752): runs `notice.act` of the extension that provides
+/// `notice:<name>` on this machine, then checks again. Owner only.
+async fn notice_act(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path((project, name)): Path<(String, String)>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "run a notice's action")?;
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::notices::act(&d2, &project, &name))
+        .await
+        .map_err(pool_err)?
+        .map_err(|(code, msg)| {
+            fail(
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                msg,
+            )
+        })?;
+    d.poke();
+    Ok(Json(v))
+}
+
+/// Every extension notice with its last answer (`?project=` narrows).
+async fn notices_list(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").cloned().unwrap_or_default();
+    Ok(Json(crate::notices::list_json(&d, &project)))
+}
+
 async fn project_reload(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
     let pid = project_of(&d, &name)?;
     let d2 = d.clone();
@@ -2474,6 +2538,7 @@ fn override_kind(path: &str) -> Option<(&'static str, Option<u64>)> {
         }
         ["batches", _, "land-now"] => Some(("land_now_batch", None)),
         ["debts", _, "waive"] => Some(("debt_waive", None)),
+        ["notices", _, _, "act"] => Some(("notice-act", None)),
         ["pause"] => Some(("pause", None)),
         ["update", "now"] => Some(("update_now", None)),
         ["resources", "gate"] => Some(("gate", None)),
@@ -5279,6 +5344,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         )
         .route("/releases", get(releases_list))
         .route("/releases/last", get(releases_last))
+        .route("/releases/version", get(releases_version))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))
@@ -5309,6 +5375,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             "/projects/{name}/extensions/{ext}/approve",
             post(extension_approve),
         )
+        .route("/notices", get(notices_list))
+        .route("/notices/{project}/{name}/act", post(notice_act))
         .route("/projects/{name}/editor", get(editor_get))
         .route("/projects/{name}/editor/op", post(editor_op))
         .route("/projects/{name}/editor/simulate", post(editor_simulate))

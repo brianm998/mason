@@ -192,7 +192,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
                                 Some(("step-type", _)) => bad.push(format!(
                                     "`{s}`: a step type's name is lowercase letters, digits, - and _"
                                 )),
-                                Some(("parser" | "environment", n)) if valid_name(n) => {
+                                Some(("parser" | "environment" | "notice", n)) if valid_name(n) => {
                                     extras.push(s.to_string())
                                 }
                                 Some(("adapter", rest))
@@ -206,11 +206,11 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
                                     "`{s}`: an adapter is `adapter:<kind>:<name>` with kind one of {}",
                                     ADAPTER_KINDS.join(", ")
                                 )),
-                                Some(("parser" | "environment", _)) => bad.push(format!(
+                                Some(("parser" | "environment" | "notice", _)) => bad.push(format!(
                                     "`{s}`: a name is lowercase letters, digits, - and _"
                                 )),
                                 _ => bad.push(format!(
-                                    "`{s}` is not something a plugin can provide; use \"step-type:<name>\", \"adapter:<kind>:<name>\", \"parser:<name>\" or \"environment:<name>\""
+                                    "`{s}` is not something a plugin can provide; use \"step-type:<name>\", \"adapter:<kind>:<name>\", \"parser:<name>\", \"environment:<name>\" or \"notice:<name>\""
                                 )),
                             }
                         }
@@ -232,7 +232,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
     }
     if !extras.is_empty() && m.protocol != 0 && m.protocol < 3 {
         bad.push(format!(
-            "`{}`: providing an adapter, parser or environment needs protocol 3; the manifest says protocol {}",
+            "`{}`: providing an adapter, parser, environment or notice needs protocol 3; the manifest says protocol {}",
             extras[0], m.protocol
         ));
     }
@@ -311,6 +311,7 @@ categories = ["testing"]
             "adapter:host:gitlab",
             "adapter:ci:buildkite",
             "adapter:agent:local",
+            "notice:x",
         ];
         for what in all {
             // Protocol 1 and 2 refuse each, with the reason.
@@ -339,6 +340,8 @@ categories = ["testing"]
             "adapter:storage:x",
             "adapter:tracker:Bad",
             "parser:",
+            "notice:",
+            "notice:Bad",
         ] {
             let e = parse_manifest(&v3.replace("step-type:migration-check", bad)).unwrap_err();
             assert!(!e.is_empty(), "{bad} must be refused");

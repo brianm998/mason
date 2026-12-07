@@ -1283,25 +1283,52 @@ fn acquire_needs_as(
     };
     let mut waited = false;
     let asked = needs.clone();
-    let lease = d.broker.acquire_expecting(
-        c.task,
-        &format!("#{}", c.task.0),
-        rank,
-        needs,
-        &alive,
-        &mut |why| {
-            waited = c.emit(EventKind::WaitStarted {
-                task: c.task,
-                on: match label {
-                    Some(l) => format!("{l}: {}", crate::targets::wait_text(d, &asked, why)),
-                    None => crate::targets::wait_text(d, &asked, why),
-                },
-                class: Some(crate::targets::wait_class(d, &asked, c.task)),
-            });
-        },
-        beside,
-        expected_ms,
-    )?;
+    let mut on_wait = |why: &str| {
+        waited = c.emit(EventKind::WaitStarted {
+            task: c.task,
+            on: match label {
+                Some(l) => format!("{l}: {}", crate::targets::wait_text(d, &asked, why)),
+                None => crate::targets::wait_text(d, &asked, why),
+            },
+            class: Some(crate::targets::wait_class(d, &asked, c.task)),
+        });
+    };
+    // A suite waiting for runner units may move to a node's unit while it waits (#1956).
+    let hop = suite
+        .filter(|_| {
+            needs
+                .amounts
+                .keys()
+                .any(|k| mason_scheduler::is_gha_pool(k))
+        })
+        .map(|s| crate::sched::HopTarget {
+            project: c.project.id.clone(),
+            task: Some(c.task),
+            suite: Arc::new(s.clone()),
+        });
+    let lease = match hop {
+        Some(h) => d.broker.acquire_hopping(
+            c.task,
+            &format!("#{}", c.task.0),
+            rank,
+            needs,
+            &alive,
+            &mut on_wait,
+            beside,
+            expected_ms,
+            h,
+        )?,
+        None => d.broker.acquire_expecting(
+            c.task,
+            &format!("#{}", c.task.0),
+            rank,
+            needs,
+            &alive,
+            &mut on_wait,
+            beside,
+            expected_ms,
+        )?,
+    };
     if waited {
         c.emit(EventKind::WaitEnded { task: c.task });
     }
