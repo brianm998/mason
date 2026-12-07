@@ -8,7 +8,7 @@
 # "$HOME/.cache/mason-target/$(basename "$PWD")"`. Then:
 #  1. only the newest object set remains in the slot, and the .rlib is untouched;
 #  2. the cache directory was renamed aside and is gone after the background removal;
-#  3. the job's output says so, and `mason node status` lists each directory's deps size;
+#  3. the node's log says so, and `mason node status` lists each directory's deps size;
 #  4. the job ran to its end (the task landed).
 set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
@@ -190,10 +190,10 @@ while ls -d "$root"/home/.cache/mason-target/.removing-* >/dev/null 2>&1; do
 done
 
 echo "== 3. the job's output says so, and the node status lists the sizes"
-cat "$root"/nd/node/jobs/*/*/prepare.log > "$root/prepare.txt" 2>/dev/null || fail "no job noted what it did"
-grep -q 'renamed to' "$root/prepare.txt" || fail "the rename is not in the job's output"
-grep -q 'pruned 6 stale object files' "$root/prepare.txt" || fail "the pruning is not in the job's output"
-grep -q 'renamed aside\|renamed to' "$root/node.log" || fail "the node's log does not say it"
+# The job's own directory (with prepare.log, the text the coordinator shows) is deleted once the
+# coordinator has collected the job, so the node's log is what is left to read.
+grep -q 'renamed to' "$root/node.log" || fail "the rename is not in the node's log"
+grep -q 'pruned 6 stale object files' "$root/node.log" || fail "the pruning is not in the node's log"
 mn node status --json | jf "len(j['build_dirs'][0]['dirs']) >= 1 and 'deps_bytes' in j['build_dirs'][0]['dirs'][0]" | grep -q True || fail "the status lists no deps size"
 mn node status | grep -q '^build dir scratch-slot-1 ' || fail "mason node status prints no build directory"
 
