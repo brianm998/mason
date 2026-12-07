@@ -219,10 +219,12 @@ pub fn origin_of(
     }
 }
 
-/// Whether an enclosing `mason run` (or the step) already holds every class in `uses`:
+/// Whether an enclosing `mason run` (or the step) already holds every class in `uses`, or
+/// holds the machine (`exclusive`), which leaves nothing for anyone else to hold:
 /// `held` is its `MASON_HELD`. A command that then queued for the same class would wait for
 /// the slots its own parent holds, for ever when the parent holds them all (2026-12-06: a
-/// task's command held both compile slots and asked for one more inside itself).
+/// task's command ran under `--exclusive`, which takes every compile slot, and asked for one
+/// compile slot inside itself).
 pub fn already_held(held: Option<&str>, uses: &BTreeMap<String, u32>) -> bool {
     let held: Vec<&str> = held
         .unwrap_or_default()
@@ -230,7 +232,8 @@ pub fn already_held(held: Option<&str>, uses: &BTreeMap<String, u32>) -> bool {
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .collect();
-    !uses.is_empty() && uses.keys().all(|k| held.contains(&k.as_str()))
+    !uses.is_empty()
+        && (held.contains(&"exclusive") || uses.keys().all(|k| held.contains(&k.as_str())))
 }
 
 /// `MASON_HELD` for the command a lease on `uses` runs: what was held already, and its classes.
@@ -1063,6 +1066,10 @@ mod tests {
         assert!(!already_held(Some("compile"), &uses("compile,gradle")));
         assert!(!already_held(None, &uses("compile")));
         assert!(!already_held(Some(""), &uses("compile")));
+        // A command that holds the machine holds every class there is.
+        assert!(already_held(Some("exclusive"), &uses("compile")));
+        assert!(already_held(Some("exclusive"), &uses("compile,gradle")));
+        assert!(already_held(Some("exclusive"), &uses("exclusive")));
         assert_eq!(held_with(None, &uses("compile")), "compile");
         assert_eq!(held_with(Some("compile"), &uses("compile")), "compile");
         assert_eq!(

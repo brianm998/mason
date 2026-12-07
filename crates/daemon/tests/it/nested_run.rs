@@ -3,8 +3,8 @@
 // Unix-only: the commands are `sh` one-liners.
 
 //! A `mason run` inside a command that already holds the same class runs at once: it must not
-//! queue behind its own parent (2026-12-06: a task's command held every compile slot and asked
-//! for one more inside itself, and everything behind it waited too).
+//! queue behind its own parent (2026-12-06: a task's command held the machine, so every compile
+//! slot, and asked for one more inside itself; everything behind it waited too).
 
 use crate::support;
 use serde_json::json;
@@ -89,4 +89,32 @@ fn a_run_inside_a_run_that_holds_the_class_does_not_wait_for_it() {
         "inner:compile,gradle"
     );
     assert!(!String::from_utf8_lossy(&done.stderr).contains("already held"));
+
+    // A run that holds the machine: nothing inside it waits for a class, as on 2026-12-06,
+    // when the outer command was `--exclusive` and the inner one asked for `compile`.
+    let inner = shell_words(&run(
+        "compile",
+        &[
+            "sh",
+            "-c",
+            &format!("echo inner:$MASON_HELD > {}", out.display()),
+        ],
+    ));
+    let mut outer = run("exclusive", &["sh", "-c", &inner])
+        .env_remove("MASON_HELD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut status = None;
+    wait_for("the run inside an exclusive run to finish", 120, || {
+        status = outer.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(status.unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap().trim(),
+        "inner:exclusive"
+    );
 }
