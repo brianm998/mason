@@ -2750,8 +2750,16 @@ pub fn debt_state(x: &mason_store::DebtRow, running: bool, task_landed: bool) ->
     if x.status != "open" {
         return (String::new(), String::new());
     }
+    let yielded = crate::suites::debt_yielded(x.id);
     let (state, why) = if running {
         ("running", "a run is paying it on the base now".to_string())
+    } else if let Some(to) = yielded {
+        (
+            "queued for a runner",
+            format!(
+                "its run was stopped to let waiting work through ({to}); it is paid again behind task work"
+            ),
+        )
     } else if x.last_result == "red" && x.tried_at > 0 {
         (
             "failed last attempt",
