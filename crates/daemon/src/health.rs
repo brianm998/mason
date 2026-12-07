@@ -829,6 +829,7 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
         );
     }
     s.push_str(&crate::proposals::held_prompt(d));
+    s.push_str(&live_proposals_prompt(d));
     s.push_str("\n# New since the last session\n");
     for f in fresh {
         s.push_str(&format!("- `{}`\n", f.key));
@@ -1114,6 +1115,78 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
     needs.is_some()
 }
 
+/// Most live proposals the prompt lists.
+const LIVE_LISTED: usize = 20;
+
+/// The finding keys a health session was started for (its `handled` rows).
+fn session_keys(rows: &[mason_store::health_log::HealthRow], sid: u64) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.kind == "handled" && r.session == Some(sid))
+        .map(|r| r.key.clone())
+        .collect()
+}
+
+/// Proposals a health session filed that are still live: (task, title, state, finding keys).
+fn live_proposals(d: &Arc<Daemon>) -> Vec<(u64, String, State, Vec<String>)> {
+    let rows = d.store.health_since(&[], 0).unwrap_or_default();
+    let Ok(w) = d.world() else { return vec![] };
+    let mut out: Vec<(u64, String, State, Vec<String>)> = vec![];
+    for r in rows.iter().filter(|r| r.kind == "proposal") {
+        let Ok(task) = r.detail.parse::<u64>() else {
+            continue;
+        };
+        let Some(t) = w.tasks.get(&TaskId(task)) else {
+            continue;
+        };
+        if matches!(t.state, State::Landed | State::Canceled | State::Failed)
+            || out.iter().any(|o| o.0 == task)
+        {
+            continue;
+        }
+        let keys = r
+            .session
+            .map(|s| session_keys(&rows, s))
+            .unwrap_or_default();
+        out.push((task, t.title.clone(), t.state, keys));
+    }
+    out
+}
+
+/// Prompt section: the proposals already filed and still live, so a session cites one
+/// instead of proposing the same cause again.
+pub fn live_proposals_prompt(d: &Arc<Daemon>) -> String {
+    let live = live_proposals(d);
+    if live.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "\n# Live proposals (already filed, not landed or canceled)\nDo not propose these again: \
+         cite the number in your summary. A filing for a finding one of them was filed for is \
+         refused unless the entry has a `differs` field saying why it is a different problem.\n",
+    );
+    for (task, title, state, keys) in live.iter().rev().take(LIVE_LISTED) {
+        let found = if keys.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " for {}",
+                keys.iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        s.push_str(&format!(
+            "- #{task} {title:?} ({}){found}\n",
+            mason_store::state_name(*state)
+        ));
+    }
+    if live.len() > LIVE_LISTED {
+        s.push_str(&format!("- and {} older\n", live.len() - LIVE_LISTED));
+    }
+    s
+}
+
 /// File one proposal to MASON's own project. The finding key is the dedupe key: a proposal
 /// already filed for it and its title, and still live, is not filed again.
 fn file(d: &Arc<Daemon>, sid: u64, pid: ProjectId, key: &str, x: &Value) -> String {
@@ -1135,6 +1208,22 @@ fn file(d: &Arc<Daemon>, sid: u64, pid: ProjectId, key: &str, x: &Value) -> Stri
         });
     if live {
         return format!("proposal for {key} already filed: {title:?}");
+    }
+    let differs = x["differs"].as_str().unwrap_or("").trim();
+    if differs.is_empty() {
+        let rows = d.store.health_since(&[], 0).unwrap_or_default();
+        let mine = session_keys(&rows, sid);
+        if !mine.is_empty() {
+            if let Some((task, t, _, _)) = live_proposals(d)
+                .into_iter()
+                .find(|l| l.3.iter().any(|k| mine.contains(k)))
+            {
+                return format!(
+                    "proposal {title:?} not filed: #{task} {t:?} is live for the same finding; \
+                     cite it, or resubmit with `differs` saying why this is a different problem"
+                );
+            }
+        }
     }
     let f = crate::proposals::Filing {
         from_task: None,

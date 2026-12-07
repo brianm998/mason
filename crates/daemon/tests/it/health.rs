@@ -651,3 +651,107 @@ fn a_health_proposal_refused_by_the_cap_is_held_and_counted_once_per_title() {
     assert!(p.contains("Let the queue start work after a stall"), "{p}");
     assert!(p.contains("seen 2 times"), "{p}");
 }
+
+/// Close a scripted session the way a verdict would, so `apply` can be driven for it.
+fn second_session(d: &Arc<Daemon>, key: &str) -> u64 {
+    let sid = d
+        .store
+        .add_owner_session(None, "health", "default", "health", 1)
+        .unwrap();
+    d.store
+        .add_health("handled", key, Some(sid), "seen again", 1)
+        .unwrap();
+    sid
+}
+
+#[test]
+fn a_second_session_for_the_same_finding_sees_the_live_proposal_and_is_refused() {
+    let key = "stuck:queue";
+    let first = json!({"finding": key, "title": "Let the queue start work after a stall",
+        "body": "The queue held work while slots were free.",
+        "evidence": "README:1 shows the scratch repository the finding was seen in."});
+    let reworded = json!({"finding": "queue:stalled", "title": "Start batches when the base is red",
+        "body": "A different wording of the same cause.",
+        "evidence": "README:1 shows the scratch repository the finding was seen in."});
+    let (_s, d, _t, _g) = world(json!([submit(
+        json!({"summary": "q", "proposed": [first]})
+    )]));
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let id = d.project(pid).unwrap().id.clone();
+    let sid = health::tick(&d, later()).session.unwrap();
+    wait_for("the session to end", 60, || {
+        d.store
+            .owner_session(sid)
+            .unwrap()
+            .is_some_and(|s| s.state == "ended")
+    });
+    let before = d.store.proposals_in(&id).unwrap().len();
+    // The finding the first session was started for.
+    let keys: Vec<String> = d
+        .store
+        .health_since(&["handled"], 0)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.session == Some(sid))
+        .map(|r| r.key)
+        .collect();
+    assert!(!keys.is_empty());
+    assert!(before > 0);
+    let n = before;
+    let live = d
+        .store
+        .health_since(&["proposal"], 0)
+        .unwrap()
+        .into_iter()
+        .last()
+        .unwrap()
+        .detail;
+    // A second session for the same finding sees it in its prompt.
+    let sid2 = second_session(&d, &keys[0]);
+    let prompt = health::live_proposals_prompt(&d);
+    assert!(prompt.contains(&format!("#{live} ")), "{prompt}");
+    assert!(prompt.contains(&keys[0]), "{prompt}");
+    // Its reworded filing is refused with the first number.
+    health::apply(
+        &d,
+        sid2,
+        pid,
+        &json!({"summary": "p", "proposed": [reworded.clone()]}),
+        later(),
+    );
+    assert_eq!(d.store.proposals_in(&id).unwrap().len(), n);
+    let said: String = d
+        .store
+        .owner_messages(sid2, 0)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.text)
+        .collect();
+    assert!(
+        said.contains(&format!("#{live}")) && said.contains("not filed"),
+        "{said}"
+    );
+    // With a reason it differs, it files.
+    let mut why = reworded;
+    why["differs"] = json!("this one is about the retry loop, not the queue");
+    health::apply(
+        &d,
+        sid2,
+        pid,
+        &json!({"summary": "p", "proposed": [why]}),
+        later(),
+    );
+    assert_eq!(d.store.proposals_in(&id).unwrap().len(), n + 1);
+    // A different finding files.
+    let sid3 = second_session(&d, "stuck:other:9");
+    let other = json!({"finding": "stuck:other:9", "title": "Something unrelated entirely here",
+        "body": "Other.", "evidence": "README:1 shows the scratch repository the finding was seen in."});
+    health::apply(
+        &d,
+        sid3,
+        pid,
+        &json!({"summary": "p", "proposed": [other]}),
+        later(),
+    );
+    assert_eq!(d.store.proposals_in(&id).unwrap().len(), n + 2);
+}
