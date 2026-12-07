@@ -19,3 +19,12 @@ Status: implemented in task 1685.
 - **Crash lookup.** Core cannot see `mason-releases`, so the daemon fills the train's tag
   names into `revision_candidates_with`; `revision_candidates` is unchanged.
 - `calver` default is the UTC date as `YYYY.MM.DD`.
+- **A library target for the client.** `mason release version`'s wording (`format_version`)
+  is in `crates/cli/src/lib.rs`, which gives `mason-pipeline` a library target. Without one,
+  a test step that picks the whole package (here, because `cli/src/release.rs` is newer than
+  the coverage map) runs `cargo test -p mason-pipeline --doc` through `scripts/test-shard.py`,
+  and cargo refuses that ("no library targets found"). That made the suite red with no test
+  failing. Patching `test-shard.py` was tried and dropped: the suite's own command names that
+  file, so the patch made every run pick the whole workspace, and on a node that runs it
+  serially it took more than the 60-minute limit. The harness should still learn that a
+  binary-only package has no doc tests (filed as a proposal); this does not depend on that.

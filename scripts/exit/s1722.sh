@@ -9,5 +9,5 @@ test -f docs/stages/s1722.md
 bash scripts/check-pure.sh crates/releases/src
 cargo test -q -p mason-releases
 cargo test -q -p mason-daemon --test it release_version
-cargo test -q -p mason-pipeline release::tests::a_version_answer
+cargo test -q -p mason-pipeline --lib a_version_answer
 echo "s1722 passed"
