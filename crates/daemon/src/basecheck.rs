@@ -16,17 +16,83 @@ use crate::jobs::{pty_wrap, step_env_pairs, Ctx};
 use mason_core::*;
 use mason_landing::git;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-/// One base run at a time, and one filing at a time: a second task with the same base
-/// waits, then finds the first one's result (or the first one's fix task).
-pub(crate) static BASE_RUN: BaseRunLock = BaseRunLock::new();
+/// One base run at a time for each (project, base commit, command), and one filing at a time: a
+/// second task with the same key waits, then finds the first one's result (or the first one's fix
+/// task). Runs of other keys go on beside it (s1780, decision 1770).
+pub(crate) static BASE_RUNS: BaseRuns = BaseRuns::new();
 pub(crate) static FILING: Mutex<()> = Mutex::new(());
+
+/// The base-run locks, one for each key. A lock nobody holds or waits for is dropped the next time
+/// a lock is asked for.
+#[derive(Default)]
+pub struct BaseRuns {
+    locks: Mutex<std::collections::BTreeMap<String, Arc<BaseRunLock>>>,
+}
+
+impl BaseRuns {
+    pub const fn new() -> Self {
+        BaseRuns {
+            locks: Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// The lock of `key` (see [`run_key`]).
+    pub fn lock_for(&self, key: &str) -> Arc<BaseRunLock> {
+        let mut m = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, l| Arc::strong_count(l) > 1);
+        m.entry(key.to_string())
+            .or_insert_with(|| Arc::new(BaseRunLock::new()))
+            .clone()
+    }
+
+    /// Who holds a base run now, by key.
+    pub fn holders(&self) -> Vec<(String, BaseHolder)> {
+        let m = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        m.iter()
+            .filter_map(|(k, l)| l.holder().map(|h| (k.clone(), h)))
+            .collect()
+    }
+}
+
+/// What one base run is of: the project, the base commit and the command (with its build). Two
+/// tasks with the same key share one run and its cached result; different keys do not wait for each
+/// other.
+pub fn run_key(project: &str, base: &str, command_key: &str) -> String {
+    format!("{project}\n{base}\n{command_key}")
+}
+
+/// The base runs that were stopped at their time limit (key: see [`run_key`]). Such a run gave no
+/// result, so nothing is cached; the next task with the same key skips the run instead of starting
+/// the same one again. The key has the base commit in it: once the base moves the key is new. Kept in
+/// memory, so a restarted daemon tries once more.
+static OUT_OF_TIME: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+pub fn note_out_of_time(key: &str) {
+    let mut s = OUT_OF_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if s.len() >= 1000 {
+        s.clear();
+    }
+    s.insert(key.to_string());
+}
+
+pub fn ran_out_of_time(key: &str) -> bool {
+    OUT_OF_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
+}
+
+/// How long a task waiting for another's base run sleeps between looks at whether it is still
+/// wanted.
+const WAIT_POLL: Duration = Duration::from_millis(200);
 
 /// Who holds the base-run lock: the task, what it runs there, and since when.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BaseHolder {
+pub struct BaseHolder {
     pub task: u64,
     /// For example "`cargo-workspace` at 7f5d57d812".
     pub what: String,
@@ -35,13 +101,14 @@ pub(crate) struct BaseHolder {
 
 /// The lock behind "one base run at a time" that also remembers its holder, so a task that
 /// has to wait for it can say who it waits for (s536, decision 0529).
-pub(crate) struct BaseRunLock {
+#[derive(Default)]
+pub struct BaseRunLock {
     lock: Mutex<()>,
     holder: Mutex<Option<BaseHolder>>,
 }
 
 /// Held for the length of one base run; clears the holder when dropped.
-pub(crate) struct BaseRunGuard<'a> {
+pub struct BaseRunGuard<'a> {
     owner: &'a BaseRunLock,
     _held: MutexGuard<'a, ()>,
 }
@@ -83,14 +150,14 @@ pub(crate) fn command_label(cmd: &str) -> String {
 }
 
 impl BaseRunLock {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         BaseRunLock {
             lock: Mutex::new(()),
             holder: Mutex::new(None),
         }
     }
 
-    pub(crate) fn holder(&self) -> Option<BaseHolder> {
+    pub fn holder(&self) -> Option<BaseHolder> {
         self.holder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -100,7 +167,7 @@ impl BaseRunLock {
     /// Take the lock for `task` running `what` (which already names the base). Free: no
     /// callback runs. Held: `on_wait` gets the text and says whether it announced a wait,
     /// then this blocks, and `on_end` runs once the lock is ours if it did.
-    pub(crate) fn take_with(
+    pub fn take_with(
         &self,
         task: u64,
         what: &str,
@@ -108,17 +175,50 @@ impl BaseRunLock {
         on_wait: impl FnOnce(String) -> bool,
         on_end: impl FnOnce(),
     ) -> BaseRunGuard<'_> {
+        self.take_with_alive(
+            task,
+            what,
+            now_ms,
+            on_wait,
+            on_end,
+            &|| true,
+            Duration::ZERO,
+        )
+        .expect("a wait that is always wanted ends with the lock")
+    }
+
+    /// [`BaseRunLock::take_with`] for a task that may stop being wanted while it waits (it left
+    /// testing: sent back, canceled, skipped): `alive` is asked every `poll`, and `None` is given
+    /// when it says no, with `on_end` run if a wait had been announced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_with_alive(
+        &self,
+        task: u64,
+        what: &str,
+        now_ms: impl Fn() -> u64,
+        on_wait: impl FnOnce(String) -> bool,
+        on_end: impl FnOnce(),
+        alive: &dyn Fn() -> bool,
+        poll: Duration,
+    ) -> Option<BaseRunGuard<'_>> {
         let held = match self.lock.try_lock() {
             Ok(g) => g,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 let text = base_wait_text(self.holder().as_ref(), now_ms());
                 let waiting = on_wait(text);
-                let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                let got = loop {
+                    match self.lock.try_lock() {
+                        Ok(g) => break Some(g),
+                        Err(TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                        Err(TryLockError::WouldBlock) if !alive() => break None,
+                        Err(TryLockError::WouldBlock) => std::thread::sleep(poll),
+                    }
+                };
                 if waiting {
                     on_end();
                 }
-                g
+                got?
             }
         };
         *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(BaseHolder {
@@ -126,15 +226,16 @@ impl BaseRunLock {
             what: what.to_string(),
             since_ms: now_ms(),
         });
-        BaseRunGuard {
+        Some(BaseRunGuard {
             owner: self,
             _held: held,
-        }
+        })
     }
 
     /// As `take_with`, announcing a wait through the step's own events (class `base-run`).
-    pub(crate) fn take(&self, c: &Ctx, what: &str) -> BaseRunGuard<'_> {
-        self.take_with(
+    /// `None`: the step's run ended while it waited, so there is no base run to make.
+    pub(crate) fn take(&self, c: &Ctx, what: &str) -> Option<BaseRunGuard<'_>> {
+        self.take_with_alive(
             c.task.0,
             what,
             crate::daemon::now_ms,
@@ -148,8 +249,19 @@ impl BaseRunLock {
             || {
                 c.emit(EventKind::WaitEnded { task: c.task });
             },
+            &|| step_wanted(c),
+            WAIT_POLL,
         )
     }
+}
+
+/// Is the step run of `c` still the task's open one, and the daemon still up? A base run for a
+/// task that has left testing is ended (decision 1770).
+pub(crate) fn step_wanted(c: &Ctx) -> bool {
+    c.d.world()
+        .map(|w| w.open_run(c.task) == Some(c.run))
+        .unwrap_or(true)
+        && !c.d.is_shutting_down()
 }
 
 /// The name a command's base result is kept under in `baselines.suite`.
@@ -576,23 +688,6 @@ pub fn record_red(
     out
 }
 
-/// Run `cmd` (after `build`, if any) in a throwaway worktree at `base`; the failing names,
-/// relative to the repository, each once. With `suite`, its parser reads the output too.
-/// `None` if the worktree, the run or its time limit did not give a result.
-/// The third part says whether the output shows every test of `expect` ran (true when
-/// `expect` is empty): a run that ran none of them proves nothing about them. A build that
-/// passed prints none of the locations it was asked about, and counts as having run them.
-pub(crate) fn run_at_base(
-    c: &Ctx,
-    base: &str,
-    build: Option<&str>,
-    cmd: &str,
-    expect: &[String],
-    suite: Option<&mason_testing::Suite>,
-) -> Option<(Vec<String>, String, bool)> {
-    run_at_base_on(c, base, build, cmd, expect, suite, None)
-}
-
 /// A node to run a base check on: the one a red was found on, and the suite (or step) it is of.
 pub(crate) struct OnNode<'a> {
     pub nid: &'a str,
@@ -602,9 +697,53 @@ pub(crate) struct OnNode<'a> {
 /// How long a base check bound to a node waits for the node to take it.
 const NODE_ROOM_WAIT: Duration = Duration::from_secs(600);
 
-/// [`run_at_base`]; with `node`, the command runs there and nowhere else (s1468). `None` when
-/// that node gives no result.
-pub(crate) fn run_at_base_on(
+/// Why a base run gave no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoBase {
+    /// The worktree, the run or the node did not give one.
+    Failed,
+    /// The run was stopped at its time limit.
+    OutOfTime,
+    /// The task left testing (or the daemon is stopping) and the run was ended.
+    Gone,
+}
+
+/// The local `test-suite` slot a base run on this Mac takes (decision 1770), unless the step's own
+/// lease already holds one. It is the slot every local test run waits for, so the machine's heat
+/// hold and limits apply to it, and it shows in `mason resources`. `None` when the definition has no
+/// such resource.
+fn local_slot(c: &Ctx) -> Result<Option<crate::sched::Lease>, NoBase> {
+    const SLOT: &str = "test-suite";
+    if !c.def.resources.contains_key(SLOT) {
+        return Ok(None);
+    }
+    let holds = c
+        .lease
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|l| l.holds(SLOT));
+    if holds {
+        return Ok(None);
+    }
+    let needs = crate::sched::needs_of(
+        &std::collections::BTreeMap::from([(SLOT.to_string(), 1)]),
+        None,
+    );
+    crate::jobs::acquire_needs_local(c, needs, &|| step_wanted(c))
+        .map(Some)
+        .map_err(|_| NoBase::Gone)
+}
+
+/// Run `cmd` (after `build`, if any) in a throwaway worktree at `base`; the failing names,
+/// relative to the repository, each once. With `suite`, its parser reads the output too.
+/// `None` if the worktree, the run or its time limit did not give a result.
+/// The third part says whether the output shows every test of `expect` ran (true when
+/// `expect` is empty): a run that ran none of them proves nothing about them. A build that
+/// passed prints none of the locations it was asked about, and counts as having run them.
+/// With `node`, the command runs there and nowhere else (s1468); otherwise on this Mac, in a
+/// local slot. The error says why there is no result.
+pub(crate) fn run_at_base_why(
     c: &Ctx,
     base: &str,
     build: Option<&str>,
@@ -612,7 +751,27 @@ pub(crate) fn run_at_base_on(
     expect: &[String],
     suite: Option<&mason_testing::Suite>,
     node: Option<&OnNode>,
-) -> Option<(Vec<String>, String, bool)> {
+) -> Result<(Vec<String>, String, bool), NoBase> {
+    // On this Mac the run waits for a slot first, and is listed with the machine's runs.
+    let _slot = match node {
+        None => local_slot(c)?,
+        Some(_) => None,
+    };
+    let _listed = node.is_none().then(|| {
+        crate::running::start(
+            &c.d.cfg.hosts_dir(),
+            crate::running::Run {
+                id: format!("t{}r{}-base", c.task.0, c.run.0),
+                project: c.project.id.clone(),
+                task: Some(c.task.0),
+                kind: crate::running::Kind::Suite,
+                name: format!("{} (base check)", c.step.name),
+                host: crate::running::Host::Local,
+                since_ms: crate::daemon::now_ms(),
+                url: String::new(),
+            },
+        )
+    });
     let repo = &c.project.path;
     let wt = c.task_dir().join(format!("base-r{}", c.run.0));
     let lock = c.d.repo_lock(c.project_id);
@@ -623,13 +782,13 @@ pub(crate) fn run_at_base_on(
             repo,
             &["worktree", "add", "--detach", &wt.to_string_lossy(), base],
         )
-        .ok()?;
+        .map_err(|_| NoBase::Failed)?;
     }
     if let Err(e) = crate::jobs::setup_checkout(&c.def, &wt) {
         tracing::warn!(task = c.task.0, "base check at {base}: {e}");
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(repo, &wt);
-        return None;
+        return Err(NoBase::Failed);
     }
     let log = c.task_dir().join(format!("base-r{}.log", c.run.0));
     let here = || {
@@ -637,8 +796,8 @@ pub(crate) fn run_at_base_on(
             Some(b) => format!("({b}) && ({cmd})"),
             None => cmd.to_string(),
         };
-        let out = std::fs::File::create(&log).ok()?;
-        let err = out.try_clone().ok()?;
+        let out = std::fs::File::create(&log).map_err(|_| NoBase::Failed)?;
+        let err = out.try_clone().map_err(|_| NoBase::Failed)?;
         let mut command = Command::new("sh");
         command
             .arg("-c")
@@ -655,35 +814,69 @@ pub(crate) fn run_at_base_on(
             };
             command.env(k, v);
         }
-        let mut child = mason_platform::process::spawn_group(&mut command).ok()?;
+        let mut child =
+            mason_platform::process::spawn_group(&mut command).map_err(|_| NoBase::Failed)?;
         let limit = c
             .res
             .budget
             .as_ref()
             .map_or(c.project.test_timeout, |a| a.value);
         let end = Instant::now() + limit;
+        let kill = |child: &mut std::process::Child| {
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{}", child.id())])
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        let mut looked = Instant::now();
         let passed = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.success(),
                 Ok(None) if Instant::now() >= end => {
-                    let _ = Command::new("kill")
-                        .args(["-KILL", &format!("-{}", child.id())])
-                        .status();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
+                    kill(&mut child);
+                    return Err(NoBase::OutOfTime);
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(_) => return None,
+                Ok(None) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    // The task left testing: the run is ended with it.
+                    if looked.elapsed() >= Duration::from_secs(1) {
+                        looked = Instant::now();
+                        if !step_wanted(c) {
+                            kill(&mut child);
+                            return Err(NoBase::Gone);
+                        }
+                    }
+                }
+                Err(_) => return Err(NoBase::Failed),
             }
         };
         let text = std::fs::read(&log)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        Some((text, passed))
+        Ok((text, passed))
     };
     let ran_out = match node {
-        Some(n) => on_node(c, &wt, build, cmd, suite, n),
+        Some(n) => on_node(
+            c,
+            &wt,
+            build,
+            cmd,
+            suite,
+            &crate::place::only_nid(n.nid),
+            n.scope,
+        ),
+        // A coordinator runs nothing itself: the base is checked on whichever node has room,
+        // or not at all (no result excuses nothing).
+        None if crate::place::coordinator_only(&c.d) => on_node(
+            c,
+            &wt,
+            build,
+            cmd,
+            suite,
+            &crate::place::wait_nid(""),
+            "base",
+        ),
         None => here(),
     };
     let result = ran_out.map(|(text, passed)| {
@@ -718,7 +911,8 @@ pub(crate) fn run_at_base_on(
 }
 
 /// `cmd` in the checkout `wt`, run on the node `n` names: its output and whether it passed, or
-/// `None` when the node did not take it in time, did not finish it, or the step's run ended.
+/// why not: the node did not take it in time or did not finish it, it hit its limit, or the step's
+/// run ended.
 /// The `suite`'s results file, if it has one, is left in `wt`.
 fn on_node(
     c: &Ctx,
@@ -726,8 +920,9 @@ fn on_node(
     build: Option<&str>,
     cmd: &str,
     suite: Option<&mason_testing::Suite>,
-    n: &OnNode,
-) -> Option<(String, bool)> {
+    want: &str,
+    scope: &str,
+) -> Result<(String, bool), NoBase> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = format!(
         "t{}r{}-base-{}-{}",
@@ -751,7 +946,7 @@ fn on_node(
         "node",
         "",
     );
-    spec.suite = n.scope.to_string();
+    spec.suite = scope.to_string();
     spec.results_file = suite.and_then(|s| s.results_file.clone());
     spec.build = build.map(|b| pty_wrap(c.step.pty, b));
     let dir = c.task_dir();
@@ -768,7 +963,7 @@ fn on_node(
     let _bound = crate::node_exec::bound_to_node(&id);
     let out = crate::node_exec::execute(
         &c.d,
-        Some(&crate::place::only_nid(n.nid)),
+        Some(want),
         &spec,
         wt,
         &c.project.base_ref(),
@@ -778,12 +973,14 @@ fn on_node(
     );
     match out {
         Ok(crate::remote::Outcome::Done(f)) if !f.timed_out && f.signal == 0 => {
-            Some((f.output, f.code == 0))
+            Ok((f.output, f.code == 0))
         }
-        Ok(_) => None,
+        Ok(crate::remote::Outcome::Done(f)) if f.timed_out => Err(NoBase::OutOfTime),
+        Ok(_) if !step_wanted(c) => Err(NoBase::Gone),
+        Ok(_) => Err(NoBase::Failed),
         Err(e) => {
             tracing::warn!(task = c.task.0, "base check on a node: {e:?}");
-            None
+            Err(NoBase::Failed)
         }
     }
 }
@@ -798,6 +995,86 @@ pub(crate) fn merge_base(c: &Ctx) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Is `cmd` the exit-scripts runner, which with no list runs everything its selector picks?
+fn runs_exit_scripts(cmd: &str) -> bool {
+    cmd.contains("run-changed-exit-scripts")
+}
+
+/// The failing names that really failed: a script the runner never started for lack of time
+/// (`s12 (not run: out of time; ...)`, `NOT RUN s12 (...)`) is no failure and is not checked at
+/// the base (decision 1770).
+pub fn really_failed(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| crate::exhausted::ran(n))
+        .cloned()
+        .collect()
+}
+
+/// The command a base run of `names` runs: the exit-scripts runner is given the failed scripts by
+/// id (`MASON_EXIT_ONLY`, replacing a list the command carries), never its whole selection; any
+/// other command follows the step's own rerun filter, or is the whole command.
+pub fn base_command(cmd: &str, filter: Option<&str>, filter_off: bool, names: &[String]) -> String {
+    let real = really_failed(names);
+    if runs_exit_scripts(cmd) {
+        let mut ids: Vec<String> = real
+            .iter()
+            .map(|n| crate::suites::exit_id(n).to_string())
+            .filter(|i| crate::suites::is_script_id(i))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        return crate::suites::exit_only_command(cmd, &ids);
+    }
+    if filter_off {
+        cmd.to_string()
+    } else {
+        crate::rerun::command(cmd, filter, &real)
+    }
+}
+
+/// What to run at the base for the tests that failed on every run of a red step.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BasePlan {
+    /// Run `cmd` at the base; `tests` are the names it can excuse.
+    Run { cmd: String, tests: Vec<String> },
+    /// Run nothing: the reason, for the step's log.
+    Skip(String),
+}
+
+/// The base check of `names`: only those that really failed, and for the exit-scripts runner only
+/// by script id. Nothing to check, or no id to name, is a skip, never a whole run of the runner's
+/// selection at the base (decision 1770). Any other command is run as the step's rerun does:
+/// narrowed by `rerun_filter`, or whole when the step has none (the step itself ran it whole).
+pub fn base_plan(cmd: &str, filter: Option<&str>, filter_off: bool, names: &[String]) -> BasePlan {
+    let real = really_failed(names);
+    if real.is_empty() {
+        return BasePlan::Skip(format!(
+            "nothing to check at the base: {} did not run (out of time or too slow), which is not a failure",
+            names.join(", ")
+        ));
+    }
+    if runs_exit_scripts(cmd) {
+        let tests: Vec<String> = real
+            .into_iter()
+            .filter(|n| crate::suites::is_script_id(crate::suites::exit_id(n)))
+            .collect();
+        if tests.is_empty() {
+            return BasePlan::Skip(
+                "no failing name is an exit script id, so the exit-scripts runner is not run at the base (it would run its whole selection)".into(),
+            );
+        }
+        return BasePlan::Run {
+            cmd: base_command(cmd, filter, filter_off, &tests),
+            tests,
+        };
+    }
+    BasePlan::Run {
+        cmd: base_command(cmd, filter, filter_off, &real),
+        tests: real,
+    }
 }
 
 /// What the base check excused: the tests that also fail at the merge base (s281: per test,
@@ -818,6 +1095,7 @@ pub fn excuse(
     build: Option<&str>,
     base_cmd: &str,
     persistent: &[String],
+    notes: &mut Vec<String>,
 ) -> Option<Excused> {
     if persistent.is_empty() {
         return None;
@@ -829,16 +1107,43 @@ pub fn excuse(
         Some(b) => format!("{b}\n{base_cmd}"),
         None => base_cmd.to_string(),
     });
+    let run_key = run_key(&c.project.id, &base, &key);
     let mut tail = String::new();
     let failing = {
-        let _g = BASE_RUN.take(
+        let lock = BASE_RUNS.lock_for(&run_key);
+        let _g = lock.take(
             c,
             &format!("{} at {}", command_label(base_cmd), short(&base)),
-        );
+        )?;
         cached_failures(&c.d.store, &base, &key, &mut || {
-            let (names, t, _) = run_at_base(c, &base, build, base_cmd, &[], None)?;
-            tail = t;
-            Some(names)
+            if ran_out_of_time(&run_key) {
+                notes.push(format!(
+                    "{} at {} already ran out of time; not started again for this base, so nothing is excused",
+                    command_label(base_cmd),
+                    short(&base)
+                ));
+                return None;
+            }
+            match run_at_base_why(c, &base, build, base_cmd, &[], None, None) {
+                Ok((names, t, _)) => {
+                    tail = t;
+                    Some(names)
+                }
+                Err(NoBase::OutOfTime) => {
+                    note_out_of_time(&run_key);
+                    notes.push(format!(
+                        "{} at {} ran out of time; it is not run again for this base",
+                        command_label(base_cmd),
+                        short(&base)
+                    ));
+                    None
+                }
+                Err(NoBase::Gone) => None,
+                Err(NoBase::Failed) => {
+                    notes.push("the run at the base gave no result; nothing is excused".into());
+                    None
+                }
+            }
         })?
     };
     let mut tests = at_base(persistent, &failing);

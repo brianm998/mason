@@ -4579,6 +4579,41 @@ fn main() {
                     or_die(d.call("POST", &format!("/tasks/{id}/overrides"), Some(&json!({"key": key, "value": value, "owner": std::env::var("USER").unwrap_or_else(|_| "owner".into())}))));
                     println!("Task #{id}: {key} = {value}");
                 }
+                "note" => {
+                    let id = task_id(&mut a);
+                    let post = a.flag("--post");
+                    let text = if let Some(t) = a.opt("--text") {
+                        t
+                    } else if let Some(f) = a.opt("--file") {
+                        std::fs::read_to_string(&f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")))
+                    } else if a.flag("-") {
+                        let mut s = String::new();
+                        let _ = std::io::stdin().read_to_string(&mut s);
+                        s
+                    } else {
+                        die("give --text T, --file F or - (stdin)")
+                    };
+                    finish(&a);
+                    if std::env::var("MASON_AS").is_err() {
+                        if let Ok(u) = std::env::var("USER") {
+                            std::env::set_var("MASON_AS", u);
+                        }
+                    }
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/notes"),
+                        Some(&json!({"text": text, "post": post})),
+                    ));
+                    println!("Task #{id}: note added");
+                    if post {
+                        if r["posted"].as_bool() == Some(true) {
+                            println!("  posted to the issue");
+                        } else {
+                            println!("  not posted (no issue, or the tracker refused)");
+                        }
+                    }
+                }
                 "notes" => {
                     let id = task_id(&mut a);
                     let clear = a.flag("--clear");
