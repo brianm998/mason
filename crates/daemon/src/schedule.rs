@@ -53,6 +53,9 @@ pub struct Spec {
     pub deps: Option<DepsSpec>,
     /// The `command` kind's settings.
     pub cmd: Option<CommandSpec>,
+    /// `runs_here = true`: keep this schedule's shell command on this Mac although
+    /// `[nodes] coordinator_only` is on (#2011).
+    pub runs_here: bool,
 }
 
 /// What a `kind = "deps"` schedule says (s1419).
@@ -144,7 +147,7 @@ pub const KINDS: [&str; 8] = [
 ];
 
 /// The keys a `kind = "command"` schedule takes.
-const COMMAND_KEYS: [&str; 9] = [
+const COMMAND_KEYS: [&str; 10] = [
     "kind",
     "every",
     "command",
@@ -154,6 +157,7 @@ const COMMAND_KEYS: [&str; 9] = [
     "timeout",
     "needs",
     "env",
+    "runs_here",
 ];
 
 /// A duration like `30m`, `1h`, `90s`, `2d` of at least a second.
@@ -195,6 +199,7 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             ci: None,
             deps: None,
             cmd: None,
+            runs_here: false,
         };
         let mut deps = DepsSpec {
             min_age_s: 7 * 86_400,
@@ -231,6 +236,11 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         "{at} `every` must be hourly, daily, weekly or a number with s, m, h or d"
                     )
                     })?
+                }
+                "runs_here" => {
+                    spec.runs_here = v
+                        .as_bool()
+                        .ok_or_else(|| format!("{at} `runs_here` must be true or false"))?
                 }
                 "title" => spec.title = s()?,
                 "body" => spec.body = s()?,
@@ -418,6 +428,13 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                 }
                 other => return Err(format!("{at} has an unknown key `{other}`")),
             }
+        }
+        if spec.runs_here
+            && !["command", "deps", "mutants", "base-health", "live"].contains(&spec.kind.as_str())
+        {
+            return Err(format!(
+                "{at} `runs_here` is for schedules that run a shell command (command, deps, mutants, base-health, live)"
+            ));
         }
         if spec.kind == "command" {
             if let Some(k) = seen.iter().find(|k| !COMMAND_KEYS.contains(k)) {
@@ -729,7 +746,33 @@ fn run_check(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, row: &mut Sched
         Ok(wt) => wt,
         Err(e) => return e,
     };
-    let ran = run_in(&wt, &cmd, spec.timeout);
+    let ran = match crate::schedule_place::decide(d, &project.id, spec) {
+        crate::schedule_place::Where::Node => {
+            let alive = || !d.is_shutting_down();
+            match crate::schedule_place::run_on_node(
+                d,
+                project,
+                &spec.name,
+                &wt,
+                &cmd,
+                &[],
+                spec.timeout,
+                spec.results_file.as_deref(),
+                &alive,
+            ) {
+                crate::schedule_place::NodeRun::Waiting => {
+                    mason_landing::git::remove_worktree(&project.path, &wt);
+                    return crate::schedule_place::WAITING.into();
+                }
+                crate::schedule_place::NodeRun::Done { code, output } => Ok((code == 0, output)),
+                crate::schedule_place::NodeRun::TimedOut => {
+                    Err(format!("timed out after {}s", spec.timeout.as_secs()))
+                }
+                crate::schedule_place::NodeRun::Failed(e) => Err(e),
+            }
+        }
+        _ => run_in(&wt, &cmd, spec.timeout),
+    };
     let results = spec
         .results_file
         .as_ref()
@@ -814,7 +857,7 @@ pub(crate) fn checkout_base(
         return Err(format!("could not check out {}: {e}", project.base_ref()));
     }
     if let Some(pid) = d.project_id_by_name(&project.id) {
-        if let Err(e) = crate::jobs::setup_checkout(&d.current_def(pid), &wt) {
+        if let Err(e) = crate::schedule_place::setup_checkout(d, &d.current_def(pid), &wt) {
             mason_landing::git::remove_worktree(&project.path, &wt);
             return Err(e);
         }

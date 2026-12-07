@@ -152,6 +152,7 @@ pub mod running;
 pub mod runtimes;
 pub mod sched;
 pub mod schedule;
+pub mod schedule_place;
 pub mod scope;
 pub mod second_stage;
 pub mod selfguard;

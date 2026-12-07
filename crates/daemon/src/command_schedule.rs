@@ -136,7 +136,7 @@ pub fn run(
     ) {
         return format!("could not check out {}: {e}", short(&tip));
     }
-    if let Err(e) = crate::jobs::setup_checkout(&d.current_def(pid), &wt) {
+    if let Err(e) = crate::schedule_place::setup_checkout(d, &d.current_def(pid), &wt) {
         mason_landing::git::remove_worktree(&project.path, &wt);
         return format!("could not set up the checkout: {e}");
     }
@@ -147,7 +147,19 @@ pub fn run(
     env.push(("MASON_BASE_SHA".into(), tip.clone()));
     env.push(("MASON_LAST_SUCCESS_SHA".into(), row.success_sha.clone()));
     let started = Instant::now();
-    let ran = run_command(&wt, command, &env, &log, spec.timeout, &alive);
+    let ran = match crate::schedule_place::decide(d, &project.id, spec) {
+        crate::schedule_place::Where::Node => {
+            match run_on_node(d, project, spec, &wt, command, &env, &log, &alive) {
+                Some(r) => r,
+                None => {
+                    mason_landing::git::remove_worktree(&project.path, &wt);
+                    // Not a failure: it is tried again at the next due time.
+                    return crate::schedule_place::WAITING.into();
+                }
+            }
+        }
+        _ => run_command(&wt, command, &env, &log, spec.timeout, &alive),
+    };
     let duration = started.elapsed();
     mason_landing::git::remove_worktree(&project.path, &wt);
     let (exit, note) = match ran {
@@ -167,6 +179,54 @@ pub fn run(
         match note {
             Some(n) => format!("failed: {n}"),
             None => format!("failed: exit {exit} in {secs}s"),
+        }
+    }
+}
+
+/// The command on a node, its output written to `log`. `None`: no node took it in time.
+#[allow(clippy::too_many_arguments)]
+fn run_on_node(
+    d: &Arc<Daemon>,
+    project: &ProjectCfg,
+    spec: &Spec,
+    wt: &std::path::Path,
+    command: &str,
+    env: &[(String, String)],
+    log: &std::path::Path,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<i64, String>> {
+    use crate::schedule_place::NodeRun;
+    let ran = crate::schedule_place::run_on_node(
+        d,
+        project,
+        &spec.name,
+        wt,
+        command,
+        env,
+        spec.timeout,
+        None,
+        alive,
+    );
+    let write = |text: &str| {
+        if let Some(parent) = log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(log, text);
+    };
+    match ran {
+        NodeRun::Waiting => None,
+        NodeRun::Done { code, output } => {
+            write(&output);
+            Some(Ok(i64::from(code)))
+        }
+        NodeRun::TimedOut => {
+            let why = format!("timed out after {}s", spec.timeout.as_secs());
+            write(&format!("[mason] {why}\n"));
+            Some(Err(why))
+        }
+        NodeRun::Failed(e) => {
+            write(&format!("[mason] {e}\n"));
+            Some(Err(e))
         }
     }
 }

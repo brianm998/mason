@@ -323,7 +323,7 @@ pub(crate) fn run_due_setup(c: &crate::jobs::Ctx) -> Result<(), String> {
     if !mark.exists() {
         return Ok(());
     }
-    crate::jobs::setup_checkout(&c.def, &c.wt)?;
+    crate::schedule_place::setup_checkout(&c.d, &c.def, &c.wt)?;
     let _ = std::fs::remove_file(mark);
     Ok(())
 }

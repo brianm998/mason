@@ -1889,10 +1889,13 @@ pub fn finding_json(f: &FindingRow) -> Value {
 pub fn health(d: &Daemon) -> Value {
     let now = now_ms();
     let rows = d.store.schedules().unwrap_or_default();
+    let here = crate::schedule_place::here_by_opt_in(d);
     let sched: Vec<Value> = rows
         .iter()
         .map(|r| {
             json!({
+                "runs_here_line": here.contains(&r.name).then_some(
+                    "runs on this Mac although it only coordinates: runs_here = true"),
                 "name": r.name, "project": r.project, "kind": r.kind, "every_ms": r.every_ms,
                 "last_run": r.last_run,
                 "next_run": if r.name == crate::review::ROW {

@@ -2487,6 +2487,9 @@ fn main() {
                         if let Some(line) = s["full"]["line"].as_str() {
                             println!("    {line}");
                         }
+                        if let Some(l) = s["runs_here_line"].as_str() {
+                            println!("    {l}");
+                        }
                         print_command_run(&s["command"]);
                     }
                 }
@@ -4879,6 +4882,9 @@ fn print_health(r: &serde_json::Value) {
             s["runs"],
             s["last_status"].as_str().unwrap_or("")
         );
+        if let Some(l) = s["runs_here_line"].as_str() {
+            println!("    {l}");
+        }
         print_command_run(&s["command"]);
     }
     println!(
