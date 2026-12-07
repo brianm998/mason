@@ -448,6 +448,32 @@ mason node add --host 127.0.0.1:17425 --fp FINGERPRINT --code CODE --name studio
 
 Remove the node and pair it by its own address once the coordinator can reach it.
 
+**Starting from the bundle after a restart.** launchd starts the loader in
+`<data dir>/bootstrap/MASON Daemon.app`, which is only replaced by hand and may predate the
+bundle: it execs `runtimes/<sha>/masond`. Since s1688 that runtime checks where it was started
+from, and when a bundle is configured and it is not the bundle's `masond`, it installs itself
+into the bundle and execs it (same arguments, same pid; the loader's crash count and rollback
+are untouched). So `ps -o command= -p <pid in daemon.json>` shows the bundle's path after any
+start, not only after a takeover. If it does not, the health finding `daemon:off-bundle`
+("masond is not running from the coordinator bundle") says what it runs from; the usual causes
+are no `sign_identity`, a bundle that could not be installed (see the start-up warning) or a
+node (nodes do not use a bundle).
+
+**Moving a node off the relay.** There is no command that changes a paired node's address, so
+this is remove and pair again, once `ps` shows the bundle and the node answers from the iMac
+without the relay (`mason node list` says `ok`, not `local network access denied` or "no route
+to host"):
+
+1. On the node, make a new code: `mason node pair-code` (as the node user; section 2).
+2. On the iMac: `mason node remove studio`, then
+   `mason node add --host 10.10.10.5:7425 --fp <fingerprint> --code <code> --name studio`
+   with the node's own address.
+3. Stop the relay only after `mason node list` shows the node `ok` at that address.
+
+Until that works, keep the relay, and start it again after a reboot: it is a process in
+Terminal and does not come back by itself, so the node shows `lost` until it is started. If the
+bundled `masond` still cannot reach the LAN, the relay is still the only way; report it.
+
 ## 2. Pair the iMac with the Studio
 
 Pairing is done once. The code lasts **2 minutes** and works once; five wrong guesses lock it.
