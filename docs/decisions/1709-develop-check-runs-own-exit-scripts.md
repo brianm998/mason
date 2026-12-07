@@ -19,7 +19,7 @@ It does not add the scripts the coverage map selects, and no run-everything fall
 
 and with scripts: `exit-scripts: 2 script(s): your own (s1650, s1719). The scripts your change may affect run in the test step, not here.`
 
-Unchanged: the test step, the landing tiers (`exit-scripts-landing`), base runs, repeat checks, the known-red ledger and CI. A check with `full: true` also keeps the suite's own selection: it is the agent's explicit request for the wide run, and it cannot make the test step smaller.
+Decision 1762 later gave the test step the same list; the rest of this paragraph is as written for 1709. Unchanged then: the test step, the landing tiers (`exit-scripts-landing`), base runs, repeat checks, the known-red ledger and CI. A check with `full: true` also keeps the suite's own selection: it is the agent's explicit request for the wide run, and it cannot make the test step smaller.
 
 ## Where it is decided
 

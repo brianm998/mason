@@ -170,6 +170,7 @@ mod task_priority;
 mod taskcache;
 mod taskedit;
 mod telemetry;
+mod test_step_own_exits;
 mod testing;
 mod tracker;
 mod triage;

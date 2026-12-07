@@ -916,8 +916,8 @@ pub fn decide(
 /// What a develop-step check (an agent's `run_check`) runs of the exit scripts (decision 1709):
 /// the scripts its own change adds or edits (`own`) and the ones that were red for the task in its
 /// last check or test round (`red`), both as paths under `scripts/exit/`. The coverage map is not
-/// read, and no change (a `Cargo.lock` in the diff, no map) widens this to every script: the test
-/// step and the landing batch run what [`decide`] selects, so the check does not repeat it.
+/// read, and no change (a `Cargo.lock` in the diff, no map) widens this to every script. The test
+/// step runs the same list (decision 1762); the landing batch runs what [`decide`] selects.
 pub fn check_selection(own: &[String], red: &[String]) -> Selection {
     let mut sel = Selection::default();
     for p in own {
@@ -950,7 +950,7 @@ pub fn check_words(sel: &Selection) -> String {
     let (own, red) = (ids("your own"), ids("failed in your last run"));
     if own.is_empty() && red.is_empty() {
         return "exit-scripts: not run here, your change adds or edits no exit script; the test \
-                step runs the ones it may affect."
+                step runs none either, and the landing batch runs the ones it may affect."
             .into();
     }
     let mut parts: Vec<String> = vec![];
@@ -961,8 +961,8 @@ pub fn check_words(sel: &Selection) -> String {
         parts.push(format!("failed in your last run ({})", red.join(", ")));
     }
     format!(
-        "exit-scripts: {} script(s): {}. The scripts your change may affect run in the test step, \
-         not here.",
+        "exit-scripts: {} script(s): {}. The test step runs the same; the scripts your change may \
+         affect run in the landing batch.",
         own.len() + red.len(),
         parts.join(", and ")
     )
@@ -1628,15 +1628,15 @@ mod tests {
         assert_eq!(picked(&sel), ["s1650.sh", "s1719.sh"]);
         assert_eq!(
             check_words(&sel),
-            "exit-scripts: 2 script(s): your own (s1650, s1719). The scripts your change may \
-             affect run in the test step, not here."
+            "exit-scripts: 2 script(s): your own (s1650, s1719). The test step runs the same; the \
+             scripts your change may affect run in the landing batch."
         );
         let none = check_selection(&[], &[]);
         assert!(none.picked.is_empty() && none.all.is_none());
         assert_eq!(
             check_words(&none),
             "exit-scripts: not run here, your change adds or edits no exit script; the test step \
-             runs the ones it may affect."
+             runs none either, and the landing batch runs the ones it may affect."
         );
     }
 

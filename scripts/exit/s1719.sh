@@ -53,7 +53,7 @@ printf '#!/usr/bin/env bash\necho changed\n' > scripts/exit/s2.sh
 g commit -qam change
 [ "$(step)" = "scripts/exit/s1.sh scripts/exit/s2.sh" ] || fail "test step selected: $(step)"
 [ "$(chk)" = "scripts/exit/s2.sh" ] || fail "check selected: $(chk)"
-"$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1 | grep -qF 'exit-scripts: 1 script(s): your own (s2). The scripts your change may affect run in the test step, not here.' \
+"$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1 | grep -qF 'exit-scripts: 1 script(s): your own (s2). The test step runs the same; the scripts your change may affect run in the landing batch.' \
   || fail "check words: $("$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1)"
 
 echo "== Cargo.lock widens the test step, not the check"
@@ -64,7 +64,7 @@ g commit -qam lock
 [ -z "$(chk)" ] || fail "check selected for Cargo.lock: $(chk)"
 
 echo "== no exit script of its own: the check runs none and says so"
-"$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1 | grep -qF 'exit-scripts: not run here, your change adds or edits no exit script; the test step runs the ones it may affect.' \
+"$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1 | grep -qF 'exit-scripts: not run here, your change adds or edits no exit script; the test step runs none either, and the landing batch runs the ones it may affect.' \
   || fail "no-script words: $("$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1)"
 
 cd - >/dev/null
