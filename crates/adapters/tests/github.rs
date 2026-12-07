@@ -1273,3 +1273,24 @@ fn the_floor_is_the_newest_run_on_the_ref() {
     assert_eq!(g.gh.runs_floor("mason/ci/p-debt7").unwrap(), 40);
     assert_eq!(g.gh.runs_floor("mason/ci/p-debt8").unwrap(), 0);
 }
+
+#[test]
+fn releases_if_sends_the_etag_and_a_304_is_none() {
+    let g = inline_gh(
+        r#"[
+        {"method": "GET", "url": "/releases?per_page=100&page=1", "response": {"status": 200,
+          "headers": {"etag": "\"r1\""},
+          "body": [{"id": 1, "tag_name": "v1", "draft": false, "assets": []}]}},
+        {"method": "GET", "url": "/releases?per_page=100&page=1", "response": {"status": 304}}
+    ]"#,
+    );
+    let (rel, etag) = g.gh.releases_if(None).unwrap().unwrap();
+    assert_eq!(rel.len(), 1);
+    assert_eq!(etag.as_deref(), Some("\"r1\""));
+    assert!(g.gh.releases_if(etag.as_deref()).unwrap().is_none());
+    let sent = g.http.requests();
+    assert!(sent[1]
+        .headers
+        .iter()
+        .any(|(k, v)| k == "If-None-Match" && v == "\"r1\""));
+}
