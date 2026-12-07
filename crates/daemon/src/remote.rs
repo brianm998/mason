@@ -2898,6 +2898,29 @@ pub fn execute_sharded(
     if !grant.regain(units_for(&spec.runs_on, spec.shards.max(1)), stop) {
         return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Gone)));
     }
+    // The lease may hold fewer units than the run was split for: the spec was cut for the grant
+    // the run had when it was built, and the regain above does not ask again for a flexible
+    // lease granted less (#1972). A short grant is not pushed; it waits on GitHub for the fewest
+    // runners that can finish, or the run is refused here, as a spec built short is.
+    let resized;
+    let spec = match short_grant_why(spec, grant) {
+        Some(why) => match wait_for_grant(
+            site,
+            spec,
+            min_shards(wanted_shards(spec)),
+            &why,
+            stop,
+            grant,
+        ) {
+            Waited::Ready(s, _) => {
+                resized = *s;
+                &resized
+            }
+            Waited::Stopped(w) => return Ok(Outcome::Stopped(w)),
+            Waited::NotNeeded => return Err(Fail::Environmental(why)),
+        },
+        None => spec,
+    };
     if !spec.sharded() {
         return execute(site, spec, dir, stop, grant);
     }
@@ -2947,6 +2970,26 @@ pub fn execute_sharded(
         "shards {:?} of {} got no result after {SHARD_RERUNS} reruns",
         attempt_spec.only, spec.id
     )))
+}
+
+/// The shards the suite asked for: what it was split for, or its shards when it was not sized
+/// by a grant.
+fn wanted_shards(spec: &RunSpec) -> u32 {
+    spec.shards_wanted.max(spec.shards)
+}
+
+/// Why a sharded run must not be pushed with the lease it holds: the lease is flexible and was
+/// granted fewer units than the fewest that can finish ([`min_shards`] of what the suite
+/// wanted). `None`: it may go.
+pub fn short_grant_why(spec: &RunSpec, grant: &Grant) -> Option<String> {
+    let wanted = wanted_shards(spec);
+    let granted = grant.granted_runners()?;
+    (wanted > 1 && granted < min_shards(wanted)).then(|| {
+        format!(
+            "granted {granted} of {wanted} runner units; the suite needs at least {} to finish inside its limit",
+            min_shards(wanted)
+        )
+    })
 }
 
 /// How many times the shards that got no result are made again.
@@ -4656,7 +4699,13 @@ fn adopt_out_run_in(b: &crate::sched::Broker, record: &Path, label: &str, why: &
         label: label.clone(),
         units: units_for(&runs_on, shards),
         record: record.to_path_buf(),
-        kind: "check".into(),
+        // A debt payment's or ledger re-run's run is counted against the debt cap, not as a check.
+        kind: if id.starts_with("debt") || id.starts_with("ledger") {
+            "debt"
+        } else {
+            "check"
+        }
+        .into(),
         ..Default::default()
     };
     let adopted = b.adopt_out_remote(&hold);
@@ -7190,6 +7239,38 @@ mod tests {
         let e = out.unwrap_err();
         assert!(environmental(&e).unwrap().contains("; then "), "{e}");
         assert_eq!(pushes, 2, "the one retry on GitHub");
+    }
+
+    #[test]
+    fn a_split_run_whose_lease_was_granted_one_unit_is_not_pushed() {
+        token();
+        let r = repo();
+        let zip = artifact(r._t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let s = site(&r, gh.clone(), clock(), false);
+        let dir = r._t.path().join("runs");
+        let sg = short_grant();
+        // Split for four shards when it was built; the lease it holds now was granted one.
+        let mut sp = spec("sh4");
+        sp.shards = 4;
+        sp.shard_command = Some("shard-cmd".into());
+        sp.shard_lists = vec![vec![]; 4];
+        let why = short_grant_why(&sp, &sg.grant).unwrap();
+        assert!(why.contains("granted 1 of 4 runner units"), "{why}");
+        let out = execute_sharded(&s, &sp, &dir, &|| None, &sg.grant);
+        assert!(matches!(out, Err(Fail::Environmental(w)) if w.contains("granted 1 of 4")));
+        assert!(gh.dispatches.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_test_steps_exit_scripts_split_carries_the_shards_it_wanted() {
+        let lists = |n: u32| vec![vec![]; n as usize];
+        let one = split_for_grant(spec("e"), 4, "shard-cmd", Some(1), false, lists);
+        assert_eq!((one.shards_wanted, one.shards), (4, 0));
+        assert!(one.too_few_runners().is_some());
+        let two = split_for_grant(spec("e"), 4, "shard-cmd", Some(2), false, lists);
+        assert_eq!((two.shards_wanted, two.shards), (4, 2));
+        assert!(two.too_few_runners().is_none());
     }
 
     #[test]

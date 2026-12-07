@@ -220,11 +220,8 @@ struct State {
     /// A self-update is waiting for the running batches to finish: no new batch starts and
     /// the queues keep what they hold. It only holds batches back; it never changes a verdict.
     draining: bool,
-    /// While draining for checks only: how long the longest of them is expected to run still
-    /// (#1601). `None`: unknown, so no batch is admitted.
-    drain_window: Option<Duration>,
-    /// While draining: how long a new check or suite may be expected to run and still start
-    /// ([`crate::drainfill::work_window`]). `None`: none starts.
+    /// While draining: how long a new check, suite or landing batch may be expected to run and
+    /// still start ([`crate::drainfill::work_window`], #1601). `None`: none starts.
     drain_work: Option<Duration>,
     /// Projects whose batch was admitted during the drain because it is expected to end before
     /// the drain would; it runs to its end and the takeover waits for it.
@@ -403,19 +400,19 @@ impl Landing {
         {
             let mut g = self.lock();
             g.draining = on;
-            g.drain_window = None;
             g.drain_work = None;
             g.admitted.clear();
         }
         self.wake();
     }
 
-    /// The window of the checks the drain waits for (#1601); wakes landing when it changes.
-    pub fn set_drain_window(&self, w: Option<Duration>) {
+    /// The window new checks, suites and batches must fit while the drain waits. Wakes landing
+    /// when a window opens or closes, so a held batch looks again at once.
+    pub fn set_drain_work_window(&self, w: Option<Duration>) {
         let changed = {
             let mut g = self.lock();
-            let changed = g.drain_window.is_some() != w.is_some();
-            g.drain_window = w;
+            let changed = g.drain_work.is_some() != w.is_some();
+            g.drain_work = w;
             changed
         };
         if changed {
@@ -423,9 +420,9 @@ impl Landing {
         }
     }
 
-    /// The window new checks and suites must fit while the drain waits.
-    pub fn set_drain_work_window(&self, w: Option<Duration>) {
-        self.lock().drain_work = w;
+    /// The window a new check, suite or batch must fit now (`None`: none starts).
+    pub fn drain_work_window(&self) -> Option<Duration> {
+        self.lock().drain_work
     }
 
     /// Does the drain hold a check or suite that has not begun and is `expected` to run this
@@ -436,7 +433,9 @@ impl Landing {
     }
 
     /// While draining: may a batch start in `p` now? Only with no batch running there and one
-    /// of the `typical` length that fits the window. An admitted project's batch is no longer
+    /// of the `typical` length that fits the work window (the one checks and suites use too: a
+    /// waited-for check with no expected end counts as the time left to the deadline, so a
+    /// long overdue check does not shut every batch out). An admitted project's batch is no longer
     /// held back; one that no longer fits is held again.
     pub fn drain_admits(&self, p: ProjectId, typical: Option<Duration>) -> bool {
         let mut g = self.lock();
@@ -446,7 +445,7 @@ impl Landing {
         if g.running.get(&p).is_some_and(|v| !v.is_empty()) {
             return false;
         }
-        let ok = crate::drainfill::admits(g.drain_window, typical);
+        let ok = crate::drainfill::admits(g.drain_work, typical);
         if ok {
             g.admitted.insert(p);
         } else {
@@ -5027,9 +5026,10 @@ impl Runner {
                 out.notes.push(format!("{name}: not run: {why}"));
                 continue;
             }
-            // #811: the lint tier runs on this Mac unless the tier says `where = "github"`;
-            // then the suite's own `remote`/`runs_on` decide, as for any suite.
-            let github = tier.place.as_deref() == Some("github");
+            // #811: the lint tier runs on this Mac unless the tier says `where = "remote"` (or
+            // its old spelling `"github"`); then the suite's own `remote`/`runs_on` and the
+            // project's placement decide, as for any suite: GitHub or a paired node.
+            let github = mason_landing::config::is_remote(tier.place.as_deref());
             let spec = crate::hostedcheck::CheckSpec {
                 id_prefix: format!("{prefix}-lint-{name}"),
                 log_dir: log_dir.to_path_buf(),
@@ -5056,7 +5056,12 @@ impl Runner {
             let remote = github && crate::hostedcheck::goes_remote(d, &spec);
             // Work that goes to GitHub holds runner units, not a local slot, while it waits (#818).
             let began = std::time::Instant::now();
-            let ran_on = if remote { "on GitHub" } else { "on this Mac" };
+            // Named as the agent's check result names it: "on node marmot", "on GitHub Actions".
+            let ran_on = if remote {
+                crate::hostedcheck::where_ran(d, &spec)
+            } else {
+                "on this Mac".to_string()
+            };
             let took = |s: u64| {
                 if s >= 60 {
                     format!("{}m{:02}s", s / 60, s % 60)
@@ -5230,9 +5235,10 @@ impl Runner {
             }
             let floor_needs = crate::sched::needs_of(&crate::jobs::build_uses(), None);
             // #816: the floor builds on this Mac (warm target directory, no runner queue) unless
-            // `floor_where = "github"`, or the suite names a runner of another OS than this
-            // Mac's. Then the suite's own placement (#815) decides, as before.
-            let here = self.cfg.floor_where.as_deref() != Some("github")
+            // `floor_where = "remote"` (or `"github"`), or the suite names a runner of another OS
+            // than this Mac's. Then the suite's own placement (#815) decides, as before: GitHub
+            // or a paired node.
+            let here = !self.cfg.floor_remote()
                 && suite
                     .runs_on
                     .as_deref()
@@ -5259,9 +5265,9 @@ impl Runner {
             };
             let spec = mk(format!("{prefix}-floor-{name}"), !here);
             let ran_on = if !here && crate::hostedcheck::goes_remote(d, &spec) {
-                "on GitHub"
+                crate::hostedcheck::where_ran(d, &spec)
             } else {
-                "on this Mac"
+                "on this Mac".to_string()
             };
             let began = std::time::Instant::now();
             let took = || {
@@ -5285,7 +5291,7 @@ impl Runner {
                 out.notes.push(format!(
                     "{name}: no GitHub runner took the build of {what}; building it on this Mac"
                 ));
-                ran_on = "on this Mac";
+                ran_on = "on this Mac".to_string();
                 let local = mk(format!("{prefix}-floor-{name}-here"), false);
                 result = self.check_through_outage(def, d, &local, floor_needs);
             }
@@ -5474,7 +5480,10 @@ impl Runner {
             d.targets.declare_all(d);
         }
         for name in needs.amounts.keys() {
-            if !name.starts_with("llm:") && !name.starts_with("device:") {
+            if !name.starts_with("llm:")
+                && !name.starts_with("device:")
+                && crate::nodes::nid_of_resource(name).is_none()
+            {
                 d.broker
                     .declare(name, def.resources.get(name).copied().unwrap_or(1));
             }
@@ -5513,7 +5522,11 @@ impl Runner {
         spec: &crate::hostedcheck::CheckSpec,
         local: mason_scheduler::Needs,
     ) -> Result<crate::hostedcheck::CheckOutcome, String> {
+        // A check bound for GitHub holds runner units and one bound for a node holds that node's
+        // unit; neither takes a slot here while it is out, so a heat hold on this Mac does not
+        // stop it. A run already out is followed and takes nothing new.
         let units = crate::hostedcheck::pool_units(d, spec)
+            .or_else(|| crate::hostedcheck::node_units(d, spec))
             .filter(|_| !crate::hostedcheck::pending(d, spec));
         let (lease, grant) = match units {
             Some(u) => {
@@ -6844,7 +6857,8 @@ impl Runner {
             log_dir,
             &open,
         );
-        self.freeze_base(why, &body, covering);
+        let reason = format!("after batch #{batch_id} found the base red: {why}");
+        self.freeze_base(&reason, &body, covering);
         self.d.poke();
     }
 
