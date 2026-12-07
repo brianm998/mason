@@ -43,11 +43,12 @@ pub fn quota_text(reset_s: u64) -> String {
 }
 
 /// The name a loop's GitHub requests are counted under (`mason resources`).
-fn github_caller(loop_name: &str) -> &'static str {
+pub(crate) fn github_caller(loop_name: &str) -> &'static str {
     match loop_name {
         "tracker" => "tracker",
         "ci-watch" => "ci-watch",
         "other-workflows" => "other-workflows",
+        "release-downloads" => "release-downloads",
         n if n.starts_with("landing-") => "landing",
         // Pays CI debts (`suites::pay_ci`).
         "debts" => "debt",
