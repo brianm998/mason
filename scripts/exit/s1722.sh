@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s1722 exit test: the version and build engine (stage note, purity, golden tests, the route
 # over a scratch repository with drafts and a public build, and the CLI's wording).
 set -euo pipefail
