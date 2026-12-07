@@ -220,11 +220,8 @@ struct State {
     /// A self-update is waiting for the running batches to finish: no new batch starts and
     /// the queues keep what they hold. It only holds batches back; it never changes a verdict.
     draining: bool,
-    /// While draining for checks only: how long the longest of them is expected to run still
-    /// (#1601). `None`: unknown, so no batch is admitted.
-    drain_window: Option<Duration>,
-    /// While draining: how long a new check or suite may be expected to run and still start
-    /// ([`crate::drainfill::work_window`]). `None`: none starts.
+    /// While draining: how long a new check, suite or landing batch may be expected to run and
+    /// still start ([`crate::drainfill::work_window`], #1601). `None`: none starts.
     drain_work: Option<Duration>,
     /// Projects whose batch was admitted during the drain because it is expected to end before
     /// the drain would; it runs to its end and the takeover waits for it.
@@ -403,19 +400,19 @@ impl Landing {
         {
             let mut g = self.lock();
             g.draining = on;
-            g.drain_window = None;
             g.drain_work = None;
             g.admitted.clear();
         }
         self.wake();
     }
 
-    /// The window of the checks the drain waits for (#1601); wakes landing when it changes.
-    pub fn set_drain_window(&self, w: Option<Duration>) {
+    /// The window new checks, suites and batches must fit while the drain waits. Wakes landing
+    /// when a window opens or closes, so a held batch looks again at once.
+    pub fn set_drain_work_window(&self, w: Option<Duration>) {
         let changed = {
             let mut g = self.lock();
-            let changed = g.drain_window.is_some() != w.is_some();
-            g.drain_window = w;
+            let changed = g.drain_work.is_some() != w.is_some();
+            g.drain_work = w;
             changed
         };
         if changed {
@@ -423,9 +420,9 @@ impl Landing {
         }
     }
 
-    /// The window new checks and suites must fit while the drain waits.
-    pub fn set_drain_work_window(&self, w: Option<Duration>) {
-        self.lock().drain_work = w;
+    /// The window a new check, suite or batch must fit now (`None`: none starts).
+    pub fn drain_work_window(&self) -> Option<Duration> {
+        self.lock().drain_work
     }
 
     /// Does the drain hold a check or suite that has not begun and is `expected` to run this
@@ -436,7 +433,9 @@ impl Landing {
     }
 
     /// While draining: may a batch start in `p` now? Only with no batch running there and one
-    /// of the `typical` length that fits the window. An admitted project's batch is no longer
+    /// of the `typical` length that fits the work window (the one checks and suites use too: a
+    /// waited-for check with no expected end counts as the time left to the deadline, so a
+    /// long overdue check does not shut every batch out). An admitted project's batch is no longer
     /// held back; one that no longer fits is held again.
     pub fn drain_admits(&self, p: ProjectId, typical: Option<Duration>) -> bool {
         let mut g = self.lock();
@@ -446,7 +445,7 @@ impl Landing {
         if g.running.get(&p).is_some_and(|v| !v.is_empty()) {
             return false;
         }
-        let ok = crate::drainfill::admits(g.drain_window, typical);
+        let ok = crate::drainfill::admits(g.drain_work, typical);
         if ok {
             g.admitted.insert(p);
         } else {
