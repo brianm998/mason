@@ -225,6 +225,19 @@ impl Shed {
         self.lock().held.keys().copied().collect()
     }
 
+    /// Mark `pid` held, as if the shed had stopped it. For tests of what reads
+    /// [`Shed::held_pids`]; nothing is signalled.
+    #[doc(hidden)]
+    pub fn hold_for_test(&self, pid: u32) {
+        self.lock().held.insert(pid, Held { start: None });
+    }
+
+    /// Forget every hold made with [`Shed::hold_for_test`].
+    #[doc(hidden)]
+    pub fn release_for_test(&self) {
+        self.lock().held.clear();
+    }
+
     /// The hold in force, if any.
     pub fn status(&self) -> Option<Status> {
         self.lock().status.clone()

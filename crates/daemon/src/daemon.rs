@@ -140,7 +140,6 @@ pub struct Daemon {
     /// What the automatic updater holds: the update that waits, and what it found (#1082).
     pub update_plan: Mutex<crate::update_plan::PlanState>,
     /// A newer build was found while a planned update waits for landing batches: let it go.
-    pub update_replace: AtomicBool,
     /// One debt payment at a time in this daemon (a full run of the skipped suites on the base
     /// tip; a burst of them at once hung the machine). Per daemon, so test worlds sharing a
     /// process do not wait on each other.
@@ -421,7 +420,6 @@ impl Daemon {
             update_check: Default::default(),
             update_held: Default::default(),
             update_plan: Default::default(),
-            update_replace: AtomicBool::new(false),
             update_fetch: Mutex::new(()),
             owner_turns: Default::default(),
             owner_partial: Default::default(),
@@ -1492,6 +1490,16 @@ impl Daemon {
         check_hold_decision(waiting, def.max_check_queue, suite_slots)
     }
 
+    /// Is this task held back from admission because the project's last post-land run was red
+    /// (`verify = "after"`, #1673)? Says why. An urgent task (the fix) is never held; tasks
+    /// already started are not asked.
+    pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
+        if t.priority == Priority::Urgent {
+            return None;
+        }
+        self.landing.post_land_hold(t.project).map(|h| h.reason)
+    }
+
     /// The queued task that goes next, if an LLM session is free for it.
     pub fn next_admission(&self, w: &mason_engine::World) -> Option<TaskId> {
         self.admission(w).map(|(t, _)| t)
@@ -1544,6 +1552,9 @@ impl Daemon {
                 let name = self.project(t.project).map_or("", |p| p.id.as_str());
                 crate::attention::paused(self, name, crate::attention::What::Claim).is_none()
             })
+            // A project whose last post-land run was red admits nothing new but the fix (an
+            // urgent task); tasks already started go on (#1673).
+            .filter(|t| self.post_land_admission_hold(t).is_none())
             // A project whose agent cannot be started claims nothing (s1287).
             .filter(|t| !crate::agentbin::holds_claims(self, t.project))
             // A project whose check queue is long starts nothing new (s256).

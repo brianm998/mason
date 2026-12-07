@@ -28,6 +28,7 @@ pub struct Ledger {
     last_grant: BTreeMap<String, u64>,
     last_any_grant: Option<u64>,
     exclusive_max_wait_ms: Option<u64>,
+    pool_reserve_max_ms: Option<u64>,
 }
 
 /// A wait the owner should hear about.
@@ -84,6 +85,11 @@ impl Ledger {
 
     /// A waiting exclusive request that has waited this long gives up its freeze (s552)
     /// (`None`: the freeze has no bound).
+    /// How long a waiting runner request sets its units aside (#1960; `None`: without bound).
+    pub fn set_pool_reserve_max(&mut self, ms: Option<u64>) {
+        self.pool_reserve_max_ms = ms;
+    }
+
     pub fn set_exclusive_max_wait(&mut self, ms: Option<u64>) {
         self.exclusive_max_wait_ms = ms;
     }
@@ -222,6 +228,7 @@ impl Ledger {
                 thermal: self.thermal,
                 heat_ceiling: self.heat_ceiling,
                 exclusive_max_wait: self.exclusive_max_wait_ms,
+                pool_reserve_max: self.pool_reserve_max_ms,
             },
             &self.waiting,
         );
@@ -389,6 +396,7 @@ impl Ledger {
                 thermal: self.thermal,
                 heat_ceiling: self.heat_ceiling,
                 exclusive_max_wait: self.exclusive_max_wait_ms,
+                pool_reserve_max: self.pool_reserve_max_ms,
             },
             &self.waiting,
         )
