@@ -117,7 +117,7 @@ pub fn downloads_json(d: &Daemon, project: &str, q: &Query) -> Result<Value, Err
         .ok_or_else(|| Missing::Project(project.to_string()))?;
     let cfg = d.project(pid).and_then(|p| config_of(p).ok());
     if let Some(t) = &q.train {
-        if !cfg.as_ref().is_some_and(|c| c.train(t).is_some()) {
+        if cfg.as_ref().is_none_or(|c| c.train(t).is_none()) {
             return Err(Missing::Train(t.clone()).into());
         }
     }
@@ -152,7 +152,7 @@ pub fn downloads_json(d: &Daemon, project: &str, q: &Query) -> Result<Value, Err
         }
     }
     let cl = classifier(cfg.as_ref());
-    let mut rep = report(
+    let rep = report(
         &snaps,
         &starts,
         &cl,
