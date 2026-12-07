@@ -20,5 +20,5 @@ need() { # need <expected passed> <cargo args...>
 }
 need 5 -p mason-releases --lib -- downloads::tests::buckets downloads::tests::an_asset downloads::tests::a_falling downloads::tests::other_releases
 need 2 -p mason-daemon --test it release_downloads_route
-need 2 -p mason-cli release::tests::downloads release::tests::a_record
+need 2 -p mason-pipeline --lib release::tests::downloads release::tests::a_record
 echo "s1796 OK"
