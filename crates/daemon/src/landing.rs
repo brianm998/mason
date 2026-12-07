@@ -6858,7 +6858,8 @@ impl Runner {
             log_dir,
             &open,
         );
-        self.freeze_base(why, &body, covering);
+        let reason = format!("after batch #{batch_id} found the base red: {why}");
+        self.freeze_base(&reason, &body, covering);
         self.d.poke();
     }
 
