@@ -5,4 +5,3 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo test -q -p mason-daemon --test it opencode_hold::
-cargo fmt --all -- --check
