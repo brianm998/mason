@@ -345,6 +345,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var lastResult by mutableStateOf<String?>(null)
     /** What the last Skip testing click did; kept apart from [lastResult] so the next ok result does not wipe it. */
     var skipNotice by mutableStateOf<String?>(null)
+    /** The tasks the last Skip testing for all click sent a skip for (task #1971). */
+    var skipBatch by mutableStateOf<List<Long>>(emptyList())
+    internal var skipBatchOpen = false
     /** What the last Land now for all click did, apart from [lastResult]. */
     var landNotice by mutableStateOf<String?>(null)
     /** The batch, history and debt pages' data (#1572); see [LandingPageData]. */
