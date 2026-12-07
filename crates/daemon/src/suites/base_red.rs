@@ -13,7 +13,7 @@
 //! running the suite a second time.
 
 use super::*;
-use crate::basecheck::{short, BASE_RUN};
+use crate::basecheck::{run_key, short, BASE_RUNS};
 use mason_store::{BaseProfile, BaseRedWait};
 use mason_testing::basered::{same_red, BaseSide};
 
@@ -78,7 +78,9 @@ fn profile(
     if let Some(p) = cached() {
         return Some(p);
     }
-    let _one = BASE_RUN.take(c, &format!("`{}` at {}", suite.name, short(base)));
+    let one_run = BASE_RUNS.lock_for(&run_key(&c.project.id, base, &suite.name));
+    // The task left testing while it waited: there is no run to make for it.
+    let _one = one_run.take(c, &format!("`{}` at {}", suite.name, short(base)))?;
     if let Some(p) = cached() {
         return Some(p);
     }
