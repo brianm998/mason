@@ -183,6 +183,7 @@ mod testing;
 mod tracker;
 mod triage;
 mod update;
+mod update_finished_build;
 mod update_release;
 mod usage;
 mod version_flag;

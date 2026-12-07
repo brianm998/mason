@@ -2745,6 +2745,22 @@ fn main() {
                             .as_str()
                             .map_or(String::new(), |e| format!(": {e}"))
                     );
+                    if let Some(w) = r["build_where"].as_str() {
+                        let secs = r["build_secs"].as_u64();
+                        println!(
+                            "build     {}",
+                            match (w, secs) {
+                                ("found", _) => "found a finished build; not built".to_string(),
+                                (w, Some(s)) if w.starts_with("building") => format!("{w} ({s} s)"),
+                                ("this machine", Some(s)) =>
+                                    format!("built on this machine in {s} s"),
+                                (w, Some(s)) => format!("built on {w} in {s} s"),
+                                (w, None) if w.starts_with("building") => w.to_string(),
+                                ("this machine", None) => "building on this machine".to_string(),
+                                (w, None) => format!("building on {w}"),
+                            }
+                        );
+                    }
                     if let (Some(since), Some(next)) =
                         (r["held_since_ms"].as_u64(), r["next_window_ms"].as_u64())
                     {
