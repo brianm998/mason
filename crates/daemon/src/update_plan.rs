@@ -232,12 +232,17 @@ pub struct Urgency {
     pub marked: BTreeSet<u64>,
     /// A commit message has an `Update-Urgent:` line.
     pub urgent_line: bool,
+    /// The running build cannot read the base's landing configuration (#1735): why.
+    pub config_refused: Option<String>,
 }
 
 /// Why the range is urgent, if it is.
 pub fn urgent_reason(u: &Urgency) -> Option<String> {
     if u.urgent_line {
         return Some("a commit carries an Update-Urgent: line".into());
+    }
+    if let Some(e) = &u.config_refused {
+        return Some(config_reason(e));
     }
     let pick = |set: &BTreeSet<u64>| u.landed.iter().find(|t| set.contains(t)).copied();
     if let Some(t) = pick(&u.marked) {
@@ -247,6 +252,92 @@ pub fn urgent_reason(u: &Urgency) -> Option<String> {
         return Some(format!("#{t} fixes a red base or a landing freeze"));
     }
     pick(&u.urgent_tasks).map(|t| format!("urgent task #{t} landed"))
+}
+
+/// The reason an update is urgent when the running build refuses the base's landing file.
+pub fn config_reason(err: &str) -> String {
+    format!("the running build cannot read the base's landing configuration ({err}); landing is held until it updates")
+}
+
+/// What a landing hold for an unreadable configuration needs to know.
+#[derive(Clone, Debug, Default)]
+pub struct HoldFacts {
+    /// The project is MASON's own (`[self]`).
+    pub is_self: bool,
+    /// The running build's commit.
+    pub running: Option<String>,
+    /// A newer build whose range changes something the daemon or CLI runs.
+    pub newer: Option<String>,
+}
+
+/// Pure: the alert text when landing should be held instead of failed, else `None` (fail as
+/// today: not MASON's own project, or no newer build to wait for).
+pub fn config_hold(err: &str, f: &HoldFacts) -> Option<String> {
+    if !f.is_self {
+        return None;
+    }
+    let (running, newer) = (f.running.as_deref()?, f.newer.as_deref()?);
+    Some(format!(
+        "landing is held: the running build {} cannot read the base's configuration ({err}); waiting for the urgent update to {}",
+        &running[..running.len().min(8)],
+        &newer[..newer.len().min(8)]
+    ))
+}
+
+/// The newer build the channel has, if its range changes something the daemon runs.
+pub fn newer_daemon_build(d: &Daemon) -> Option<(String, String)> {
+    let running = d.cfg.runtime_sha.clone()?;
+    let c = d
+        .update_check
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if c.behind == 0 || c.channel == "release" || c.latest.is_empty() {
+        return None;
+    }
+    let cfg = UpdateCfg::load(&d.cfg.config_dir).ok()?;
+    let mirror = Runtimes::new(&d.cfg.data_dir).mirror();
+    let files: Vec<String> = git::run(&mirror, &["diff", "--name-only", &running, &c.latest])
+        .ok()?
+        .lines()
+        .map(String::from)
+        .collect();
+    let repo_file = git::run(
+        &mirror,
+        &["show", &format!("{}:.mason/update-priority.toml", c.latest)],
+    )
+    .ok();
+    let rules = Rules::resolve(&cfg.auto, repo_file.as_deref());
+    (classify_paths(&files, &rules) != Priority::None).then_some((running, c.latest))
+}
+
+/// Landing found the base's configuration refused: the hold's alert text if the update can
+/// fix it, and a fresh look at the range so the update is planned as urgent.
+pub fn landing_hold(
+    d: &Arc<Daemon>,
+    pid: mason_core::ProjectId,
+    err: &str,
+    first: bool,
+) -> Option<String> {
+    let is_self = crate::proposals::self_project(d).is_some_and(|(p, _)| p == pid);
+    if !is_self {
+        return None;
+    }
+    let (running, newer) = newer_daemon_build(d)?;
+    let text = config_hold(
+        err,
+        &HoldFacts {
+            is_self,
+            running: Some(running),
+            newer: Some(newer.clone()),
+        },
+    )?;
+    if first {
+        if let Ok(cfg) = UpdateCfg::load(&d.cfg.config_dir) {
+            found_newer(d, &cfg, &newer);
+        }
+    }
+    Some(text)
 }
 
 /// The task numbers a git log names: `Merge branch 'mason/<project>/t<N>'`.
@@ -527,12 +618,26 @@ pub struct PlanState {
     pub failed: Option<(String, u64)>,
     /// What the last look found in the range running..target, whether or not `[auto]` is on.
     pub range: Option<RangeFacts>,
+    /// The built, proven target that waits for the drain to end, and when the drain gives up
+    /// (ms). A newer target never replaces it (#1964).
+    pub draining: Option<(String, u64)>,
+    /// Newer targets filed while a planned update was running, since the daemon started.
+    pub replaced: u32,
 }
 
 const RETRY_AFTER_FAILURE_MS: u64 = 3_600_000;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Why the running build refuses MASON's own landing file on its base, if it does.
+fn refused_base_config(d: &Daemon) -> Option<String> {
+    let (pid, _) = crate::proposals::self_project(d)?;
+    match crate::landing::read_config(d, pid) {
+        Err(crate::landing::ConfigError::Refused(e)) => Some(e),
+        _ => None,
+    }
 }
 
 /// What the last look at the mirror says about `running..target`.
@@ -563,6 +668,7 @@ pub fn assess_range(
             .lines()
             .any(|l| l.trim_start().starts_with("Update-Urgent:")),
         marked: marked_tasks(&d.cfg.data_dir),
+        config_refused: refused_base_config(d),
         landed: landed.clone(),
         ..Default::default()
     };
@@ -958,8 +1064,14 @@ pub fn found_newer(d: &Arc<Daemon>, cfg: &UpdateCfg, target: &str) {
         let merged = merge(p.pending.as_ref(), new);
         p.pending = Some(merged);
         if p.running.is_some() {
-            // A planned update waits for landing batches: let it go and build the newer one.
-            d.update_replace.store(true, Ordering::SeqCst);
+            // A planned update is under way: it keeps its place, and the newer target runs
+            // after its takeover (#1964).
+            p.replaced += 1;
+            if let Some((cur, _)) = &p.draining {
+                tracing::warn!(
+                    "auto-update: {target} filed while {cur} was built and drains; {cur} is taken over first"
+                );
+            }
         }
     }
     drop(p);
@@ -1045,53 +1157,37 @@ fn clock_minute(now: u64) -> u32 {
         .unwrap_or(0)
 }
 
-/// Build, prove and take over, following newer targets that replace this one while it waits
-/// for landing batches.
-fn run_planned(d: &Arc<Daemon>, first: Pending) {
-    let mut cur = first;
-    loop {
-        d.update_replace.store(false, Ordering::SeqCst);
-        let req = update::Request {
-            sha: Some(cur.target.clone()),
-            auto: true,
-            planned: true,
-            urgent: cur.priority == Priority::Urgent,
-            ..Default::default()
-        };
-        let target = match update::run(d, &req) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!("auto-update to {} did not go: {e}", cur.target);
-                let mut p = lock(&d.update_plan);
-                p.failed = Some((cur.target.clone(), now_ms()));
-                p.running = None;
-                // A newer build filed meanwhile must not cut a later drain short.
-                d.update_replace.store(false, Ordering::SeqCst);
-                return;
-            }
-        };
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        update::drain(d);
-        if d.update_replace.swap(false, Ordering::SeqCst) {
-            let next = lock(&d.update_plan).pending.take();
-            if let Some(next) = next {
-                d.landing.set_draining(false);
-                lock(&d.update_status).phase = "idle".into();
-                tracing::info!("auto-update: {} replaces {target}", next.target);
-                lock(&d.update_plan).running = Some(next.target.clone());
-                cur = next;
-                continue;
-            }
+/// Build, prove and take over. A newer target filed meanwhile does not replace the proven
+/// build: it waits as the next pending update and runs after the takeover (#1964).
+fn run_planned(d: &Arc<Daemon>, cur: Pending) {
+    let req = update::Request {
+        sha: Some(cur.target.clone()),
+        auto: true,
+        planned: true,
+        urgent: cur.priority == Priority::Urgent,
+        ..Default::default()
+    };
+    let target = match update::run(d, &req) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!("auto-update to {} did not go: {e}", cur.target);
+            let mut p = lock(&d.update_plan);
+            p.failed = Some((cur.target.clone(), now_ms()));
+            p.running = None;
+            return;
         }
-        // Only returns if the new runtime could not be started.
-        update::take_over(d, &target);
-        d.landing.set_draining(false);
-        let mut p = lock(&d.update_plan);
-        p.failed = Some((target, now_ms()));
-        p.running = None;
-        d.update_replace.store(false, Ordering::SeqCst);
-        return;
-    }
+    };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let cap = update::drain_cap(d);
+    lock(&d.update_plan).draining = Some((target.clone(), now_ms() + cap.as_secs() * 1000));
+    update::drain_within(d, cap);
+    // Only returns if the new runtime could not be started.
+    update::take_over(d, &target);
+    d.landing.set_draining(false);
+    let mut p = lock(&d.update_plan);
+    p.failed = Some((target, now_ms()));
+    p.running = None;
+    p.draining = None;
 }
 
 pub fn spawn_planner(d: &Arc<Daemon>) {
@@ -1106,11 +1202,38 @@ pub fn spawn_planner(d: &Arc<Daemon>) {
     });
 }
 
+/// The status line for a built, proven target that waits for the drain to end.
+pub fn drain_line(cur: &str, deadline_ms: u64, next: Option<&str>) -> String {
+    let short = |s: &str| s[..s.len().min(8)].to_string();
+    let mut l = format!(
+        "taking over {} when the drain ends at {}",
+        short(cur),
+        update::clock_at(deadline_ms)
+    );
+    if let Some(n) = next.filter(|n| *n != cur) {
+        l.push_str(&format!("; {} follows", short(n)));
+    }
+    l
+}
+
 /// The lines `mason update status` and the monitor's banner add.
 pub fn status_lines(d: &Daemon, now: u64) -> Vec<String> {
     let p = lock(&d.update_plan);
     let mut out = vec![];
-    if let Some(p) = &p.pending {
+    if let Some((cur, at)) = &p.draining {
+        out.push(drain_line(
+            cur,
+            *at,
+            p.pending.as_ref().map(|n| n.target.as_str()),
+        ));
+    }
+    if p.replaced > 0 {
+        out.push(format!(
+            "{} newer target(s) filed while an update was running",
+            p.replaced
+        ));
+    }
+    if let Some(p) = p.pending.as_ref() {
         out.push(format!(
             "{} update to {} waits ({})",
             p.priority.name(),
@@ -1149,6 +1272,32 @@ pub fn cost_line(d: &Daemon) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_line_names_the_target_deadline_and_follower() {
+        let l = drain_line("b3ce8878aaaa", 0, Some("2341d6bdbbbb"));
+        assert!(
+            l.starts_with("taking over b3ce8878 when the drain ends at "),
+            "{l}"
+        );
+        assert!(l.ends_with("; 2341d6bd follows"), "{l}");
+        assert!(!drain_line("b3ce8878aaaa", 0, None).contains("follows"));
+        assert!(!drain_line("b3ce8878aaaa", 0, Some("b3ce8878aaaa")).contains("follows"));
+    }
+
+    #[test]
+    fn a_newer_pending_keeps_the_first_since() {
+        let mk = |t: &str, since| Pending {
+            target: t.into(),
+            priority: Priority::Normal,
+            reasons: vec![],
+            since_ms: since,
+            waiting_for: String::new(),
+            latest_ms: 0,
+        };
+        let m = merge(Some(&mk("a", 10)), mk("b", 99));
+        assert_eq!((m.target.as_str(), m.since_ms), ("b", 10));
+    }
 
     fn rules() -> Rules {
         Rules::resolve(&AutoCfg::default(), None)
@@ -1229,6 +1378,44 @@ mod tests {
             ..Default::default()
         };
         assert!(urgent_reason(&u4).is_some());
+    }
+
+    #[test]
+    fn a_refused_base_config_with_a_newer_build_holds_and_is_urgent() {
+        let f = HoldFacts {
+            is_self: true,
+            running: Some("6d3b6553aaaa".into()),
+            newer: Some("f57eac712bbb".into()),
+        };
+        let text = config_hold("unknown key `resolve`", &f).unwrap();
+        assert!(text.contains("unknown key `resolve`") && text.contains("6d3b6553"));
+        assert!(text.contains("f57eac71"));
+        let u = Urgency {
+            config_refused: Some("unknown key `resolve`".into()),
+            ..Default::default()
+        };
+        assert!(urgent_reason(&u).unwrap().contains("unknown key `resolve`"));
+    }
+
+    #[test]
+    fn a_refused_config_with_no_newer_build_or_no_self_fails_as_before() {
+        let f = HoldFacts {
+            is_self: true,
+            running: Some("6d3b6553".into()),
+            newer: None,
+        };
+        assert_eq!(config_hold("x", &f), None);
+        let g = HoldFacts {
+            is_self: false,
+            running: Some("6d3b6553".into()),
+            newer: Some("f57eac71".into()),
+        };
+        assert_eq!(config_hold("x", &g), None);
+    }
+
+    #[test]
+    fn a_readable_config_is_not_urgent() {
+        assert_eq!(urgent_reason(&Urgency::default()), None);
     }
 
     #[test]

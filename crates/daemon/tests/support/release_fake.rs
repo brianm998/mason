@@ -199,6 +199,7 @@ impl ReleaseProvider for FakeRelease {
             steps: vec![],
             jobs: vec![],
             log_tail: Some("fake log".into()),
+            warnings: vec![],
         })
     }
     fn artifacts(&self, run: &RunRef) -> Result<Vec<Artifact>, ApiError> {
@@ -206,6 +207,8 @@ impl ReleaseProvider for FakeRelease {
         Ok(vec![Artifact {
             name: "app.ipa".into(),
             url: "fake://app.ipa".into(),
+            size: 0,
+            sha256: None,
         }])
     }
     fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {

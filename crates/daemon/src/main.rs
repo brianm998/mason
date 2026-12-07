@@ -232,6 +232,13 @@ fn main() {
             std::process::exit(1);
         }
     }
+    match mason_daemon::config::load_second_stage(&cfg.config_dir) {
+        Ok(on) => cfg.second_stage = on,
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    }
     match mason_daemon::config::load_onboarding(&cfg.config_dir) {
         Ok(o) => cfg.onboarding = o,
         Err(e) => {

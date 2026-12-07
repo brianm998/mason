@@ -25,8 +25,29 @@ pub struct Green {
     pub failed: Vec<String>,
 }
 
+/// What a green's `from` starts with when the submit gate proved it (#1670). Only these are
+/// reused by the test step.
+pub const GATE_PREFIX: &str = "gate:";
+
 /// The greens of a task, by suite name.
 pub type Greens = BTreeMap<String, Green>;
+
+/// The green the submit gate left for `suite` on exactly `tree` (#1670), if there is one: a
+/// green of the same suite on the same tree, with nothing red since, that the gate (not an
+/// agent's own check) proved. The test step leaves such a suite out of its run.
+pub fn gate_green<'a>(greens: &'a Greens, suite: &str, tree: &str) -> Option<&'a Green> {
+    greens
+        .get(suite)
+        .filter(|g| g.tree == tree && g.failed.is_empty() && g.from.starts_with(GATE_PREFIX))
+}
+
+/// What the test step's log says of a suite it did not run for the gate's green.
+pub fn gate_line(suite: &str, g: &Green) -> String {
+    format!(
+        "{suite}: green at the submit gate on this tree, not run again ({})",
+        g.from.trim_start_matches(GATE_PREFIX)
+    )
+}
 
 fn file(task_dir: &Path) -> PathBuf {
     task_dir.join("greens.json")
@@ -150,13 +171,15 @@ pub fn failed_exit_names(text: &str) -> Vec<String> {
     v
 }
 
-/// The runnable scripts that the names of failed exit scripts point at, as paths.
+/// The runnable scripts that the names of failed exit scripts point at, as paths. A name may carry
+/// the runner's note after the script (`s12 (not run: out of time)`): the first word is the script.
 pub fn exit_paths_of(wt: &Path, names: &[String]) -> Vec<String> {
     let mut v: Vec<String> = names
         .iter()
+        .filter_map(|n| n.split_whitespace().next())
         .map(|n| {
             if n.contains('/') {
-                n.clone()
+                n.to_string()
             } else {
                 format!("scripts/exit/{}.sh", n.trim_end_matches(".sh"))
             }
@@ -168,31 +191,51 @@ pub fn exit_paths_of(wt: &Path, names: &[String]) -> Vec<String> {
     v
 }
 
-/// The exit scripts a check runs: what the coverage map selects for the files changed between the
-/// green's tree `from` and the tree `to` (only the branch's own files count), the branch's own
-/// scripts, and those that failed since the green. `None` when the selection cannot be made from
-/// the map (no usable map, or the repository cannot say): the check then runs the whole
-/// selection, as it would without a green.
-pub fn exit_scripts_to_run(
-    wt: &Path,
-    from: &str,
-    to: &str,
-    branch: &[String],
-    failed: &[String],
-) -> Option<Vec<String>> {
-    let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())?;
-    let run = |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(wt, args, stdin);
-    let (sel, every) = crate::exitcov::decide(&run, Some(&map), from, to, Some(branch)).ok()?;
-    let mut v: Vec<String> = sel
-        .scripts(&every)
-        .into_iter()
-        .filter(|l| is_runnable_exit(l))
-        .collect();
-    v.extend(own_exit_scripts(wt, branch));
-    v.extend(exit_paths_of(wt, failed));
+/// Where a task's check keeps the exit scripts that failed in its last `exit-scripts` check.
+const CHECK_EXIT_RED: &str = "check-exit-red.json";
+
+/// The exit scripts that were red for the task: those that failed in its last `exit-scripts`
+/// check, and, when the test step went red after that check (or no check kept a record), the
+/// failing names that step kept (`repeat-red.json`). Names, as the runner prints them.
+pub fn check_exit_red(task_dir: &Path) -> Vec<String> {
+    let mine = task_dir.join(CHECK_EXIT_RED);
+    let mut v: Vec<String> = std::fs::read_to_string(&mine)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default();
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let step = task_dir.join("repeat-red.json");
+    let newer = match (modified(&step), modified(&mine)) {
+        (Some(s), Some(m)) => s > m,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if newer {
+        v.extend(crate::repeatred::last_red(task_dir));
+    }
     v.sort();
     v.dedup();
-    Some(v)
+    v
+}
+
+/// Keep the exit scripts that failed in a check (none after a pass).
+pub fn save_check_exit_red(task_dir: &Path, names: &[String]) {
+    let _ = std::fs::write(
+        task_dir.join(CHECK_EXIT_RED),
+        serde_json::json!(names).to_string(),
+    );
+}
+
+/// The exit scripts a develop check runs (decision 1709): the branch's own, and the ones that
+/// were red for the task, as `(own, red)`. Not the coverage selection: the test step runs that.
+pub fn exit_scripts_for_check(
+    wt: &Path,
+    branch: &[String],
+    task_dir: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let own = own_exit_scripts(wt, branch);
+    let red = exit_paths_of(wt, &check_exit_red(task_dir));
+    (own, red)
 }
 
 /// What a check does with a suite that has a green.
@@ -264,6 +307,38 @@ mod tests {
         );
         save(d.path(), &g);
         assert_eq!(load(d.path()), g);
+    }
+
+    fn green(tree: &str, from: &str, failed: &[&str]) -> Greens {
+        let mut g = Greens::new();
+        g.insert(
+            "fmt".into(),
+            Green {
+                tree: tree.into(),
+                from: from.into(),
+                failed: failed.iter().map(|s| s.to_string()).collect(),
+            },
+        );
+        g
+    }
+
+    #[test]
+    fn only_a_gate_green_on_exactly_the_same_tree_is_reused_by_the_test_step() {
+        let g = green("t1", "gate:run7", &[]);
+        assert!(gate_green(&g, "fmt", "t1").is_some());
+        // A new commit after the gate is a different tree: everything runs.
+        assert!(gate_green(&g, "fmt", "t2").is_none());
+        // Another suite has no gate green.
+        assert!(gate_green(&g, "clippy", "t1").is_none());
+        // An agent's own check does not stand for the gate, and neither does a green with
+        // failures recorded since.
+        assert!(gate_green(&green("t1", "run7", &[]), "fmt", "t1").is_none());
+        assert!(gate_green(&green("t1", "gate:run7", &["a"]), "fmt", "t1").is_none());
+        let line = gate_line("fmt", &g["fmt"]);
+        assert!(
+            line.contains("green at the submit gate on this tree, not run again"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -342,5 +417,61 @@ mod tests {
         assert_eq!(plan(true, &[], false), Plan::Run);
         assert_eq!(plan(false, &["t::a".into()], false), Plan::Run);
         assert_eq!(plan(false, &[], true), Plan::Run);
+    }
+    fn scripts_dir(names: &[&str]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("scripts/exit")).unwrap();
+        for n in names {
+            std::fs::write(d.path().join("scripts/exit").join(format!("{n}.sh")), "").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn a_check_gets_the_branchs_own_scripts_and_the_ones_that_were_red_not_a_selection() {
+        let d = scripts_dir(&["s1", "s2", "s3"]);
+        let task = tempfile::tempdir().unwrap();
+        let branch: Vec<String> = ["scripts/exit/s1.sh", "crates/x/src/a.rs", "Cargo.lock"]
+            .map(String::from)
+            .to_vec();
+        // Nothing red yet: only its own.
+        let (own, red) = exit_scripts_for_check(d.path(), &branch, task.path());
+        assert_eq!((own, red), (vec!["scripts/exit/s1.sh".to_string()], vec![]));
+        // A check that failed s2 (and a script that is gone) keeps it for the next one.
+        save_check_exit_red(
+            task.path(),
+            &["s2".into(), "s9 (not run: out of time)".into()],
+        );
+        let (own, red) = exit_scripts_for_check(d.path(), &branch, task.path());
+        assert_eq!(own, ["scripts/exit/s1.sh"]);
+        assert_eq!(red, ["scripts/exit/s2.sh"]);
+        // A pass clears it.
+        save_check_exit_red(task.path(), &[]);
+        let (_, red) = exit_scripts_for_check(d.path(), &branch, task.path());
+        assert!(red.is_empty());
+    }
+
+    #[test]
+    fn the_test_steps_last_red_scripts_are_read_when_it_is_newer_than_the_checks_record() {
+        let d = scripts_dir(&["s1", "s3"]);
+        let task = tempfile::tempdir().unwrap();
+        // No check record: the test step's red counts, with the runner's note after the name.
+        crate::repeatred::keep_last_red(task.path(), &["s3 (not run: out of time)".to_string()]);
+        let (_, red) = exit_scripts_for_check(d.path(), &[], task.path());
+        assert_eq!(red, ["scripts/exit/s3.sh"]);
+        // A check that passed after it clears the record, and the older test red no longer counts.
+        save_check_exit_red(task.path(), &[]);
+        let at = |f: &str, secs: u64| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(task.path().join(f))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        at("repeat-red.json", 1000);
+        at("check-exit-red.json", 2000);
+        let (_, red) = exit_scripts_for_check(d.path(), &[], task.path());
+        assert!(red.is_empty(), "{red:?}");
     }
 }

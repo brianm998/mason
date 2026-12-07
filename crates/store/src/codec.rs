@@ -13,7 +13,7 @@ fn err<T>(m: impl Into<String>) -> Result<T, CodecError> {
     Err(CodecError(m.into()))
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -27,7 +27,7 @@ fn esc(s: &str) -> String {
     o
 }
 
-fn unesc(s: &str) -> Result<String, CodecError> {
+pub(crate) fn unesc(s: &str) -> Result<String, CodecError> {
     let mut o = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -79,6 +79,20 @@ impl W {
         );
         self
     }
+    fn opt_n(&mut self, v: Option<u64>) -> &mut Self {
+        self.0.push(v.map_or("-".into(), |n| n.to_string()));
+        self
+    }
+    fn list(&mut self, v: &[String]) -> &mut Self {
+        self.n(v.len() as u64);
+        for x in v {
+            self.s(x);
+        }
+        self
+    }
+    fn key(&mut self, project: &ProjectId, train: &str, build: u64) -> &mut Self {
+        self.n(project.0).s(train).n(build)
+    }
     fn out(&self) -> String {
         self.0.join("\t")
     }
@@ -128,6 +142,22 @@ impl R<'_> {
                     .map_err(|_| CodecError("bad id".into()))
             })
             .collect()
+    }
+    fn opt_n(&mut self) -> Result<Option<u64>, CodecError> {
+        match self.raw()? {
+            "-" => Ok(None),
+            n => n
+                .parse()
+                .map(Some)
+                .map_err(|_| CodecError("bad number".into())),
+        }
+    }
+    fn list(&mut self) -> Result<Vec<String>, CodecError> {
+        let n = self.n()?;
+        (0..n).map(|_| self.s()).collect()
+    }
+    fn key(&mut self) -> Result<(ProjectId, String, u64), CodecError> {
+        Ok((ProjectId(self.n()?), self.s()?, self.n()?))
     }
     /// Is there another field? (Newer fields trail older payloads.)
     fn more(&self) -> bool {
@@ -426,6 +456,146 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0).s(title).s(body).s(priority_name(*priority));
             "tracker_edited"
         }
+        ReleaseBuildCreated {
+            project,
+            train,
+            build,
+            version,
+            tag,
+            base_sha,
+            trigger,
+            previous_build,
+            last_public,
+            landed,
+            incoming,
+            log_path,
+        } => {
+            w.key(project, train, *build)
+                .s(version)
+                .s(tag)
+                .s(base_sha)
+                .s(trigger)
+                .opt_n(*previous_build)
+                .opt_n(*last_public)
+                .n(u64::from(*landed))
+                .n(u64::from(*incoming))
+                .s(log_path);
+            "release_build_created"
+        }
+        ReleaseStepStarted {
+            project,
+            train,
+            build,
+            step,
+        } => {
+            w.key(project, train, *build).s(step);
+            "release_step_started"
+        }
+        ReleaseStepDone {
+            project,
+            train,
+            build,
+            step,
+        } => {
+            w.key(project, train, *build).s(step);
+            "release_step_done"
+        }
+        ReleaseStepFailed {
+            project,
+            train,
+            build,
+            step,
+            reason,
+        } => {
+            w.key(project, train, *build).s(step).s(reason);
+            "release_step_failed"
+        }
+        ReleaseStepSkipped {
+            project,
+            train,
+            build,
+            step,
+        } => {
+            w.key(project, train, *build).s(step);
+            "release_step_skipped"
+        }
+        ReleaseProviderRunAttached {
+            project,
+            train,
+            build,
+            step,
+            provider,
+            run_id,
+            url,
+        } => {
+            w.key(project, train, *build)
+                .s(step)
+                .s(provider)
+                .s(run_id)
+                .s(url);
+            "release_provider_run_attached"
+        }
+        ReleaseArtifactRecorded {
+            project,
+            train,
+            build,
+            name,
+            location,
+        } => {
+            w.key(project, train, *build).s(name).s(location);
+            "release_artifact_recorded"
+        }
+        ReleaseNotesDrafted {
+            project,
+            train,
+            build,
+            text,
+        } => {
+            w.key(project, train, *build).s(text);
+            "release_notes_drafted"
+        }
+        ReleaseNotesEdited {
+            project,
+            train,
+            build,
+            text,
+        } => {
+            w.key(project, train, *build).s(text);
+            "release_notes_edited"
+        }
+        ReleaseOutcomeRecorded {
+            project,
+            train,
+            build,
+            outcome,
+            errors,
+        } => {
+            w.key(project, train, *build)
+                .word(outcome.name())
+                .list(errors);
+            "release_outcome_recorded"
+        }
+        ReleaseCancelled {
+            project,
+            train,
+            build,
+            reason,
+        } => {
+            w.key(project, train, *build).s(reason);
+            "release_cancelled"
+        }
+        ReleaseVisibilityChanged {
+            project,
+            train,
+            build,
+            visibility,
+            observed,
+        } => {
+            w.key(project, train, *build)
+                .word(visibility.name())
+                .s(observed);
+            "release_visibility_changed"
+        }
         Tick => "tick",
     };
     (kind, w.out())
@@ -586,6 +756,131 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             body: r.s()?,
             priority: priority_from(&r.s()?)?,
         },
+        "release_build_created" => {
+            let (project, train, build) = r.key()?;
+            ReleaseBuildCreated {
+                project,
+                train,
+                build,
+                version: r.s()?,
+                tag: r.s()?,
+                base_sha: r.s()?,
+                trigger: r.s()?,
+                previous_build: r.opt_n()?,
+                last_public: r.opt_n()?,
+                landed: u32::try_from(r.n()?).map_err(|_| CodecError("bad count".into()))?,
+                incoming: u32::try_from(r.n()?).map_err(|_| CodecError("bad count".into()))?,
+                log_path: r.s()?,
+            }
+        }
+        "release_step_started" => {
+            let (project, train, build) = r.key()?;
+            ReleaseStepStarted {
+                project,
+                train,
+                build,
+                step: r.s()?,
+            }
+        }
+        "release_step_done" => {
+            let (project, train, build) = r.key()?;
+            ReleaseStepDone {
+                project,
+                train,
+                build,
+                step: r.s()?,
+            }
+        }
+        "release_step_failed" => {
+            let (project, train, build) = r.key()?;
+            ReleaseStepFailed {
+                project,
+                train,
+                build,
+                step: r.s()?,
+                reason: r.s()?,
+            }
+        }
+        "release_step_skipped" => {
+            let (project, train, build) = r.key()?;
+            ReleaseStepSkipped {
+                project,
+                train,
+                build,
+                step: r.s()?,
+            }
+        }
+        "release_provider_run_attached" => {
+            let (project, train, build) = r.key()?;
+            ReleaseProviderRunAttached {
+                project,
+                train,
+                build,
+                step: r.s()?,
+                provider: r.s()?,
+                run_id: r.s()?,
+                url: r.s()?,
+            }
+        }
+        "release_artifact_recorded" => {
+            let (project, train, build) = r.key()?;
+            ReleaseArtifactRecorded {
+                project,
+                train,
+                build,
+                name: r.s()?,
+                location: r.s()?,
+            }
+        }
+        "release_notes_drafted" => {
+            let (project, train, build) = r.key()?;
+            ReleaseNotesDrafted {
+                project,
+                train,
+                build,
+                text: r.s()?,
+            }
+        }
+        "release_notes_edited" => {
+            let (project, train, build) = r.key()?;
+            ReleaseNotesEdited {
+                project,
+                train,
+                build,
+                text: r.s()?,
+            }
+        }
+        "release_outcome_recorded" => {
+            let (project, train, build) = r.key()?;
+            ReleaseOutcomeRecorded {
+                project,
+                train,
+                build,
+                outcome: ReleaseOutcome::from_name(r.raw()?)
+                    .ok_or_else(|| CodecError("bad outcome".into()))?,
+                errors: r.list()?,
+            }
+        }
+        "release_cancelled" => {
+            let (project, train, build) = r.key()?;
+            ReleaseCancelled {
+                project,
+                train,
+                build,
+                reason: r.s()?,
+            }
+        }
+        "release_visibility_changed" => {
+            let (project, train, build) = r.key()?;
+            ReleaseVisibilityChanged {
+                project,
+                train,
+                build,
+                visibility: ReleaseVisibility::from_name(r.raw()?)
+                    .ok_or_else(|| CodecError("bad visibility".into()))?,
+                observed: r.s()?,
+            }
+        }
         "tick" => {
             // The only event with no fields; its payload is empty.
             return if payload.is_empty() {
@@ -775,6 +1070,100 @@ mod tests {
                 body: "line\ntwo\t".into(),
                 priority: Priority::High,
             },
+            ReleaseBuildCreated {
+                project: ProjectId(1),
+                train: nasty.into(),
+                build: 4,
+                version: "3.0.4".into(),
+                tag: nasty.into(),
+                base_sha: "abc".into(),
+                trigger: nasty.into(),
+                previous_build: Some(3),
+                last_public: None,
+                landed: 2,
+                incoming: 0,
+                log_path: nasty.into(),
+            },
+            ReleaseStepStarted {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                step: nasty.into(),
+            },
+            ReleaseStepDone {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                step: "gate".into(),
+            },
+            ReleaseStepFailed {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                step: "gate".into(),
+                reason: nasty.into(),
+            },
+            ReleaseStepSkipped {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                step: "bump".into(),
+            },
+            ReleaseProviderRunAttached {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                step: "build".into(),
+                provider: "github".into(),
+                run_id: nasty.into(),
+                url: nasty.into(),
+            },
+            ReleaseArtifactRecorded {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                name: nasty.into(),
+                location: nasty.into(),
+            },
+            ReleaseNotesDrafted {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                text: format!("notes {nasty}"),
+            },
+            ReleaseNotesEdited {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                text: String::new(),
+            },
+            ReleaseOutcomeRecorded {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                outcome: ReleaseOutcome::FailedAfterUpload,
+                errors: vec![nasty.into(), String::new()],
+            },
+            ReleaseOutcomeRecorded {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 5,
+                outcome: ReleaseOutcome::Ready,
+                errors: vec![],
+            },
+            ReleaseCancelled {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                reason: nasty.into(),
+            },
+            ReleaseVisibilityChanged {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                visibility: ReleaseVisibility::Public,
+                observed: nasty.into(),
+            },
             Tick,
         ]
     }
@@ -785,7 +1174,7 @@ mod tests {
         let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 32, "one sample per EventKind variant");
+        assert_eq!(kinds.len(), 44, "one sample per EventKind variant");
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");

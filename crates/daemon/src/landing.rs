@@ -223,6 +223,9 @@ struct State {
     /// While draining for checks only: how long the longest of them is expected to run still
     /// (#1601). `None`: unknown, so no batch is admitted.
     drain_window: Option<Duration>,
+    /// While draining: how long a new check or suite may be expected to run and still start
+    /// ([`crate::drainfill::work_window`]). `None`: none starts.
+    drain_work: Option<Duration>,
     /// Projects whose batch was admitted during the drain because it is expected to end before
     /// the drain would; it runs to its end and the takeover waits for it.
     admitted: HashSet<ProjectId>,
@@ -242,6 +245,25 @@ struct State {
     revert_holds: HashSet<(ProjectId, u64)>,
     /// The speculative window and recent outcomes of the projects that stack batches.
     speculation: HashMap<ProjectId, Speculation>,
+    /// Post-land runs of `verify = "after"` landings (#1673): landings waiting for one, and
+    /// whether one runs now. Landings that arrive while it runs are folded into the next.
+    postland: HashMap<ProjectId, PostLandQueue>,
+    /// Projects whose last post-land run was red: no new task is admitted until a green one.
+    postland_holds: HashMap<ProjectId, PostLandHold>,
+}
+
+/// Landings waiting for a post-land run: `(batch, commit)` in landing order.
+#[derive(Default)]
+struct PostLandQueue {
+    running: bool,
+    pending: Vec<(u64, String)>,
+}
+
+/// Why a project admits nothing new, and the task filed for it.
+#[derive(Clone, Debug)]
+pub struct PostLandHold {
+    pub reason: String,
+    pub fix: Option<u64>,
 }
 
 impl State {
@@ -302,6 +324,37 @@ impl Landing {
     }
 
     /// Something changed (a task flagged, a freeze lifted): look at the queue again.
+    /// The hold a red post-land run put on admitting new tasks, if the project has one.
+    pub fn post_land_hold(&self, p: ProjectId) -> Option<PostLandHold> {
+        self.lock().postland_holds.get(&p).cloned()
+    }
+
+    /// End the project's post-land hold; `true` if there was one.
+    fn lift_post_land_hold(&self, p: ProjectId) -> bool {
+        self.lock().postland_holds.remove(&p).is_some()
+    }
+
+    /// Put a landing in the project's post-land queue. `true`: nothing runs yet, the caller
+    /// runs it (and whatever arrives meanwhile); `false`: a run in progress will pick it up.
+    fn postland_enter(&self, p: ProjectId, batch: u64, commit: &str) -> bool {
+        let mut g = self.lock();
+        let q = g.postland.entry(p).or_default();
+        q.pending.push((batch, commit.to_string()));
+        !std::mem::replace(&mut q.running, true)
+    }
+
+    /// The landings to run now, folded into one run; `None` (and the runner is done) when
+    /// none are waiting.
+    fn postland_take(&self, p: ProjectId) -> Option<Vec<(u64, String)>> {
+        let mut g = self.lock();
+        let q = g.postland.entry(p).or_default();
+        if q.pending.is_empty() {
+            q.running = false;
+            return None;
+        }
+        Some(std::mem::take(&mut q.pending))
+    }
+
     pub fn wake(&self) {
         self.lock().gen += 1;
         self.cv.notify_all();
@@ -351,6 +404,7 @@ impl Landing {
             let mut g = self.lock();
             g.draining = on;
             g.drain_window = None;
+            g.drain_work = None;
             g.admitted.clear();
         }
         self.wake();
@@ -367,6 +421,18 @@ impl Landing {
         if changed {
             self.wake();
         }
+    }
+
+    /// The window new checks and suites must fit while the drain waits.
+    pub fn set_drain_work_window(&self, w: Option<Duration>) {
+        self.lock().drain_work = w;
+    }
+
+    /// Does the drain hold a check or suite that has not begun and is `expected` to run this
+    /// long? Not one that fits the work window; one of unknown length is always held.
+    pub fn holds_work(&self, expected: Option<Duration>) -> bool {
+        let g = self.lock();
+        g.draining && !crate::drainfill::admits(g.drain_work, expected)
     }
 
     /// While draining: may a batch start in `p` now? Only with no batch running there and one
@@ -1403,6 +1469,71 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
 
 /// One look at the queue: start whatever may start. Returns how many tasks
 /// wait and how long until the next batch is due.
+/// Batch-note markers (#1673): a landing that went alone under `verify = "after"`, and a red
+/// post-land run recorded on the batch it was run for. `mason report` counts both.
+pub const LANDED_ALONE: &str = "landed alone, verified after landing";
+pub const POST_LAND_RED: &str = "post-land red";
+
+/// Files whose change on the base means a task tested before it cannot be trusted without a
+/// full run, whatever else it touches: they change what everything builds against.
+fn shifts_everything(f: &str) -> bool {
+    let name = f.rsplit('/').next().unwrap_or(f);
+    matches!(
+        name,
+        "Cargo.toml" | "Cargo.lock" | "build.rs" | "rust-toolchain.toml"
+    )
+}
+
+/// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
+/// head sits on the base's current tip, or the base moved only in files the task does not touch
+/// (and none that shifts every build). `Err` says why not, and the task goes through the batch
+/// path as it would under `verify = "before"`.
+fn qualifies_alone(
+    d: &Daemon,
+    pid: ProjectId,
+    cfg: &LandingConfig,
+    w: &Wait,
+) -> Result<(), String> {
+    if cfg.verify != config::Verify::After {
+        return Err("verify is \"before\"".into());
+    }
+    if cfg.mode != config::Mode::Direct {
+        return Err("only the direct mode lands alone".into());
+    }
+    if let Some(h) = d.landing.post_land_hold(pid) {
+        return Err(format!(
+            "the base is held after a red post-land run: {}",
+            h.reason
+        ));
+    }
+    let p = d.project(pid).ok_or("no such project")?;
+    d.fetch_remote(pid)?;
+    let base_ref = match &p.remote {
+        Some(r) => format!("{r}/{}", p.base),
+        None => p.base.clone(),
+    };
+    let tip = git::rev_parse(&p.path, &base_ref).map_err(|e| e.to_string())?;
+    let mb = git::run(&p.path, &["merge-base", &w.head, &tip])
+        .map_err(|e| e.to_string())?
+        .trim()
+        .to_string();
+    if mb == tip {
+        return Ok(());
+    }
+    // The base moved since the task was tested.
+    let moved = git::run(&p.path, &["diff", "--name-only", &format!("{mb}..{tip}")])
+        .map_err(|e| e.to_string())?;
+    for f in moved.lines() {
+        if w.footprint.files.contains(f) {
+            return Err(format!("the base moved in {f}, which the task changes"));
+        }
+        if shifts_everything(f) {
+            return Err(format!("the base moved in {f}"));
+        }
+    }
+    Ok(())
+}
+
 fn form_and_start(
     d: &Arc<Daemon>,
     pid: ProjectId,
@@ -1445,6 +1576,7 @@ fn form_and_start(
     let cfg = match read_config(d, pid) {
         Ok(c) => {
             note_read(d, pid, None, UNREAD_ALERT_AFTER);
+            d.landing.clear(pid, "config-refused");
             c
         }
         Err(ConfigError::Unread(e)) => {
@@ -1456,6 +1588,20 @@ fn form_and_start(
             return (waiting.len(), Some(Duration::from_secs(2)));
         }
         Err(ConfigError::Refused(e)) => {
+            // MASON's own file may use a key only a newer build reads (#1735): hold, and
+            // update urgently. Nothing lands while the file is refused, so this loosens nothing.
+            let key = "config-refused";
+            let first = !d
+                .landing
+                .lock()
+                .attention
+                .contains_key(&(pid, key.to_string()));
+            if let Some(text) = crate::update_plan::landing_hold(d, pid, &e, first) {
+                d.landing.raise(pid, key, "landing-config-refused", &text);
+                d.landing.lock().idle_ms.remove(&pid);
+                return (waiting.len(), Some(Duration::from_secs(5)));
+            }
+            d.landing.clear(pid, key);
             // Nothing can land with a configuration that is refused: say so, once per look.
             for w in &waiting {
                 take(d, pid, w.task);
@@ -1495,6 +1641,18 @@ fn form_and_start(
                     .is_some_and(|f| f.fix_task != Some(w.task.0))
                 {
                     continue;
+                }
+                // `verify = "after"`: a task tested on the base as it is lands alone, now.
+                if cfg.verify == config::Verify::After && freeze.is_none() {
+                    match qualifies_alone(d, pid, &cfg, w) {
+                        Ok(()) => {
+                            singles.push((w.clone(), "solo".to_string()));
+                            continue;
+                        }
+                        Err(why) => {
+                            tracing::info!(task = w.task.0, "not landed alone: {why}");
+                        }
+                    }
                 }
                 normal.push(Candidate {
                     id: w.task.0,
@@ -1697,7 +1855,6 @@ fn start(
             let _slot = SlotGuard {
                 d: d2.clone(),
                 pid,
-                slot,
                 link: link.clone(),
             };
             let owed: Vec<TaskId> = members.iter().map(|w| w.task).collect();
@@ -1735,7 +1892,6 @@ const STACK_POLL: Duration = Duration::from_millis(100);
 struct SlotGuard {
     d: Arc<Daemon>,
     pid: ProjectId,
-    slot: usize,
     link: Arc<Link>,
 }
 
@@ -1744,7 +1900,8 @@ impl Drop for SlotGuard {
         // Whatever is stacked on it hears that it ended.
         self.link.end();
         if let Some(r) = self.d.landing.lock().running.get_mut(&self.pid) {
-            r.retain(|x| x.slot != self.slot);
+            // By link: a slot given back early may already be another batch's.
+            r.retain(|x| !Arc::ptr_eq(&x.link, &self.link));
         }
         self.d.landing.wake();
         self.d.poke();
@@ -3712,6 +3869,11 @@ impl Runner {
         } else {
             format!("{early_note}; {final_note}")
         };
+        let final_note = if self.kind == "solo" && !landed.is_empty() {
+            format!("{LANDED_ALONE}; {final_note}")
+        } else {
+            final_note
+        };
         self.record(
             batch_id,
             phase,
@@ -3794,7 +3956,24 @@ impl Runner {
         }
         // What landed early is on the base however the rest of the batch ended (#1396).
         if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
-            self.post_land(batch_id, &commit, &def, &log_dir);
+            if self.kind == "solo" && !landed.is_empty() {
+                // The slot is given back first: the next landing must not wait for a run that
+                // takes as long as a batch's suites.
+                self.release_slot();
+                self.post_land_after(batch_id, &commit, &def, &log_dir);
+            } else {
+                // A batch that landed under `verify = "after"` ran every tier on a tree that
+                // had the base in it: a green one proves the base as a post-land run does.
+                if self.cfg.verify == config::Verify::After
+                    && was_ok
+                    && !landed.is_empty()
+                    && d.landing.lift_post_land_hold(self.pid)
+                {
+                    tracing::info!(project = %p.id, "a verified batch landed: admissions resume");
+                    d.poke();
+                }
+                self.post_land(batch_id, &commit, &def, &log_dir);
+            }
         }
     }
 
@@ -4235,6 +4414,24 @@ impl Runner {
                 green: false,
                 failed: l.failed,
                 notes: l.notes,
+                failing: Default::default(),
+                ..Default::default()
+            };
+        }
+        if self.kind == "solo" {
+            // `verify = "after"`: the task's own test step ran on this base. Lint passed; what
+            // lands must build; the other tiers run on the new tip once it is pushed.
+            let f = self.build_floor(def, wt, base, log_dir, prefix);
+            if !f.green {
+                self.floor_red
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let mut notes = l.notes;
+            notes.extend(f.notes);
+            return crate::suites::OverRun {
+                green: f.green,
+                failed: f.failed,
+                notes,
                 failing: Default::default(),
                 ..Default::default()
             };
@@ -7258,6 +7455,255 @@ impl Runner {
             "batch #{batch_id} was red in {red_in}; split to find it: {}; the rest went on",
             said.join("; ")
         ))
+    }
+
+    /// Give this batch's slot back before its post-land run (a solo landing's).
+    fn release_slot(&self) {
+        if let Some(r) = self.d.landing.lock().running.get_mut(&self.pid) {
+            r.retain(|x| !Arc::ptr_eq(&x.link, &self.link));
+        }
+        self.d.landing.wake();
+        self.d.poke();
+    }
+
+    /// The suites a post-land run of a `verify = "after"` landing runs: what the landing did
+    /// not run before the push (the `batch` and `exit` tiers) and the `post-land` tier's.
+    fn after_suites(&self, def: &mason_definition::Definition) -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        for t in ["batch", "exit", "post-land"] {
+            if let Some(t) = self.cfg.tier(t) {
+                for n in &t.suites {
+                    if !v.contains(n) && def.testing.suite(n).is_some() {
+                        v.push(n.clone());
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// Run `suites` on a checkout of `commit`; `None` when it could not be run at all.
+    fn run_at(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        commit: &str,
+        log_dir: &Path,
+        label: &str,
+    ) -> Option<crate::suites::OverRun> {
+        let d = &self.d;
+        let p = self.project().clone();
+        let wt = self.int_wt().with_file_name(format!("{}-postland", p.id));
+        let lock = d.repo_lock(self.pid);
+        {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::remove_worktree(&p.path, &wt);
+            git::run(
+                &p.path,
+                &["worktree", "add", "--detach", &wt.to_string_lossy(), commit],
+            )
+            .ok()?;
+        }
+        let cleanup = || {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::remove_worktree(&p.path, &wt);
+        };
+        if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+            tracing::warn!("post-land suites not run: {e}");
+            cleanup();
+            return None;
+        }
+        let Ok((_lease, cover)) = self.hold_suites(def, suites, false) else {
+            cleanup();
+            return None;
+        };
+        let r = crate::suites::run_over(
+            d,
+            &p,
+            def,
+            suites,
+            &wt,
+            commit,
+            log_dir,
+            label,
+            None,
+            // `commit` is the tree under test: only a known-red test may excuse a red.
+            false,
+            &crate::suites::Members::default(),
+            false,
+            &cover,
+        );
+        cleanup();
+        Some(r)
+    }
+
+    /// The post-land run of `verify = "after"` landings (#1673). Landings that arrive while a
+    /// run is going are folded into the next one. A red run holds admissions, runs the red
+    /// ladder on the landed range (rerun, then bisect over the landings) and files one task for
+    /// the culprit; a green run lifts the hold.
+    fn post_land_after(
+        &self,
+        batch_id: u64,
+        commit: &str,
+        def: &mason_definition::Definition,
+        log_dir: &Path,
+    ) {
+        if !self.d.landing.postland_enter(self.pid, batch_id, commit) {
+            return;
+        }
+        while let Some(range) = self.d.landing.postland_take(self.pid) {
+            self.post_land_range(&range, def, log_dir);
+        }
+    }
+
+    fn post_land_range(
+        &self,
+        range: &[(u64, String)],
+        def: &mason_definition::Definition,
+        log_dir: &Path,
+    ) {
+        let d = &self.d;
+        let p = self.project().clone();
+        let suites = self.after_suites(def);
+        let (last_batch, tip) = range.last().cloned().expect("a range has a landing");
+        let label = |what: &str| format!("b{last_batch}-post{what}");
+        let lift = || {
+            if d.landing.lift_post_land_hold(self.pid) {
+                tracing::info!(project = %p.id, "post-land run green: admissions resume");
+            }
+            d.landing.wake();
+            d.poke();
+        };
+        if suites.is_empty() {
+            lift();
+            return;
+        }
+        let Some(mut r) = self.run_at(def, &suites, &tip, log_dir, &label("")) else {
+            return;
+        };
+        if let Some(why) = &r.network {
+            tracing::warn!(batch = last_batch, "post-land suites gave no result: {why}");
+            return;
+        }
+        if r.green {
+            lift();
+            return;
+        }
+        let ladder = &self.cfg.ladder;
+        // Rung 1: a red that does not come back is not the landing's.
+        if ladder.contains(&Rung::RerunFailed) {
+            match self.run_at(def, &suites, &tip, log_dir, &label("-rerun")) {
+                Some(again) if again.network.is_some() => return,
+                Some(again) if again.green => {
+                    tracing::info!(batch = last_batch, "post-land red did not come back");
+                    lift();
+                    return;
+                }
+                Some(again) => r = again,
+                None => return,
+            }
+        }
+        // Rung 3: several landings were folded into the run; find the first red one.
+        let mut culprit = range.len() - 1;
+        if range.len() > 1 && ladder.contains(&Rung::Bisect) {
+            let (mut lo, mut hi) = (0, range.len() - 1);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let Some(at) = self.run_at(
+                    def,
+                    &suites,
+                    &range[mid].1,
+                    log_dir,
+                    &label(&format!("-bisect{mid}")),
+                ) else {
+                    return;
+                };
+                if at.network.is_some() {
+                    return;
+                }
+                if at.green {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            culprit = lo;
+        }
+        let (cb, cc) = range[culprit].clone();
+        let failed = r.failed.iter().cloned().collect::<Vec<_>>().join(", ");
+        let names = if failed.is_empty() {
+            "the post-land suites".to_string()
+        } else {
+            failed
+        };
+        let reason = format!("after batch #{cb} landed alone, {names} went red on the base");
+        // Record it on the batch, for `mason report`.
+        if let Ok(rows) = d.store.batches(Some(&p.id), 500) {
+            if let Some(row) = rows.iter().find(|b| b.id == cb) {
+                let note = format!("{}; {POST_LAND_RED}: {names}", row.note);
+                let _ = d.store.set_batch(
+                    cb,
+                    &row.phase,
+                    &row.landed,
+                    &row.parked,
+                    &note,
+                    &row.head,
+                    true,
+                    now_ms(),
+                );
+            }
+        }
+        // One task per hold: while the one filed is open, a further red files nothing.
+        let held = d.landing.post_land_hold(self.pid);
+        let open = held.as_ref().and_then(|h| h.fix).is_some_and(|id| {
+            d.world()
+                .ok()
+                .and_then(|w| w.tasks.get(&TaskId(id)).map(|t| task_is_open(t.state)))
+                .unwrap_or(false)
+        });
+        let mut fix = held.and_then(|h| h.fix).filter(|_| open);
+        if !open {
+            let landed = d
+                .store
+                .batches(Some(&p.id), 500)
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|b| b.id == cb))
+                .map(|b| b.landed)
+                .unwrap_or_default();
+            let body =
+                format!(
+                "{reason}.\n\nThe landing was verified only by lint and a build before the push \
+                 (`verify = \"after\"`). Fix the base, or revert the landing:\n\
+                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}",
+                range.iter().map(|(b, _)| format!("#{b}")).collect::<Vec<_>>().join(", "),
+                r.notes.join("\n")
+            );
+            fix = d
+                .emit(EventKind::TaskFiled {
+                    project: self.pid,
+                    title: format!("Fix or revert: {names} red after batch #{cb} landed alone"),
+                    body,
+                    priority: Priority::Urgent,
+                    trust: TrustSource::Owner,
+                    explored: false,
+                    proposed: false,
+                    blockers: vec![],
+                    not_before: None,
+                })
+                .ok()
+                .and_then(|a| {
+                    a.effects.iter().find_map(|e| match e {
+                        Effect::TaskCreated { task } => Some(task.0),
+                        _ => None,
+                    })
+                });
+        }
+        d.landing
+            .lock()
+            .postland_holds
+            .insert(self.pid, PostLandHold { reason, fix });
+        d.landing.wake();
+        d.poke();
     }
 
     /// The post-land tier: suites on the base after it moved. Red freezes

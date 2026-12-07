@@ -706,6 +706,7 @@ dependencies = [
  "mason-workspace-hack",
  "proptest",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -751,6 +752,7 @@ dependencies = [
  "mason-platform",
  "mason-plugins",
  "mason-protocol",
+ "mason-releases",
  "mason-resources",
  "mason-scheduler",
  "mason-step-host",
@@ -897,6 +899,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tungstenite 0.28.0",
+]
+
+[[package]]
+name = "mason-releases"
+version = "0.1.0"
+dependencies = [
+ "mason-workspace-hack",
+ "regex",
+ "toml_edit",
 ]
 
 [[package]]

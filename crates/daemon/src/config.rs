@@ -133,6 +133,9 @@ pub struct DaemonConfig {
     pub idle_end_h: u64,
     /// The pipeline health check (`[health]` in `daemon.toml`, s432).
     pub health: HealthCfg,
+    /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
+    /// second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.
+    pub second_stage: bool,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,
     /// The commit of the runtime this process is (set when started from
@@ -1312,6 +1315,37 @@ pub fn load_health(config_dir: &std::path::Path) -> Result<Option<HealthCfg>, St
     }
 }
 
+/// `[recovery] second_stage = true` in `daemon.toml` (task 1713); absent means off.
+pub fn parse_second_stage(text: &str) -> Result<bool, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("recovery") else {
+        return Ok(false);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [recovery] must be a table")?;
+    let mut on = false;
+    for (k, v) in t.iter() {
+        match k {
+            "second_stage" => {
+                on = v
+                    .as_bool()
+                    .ok_or("daemon.toml: recovery.second_stage must be true or false")?
+            }
+            other => return Err(format!("daemon.toml: recovery.{other} is not a known key")),
+        }
+    }
+    Ok(on)
+}
+
+pub fn load_second_stage(config_dir: &std::path::Path) -> Result<bool, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_second_stage(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 pub fn load_idle_end_h(config_dir: &std::path::Path) -> Result<Option<u64>, String> {
     match std::fs::read_to_string(config_dir.join("daemon.toml")) {
         Ok(t) => parse_idle_end_h(&t),
@@ -1326,7 +1360,15 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
     for (key, item) in doc.iter() {
         if matches!(
             key,
-            "lan" | "targets" | "sessions" | "onboarding" | "node" | "nodes" | "telemetry" | "llm"
+            "lan"
+                | "targets"
+                | "sessions"
+                | "onboarding"
+                | "node"
+                | "nodes"
+                | "telemetry"
+                | "recovery"
+                | "llm"
         ) {
             continue; // each read by its own `parse_…`
         }
@@ -1442,6 +1484,7 @@ impl DaemonConfig {
                 .unwrap_or_else(|_| "owner".into())],
             idle_end_h: DEFAULT_IDLE_END_H,
             health: HealthCfg::default(),
+            second_stage: false,
             onboarding: OnboardingCfg::default(),
         }
     }
@@ -1507,10 +1550,11 @@ pub struct ProjectCfg {
     /// ... and this long is stopped and continued (`agent_idle_stop_s`, default 5400); zero is off.
     pub agent_idle_stop: Duration,
     /// A suite or command whose process tree has been silent (no output, no CPU) this long
-    /// has its stopped processes continued (`cont_after_s`, default 0 = off).
+    /// has its stopped processes continued (`cont_after_s`, default 0 = off). Time held by the
+    /// heat shed or waiting on a lease is not silence: the clock restarts after a hold.
     pub cont_after: Duration,
     /// ... and one silent this long with nothing waiting on a lease is killed and judged red
-    /// (`kill_after_s`, default 0 = off).
+    /// (`kill_after_s`, default 0 = off). Held or waiting time is not silence here either.
     pub kill_after: Duration,
     pub test_timeout: Duration,
     /// Run a diagnosis session for a task that fails on its own code (`diagnose`, default true;
@@ -1976,10 +2020,19 @@ pub struct ServicesCfg {
     pub crash: Option<CrashCfg>,
 }
 
-/// `[release]` of the project file. A plugin is the only kind until the GitHub provider.
+/// `[release]` of the project file: a plugin, or GitHub Actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseCfg {
-    Plugin { name: String },
+    Plugin {
+        name: String,
+    },
+    /// Release workflows on GitHub Actions (task 1689).
+    GithubActions {
+        api: String,
+        repo: String,
+        token: String,
+        train: mason_adapters::github_release::Train,
+    },
 }
 
 /// `[services.crash]` of the project file. Sentry is the only kind so far.
@@ -2141,6 +2194,77 @@ fn plugin_name(kind: &str) -> Option<&str> {
         .filter(|n| crate::config::valid_id(n))
 }
 
+/// The train of `[release] kind = "github-actions"`: `workflows` (required) and `best_effort`
+/// (file names), `trigger` (`dispatch`, the default, or `tag`), `[release.inputs]` (the names
+/// of the dispatch inputs `version`, `build`, `ref`, `dry_run`) and `[release.steps]` (a job
+/// or step name = a release step).
+fn parse_train(
+    id: &str,
+    t: &dyn toml_edit::TableLike,
+) -> Result<mason_adapters::github_release::Train, String> {
+    use mason_adapters::github_release::*;
+    let list = |k: &str| -> Result<Vec<String>, String> {
+        match t.get(k) {
+            None => Ok(vec![]),
+            Some(v) => v
+                .as_array()
+                .and_then(|a| a.iter().map(|x| x.as_str().map(String::from)).collect())
+                .ok_or_else(|| format!("{id}: `[release] {k}` is a list of workflow file names")),
+        }
+    };
+    let mut workflows: Vec<TrainWorkflow> = list("workflows")?
+        .into_iter()
+        .map(|file| TrainWorkflow {
+            file,
+            required: true,
+        })
+        .collect();
+    workflows.extend(list("best_effort")?.into_iter().map(|file| TrainWorkflow {
+        file,
+        required: false,
+    }));
+    let dispatch = match t.get("trigger").and_then(|v| v.as_str()) {
+        None | Some("dispatch") => true,
+        Some("tag") => false,
+        Some(o) => {
+            return Err(format!(
+                "{id}: `[release] trigger` is `dispatch` or `tag`, not {o:?}"
+            ))
+        }
+    };
+    let name = |k: &str| {
+        t.get("inputs")
+            .and_then(|v| v.as_table_like())
+            .and_then(|i| i.get(k))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    };
+    let mut steps = vec![];
+    if let Some(st) = t.get("steps").and_then(|v| v.as_table_like()) {
+        for (k, v) in st.iter() {
+            let v = v.as_str().ok_or_else(|| {
+                format!("{id}: `[release.steps] {k}` is the name of a release step")
+            })?;
+            steps.push((k.to_string(), v.to_string()));
+        }
+    }
+    let train = Train {
+        workflows,
+        dispatch,
+        inputs: TrainInputs {
+            version: name("version"),
+            build: name("build"),
+            git_ref: name("ref"),
+            dry_run: name("dry_run"),
+        },
+        steps,
+    };
+    train
+        .check()
+        .map_err(|e| format!("{id}: `[release]` {e}"))?;
+    Ok(train)
+}
+
 fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
     let table = |k: &str| doc.get(k).and_then(|v| v.as_table_like());
     let get =
@@ -2172,9 +2296,15 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             o if plugin_name(o).is_some() => ReleaseCfg::Plugin {
                 name: plugin_name(o).unwrap_or_default().to_string(),
             },
+            "github-actions" => ReleaseCfg::GithubActions {
+                api: api(t),
+                repo: need(t, "release", "repo")?,
+                token: token(t, "release")?,
+                train: parse_train(id, t)?,
+            },
             o => {
                 return Err(format!(
-                    "{id}: `[release] kind` is `plugin:<name>`, not {o:?}"
+                    "{id}: `[release] kind` is `plugin:<name>` or `github-actions`, not {o:?}"
                 ))
             }
         });
@@ -2950,6 +3080,22 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn second_stage_is_off_unless_the_recovery_table_turns_it_on() {
+        assert_eq!(parse_second_stage(""), Ok(false));
+        assert_eq!(
+            parse_second_stage("[recovery]\nsecond_stage = true\n"),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_second_stage("[recovery]\nsecond_stage = false\n"),
+            Ok(false)
+        );
+        assert!(parse_second_stage("[recovery]\nsecond_stage = 3\n").is_err());
+        assert!(parse_second_stage("[recovery]\nbogus = true\n").is_err());
+        assert!(parse_daemon_port("[recovery]\nsecond_stage = true\n").is_ok());
+    }
+
     use super::*;
 
     #[test]
@@ -3212,6 +3358,43 @@ mod tests {
         for kind in ["gitlab", "plugin:", "plugin:Bad Name"] {
             let e = parse_project("p", &format!("{base}[release]\nkind=\"{kind}\"\n")).unwrap_err();
             assert!(e.contains("`plugin:<name>`"), "{kind}: {e}");
+        }
+    }
+
+    const GHA_RELEASE: &str = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n[release]\nkind=\"github-actions\"\nrepo=\"o/r\"\ntoken=\"env:T\"\nworkflows=[\"ios.yml\"]\nbest_effort=[\"store.yml\"]\n[release.inputs]\nversion=\"version\"\n[release.steps]\n\"Draft\"=\"draft\"\n\"Upload\"=\"destinations:testflight\"\n";
+
+    #[test]
+    fn release_kind_github_actions_parses_its_train() {
+        let p = parse_project("p", GHA_RELEASE).unwrap();
+        let Some(ReleaseCfg::GithubActions { repo, train, .. }) = p.services.release else {
+            panic!("not github-actions")
+        };
+        assert_eq!(repo, "o/r");
+        assert!(train.dispatch);
+        assert_eq!(train.workflows.len(), 2);
+        assert!(!train.workflows[1].required);
+        assert_eq!(train.inputs.version.as_deref(), Some("version"));
+        assert_eq!(train.steps.len(), 2);
+    }
+
+    #[test]
+    fn release_train_errors_name_the_key() {
+        for (from, to, want) in [
+            (
+                "\"Upload\"=\"destinations:testflight\"",
+                "\"Upload\"=\"deploy\"",
+                "`steps` maps",
+            ),
+            ("\"Draft\"=\"draft\"\n", "", "mapped to `draft`"),
+            ("workflows=[\"ios.yml\"]", "workflows=[]", "`workflows`"),
+            (
+                "kind=\"github-actions\"",
+                "kind=\"github-actions\"\ntrigger=\"push\"",
+                "`[release] trigger`",
+            ),
+        ] {
+            let e = parse_project("p", &GHA_RELEASE.replace(from, to)).unwrap_err();
+            assert!(e.contains(want), "{want}: {e}");
         }
     }
 

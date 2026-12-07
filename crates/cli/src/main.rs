@@ -55,6 +55,7 @@ mod progress;
 mod prompts;
 mod provider_bench;
 mod provider_test;
+mod release;
 mod remote;
 mod remove;
 mod resources;
@@ -226,6 +227,8 @@ mason: command-line client for the MASON pipeline
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason llm policy [speed|spending]   show or set the spend policy: speed uses every account, spending never starts a session that costs extra
+  mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
+  mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
   mason self                          MASON on its own repository: limits, and changes held for you
@@ -837,6 +840,10 @@ fn main() {
             outside_args(&mut a).unwrap_or_else(|| die("name the pipeline: --pipeline starpipe"));
         finish(&a);
         resources::hold(&d, uses, &label, pid, &outside).unwrap_or_else(|e| die(&e));
+        return;
+    }
+    if cmd == "release" {
+        release::run(&mut a, &d, json_out);
         return;
     }
     if cmd == "node" {
@@ -4941,6 +4948,15 @@ fn print_report(r: &serde_json::Value) {
             "landing batches: {}  landed {}  red {}  timed out {} (twice {})",
             b["total"], b["landed"], b["red"], b["timed_out"], b["timed_out_twice"]
         );
+        let m = &b["landed_by_mode"];
+        if m["alone"].as_u64().is_some_and(|n| n > 0)
+            || b["post_land_reds"].as_u64().is_some_and(|n| n > 0)
+        {
+            println!(
+                "  landed alone (verify after) {}  in a batch {}  post-land reds {}",
+                m["alone"], m["batched"], b["post_land_reds"]
+            );
+        }
     }
     println!(
         "host losses {}  flaky sightings {}  open debts {}",
