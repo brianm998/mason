@@ -2047,9 +2047,14 @@ pub fn wait_text(checks: &[String], batches: &[String]) -> String {
 /// `takeover_wait_s` (update.toml) and says which batches will be abandoned. The flag is left
 /// set: [`drain_and_take_over`] clears it if the takeover fails.
 pub fn drain(d: &Arc<Daemon>) {
-    let cap =
-        UpdateCfg::load(&d.cfg.config_dir).map_or(DEFAULT_TAKEOVER_WAIT_S, |c| c.takeover_wait_s);
-    drain_within(d, Duration::from_secs(cap));
+    drain_within(d, drain_cap(d));
+}
+
+/// How long [`drain`] waits at most (`takeover_wait_s`).
+pub fn drain_cap(d: &Daemon) -> Duration {
+    Duration::from_secs(
+        UpdateCfg::load(&d.cfg.config_dir).map_or(DEFAULT_TAKEOVER_WAIT_S, |c| c.takeover_wait_s),
+    )
 }
 
 /// [`drain`] with the cap given (zero: do not wait at all).
@@ -2068,11 +2073,9 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
     };
     let mut window_at: Option<Instant> = None;
     loop {
-        // Landing may start a batch that ends before the checks do (#1601). The window is read
-        // every few seconds: it costs a pass over the step history.
+        // A landing batch, check or suite that ends before the drain would end anyway may start
+        // (#1601). The window is read every few seconds: it costs a pass over the step history.
         if window_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-            d.landing.set_drain_window(crate::drainfill::window_now(d));
-            // A check or suite that ends before the drain would end anyway may start too.
             d.landing
                 .set_drain_work_window(crate::drainfill::work_window_now(
                     d,
@@ -2082,9 +2085,7 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             window_at = Some(Instant::now());
         }
         let checks = running_check_lines(d);
-        if (d.landing.busy_projects().is_empty() && checks.is_empty())
-            || d.update_replace.load(Ordering::SeqCst)
-        {
+        if d.landing.busy_projects().is_empty() && checks.is_empty() {
             done(d);
             return;
         }

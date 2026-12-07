@@ -1739,6 +1739,7 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         replay: Default::default(),
         splitting: Default::default(),
         calls: Arc::new(Calls::at(&c.task_dir(), c.run.0)),
+        gating: Default::default(),
     });
     let validator = change_validator(
         c.wt.clone(),
@@ -2239,6 +2240,8 @@ struct TestChecks {
     splitting: std::sync::atomic::AtomicBool,
     /// The calls in flight and the runner time of this round's checks (#1284).
     calls: Arc<Calls>,
+    /// The suites the submit gate is running now (#1670); `None` outside a gate run.
+    gating: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 /// A command that runs `rerun` (the failing tests) and `dev` (the changed crates) one after the
@@ -2527,6 +2530,136 @@ fn check_view(
     ))
 }
 
+/// The name the submit gate asks `TestChecks` for. Not one the agent can ask: `run_check`
+/// names are `tests`, the project's check kinds and its CI jobs.
+const GATE_CHECK: &str = "submit-gate";
+
+/// The suites the submit gate runs (#1670): those of the test step whose `check` key is `build`
+/// or `unit`, and the ones the develop step's `submit_gate_suites` names (`fmt` and `clippy`
+/// when it names none).
+fn gate_suites(def: &mason_definition::Definition, step: &mason_definition::Step) -> Vec<String> {
+    let listed: Vec<String> = if step.submit_gate_suites.is_empty() {
+        vec!["fmt".into(), "clippy".into()]
+    } else {
+        step.submit_gate_suites.clone()
+    };
+    def.testing
+        .suites
+        .iter()
+        .filter(|s| {
+            matches!(s.check.as_deref(), Some("build" | "unit")) || listed.contains(&s.name)
+        })
+        .map(|s| s.name.clone())
+        .collect()
+}
+
+/// The test step's own suites among `names`, as a view for the gate. `None` when it has none.
+fn gate_view(dev: &DevSuites, names: &[String]) -> Option<DevSuites> {
+    let suites: Vec<String> = dev
+        .step
+        .suites
+        .iter()
+        .filter(|s| names.contains(s))
+        .cloned()
+        .collect();
+    if suites.is_empty() {
+        return None;
+    }
+    let mut step = dev.step.clone();
+    step.suites = suites;
+    Some(DevSuites {
+        step,
+        base_ref: dev.base_ref.clone(),
+    })
+}
+
+/// What the submit gate decided about a submitted change.
+#[derive(Debug, PartialEq, Eq)]
+enum GateVerdict {
+    /// Green, or nothing to run, or the run was cut off by the environment: let the submit through.
+    Pass,
+    /// Red: the note for the agent.
+    Red(String),
+}
+
+/// The submit gate's settings and what it needs to run, for one develop run.
+struct SubmitGate {
+    checks: Arc<TestChecks>,
+    suites: Vec<String>,
+    /// Gate reds after which the next submit goes through.
+    max_reds: u32,
+    reds: std::sync::atomic::AtomicU32,
+    /// Where the gate keeps the note of its last red, for the task page.
+    note_file: PathBuf,
+}
+
+/// The gate reds after which a submit goes through (`submit_gate_reds`, 3 when unset).
+fn gate_max_reds(step: &mason_definition::Step) -> u32 {
+    step.submit_gate_reds.unwrap_or(3)
+}
+
+/// The note a red gate sends back with the refusal.
+fn gate_refusal(note: &str, n: u32, max: u32) -> String {
+    format!(
+        "submit_change was not accepted: the daemon checked your change at the submit gate and          it is red (gate red {n} of {max}). Fix this and call submit_change again. After {max}          reds the next submit goes through and the test step decides.\n{note}"
+    )
+}
+
+impl SubmitGate {
+    /// Check the change as the test step would, by its fast legs. Red returns the check's note
+    /// (verdict, failing names, log path, tail); an unanswered or cut-off check passes.
+    fn check(&self) -> GateVerdict {
+        *self.checks.gating.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.suites.clone());
+        let r = self.checks.run_scoped(GATE_CHECK, &CheckScope::default());
+        *self.checks.gating.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        match r {
+            CheckRun::Done {
+                passed: false,
+                summary,
+            } if summary != STEP_OVER => GateVerdict::Red(summary),
+            _ => GateVerdict::Pass,
+        }
+    }
+
+    /// The problems that make `submit_change` fail, or none to let it through.
+    fn problems(&self) -> Vec<String> {
+        let seen = self.reds.load(std::sync::atomic::Ordering::SeqCst);
+        if seen >= self.max_reds {
+            tracing::info!(
+                task = self.checks.task,
+                reds = seen,
+                "submit gate: {} reds, the submit goes through",
+                seen
+            );
+            return vec![];
+        }
+        match self.check() {
+            GateVerdict::Pass => vec![],
+            GateVerdict::Red(note) => {
+                let n = self.reds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let _ = std::fs::write(&self.note_file, &note);
+                vec![gate_refusal(&note, n, self.max_reds)]
+            }
+        }
+    }
+}
+
+/// Wrap `inner` so a `submit_change` that passes it is also checked by the daemon (#1670).
+fn submit_gated(inner: Validator, gate: SubmitGate) -> Validator {
+    Box::new(move |tool, args| {
+        inner(tool, args)?;
+        if tool != "submit_change" {
+            return Ok(());
+        }
+        let p = gate.problems();
+        if p.is_empty() {
+            Ok(())
+        } else {
+            Err(p)
+        }
+    })
+}
+
 impl TestChecks {
     /// `run_check` on a suites step: the suites bound to `development` that the impact map
     /// selects for the worktree's changes, each after its own build, reported one by one.
@@ -2554,12 +2687,24 @@ impl TestChecks {
         // The run of the early-red watch this call is (#1610); the stop hooks below end it with it.
         let gen = self.slots.watch.current();
         let def = self.slots.def.clone();
-        let (def, dev_own) = match kind {
-            Some(k) => match check_view(&def, dev_in, k) {
+        // The submit gate (#1670) runs a few of the test step's suites as an unscoped check does,
+        // but starts each from nothing and records its green under its own name.
+        let gate_names: Option<Vec<String>> = self
+            .gating
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let gating = gate_names.is_some();
+        let (def, dev_own) = match (kind, &gate_names) {
+            (Some(k), _) => match check_view(&def, dev_in, k) {
                 Some((d, v)) => (d, Some(v)),
                 None => return CheckRun::Unknown,
             },
-            None => (def, None),
+            (None, Some(names)) => match gate_view(dev_in, names) {
+                Some(v) => (def, Some(v)),
+                None => return CheckRun::Unknown,
+            },
+            (None, None) => (def, None),
         };
         let dev = dev_own.as_ref().unwrap_or(dev_in);
         let light = light && kind.is_none();
@@ -2579,9 +2724,14 @@ impl TestChecks {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .filter(|r| {
-                kind.is_none() && !light && !r.is_empty() && scope.is_empty() && !scope.full
+                kind.is_none()
+                    && !gating
+                    && !light
+                    && !r.is_empty()
+                    && scope.is_empty()
+                    && !scope.full
             });
-        let tracks = kind.is_none() && !light && (scope.is_empty() || scope.full);
+        let tracks = kind.is_none() && !gating && !light && (scope.is_empty() || scope.full);
         // An unscoped check runs what the change affects, not the whole workspace: on
         // 2026-11-18, 87 of 111 develop checks ran every test binary (about 15 minutes each,
         // docs-only changes too) and the queue for the test slots was hours long. `full: true`
@@ -2597,6 +2747,10 @@ impl TestChecks {
         } else {
             Default::default()
         };
+        // The gate proves its suites itself: a green an agent's check left does not stand for it.
+        for name in gate_names.iter().flatten() {
+            greens.remove(name);
+        }
         let now_tree = use_greens
             .then(|| crate::greenreuse::worktree_tree(&self.wt))
             .flatten();
@@ -3026,8 +3180,13 @@ impl TestChecks {
                                         .and_then(|m| crate::targettimes::upper_estimate_ms(g, &m)),
                                     _ => None,
                                 };
-                                suite.dev_shard_command =
-                                    crate::suites::dev_shard_for_long(&suite, &n, est);
+                                // A `build` or `unit` check is not split: it runs whole on one host
+                                // with a warm build (#1677).
+                                suite.dev_shard_command = if kind.is_some() {
+                                    None
+                                } else {
+                                    crate::suites::dev_shard_for_long(&suite, &n, est)
+                                };
                                 // Split across the suite's runners on GitHub (#880, #873).
                                 if suite.dev_shard_command.is_some() && suite.shards > 1 {
                                     suite.narrowed = true;
@@ -3486,7 +3645,11 @@ impl TestChecks {
                                     name.clone(),
                                     crate::greenreuse::Green {
                                         tree: now.clone(),
-                                        from: o.id.clone(),
+                                        from: if gating {
+                                            format!("{}{}", crate::greenreuse::GATE_PREFIX, o.id)
+                                        } else {
+                                            o.id.clone()
+                                        },
                                         failed: vec![],
                                     },
                                 );
@@ -4331,6 +4494,12 @@ impl TestChecks {
                 None => CheckRun::Unknown,
             };
         }
+        if name == GATE_CHECK {
+            return match &self.suites {
+                Some(dev) => self.run_suites(dev, &CheckScope::default(), false),
+                None => CheckRun::Unknown,
+            };
+        }
         if name == "tests" {
             if let Some(dev) = &self.suites {
                 // Under a skip the agent's own narrowing is not used: the run is fixed.
@@ -5150,7 +5319,8 @@ impl Want {
 /// What `spec` asks for: nothing if it attaches to a pending run, the runner units of its jobs
 /// if it goes to GitHub, else its local slots.
 pub fn want_of(d: &Arc<Daemon>, spec: &crate::hostedcheck::CheckSpec) -> Want {
-    if crate::hostedcheck::pending(d, spec) {
+    // A run already dispatched is followed, not queued for: its units stay counted (#1957).
+    if crate::hostedcheck::pending(d, spec) || crate::hostedcheck::out_run_recorded(spec) {
         Want::Nothing
     } else if let Some(u) = crate::hostedcheck::pool_units(d, spec) {
         match crate::hostedcheck::node_hop(d, spec) {
@@ -5165,7 +5335,7 @@ pub fn want_of(d: &Arc<Daemon>, spec: &crate::hostedcheck::CheckSpec) -> Want {
 }
 
 /// How often a check waiting for runner units looks for a node with room.
-const HOP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const HOP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A check queued for GitHub waits for runner units, and moves to a node when one has room.
 /// `wait_pool` waits for the runner units; it is handed a `leave` function that ends the wait
@@ -6266,6 +6436,7 @@ fn test_checks(c: &Ctx, dir: &Path, extra: mason_adapter_api::DeadlineExtra) -> 
         replay: Default::default(),
         splitting: Default::default(),
         calls: Arc::new(Calls::at(dir, c.run.0)),
+        gating: Default::default(),
     }
 }
 
@@ -6307,24 +6478,35 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     let mut checks = test_checks(c, &dir, deadline_extra.clone());
     checks.base_fold = (kind == StepKind::Develop).then(|| (c.project_id, c.project.base_ref()));
+    // The submit gate (#1670): a first develop attempt's submit is checked by the daemon.
+    let gate_on =
+        kind == StepKind::Develop && !review_task && !c.alt && c.step.submit_gate == Some(true);
     // A long wait renews the agent's prompt cache or continues in a fresh session (#1525).
-    let checks: Box<dyn CheckHandler> = if c.alt {
-        Box::new(checks)
+    let (gate, checks): (Option<SubmitGate>, Box<dyn CheckHandler>) = if c.alt {
+        (None, Box::new(checks))
     } else {
         let checks = Arc::new(checks);
+        let gate = gate_on.then(|| SubmitGate {
+            checks: checks.clone(),
+            suites: gate_suites(&c.def, &c.step),
+            max_reds: gate_max_reds(&c.step),
+            reds: Default::default(),
+            note_file: dir.join(format!("submit-gate-r{}.txt", c.run.0)),
+        });
         let wt = c.wt.clone();
         let early = crate::earlyred::Early {
             watch: checks.slots.watch.clone(),
             tree: Arc::new(move || crate::hostedcheck::tree_key(&wt)),
         };
-        Box::new(crate::longwait::LongWait::new(
+        let boxed: Box<dyn CheckHandler> = Box::new(crate::longwait::LongWait::new(
             checks.clone(),
             Arc::new(SlotHandle(checks)),
             crate::longwait::facts(c.run.0),
             crate::longwait::Policy::default(),
             Arc::new(crate::longwait::RealTime::default()),
             Some(early),
-        ))
+        ));
+        (gate, boxed)
     };
     let validator = (kind == StepKind::Develop && !review_task).then(|| {
         let (d, task, project) = (c.d.clone(), c.task, c.project.id.clone());
@@ -6409,6 +6591,10 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // A head whose tree was red on the test step, unchanged since, is not submitted again.
     let validator = match (validator, reuse_key) {
         (Some(v), Some(key)) => Some(refuse_known_red(v, c.d.clone(), c.wt.clone(), key)),
+        (v, _) => v,
+    };
+    let validator = match (validator, gate) {
+        (Some(v), Some(g)) => Some(submit_gated(v, g)),
         (v, _) => v,
     };
     let validator = match validator {
@@ -8804,6 +8990,7 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
         return;
     };
     let landed = t.state == State::Landed;
+    crate::place::forget_task(task.0);
     // The owner's retry notes end with the task (task 988).
     if landed || t.state == State::Canceled {
         crate::ownernotes::clear(&d.task_dir(task));
