@@ -354,6 +354,8 @@ mod tests {
             adapter: Provider::Claude,
             pin: None,
             allowed: vec![],
+            // Fields added later (the spend policy) keep their defaults.
+            ..Default::default()
         }
     }
 
@@ -366,6 +368,7 @@ mod tests {
                         held: held.map(String::from),
                         paused: None,
                         free: *free,
+                        ..Default::default()
                     },
                 )
             })

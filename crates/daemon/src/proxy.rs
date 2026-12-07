@@ -27,7 +27,7 @@ pub struct AccountState {
 }
 
 /// What a step asks for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     /// The step's name, for the tier floor.
     pub step: String,
