@@ -223,6 +223,9 @@ struct State {
     /// While draining for checks only: how long the longest of them is expected to run still
     /// (#1601). `None`: unknown, so no batch is admitted.
     drain_window: Option<Duration>,
+    /// While draining: how long a new check or suite may be expected to run and still start
+    /// ([`crate::drainfill::work_window`]). `None`: none starts.
+    drain_work: Option<Duration>,
     /// Projects whose batch was admitted during the drain because it is expected to end before
     /// the drain would; it runs to its end and the takeover waits for it.
     admitted: HashSet<ProjectId>,
@@ -351,6 +354,7 @@ impl Landing {
             let mut g = self.lock();
             g.draining = on;
             g.drain_window = None;
+            g.drain_work = None;
             g.admitted.clear();
         }
         self.wake();
@@ -367,6 +371,18 @@ impl Landing {
         if changed {
             self.wake();
         }
+    }
+
+    /// The window new checks and suites must fit while the drain waits.
+    pub fn set_drain_work_window(&self, w: Option<Duration>) {
+        self.lock().drain_work = w;
+    }
+
+    /// Does the drain hold a check or suite that has not begun and is `expected` to run this
+    /// long? Not one that fits the work window; one of unknown length is always held.
+    pub fn holds_work(&self, expected: Option<Duration>) -> bool {
+        let g = self.lock();
+        g.draining && !crate::drainfill::admits(g.drain_work, expected)
     }
 
     /// While draining: may a batch start in `p` now? Only with no batch running there and one
