@@ -266,7 +266,8 @@ def main():
     if doc_cmd:
         rc, out = run(doc_cmd, root, env, exe_limit())
         emit(out)
-        if rc != 0:
+        # A package with only binaries has no doc tests: cargo refuses `--doc` for it.
+        if rc != 0 and "no library targets found" not in out:
             failed.append("doc tests")
     print(f"test-shard: shard {shard} of {shards}: {ran_exes} executables, {kept_total} listed tests, "
           f"{len(failed)} failed" + (": " + ", ".join(failed) if failed else ""))
