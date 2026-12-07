@@ -146,6 +146,7 @@ extension MonitorModel {
     }
 
     func settle(result r: Mason_V1_CommandResult) {
+        defer { finishSkipBatch() }
         guard var p = pending[r.id] else { return }
         if !r.ok {
             pending[r.id] = nil
