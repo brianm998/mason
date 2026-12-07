@@ -414,7 +414,13 @@ impl<'a> StepRunner<'a> {
                             f(&ev);
                         }
                     }
-                    Some(AgentEvent::Text(_)) => go_live(&spec),
+                    Some(ev @ AgentEvent::Text(_)) => {
+                        go_live(&spec);
+                        // The daemon keeps the last messages for a handoff (task 1645).
+                        if let Some(f) = &spec.on_agent_event {
+                            f(&ev);
+                        }
+                    }
                     // Pieces of a text whose whole arrives as `Text`: nothing to keep.
                     Some(AgentEvent::TextDelta(_)) => {}
                     Some(ev @ (AgentEvent::Context { .. } | AgentEvent::Compacted { .. })) => {
