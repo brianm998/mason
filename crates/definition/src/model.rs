@@ -156,6 +156,16 @@ pub struct Step {
     pub gates: Vec<String>,
     /// What the `repeat_new` gate does with a flaky new test; unset means report.
     pub repeat_new: Option<RepeatMode>,
+    /// A develop step's submit gate (#1670): when it is on, an accepted `submit_change` is
+    /// first checked by the daemon (the fast legs of the test step), and a red goes back to the
+    /// agent. `None`: off.
+    pub submit_gate: Option<bool>,
+    /// Gate reds in one develop run after which the next submit goes through and the test step
+    /// decides. `None`: 3.
+    pub submit_gate_reds: Option<u32>,
+    /// The test step's suites the gate runs, besides those whose `check` key is `build` or
+    /// `unit`. Empty: `fmt` and `clippy`.
+    pub submit_gate_suites: Vec<String>,
     /// For a plugin step: the step type's name, as written in `type = "..."`.
     pub plugin: Option<String>,
     /// For a plugin step: its settings (every key the built-in steps do not use).
@@ -193,6 +203,9 @@ impl Step {
             policy: None,
             gates: vec![],
             repeat_new: None,
+            submit_gate: None,
+            submit_gate_reds: None,
+            submit_gate_suites: vec![],
             plugin: None,
             config: BTreeMap::new(),
         }

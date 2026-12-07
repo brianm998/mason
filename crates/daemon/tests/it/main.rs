@@ -154,6 +154,7 @@ mod stall;
 mod step_phases;
 mod stop;
 mod stuck;
+mod submit_gate;
 mod suite_budget;
 mod suite_builds;
 mod suites_schedule;
