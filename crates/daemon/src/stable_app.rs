@@ -404,6 +404,92 @@ pub fn executable(staged: Option<&Staged>, rt: &Runtimes, sha: &str) -> PathBuf 
     }
 }
 
+// ---- starting from the bundle whatever started us ---------------------------------------------
+
+/// Is `exe` the bundle's `masond`? Paths are compared after resolving links, so `/var` and
+/// `/private/var` (or a linked home directory) are the same place.
+pub fn is_bundle_exe(exe: &Path, target: &Target) -> bool {
+    let want = target.masond();
+    if exe == want {
+        return true;
+    }
+    match (exe.canonicalize(), want.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// What a runtime that was started from `exe` should exec instead, so that it runs from the
+/// configured bundle: `None` when it already does, when there is no bundle, or when the bundle
+/// cannot be installed (the daemon then runs from where it is, as before). The staged bundle is
+/// returned so a failed exec can put things back.
+///
+/// The launchd loader in `bootstrap/` is only ever replaced by hand, so an old one execs
+/// `runtimes/<sha>/masond` directly (the 2026-12-05 restart). The runtime it chose is the one
+/// that installs the bundle, whatever the loader's age. The loader has already recorded this
+/// start and picked the runtime (rolling back after three crashes in five minutes); the exec
+/// keeps the arguments, the pid and that record, so a runtime that keeps dying still rolls back.
+pub fn relaunch_target(cfg: &DaemonConfig, exe: &Path) -> Option<(PathBuf, Option<Staged>)> {
+    let sha = cfg.runtime_sha.as_deref()?;
+    let (target, _) = configured(cfg);
+    let target = target?;
+    if is_bundle_exe(exe, &target) {
+        return None;
+    }
+    let rt = Runtimes::new(&cfg.data_dir);
+    let staged = stage(cfg, &rt, sha);
+    staged.as_ref()?;
+    let to = executable(staged.as_ref(), &rt, sha);
+    if is_bundle_exe(&to, &target) {
+        Some((to, staged))
+    } else {
+        None
+    }
+}
+
+/// At start-up: if this runtime was not started from the configured bundle, exec the bundle's
+/// `masond` with the same arguments. Returns only when there is nothing to do or the exec failed.
+pub fn relaunch_in_bundle(cfg: &DaemonConfig) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some((to, staged)) = relaunch_target(cfg, &exe) else {
+        return;
+    };
+    tracing::info!(
+        "masond runs from {}, not the coordinator bundle: starting {} instead",
+        exe.display(),
+        to.display()
+    );
+    let mut cmd = Command::new(&to);
+    cmd.args(std::env::args_os().skip(1));
+    let err = mason_platform::process::replace_process(&mut cmd);
+    tracing::warn!(
+        "cannot start {}: {err}; running from {}",
+        to.display(),
+        exe.display()
+    );
+    if let Some(s) = &staged {
+        s.revert();
+    }
+}
+
+/// The path `masond` runs from when a bundle is configured and it is not that bundle's `masond`.
+pub fn off_bundle(cfg: &DaemonConfig) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    off_bundle_at(cfg, &exe).then(|| exe.display().to_string())
+}
+
+/// [`off_bundle`] for a daemon whose executable is `exe`.
+pub fn off_bundle_at(cfg: &DaemonConfig, exe: &Path) -> bool {
+    if cfg.runtime_sha.is_none() {
+        return false;
+    }
+    configured(cfg)
+        .0
+        .is_some_and(|target| !is_bundle_exe(exe, &target))
+}
+
 /// The warning for a coordinator whose `masond` is not on the internal disk. Pure.
 pub fn external_warning(exe: &Path, location: Location) -> Option<String> {
     (location == Location::External).then(|| {
