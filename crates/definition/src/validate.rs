@@ -449,7 +449,17 @@ pub fn contract_kind(c: State) -> Option<StepKind> {
 /// (`type`, `category`, `next`, `on_red`, `max_rounds`, `uses`, `when`, `join`).
 fn type_keys(k: StepType) -> &'static [&'static str] {
     match k {
-        StepType::Agent => &["agent", "model", "effort", "budget", "tools", "read_only"],
+        StepType::Agent => &[
+            "agent",
+            "model",
+            "effort",
+            "budget",
+            "tools",
+            "read_only",
+            "submit_gate",
+            "submit_gate_reds",
+            "submit_gate_suites",
+        ],
         StepType::Command => &["command", "budget"],
         StepType::Test => &[
             "command",
@@ -506,6 +516,15 @@ fn set_keys(s: &Step) -> Vec<&'static str> {
     }
     if s.repeat_new.is_some() {
         v.push("repeat_new");
+    }
+    if s.submit_gate.is_some() {
+        v.push("submit_gate");
+    }
+    if s.submit_gate_reds.is_some() {
+        v.push("submit_gate_reds");
+    }
+    if !s.submit_gate_suites.is_empty() {
+        v.push("submit_gate_suites");
     }
     v
 }

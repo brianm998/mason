@@ -5464,6 +5464,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .unwrap_or_default()
         .into_iter()
         .collect();
+    // What the submit gate proved on this very tree (#1670): the same suites with the same
+    // commands, so the step has nothing new to prove for them.
+    let gate_greens = crate::greenreuse::load(&c.task_dir());
     for sel in &sels {
         let name = sel.suite.name.clone();
         if !sel.selected {
@@ -5475,6 +5478,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Ok(s) => s,
             Err(why) => return c.fail(why),
         };
+        if let Some(g) = crate::greenreuse::gate_green(&gate_greens, &name, &tree.tree) {
+            let note = crate::greenreuse::gate_line(&name, g);
+            details.push(note.clone());
+            notes.push(note);
+            d.progress_sub(c.run, &name, None, forget_whole_total);
+            outcomes.push((name, SuiteOutcome::Reused));
+            continue;
+        }
         if let Some(s) = &since {
             // An identical tree is left to the exact-tree reuse below (#677).
             if (!s.paths.is_empty() || s.base_only > 0)
@@ -7227,7 +7238,7 @@ fn cap_debt_shards(suites: &mut [Suite], debt_units: u32) {
 }
 
 /// `[remote_runs] debt_units` when a project has no `[remote_runs]`.
-const DEFAULT_DEBT_UNITS: u32 = 4;
+const DEFAULT_DEBT_UNITS: u32 = crate::sched::DEFAULT_DEBT_CAP_UNITS;
 
 /// Hold what the definition's test step `uses` (`compile` and `test-suite` for MASON) while a
 /// debt runs, ranked in the debts band (behind all task work), so a payment queues like a
@@ -7242,6 +7253,8 @@ fn hold_for_debt(
     at: u64,
     suite: Option<&Suite>,
     debt_units: u32,
+    what: &str,
+    goes_on: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
         .steps
@@ -7301,10 +7314,10 @@ fn hold_for_debt(
     d.broker
         .acquire_beside(
             task,
-            &format!("debt #{debt} (behind task work)"),
+            &format!("{what} (behind task work)"),
             rank,
             needs,
-            &|| debt_wait_goes_on(d, debt),
+            goes_on,
             &mut |_| {},
         )
         .map(Some)
@@ -7766,6 +7779,8 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         row.at,
         suites.first(),
         debt_units,
+        &format!("debt #{debt}"),
+        &|| debt_wait_goes_on(d, debt),
     )?;
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
@@ -8489,6 +8504,31 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         .ok_or("no such task")?;
     let p = d.project(pid).ok_or("its project is gone")?.clone();
     let def = d.current_def(pid);
+    // The re-run is owed work, like a debt payment: its runner units come out of the `gha-debt`
+    // cap and are asked for in the debts band, behind every task's checks and test steps. Held
+    // for the whole re-run, under the first suite's needs.
+    let debt_units =
+        crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
+    let first = rows
+        .first()
+        .and_then(|r| def.testing.suite(&r.suite))
+        .cloned()
+        .map(|mut s| {
+            s.shards = s.shards.min(debt_units.max(1));
+            s
+        });
+    let _lease = hold_for_debt(
+        d,
+        &def,
+        &p.id,
+        task,
+        task.0,
+        now_ms(),
+        first.as_ref(),
+        debt_units,
+        &format!("debt ledger re-run for #{}", task.0),
+        &|| !d.is_shutting_down(),
+    )?;
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
@@ -8528,7 +8568,11 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         reuse: None,
         fail_first: false,
         stop: None,
-        cover: Cover::default(),
+        cover: Cover {
+            giver: _lease.as_ref().map(|l| l.giver()),
+            runners: _lease.as_ref().and_then(|l| l.granted_runners()),
+            ..Cover::default()
+        },
     };
     let tree = Tree {
         tree: git::run(&wt, &["rev-parse", "HEAD^{tree}"])

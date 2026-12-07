@@ -274,6 +274,20 @@ pub struct RoundFact {
     pub remote: Vec<String>,
 }
 
+/// A project whose landing lane is frozen on a red base, with the landing tasks waiting on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FreezeFact {
+    pub project: String,
+    pub tasks: Vec<u64>,
+    pub reason: String,
+    pub fix_task: Option<u64>,
+    pub since_ms: u64,
+}
+
+fn under_freeze(x: &Facts, t: &TaskFact) -> bool {
+    t.state == "landing" && x.freezes.iter().any(|f| f.tasks.contains(&t.id))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FailedFact {
     pub task: u64,
@@ -289,6 +303,8 @@ pub struct Facts {
     pub tasks: Vec<TaskFact>,
     /// Check rounds of tasks in a step (for `stuck:long`).
     pub rounds: Vec<RoundFact>,
+    /// Frozen landing lanes and the landing tasks waiting on each.
+    pub freezes: Vec<FreezeFact>,
     pub queued: u32,
     pub queued_oldest_ms: u64,
     pub running: u32,
@@ -535,6 +551,8 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             }
         }
         if t.is_step {
+            // A landing under a base freeze waits by design; failures:red names the freeze.
+            let frozen = under_freeze(x, t);
             let round = x.rounds.iter().find(|r| r.task == t.id);
             let rounds = round.map_or(0, |r| r.rounds);
             let hi = t.typical_hi_ms.unwrap_or(0);
@@ -557,7 +575,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 .saturating_sub(ci_progress);
             let too_long = working > long && !t.pool_wait;
             let too_many = rounds > l.checks_max;
-            if too_long || too_many {
+            if (too_long || too_many) && !frozen {
                 let mut ev = vec![
                     format!(
                         "in {} {} min, of which {} min waiting for capacity (a GitHub runner, a node or a slot); working {} min, limit {} min",
@@ -606,7 +624,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 None if t.state == "landing" => l.long_landing_min_ms.max(l.stuck_min_ms),
                 None => l.stuck_min_ms,
             };
-            if t.in_state_ms > limit && t.silent_ms >= l.stuck_min_ms && !t.pool_wait {
+            if t.in_state_ms > limit && t.silent_ms >= l.stuck_min_ms && !t.pool_wait && !frozen {
                 let (usual, why) = match t.typical_hi_ms {
                     Some(hi) => (
                         format!("usually at most {} min", mins(hi)),
@@ -845,12 +863,28 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     }
     for (what, ms) in &x.red {
         if *ms > l.red_ms {
+            let mut ev = vec![];
+            if let Some(fz) = what
+                .strip_prefix("landing:")
+                .and_then(|p| x.freezes.iter().find(|f| f.project == p))
+            {
+                ev.push(format!("cause: {}", fz.reason));
+                ev.push(format!(
+                    "{} landing tasks wait on the freeze: {}",
+                    fz.tasks.len(),
+                    list(&fz.tasks)
+                ));
+                ev.push(match fz.fix_task {
+                    Some(id) => format!("fix: task #{id}"),
+                    None => "fix: none filed yet, the base's red must be fixed".to_string(),
+                });
+            }
             out.push(f(
                 format!("failures:red:{what}"),
                 "failures",
                 Severity::Severe,
                 format!("{what} has been red for {} min", mins(*ms)),
-                vec![],
+                ev,
             ));
         }
     }
@@ -1419,6 +1453,61 @@ mod tests {
         t.pool_wait = true;
         t.waiting = Some(("a GitHub runner".into(), 3 * H));
         assert!(keys(&judge(&x(&t), &l())).contains(&"stuck:wait:11".to_string()));
+    }
+
+    fn frozen_facts(state: &str, id: u64, listed: &[u64]) -> Facts {
+        Facts {
+            tasks: vec![TaskFact {
+                id,
+                state: state.into(),
+                is_step: true,
+                in_state_ms: 3 * H,
+                silent_ms: 3 * H,
+                ..Default::default()
+            }],
+            freezes: vec![FreezeFact {
+                project: "mason".into(),
+                tasks: listed.to_vec(),
+                reason: "after batch #9 found the base red: x".into(),
+                fix_task: None,
+                since_ms: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_landing_under_a_freeze_is_not_stuck() {
+        let out = judge(&frozen_facts("landing", 5, &[5, 6]), &l());
+        assert!(keys(&out).is_empty(), "{:?}", keys(&out));
+        let mut x = frozen_facts("landing", 5, &[5]);
+        x.freezes.clear();
+        let k = keys(&judge(&x, &l()));
+        assert!(k.contains(&"stuck:task:5".to_string()), "{k:?}");
+    }
+
+    #[test]
+    fn a_freeze_not_listing_a_task_does_not_spare_it() {
+        let k = keys(&judge(&frozen_facts("developing", 5, &[5]), &l()));
+        assert!(k.contains(&"stuck:task:5".to_string()), "{k:?}");
+        let k = keys(&judge(&frozen_facts("landing", 5, &[6]), &l()));
+        assert!(k.contains(&"stuck:task:5".to_string()), "{k:?}");
+    }
+
+    #[test]
+    fn the_landing_red_finding_names_the_freeze() {
+        let mut x = frozen_facts("landing", 5, &[5, 6]);
+        x.red = vec![("landing:mason".into(), 10 * H)];
+        let out = judge(&x, &l());
+        let fnd = out
+            .iter()
+            .find(|f| f.key == "failures:red:landing:mason")
+            .expect("red finding");
+        let ev = fnd.evidence.join("\n");
+        assert!(ev.contains("2 landing tasks wait on the freeze"), "{ev}");
+        assert!(ev.contains("batch #9"), "{ev}");
+        assert!(ev.contains("none filed yet"), "{ev}");
+        assert_eq!(keys(&out), ["failures:red:landing:mason"]);
     }
 
     #[test]
