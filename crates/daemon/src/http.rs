@@ -895,6 +895,35 @@ async fn releases_version(
     }
 }
 
+/// `?project=NAME&train=T&by=day|week|month&release=TAG&other=1&since=MS`: download totals and
+/// buckets from the snapshot rows (decision 1786).
+async fn releases_downloads(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let Some(project) = q.get("project").cloned() else {
+        return Err(fail(StatusCode::BAD_REQUEST, "project is required"));
+    };
+    let ask = crate::releases::downloads::Query {
+        train: q.get("train").cloned(),
+        by: q.get("by").cloned(),
+        release: q.get("release").cloned(),
+        other: matches!(q.get("other").map(String::as_str), Some("1" | "true")),
+        since: q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0),
+    };
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::releases::downloads::downloads_json(&d2, &project, &ask))
+        .await
+        .map_err(pool_err)?;
+    match v {
+        Ok(v) => Ok(Json(v)),
+        Err(crate::releases::version::Error::Missing(m)) => Err(missing(m)),
+        Err(crate::releases::version::Error::Cannot(e)) => Err(fail(StatusCode::BAD_REQUEST, e)),
+    }
+}
+
 async fn releases_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     let w = d.world().map_err(store_err)?;
     crate::releases::show_json(&w, id)
@@ -5342,6 +5371,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases", get(releases_list))
         .route("/releases/last", get(releases_last))
         .route("/releases/version", get(releases_version))
+        .route("/releases/downloads", get(releases_downloads))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))
