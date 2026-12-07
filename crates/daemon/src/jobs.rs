@@ -6311,10 +6311,13 @@ fn agent_job(c: &Ctx) {
 
     // With the task's checks on GitHub, the agent's own shell refuses test runs (#704).
     // The shims are POSIX sh scripts: never on Windows (#704, #743).
-    let remote_shims = cfg!(unix)
+    // With `[nodes] coordinator_only`, every such agent's shell refuses builds as well.
+    let shims_on = cfg!(unix)
         && std::env::var("MASON_REMOTE_SHIM").as_deref() != Ok("off")
-        && matches!(kind, StepKind::Develop | StepKind::Review)
-        && crate::place::task_checks_on_github(&c.d, &c.project.id, c.task.0);
+        && matches!(kind, StepKind::Develop | StepKind::Review);
+    let coordinator_only = shims_on && c.d.nodes.cfg(&c.d.cfg.config_dir).coordinator_only;
+    let remote_shims = coordinator_only
+        || (shims_on && crate::place::task_checks_on_github(&c.d, &c.project.id, c.task.0));
     // How to wait for a command of its own (decision 1485).
     let prompt = if kind == StepKind::Develop && !review_task {
         format!("{prompt}\n\n{}", crate::ownwait::PROMPT_LINE)
@@ -6322,7 +6325,12 @@ fn agent_job(c: &Ctx) {
         prompt
     };
     let prompt = if remote_shims && kind == StepKind::Develop {
-        format!("{prompt}\n\n{}", crate::agentshim::PROMPT_LINE)
+        let line = if coordinator_only {
+            crate::agentshim::PROMPT_LINE_COORDINATOR
+        } else {
+            crate::agentshim::PROMPT_LINE
+        };
+        format!("{prompt}\n\n{line}")
     } else {
         prompt
     };
@@ -6348,6 +6356,7 @@ fn agent_job(c: &Ctx) {
         review_task,
         plan: plan.as_ref(),
         remote_shims,
+        coordinator_only,
         keep_note: &keep_note,
         parks: true,
     };
@@ -6391,6 +6400,8 @@ struct SessionInput<'a> {
     review_task: bool,
     plan: Option<&'a Value>,
     remote_shims: bool,
+    /// `[nodes] coordinator_only`: the shims refuse builds too.
+    coordinator_only: bool,
     /// Puts the one-shot retry note back when no session was launched.
     keep_note: &'a (dyn Fn() + Sync),
     /// May the session give its slot back while it waits on a command of its own? Not with
@@ -6451,6 +6462,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         review_task,
         plan,
         remote_shims,
+        coordinator_only,
         keep_note,
         parks,
     } = *input;
@@ -6743,7 +6755,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         spec.env.push((var.to_string(), e.clone()));
     }
     if remote_shims {
-        crate::agentshim::apply(&mut spec.env, &c.d.cfg.data_dir);
+        crate::agentshim::apply(&mut spec.env, &c.d.cfg.data_dir, coordinator_only);
     }
     // Only when the owner set a collector: the session exports its own spans and token counts
     // into this task's trace (s1417).

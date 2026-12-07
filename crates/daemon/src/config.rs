@@ -780,6 +780,9 @@ pub struct NodesCfg {
     /// `reconnect = "<command>"` of `[nodes.<name>]`: run by the daemon, as the owner, when that
     /// node is lost. It comes only from the owner's own `daemon.toml`.
     pub reconnect: std::collections::BTreeMap<String, String>,
+    /// `coordinator_only` (default false): this Mac only coordinates, and all builds, tests and
+    /// checks run on a node or on GitHub.
+    pub coordinator_only: bool,
 }
 
 impl Default for NodesCfg {
@@ -797,6 +800,7 @@ impl Default for NodesCfg {
             per_node: std::collections::BTreeMap::new(),
             llm: std::collections::BTreeMap::new(),
             reconnect: std::collections::BTreeMap::new(),
+            coordinator_only: false,
         }
     }
 }
@@ -926,6 +930,11 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                 cfg.push_runtime = v
                     .as_bool()
                     .ok_or("daemon.toml: nodes.push_runtime must be true or false")?
+            }
+            "coordinator_only" => {
+                cfg.coordinator_only = v
+                    .as_bool()
+                    .ok_or("daemon.toml: nodes.coordinator_only must be true or false")?
             }
             sub => {
                 let t = v.as_table_like().ok_or_else(|| {
@@ -3820,6 +3829,15 @@ mod tests {
         assert!(parse_nodes("[nodes]\npush_runtime = 1\n")
             .unwrap_err()
             .contains("nodes.push_runtime"));
+        assert!(!c.coordinator_only);
+        assert!(
+            parse_nodes("[nodes]\ncoordinator_only = true\n")
+                .unwrap()
+                .coordinator_only
+        );
+        assert!(parse_nodes("[nodes]\ncoordinator_only = 1\n")
+            .unwrap_err()
+            .contains("nodes.coordinator_only"));
         assert!(c.enabled && c.prefer == Prefer::Github);
         assert_eq!(c.static_hosts, ["studio.local:7425", "127.0.0.1:1"]);
         assert_eq!((c.status_every_s, c.lost_after_polls), (2, 3));
