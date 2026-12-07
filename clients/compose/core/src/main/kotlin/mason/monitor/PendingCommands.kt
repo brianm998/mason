@@ -133,6 +133,10 @@ internal fun MonitorModel.beginPending(c: Command): Command? {
 }
 
 internal fun MonitorModel.settle(r: CommandResult) {
+    try { settleOne(r) } finally { finishSkipBatch() }
+}
+
+private fun MonitorModel.settleOne(r: CommandResult) {
     val p = pending[r.id] ?: return
     pending = when {
         !r.ok -> {

@@ -1279,7 +1279,8 @@ private fun StageRows(model: MonitorModel, name: String) {
     var askAll by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     Section(SectionPages.title(name), name) {
         if (name == "testing" && rows.isNotEmpty()) {
-            Pill("Skip testing for all", modifier = Modifier.testTag("testing:skip-all")) { model.skipAllTests(rows) }
+            Pill(model.skipAllLabel(rows) ?: "Skip testing for all", modifier = Modifier.testTag("testing:skip-all"),
+                enabled = model.skipDisabledReason == null && !model.anySkipPending(rows)) { model.skipAllTests(rows) }
             (model.skipDisabledReason ?: model.skipNotice ?: model.lastResult)?.let {
                 Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("testing:skip-notice"))
             }
@@ -1314,7 +1315,8 @@ private fun StageRows(model: MonitorModel, name: String) {
                     theme.small(color = if (r.slow) theme.slow else theme.muted),
                 )
                 if (name == "testing" && model.canAct && "skip_test" in r.allowed_actions) {
-                    Pill("Skip testing", modifier = Modifier.testTag("testing:skip:${r.id}")) { model.skipTest(r.id, r.step) }
+                    PendingPill(model, r.id, "skip_test", "Skip testing", modifier = Modifier.testTag("testing:skip:${r.id}")) { model.skipTest(r.id, r.step) }
+                    model.actionError(r.id)?.let { Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("testing:skip-error:${r.id}")) }
                 }
                 if (name == "landing") LandNowButton(model, LandNowTarget.Task(r.id), model.canAct && "land_now" in r.allowed_actions)
                 if (name == "proposed" && model.canAct && "approve" in r.allowed_actions) {
