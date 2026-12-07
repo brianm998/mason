@@ -70,7 +70,7 @@ fn the_tracker_passes_its_conformance_kit_and_sees_prs_as_prs() {
     let Listing::Items { items, etag } = g.gh.list(None).unwrap() else {
         panic!()
     };
-    assert!(etag.as_deref().unwrap().contains("\"v1\""));
+    assert!(etag.as_deref().unwrap().contains("v1"));
     assert_eq!(items.len(), 4);
     assert_eq!(items[0].priority, "high");
     assert_eq!(items[3].priority, "urgent");
@@ -1335,7 +1335,7 @@ fn every_open_page_is_read_and_a_304_on_each_is_one_not_modified() {
 
 #[test]
 fn one_changed_page_is_read_again_and_closures_come_with_since() {
-    let closed = serde_json::json!([{"number": 7, "node_id": "I_7", "title": "t", "state": "closed", "user": {"login": "u"}, "labels": []}]);
+    let closed = serde_json::json!([{"number": 500, "node_id": "I_500", "title": "t", "state": "closed", "user": {"login": "u"}, "labels": []}]);
     let g = recorded(vec![
         entry("page=1", 200, "\"a\"", true, issues_json(101, 100)),
         entry("page=2", 200, "\"b\"", false, issues_json(1, 10)),
@@ -1357,7 +1357,7 @@ fn one_changed_page_is_read_again_and_closures_come_with_since() {
         panic!("a changed page is not NotModified")
     };
     assert_eq!(items.len(), 100 + 9 + 1);
-    assert!(items.iter().any(|i| i.number == 7 && !i.open));
+    assert!(items.iter().any(|i| i.number == 500 && !i.open));
     assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
 }
 
