@@ -444,6 +444,21 @@ pub struct HoldRow {
     pub approved_at: Option<u64>,
 }
 
+/// One release asset's cumulative download count, as seen at `seen_at` (ms) (#1974).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadRow {
+    pub project: String,
+    pub repo: String,
+    pub release_id: u64,
+    pub tag: String,
+    /// ms since the epoch; 0 when GitHub gave none.
+    pub published_at: u64,
+    pub asset_id: u64,
+    pub asset_name: String,
+    pub count: u64,
+    pub seen_at: u64,
+}
+
 /// A crash-service issue that got a task (s1418).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrashIntakeRow {
@@ -5571,6 +5586,105 @@ impl Store {
                 params![p, s, now_ms as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Record download snapshots: a row is written only when the asset is new for its project
+    /// or its count differs from the latest stored row. Returns how many were written.
+    pub fn record_download_snapshot(&self, rows: Vec<DownloadRow>) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let mut n = 0;
+            for r in &rows {
+                let last: Option<i64> = tx
+                    .query_row(
+                        "SELECT count FROM release_downloads
+                         WHERE project = ?1 AND repo = ?2 AND asset_id = ?3
+                         ORDER BY seen_at DESC, rowid DESC LIMIT 1",
+                        params![r.project, r.repo, r.asset_id as i64],
+                        |x| x.get(0),
+                    )
+                    .optional()?;
+                if last == Some(r.count as i64) {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO release_downloads(project, repo, release_id, tag, published_at,
+                        asset_id, asset_name, count, seen_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        r.project,
+                        r.repo,
+                        r.release_id as i64,
+                        r.tag,
+                        r.published_at as i64,
+                        r.asset_id as i64,
+                        r.asset_name,
+                        r.count as i64,
+                        r.seen_at as i64
+                    ],
+                )?;
+                n += 1;
+            }
+            tx.commit()?;
+            Ok(n)
+        })
+    }
+
+    /// A project's snapshot rows seen at or after `since_ms`, oldest first.
+    pub fn download_snapshots(
+        &self,
+        project: &str,
+        since_ms: u64,
+    ) -> Result<Vec<DownloadRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT project, repo, release_id, tag, published_at, asset_id, asset_name,
+                        count, seen_at
+                 FROM release_downloads WHERE project = ?1 AND seen_at >= ?2
+                 ORDER BY seen_at, rowid",
+            )?;
+            let rows = st.query_map(params![p, since_ms as i64], |r| {
+                Ok(DownloadRow {
+                    project: r.get(0)?,
+                    repo: r.get(1)?,
+                    release_id: r.get::<_, i64>(2)? as u64,
+                    tag: r.get(3)?,
+                    published_at: r.get::<_, i64>(4)? as u64,
+                    asset_id: r.get::<_, i64>(5)? as u64,
+                    asset_name: r.get(6)?,
+                    count: r.get::<_, i64>(7)? as u64,
+                    seen_at: r.get::<_, i64>(8)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Note that `repo`'s releases were read at `at` ms.
+    pub fn set_downloads_polled(&self, repo: &str, at: u64) -> Result<(), StoreError> {
+        let r = repo.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO release_downloads_polls(repo, polled_at) VALUES (?1,?2)",
+                params![r, at as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// When `repo`'s releases were last read (ms), if ever.
+    pub fn downloads_polled(&self, repo: &str) -> Result<Option<u64>, StoreError> {
+        let r = repo.to_string();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT polled_at FROM release_downloads_polls WHERE repo = ?1",
+                params![r],
+                |x| x.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|o| o.map(|v| v as u64))
         })
     }
 

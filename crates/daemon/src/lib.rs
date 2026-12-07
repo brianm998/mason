@@ -128,6 +128,7 @@ pub mod reboot;
 pub mod recovery;
 pub mod redwatch;
 pub mod release;
+pub mod release_downloads;
 pub mod releases;
 pub mod remote;
 pub mod remote_runs;
