@@ -7,6 +7,7 @@
 //! environment variables (`git_blips`, `ssh_keys`) and those in `.mason/serial-tests.txt`.
 
 #[path = "../support/mod.rs"]
+mod s1746_short_grant;
 mod support;
 
 mod abandoned_run;
