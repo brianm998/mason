@@ -895,6 +895,26 @@ async fn releases_version(
     }
 }
 
+/// `GET /releases/accounting?project=&train=`: the snapshot, never a computation (#1686).
+async fn releases_accounting(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    use crate::releases::version::Error;
+    let Some(project) = q.get("project") else {
+        return Err(fail(StatusCode::BAD_REQUEST, "project is required"));
+    };
+    match crate::releases::accounting::accounting_json(
+        &d,
+        project,
+        q.get("train").map(String::as_str),
+    ) {
+        Ok(v) => Ok(Json(v)),
+        Err(Error::Missing(m)) => Err(missing(m)),
+        Err(Error::Cannot(e)) => Err(fail(StatusCode::BAD_REQUEST, e)),
+    }
+}
+
 async fn releases_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     let w = d.world().map_err(store_err)?;
     crate::releases::show_json(&w, id)
@@ -5342,6 +5362,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases", get(releases_list))
         .route("/releases/last", get(releases_last))
         .route("/releases/version", get(releases_version))
+        .route("/releases/accounting", get(releases_accounting))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))

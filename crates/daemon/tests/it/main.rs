@@ -128,6 +128,7 @@ mod recovery;
 mod red_base;
 mod red_develop;
 mod registration;
+mod release_accounting;
 mod release_config;
 mod release_provider;
 mod release_version;
