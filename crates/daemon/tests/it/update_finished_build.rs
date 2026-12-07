@@ -89,6 +89,19 @@ fn an_update_waiting_for_compile_uses_a_runtime_that_appears_and_builds_nothing(
         curl(&s, "GET", &format!("/leases/{id}"), "")["state"] == "granted"
     });
 
+    // An external lease that is not polled is reaped, so the holder keeps polling until the end.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keeper = {
+        let (stop, port) = (stop.clone(), port(&s));
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = Command::new("curl")
+                    .args(["-s", &format!("http://127.0.0.1:{port}/leases/{id}")])
+                    .output();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        })
+    };
     // The update waits for the slot.
     let child = s
         .mason_cmd(&["update", "--check"])
@@ -140,6 +153,8 @@ fn an_update_waiting_for_compile_uses_a_runtime_that_appears_and_builds_nothing(
         curl(&s, "GET", &format!("/leases/{id}"), "")["state"],
         "granted"
     );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    keeper.join().unwrap();
 }
 
 // ---- a build handed to a node, with a fake node ------------------------------------------------------
@@ -236,7 +251,24 @@ mod fake_node {
         (w, fake, cfg)
     }
 
-    fn hold_compile(w: &W) -> u64 {
+    /// The compile slot held by someone else; an external lease that is not polled is reaped, so
+    /// a thread polls it until this goes out of scope.
+    struct Holder {
+        id: u64,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        keeper: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(k) = self.keeper.take() {
+                let _ = k.join();
+            }
+        }
+    }
+
+    fn hold_compile(w: &W) -> Holder {
         w.d.broker.set_limit("compile", 1).unwrap();
         let uses = std::collections::BTreeMap::from([("compile".to_string(), 1u32)]);
         let id = w.d.broker.lease_open("holder", &uses);
@@ -246,7 +278,21 @@ mod fake_node {
                 mason_daemon::sched::LeaseState::Granted { .. }
             )
         });
-        id
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let keeper = {
+            let (stop, broker) = (stop.clone(), w.d.broker.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = broker.lease_poll(id);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            })
+        };
+        Holder {
+            id,
+            stop,
+            keeper: Some(keeper),
+        }
     }
 
     fn go(w: &W, cfg: &UpdateCfg, would_wait: bool) -> Option<String> {
@@ -351,7 +397,7 @@ mod fake_node {
         // The slot is still the holder's, and the update's request is gone.
         assert_eq!(w.d.broker.compile_holders().len(), 1);
         assert!(matches!(
-            w.d.broker.lease_poll(holder),
+            w.d.broker.lease_poll(holder.id),
             mason_daemon::sched::LeaseState::Granted { .. }
         ));
     }
