@@ -254,6 +254,9 @@ def main():
     if not selected:
         rc, out = run(flags + ["--doc"] + filters + ["--", "--list"], root, env)
         docs = listing(out) if rc == 0 else None
+        # A package with only binaries has no doc tests: cargo says so and exits non-zero.
+        if docs is None and "no library targets found" in out:
+            docs = []
     if selected:
         doc_cmd = []
     elif docs is None:
