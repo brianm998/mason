@@ -318,6 +318,8 @@ fn main() {
             !mason_platform::process::is_alive(pid)
         });
     }
+    // A launchd loader older than the bundle support execs the runtime path: move into the bundle.
+    mason_daemon::stable_app::relaunch_in_bundle(&cfg);
     mason_daemon::stable_app::check_at_start(&cfg);
     if let Some(sha) = &cfg.runtime_sha {
         use mason_daemon::update::{Boots, Runtimes};

@@ -409,6 +409,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         x.syspolicyd_down = crate::attention::syspolicyd_running() == Some(false);
     }
     x.launch_blocked = frozen;
+    x.off_bundle = crate::stable_app::off_bundle(&d.cfg);
     // Compiles stuck in the kernel (a build directory too big to list), from one process table.
     if let Ok(o) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,stat=,etime=,time=,command="])
