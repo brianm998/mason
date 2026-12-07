@@ -7,7 +7,6 @@
 //! environment variables (`git_blips`, `ssh_keys`) and those in `.mason/serial-tests.txt`.
 
 #[path = "../support/mod.rs"]
-mod s1746_short_grant;
 mod support;
 
 mod abandoned_run;
@@ -148,6 +147,7 @@ mod run_check_beside;
 mod run_check_kinds;
 mod run_check_own_exits;
 mod runner_limit;
+mod s1746_short_grant;
 mod script_release;
 mod second_stage;
 mod selfguard;
