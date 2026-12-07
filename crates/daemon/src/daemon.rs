@@ -476,6 +476,7 @@ impl Daemon {
             crate::tracker::spawn(&d);
             crate::ci_watch::spawn(&d);
             crate::crash_intake::spawn(&d);
+            crate::owneraction::spawn(&d);
             crate::autoretry::spawn(&d);
             crate::closer::spawn(&d);
             crate::suites::spawn_debts(&d);

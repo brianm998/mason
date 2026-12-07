@@ -1982,6 +1982,21 @@ pub struct ServicesCfg {
     /// `[services.crash]`: the crash service whose new and regressed issues become
     /// proposed tasks (s1418).
     pub crash: Option<CrashCfg>,
+    /// `[services.secrets]`: the token that lists secret and variable names, so owner-action
+    /// tasks close themselves (#1694).
+    pub secrets: Option<SecretsCfg>,
+}
+
+/// `[services.secrets]` of the project file. Names only are ever read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretsCfg {
+    pub api: String,
+    /// `owner/name`.
+    pub repo: String,
+    /// `env:NAME` or `file:/path`, a token allowed to list secrets (`Secrets: read`).
+    pub token: String,
+    /// Seconds between two re-checks of the open owner-action tasks.
+    pub recheck_s: u64,
 }
 
 /// `[release]` of the project file: a plugin, or GitHub Actions.
@@ -2634,6 +2649,18 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             project: need(t, sec, "project")?,
             token: token(t, sec)?,
             poll_s: int(t, "poll_s", 900),
+        });
+    }
+    if let Some(v) = table("services").and_then(|s| s.get("secrets")) {
+        let sec = "services.secrets";
+        let t = v
+            .as_table_like()
+            .ok_or_else(|| format!("{id}: `[{sec}]` must be a table"))?;
+        out.secrets = Some(SecretsCfg {
+            api: get(t, "api").unwrap_or_else(|| "https://api.github.com".into()),
+            repo: need(t, sec, "repo")?,
+            token: token(t, sec)?,
+            recheck_s: int(t, "recheck_s", 900).max(1),
         });
     }
     Ok(out)
