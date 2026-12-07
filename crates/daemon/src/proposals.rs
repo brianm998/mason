@@ -704,8 +704,9 @@ pub fn edit(
     if t.state != State::Proposed {
         return Err((409, format!("task #{task} has started or is decided ({:?}); only a task waiting for you can be edited", t.state)));
     }
+    let changing = title.is_some();
     let title = title.map_or_else(|| t.title.clone(), |s| s.trim().to_string());
-    if title.is_empty() || title.chars().count() > 120 {
+    if title.is_empty() || (changing && title.chars().count() > 120) {
         return Err((400, "title must be 1 to 120 characters".into()));
     }
     let Some(row) = row else {

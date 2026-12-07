@@ -127,8 +127,9 @@ pub struct Tier {
     pub ci: Option<String>,
     /// `freeze` on the post-land tier: a red stops landing but for fixes.
     pub on_red: Option<String>,
-    /// `where = "local" | "github"`: where the tier's checks run. `None`: the tier's default
-    /// (the lint tier runs on this Mac, #806).
+    /// `where = "local" | "remote" | "github"`: where the tier's checks run. `None`: the tier's
+    /// default (the lint tier runs on this Mac, #806). `remote` and `github` are the same: the
+    /// project's placement decides between GitHub and a paired node.
     pub place: Option<String>,
     /// `narrow = true` on the `batch` tier (s804): the batch runs each suite's narrowed selection
     /// over its union, not the whole suite, while the scheduled full test backs it.
@@ -166,11 +167,33 @@ pub struct LandingConfig {
     /// `[ci.local]`: a CI job name and the local suites that cover it. A red confined to
     /// mapped jobs is searched for locally (the culprit), not with more CI runs.
     pub ci_local: std::collections::BTreeMap<String, Vec<String>>,
-    /// `floor_where = "local" | "github"` (#816): where the build floor runs. `None` is local.
+    /// `floor_where = "local" | "remote" | "github"` (#816): where the build floor runs. `None`
+    /// is local. `remote` and `github` are the same: GitHub or a node, as placement decides.
     pub floor_where: Option<String>,
     /// `full_test_max_age` (s804): how long a green full test may stand, with untested commits
     /// since, before narrowed batches go back to the whole suite. `None`: 36 h.
     pub full_test_max_age: Option<Duration>,
+    /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
+    /// push. `After` lands a task whose own test step ran on the current base alone, with only
+    /// the lint tier and a build, and runs the other tiers on the new tip.
+    pub verify: Verify,
+}
+
+/// When the heavy tiers run for a task that qualifies to land alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Verify {
+    #[default]
+    Before,
+    After,
+}
+
+impl Verify {
+    pub fn name(self) -> &'static str {
+        match self {
+            Verify::Before => "before",
+            Verify::After => "after",
+        }
+    }
 }
 
 impl Default for LandingConfig {
@@ -196,11 +219,23 @@ impl Default for LandingConfig {
             ci_local: Default::default(),
             floor_where: None,
             full_test_max_age: None,
+            verify: Verify::Before,
         }
     }
 }
 
+/// Does a `where` / `floor_where` value send the work off this Mac? `remote` and `github` both
+/// do, and mean the same: the project's placement picks GitHub or a paired node.
+pub fn is_remote(place: Option<&str>) -> bool {
+    matches!(place, Some("remote" | "github"))
+}
+
 impl LandingConfig {
+    /// Does the build floor go to the project's remote placement (`floor_where`)?
+    pub fn floor_remote(&self) -> bool {
+        is_remote(self.floor_where.as_deref())
+    }
+
     pub fn tier(&self, name: &str) -> Option<&Tier> {
         self.tiers.iter().find(|t| t.name == name)
     }
@@ -260,6 +295,7 @@ const TOP: &[&str] = &[
     "ci",
     "floor_where",
     "full_test_max_age",
+    "verify",
 ];
 
 /// Read a `landing.toml`. `Err` lists every problem, each naming its key.
@@ -304,9 +340,14 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
                 Some(n) if (1..=20).contains(&n) => c.max_fold = n as u32,
                 _ => p.push("max_fold: must be a whole number from 1 to 20".into()),
             },
+            "verify" => match v.as_str() {
+                Some("before") => c.verify = Verify::Before,
+                Some("after") => c.verify = Verify::After,
+                _ => p.push("verify: must be \"before\" or \"after\"".into()),
+            },
             "floor_where" => match v.as_str() {
-                Some(w @ ("local" | "github")) => c.floor_where = Some(w.into()),
-                _ => p.push("floor_where: must be \"local\" or \"github\"".into()),
+                Some(w @ ("local" | "remote" | "github")) => c.floor_where = Some(w.into()),
+                _ => p.push("floor_where: must be \"local\", \"remote\" or \"github\"".into()),
             },
             "full_test_max_age" => match v.as_str().and_then(parse_duration) {
                 Some(d) if d >= Duration::from_secs(3600) => c.full_test_max_age = Some(d),
@@ -391,9 +432,11 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
                                     }
                                 },
                                 "where" => match tv.as_str() {
-                                    Some(w @ ("local" | "github")) => tier.place = Some(w.into()),
+                                    Some(w @ ("local" | "remote" | "github")) => {
+                                        tier.place = Some(w.into())
+                                    }
                                     _ => p.push(format!(
-                                        "tier[{i}].where: must be \"local\" or \"github\""
+                                        "tier[{i}].where: must be \"local\", \"remote\" or \"github\""
                                     )),
                                 },
                                 other => p.push(format!("tier[{i}]: unknown key `{other}`")),
@@ -605,6 +648,47 @@ mod tests {
             let e = parse(text).unwrap_err();
             assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
         }
+    }
+
+    #[test]
+    fn where_and_floor_where_take_local_remote_or_github_and_refuse_the_rest() {
+        let tier =
+            |w: &str| format!("[[tier]]\nname = \"lint\"\nsuites = [\"a\"]\nwhere = \"{w}\"\n");
+        for (w, remote) in [("local", false), ("remote", true), ("github", true)] {
+            let c = parse(&tier(w)).unwrap();
+            assert_eq!(c.tier("lint").unwrap().place.as_deref(), Some(w));
+            assert_eq!(is_remote(c.tier("lint").unwrap().place.as_deref()), remote);
+            let c = parse(&format!("floor_where = \"{w}\"\n")).unwrap();
+            assert_eq!(c.floor_where.as_deref(), Some(w));
+            assert_eq!(c.floor_remote(), remote);
+        }
+        assert!(!parse("").unwrap().floor_remote());
+        let want = "must be \"local\", \"remote\" or \"github\"";
+        let e = parse(&tier("node")).unwrap_err();
+        assert!(
+            e.iter()
+                .any(|x| x.contains("tier[0].where") && x.contains(want)),
+            "{e:?}"
+        );
+        let e = parse("floor_where = \"node\"\n").unwrap_err();
+        assert!(
+            e.iter()
+                .any(|x| x.contains("floor_where") && x.contains(want)),
+            "{e:?}"
+        );
+        assert!(parse("floor_where = 1\n").is_err());
+    }
+
+    #[test]
+    fn verify_reads_before_or_after_and_defaults_to_before() {
+        assert_eq!(parse("").unwrap().verify, Verify::Before);
+        assert_eq!(
+            parse("verify = \"before\"\n").unwrap().verify,
+            Verify::Before
+        );
+        assert_eq!(parse("verify = \"after\"\n").unwrap().verify, Verify::After);
+        assert!(parse("verify = \"later\"\n").is_err());
+        assert!(parse("verify = 1\n").is_err());
     }
 
     #[test]
