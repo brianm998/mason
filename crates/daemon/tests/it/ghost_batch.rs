@@ -31,7 +31,11 @@ fn the_start_sweep_abandons_unfinished_batches_without_any_task_landing() {
         .set_batch(id, "verifying", "", "", "", "", false, 2_000)
         .unwrap();
     // No task was submitted to land: no coordinator exists for the project.
-    assert!(w.d.landing().queued(w.d.project_id_by_name("scratch").unwrap()).is_empty());
+    assert!(w
+        .d
+        .landing()
+        .queued(w.d.project_id_by_name("scratch").unwrap())
+        .is_empty());
     landing::abandon_left_behind(&w.d);
     let b = w.d.store.batch(id).unwrap().unwrap();
     assert!(b.finished_at.is_some(), "{b:?}");

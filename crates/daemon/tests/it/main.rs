@@ -67,6 +67,7 @@ mod fetch_stall;
 mod foreign_instructions;
 mod gates;
 mod gha_hop;
+mod ghost_batch;
 mod health;
 mod history_cap;
 mod host_loss;

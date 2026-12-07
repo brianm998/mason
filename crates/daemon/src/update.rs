@@ -1,71 +1,3 @@
-/// The store rows of the batches the landing state is running now: the set the takeover
-/// waits for (`busy_projects`). A row left unfinished by a dead daemon is not one (#2014).
-fn live_batches(d: &Daemon) -> Vec<mason_store::BatchRow> {
-    let busy: Vec<String> = d
-        .landing
-        .busy_projects()
-        .into_iter()
-        .filter_map(|p| d.project(p).map(|c| c.id.clone()))
-        .collect();
-    d.store
-        .batches(None, 200)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|b| b.finished_at.is_none() && busy.contains(&b.project))
-        .collect()
-}
-
-/// The running landing batches, as `<project> #<batch> (<phase>)`.
-pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
-    live_batches(d)
-        .into_iter()
-        .map(|b| {
-            let ci = d
-                .landing
-                .ci
-                .get(b.id)
-                .map(|c| format!(", {}", crate::batch_ci::wait_text(&c)))
-                .unwrap_or_default();
-            format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
-        })
-        .collect()
-}
-
-/// The running batches already landing (`promoting`), as `<project> #<batch>`.
-fn promoting_batches(d: &Daemon) -> Vec<String> {
-    live_batches(d)
-        .into_iter()
-        .filter(|b| b.phase == "promoting")
-        .map(|b| format!("{} #{}", b.project, b.id))
-        .collect()
-}
-
-/// Where a takeover whose wait has run out stands with the batches already promoting.
-#[derive(Debug, PartialEq, Eq)]
-enum Grace {
-    /// None is promoting: take over.
-    None,
-    /// The grace has just begun or still runs.
-    Waiting(Duration),
-    /// The grace is over: abandon.
-    Over,
-}
-
-/// The grace of a takeover past its deadline (`takeover_promote_grace_s`). `started` holds the
-/// moment it began; `now` is given, so tests need no clock.
-fn grace_step(started: &mut Option<Instant>, now: Instant, grace: Duration, promoting: bool) -> Grace {
-    if !promoting {
-        return Grace::None;
-    }
-    let t = *started.get_or_insert(now);
-    let spent = now.saturating_duration_since(t);
-    if spent >= grace {
-        Grace::Over
-    } else {
-        Grace::Waiting(grace - spent)
-    }
-}
-
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Self-reload and updates (Part 15). New code runs from an immutable build in
@@ -2070,13 +2002,27 @@ pub fn start_monitor_build(d: &Arc<Daemon>, kind: MonitorKind) -> Result<(), Str
     Ok(())
 }
 
-/// The unfinished landing batches, as `<project> #<batch> (<phase>)`.
-pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
+/// The store rows of the batches the landing state is running now: the set the takeover
+/// waits for (`busy_projects`). A row left unfinished by a dead daemon is not one (#2014).
+fn live_batches(d: &Daemon) -> Vec<mason_store::BatchRow> {
+    let busy: Vec<String> = d
+        .landing
+        .busy_projects()
+        .into_iter()
+        .filter_map(|p| d.project(p).map(|c| c.id.clone()))
+        .collect();
     d.store
         .batches(None, 200)
         .unwrap_or_default()
         .into_iter()
-        .filter(|b| b.finished_at.is_none())
+        .filter(|b| b.finished_at.is_none() && busy.contains(&b.project))
+        .collect()
+}
+
+/// The running landing batches, as `<project> #<batch> (<phase>)`.
+pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
+    live_batches(d)
+        .into_iter()
         .map(|b| {
             let ci = d
                 .landing
@@ -2087,6 +2033,46 @@ pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
             format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
         })
         .collect()
+}
+
+/// The running batches already landing (`promoting`), as `<project> #<batch>`.
+fn promoting_batches(d: &Daemon) -> Vec<String> {
+    live_batches(d)
+        .into_iter()
+        .filter(|b| b.phase == "promoting")
+        .map(|b| format!("{} #{}", b.project, b.id))
+        .collect()
+}
+
+/// Where a takeover whose wait has run out stands with the batches already promoting.
+#[derive(Debug, PartialEq, Eq)]
+enum Grace {
+    /// None is promoting: take over.
+    None,
+    /// The grace has just begun or still runs.
+    Waiting(Duration),
+    /// The grace is over: abandon.
+    Over,
+}
+
+/// The grace of a takeover past its deadline (`takeover_promote_grace_s`). `started` holds the
+/// moment it began; `now` is given, so tests need no clock.
+fn grace_step(
+    started: &mut Option<Instant>,
+    now: Instant,
+    grace: Duration,
+    promoting: bool,
+) -> Grace {
+    if !promoting {
+        return Grace::None;
+    }
+    let t = *started.get_or_insert(now);
+    let spent = now.saturating_duration_since(t);
+    if spent >= grace {
+        Grace::Over
+    } else {
+        Grace::Waiting(grace - spent)
+    }
 }
 
 /// The running checks and test-step suites, as `#1291 check (exit-scripts, marmot, 12 min)`.
@@ -2149,10 +2135,11 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             .unwrap_or_else(|e| e.into_inner())
             .wait = None;
     };
-    let grace = Duration::from_secs(UpdateCfg::load(&d.cfg.config_dir).map_or(
-        DEFAULT_TAKEOVER_PROMOTE_GRACE_S,
-        |c| c.takeover_promote_grace_s,
-    ));
+    let grace = Duration::from_secs(
+        UpdateCfg::load(&d.cfg.config_dir).map_or(DEFAULT_TAKEOVER_PROMOTE_GRACE_S, |c| {
+            c.takeover_promote_grace_s
+        }),
+    );
     let mut grace_at: Option<Instant> = None;
     let mut grace_said: Option<String> = None;
     let mut window_at: Option<Instant> = None;
