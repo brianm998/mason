@@ -254,7 +254,8 @@ def main():
     if not selected:
         rc, out = run(flags + ["--doc"] + filters + ["--", "--list"], root, env)
         docs = listing(out) if rc == 0 else None
-    if selected:
+    if selected or (docs is None and "no library targets found" in out):
+        # No library in the selected packages (a binary-only package): there are no doc tests.
         doc_cmd = []
     elif docs is None:
         doc_cmd = [] if shard_of([], "doc-tests", shards) != shard else \
