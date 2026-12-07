@@ -9712,11 +9712,7 @@ mod reuse_tests {
             Case::pass(n)
         }
         fn fail(n: &str) -> Case {
-            Case {
-                name: n.into(),
-                status: Status::Fail,
-                ms: None,
-            }
+            Case::fail(n, "failed")
         }
 
         fn first() -> Results {
@@ -9782,9 +9778,11 @@ mod reuse_tests {
 
         #[test]
         fn rerun_command_runs_exactly_the_given_scripts() {
-            let mut s = suite_named("exit-scripts");
-            s.command = "bash scripts/run-changed-exit-scripts.sh".into();
-            s.rerun = None;
+            let s = Suite::new(
+                "exit-scripts",
+                "bash scripts/run-changed-exit-scripts.sh",
+                mason_testing::ParserKind::Regex,
+            );
             let c = rerun_command(&s, &strs(&["s244", "s299 (over 900 s)"]), false);
             assert_eq!(
                 c,
