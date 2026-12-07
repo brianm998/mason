@@ -11,6 +11,10 @@
 //!   waiting on a MASON lease (a nested `mason run`), which is waiting its
 //!   turn, not stuck.
 //!
+//! Held or waiting time is not silence: while any member of the tree is held by the heat
+//! shed or waiting on a lease, the silence clock restarts every reading, so after the hold
+//! the tree gets the full `cont_after` / `kill_after` again.
+//!
 //! A process the heat shed (`shed.rs`) holds stopped is held on purpose: its tree counts as
 //! waiting (spared, never killed) and the process is not continued here.
 //!
@@ -49,6 +53,8 @@ impl Thresholds {
 #[derive(Clone, Debug)]
 pub struct State {
     last_progress: u64,
+    /// The last real progress (output or CPU), unaffected by holds.
+    real_progress: u64,
     cpu: Option<u64>,
     bytes: u64,
     last_cont: Option<u64>,
@@ -58,6 +64,7 @@ impl State {
     pub fn new(now: u64) -> State {
         State {
             last_progress: now,
+            real_progress: now,
             cpu: None,
             bytes: 0,
             last_cont: None,
@@ -98,9 +105,17 @@ pub fn tick(
     // CPU that went down is a process that ended: that is movement too.
     if st.cpu != Some(cpu) || bytes != st.bytes {
         st.last_progress = now;
+        st.real_progress = now;
     }
     st.cpu = Some(cpu);
     st.bytes = bytes;
+    // A hold restarts the silence clock; the spared count still marks a hold that
+    // covered a silence long enough to kill.
+    if tree.iter().any(|p| waiting.contains(&p.pid)) {
+        st.last_progress = now;
+        let quiet = now.saturating_sub(st.real_progress);
+        return (th.kill_after_ms > 0 && quiet >= th.kill_after_ms).then_some(Action::Spared);
+    }
     let silent = st.silent_ms(now);
     let stopped: Vec<u32> = tree.iter().filter(|p| p.stopped).map(|p| p.pid).collect();
     if th.cont_after_ms > 0
@@ -114,11 +129,7 @@ pub fn tick(
         return Some(Action::Cont(stopped));
     }
     if th.kill_after_ms > 0 && silent >= th.kill_after_ms {
-        return Some(if tree.iter().any(|p| waiting.contains(&p.pid)) {
-            Action::Spared
-        } else {
-            Action::Kill(silent)
-        });
+        return Some(Action::Kill(silent));
     }
     None
 }
@@ -342,20 +353,31 @@ mod tests {
             tick(&mut st, &TH, 1000, &procs, 10, 0, &waiting),
             Some(Action::Spared)
         );
+        // The wait ended: the clock restarted at 1000.
         assert_eq!(
-            tick(&mut st, &TH, 1000, &procs, 10, 0, &HashSet::new()),
-            Some(Action::Kill(1000))
+            tick(&mut st, &TH, 1299, &procs, 10, 0, &HashSet::new()),
+            None
+        );
+        assert_eq!(
+            tick(&mut st, &TH, 1300, &procs, 10, 0, &HashSet::new()),
+            Some(Action::Kill(300))
         );
     }
 
     #[test]
-    fn a_waiting_tree_is_still_continued_when_stopped() {
+    fn a_waiting_tree_is_not_continued_while_it_waits_but_is_after_the_wait() {
         let procs = [p(10, 1, 5, false), p(11, 10, 0, true)];
         let mut st = State::new(0);
         let waiting = HashSet::from([11]);
         tick(&mut st, &TH, 0, &procs, 10, 0, &waiting);
         assert_eq!(
             tick(&mut st, &TH, 1000, &procs, 10, 0, &waiting),
+            Some(Action::Spared)
+        );
+        let none = HashSet::new();
+        assert_eq!(tick(&mut st, &TH, 1099, &procs, 10, 0, &none), None);
+        assert_eq!(
+            tick(&mut st, &TH, 1100, &procs, 10, 0, &none),
             Some(Action::Cont(vec![11]))
         );
     }
@@ -381,8 +403,9 @@ mod tests {
             Some(Action::Spared)
         );
         let mut st = State::new(0);
-        tick(&mut st, &TH, 0, &procs, 10, 0, &held);
-        let Some(Action::Cont(pids)) = tick(&mut st, &TH, 100, &procs, 10, 0, &held) else {
+        let only13 = HashSet::new();
+        tick(&mut st, &TH, 0, &procs, 10, 0, &only13);
+        let Some(Action::Cont(pids)) = tick(&mut st, &TH, 100, &procs, 10, 0, &only13) else {
             panic!("expected a continue")
         };
         assert_eq!(unheld(pids, &held), vec![13]);
@@ -424,5 +447,50 @@ mod tests {
             "stalled: no output or CPU for 30 min"
         );
         assert_eq!(stalled_text(2_000), "stalled: no output or CPU for 2 s");
+    }
+
+    #[test]
+    fn a_hold_is_not_silence_heat_shed_or_lease_wait() {
+        let th = Thresholds {
+            cont_after_ms: 0,
+            kill_after_ms: 300,
+        };
+        let procs = [p(10, 1, 5, false), p(11, 10, 0, true)];
+        for held in [HashSet::from([11]), HashSet::from([10])] {
+            let none = HashSet::new();
+            let mut st = State::new(0);
+            tick(&mut st, &th, 0, &procs, 10, 0, &held);
+            for now in [400, 1000, 5000, 9000] {
+                assert_eq!(
+                    tick(&mut st, &th, now, &procs, 10, 0, &held),
+                    Some(Action::Spared)
+                );
+            }
+            // The hold ends: the tree gets the whole kill_after again.
+            assert_eq!(tick(&mut st, &th, 9001, &procs, 10, 0, &none), None);
+            assert_eq!(tick(&mut st, &th, 9299, &procs, 10, 0, &none), None);
+            assert_eq!(
+                tick(&mut st, &th, 9300, &procs, 10, 0, &none),
+                Some(Action::Kill(300))
+            );
+        }
+    }
+
+    #[test]
+    fn a_tree_with_no_hold_is_continued_and_killed_as_before() {
+        let procs = [p(10, 1, 5, false), p(11, 10, 0, true)];
+        let none = HashSet::new();
+        let mut st = State::new(0);
+        tick(&mut st, &TH, 0, &procs, 10, 0, &none);
+        assert_eq!(tick(&mut st, &TH, 99, &procs, 10, 0, &none), None);
+        assert_eq!(
+            tick(&mut st, &TH, 100, &procs, 10, 0, &none),
+            Some(Action::Cont(vec![11]))
+        );
+        let plain = [p(10, 1, 5, false)];
+        assert_eq!(
+            tick(&mut st, &TH, 300, &plain, 10, 0, &none),
+            Some(Action::Kill(300))
+        );
     }
 }
