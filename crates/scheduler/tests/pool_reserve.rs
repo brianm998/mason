@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A waiting runner request sets its units aside for `pool_reserve_max_s` only (#1960).
+//! The planner is pure: `now` is driven directly, nothing sleeps.
+
+use mason_scheduler::{explain, Kind, Ledger, Needs, Rank};
+
+const MIN: u64 = 60_000;
+
+fn rank(started: u64, id: u64) -> Rank {
+    Rank::new(false, 1, 1, started, id, false)
+}
+
+fn gha(units: u32) -> Needs {
+    Needs::of(&[("gha", units)])
+}
+
+/// Pool of 18, 14 in use by others.
+fn nearly_full() -> (Ledger, u64) {
+    let mut l = Ledger::new();
+    l.set_capacity("gha", 18, Kind::Pool);
+    l.set_capacity("gha-macos", 4, Kind::Pool);
+    let others = l.adopt(gha(14), "others", 0);
+    l.set_pool_reserve_max(Some(10 * MIN));
+    (l, others)
+}
+
+#[test]
+fn a_smaller_request_passes_a_big_head_only_after_the_reservation_lapses() {
+    let (mut l, others) = nearly_full();
+    let head = l.submit(rank(1, 1), gha(8), "check #1624", 0);
+    let small = l.submit(rank(2, 2), gha(4), "test step", 1);
+    // Before the bound the head sets 8 aside: 4 free minus 8 reserved leaves nothing.
+    let p = l.schedule(5 * MIN, None, None);
+    assert!(p.grants.is_empty(), "{p:?}");
+    assert_eq!(p.waits[&head].reserve_lapsed_ms, None);
+    // After it the 4 fits in what is free and is granted; the head keeps its place.
+    let p = l.schedule(11 * MIN, None, None);
+    assert_eq!(p.grants, vec![small], "{p:?}");
+    let w = &p.waits[&head];
+    assert_eq!(w.reserve_lapsed_ms, Some(11 * MIN));
+    assert_eq!(w.passed_by, 1);
+    let text = explain(w, 11 * MIN);
+    assert!(text.contains("reserving lapsed after 11 min"), "{text}");
+    assert!(text.contains("passed by 1 smaller requests"), "{text}");
+    // Others end: 14 + 4 held, then 14 freed leaves 14 free; the head is granted at once.
+    l.release(others);
+    let p = l.schedule(12 * MIN, None, None);
+    assert_eq!(p.grants, vec![head], "{p:?}");
+}
+
+#[test]
+fn a_flexible_head_is_granted_what_is_free_at_once() {
+    let (mut l, _) = nearly_full();
+    let head = l.submit(rank(1, 1), gha(8).flexible(), "check #1624", 0);
+    let p = l.schedule(MIN, None, None);
+    assert_eq!(p.grants, vec![head], "{p:?}");
+    assert_eq!(p.flexed[&head]["gha"], 4);
+}
+
+#[test]
+fn without_a_bound_the_reservation_holds() {
+    let (mut l, _) = nearly_full();
+    l.set_pool_reserve_max(None);
+    l.submit(rank(1, 1), gha(8), "check", 0);
+    l.submit(rank(2, 2), gha(4), "step", 1);
+    let p = l.schedule(100 * MIN, None, None);
+    assert!(p.grants.is_empty(), "{p:?}");
+}
