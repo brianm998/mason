@@ -2,7 +2,7 @@
 
 import AppKit
 import MasonProtocol
-import MonitorCore
+@testable import MonitorCore
 import SwiftUI
 import XCTest
 
