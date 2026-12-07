@@ -171,6 +171,27 @@ pub struct LandingConfig {
     /// `full_test_max_age` (s804): how long a green full test may stand, with untested commits
     /// since, before narrowed batches go back to the whole suite. `None`: 36 h.
     pub full_test_max_age: Option<Duration>,
+    /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
+    /// push. `After` lands a task whose own test step ran on the current base alone, with only
+    /// the lint tier and a build, and runs the other tiers on the new tip.
+    pub verify: Verify,
+}
+
+/// When the heavy tiers run for a task that qualifies to land alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Verify {
+    #[default]
+    Before,
+    After,
+}
+
+impl Verify {
+    pub fn name(self) -> &'static str {
+        match self {
+            Verify::Before => "before",
+            Verify::After => "after",
+        }
+    }
 }
 
 impl Default for LandingConfig {
@@ -196,6 +217,7 @@ impl Default for LandingConfig {
             ci_local: Default::default(),
             floor_where: None,
             full_test_max_age: None,
+            verify: Verify::Before,
         }
     }
 }
@@ -260,6 +282,7 @@ const TOP: &[&str] = &[
     "ci",
     "floor_where",
     "full_test_max_age",
+    "verify",
 ];
 
 /// Read a `landing.toml`. `Err` lists every problem, each naming its key.
@@ -303,6 +326,11 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
             "max_fold" => match v.as_integer() {
                 Some(n) if (1..=20).contains(&n) => c.max_fold = n as u32,
                 _ => p.push("max_fold: must be a whole number from 1 to 20".into()),
+            },
+            "verify" => match v.as_str() {
+                Some("before") => c.verify = Verify::Before,
+                Some("after") => c.verify = Verify::After,
+                _ => p.push("verify: must be \"before\" or \"after\"".into()),
             },
             "floor_where" => match v.as_str() {
                 Some(w @ ("local" | "github")) => c.floor_where = Some(w.into()),
@@ -605,6 +633,18 @@ mod tests {
             let e = parse(text).unwrap_err();
             assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
         }
+    }
+
+    #[test]
+    fn verify_reads_before_or_after_and_defaults_to_before() {
+        assert_eq!(parse("").unwrap().verify, Verify::Before);
+        assert_eq!(
+            parse("verify = \"before\"\n").unwrap().verify,
+            Verify::Before
+        );
+        assert_eq!(parse("verify = \"after\"\n").unwrap().verify, Verify::After);
+        assert!(parse("verify = \"later\"\n").is_err());
+        assert!(parse("verify = 1\n").is_err());
     }
 
     #[test]

@@ -146,6 +146,10 @@ fn answer_body(a: &Answer, actor: &str) -> Value {
     if !a.context.trim().is_empty() {
         b["context"] = json!(a.context);
     }
+    // A steps_run that is not a JSON object is left out, so the daemon's own check never sees it.
+    if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(&a.steps_run) {
+        b["steps_run"] = v;
+    }
     b
 }
 
@@ -1254,10 +1258,26 @@ mod tests {
             answer: "2".into(),
             card_hash: "h".into(),
             context: String::new(),
+            steps_run: String::new(),
         };
         assert!(answer_body(&a, "me").get("context").is_none());
         a.context = "the flaky one".into();
         assert_eq!(answer_body(&a, "me")["context"], "the flaky one");
+    }
+
+    #[test]
+    fn an_answer_carries_steps_run_only_when_it_is_a_json_object() {
+        let mut a = Answer {
+            task: 1,
+            answer: "2".into(),
+            card_hash: "h".into(),
+            ..Default::default()
+        };
+        assert!(answer_body(&a, "me").get("steps_run").is_none());
+        a.steps_run = "not json".into();
+        assert!(answer_body(&a, "me").get("steps_run").is_none());
+        a.steps_run = r#"{"version":1,"steps":[{"status":"done"}]}"#.into();
+        assert_eq!(answer_body(&a, "me")["steps_run"]["version"], 1);
     }
 
     use super::*;
