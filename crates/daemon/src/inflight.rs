@@ -129,23 +129,35 @@ impl Daemon {
     pub fn cap_alerts(&self, w: &World, now: u64) -> Vec<(String, String, String)> {
         let runners = self.broker.runners();
         let mut out = vec![];
+        // Counted before the lock is taken: the file hold asks git, and every monitor view's
+        // header comes through here, so a view must not wait on another one's count.
+        let counted: Vec<_> = self
+            .projects()
+            .into_iter()
+            .map(|(pid, p)| {
+                let at_cap = self.in_flight_hold(w, pid).is_some();
+                let held = if at_cap {
+                    w.tasks
+                        .values()
+                        .filter(|t| {
+                            t.project == pid
+                                && t.state == State::Queued
+                                && self.check_hold(w, t).is_none()
+                                && self.file_hold(w, t).is_none()
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                (pid, p, held)
+            })
+            .collect();
         let mut since = self
             .cap_held_since
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut keep = vec![];
-        for (pid, p) in self.projects() {
-            let held = w
-                .tasks
-                .values()
-                .filter(|t| {
-                    t.project == pid
-                        && t.state == State::Queued
-                        && self.in_flight_hold(w, pid).is_some()
-                        && self.check_hold(w, t).is_none()
-                        && self.file_hold(w, t).is_none()
-                })
-                .count();
+        for (pid, p, held) in counted {
             let Some(cap) = p.max_in_flight.filter(|c| *c > 0) else {
                 continue;
             };
