@@ -53,7 +53,7 @@ pub fn edit(
             return Err((
                 409,
                 format!(
-                    "task #{id} comes from issue #{}; edit the issue instead, or the next sync overwrites this",
+                    "task #{id} comes from issue #{}; edit the issue instead, or add a note here with `mason task note {id} --text ...` (the next sync overwrites an edit)",
                     r.number
                 ),
             ));
