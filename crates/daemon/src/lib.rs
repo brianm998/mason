@@ -87,6 +87,7 @@ pub mod lan;
 pub mod landing;
 pub mod launchview;
 pub mod livework;
+pub mod llmpolicy;
 pub mod localmodel;
 pub mod logfmt;
 pub mod longwait;

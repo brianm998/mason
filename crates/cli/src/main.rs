@@ -227,6 +227,7 @@ mason: command-line client for the MASON pipeline
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
+  mason llm policy [speed|spending]   show or set the spend policy: speed uses every account, spending never starts a session that costs extra
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
@@ -1923,6 +1924,27 @@ fn main() {
                 Some(&json!({"project": project, "mode": mode})),
             ));
             println!("Lifted {} pause(s)", r["lifted"]);
+        }
+        "llm" => {
+            if a.pos().as_deref() != Some("policy") {
+                die("usage: mason llm policy [speed|spending]");
+            }
+            let want = a.pos();
+            finish(&a);
+            match want {
+                None => {
+                    let r = or_die(d.call("GET", "/llm/policy", None));
+                    println!("{}", r["policy"].as_str().unwrap_or("?"));
+                }
+                Some(p) if p == "speed" || p == "spending" => {
+                    let by = std::env::var("MASON_AS")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_default();
+                    or_die(d.call("POST", "/llm/policy", Some(&json!({"policy": p, "by": by}))));
+                    println!("LLM policy is now {p}; the next admission uses it.");
+                }
+                Some(_) => die("usage: mason llm policy [speed|spending]"),
+            }
         }
         "lan" => {
             if !matches!(a.pos().as_deref(), Some("status") | None) {

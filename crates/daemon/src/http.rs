@@ -4127,6 +4127,32 @@ async fn provider_pause(
     Ok(Json(json!({"ok": true})))
 }
 
+/// The daemon-wide LLM spend policy.
+async fn llm_policy_get(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    Ok(Json(json!({"policy": d.llm_policy().name()})))
+}
+
+/// Change it (`mason llm policy speed|spending`); recorded as an owner intervention.
+async fn llm_policy_set(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let policy = b["policy"]
+        .as_str()
+        .and_then(crate::proxy::Policy::parse)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "policy is speed or spending".to_string(),
+            )
+        })?;
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::llmpolicy::set(&d2, &who, policy))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"policy": policy.name()})))
+}
+
 /// Resume a paused provider now.
 async fn provider_resume(
     Shared(d): Shared<Arc<Daemon>>,
@@ -5503,6 +5529,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/{kind}", post(land_override))
         .route("/account/hold", post(account_hold))
         .route("/account/release", post(account_release))
+        .route("/llm/policy", get(llm_policy_get).post(llm_policy_set))
         .route("/providers/{name}/pause", post(provider_pause))
         .route("/providers/{name}/resume", post(provider_resume))
         .route("/projects/{name}/ssh-keys", get(ssh_keys_list))
