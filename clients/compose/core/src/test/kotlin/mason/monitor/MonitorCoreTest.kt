@@ -396,6 +396,8 @@ class MonitorCoreTest {
         m.skipAllTests(m.sectionRows("testing"))
         assertEquals(listOf(20L, 21L), sent.map { it.skip?.task })
         assertEquals(listOf("", ""), sent.map { it.skip?.step }, "the daemon reads an empty step as the test step")
+        assertNull(m.skipNotice, "nothing is said before masond has answered")
+        sent.forEach { m.apply(ServerMessage(result = CommandResult(id = it.id, ok = true))) }
         assertEquals("Skipped testing for 2 tasks", m.skipNotice)
     }
 

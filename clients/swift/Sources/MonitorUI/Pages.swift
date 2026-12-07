@@ -1485,9 +1485,9 @@ struct StageRows: View {
         let rows = model.sectionRows(name)
         section(MonitorModel.sectionTitle(name), theme: theme, state: name) {
             if name == "testing", !rows.isEmpty {
-                Button("Skip testing for all") { model.skipAllTests(rows) }
+                Button(model.skipAllLabel(rows) ?? "Skip testing for all") { model.skipAllTests(rows) }
                     .buttonStyle(.bordered).accessibilityIdentifier("testing:skip-all")
-                    .disabled(model.skipDisabledReason != nil)
+                    .disabled(model.skipDisabledReason != nil || model.anySkipPending(rows))
                     .help(model.skipDisabledReason ?? "Skip testing for every task here that allows it")
                 if let n = model.skipNotice ?? model.lastResult {
                     Text(n).font(theme.body()).foregroundStyle(theme.attention)
@@ -1533,8 +1533,13 @@ struct StageRows: View {
             if !compact { Spacer(minLength: 0) }
             detail(r)
             if name == "testing", model.canAct, r.allowedActions.contains("skip_test") {
-                Button("Skip testing") { model.skipTest(r.id, step: r.step) }
+                Button(model.pendingLabel(task: r.id, action: "skip_test") ?? "Skip testing") { model.skipTest(r.id, step: r.step) }
                     .buttonStyle(.bordered).accessibilityIdentifier("testing:skip:\(r.id)")
+                    .disabled(model.isBusy(task: r.id))
+                if let e = model.actionError(task: r.id) {
+                    Text(e).font(theme.small()).foregroundStyle(theme.attention)
+                        .accessibilityIdentifier("testing:skip-error:\(r.id)")
+                }
             }
             if name == "landing" {
                 LandNowButton(model: model, target: .task(r.id), shown: model.canAct && r.allowedActions.contains("land_now"))
