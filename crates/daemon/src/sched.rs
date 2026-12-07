@@ -2458,6 +2458,86 @@ impl Broker {
         }
     }
 
+    /// Count as held the runner units of a dispatched run that no lease holds (#1957): a run
+    /// out at GitHub must be counted so the test steps that wait are not passed by it. Held
+    /// until the record ends. Nothing if a hold for this record is already counted. Returns
+    /// whether it adopted. Apart from [`Broker::adopt_remote`], which counts the holds of a start.
+    pub fn adopt_out_remote(&self, h: &crate::remote::RemoteHold) -> bool {
+        let mut st = lock(&self.st);
+        let counted = st
+            .meta
+            .values()
+            .any(|m| matches!(m, Meta::Remote { record, .. } if *record == h.record));
+        if counted {
+            return false;
+        }
+        let amounts: BTreeMap<String, u32> = h
+            .units
+            .iter()
+            .filter(|(k, n)| **n > 0 && st.pools.contains(*k))
+            .map(|(k, n)| (k.clone(), *n))
+            .collect();
+        if amounts.is_empty() {
+            return false;
+        }
+        let id = st.ledger.adopt(
+            Needs {
+                exclusive: false,
+                amounts,
+                flex: false,
+            },
+            &h.label,
+            crate::daemon::now_ms(),
+        );
+        st.meta.insert(
+            id,
+            Meta::Remote {
+                key: h.key.clone(),
+                record: h.record.clone(),
+            },
+        );
+        true
+    }
+
+    /// The units counted for the adopted run behind `record` (for the tests).
+    #[cfg(test)]
+    pub(crate) fn lease_units_of_adopted(&self, record: &std::path::Path) -> BTreeMap<String, u32> {
+        let st = lock(&self.st);
+        let id = st.meta.iter().find_map(|(id, m)| match m {
+            Meta::Remote { record: r, .. } if r == record => Some(*id),
+            _ => None,
+        });
+        id.map(|id| {
+            st.ledger
+                .snapshot()
+                .holders
+                .iter()
+                .find(|h| h.id == id)
+                .map(|h| h.needs.amounts.clone())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The holders' labels (for the tests).
+    #[cfg(test)]
+    pub(crate) fn holder_labels(&self) -> Vec<String> {
+        lock(&self.st)
+            .ledger
+            .snapshot()
+            .holders
+            .iter()
+            .map(|h| h.label.clone())
+            .collect()
+    }
+
+    /// One probe of the adopted runs' records (for the tests).
+    #[cfg(test)]
+    pub(crate) fn probe_remote_for_test(&self) {
+        let mut st = lock(&self.st);
+        Self::release_ended_remote(&mut st);
+    }
+
     /// The (key, record) of each adopted remote run still counted as held.
     pub fn adopted_remote(&self) -> Vec<(String, std::path::PathBuf)> {
         lock(&self.st)
@@ -5704,6 +5784,42 @@ pub(crate) mod tests {
         assert_eq!(used(&b), 3);
         lock(&b.st).ledger.release(id);
         assert_eq!(used(&b), 0);
+    }
+
+    #[test]
+    fn an_adopted_out_run_shows_under_the_checks_label_and_holds_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 2, 1, 0);
+        let record = dir.path().join("t1688r1-check-x0.remote");
+        mason_step_host::registry::write_kv(
+            &record,
+            &[("sha", "abc".to_string()), ("collected", "0".to_string())],
+        )
+        .unwrap();
+        let hold = crate::remote::RemoteHold {
+            key: "t1688r1-check-x0".into(),
+            label: "#1688 check (adopted: dispatched with no units held)".into(),
+            units: BTreeMap::from([("gha".to_string(), 2)]),
+            record: record.clone(),
+            ..Default::default()
+        };
+        assert!(b.adopt_out_remote(&hold));
+        assert!(!b.adopt_out_remote(&hold), "counted once");
+        assert_eq!(
+            b.holder_labels(),
+            vec!["#1688 check (adopted: dispatched with no units held)".to_string()]
+        );
+        // With the pool full, a test step waits; it is granted only after the run ends.
+        let waiting = queue_gha(&b, 9);
+        assert!(!held(&b, waiting));
+        mason_step_host::registry::write_kv(
+            &record,
+            &[("sha", "abc".to_string()), ("collected", "1".to_string())],
+        )
+        .unwrap();
+        b.probe_remote_for_test();
+        drop(b.pass(lock(&b.st)));
+        assert!(held(&b, waiting));
     }
 
     #[test]
