@@ -60,7 +60,7 @@ pub fn edit(
         }
     }
     let new_title = title.map_or_else(|| t.title.clone(), |s| s.trim().to_string());
-    if new_title.is_empty() || new_title.chars().count() > 120 {
+    if new_title.is_empty() || (title.is_some() && new_title.chars().count() > 120) {
         return Err((400, "title must be 1 to 120 characters".into()));
     }
     let new_body = body.map_or_else(|| t.body.clone(), |s| s.trim().to_string());

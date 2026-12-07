@@ -1480,6 +1480,35 @@ impl Broker {
     }
 
     /// How many requests wait for GitHub runner units: a debt payment starts only when this is 0.
+    /// The waiting requests of task work (not a debt's, not the scheduled full test) that ask
+    /// for runner units and nothing else, in rank order, and the units free in each runner pool
+    /// (capacity less what is held, other workflows' jobs included). For
+    /// [`crate::debtyield`].
+    pub fn runner_waiters(&self) -> (Vec<crate::debtyield::Waiter>, BTreeMap<String, u32>) {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        let free = [GHA, GHA_MACOS]
+            .into_iter()
+            .map(|p| {
+                let cap = snap.capacity.get(p).map_or(0, |c| c.units);
+                let used = snap.used.get(p).copied().unwrap_or(0);
+                (p.to_string(), cap.saturating_sub(used))
+            })
+            .collect();
+        let waiters = snap
+            .waiting
+            .iter()
+            .filter(|r| !r.rank.is_debt() && mason_scheduler::is_runner_request(&r.needs))
+            .filter(|r| gha_kind(&r.label) != "debt")
+            .map(|r| crate::debtyield::Waiter {
+                label: mason_scheduler::label_parts(&r.label).0.to_string(),
+                needs: r.needs.amounts.clone(),
+                flex: r.needs.flex,
+            })
+            .collect();
+        (waiters, free)
+    }
+
     pub fn gha_waiting(&self) -> usize {
         let st = lock(&self.st);
         st.ledger
@@ -5866,6 +5895,37 @@ pub(crate) mod tests {
 
     /// A debt run still out after a restart counts against the `gha-debt` cap as its lease did,
     /// so a payment asking now waits for it instead of adding to it; a check's run does not.
+    /// Only requests of task work are looked at for debt runs to stop: a waiting debt payment
+    /// is not, and the free units are the pool's less what any holder keeps.
+    #[test]
+    fn runner_waiters_are_task_work_only_with_the_free_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 2, 1, 0);
+        let first = queue_gha(&b, 1);
+        let second = queue_gha(&b, 2);
+        assert!(held(&b, first) && held(&b, second));
+        let _debt = {
+            let mut st = lock(&b.st);
+            st.rank_seq += 1;
+            let rank = Rank::new(false, 0, 0, 9, st.rank_seq, false).debt();
+            let id = st.ledger.submit(
+                rank,
+                needs_of(&gha(1), None),
+                "debt #9 (behind task work)",
+                9,
+            );
+            st.meta.insert(id, Meta::Task);
+            drop(b.pass(st));
+            id
+        };
+        let waiting = queue_gha(&b, 3);
+        assert!(!held(&b, waiting));
+        let (waiters, free) = b.runner_waiters();
+        assert_eq!(waiters.len(), 1, "{waiters:?}");
+        assert_eq!(waiters[0].needs, gha(1));
+        assert_eq!(free["gha"], 0);
+    }
+
     #[test]
     fn an_adopted_debt_run_counts_against_the_debt_cap_and_a_check_does_not() {
         let dir = tempfile::tempdir().unwrap();

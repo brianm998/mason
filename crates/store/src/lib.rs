@@ -300,7 +300,7 @@ pub struct StepPhase {
 }
 
 /// A debt: something skipped by force and not yet paid.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DebtRow {
     pub id: u64,
     pub at: u64,
