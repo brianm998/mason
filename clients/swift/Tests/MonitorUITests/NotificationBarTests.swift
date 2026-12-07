@@ -147,4 +147,46 @@ final class NotificationBarTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(host.fittingSize.height, 0)
     }
+
+    /// #1736: the "?" dialog of a row with a very long detail and 20 tasks stays within its bounds
+    /// at the smallest and largest text scale, and keeps every task action and Close.
+    func testLongDetailDialogStaysBounded() {
+        let checks = (1...20).map { "mason #\(100 + $0) test step, suite number \($0)" }
+        let m = MonitorModel()
+        m.connected = true
+        var b = Mason_V1_Banner()
+        b.kind = "info"
+        b.text = "masond f57eac71 is built and tested, and will take over when these finish: " + checks.joined(separator: ", ")
+        b.detail = b.text + ", or at 12:00 at the latest. " + String(repeating: "More words that wrap. ", count: 40)
+        var h = HeaderView()
+        h.banners = [b]
+        m.header = h
+        let row = m.notificationRows()[0]
+        XCTAssertGreaterThanOrEqual(row.taskNumbers.count, 20)
+        for scale in [0.8, 2.0] {
+            var frames: [String: CGRect] = [:]
+            let host = NSHostingView(rootView: BannersView(model: m, windowHeight: 2000, onProbe: { frames.merge($0) { $1 } })
+                .detailSheet(row, theme: Theme(dark: false, scale: scale))
+                .environment(\.theme, Theme(dark: false, scale: scale)))
+            host.frame = CGRect(x: 0, y: 0, width: 640 * scale, height: 560 * scale)
+            for _ in 0..<5 {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            let fit = host.fittingSize
+            XCTAssertLessThanOrEqual(fit.width, BannersView.detailMaxWidth * scale + 0.5, "scale \(scale)")
+            XCTAssertLessThanOrEqual(fit.height, BannersView.detailMaxHeight * scale + 0.5, "scale \(scale)")
+            XCTAssertGreaterThan(fit.height, 0)
+            XCTAssertNotNil(frames["notification-detail-close"], "scale \(scale): \(frames.keys.sorted())")
+            for n in row.taskNumbers {
+                guard let f = frames["open-task:\(n)"] else { XCTFail("no action for #\(n)"); continue }
+                XCTAssertGreaterThanOrEqual(f.width, 16, "#\(n) button collapsed at scale \(scale)")
+                XCTAssertLessThanOrEqual(f.maxX, host.frame.width + 0.5, "#\(n) outside the dialog at scale \(scale)")
+            }
+        }
+        let title = BannersView.detailTitle(row.text)
+        XCTAssertLessThanOrEqual(title.count, 91, "title: \(title)")
+        XCTAssertLessThanOrEqual(title.count, row.text.count)
+        XCTAssertNotNil(BannersView.listParts(row.detail), "detail: \(row.detail.prefix(200))")
+    }
 }
