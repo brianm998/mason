@@ -47,7 +47,7 @@ fn two_accounts_show_their_own_measured_figures() {
         s.config_dir.join("providers.toml"),
         "[provider.prepaid]\nadapter = \"claude\"\nbilling = \"credits\"\n\
          monthly_credit_usd = 100\ncycle_day = 15\nenv_file = \"x.env\"\n\
-         [provider.other]\nadapter = \"codex\"\nbilling = \"free\"\ntier = \"basic\"\n\
+         [provider.other]\nadapter = \"claude\"\nbilling = \"free\"\ntier = \"basic\"\n\
          speed_tps = 25\nenv_file = \"x.env\"\n",
     )
     .unwrap();
@@ -69,7 +69,7 @@ fn two_accounts_show_their_own_measured_figures() {
                 input: Some(100),
                 output: Some(100 * i),
                 at: now_s(),
-                adapter: "codex".into(),
+                adapter: "claude".into(),
                 duration_ms: ms,
                 ..Default::default()
             })
@@ -80,7 +80,8 @@ fn two_accounts_show_their_own_measured_figures() {
     let mine: Vec<&UsageRun> = runs.iter().filter(|r| r.account == "prepaid").collect();
     assert!(!mine.is_empty());
     assert!(
-        mine.iter().all(|r| r.adapter == "claude" && r.model.is_some()),
+        mine.iter()
+            .all(|r| r.adapter == "claude" && r.model.is_some()),
         "{mine:?}"
     );
 
@@ -123,6 +124,9 @@ fn two_accounts_show_their_own_measured_figures() {
     assert_eq!(row("other")["speedTps"], 25.0);
     assert_eq!(row("prepaid")["landed"], 1);
     let text = s.mason_ok(&["provider", "stats"]);
-    assert!(text.contains("other (codex) owner-given: tier basic, 25 tokens/s"), "{text}");
+    assert!(
+        text.contains("other (claude) owner-given: tier basic, 25 tokens/s"),
+        "{text}"
+    );
     assert!(text.contains("measured: 2 steps"), "{text}");
 }

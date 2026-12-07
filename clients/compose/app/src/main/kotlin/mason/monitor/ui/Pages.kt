@@ -694,7 +694,7 @@ fun tokenLineText(l: mason.v1.TokenLine): String {
     if (l.has_cost) parts += String.format("\$%.2f", l.cost_usd)
     var who = ""
     if (l.account.isNotEmpty()) {
-        val bits = mutableListOf(l.account, l.adapter, l.model).filter { it.isNotEmpty() }.toMutableList()
+        val bits = mutableListOf(l.account, l.adapter_name, l.model).filter { it.isNotEmpty() }.toMutableList()
         if (l.duration_ms > 0) bits += String.format("%.1f min", l.duration_ms / 60000.0)
         who = " [" + bits.joinToString(", ") + "]"
     }

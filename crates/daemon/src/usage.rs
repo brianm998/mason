@@ -755,7 +755,7 @@ pub fn step_tokens(d: &Daemon, task: u64, now: u64) -> Vec<TokenLine> {
             let mut l = by[s].line(s, now, task);
             if let Some((account, adapter, model)) = who.get(s) {
                 l.account = account.clone();
-                l.adapter = adapter.clone();
+                l.adapter_name = adapter.clone();
                 l.model = model.clone().unwrap_or_default();
             }
             l.duration_ms = took.get(s).copied().unwrap_or(0);

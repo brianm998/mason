@@ -5305,9 +5305,10 @@ public nonisolated struct Mason_V1_TokenLine: @unchecked Sendable {
     set {_uniqueStorage()._account = newValue}
   }
 
-  public var adapter: String {
-    get {_storage._adapter}
-    set {_uniqueStorage()._adapter = newValue}
+  /// not `adapter`: Wire's Kotlin classes have a member of that name
+  public var adapterName: String {
+    get {_storage._adapterName}
+    set {_uniqueStorage()._adapterName = newValue}
   }
 
   public var model: String {
@@ -14684,7 +14685,7 @@ nonisolated extension Mason_V1_SpendView: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_TokenLine: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TokenLine"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{3}has_input\0\u{1}input\0\u{3}has_output\0\u{1}output\0\u{3}has_cache_read\0\u{3}cache_read\0\u{3}has_cache_write\0\u{3}cache_write\0\u{3}has_cost\0\u{3}cost_usd\0\u{1}attempts\0\u{1}age\0\u{1}task\0\u{1}account\0\u{1}adapter\0\u{1}model\0\u{3}duration_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{3}has_input\0\u{1}input\0\u{3}has_output\0\u{1}output\0\u{3}has_cache_read\0\u{3}cache_read\0\u{3}has_cache_write\0\u{3}cache_write\0\u{3}has_cost\0\u{3}cost_usd\0\u{1}attempts\0\u{1}age\0\u{1}task\0\u{1}account\0\u{3}adapter_name\0\u{1}model\0\u{3}duration_ms\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -14702,7 +14703,7 @@ nonisolated extension Mason_V1_TokenLine: SwiftProtobuf.Message, SwiftProtobuf._
     var _age: String = String()
     var _task: UInt64 = 0
     var _account: String = String()
-    var _adapter: String = String()
+    var _adapterName: String = String()
     var _model: String = String()
     var _durationMs: UInt64 = 0
 
@@ -14730,7 +14731,7 @@ nonisolated extension Mason_V1_TokenLine: SwiftProtobuf.Message, SwiftProtobuf._
       _age = source._age
       _task = source._task
       _account = source._account
-      _adapter = source._adapter
+      _adapterName = source._adapterName
       _model = source._model
       _durationMs = source._durationMs
     }
@@ -14766,7 +14767,7 @@ nonisolated extension Mason_V1_TokenLine: SwiftProtobuf.Message, SwiftProtobuf._
         case 13: try { try decoder.decodeSingularStringField(value: &_storage._age) }()
         case 14: try { try decoder.decodeSingularUInt64Field(value: &_storage._task) }()
         case 15: try { try decoder.decodeSingularStringField(value: &_storage._account) }()
-        case 16: try { try decoder.decodeSingularStringField(value: &_storage._adapter) }()
+        case 16: try { try decoder.decodeSingularStringField(value: &_storage._adapterName) }()
         case 17: try { try decoder.decodeSingularStringField(value: &_storage._model) }()
         case 18: try { try decoder.decodeSingularUInt64Field(value: &_storage._durationMs) }()
         default: break
@@ -14822,8 +14823,8 @@ nonisolated extension Mason_V1_TokenLine: SwiftProtobuf.Message, SwiftProtobuf._
       if !_storage._account.isEmpty {
         try visitor.visitSingularStringField(value: _storage._account, fieldNumber: 15)
       }
-      if !_storage._adapter.isEmpty {
-        try visitor.visitSingularStringField(value: _storage._adapter, fieldNumber: 16)
+      if !_storage._adapterName.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._adapterName, fieldNumber: 16)
       }
       if !_storage._model.isEmpty {
         try visitor.visitSingularStringField(value: _storage._model, fieldNumber: 17)
@@ -14855,7 +14856,7 @@ nonisolated extension Mason_V1_TokenLine: SwiftProtobuf.Message, SwiftProtobuf._
         if _storage._age != rhs_storage._age {return false}
         if _storage._task != rhs_storage._task {return false}
         if _storage._account != rhs_storage._account {return false}
-        if _storage._adapter != rhs_storage._adapter {return false}
+        if _storage._adapterName != rhs_storage._adapterName {return false}
         if _storage._model != rhs_storage._model {return false}
         if _storage._durationMs != rhs_storage._durationMs {return false}
         return true

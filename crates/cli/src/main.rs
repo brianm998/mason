@@ -4140,7 +4140,7 @@ fn main() {
                                 "  {:<11} {} ({}), model {}, in {} out {}{}, {:.1} min",
                                 l["name"].as_str().unwrap_or("?"),
                                 l["account"].as_str().unwrap_or("?"),
-                                l["adapter"]
+                                l["adapterName"]
                                     .as_str()
                                     .filter(|a| !a.is_empty())
                                     .unwrap_or("?"),

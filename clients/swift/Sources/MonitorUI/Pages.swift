@@ -972,7 +972,7 @@ func tokenLineText(_ l: Mason_V1_TokenLine) -> String {
     if l.hasCost_p { parts.append(String(format: "$%.2f", l.costUsd)) }
     var who = ""
     if !l.account.isEmpty {
-        var bits = [l.account, l.adapter, l.model].filter { !$0.isEmpty }
+        var bits = [l.account, l.adapterName, l.model].filter { !$0.isEmpty }
         if l.durationMs > 0 { bits.append(String(format: "%.1f min", Double(l.durationMs) / 60_000)) }
         who = " [" + bits.joined(separator: ", ") + "]"
     }
