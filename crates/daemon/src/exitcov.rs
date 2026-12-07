@@ -44,19 +44,55 @@ pub struct Entry {
     pub files: BTreeSet<String>,
     /// The repository files it opened (traced; empty when the map was made without tracing).
     pub reads: BTreeSet<String>,
+    /// The commit the entry is known to describe: where it was measured, moved forward to the
+    /// tip of a later rebuild that found nothing it depends on changed. Empty (an older map
+    /// file): the map's own commit.
+    pub commit: String,
+    /// Unix seconds it was measured (not when it was last found unchanged). It is what ages an
+    /// entry out ([`MAX_AGE_SECS`]); 0 (an older map file): the map's `made_at`.
+    pub at: u64,
+    /// Seconds the measured run took (traced, so well over the script's plain weight); 0 unknown.
+    pub secs: u64,
+}
+
+/// A script a rebuild tried and could not measure (it ran over its limit, or exited red under
+/// measurement). It is not in the map, so it runs in every selection; this says why, so it can be
+/// listed, and so a rebuild does not spend its runner time on it again at once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Skip {
+    /// [`script_hash`] of the text that was tried.
+    pub hash: u64,
+    /// Unix seconds of the try.
+    pub at: u64,
+    /// Seconds the try took.
+    pub secs: u64,
+    /// `over 900 s`, `exited 1: ...`.
+    pub why: String,
+}
+
+impl Skip {
+    /// Does it say the script is too slow to measure (rather than red)?
+    pub fn over_limit(&self) -> bool {
+        self.why.starts_with("over ")
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExitMap {
-    /// The commit the map was made on.
+    /// The commit the map stands at: the tip of the rebuild that made it, or, while a rebuild has
+    /// left entries that it could not re-measure after a change, the commit the map stood at
+    /// before (so the files that changed since count as moved for every entry; decision 1763).
     pub commit: String,
-    /// Unix seconds.
+    /// Unix seconds of the rebuild that made it (the last pass that found it complete or added
+    /// to it). Individual entries age by their own [`Entry::at`].
     pub made_at: u64,
     /// Were the files each script opened traced (`strace`, Linux)? When not, a changed file of a
     /// kind that is not Rust source cannot be answered and selects every script.
     pub traced: bool,
     /// Script path (`scripts/exit/s08.sh`) -> what it did.
     pub scripts: BTreeMap<String, Entry>,
+    /// Scripts a rebuild could not measure, with the reason (decision 1763).
+    pub skipped: BTreeMap<String, Skip>,
 }
 
 impl ExitMap {
@@ -68,13 +104,28 @@ impl ExitMap {
             u8::from(self.traced)
         );
         for (p, e) in &self.scripts {
-            s.push_str(&format!("script {p} {}\n", e.hash));
+            s.push_str(&format!(
+                "script {p} {} {} {} {}\n",
+                e.hash,
+                if e.commit.is_empty() { "-" } else { &e.commit },
+                e.at,
+                e.secs
+            ));
             for (tag, set) in [("fns", &e.fns), ("files", &e.files), ("reads", &e.reads)] {
                 if !set.is_empty() {
                     let v: Vec<&str> = set.iter().map(String::as_str).collect();
                     s.push_str(&format!("{tag} {p} {}\n", v.join(" ")));
                 }
             }
+        }
+        for (p, k) in &self.skipped {
+            s.push_str(&format!(
+                "skipped {p} {} {} {} {}\n",
+                k.hash,
+                k.at,
+                k.secs,
+                k.why.replace('\n', " ")
+            ));
         }
         s
     }
@@ -86,7 +137,29 @@ impl ExitMap {
             if let Some(r) = line.strip_prefix("script ") {
                 let mut w = r.split_whitespace();
                 let p = w.next()?.to_string();
-                m.scripts.entry(p).or_default().hash = w.next()?.parse().ok()?;
+                let e = m.scripts.entry(p).or_default();
+                e.hash = w.next()?.parse().ok()?;
+                // The commit, the time and the seconds are absent in a map made before
+                // decision 1763: they then are the map's own.
+                if let Some(c) = w.next() {
+                    e.commit = if c == "-" {
+                        String::new()
+                    } else {
+                        c.to_string()
+                    };
+                    e.at = w.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    e.secs = w.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                }
+            } else if let Some(r) = line.strip_prefix("skipped ") {
+                let mut w = r.splitn(5, ' ');
+                let p = w.next()?.to_string();
+                let k = Skip {
+                    hash: w.next()?.parse().ok()?,
+                    at: w.next()?.parse().ok()?,
+                    secs: w.next()?.parse().ok()?,
+                    why: w.next().unwrap_or("").to_string(),
+                };
+                m.skipped.insert(p, k);
             } else if let Some((tag, r)) = ["fns ", "files ", "reads "]
                 .iter()
                 .find_map(|t| line.strip_prefix(t).map(|r| (*t, r)))
@@ -109,7 +182,24 @@ impl ExitMap {
                 seen += 1;
             }
         }
-        (seen >= 3 && !m.commit.is_empty()).then_some(m)
+        if seen < 3 || m.commit.is_empty() {
+            return None;
+        }
+        let (commit, made_at) = (m.commit.clone(), m.made_at);
+        for e in m.scripts.values_mut() {
+            if e.commit.is_empty() {
+                e.commit = commit.clone();
+            }
+            if e.at == 0 {
+                e.at = made_at;
+            }
+        }
+        Some(m)
+    }
+
+    /// Unix seconds of the oldest measurement the map still holds (`None`: no entry).
+    pub fn oldest_at(&self) -> Option<u64> {
+        self.scripts.values().map(|e| e.at).min()
     }
 
     /// Does any script's function set name `key`?
@@ -141,8 +231,20 @@ pub fn file_in(dir: &Path) -> PathBuf {
 /// The map file's usable contents now: present, readable and not older than [`MAX_AGE_SECS`].
 pub fn load_fresh(now_secs: u64) -> Option<ExitMap> {
     let text = std::fs::read_to_string(file_in(DIR.get()?)).ok()?;
-    let m = ExitMap::decode(&text)?;
-    (now_secs.saturating_sub(m.made_at) <= MAX_AGE_SECS).then_some(m)
+    fresh(ExitMap::decode(&text)?, now_secs)
+}
+
+/// `m` as a selection may use it: `None` when the map as a whole is older than
+/// [`MAX_AGE_SECS`]; and without the entries measured longer ago than that (they are carried from
+/// rebuild to rebuild while nothing they depend on changes, but a carried entry does not stay
+/// good for ever). A script left without an entry is "not in the map", so it runs.
+pub fn fresh(mut m: ExitMap, now_secs: u64) -> Option<ExitMap> {
+    if now_secs.saturating_sub(m.made_at) > MAX_AGE_SECS {
+        return None;
+    }
+    m.scripts
+        .retain(|_, e| now_secs.saturating_sub(e.at) <= MAX_AGE_SECS);
+    Some(m)
 }
 
 /// The text of a shell script without what cannot change what it does: whole-line comments (the
@@ -843,6 +945,21 @@ fn blobs(git: Git, rev: &str, paths: &[&String]) -> Option<BTreeMap<String, Stri
     Some(res)
 }
 
+/// Every runnable exit script of `rev` with its [`script_hash`], through one `git cat-file
+/// --batch`.
+pub fn script_hashes(git: Git, rev: &str) -> Result<BTreeMap<String, u64>, String> {
+    let tracked: Vec<String> = git(&["ls-tree", "-r", "--name-only", rev], None)?
+        .lines()
+        .map(String::from)
+        .collect();
+    let paths: Vec<&String> = tracked.iter().filter(|p| is_runnable(p)).collect();
+    let texts = blobs(git, rev, &paths).ok_or("cannot read the exit scripts")?;
+    Ok(texts
+        .into_iter()
+        .map(|(p, t)| (p, script_hash(&t)))
+        .collect())
+}
+
 /// Decide which exit scripts a change from `base` to `head` (both tree-ish) runs. `only`: leave
 /// out the files of the diff that are not in this list (a change since a green keeps the branch's
 /// own files). Gives the selection and every runnable script of `head`. `Err` when git cannot
@@ -1092,6 +1209,7 @@ mod tests {
             fns: s(fns),
             files: s(files),
             reads: s(reads),
+            ..Entry::default()
         }
     }
 
@@ -1166,9 +1284,46 @@ mod tests {
 
     #[test]
     fn a_map_round_trips() {
-        let m = map();
+        let mut m = map();
+        for (i, e) in m.scripts.values_mut().enumerate() {
+            e.commit = format!("c{i}");
+            e.at = 5 + i as u64;
+            e.secs = 40;
+        }
+        m.skipped.insert(
+            "scripts/exit/s9.sh".into(),
+            Skip {
+                hash: 9,
+                at: 7,
+                secs: 900,
+                why: "over 900 s".into(),
+            },
+        );
         assert_eq!(ExitMap::decode(&m.encode()), Some(m));
         assert!(ExitMap::decode("junk").is_none());
+    }
+
+    #[test]
+    fn a_map_file_from_before_per_entry_commits_reads_with_the_maps_own() {
+        let old = "commit=c9\nmade_at=77\ntraced=1\nscript scripts/exit/s1.sh 5\nfns scripts/exit/s1.sh a::b\n";
+        let m = ExitMap::decode(old).unwrap();
+        let e = &m.scripts["scripts/exit/s1.sh"];
+        assert_eq!((e.commit.as_str(), e.at, e.secs, e.hash), ("c9", 77, 0, 5));
+        assert!(e.fns.contains("a::b"));
+    }
+
+    #[test]
+    fn an_entry_older_than_the_limit_is_not_used_though_the_map_is_new() {
+        let mut m = map();
+        m.made_at = 10 * MAX_AGE_SECS;
+        for e in m.scripts.values_mut() {
+            e.at = 10 * MAX_AGE_SECS;
+        }
+        m.scripts.get_mut("scripts/exit/s1.sh").unwrap().at = 1;
+        let f = fresh(m.clone(), 10 * MAX_AGE_SECS).unwrap();
+        assert!(!f.scripts.contains_key("scripts/exit/s1.sh") && f.scripts.len() == 2);
+        // A map nothing has touched for the limit is not used at all.
+        assert!(fresh(m, 12 * MAX_AGE_SECS).is_none());
     }
 
     #[test]
