@@ -739,7 +739,19 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     match exec {
         rm::Executor::GitHub { .. } => "on GitHub Actions".to_string(),
         rm::Executor::Node { name, .. } if name.is_empty() => "on a node".to_string(),
-        rm::Executor::Node { name, .. } => format!("on node {name}"),
+        rm::Executor::Node { nid, name } => {
+            // A `build` or `unit` check says whether its node already held the project (#1677).
+            let warm = spec.place.as_ref().is_some_and(|(_, s)| s.check.is_some())
+                && d.nodes
+                    .view(&nid)
+                    .and_then(|v| v.status)
+                    .is_some_and(|s| s["mirrors"][&project].is_object());
+            if warm {
+                format!("on node {name}, warm build")
+            } else {
+                format!("on node {name}")
+            }
+        }
         rm::Executor::Local => local(),
     }
 }
