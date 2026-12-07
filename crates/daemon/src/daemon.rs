@@ -69,6 +69,9 @@ pub struct Daemon {
     admit_again: AtomicBool,
     /// When each queued task was first held back for a shared file (s398); the hold's clock.
     pub(crate) file_held: Mutex<HashMap<TaskId, Instant>>,
+    /// The files each in-flight task's branch changes, as last read from git, and when
+    /// (`file_hold::BRANCH_FILES_FOR`): every queued task asks about every in-flight one.
+    pub(crate) branch_files: Mutex<HashMap<TaskId, (Instant, Vec<String>)>>,
     /// The projects whose agent CLI cannot be started (see `agentbin`).
     pub(crate) agent_holds: crate::agentbin::Holds,
     /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
@@ -349,6 +352,7 @@ impl Daemon {
             admitting: AtomicBool::new(false),
             admit_again: AtomicBool::new(false),
             file_held: Mutex::default(),
+            branch_files: Mutex::default(),
             agent_holds: Default::default(),
             parked: Mutex::default(),
             parked_at: Mutex::default(),
