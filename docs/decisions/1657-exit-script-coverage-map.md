@@ -17,4 +17,4 @@ Details that matter:
 
 Not decided here: how often a full map is rebuilt beyond the daily refresh; whether the `exit-scripts` suite should also be bound to `crates/**` in the impact map now that its selection is narrow (today only a change to `scripts/**` or `scripts/exit/**` names it for a task; the landing `exit` tier runs it over every batch).
 
-See 1709: a develop-step check (an agent's `run_check`) no longer runs this selection, only the task's own exit scripts and the ones that were red for it; the test step and the landing batch still do.
+See 1709: a develop-step check (an agent's `run_check`) no longer runs this selection, only the task's own exit scripts and the ones that were red for it; the test step and the landing batch still did. See 1762: from then the test step runs the same short list, and only the landing batch (and base runs) use this selection.
