@@ -5027,9 +5027,10 @@ impl Runner {
                 out.notes.push(format!("{name}: not run: {why}"));
                 continue;
             }
-            // #811: the lint tier runs on this Mac unless the tier says `where = "github"`;
-            // then the suite's own `remote`/`runs_on` decide, as for any suite.
-            let github = tier.place.as_deref() == Some("github");
+            // #811: the lint tier runs on this Mac unless the tier says `where = "remote"` (or
+            // its old spelling `"github"`); then the suite's own `remote`/`runs_on` and the
+            // project's placement decide, as for any suite: GitHub or a paired node.
+            let github = mason_landing::config::is_remote(tier.place.as_deref());
             let spec = crate::hostedcheck::CheckSpec {
                 id_prefix: format!("{prefix}-lint-{name}"),
                 log_dir: log_dir.to_path_buf(),
@@ -5056,7 +5057,12 @@ impl Runner {
             let remote = github && crate::hostedcheck::goes_remote(d, &spec);
             // Work that goes to GitHub holds runner units, not a local slot, while it waits (#818).
             let began = std::time::Instant::now();
-            let ran_on = if remote { "on GitHub" } else { "on this Mac" };
+            // Named as the agent's check result names it: "on node marmot", "on GitHub Actions".
+            let ran_on = if remote {
+                crate::hostedcheck::where_ran(d, &spec)
+            } else {
+                "on this Mac".to_string()
+            };
             let took = |s: u64| {
                 if s >= 60 {
                     format!("{}m{:02}s", s / 60, s % 60)
@@ -5230,9 +5236,10 @@ impl Runner {
             }
             let floor_needs = crate::sched::needs_of(&crate::jobs::build_uses(), None);
             // #816: the floor builds on this Mac (warm target directory, no runner queue) unless
-            // `floor_where = "github"`, or the suite names a runner of another OS than this
-            // Mac's. Then the suite's own placement (#815) decides, as before.
-            let here = self.cfg.floor_where.as_deref() != Some("github")
+            // `floor_where = "remote"` (or `"github"`), or the suite names a runner of another OS
+            // than this Mac's. Then the suite's own placement (#815) decides, as before: GitHub
+            // or a paired node.
+            let here = !self.cfg.floor_remote()
                 && suite
                     .runs_on
                     .as_deref()
@@ -5259,9 +5266,9 @@ impl Runner {
             };
             let spec = mk(format!("{prefix}-floor-{name}"), !here);
             let ran_on = if !here && crate::hostedcheck::goes_remote(d, &spec) {
-                "on GitHub"
+                crate::hostedcheck::where_ran(d, &spec)
             } else {
-                "on this Mac"
+                "on this Mac".to_string()
             };
             let began = std::time::Instant::now();
             let took = || {
@@ -5285,7 +5292,7 @@ impl Runner {
                 out.notes.push(format!(
                     "{name}: no GitHub runner took the build of {what}; building it on this Mac"
                 ));
-                ran_on = "on this Mac";
+                ran_on = "on this Mac".to_string();
                 let local = mk(format!("{prefix}-floor-{name}-here"), false);
                 result = self.check_through_outage(def, d, &local, floor_needs);
             }
@@ -5474,7 +5481,10 @@ impl Runner {
             d.targets.declare_all(d);
         }
         for name in needs.amounts.keys() {
-            if !name.starts_with("llm:") && !name.starts_with("device:") {
+            if !name.starts_with("llm:")
+                && !name.starts_with("device:")
+                && crate::nodes::nid_of_resource(name).is_none()
+            {
                 d.broker
                     .declare(name, def.resources.get(name).copied().unwrap_or(1));
             }
@@ -5513,7 +5523,11 @@ impl Runner {
         spec: &crate::hostedcheck::CheckSpec,
         local: mason_scheduler::Needs,
     ) -> Result<crate::hostedcheck::CheckOutcome, String> {
+        // A check bound for GitHub holds runner units and one bound for a node holds that node's
+        // unit; neither takes a slot here while it is out, so a heat hold on this Mac does not
+        // stop it. A run already out is followed and takes nothing new.
         let units = crate::hostedcheck::pool_units(d, spec)
+            .or_else(|| crate::hostedcheck::node_units(d, spec))
             .filter(|_| !crate::hostedcheck::pending(d, spec));
         let (lease, grant) = match units {
             Some(u) => {
