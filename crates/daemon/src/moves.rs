@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A session waiting at a provider limit, and moving it to another account (task 1645).
+//!
+//! When a running session hits a usage limit the account is held (`holds`), the session's slot
+//! goes back and the step waits for the reset, then resumes with a note. This module keeps what
+//! the owner sees of that wait (`waiting for <account> limit, expected about <time>`, or `time
+//! unknown`), and the one action that does not wait: `mason task move <id> [--to <account>]`
+//! (`POST /tasks/{id}/move`) ends the wait and starts the step again, in a fresh session, on the
+//! account the proxy picks (or the one named), in the same worktree. A provider's session id
+//! cannot be resumed by another provider, so the new session is told what happened in a
+//! handoff note instead, cut to the bounds below. `[llm] move_after = "30m"` in `daemon.toml`
+//! does the same by itself once the wait has lasted that long.
+//!
+//! The activity is kept here, beside the task's `Waiting` activity (whose text stays the hold's
+//! own sentence), not as a new `Activity` variant: it is shown by `views::why_waiting`, `mason
+//! task show` (`waiting_for_provider`) and the monitors that read them.
+//!
+//! The pure parts (the sentence, the choice of account, the note) are tested without a daemon.
+
+use crate::daemon::{now_ms, Daemon};
+use crate::providers::Account;
+use crate::proxy::{AccountState, Choice, Request};
+use mason_core::TaskId;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Mutex;
+
+/// The task text in the handoff note is cut to this many characters.
+pub const BODY_MAX: usize = 3000;
+/// The step's plan, if one was submitted.
+pub const PLAN_MAX: usize = 3000;
+/// The diff against the base, committed and uncommitted.
+pub const DIFF_MAX: usize = 12000;
+/// How many of the earlier session's last messages the note carries, and the cut of each.
+pub const MESSAGES_KEPT: usize = 5;
+pub const MESSAGE_MAX: usize = 1500;
+/// How many lines of the last progress reports (the message and the todo list).
+pub const PROGRESS_LINES: usize = 12;
+
+/// Where a session waits and for how long it is expected to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderWait {
+    pub account: String,
+    /// When the limit is expected to pass; `None` when the provider gave no reset we can read.
+    pub until_ms: Option<u64>,
+    pub reason: String,
+    pub since_ms: u64,
+}
+
+impl ProviderWait {
+    /// "waiting for claude limit, expected about Tue 09:00 UTC (in 2 h)" or "..., time unknown".
+    pub fn text(&self, now_ms: u64) -> String {
+        match self.until_ms {
+            Some(u) if u > now_ms => format!(
+                "waiting for {} limit, expected about {} (in {})",
+                self.account,
+                crate::holds::when(u / 1000),
+                mason_core::usage_text::span(u / 1000 - now_ms / 1000)
+            ),
+            Some(_) => format!("waiting for {} limit, reset due", self.account),
+            None => format!("waiting for {} limit, time unknown", self.account),
+        }
+    }
+
+    pub fn json(&self, now_ms: u64) -> serde_json::Value {
+        serde_json::json!({
+            "account": self.account,
+            "until_ms": self.until_ms,
+            "reason": self.reason,
+            "since_ms": self.since_ms,
+            "text": self.text(now_ms),
+        })
+    }
+}
+
+struct Entry {
+    wait: ProviderWait,
+    /// A move was asked for: the account to start on.
+    moving: Option<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    waits: HashMap<u64, Entry>,
+    /// The last messages of each task's running session, newest last.
+    texts: HashMap<u64, VecDeque<String>>,
+}
+
+/// The sessions waiting at a limit, by task.
+#[derive(Default)]
+pub struct Waits(Mutex<Inner>);
+
+impl Waits {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn begin(&self, task: u64, wait: ProviderWait) {
+        self.lock().waits.insert(task, Entry { wait, moving: None });
+    }
+
+    pub fn end(&self, task: u64) {
+        self.lock().waits.remove(&task);
+    }
+
+    pub fn get(&self, task: u64) -> Option<ProviderWait> {
+        self.lock().waits.get(&task).map(|e| e.wait.clone())
+    }
+
+    /// Ask for the move; `false` when the task is not waiting.
+    pub fn request(&self, task: u64, to: &str) -> bool {
+        match self.lock().waits.get_mut(&task) {
+            Some(e) => {
+                e.moving = Some(to.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The account a requested move starts on.
+    pub fn moving(&self, task: u64) -> Option<String> {
+        self.lock().waits.get(&task).and_then(|e| e.moving.clone())
+    }
+
+    /// Keep a message of the running session (the last [`MESSAGES_KEPT`]).
+    pub fn note_text(&self, task: u64, text: &str) {
+        let mut g = self.lock();
+        let q = g.texts.entry(task).or_default();
+        q.push_back(text.to_string());
+        while q.len() > MESSAGES_KEPT {
+            q.pop_front();
+        }
+    }
+
+    pub fn take_texts(&self, task: u64) -> Vec<String> {
+        self.lock()
+            .texts
+            .remove(&task)
+            .map(Vec::from)
+            .unwrap_or_default()
+    }
+
+    /// The task's job is over.
+    pub fn forget(&self, task: u64) {
+        let mut g = self.lock();
+        g.waits.remove(&task);
+        g.texts.remove(&task);
+    }
+}
+
+// ---- pure parts ----
+
+/// The account a session waiting on `from` may start on: `to` if named, else the proxy's pick
+/// among the others. `Err` says why there is none, naming each account's reason.
+pub fn pick(
+    accounts: &[Account],
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+    from: &str,
+    to: Option<&str>,
+) -> Result<String, String> {
+    let mut req = req.clone();
+    // A provider's session cannot be resumed elsewhere, so nothing ties the step to `from`.
+    req.resume_on = None;
+    if let Some(to) = to {
+        if to == from {
+            return Err(format!("it already waits on {to}"));
+        }
+        if !accounts.iter().any(|a| a.name == to) {
+            return Err(format!("there is no account {to}"));
+        }
+        req.pin = Some(to.to_string());
+        req.allowed = vec![];
+    }
+    let mut states = states.clone();
+    states.entry(from.to_string()).or_default().held =
+        Some(format!("the session waits at its limit ({from})"));
+    match crate::proxy::select(accounts, &states, &req) {
+        Choice::Use { account, .. } => Ok(account),
+        Choice::Wait { skipped } => {
+            let others: Vec<(String, String)> =
+                skipped.into_iter().filter(|(a, _)| a != from).collect();
+            Err(format!(
+                "no other account is accepting a session now ({})",
+                crate::proxy::skipped_text(&others)
+            ))
+        }
+    }
+}
+
+/// Is a wait that began at `since_ms` due for an automatic move at `now_ms`?
+pub fn auto_due(since_ms: u64, move_after_ms: Option<u64>, now_ms: u64) -> bool {
+    move_after_ms.is_some_and(|m| now_ms >= since_ms.saturating_add(m))
+}
+
+/// `text` cut to `max` characters, with a mark when it was cut.
+pub fn cut(text: &str, max: usize) -> String {
+    let t = text.trim();
+    if t.chars().count() <= max {
+        return t.to_string();
+    }
+    let mut out: String = t.chars().take(max).collect();
+    out.push_str("\n[cut]");
+    out
+}
+
+/// What the new session is told. The bounds are the constants above; the whole note is at most
+/// about 25 000 characters.
+pub struct Handoff<'a> {
+    pub from: &'a str,
+    pub to: &'a str,
+    pub task: u64,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub plan: Option<&'a str>,
+    pub diff: &'a str,
+    /// The step's last progress reports: its message, then its todo list.
+    pub progress: &'a [String],
+    pub messages: &'a [String],
+}
+
+pub fn handoff_note(h: &Handoff) -> String {
+    let mut out = format!(
+        "This step moved from account {} to {} because {} hit its usage limit. You are a new \
+         session: the earlier one is gone and its transcript is not available to you, but its \
+         worktree is as it left it (commits and uncommitted changes). Carry on from there; do \
+         not start over.\n\nTask #{}: {}\n{}\n",
+        h.from,
+        h.to,
+        h.from,
+        h.task,
+        h.title,
+        cut(h.body, BODY_MAX)
+    );
+    if let Some(p) = h.plan.filter(|p| !p.trim().is_empty()) {
+        out.push_str(&format!("\nThe step's plan:\n{}\n", cut(p, PLAN_MAX)));
+    }
+    if h.diff.trim().is_empty() {
+        out.push_str("\nThe worktree has no changes against the base yet.\n");
+    } else {
+        out.push_str(&format!(
+            "\nThe diff so far (against the base):\n{}\n",
+            cut(h.diff, DIFF_MAX)
+        ));
+    }
+    if !h.progress.is_empty() {
+        out.push_str("\nIts last progress reports:\n");
+        for l in h.progress.iter().take(PROGRESS_LINES) {
+            out.push_str(&format!("- {}\n", cut(l, 200)));
+        }
+    }
+    let skip = h.messages.len().saturating_sub(MESSAGES_KEPT);
+    let msgs: Vec<&String> = h.messages.iter().skip(skip).collect();
+    if !msgs.is_empty() {
+        out.push_str("\nThe earlier session's last messages, oldest first:\n");
+        for m in msgs {
+            out.push_str(&format!("---\n{}\n", cut(m, MESSAGE_MAX)));
+        }
+    }
+    out
+}
+
+// ---- with the daemon ----
+
+/// Ask to move the task's waiting session to another account. `Ok` is the account it will
+/// start on. `Err`: it does not wait at a limit, or no other account is accepting.
+pub fn request(d: &Daemon, task: u64, to: Option<&str>) -> Result<String, String> {
+    let Some(wait) = d.provider_waits.get(task) else {
+        return Err(format!(
+            "task #{task} is not waiting at a provider limit, so there is nothing to move"
+        ));
+    };
+    let w = d.world().map_err(|e| e.to_string())?;
+    let t = w
+        .tasks
+        .get(&TaskId(task))
+        .ok_or_else(|| format!("no task #{task}"))?;
+    let target = d.move_target(&w, t, &wait.account, to)?;
+    if !d.provider_waits.request(task, &target) {
+        return Err(format!("task #{task} stopped waiting meanwhile"));
+    }
+    Ok(target)
+}
+
+/// Where a move would go now, if one is offered (another account is accepting).
+pub fn offered(d: &Daemon, task: u64) -> Option<String> {
+    let wait = d.provider_waits.get(task)?;
+    let w = d.world().ok()?;
+    let t = w.tasks.get(&TaskId(task))?;
+    d.move_target(&w, t, &wait.account, None).ok()
+}
+
+/// The automatic move, `[llm] move_after`: asked for the waiting task at `now_ms` (the tests
+/// inject the clock). `true` when it asked for one.
+pub fn auto(d: &Daemon, task: u64, now_ms: u64) -> bool {
+    let Some(wait) = d.provider_waits.get(task) else {
+        return false;
+    };
+    if d.provider_waits.moving(task).is_some()
+        || !auto_due(wait.since_ms, d.cfg.move_after_ms, now_ms)
+    {
+        return false;
+    }
+    match request(d, task, None) {
+        Ok(to) => {
+            tracing::info!(task, from = %wait.account, %to, "moving a session that waited at its limit");
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+const MOVES_FILE: &str = "moves-done";
+
+/// How many times the step in `task_dir` was moved to another account.
+pub fn moves_done(task_dir: &std::path::Path) -> u32 {
+    std::fs::read_to_string(task_dir.join(MOVES_FILE))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn count_move(task_dir: &std::path::Path) {
+    let _ = std::fs::write(
+        task_dir.join(MOVES_FILE),
+        (moves_done(task_dir) + 1).to_string(),
+    );
+}
+
+/// What a waiting task shows, if it waits at a limit.
+pub fn line(d: &Daemon, task: u64) -> Option<String> {
+    d.provider_waits.get(task).map(|w| w.text(now_ms()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Provider;
+    use crate::providers::Billing;
+
+    fn acct(name: &str, prio: i64) -> Account {
+        let mut a = Account::plain(name, Provider::Claude, Billing::Subscription);
+        a.priority = Some(prio);
+        a
+    }
+
+    fn req() -> Request {
+        Request {
+            step: "develop".into(),
+            read_only: false,
+            min_tier: None,
+            resume_on: Some("a".into()),
+            adapter: Provider::Claude,
+            pin: None,
+            allowed: vec![],
+        }
+    }
+
+    fn states(v: &[(&str, u32, Option<&str>)]) -> BTreeMap<String, AccountState> {
+        v.iter()
+            .map(|(n, free, held)| {
+                (
+                    n.to_string(),
+                    AccountState {
+                        held: held.map(String::from),
+                        paused: None,
+                        free: *free,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_sentence_names_the_account_and_the_time() {
+        let w = ProviderWait {
+            account: "a".into(),
+            until_ms: Some(10_000_000),
+            reason: "usage limit".into(),
+            since_ms: 0,
+        };
+        let t = w.text(1_000_000);
+        assert!(t.starts_with("waiting for a limit, expected about "), "{t}");
+        let w = ProviderWait {
+            until_ms: None,
+            ..w
+        };
+        assert_eq!(w.text(0), "waiting for a limit, time unknown");
+    }
+
+    #[test]
+    fn the_proxy_picks_another_account_or_the_named_one() {
+        let accts = [acct("a", 1), acct("b", 2), acct("c", 3)];
+        let st = states(&[("a", 1, None), ("b", 1, None), ("c", 1, None)]);
+        // `a` is where it waits: never the answer, even if it shows free.
+        assert_eq!(pick(&accts, &st, &req(), "a", None), Ok("b".into()));
+        assert_eq!(pick(&accts, &st, &req(), "a", Some("c")), Ok("c".into()));
+        assert!(pick(&accts, &st, &req(), "a", Some("a")).is_err());
+        assert!(pick(&accts, &st, &req(), "a", Some("zz")).is_err());
+    }
+
+    #[test]
+    fn a_move_is_refused_when_no_other_account_accepts() {
+        let accts = [acct("a", 1), acct("b", 2)];
+        let st = states(&[("a", 1, None), ("b", 1, Some("usage limit"))]);
+        let e = pick(&accts, &st, &req(), "a", None).unwrap_err();
+        assert!(
+            e.contains("no other account") && e.contains("b: held"),
+            "{e}"
+        );
+        let full = states(&[("a", 1, None), ("b", 0, None)]);
+        assert!(pick(&accts, &full, &req(), "a", None).is_err());
+        // Named, but full.
+        assert!(pick(&accts, &full, &req(), "a", Some("b")).is_err());
+    }
+
+    #[test]
+    fn the_automatic_move_is_due_after_the_wait_by_the_injected_clock() {
+        assert!(!auto_due(1000, None, u64::MAX));
+        assert!(!auto_due(1000, Some(500), 1499));
+        assert!(auto_due(1000, Some(500), 1500));
+    }
+
+    #[test]
+    fn the_note_is_bounded() {
+        let big = "x".repeat(100_000);
+        let msgs: Vec<String> = (0..9).map(|i| format!("m{i} {big}")).collect();
+        let progress: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
+        let n = handoff_note(&Handoff {
+            from: "a",
+            to: "b",
+            task: 7,
+            title: "T",
+            body: &big,
+            plan: Some(&big),
+            diff: &big,
+            progress: &progress,
+            messages: &msgs,
+        });
+        assert!(n.chars().count() < 30_000, "{}", n.chars().count());
+        assert!(n.contains("from account a to b") && n.contains("Task #7: T"));
+        // The last five messages, not the first four.
+        assert!(n.contains("m8 ") && n.contains("m4 ") && !n.contains("m3 "));
+        assert!(n.contains("p11") && !n.contains("p12"));
+        assert!(n.contains("[cut]"));
+    }
+
+    #[test]
+    fn the_registry_keeps_a_request_until_the_wait_ends() {
+        let w = Waits::default();
+        assert!(!w.request(1, "b"));
+        w.begin(
+            1,
+            ProviderWait {
+                account: "a".into(),
+                until_ms: None,
+                reason: "usage limit".into(),
+                since_ms: 5,
+            },
+        );
+        assert!(w.moving(1).is_none());
+        assert!(w.request(1, "b"));
+        assert_eq!(w.moving(1).as_deref(), Some("b"));
+        w.end(1);
+        assert!(w.get(1).is_none() && w.moving(1).is_none());
+        for i in 0..8 {
+            w.note_text(2, &format!("t{i}"));
+        }
+        assert_eq!(w.take_texts(2).len(), MESSAGES_KEPT);
+        assert!(w.take_texts(2).is_empty());
+    }
+}

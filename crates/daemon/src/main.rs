@@ -224,6 +224,13 @@ fn main() {
             std::process::exit(1);
         }
     }
+    match mason_daemon::config::load_move_after(&cfg.config_dir) {
+        Ok(v) => cfg.move_after_ms = v,
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    }
     match mason_daemon::config::load_health(&cfg.config_dir) {
         Ok(Some(h)) => cfg.health = h,
         Ok(None) => {}
