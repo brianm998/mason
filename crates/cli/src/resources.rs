@@ -233,6 +233,43 @@ pub fn origin_of(
     }
 }
 
+/// Whether an enclosing `mason run` (or the step) already holds every class in `uses`, or
+/// holds the machine (`exclusive`), which leaves nothing for anyone else to hold:
+/// `held` is its `MASON_HELD`. A command that then queued for the same class would wait for
+/// the slots its own parent holds, for ever when the parent holds them all (2026-12-06: a
+/// task's command ran under `--exclusive`, which takes every compile slot, and asked for one
+/// compile slot inside itself).
+pub fn already_held(held: Option<&str>, uses: &BTreeMap<String, u32>) -> bool {
+    let held: Vec<&str> = held
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .collect();
+    !uses.is_empty()
+        && (held.contains(&"exclusive") || uses.keys().all(|k| held.contains(&k.as_str())))
+}
+
+/// `MASON_HELD` for the command a lease on `uses` runs: what was held already, and its classes.
+pub fn held_with(held: Option<&str>, uses: &BTreeMap<String, u32>) -> String {
+    let mut all: Vec<&str> = held
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .collect();
+    for k in uses
+        .iter()
+        .filter(|(_, n)| **n > 0)
+        .map(|(k, _)| k.as_str())
+    {
+        if !all.contains(&k) {
+            all.push(k);
+        }
+    }
+    all.join(",")
+}
+
 /// Run `cmd` once the resources are ours. Returns the command's exit code.
 pub fn run(
     d: &Daemon,
@@ -253,9 +290,22 @@ pub fn run(
         None => format!("interactive `{}`", cmd.join(" ")),
     });
     let origin = origin.unwrap_or_else(|| default_origin(outside.is_some()));
+    // Inside a command that holds these classes already there is nothing to wait for.
+    let outer = std::env::var("MASON_HELD").ok();
+    if outside.is_none() && already_held(outer.as_deref(), &uses) {
+        eprintln!(
+            "mason: {} already held by the command this runs in; running directly",
+            uses.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+        return match Command::new(&cmd[0]).args(&cmd[1..]).status() {
+            Ok(s) => Ok(s.code().unwrap_or(128 + signal_of(&s))),
+            Err(e) => Err(format!("cannot run `{}`: {e}", cmd[0])),
+        };
+    }
     let (id, held, th) = acquire(d, &uses, &label, task, outside, cmd, &origin)?;
     let began = Instant::now();
-    let status = run_watched(d, &cmd[0], &cmd[1..], th, task.is_some());
+    let now_held = held_with(outer.as_deref(), &uses);
+    let status = run_watched(d, &cmd[0], &cmd[1..], th, task.is_some(), &now_held);
     drop(held);
     // A command that finished and succeeded tells the daemon how long it took (s400).
     let body = if status.as_ref().is_ok_and(|s| s.success()) {
@@ -290,13 +340,17 @@ fn run_watched(
     args: &[String],
     th: mason_daemon::watch::Thresholds,
     is_task: bool,
+    held: &str,
 ) -> std::io::Result<std::process::ExitStatus> {
     use mason_daemon::watch::{tick, Action, State};
     if !is_task {
-        return Command::new(prog).args(args).status();
+        return Command::new(prog)
+            .args(args)
+            .env("MASON_HELD", held)
+            .status();
     }
     let mut cmd = Command::new(prog);
-    cmd.args(args);
+    cmd.args(args).env("MASON_HELD", held);
     let mut child = mason_platform::process::spawn_group(&mut cmd)?;
     let root = child.id();
     let tick_every = std::env::var("MASON_WATCH_TICK_MS")
@@ -1019,6 +1073,31 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_class_the_enclosing_run_holds_is_not_queued_for_again() {
+        let uses = |spec: &str| parse_needs(spec).unwrap();
+        assert!(already_held(Some("compile"), &uses("compile")));
+        assert!(already_held(
+            Some("llm:claude, compile"),
+            &uses("compile=2")
+        ));
+        assert!(!already_held(Some("llm:claude"), &uses("compile")));
+        // Every class asked for must be held, or the request goes to the queue whole.
+        assert!(!already_held(Some("compile"), &uses("compile,gradle")));
+        assert!(!already_held(None, &uses("compile")));
+        assert!(!already_held(Some(""), &uses("compile")));
+        // A command that holds the machine holds every class there is.
+        assert!(already_held(Some("exclusive"), &uses("compile")));
+        assert!(already_held(Some("exclusive"), &uses("compile,gradle")));
+        assert!(already_held(Some("exclusive"), &uses("exclusive")));
+        assert_eq!(held_with(None, &uses("compile")), "compile");
+        assert_eq!(held_with(Some("compile"), &uses("compile")), "compile");
+        assert_eq!(
+            held_with(Some("llm:claude"), &uses("compile,gradle")),
+            "llm:claude,compile,gradle"
+        );
+    }
 
     #[test]
     fn the_github_api_line_shows_what_is_left_or_that_polling_is_paused() {

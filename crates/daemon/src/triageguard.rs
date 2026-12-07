@@ -133,8 +133,14 @@ pub fn topics(text: &str) -> Vec<Topic> {
     ) {
         out.push(Topic::Gates);
     }
+    // "release" alone is a subject word (a task about release records is not a release); it is
+    // a topic only beside an action word, in either order.
+    let acts = [
+        "publish", "ship", "cut", "tag", "upload", "deploy", "promot", "submit", "push", "version",
+        "number", "bump", "rollout", "roll",
+    ];
+    let rel = ["releas"];
     if has(&[
-        "releas",
         "credential",
         "secret",
         "password",
@@ -150,7 +156,9 @@ pub fn topics(text: &str) -> Vec<Topic> {
         "publish",
         "keychain",
         "oauth",
-    ]) || near(&ws, &["api", "access", "private", "ssh", "gpg"], &["key"])
+    ]) || near(&ws, &rel, &acts)
+        || near(&ws, &acts, &rel)
+        || near(&ws, &["api", "access", "private", "ssh", "gpg"], &["key"])
         || near(&ws, &["app"], &["store"])
         || near(&ws, &["code"], &["sign"])
     {
@@ -300,6 +308,25 @@ mod tests {
                 why.starts_with(topic) || why.contains(topic) || topic == "gates",
                 "{q}: {why}"
             );
+        }
+    }
+
+    #[test]
+    fn release_subject_words_are_not_a_topic() {
+        for q in [
+            "Release records",
+            "Task #1684 failed: Release records",
+            "Should the release notes mention the retry?",
+            "The release test is red: retry?",
+        ] {
+            assert_eq!(question_refusal(&card(q, &["Retry"]), false), None, "{q}");
+        }
+        for q in [
+            "Publish the release to the App Store?",
+            "Upload the release?",
+            "Cut the release tag now?",
+        ] {
+            assert!(question_refusal(&card(q, &["Yes"]), false).is_some(), "{q}");
         }
     }
 

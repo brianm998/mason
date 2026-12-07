@@ -7,6 +7,9 @@
 //! everything; the only question here is whether a batch may start meanwhile: when it is
 //! expected to end before the drain would end anyway, the takeover is no later for it.
 //!
+//! New checks and test-step suites follow the same idea ([`work_window`]): one expected to end
+//! inside the time the drain was going to wait anyway starts; the rest wait at the door.
+//!
 //! The rule is pure: a window (how long the checks being waited for are expected to run) and
 //! a typical batch length decide. Anything unknown says no, so a batch never starts on a guess.
 
@@ -88,6 +91,61 @@ pub fn window_now(d: &Daemon) -> Option<Duration> {
     window(&rem)
 }
 
+/// The window for new checks and suites while a takeover drains: the longest expected remaining
+/// time of the checks and suites the drain was already waiting for, never past `left` (the time
+/// to the drain's deadline). One with no expected end (no history, or overdue) counts as `left`:
+/// the takeover comes then at the latest whatever it does. `None` with nothing waited for.
+pub fn work_window(remaining: &[Option<Duration>], left: Duration) -> Option<Duration> {
+    remaining
+        .iter()
+        .map(|r| r.map_or(left, |r| r.min(left)))
+        .max()
+        .filter(|w| !w.is_zero())
+}
+
+/// [`work_window`] of the checks and suites that had begun by `drain_since_ms`. Work admitted
+/// during the drain is left out, so it never widens the window it was admitted into.
+pub fn work_window_now(d: &Daemon, drain_since_ms: u64, left: Duration) -> Option<Duration> {
+    let items: Vec<_> = d
+        .live
+        .running()
+        .into_iter()
+        .filter(|i| i.since_ms <= drain_since_ms)
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let now = crate::daemon::now_ms();
+    let w = d.world().ok();
+    let ix = w.as_deref().map(crate::views::RunIndex::of_world);
+    let rem: Vec<Option<Duration>> = items
+        .iter()
+        .map(|i| {
+            let (w, ix) = (w.as_deref()?, ix.as_ref()?);
+            let t = w.tasks.get(&TaskId(i.task))?;
+            let step = match i.kind {
+                crate::livework::Kind::Suite => t.step.as_str(),
+                crate::livework::Kind::Check => "test",
+            };
+            remaining(
+                ix.typical_hi(t.project, step),
+                now.saturating_sub(i.since_ms),
+            )
+        })
+        .collect();
+    work_window(&rem, left)
+}
+
+/// How long a check of `task` is expected to run: the typical length of its project's `test`
+/// step, as [`window_now`] counts a running one. `None` when there is no history to say.
+pub fn typical_check(d: &Daemon, task: TaskId) -> Option<Duration> {
+    let w = d.world().ok()?;
+    let t = w.tasks.get(&task)?;
+    crate::views::RunIndex::of_world(&w)
+        .typical_hi(t.project, "test")
+        .map(Duration::from_millis)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +207,45 @@ mod tests {
         // The drain ends: everything is let go again.
         l.set_draining(false);
         assert!(!l.holds_batch_work(long));
+    }
+
+    #[test]
+    fn the_work_window_is_the_longest_wait_and_never_past_the_deadline() {
+        let left = Duration::from_millis(30 * MIN);
+        assert_eq!(work_window(&[], left), None);
+        assert_eq!(work_window(&[m(10), m(20)], left), m(20));
+        // A check with no expected end (overdue, or no history) is bounded by the deadline.
+        assert_eq!(work_window(&[m(10), None], left), m(30));
+        assert_eq!(work_window(&[m(50)], left), m(30));
+        // At the deadline nothing fits any more.
+        assert_eq!(work_window(&[None], Duration::ZERO), None);
+    }
+
+    #[test]
+    fn a_drain_lets_in_a_check_or_suite_that_fits_and_holds_the_rest() {
+        let l = Landing::default();
+        // Not draining: nothing is held, whatever is known about it.
+        assert!(!l.holds_work(None));
+        l.set_draining(true);
+        // No window yet: everything waits, as before.
+        assert!(l.holds_work(m(1)));
+        l.set_drain_work_window(m(40));
+        assert!(!l.holds_work(m(20)));
+        assert!(!l.holds_work(m(40)));
+        assert!(l.holds_work(m(41)));
+        // Work of unknown length never starts on a guess.
+        assert!(l.holds_work(None));
+        // The window shrinks as the waited-for checks end.
+        l.set_drain_work_window(m(5));
+        assert!(l.holds_work(m(20)));
+        l.set_drain_work_window(None);
+        assert!(l.holds_work(m(1)));
+        // The work window leaves landing's own rule alone.
+        assert!(l.holds_batch_work(ProjectId(1)));
+        l.set_draining(false);
+        assert!(!l.holds_work(m(90)));
+        // A new drain starts with no window.
+        l.set_draining(true);
+        assert!(l.holds_work(m(1)));
     }
 }

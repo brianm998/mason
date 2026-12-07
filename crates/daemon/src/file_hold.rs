@@ -118,7 +118,37 @@ pub fn decide(
     None
 }
 
+/// How long the files of an in-flight task's branch are kept before git is asked again. The
+/// answer is asked once for every queued task, by admission and by the header of every monitor
+/// view; on 2026-12-06, with about 70 tasks queued and 12 landing, that was hundreds of
+/// `git diff` runs for one view, under a lock every other view waited for, and the monitor
+/// could not connect. A hold that starts or ends a few seconds late changes nothing.
+pub const BRANCH_FILES_FOR: Duration = Duration::from_secs(5);
+
+/// Whether a reading taken `age` ago still stands.
+pub fn fresh(age: Duration) -> bool {
+    age < BRANCH_FILES_FOR
+}
+
 impl Daemon {
+    /// The files task `other`'s branch changes against the base (`git diff --name-only`), read
+    /// at most once in [`BRANCH_FILES_FOR`]. `None` when git cannot say; that is not kept.
+    fn branch_files_of(&self, p: &crate::config::ProjectCfg, other: TaskId) -> Option<Vec<String>> {
+        let lock = || self.branch_files.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, files)) = lock().get(&other) {
+            if fresh(at.elapsed()) {
+                return Some(files.clone());
+            }
+        }
+        let range = format!("{}...{}", p.base_ref(), p.branch(other.0));
+        let out = mason_landing::git::run(&p.path, &["diff", "--name-only", &range]).ok()?;
+        let files: Vec<String> = out.lines().map(String::from).collect();
+        let mut g = lock();
+        g.retain(|_, (at, _)| fresh(at.elapsed()));
+        g.insert(other, (Instant::now(), files.clone()));
+        Some(files)
+    }
+
     /// Is this queued task held for a task that changes a file it names? The other task and the
     /// file. Never for an urgent task, and never longer than the project's `hold_back_secs`.
     pub fn file_hold(&self, w: &World, t: &Task) -> Option<(TaskId, String)> {
@@ -148,12 +178,7 @@ impl Daemon {
                     && o.project == t.project
                     && matches!(o.state, State::Testing | State::Review | State::Landing)
             })
-            .filter_map(|o| {
-                let range = format!("{}...{}", p.base_ref(), p.branch(o.id.0));
-                let out =
-                    mason_landing::git::run(&p.path, &["diff", "--name-only", &range]).ok()?;
-                Some((o.id, out.lines().map(String::from).collect()))
-            })
+            .filter_map(|o| Some((o.id, self.branch_files_of(p, o.id)?)))
             .collect();
         // Check for an overlap first, so the clock starts only when a hold would apply.
         decide(
@@ -255,6 +280,14 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branchs_files_are_read_again_only_after_a_few_seconds() {
+        assert!(fresh(Duration::ZERO));
+        assert!(fresh(BRANCH_FILES_FOR - Duration::from_millis(1)));
+        assert!(!fresh(BRANCH_FILES_FOR));
+        assert!(!fresh(Duration::from_secs(3600)));
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
