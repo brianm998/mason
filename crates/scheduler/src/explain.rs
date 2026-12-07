@@ -92,6 +92,11 @@ pub struct Wait {
     pub thawed_ms: Option<u64>,
     /// `thawed_ms` is for a converted request that froze `compile` only (s681).
     pub thawed_compile: bool,
+    /// A runner request whose reservation lapsed after `order.pool_reserve_max_s`: how long it
+    /// has waited. Smaller requests that fit may pass it (#1960).
+    pub reserve_lapsed_ms: Option<u64>,
+    /// How many requests were granted past it in this plan, after its reservation lapsed.
+    pub passed_by: u32,
     /// For a GitHub runner pool: (units held, limit), for "4 of 4 in use" (#700).
     pub pool: Option<(u32, u32)>,
     /// For a runner pool: how many requests ahead of this one are landing runs, checks, test
@@ -355,6 +360,15 @@ pub fn explain(w: &Wait, now_ms: u64) -> String {
             "; {what} waited {}: work runs again until {scope} drains",
             since(ms, 0)
         ));
+    }
+    if let Some(ms) = w.reserve_lapsed_ms {
+        text.push_str(&format!(
+            "; reserving lapsed after {}, smaller requests may pass",
+            since(ms, 0)
+        ));
+        if w.passed_by > 0 {
+            text.push_str(&format!("; passed by {} smaller requests", w.passed_by));
+        }
     }
     if let Some(p) = &w.next_ahead {
         let who = p.label.split_whitespace().next().unwrap_or(&p.label);
@@ -658,6 +672,8 @@ mod tests {
             next_ahead: None,
             thawed_ms: None,
             thawed_compile: false,
+            reserve_lapsed_ms: None,
+            passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],
         };
@@ -827,6 +843,8 @@ mod tests {
             }],
             thawed_ms: None,
             thawed_compile: false,
+            reserve_lapsed_ms: None,
+            passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],
         }
@@ -891,6 +909,8 @@ mod tests {
             held_by: vec![],
             thawed_ms: None,
             thawed_compile: false,
+            reserve_lapsed_ms: None,
+            passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],
         };

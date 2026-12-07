@@ -1363,16 +1363,67 @@ fn collect_placed(
                 if let (Some(units), Some(project)) =
                     (pool_units(d, spec), crate::remote::project_of(d, &spec.cwd))
                 {
-                    let lease = crate::remote::fallback_lease_under(
+                    // Asked for as a flexible request (#1960): it is granted what is free, so
+                    // it neither holds back the requests behind it nor waits for all of its
+                    // units. While it waits it looks for a node with room and takes that
+                    // instead, whichever comes first.
+                    let task = check_owner(id).map(|(t, _)| mason_core::TaskId(t));
+                    let label = format!("{} (its node gave it back)", spec.label);
+                    let hop = node_hop(d, spec);
+                    let found: std::cell::RefCell<Option<std::collections::BTreeMap<String, u32>>> =
+                        Default::default();
+                    let looked: std::cell::Cell<Option<std::time::Instant>> = Default::default();
+                    let stop = || spec.stop.as_ref().is_some_and(|f| f().is_some());
+                    let leave = || {
+                        let Some(hop) = &hop else { return false };
+                        if found.borrow().is_some() {
+                            return true;
+                        }
+                        if looked
+                            .get()
+                            .is_some_and(|t| t.elapsed() < crate::jobs::HOP_EVERY)
+                        {
+                            return false;
+                        }
+                        looked.set(Some(std::time::Instant::now()));
+                        let units = hop();
+                        let some = units.is_some();
+                        *found.borrow_mut() = units;
+                        some
+                    };
+                    match crate::remote::fallback_lease_flexible(
                         d,
                         &project,
-                        check_owner(id).map(|(t, _)| mason_core::TaskId(t)),
+                        task,
                         &units,
-                        &format!("{} (its node gave it back)", spec.label),
+                        &label,
                         grant,
-                        &|| spec.stop.as_ref().is_some_and(|f| f().is_some()),
-                    )?;
-                    own = lease.map(crate::remote::Grant::of);
+                        &|| stop() || leave(),
+                    ) {
+                        Ok(lease) => own = lease.map(crate::remote::Grant::of),
+                        Err(e) => {
+                            let Some(node_units) = found.take() else {
+                                return Err(e);
+                            };
+                            if let Ok(l) = crate::remote::take_node_unit(
+                                d,
+                                &project,
+                                task,
+                                &node_units,
+                                &label,
+                            ) {
+                                let g = crate::remote::Grant::of(l);
+                                if let Some(r) =
+                                    node_check(d, spec, id, progress, g.node(), &g, node_failed)
+                                {
+                                    return r;
+                                }
+                            }
+                            // The node's unit went to another request first: look again.
+                            std::thread::sleep(step);
+                            continue;
+                        }
+                    }
                 }
             }
             if let Some(r) = remote_check(d, spec, id, progress, own.as_ref().unwrap_or(grant)) {

@@ -5166,7 +5166,7 @@ pub fn want_of(d: &Arc<Daemon>, spec: &crate::hostedcheck::CheckSpec) -> Want {
 }
 
 /// How often a check waiting for runner units looks for a node with room.
-const HOP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const HOP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A check queued for GitHub waits for runner units, and moves to a node when one has room.
 /// `wait_pool` waits for the runner units; it is handed a `leave` function that ends the wait

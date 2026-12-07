@@ -94,6 +94,9 @@ pub struct ResourceCfg {
     /// Seconds a waiting exclusive request freezes ordinary work before it gives that up, and
     /// work runs again until the machine drains (0: no bound), `[order] exclusive_max_wait_s`.
     pub exclusive_max_wait_s: u64,
+    /// How long a waiting runner-pool request sets its units aside before smaller requests that
+    /// fit may pass it (0: no bound), `[order] pool_reserve_max_s` (#1960).
+    pub pool_reserve_max_s: u64,
     /// Origins (`[order] exclusive_origins`) that may take the whole machine with `--exclusive`
     /// when they are not a person. Any other non-person request is bounded to all `compile`
     /// units instead.
@@ -105,6 +108,9 @@ pub struct ResourceCfg {
 
 /// The default `order.unblock_credit_s`: half an hour.
 pub const DEFAULT_UNBLOCK_CREDIT_S: u64 = 1800;
+
+/// The default `order.pool_reserve_max_s`: ten minutes.
+pub const DEFAULT_POOL_RESERVE_MAX_S: u64 = 600;
 
 /// The default `order.exclusive_max_wait_s`: ten minutes.
 pub const DEFAULT_EXCLUSIVE_MAX_WAIT_S: u64 = 600;
@@ -219,6 +225,7 @@ impl Default for ResourceCfg {
             thermal_max_c: DEFAULT_THERMAL_MAX_C,
             from_file: Default::default(),
             exclusive_max_wait_s: DEFAULT_EXCLUSIVE_MAX_WAIT_S,
+            pool_reserve_max_s: DEFAULT_POOL_RESERVE_MAX_S,
             exclusive_origins: vec![],
             unblock_credit_s: DEFAULT_UNBLOCK_CREDIT_S,
         }
@@ -240,6 +247,12 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
             if key == "order" && name == "exclusive_max_wait_s" {
                 c.exclusive_max_wait_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.exclusive_max_wait_s must be a whole number".to_string()
+                })? as u64;
+                continue;
+            }
+            if key == "order" && name == "pool_reserve_max_s" {
+                c.pool_reserve_max_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                    "resources.toml: order.pool_reserve_max_s must be a whole number".to_string()
                 })? as u64;
                 continue;
             }
@@ -1133,6 +1146,9 @@ impl Broker {
         }
         if cfg.exclusive_max_wait_s > 0 {
             ledger.set_exclusive_max_wait(Some(cfg.exclusive_max_wait_s.saturating_mul(1000)));
+        }
+        if cfg.pool_reserve_max_s > 0 {
+            ledger.set_pool_reserve_max(Some(cfg.pool_reserve_max_s.saturating_mul(1000)));
         }
         let b = Broker {
             st: Mutex::new(State {
