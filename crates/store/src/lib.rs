@@ -202,6 +202,10 @@ pub struct UsageRun {
     pub cache_create: Option<u64>,
     pub cost_usd: Option<f64>,
     pub at: u64,
+    /// The adapter that ran it ("claude", "codex", ...); empty when not recorded.
+    pub adapter: String,
+    /// How long the session ran, in milliseconds; 0 when not recorded.
+    pub duration_ms: u64,
 }
 
 /// How full one agent session's context window got, in tokens.
@@ -5332,8 +5336,8 @@ impl Store {
             let n = |x: Option<u64>| x.map(|v| v as i64);
             c.execute(
                 "INSERT OR REPLACE INTO usage_runs(attempt, task, project, step, account, model, \
-                 input, output, cache_read, cache_create, cost_usd, at) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                 input, output, cache_read, cache_create, cost_usd, at, adapter, duration_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     u.attempt,
                     u.task as i64,
@@ -5346,7 +5350,9 @@ impl Store {
                     n(u.cache_read),
                     n(u.cache_create),
                     u.cost_usd,
-                    u.at as i64
+                    u.at as i64,
+                    u.adapter,
+                    u.duration_ms as i64
                 ],
             )?;
             Ok(())
@@ -5358,7 +5364,7 @@ impl Store {
         self.read(move |c| {
             let mut st = c.prepare(
                 "SELECT attempt, task, project, step, account, model, input, output, cache_read, \
-                 cache_create, cost_usd, at FROM usage_runs WHERE at >= ?1 ORDER BY at, attempt",
+                 cache_create, cost_usd, at, adapter, duration_ms FROM usage_runs WHERE at >= ?1 ORDER BY at, attempt",
             )?;
             let u = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<Option<u64>> {
                 Ok(r.get::<_, Option<i64>>(i)?.map(|x| x as u64))
@@ -5377,6 +5383,8 @@ impl Store {
                     cache_create: u(r, 9)?,
                     cost_usd: r.get(10)?,
                     at: r.get::<_, i64>(11)? as u64,
+                    adapter: r.get(12)?,
+                    duration_ms: r.get::<_, i64>(13)? as u64,
                 })
             })?;
             rows.collect()

@@ -6991,13 +6991,28 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
         crate::usage::record_snapshot(&c.d, &c.project.account, u);
     }
     if let Some(key) = &spec.run_key {
+        // The model as the stream reported it, else the one asked for.
+        let reported =
+            c.d.store
+                .launches(c.run.0)
+                .ok()
+                .and_then(|l| l.last().map(|r| r.reported_model.clone()))
+                .filter(|m| !m.is_empty());
+        let adapter =
+            c.d.accounts
+                .iter()
+                .find(|a| a.name == c.project.account)
+                .map(|a| crate::providers::adapter_name(a.adapter))
+                .unwrap_or_default();
         let who = crate::usage::Attempt {
             key,
             task: c.task.0,
             project: &c.project.id,
             step: &c.step.name,
             account: &c.project.account,
-            model: spec.model.as_deref(),
+            model: reported.as_deref().or(spec.model.as_deref()),
+            adapter,
+            elapsed_ms: report.elapsed_ms,
         };
         crate::usage::record_tokens(&c.d, &who, &report.tokens);
         let session = report.session_id.as_deref().unwrap_or_default();

@@ -111,6 +111,7 @@ mod protected_approval;
 mod protocol;
 mod provider_fields;
 mod provider_pause;
+mod provider_stats;
 mod proxy;
 mod pty;
 mod push_auth;

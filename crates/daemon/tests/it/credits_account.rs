@@ -22,6 +22,7 @@ fn spend(d: &Arc<mason_daemon::Daemon>, key: &str, usd: f64) {
         step: "develop",
         account: "prepaid",
         model: None,
+        ..Default::default()
     };
     record_tokens(d, &a, &t);
 }
