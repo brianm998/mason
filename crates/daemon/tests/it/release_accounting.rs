@@ -90,6 +90,9 @@ fn build(d: &Arc<Daemon>, pid: ProjectId, version: &str, build: u64, public: boo
 /// Land task `n` the way the pipeline does: a branch named for it, merged with a merge commit.
 fn land(repo: &Path, n: u64, file: &str) {
     let branch = format!("mason/scratch/t{n}");
+    // The scratch clone may be behind what was pushed to origin: start from origin's tip.
+    sh(repo, &["fetch", "-q", "origin"]);
+    sh(repo, &["checkout", "-q", "-B", "main", "origin/main"]);
     sh(repo, &["checkout", "-q", "-b", &branch, "main"]);
     let path = repo.join(file);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -99,7 +102,14 @@ fn land(repo: &Path, n: u64, file: &str) {
     sh(repo, &["checkout", "-q", "main"]);
     sh(
         repo,
-        &["merge", "-q", "--no-ff", "-m", &format!("Merge branch '{branch}'"), &branch],
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            &format!("Merge branch '{branch}'"),
+            &branch,
+        ],
     );
     sh(repo, &["push", "-q", "origin", "main"]);
 }
