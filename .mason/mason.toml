@@ -175,7 +175,6 @@ uses = { test-suite = 1 }
 # script is the `[schedule.full-ci]` run of ci.yml in the project registration.
 timeout = "90m"
 command = "bash scripts/run-changed-exit-scripts.sh"
-selects = "change"
 # On GitHub the selected scripts are split four ways (#880, decision 0836): every runner selects the
 # same scripts and keeps those scripts/run-exit-scripts.sh plans for its shard; each script is also
 # held to MASON_EXIT_SCRIPT_LIMIT_S (900 s), so one hang does not use the whole run.
@@ -258,7 +257,6 @@ level = "landing"
 # MASON_BASE is unset there, so the daemon compares with origin/develop.
 [suite.exit-scripts-landing]
 command = "bash scripts/run-changed-exit-scripts.sh"
-selects = "change"
 parser = "regex"
 pass_regex = '^PASS (.+)$'
 fail_regex = '^FAIL (.+)$'
