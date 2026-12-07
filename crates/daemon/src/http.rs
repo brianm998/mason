@@ -953,7 +953,7 @@ async fn owner_note_add(
                         .find(|r| r.task == id);
                     if let (Some(row), Ok(Some((adapter, _)))) = (row, crate::services::tracker(p))
                     {
-                        let item = mason_adapter_api::Item {
+                        let item = mason_adapter_api::service::Item {
                             id: String::new(),
                             number: row.number,
                             title: row.title.clone(),
