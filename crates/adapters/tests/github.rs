@@ -1338,7 +1338,8 @@ fn a_403_on_the_names_is_an_auth_error_and_a_404_is_not_found() {
         g.gh.action_names(ActionNames::EnvSecrets("gone"))
             .unwrap_err();
     assert_eq!(e.kind, ErrorKind::NotFound);
-=======
+}
+
 #[test]
 fn releases_if_sends_the_etag_and_a_304_is_none() {
     let g = inline_gh(
@@ -1358,5 +1359,4 @@ fn releases_if_sends_the_etag_and_a_304_is_none() {
         .headers
         .iter()
         .any(|(k, v)| k == "If-None-Match" && v == "\"r1\""));
->>>>>>> origin/develop
 }
