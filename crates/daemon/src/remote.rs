@@ -90,7 +90,8 @@ pub fn executor_for(
     kind: Kind,
     place: Option<(Option<mason_core::TaskId>, &mason_testing::Suite)>,
 ) -> Executor {
-    if forced_for_tests() {
+    // A suite with `github = false` is never forced onto GitHub (#1993).
+    if forced_for_tests() && place.is_none_or(|(_, s)| s.github) {
         if let Some(r) = remote_cfg(d, project) {
             return Executor::GitHub { runs_on: r.runs_on };
         }

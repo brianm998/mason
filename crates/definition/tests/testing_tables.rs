@@ -769,6 +769,29 @@ fn remote_and_runs_on_parse_and_their_mistakes_are_named() {
 }
 
 #[test]
+fn github_key_parses_defaults_true_and_combines_with_remote_false() {
+    // #1993
+    let base = r#"rerun = "cargo nextest run {tests}""#;
+    let plain = parse(&with(base, base)).unwrap();
+    assert!(plain.testing.suite("unit").unwrap().github);
+    let d = parse(&with(base, &format!("{base}\ngithub = false"))).unwrap();
+    let s = d.testing.suite("unit").unwrap();
+    assert!(!s.github && s.remote);
+    let d = parse(&with(
+        base,
+        &format!("{base}\ngithub = false\nremote = false"),
+    ))
+    .unwrap();
+    let s = d.testing.suite("unit").unwrap();
+    assert!(!s.github && !s.remote);
+    let p = problems(&with(base, &format!("{base}\ngithub = \"x\"")));
+    assert!(
+        p.iter().any(|x| x.contains("must be true or false")),
+        "{p:?}"
+    );
+}
+
+#[test]
 fn shards_parse_and_need_a_shard_command() {
     // #701
     let base = r#"rerun = "cargo nextest run {tests}""#;

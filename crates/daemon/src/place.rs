@@ -116,6 +116,8 @@ pub struct Facts {
     pub project_runs_on: Option<String>,
     /// `remote = false` on the suite keeps it here.
     pub suite_remote: bool,
+    /// `github = false` on the suite rules GitHub out: a node or this machine only (#1993).
+    pub suite_github: bool,
     pub suite_runs_on: Option<String>,
     /// Its environment leases a device, simulator or emulator.
     pub device: bool,
@@ -473,6 +475,7 @@ impl Facts {
             global,
             project_runs_on: Some("ubuntu-latest".into()),
             suite_remote: true,
+            suite_github: true,
             suite_runs_on: None,
             device: false,
             exclusive: false,
@@ -602,6 +605,9 @@ pub fn only_for(chosen: &str) -> Option<&str> {
 }
 
 /// What every reason of a nodes-only run that found no node ends in.
+/// What a placement says when the suite's `github = false` ruled GitHub out.
+const NOT_GITHUB: &str = "not on GitHub: the suite rules it out";
+
 const NO_GITHUB: &str = "this project has no GitHub setup";
 
 /// The decision for a nodes-only project (#1150): no `[remote_runs]`, but a mode of its own.
@@ -772,6 +778,18 @@ pub fn decide(f: &Facts) -> Place {
     if !f.nodes.is_empty() {
         return decide_with_nodes(f, mode, from);
     }
+    if !f.suite_github {
+        // A node is the only place off this machine it may go to, and none has room.
+        let why = if f.suite_remote {
+            format!("{NOT_GITHUB}, and no node can take it")
+        } else {
+            "the suite says remote = false and github = false".into()
+        };
+        return Place::Local {
+            why,
+            from: Source::Suite,
+        };
+    }
     match may_leave(f) {
         Err(why) => Place::Local {
             why,
@@ -826,6 +844,9 @@ fn decide_with_nodes(f: &Facts, mode: Mode, from: Source) -> Place {
     // GitHub, under exactly its own rules, when the project has the section and its setup works.
     let github = |why: String| -> Option<Place> {
         let runs_on = f.suite_runs_on.as_ref().or(f.project_runs_on.as_ref())?;
+        if !f.suite_github {
+            return None;
+        }
         f.setup_failed.is_none().then(|| Place::GitHub {
             runs_on: runs_on.clone(),
             from,
@@ -834,6 +855,11 @@ fn decide_with_nodes(f: &Facts, mode: Mode, from: Source) -> Place {
     };
     let node = |why: String| -> Place {
         let n = best_node(&f.nodes).expect("nodes is not empty");
+        let why = match (f.suite_github, why.is_empty()) {
+            (true, _) => why,
+            (false, true) => NOT_GITHUB.to_string(),
+            (false, false) => format!("{why}; {NOT_GITHUB}"),
+        };
         Place::Node {
             nid: n.nid.clone(),
             name: n.name.clone(),
@@ -1269,6 +1295,7 @@ pub fn facts_for(
             .and_then(|p| d.project(p))
             .and_then(|p| p.services.remote.as_ref().map(|r| r.runs_on.clone())),
         suite_remote: suite.remote,
+        suite_github: suite.github,
         suite_runs_on: suite.runs_on.clone(),
         device,
         exclusive: suite.uses.get("exclusive").is_some_and(|n| *n > 0),
@@ -1523,6 +1550,9 @@ pub fn keep_or_move(prev: &(Place, u64), now: u64, f: &Facts) -> Option<Place> {
     let Place::Local { from, .. } = place else {
         return Some(place.clone());
     };
+    if !f.suite_github {
+        return None;
+    }
     let (Some(sp), Some(runs_on)) = (
         &f.spill,
         f.suite_runs_on.as_ref().or(f.project_runs_on.as_ref()),

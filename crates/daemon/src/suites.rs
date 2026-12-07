@@ -732,7 +732,7 @@ fn run_hosted_resuming(
         // A project that may not run this here (`remote` mode, fallback none) does not: GitHub,
         // then a node with room, then a wait. Nothing takes a local slot or starts a step host.
         if let Some((task, suite)) = place {
-            if crate::hostedcheck::stays_off_for(d, project, task.map(|t| t.0)) {
+            if crate::hostedcheck::stays_off_for(d, project, task.map(|t| t.0), suite.github) {
                 let ran = off_machine_until_placed(
                     d,
                     project,

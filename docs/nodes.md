@@ -630,6 +630,12 @@ mode = "remote"      # or "favor-remote", "favor-local", "local"
 - A project with no mode always runs on the coordinator. Clearing the mode returns it to that.
 - A suite with `remote = false`, one whose environment leases a device or simulator, and one that
   uses `exclusive` always run on the coordinator.
+- A suite with `github = false` may go to a node but never to GitHub: with a usable node it runs
+  there, under the project's mode, and with none it runs on the coordinator, whatever the mode
+  and the fallback say. With `remote = false` as well, the stricter one wins and it runs on the
+  coordinator. The placement reads "not on GitHub: the suite rules it out". Use it for a suite that
+  needs something only your own machines have (a signing identity, a large local corpus, licensed
+  tools). It adds a restriction and never lets a suite run anywhere new.
 - A node takes a suite only if it has its toolchain: Xcode for a suite named `swift*`, Java for
   `compose*`, otherwise Rust; and the Xcode version the command names, if it names one. It must
   also have everything the suite's `needs` names (below).
@@ -676,6 +682,9 @@ needs = ["xcodegen"]
   which are missing. A missing one does not stop the node taking other work.
 - `needs` is not checked on the coordinator or on GitHub: a suite no node covers goes where the
   project's mode sends it otherwise (a `remote` project that only has nodes waits).
+- To keep a suite off GitHub while a node may take it, add `github = false` beside `needs`: a
+  node that has everything it needs runs it, and with none usable it runs on the coordinator.
+  `remote = false` still keeps it on the coordinator alone.
 
 ### A tool nobody declared
 
