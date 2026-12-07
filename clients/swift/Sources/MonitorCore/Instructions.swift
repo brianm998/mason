@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import MasonProtocol
+
+// The Instructions dialog's logic (s1685), with no window: which options open it, the state of each
+// step, when "Done" is enabled, what carries over when the agent revises the steps, and the JSON
+// the answer sends. `InstructionsDialog` in MonitorUI only draws what these say.
+
+/// What the owner did with one step.
+public enum StepStatus: String, Equatable, Sendable {
+    case pending
+    case done
+    case skipped
+    case changed
+}
+
+public struct StepProgress: Equatable, Sendable {
+    public var status: StepStatus = .pending
+    /// The owner's note; meant for "changed", kept for any status.
+    public var note = ""
+    public init(status: StepStatus = .pending, note: String = "") {
+        self.status = status
+        self.note = note
+    }
+}
+
+public enum OwnerStepsRules {
+    /// An option with steps opens the dialog instead of answering.
+    public static func opensDialog(_ o: Mason_V1_CardOption) -> Bool { !o.steps.isEmpty }
+
+    /// The machines an option's steps are on, in order, each once.
+    public static func hosts(_ o: Mason_V1_CardOption) -> [String] {
+        var seen: [String] = []
+        for s in o.steps where !seen.contains(s.host) { seen.append(s.host) }
+        return seen
+    }
+
+    /// How a host is named: "any" is any machine.
+    public static func hostName(_ host: String) -> String {
+        switch host {
+        case "any", "": return "any machine"
+        case "coordinator": return "the coordinator"
+        default: return host
+        }
+    }
+
+    /// "needs you on marmot", "needs you on marmot and the coordinator"; nil for an option without steps.
+    public static func marker(_ o: Mason_V1_CardOption) -> String? {
+        let h = hosts(o).map(hostName)
+        guard !h.isEmpty else { return nil }
+        let list = h.count == 1 ? h[0] : h.dropLast().joined(separator: ", ") + " and " + h[h.count - 1]
+        return "needs you on \(list)"
+    }
+
+    /// The command with its directory in front, as one line to paste: `cd <dir> && <run>`.
+    public static func oneLine(_ s: Mason_V1_OwnerStep) -> String {
+        s.dir.isEmpty ? s.run : "cd \(OpenSession.shellQuote(s.dir)) && \(s.run)"
+    }
+}
+
+/// One open Instructions dialog: the option, its steps at a version, the owner's state per step,
+/// and the previous version after a revision.
+public struct InstructionsState: Equatable, Sendable {
+    public let task: UInt64
+    public let option: Int
+    public let cardHash: String
+    public let question: String
+    public let label: String
+    public private(set) var version: UInt32
+    public private(set) var steps: [Mason_V1_OwnerStep]
+    public var progress: [StepProgress]
+    /// The version before the latest revision, for "see the previous version".
+    public private(set) var previous: (version: UInt32, steps: [Mason_V1_OwnerStep])?
+    /// The steps session, once the owner first wrote.
+    public var session: UInt64?
+
+    public static func == (a: InstructionsState, b: InstructionsState) -> Bool {
+        a.task == b.task && a.option == b.option && a.cardHash == b.cardHash && a.version == b.version
+            && a.steps == b.steps && a.progress == b.progress && a.session == b.session
+            && a.previous?.version == b.previous?.version && a.previous?.steps == b.previous?.steps
+    }
+
+    public init?(task: UInt64, card: Mason_V1_DecisionCard, option: Int) {
+        guard card.options.indices.contains(option), OwnerStepsRules.opensDialog(card.options[option]) else { return nil }
+        let o = card.options[option]
+        self.task = task
+        self.option = option
+        cardHash = card.hash
+        question = card.ask
+        label = o.label
+        version = o.stepsVersion
+        steps = o.steps
+        progress = Array(repeating: StepProgress(), count: o.steps.count)
+    }
+
+    /// The key the ticks are kept under while the monitor runs.
+    public var key: String { Self.key(task: task, hash: cardHash, option: option) }
+    public static func key(task: UInt64, hash: String, option: Int) -> String { "\(task):\(hash):\(option)" }
+
+    public var revised: Bool { previous != nil }
+
+    /// "Done: send answer" waits until every step is ticked, skipped or changed.
+    public var canSend: Bool { !progress.isEmpty && progress.allSatisfy { $0.status != .pending } }
+
+    public var remaining: Int { progress.filter { $0.status == .pending }.count }
+
+    /// Tick a step; ticking the state it already has clears it.
+    public mutating func set(_ i: Int, _ status: StepStatus) {
+        guard progress.indices.contains(i) else { return }
+        progress[i].status = progress[i].status == status ? .pending : status
+    }
+
+    public mutating func setNote(_ i: Int, _ note: String) {
+        guard progress.indices.contains(i) else { return }
+        progress[i].note = note
+    }
+
+    /// The card now carries another version of the steps: a newer one replaces the list (ticks
+    /// stay for steps whose command did not change), an equal or older one is ignored.
+    /// Returns whether the list changed.
+    @discardableResult
+    public mutating func update(version v: UInt32, steps new: [Mason_V1_OwnerStep]) -> Bool {
+        guard v > version, !new.isEmpty else { return false }
+        var free = Array(steps.indices)
+        var next: [StepProgress] = []
+        for s in new {
+            if let at = free.firstIndex(where: { steps[$0].run == s.run && steps[$0].host == s.host && steps[$0].dir == s.dir }) {
+                next.append(progress[free[at]])
+                free.remove(at: at)
+            } else {
+                next.append(StepProgress())
+            }
+        }
+        previous = (version, steps)
+        version = v
+        steps = new
+        progress = next
+        return true
+    }
+
+    /// Read the card as it stands now; false when the option is gone or has the same version.
+    @discardableResult
+    public mutating func follow(_ card: Mason_V1_DecisionCard) -> Bool {
+        guard card.options.indices.contains(option) else { return false }
+        return update(version: card.options[option].stepsVersion, steps: card.options[option].steps)
+    }
+
+    /// `steps_run` as the daemon reads it: the version followed, the steps session when there was
+    /// one, and each step's state and note.
+    public func stepsRunJSON() -> String {
+        var steps: [[String: Any]] = []
+        for p in progress {
+            var s: [String: Any] = ["status": p.status == .pending ? "skipped" : p.status.rawValue]
+            let n = p.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !n.isEmpty { s["note"] = n }
+            steps.append(s)
+        }
+        var o: [String: Any] = ["version": version, "steps": steps]
+        if let session { o["session"] = session }
+        let d = (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys])) ?? Data("{}".utf8)
+        return String(decoding: d, as: UTF8.self)
+    }
+
+    /// The answer command for "Done: send answer", or for "Answer without doing them"
+    /// (`withSteps: false`: the plain option answer). The daemon takes the actor from the
+    /// connection, so the typed `Answer` is sent and not a raw POST.
+    public func answer(context: String = "", withSteps: Bool = true) -> Mason_V1_Answer {
+        .with {
+            $0.task = task
+            $0.answer = String(option + 1)
+            $0.cardHash = cardHash
+            $0.context = contextText(context) ?? ""
+            if withSteps { $0.stepsRun = stepsRunJSON() }
+        }
+    }
+}
