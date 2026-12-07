@@ -396,7 +396,9 @@ fun BannersView(model: MonitorModel) {
             }
         }
         if (model.sshKeyProject != null) SshKeyDialog(model)
-        if (model.ownerSessionDialog != null) OwnerSessionDialog(model)
+        // The steps chat of the Instructions dialog is drawn inside it, not as a dialog of its own.
+        if (model.ownerSessionDialog != null && model.instructions == null) OwnerSessionDialog(model)
+        if (model.sessionHistoryOpen) SessionHistoryDialog(model)
         model.header?.pending_issues?.forEach { p ->
             val uri = androidx.compose.ui.platform.LocalUriHandler.current
             sep()
@@ -702,36 +704,6 @@ internal fun SshKeyDialog(model: MonitorModel) {
 fun topBarUsageLines(usage: mason.v1.UsageView?, p: mason.v1.ProviderStatus): List<String> =
     usage?.top_bar.orEmpty().filter { it.startsWith("${p.name} ") }
         .ifEmpty { listOf("${p.name}: ${p.sessions_used} of ${p.sessions_limit} sessions") }
-
-/** The owner-session dialog (s364): the transcript, a field to write in and the End button. */
-@Composable
-internal fun OwnerSessionDialog(model: MonitorModel) {
-    val theme = LocalTheme.current
-    var draft by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = { model.closeOwnerSession() },
-        modifier = Modifier.testTag("owner-session-sheet"),
-        title = { Text(if (model.ownerSession?.kind == "health") "Pipeline health" else "Session", style = theme.title()) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
-                model.ownerSession?.messages?.forEach { m ->
-                    val who = when (m.role) { "owner" -> "you"; "agent" -> "agent"; else -> "·" }
-                    Text("$who: ${m.text}", style = if (m.role == "tool") theme.small(color = theme.muted) else theme.body())
-                }
-                model.ownerSessionError?.let { Text(it, style = theme.small(color = theme.attention)) }
-                OutlinedTextField(value = draft, onValueChange = { draft = it }, modifier = Modifier.testTag("session-input"),
-                    label = { Text("Write to the agent") })
-            }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-                TextButton(enabled = model.ownerSession?.working != true, onClick = { model.sendOwnerMessage(draft); draft = "" }) { Text("Send") }
-                TextButton(onClick = { model.endOwnerSession() }) { Text("End session") }
-                TextButton(onClick = { model.closeOwnerSession() }) { Text("Close") }
-            }
-        },
-    )
-}
 
 /** What the notification bar leaves out, as one short line; a click lists it. */
 @Composable
