@@ -1321,16 +1321,27 @@ fn stays_off_this_mac(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
         return false;
     };
     let task = spec.place.as_ref().and_then(|(t, _)| t.map(|t| t.0));
-    stays_off_for(d, &project, task)
+    let github = spec.place.as_ref().is_none_or(|(_, s)| s.github);
+    stays_off_for(d, &project, task, github)
 }
 
 /// The rule of [`stays_off_this_mac`] for a run of `project`: `task` is the task that owns it
 /// (`None` for a landing batch or a debt, which follow the project's mode).
-pub(crate) fn stays_off_for(d: &Arc<Daemon>, project: &str, task: Option<u64>) -> bool {
+/// A suite with `github = false` (`github` false) never waits for GitHub: it falls back here
+/// (#1993).
+pub(crate) fn stays_off_for(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<u64>,
+    github: bool,
+) -> bool {
     use crate::place::Mode;
     // `[nodes] coordinator_only`: nothing runs here, for any project, mode, pin or fallback.
     if crate::place::coordinator_only(d) {
         return true;
+    }
+    if !github {
+        return false;
     }
     let Some(cfg) = crate::remote::remote_cfg(d, project) else {
         return false;

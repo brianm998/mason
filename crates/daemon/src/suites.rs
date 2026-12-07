@@ -734,7 +734,8 @@ fn run_hosted_resuming(
         // Under `[nodes] coordinator_only` that holds for every run, a suite or not.
         if place.is_some() || crate::place::coordinator_only(d) {
             let task = place.and_then(|(t, _)| t);
-            if crate::hostedcheck::stays_off_for(d, project, task.map(|t| t.0)) {
+            let github = place.is_none_or(|(_, s)| s.github);
+            if crate::hostedcheck::stays_off_for(d, project, task.map(|t| t.0), github) {
                 let ran = off_machine_until_placed(
                     d,
                     project,
