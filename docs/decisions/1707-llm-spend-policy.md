@@ -13,5 +13,11 @@ account's next session costs extra is a flag in `AccountState`, worked out by th
 `llm_policy` wins over both. The default is `spending`, the choice that cannot cost money by
 surprise.
 
+A project pinned to one account (`account = "x"`) has made the owner's choice itself: the
+policy only decides among the accounts the proxy may pick, so a pinned account is used under
+either policy. Without this every existing project pinned to an `api` account stopped starting
+sessions once the default became `spending` (an earlier round of this task went red on exactly
+that: the api-budget, usage and scheduling tests and the s56 exit test waited for ever).
+
 Rejected: writing the run-time choice back into `daemon.toml` (the file is the owner's, and the
 daemon does not edit it elsewhere).

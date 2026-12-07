@@ -1387,11 +1387,9 @@ impl Daemon {
                 let free_at = hold
                     .and_then(|h| h.1)
                     .map(|ms| crate::holds::when(ms / 1000));
-                let extra = match a.billing {
-                    crate::providers::Billing::Api => true,
-                    crate::providers::Billing::Free => false,
-                    _ => crate::proxy::costs_extra(a, self.account_past_limit(a)),
-                };
+                // The store is read only for the account kinds whose cost depends on use.
+                let extra = crate::proxy::costs_extra(a, false)
+                    || (crate::proxy::costs_extra(a, true) && self.account_past_limit(a));
                 (
                     a.name.clone(),
                     crate::proxy::AccountState {

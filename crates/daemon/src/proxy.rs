@@ -272,7 +272,9 @@ pub fn select(
             skip("full: no free session".into());
             continue;
         }
-        if st.extra && req.policy == Policy::Spending {
+        // A project pinned to this account is the owner's own choice of it, not the proxy's:
+        // the policy only decides among accounts the proxy may pick.
+        if st.extra && req.policy == Policy::Spending && req.pin.as_deref() != Some(&a.name) {
             skip(SPENDING_SKIP.into());
             continue;
         }
@@ -531,6 +533,15 @@ mod tests {
             wait_sentence(c.skipped()),
             "waiting: spending policy, no free account"
         );
+    }
+
+    #[test]
+    fn a_project_pinned_to_an_api_account_uses_it_under_spending() {
+        let mut s = free(&["sub", "api"]);
+        s.get_mut("api").unwrap().extra = true;
+        let mut r = req();
+        r.pin = Some("api".into());
+        assert_eq!(select(&mixed(), &s, &r).account(), Some("api"));
     }
 
     #[test]
