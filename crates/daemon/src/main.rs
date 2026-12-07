@@ -78,6 +78,25 @@ fn main() {
             .map_or_else(|| cfg.data_dir.clone(), PathBuf::from);
         std::process::exit(mason_daemon::exitcov_job::request_main(&data));
     }
+    // `masond exitcov-status [--map FILE | --data-dir D]`: what the map covers, and the scripts
+    // that cannot be measured.
+    if args.first().map(String::as_str) == Some("exitcov-status") {
+        let flag = |f: &str| {
+            args.iter()
+                .position(|a| a == f)
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+        };
+        let data = flag("--data-dir").unwrap_or_else(|| cfg.data_dir.clone());
+        std::process::exit(mason_daemon::exitcov_job::status_main(
+            &data,
+            flag("--map").as_deref(),
+        ));
+    }
+    // `masond exitcov-merge --old FILE --tip REV [--out FILE] SHARD...`: what a rebuild keeps.
+    if args.first().map(String::as_str) == Some("exitcov-merge") {
+        std::process::exit(mason_daemon::exitcov_job::merge_main(&args[1..]));
+    }
     // `masond exitcov-select [--map FILE] BASE HEAD`: what a change selects, and why.
     if args.first().map(String::as_str) == Some("exitcov-select") {
         std::process::exit(mason_daemon::exitcov_job::select_main(

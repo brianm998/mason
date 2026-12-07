@@ -2104,14 +2104,11 @@ pub(crate) const CARGO_ONLY_PASSED_ENV: &str = "MASON_CARGO_ONLY_PASSED";
 /// is the first red of the two. Done to the final command, after any narrowing: a narrowed run's
 /// filters go to the end of the template, so the addition cannot live in the template. The helper
 /// is optional: a project without scripts/cargo-only.sh gets nothing added to its status.
-pub(crate) fn with_cargo_only(cmd: &str) -> String {
-    with_cargo_only_for(cmd, None)
-}
-
-/// [`with_cargo_only`] for a run whose exit scripts are named (`only`, space-separated paths): the
-/// helper reads them as the runner reads `MASON_EXIT_ONLY`, so the cargo tests it adds are those of
-/// the scripts that run (a develop check's own, decision 1709). Set for the helper alone, not for
-/// the cargo run, whose tests drive the runner themselves.
+///
+/// For a run whose exit scripts are named (`only`, space-separated paths) the helper reads them as
+/// the runner reads `MASON_EXIT_ONLY`, so the cargo tests it adds are those of the scripts that run
+/// (a develop check's own, decision 1709, and a test step's, decision 1762). Set for the helper
+/// alone, not for the cargo run, whose tests drive the runner themselves.
 pub(crate) fn with_cargo_only_for(cmd: &str, only: Option<&str>) -> String {
     let only = only.map_or(String::new(), |o| {
         format!("MASON_EXIT_ONLY='{}' ", o.replace('\'', "'\\''"))
@@ -2247,13 +2244,93 @@ fn is_script_id(id: &str) -> bool {
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `command` run on the named scripts alone: the runner reads `MASON_EXIT_ONLY` (#1962).
+/// `command` run on the named scripts alone: the runner reads `MASON_EXIT_ONLY` (#1962). A list
+/// the command already carries (the test step's own, decision 1762) is replaced, not added to: with
+/// two prefixes the later would win.
 pub(crate) fn exit_only_command(command: &str, ids: &[String]) -> String {
     let paths: Vec<String> = ids.iter().map(|i| format!("scripts/exit/{i}.sh")).collect();
+    exit_only_paths_command(command, &paths)
+}
+
+/// What the runner and `scripts/cargo-only.sh` are given when a run has no exit script to run: no
+/// file has this name, so the list is not empty (which means "select by the coverage map") and
+/// nothing is run, and the runner prints `PASS none` (decision 1762).
+pub(crate) const EXIT_NONE: &str = "scripts/exit/(none)";
+
+/// [`exit_only_command`] for scripts given as paths. An empty list is [`EXIT_NONE`].
+pub(crate) fn exit_only_paths_command(command: &str, paths: &[String]) -> String {
+    let list = if paths.is_empty() {
+        EXIT_NONE.to_string()
+    } else {
+        paths.join(" ")
+    };
+    let command = command
+        .strip_prefix("MASON_EXIT_ONLY='")
+        .and_then(|r| r.split_once("' "))
+        .map_or(command, |(_, rest)| rest);
     format!(
         "MASON_EXIT_ONLY='{}' {command}",
-        paths.join(" ").replace('\'', "'\\''")
+        list.replace('\'', "'\\''")
     )
+}
+
+/// The exit scripts a task's test step runs (decision 1762), as paths: the ones its change adds or
+/// edits relative to its merge base, those that failed in an earlier test step of the task (`reds`,
+/// the names the step kept) and those red in its checks. Not the coverage selection: the landing
+/// batch runs that. `None` when the branch's files cannot be read; the suite then keeps its own
+/// selection.
+fn test_step_exit_scripts(c: &Ctx, reds: Option<&Vec<String>>) -> Option<Vec<String>> {
+    let paths = worktree_paths(&c.wt, &c.project.base_ref())?;
+    let mut v = crate::greenreuse::own_exit_scripts(&c.wt, &paths);
+    v.extend(crate::greenreuse::exit_paths_of(
+        &c.wt,
+        reds.map_or(&[][..], |r| r.as_slice()),
+    ));
+    v.extend(crate::greenreuse::exit_paths_of(
+        &c.wt,
+        &crate::greenreuse::check_exit_red(&c.task_dir()),
+    ));
+    v.sort();
+    v.dedup();
+    Some(v)
+}
+
+/// The test step's exit-scripts suite narrowed to [`test_step_exit_scripts`] (decision 1762): its
+/// command and shard command are given the list as `MASON_EXIT_ONLY`, as a develop check's are, so
+/// GitHub, a node and this Mac run the same scripts. Marked narrowed, so the run records no green
+/// of the suite at its base or for the tree and pays no debt. `None` for a suite that is not the
+/// changed-exit-scripts runner, one that already names its scripts, or an unreadable branch.
+fn exit_own_step(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> Option<StepNarrow> {
+    if !runs_changed_exit_scripts(suite) || suite.command.starts_with("MASON_EXIT_ONLY=") {
+        return None;
+    }
+    let list = test_step_exit_scripts(c, reds)?;
+    let mut s = suite.clone();
+    s.command = exit_only_paths_command(&suite.command, &list);
+    s.shard_command = suite
+        .shard_command
+        .as_deref()
+        .map(|sc| exit_only_paths_command(sc, &list));
+    s.min_tests = 1;
+    s.narrowed = true;
+    let note = if list.is_empty() {
+        format!(
+            "{}: not run, your change adds or edits no exit script; the landing batch runs the ones it may affect",
+            suite.name
+        )
+    } else {
+        let ids: Vec<&str> = list
+            .iter()
+            .map(|p| p.rsplit('/').next().unwrap_or(p).trim_end_matches(".sh"))
+            .collect();
+        format!(
+            "{}: narrowed to {} script(s) of your own and those red for you ({}); the landing batch runs the ones your change may affect",
+            suite.name,
+            list.len(),
+            ids.join(", ")
+        )
+    };
+    Some(StepNarrow::Run(Box::new(s), note, None))
 }
 
 /// The command that reruns the exit scripts named by `tests` (result names) and nothing else, or
@@ -4384,6 +4461,10 @@ fn narrow_step(
     reds: Option<&Vec<String>>,
     fail_first: bool,
 ) -> StepNarrow {
+    // The exit scripts of a task's test step are its own (decision 1762), not the coverage map's.
+    if let Some(own) = exit_own_step(c, suite, reds) {
+        return own;
+    }
     if suite.narrow_packages {
         let red_since = since.and(reds);
         return package_step(red_since, fail_first, || {
@@ -5905,8 +5986,20 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         // beside it, and the exit scripts are told which of them passed (#1281).
         let covered;
         let after_cargo = runs_changed_exit_scripts(&suite) && cargo_suite_ran(&outcomes);
-        let feeds_scripts =
-            suite.name == CARGO_SUITE && chosen.iter().any(runs_changed_exit_scripts);
+        // The cargo-only extras follow the exit suite's own list (decision 1762): those of the
+        // scripts that run, and none when none run. `None`: the exit suite keeps its selection.
+        let exit_list: Option<Vec<String>> = (suite.name == CARGO_SUITE)
+            .then(|| chosen.iter().find(|s| runs_changed_exit_scripts(s)))
+            .flatten()
+            .and_then(|ex| {
+                let named = ex.command.starts_with("MASON_EXIT_ONLY=");
+                (!named)
+                    .then(|| test_step_exit_scripts(c, reds.get(&ex.name)))
+                    .flatten()
+            });
+        let feeds_scripts = suite.name == CARGO_SUITE
+            && chosen.iter().any(runs_changed_exit_scripts)
+            && exit_list.as_ref().is_none_or(|l| !l.is_empty());
         let runner = if after_cargo || feeds_scripts {
             let mut w = who.clone();
             if after_cargo {
@@ -5934,7 +6027,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         let with_scripts;
         let run_suite_def = if feeds_scripts {
             let mut s2 = suite.clone();
-            s2.command = with_cargo_only(&suite.command);
+            let only = exit_list.as_ref().map(|l| l.join(" "));
+            s2.command = with_cargo_only_for(&suite.command, only.as_deref());
             with_scripts = s2;
             &with_scripts
         } else {
@@ -11004,7 +11098,7 @@ mod debt_units_tests {
 
     #[test]
     fn the_cargo_run_is_followed_by_the_cargo_only_scripts_and_keeps_both_statuses() {
-        let c = with_cargo_only("cargo test -p x -- --report-time mod::");
+        let c = with_cargo_only_for("cargo test -p x -- --report-time mod::", None);
         assert!(
             c.contains("{ cargo test -p x -- --report-time mod::\n}"),
             "{c}"
@@ -11027,9 +11121,29 @@ mod debt_units_tests {
             )
             .unwrap();
         assert!(at > c.find("{ cargo test -p x\n}").unwrap(), "{c}");
+        assert!(!with_cargo_only_for("cargo test -p x", None).contains("MASON_EXIT_ONLY"));
+    }
+
+    #[test]
+    fn a_test_steps_own_exit_list_replaces_a_list_the_command_has_and_none_is_not_empty() {
+        let paths = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c = exit_only_paths_command(
+            "bash scripts/run-changed-exit-scripts.sh",
+            &paths(&["scripts/exit/s1.sh", "scripts/exit/s2.sh"]),
+        );
         assert_eq!(
-            with_cargo_only_for("cargo test -p x", None),
-            with_cargo_only("cargo test -p x")
+            c,
+            "MASON_EXIT_ONLY='scripts/exit/s1.sh scripts/exit/s2.sh' bash scripts/run-changed-exit-scripts.sh"
+        );
+        // The follow-up and the rerun of a red name their own scripts: one prefix, theirs.
+        assert_eq!(
+            exit_only_command(&c, &paths(&["s2"])),
+            "MASON_EXIT_ONLY='scripts/exit/s2.sh' bash scripts/run-changed-exit-scripts.sh"
+        );
+        // No script: a name no file has, not an empty list (which the runner reads as "select").
+        assert_eq!(
+            exit_only_paths_command("bash r.sh", &[]),
+            "MASON_EXIT_ONLY='scripts/exit/(none)' bash r.sh"
         );
     }
 
@@ -11043,7 +11157,7 @@ mod debt_units_tests {
                 "mason_rc=0; ( {a} ) || mason_rc=1; ( {b} ) || mason_rc=1; [ $mason_rc -eq 0 ]"
             );
             let got = std::process::Command::new("/bin/sh")
-                .args(["-c", &with_cargo_only(&cmd)])
+                .args(["-c", &with_cargo_only_for(&cmd, None)])
                 .current_dir(dir.path())
                 .status()
                 .unwrap();
@@ -11056,7 +11170,7 @@ mod debt_units_tests {
         let dir = tempfile::tempdir().unwrap();
         for (cmd, status) in [("true", 0), ("(exit 7)", 7)] {
             let got = std::process::Command::new("/bin/sh")
-                .args(["-c", &with_cargo_only(cmd)])
+                .args(["-c", &with_cargo_only_for(cmd, None)])
                 .current_dir(dir.path())
                 .status()
                 .unwrap();
