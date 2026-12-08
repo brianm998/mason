@@ -2108,6 +2108,8 @@ mod tests {
             build_s: 3,
             run_s: 4,
             why: String::new(),
+            slot_key: String::new(),
+            slot_hit: false,
         };
         let back = Job::from_json(&j.to_json()).unwrap();
         assert_eq!(back.to_json(), j.to_json());
@@ -2276,6 +2278,8 @@ mod tests {
             build_s: 0,
             run_s: 0,
             why: String::new(),
+            slot_key: String::new(),
+            slot_hit: false,
         };
         let base = |k: &str| match k {
             "HOME" => Some("/Users/masonnode".to_string()),
