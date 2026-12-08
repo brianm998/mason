@@ -1003,6 +1003,72 @@ async fn releases_start(
     release_cmd(d, move |d| crate::releases::commands::start(d, &req)).await
 }
 
+/// `POST /releases/plans` `{project, train?, tasks, version?, action?, ci_override?}`.
+async fn plans_create(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "make a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::create(d, &b)).await
+}
+
+/// `GET /releases/plans?project=&train=`.
+async fn plans_list(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").filter(|p| !p.is_empty()).cloned();
+    let train = q.get("train").filter(|t| !t.is_empty()).cloned();
+    release_cmd(d, move |d| {
+        crate::releases::plans::list(d, project.as_deref(), train.as_deref())
+    })
+    .await
+}
+
+async fn plans_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    release_cmd(d, move |d| crate::releases::plans::show(d, id)).await
+}
+
+async fn plans_add(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "add tasks to a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::change(d, id, &b, true)).await
+}
+
+async fn plans_drop(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "drop tasks from a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::change(d, id, &b, false)).await
+}
+
+async fn plans_cancel(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "cancel a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::cancel(d, id)).await
+}
+
+async fn plans_answer(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "answer a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::answer(d, id, &b)).await
+}
+
 /// `POST /releases/clear-failed` `{project, train?}`.
 async fn releases_clear_failed(
     Shared(d): Shared<Arc<Daemon>>,
@@ -5776,6 +5842,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/last", get(releases_last))
         .route("/releases/last-attempt", get(releases_last_attempt))
         .route("/releases/start", post(releases_start))
+        .route("/releases/plans", get(plans_list).post(plans_create))
+        .route("/releases/plans/{id}", get(plans_show))
+        .route("/releases/plans/{id}/add", post(plans_add))
+        .route("/releases/plans/{id}/drop", post(plans_drop))
+        .route("/releases/plans/{id}/cancel", post(plans_cancel))
+        .route("/releases/plans/{id}/answer", post(plans_answer))
         .route("/releases/clear-failed", post(releases_clear_failed))
         .route("/releases/{id}/cancel", post(releases_cancel))
         .route("/releases/{id}/retry", post(releases_retry))
