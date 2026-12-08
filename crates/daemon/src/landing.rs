@@ -5516,20 +5516,6 @@ impl Runner {
         needs: mason_scheduler::Needs,
         watch: bool,
     ) -> Result<Option<crate::sched::Lease>, String> {
-        self.hold_hopping(def, needs, watch, None)
-    }
-
-    /// [`Self::hold`] for a request for runner units that may move to a node's unit while it
-    /// waits (`hop`, see [`crate::gha_hop`]): the next node poll that finds room for the suite
-    /// re-opens it for that node, keeping its place in line. The lease then holds the node's
-    /// unit and no runner unit, and the run it covers goes to that node.
-    fn hold_hopping(
-        &self,
-        def: &mason_definition::Definition,
-        needs: mason_scheduler::Needs,
-        watch: bool,
-        hop: Option<crate::sched::HopTarget>,
-    ) -> Result<Option<crate::sched::Lease>, String> {
         if !needs.exclusive && needs.amounts.is_empty() {
             return Ok(None);
         }
@@ -5552,27 +5538,19 @@ impl Runner {
             Err(e) => return Err(e),
         };
         let alive = || owner.alive(d);
-        let label = format!(
-            "batch #{}",
-            self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
-        );
-        match hop {
-            Some(hop) => d.broker.acquire_hopping(
+        d.broker
+            .acquire(
                 owner.task,
-                &label,
+                &format!(
+                    "batch #{}",
+                    self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
+                ),
                 owner.rank,
                 needs,
                 &alive,
                 &mut |_| {},
-                false,
-                None,
-                hop,
-            ),
-            None => d
-                .broker
-                .acquire(owner.task, &label, owner.rank, needs, &alive, &mut |_| {}),
-        }
-        .map(Some)
+            )
+            .map(Some)
             .map_err(|_| "every task of the batch left the landing step while it waited".into())
     }
 
@@ -5596,19 +5574,7 @@ impl Runner {
             .filter(|_| !crate::hostedcheck::pending(d, spec));
         let (lease, grant) = match units {
             Some(u) => {
-                // Queued for GitHub runner units, a check of a suite (the build floor) is also
-                // looked at after every node poll: a node with room takes it at once instead of
-                // it waiting in GitHub's queue behind MASON's own cap.
-                let hop = spec
-                    .place
-                    .as_ref()
-                    .filter(|_| crate::hostedcheck::node_hop(d, spec).is_some())
-                    .map(|(_, s)| crate::sched::HopTarget {
-                        project: self.project().id.clone(),
-                        task: None,
-                        suite: Arc::new((**s).clone()),
-                    });
-                let lease = self.hold_hopping(def, hold_needs(Default::default(), u), true, hop)?;
+                let lease = self.hold(def, hold_needs(Default::default(), u), true)?;
                 (
                     None,
                     lease.map_or_else(crate::remote::Grant::attached, crate::remote::Grant::of),
