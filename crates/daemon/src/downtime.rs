@@ -151,6 +151,22 @@ pub fn text(e: &Entry, tasks: &[u64]) -> String {
     )
 }
 
+/// How long after masond started a host seen gone still counts as lost in the restart: hosts
+/// are checked after the start, not at it (#2009).
+const SEEN_AFTER_MS: u64 = 3_600_000;
+
+/// Whether a loss belongs to the downtime `e`: seen before masond started, or seen within an
+/// hour after it with a last heartbeat before the boot (its report names this restart).
+fn in_window(e: &Entry, r: &mason_store::HostLossRow) -> bool {
+    r.lost_at_ms <= e.to_ms
+        || (r.lost_at_ms <= e.to_ms + SEEN_AFTER_MS
+            && r.detail.contains(&format!(
+                "{}{} (boot time)",
+                mason_step_host::registry::RESTART_MARK,
+                mason_step_host::registry::clock(e.boot_ms)
+            )))
+}
+
 /// The alerts for downtimes of the last hour: (key, kind, text).
 pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let since = now_ms().saturating_sub(ALERT_MS);
@@ -163,7 +179,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
                 .host_losses_since(e.from_ms)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|r| r.lost_at_ms <= e.to_ms)
+                .filter(|r| in_window(&e, r))
                 .map(|r| r.task)
                 .collect();
             tasks.sort_unstable();

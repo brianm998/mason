@@ -43,11 +43,11 @@ fn bindir() -> PathBuf {
 }
 
 /// A source repository with commits c1, c2, ... (c1 is the oldest), and `update.toml`.
-struct Src {
-    shas: Vec<String>,
+pub(crate) struct Src {
+    pub(crate) shas: Vec<String>,
 }
 
-fn source(s: &Scratch, files: &[&[(&str, &str)]]) -> Src {
+pub(crate) fn source(s: &Scratch, files: &[&[(&str, &str)]]) -> Src {
     let repo = s.root.path().join("source");
     std::fs::create_dir_all(&repo).unwrap();
     sh(&repo, &["init", "-q", "-b", "main"]);
@@ -84,7 +84,7 @@ fn source(s: &Scratch, files: &[&[(&str, &str)]]) -> Src {
     Src { shas }
 }
 
-fn status(s: &Scratch) -> Value {
+pub(crate) fn status(s: &Scratch) -> Value {
     serde_json::from_str(&s.mason_ok(&["update", "status", "--json"])).unwrap()
 }
 
@@ -170,7 +170,7 @@ fn host_report(s: &Scratch) -> String {
     out
 }
 
-fn wait_status(s: &Scratch, what: &str, secs: u64, f: impl Fn(&Value) -> bool) -> Value {
+pub(crate) fn wait_status(s: &Scratch, what: &str, secs: u64, f: impl Fn(&Value) -> bool) -> Value {
     let end = Instant::now() + Duration::from_secs(secs);
     loop {
         let o = s.mason(&["update", "status", "--json"]);
@@ -188,7 +188,7 @@ fn wait_status(s: &Scratch, what: &str, secs: u64, f: impl Fn(&Value) -> bool) -
     }
 }
 
-fn start(s: &Scratch) -> Masond {
+pub(crate) fn start(s: &Scratch) -> Masond {
     let mut m = s.masond(&["--managed", "--healthy-after-ms", "1500"], &[]);
     s.wait_daemon(&mut m);
     m
@@ -643,7 +643,7 @@ fn a_daemon_with_no_update_toml_says_nothing() {
 // ---- the daemon's own updates (#1082) -----------------------------------------------------------
 
 /// Let the daemon look at the channel every second and give `[auto]` its settings.
-fn auto_cfg(s: &Scratch, auto: &str) {
+pub(crate) fn auto_cfg(s: &Scratch, auto: &str) {
     // Automatic updates are off unless asked for; these tests ask, unless they say otherwise.
     let on = if auto.contains("enabled") {
         ""
@@ -653,18 +653,24 @@ fn auto_cfg(s: &Scratch, auto: &str) {
     write_auto(s, &format!("[auto]\n{on}{auto}\n"));
 }
 
+/// The tests of this file test the planner's priorities, not the gap, so it is 0 here
+/// (`update_gap.rs` tests the gap).
 fn write_auto(s: &Scratch, auto_table: &str) {
+    write_auto_gap(s, auto_table, 0)
+}
+
+pub(crate) fn write_auto_gap(s: &Scratch, auto_table: &str, min_gap_s: u64) {
     let p = s.config_dir.join("update.toml");
     let t = std::fs::read_to_string(&p).unwrap();
     std::fs::write(
         &p,
-        format!("check_interval_s = 1\nupdate_wait_max_s = 0\n{t}\n{auto_table}"),
+        format!("check_interval_s = 1\nupdate_wait_max_s = 0\nmin_gap_s = {min_gap_s}\n{t}\n{auto_table}"),
     )
     .unwrap();
 }
 
 /// A new commit on the channel, with `msg` as its message.
-fn push(s: &Scratch, files: &[(&str, &str)], msg: &str) -> String {
+pub(crate) fn push(s: &Scratch, files: &[(&str, &str)], msg: &str) -> String {
     let repo = s.root.path().join("source");
     for (p, t) in files {
         if let Some(dir) = Path::new(p).parent() {
@@ -688,7 +694,7 @@ fn push(s: &Scratch, files: &[(&str, &str)], msg: &str) -> String {
     sh(&repo, &["rev-parse", "HEAD"])
 }
 
-fn plan_text(v: &Value) -> String {
+pub(crate) fn plan_text(v: &Value) -> String {
     v["plan"]
         .as_array()
         .map(|a| {
@@ -701,7 +707,7 @@ fn plan_text(v: &Value) -> String {
 }
 
 /// A scripted agent whose `run_check` (no call id) blocks until `gate/release` exists.
-fn check_script(gate: &Path) -> (String, Value) {
+pub(crate) fn check_script(gate: &Path) -> (String, Value) {
     let cmd = format!(
         "case ${{MASON_STEP+set}} in set) ;; *) touch '{0}/started'; while [ ! -e '{0}/release' ] && [ -d '{0}' ]; do sleep 0.1; done;; esac; test -f hello.txt",
         gate.display()

@@ -488,7 +488,20 @@ pub fn lost_report(dir: &Path) -> io::Result<LostReport> {
         .and_then(Path::parent)
         .and_then(|p| fs::read_to_string(p.join("daemon-stops")).ok())
         .unwrap_or_default();
-    let attribution = attribute(&kills, &stops, last_heartbeat_ms, at_ms, STOP_WINDOW_MS);
+    // `downtime.log` sits in the data directory too: `from to boot` per reboot (#2009).
+    let boots = dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|p| fs::read_to_string(p.join("downtime.log")).ok())
+        .unwrap_or_default();
+    let attribution = attribute_with_boots(
+        &kills,
+        &stops,
+        &boots,
+        last_heartbeat_ms,
+        at_ms,
+        STOP_WINDOW_MS,
+    );
     Ok(LostReport {
         id: info.id.clone(),
         host_pid: info.host_pid,
@@ -519,6 +532,24 @@ pub fn attribute(
     seen: u64,
     window: u64,
 ) -> String {
+    attribute_with_boots(kills, stops, "", last_beat, seen, window)
+}
+
+/// The words that name a reboot in an attribution, up to the boot's clock time; the
+/// alerts look for them to group losses that share one restart.
+pub const RESTART_MARK: &str = "the Mac restarted at ";
+
+/// [`attribute`], also naming a Mac reboot: `boots` is the text of `downtime.log`
+/// (`from_ms to_ms boot_ms` per line). A boot after the last heartbeat and not after
+/// the time the host was seen gone is the likely cause when nothing else is recorded.
+pub fn attribute_with_boots(
+    kills: &[String],
+    stops: &str,
+    boots: &str,
+    last_beat: Option<u64>,
+    seen: u64,
+    window: u64,
+) -> String {
     if let Some(k) = kills.last() {
         let mut it = k.splitn(3, ' ');
         let at = it.next().and_then(|t| t.parse::<u64>().ok());
@@ -543,6 +574,20 @@ pub fn attribute(
                 "daemon stop ({what}) at {}, last heartbeat {} s before it",
                 clock(t),
                 (t - beat) / 1000
+            );
+        }
+    }
+    if let Some(beat) = last_beat {
+        let boot = boots
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(2)?.parse::<u64>().ok())
+            .filter(|b| *b > beat && *b <= seen)
+            .min();
+        if let Some(b) = boot {
+            return format!(
+                "{RESTART_MARK}{} (boot time), last heartbeat {} s before it",
+                clock(b),
+                (b - beat) / 1000
             );
         }
     }
@@ -796,5 +841,43 @@ mod status_tests {
         write_kv(&t.path().join("host.kv"), &pairs).unwrap();
         assert_eq!(status_of(t.path()).unwrap().state, HostState::Lost);
         drop(child);
+    }
+}
+
+#[cfg(test)]
+mod reboot_tests {
+    use super::*;
+
+    const BEAT: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn a_boot_between_the_last_beat_and_the_time_seen_names_the_restart() {
+        let boots = format!("{} {} {}\n", BEAT - 5000, BEAT + 600_000, BEAT + 120_000);
+        let a = attribute_with_boots(&[], "", &boots, Some(BEAT), BEAT + 1_800_000, 120_000);
+        assert!(a.starts_with(RESTART_MARK), "{a}");
+        assert!(
+            a.contains("(boot time), last heartbeat 120 s before it"),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn a_boot_before_the_last_beat_or_after_the_seen_time_does_not() {
+        let before = format!("1 2 {}\n", BEAT - 1000);
+        let a = attribute_with_boots(&[], "", &before, Some(BEAT), BEAT + 9000, 120_000);
+        assert!(a.contains("no kill recorded"), "{a}");
+        let after = format!("1 2 {}\n", BEAT + 10_000);
+        let b = attribute_with_boots(&[], "", &after, Some(BEAT), BEAT + 9000, 120_000);
+        assert!(b.contains("no kill recorded"), "{b}");
+        let c = attribute_with_boots(&[], "", &after, None, BEAT + 20_000, 120_000);
+        assert!(c.contains("no kill recorded"), "{c}");
+    }
+
+    #[test]
+    fn a_ledger_line_still_comes_first() {
+        let boots = format!("1 2 {}\n", BEAT + 1000);
+        let k = vec![format!("{} x pid=1", BEAT + 500)];
+        let a = attribute_with_boots(&k, "", &boots, Some(BEAT), BEAT + 9000, 120_000);
+        assert!(a.starts_with("killed by"), "{a}");
     }
 }

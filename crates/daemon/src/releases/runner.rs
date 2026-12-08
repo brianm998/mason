@@ -1,0 +1,923 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The release runner (task 1695, decision 1791): turns "build N of this train" into a ready
+//! draft, or into a failure that says what happened. It never makes anything public.
+//!
+//! Steps, the same on every train: `releasable`, `gate`, `version`, `bump`, `push`, `build`,
+//! `destinations`, `draft`. The build number is recorded (`ReleaseBuildCreated`) before any
+//! step runs, so it is never handed out twice. Every step writes its events to the ledger,
+//! and the runner rebuilds where it was from them: [`Runner::resume`] after a restart.
+//!
+//! What a gate refuses, what cleanup does and which retry is allowed are decided by the pure
+//! functions of `mason_releases::release_run`; this file gathers the facts through [`Host`]
+//! and [`Ledger`] and does what they say. The provider only ever sees the tag, the sha and
+//! the version; a pushed tag is never moved.
+
+use mason_adapter_api::release_provider::{
+    classify, DeleteBy, DestinationState, Outcome, ReleaseProvider, ReleaseRef, RunEnd,
+    RunEvidence, RunRef, Visibility,
+};
+use mason_adapter_api::service::ErrorKind;
+use mason_core::*;
+use mason_engine::World;
+use mason_releases::release_run::*;
+use mason_releases::tags::fill_tag;
+use mason_releases::{BranchModel, Plan, Train};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Where the events go and where the runner reads its state back from.
+pub trait Ledger: Send + Sync {
+    fn emit(&self, kind: EventKind) -> Result<(), String>;
+    fn world(&self) -> Result<Arc<World>, String>;
+}
+
+impl Ledger for Arc<crate::Daemon> {
+    fn emit(&self, kind: EventKind) -> Result<(), String> {
+        crate::Daemon::emit(self, kind)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    fn world(&self) -> Result<Arc<World>, String> {
+        crate::Daemon::world(self).map_err(|e| e.to_string())
+    }
+}
+
+/// What the runner needs from the repository and from MASON's own checks. Errors are text:
+/// the runner records them as the reason of the step.
+pub trait Host: Send + Sync {
+    /// The base branch is red now.
+    fn base_red(&self) -> Result<bool, String>;
+    fn local_sha(&self) -> Result<String, String>;
+    /// `None`: the remote cannot be read.
+    fn remote_sha(&self) -> Result<Option<String>, String>;
+    fn ci(&self, sha: &str) -> Result<Ci, String>;
+    /// The first secret the train lists that is missing (#1694's check), as text.
+    fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
+    /// The version and build rules' answer for the train, from the facts of the repository.
+    fn plan(&self, train: &Train, world: &World) -> Result<Plan, String>;
+    /// The branch the train's bump commit goes to; `None` when it has none (`tag-only`).
+    fn bump_branch(&self, train: &Train) -> Option<String>;
+    /// Put the version and build number into the train's files and land the commit on the
+    /// base. A base that moved since `base_sha` is refused, never overwritten. Finding the
+    /// build's own bump already landed is success (a re-run). Returns the commit.
+    fn bump(
+        &self,
+        train: &Train,
+        version: &str,
+        build: u64,
+        tag: &str,
+        base_sha: &str,
+    ) -> Result<String, String>;
+    /// Undo `bump`'s commit with a new commit.
+    fn revert_bump(&self, commit: &str) -> Result<(), String>;
+    /// Tag `sha` and push the tag. A tag that exists at another sha is an error: tags do not move.
+    fn push_tag(&self, tag: &str, sha: &str) -> Result<(), String>;
+    /// Remove the tag locally and on the remote. A tag that is not there is success.
+    fn delete_tag(&self, tag: &str) -> Result<(), String>;
+}
+
+/// The locks of running builds: one per bump branch of a project (or per train with no bump).
+#[derive(Default)]
+pub struct Locks {
+    held: Mutex<HashSet<String>>,
+}
+
+pub struct LockGuard {
+    locks: Arc<Locks>,
+    key: String,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        self.locks
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+impl Locks {
+    pub fn try_lock(self: &Arc<Self>, key: &str) -> Option<LockGuard> {
+        let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if !h.insert(key.to_string()) {
+            return None;
+        }
+        Some(LockGuard {
+            locks: self.clone(),
+            key: key.to_string(),
+        })
+    }
+}
+
+/// What to build.
+#[derive(Clone)]
+pub struct Job {
+    pub project: ProjectId,
+    pub train: Train,
+    pub trigger: String,
+    /// A typed version; none takes the rule's default.
+    pub version: Option<String>,
+    /// The owner's reason for building on a sha whose CI is not green.
+    pub ci_override: Option<String>,
+}
+
+/// How a call ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunError {
+    /// Another build holds the lock of this train's bump branch.
+    Busy(String),
+    /// The ledger, the host or the world could not be read or written.
+    Infrastructure(String),
+    /// A retry that is not allowed.
+    Refused(String),
+    NoSuchBuild(u64),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Busy(k) => write!(f, "a build already holds the lock {k}"),
+            RunError::Infrastructure(m) | RunError::Refused(m) => f.write_str(m),
+            RunError::NoSuchBuild(b) => write!(f, "no build {b}"),
+        }
+    }
+}
+
+fn infra(e: impl std::fmt::Display) -> RunError {
+    RunError::Infrastructure(e.to_string())
+}
+
+/// The result of a build run that reached an end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finished {
+    pub build: u64,
+    pub version: String,
+    pub tag: String,
+    pub outcome: ReleaseOutcome,
+    pub errors: Vec<String>,
+}
+
+/// Why a step stopped the run, and how the run ended because of it.
+struct Stop {
+    reason: String,
+    ended: Ended,
+}
+
+fn before(reason: impl Into<String>) -> Stop {
+    Stop {
+        reason: reason.into(),
+        ended: Ended::FailedBeforeUpload,
+    }
+}
+
+pub struct Runner {
+    pub ledger: Arc<dyn Ledger>,
+    pub host: Arc<dyn Host>,
+    pub provider: Arc<dyn ReleaseProvider>,
+    pub locks: Arc<Locks>,
+    /// Between looks at a running build.
+    pub poll: Duration,
+    /// How long a build may run before the runner calls it unconfirmed (and goes on watching
+    /// only when resumed).
+    pub wait: Duration,
+    /// Called at named points (`polling`, `step:<name>`); the tests and the exit script use it.
+    pub hook: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+fn ended_of(o: Outcome, e: &RunEvidence) -> Ended {
+    match o {
+        Outcome::Ready => Ended::Ready,
+        Outcome::FailedBeforeUpload => Ended::FailedBeforeUpload,
+        Outcome::FailedAfterUpload => Ended::FailedAfterUpload,
+        Outcome::Unconfirmed => Ended::Unconfirmed,
+        Outcome::Cancelled => Ended::Cancelled {
+            uploaded: e.upload_started
+                || e.destinations
+                    .iter()
+                    .any(|d| d.state != DestinationState::NotAttempted),
+        },
+    }
+}
+
+fn outcome_of(e: Ended) -> ReleaseOutcome {
+    match e {
+        Ended::Ready => ReleaseOutcome::Ready,
+        Ended::FailedBeforeUpload => ReleaseOutcome::FailedBeforeUpload,
+        Ended::FailedAfterUpload => ReleaseOutcome::FailedAfterUpload,
+        Ended::Unconfirmed => ReleaseOutcome::Unconfirmed,
+        Ended::Cancelled { .. } => ReleaseOutcome::Cancelled,
+    }
+}
+
+fn ended_of_record(r: &BuildRecord) -> Option<Ended> {
+    Some(match r.outcome? {
+        ReleaseOutcome::Ready => Ended::Ready,
+        ReleaseOutcome::FailedBeforeUpload => Ended::FailedBeforeUpload,
+        ReleaseOutcome::FailedAfterUpload => Ended::FailedAfterUpload,
+        ReleaseOutcome::Unconfirmed => Ended::Unconfirmed,
+        ReleaseOutcome::Cancelled => Ended::Cancelled {
+            uploaded: r.steps.iter().any(|s| s.name == "destinations"),
+        },
+    })
+}
+
+fn done_of(s: ReleaseStepState) -> Done {
+    match s {
+        ReleaseStepState::Started => Done::Started,
+        ReleaseStepState::Done => Done::Done,
+        ReleaseStepState::Failed => Done::Failed,
+        ReleaseStepState::Skipped => Done::Skipped,
+    }
+}
+
+fn steps_of(r: &BuildRecord) -> Vec<(String, Done)> {
+    r.steps
+        .iter()
+        .map(|s| (s.name.clone(), done_of(s.state)))
+        .collect()
+}
+
+fn run_of<'a>(r: &'a BuildRecord, step: &str) -> Option<&'a ReleaseProviderRun> {
+    r.runs.iter().rev().find(|x| x.step == step)
+}
+
+impl Runner {
+    fn world(&self) -> Result<Arc<World>, RunError> {
+        self.ledger.world().map_err(infra)
+    }
+
+    fn record(&self, job: &Job, build: u64) -> Result<BuildRecord, RunError> {
+        self.world()?
+            .release_of(job.project, &job.train.name, build)
+            .cloned()
+            .ok_or(RunError::NoSuchBuild(build))
+    }
+
+    fn emit(&self, k: EventKind) -> Result<(), RunError> {
+        self.ledger.emit(k).map_err(infra)
+    }
+
+    fn lock(&self, job: &Job) -> Result<LockGuard, RunError> {
+        let key = lock_key(
+            job.project.0,
+            self.host.bump_branch(&job.train).as_deref(),
+            &job.train.name,
+        );
+        self.locks.try_lock(&key).ok_or(RunError::Busy(key))
+    }
+
+    /// Start a build of the train and run it to an end. Blocks until it ends.
+    pub fn start(&self, job: &Job) -> Result<Finished, RunError> {
+        let _g = self.lock(job)?;
+        self.start_locked(job)
+    }
+
+    fn start_locked(&self, job: &Job) -> Result<Finished, RunError> {
+        let w = self.world()?;
+        let plan = self.host.plan(&job.train, &w).map_err(infra)?;
+        // The version is decided before the number is recorded, so the record can name it. A
+        // refusal is held and reported by the `version` step.
+        let verdict = version_gate(&plan, job.version.as_deref());
+        let (version, tag) = match &verdict {
+            Ok(v) => (v.version.clone(), v.tag.clone()),
+            Err(_) => {
+                let v = job
+                    .version
+                    .clone()
+                    .or_else(|| plan.default_version.clone())
+                    .unwrap_or_else(|| "unknown".into());
+                let t = fill_tag(&plan.tag_pattern, &plan.train, &v, Some(plan.next_build));
+                (v, t)
+            }
+        };
+        let build = plan
+            .next_build
+            .max(w.next_build_number(job.project, &job.train.name));
+        let base_sha = self.host.local_sha().map_err(infra)?;
+        self.emit(EventKind::ReleaseBuildCreated {
+            project: job.project,
+            train: job.train.name.clone(),
+            build,
+            version: version.clone(),
+            tag,
+            base_sha,
+            trigger: job.trigger.clone(),
+            previous_build: plan.newest.as_ref().and_then(|e| e.build),
+            last_public: plan.last_public.as_ref().and_then(|e| e.build),
+            landed: 0,
+            incoming: 0,
+            log_path: String::new(),
+        })?;
+        self.drive(job, build, verdict.err())
+    }
+
+    /// Continue the builds of `project` that have no outcome, after a restart: from the
+    /// events, never from memory, and never by starting a build. `job_of` says what each
+    /// build's train is configured as now.
+    pub fn resume(
+        &self,
+        project: ProjectId,
+        job_of: &dyn Fn(&BuildRecord) -> Option<Job>,
+    ) -> Vec<Result<Finished, RunError>> {
+        let open: Vec<BuildRecord> = match self.world() {
+            Ok(w) => w
+                .releases
+                .values()
+                .filter(|r| r.project == project && !r.finished())
+                .cloned()
+                .collect(),
+            Err(e) => return vec![Err(e)],
+        };
+        let mut out = vec![];
+        for r in open {
+            let Some(job) = job_of(&r) else { continue };
+            let guard = match self.lock(&job) {
+                Ok(g) => g,
+                Err(e) => {
+                    out.push(Err(e));
+                    continue;
+                }
+            };
+            out.push(self.drive(&job, r.build, None));
+            drop(guard);
+        }
+        out
+    }
+
+    /// Retry a build that ended: after `failed-after-upload` run its failed jobs again into
+    /// the same tag and draft when the provider can; otherwise (and always after
+    /// `failed-before-upload`, whose tag and draft are gone) a new build of the same version
+    /// with the next build number.
+    pub fn retry(&self, job: &Job, build: u64) -> Result<Finished, RunError> {
+        let _g = self.lock(job)?;
+        let r = self.record(job, build)?;
+        let Some(ended) = ended_of_record(&r) else {
+            return Err(RunError::Refused(format!(
+                "build {build} has not ended; it cannot be retried"
+            )));
+        };
+        let w = self.world()?;
+        let plan = self.host.plan(&job.train, &w).map_err(infra)?;
+        let next = plan
+            .next_build
+            .max(w.next_build_number(job.project, &job.train.name));
+        let run = run_of(&r, "build").map(|x| RunRef(x.run_id.clone()));
+        match retry(ended, run.is_some(), &r.version, next) {
+            Retry::Refused(why) => Err(RunError::Refused(why)),
+            Retry::RerunSameTag => {
+                let run = run.expect("a rerun needs a run");
+                match self.provider.rerun_failed(&run) {
+                    Ok(new) => {
+                        self.attach(&r, "build", &new)?;
+                        // The failed step starts again; the steps before it stay done.
+                        let now = self.record(job, build)?;
+                        for st in now
+                            .steps
+                            .iter()
+                            .filter(|s| s.state == ReleaseStepState::Failed)
+                        {
+                            self.step_event(&now, &st.name, |project, train, build, step| {
+                                EventKind::ReleaseStepStarted {
+                                    project,
+                                    train,
+                                    build,
+                                    step,
+                                }
+                            })?;
+                        }
+                        self.drive(job, build, None)
+                    }
+                    // The provider cannot: a new build, the old tag and draft stay.
+                    Err(_) => self.start_locked(&Job {
+                        version: Some(r.version.clone()),
+                        trigger: "retry".into(),
+                        ..job.clone()
+                    }),
+                }
+            }
+            Retry::NewBuild { version, .. } => self.start_locked(&Job {
+                version: Some(version),
+                trigger: "retry".into(),
+                ..job.clone()
+            }),
+        }
+    }
+
+    fn attach(&self, r: &BuildRecord, step: &str, run: &RunRef) -> Result<(), RunError> {
+        self.emit(EventKind::ReleaseProviderRunAttached {
+            project: r.project,
+            train: r.train.clone(),
+            build: r.build,
+            step: step.into(),
+            provider: self.provider.name().into(),
+            run_id: run.0.clone(),
+            url: String::new(),
+        })
+    }
+
+    fn attach_git(&self, r: &BuildRecord, step: &str, sha: &str) -> Result<(), RunError> {
+        self.emit(EventKind::ReleaseProviderRunAttached {
+            project: r.project,
+            train: r.train.clone(),
+            build: r.build,
+            step: step.into(),
+            provider: "git".into(),
+            run_id: sha.into(),
+            url: String::new(),
+        })
+    }
+
+    fn step_event(
+        &self,
+        r: &BuildRecord,
+        step: &str,
+        f: impl FnOnce(ProjectId, String, u64, String) -> EventKind,
+    ) -> Result<(), RunError> {
+        self.emit(f(r.project, r.train.clone(), r.build, step.into()))
+    }
+
+    /// Begin `step` unless it is done. `false`: it is done already.
+    fn enter(&self, job: &Job, build: u64, step: &str) -> Result<bool, RunError> {
+        let r = self.record(job, build)?;
+        match r.steps.iter().find(|s| s.name == step).map(|s| s.state) {
+            Some(ReleaseStepState::Done | ReleaseStepState::Skipped) => Ok(false),
+            Some(ReleaseStepState::Started) => Ok(true),
+            Some(ReleaseStepState::Failed) | None => {
+                (self.hook)(&format!("step:{step}"));
+                self.step_event(&r, step, |project, train, build, step| {
+                    EventKind::ReleaseStepStarted {
+                        project,
+                        train,
+                        build,
+                        step,
+                    }
+                })?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn done(&self, job: &Job, build: u64, step: &str) -> Result<(), RunError> {
+        let r = self.record(job, build)?;
+        self.step_event(&r, step, |project, train, build, step| {
+            EventKind::ReleaseStepDone {
+                project,
+                train,
+                build,
+                step,
+            }
+        })
+    }
+
+    fn fail(&self, job: &Job, build: u64, step: &str, reason: &str) -> Result<(), RunError> {
+        let r = self.record(job, build)?;
+        self.step_event(&r, step, |project, train, build, step| {
+            EventKind::ReleaseStepFailed {
+                project,
+                train,
+                build,
+                step,
+                reason: reason.to_string(),
+            }
+        })
+    }
+
+    /// Run the build from where its record says it is, to an end.
+    fn drive(
+        &self,
+        job: &Job,
+        build: u64,
+        version_refusal: Option<GateRefusal>,
+    ) -> Result<Finished, RunError> {
+        loop {
+            let r = self.record(job, build)?;
+            if r.finished() {
+                return Ok(finished(&r));
+            }
+            let at = match resume_from(&steps_of(&r)) {
+                Resume::Complete => {
+                    return self.finish(job, build, Ended::Ready, vec![]);
+                }
+                Resume::Failed(step) => {
+                    let reason = r
+                        .steps
+                        .iter()
+                        .find(|s| s.name == step)
+                        .map(|s| s.reason.clone())
+                        .unwrap_or_default();
+                    let ended = self.ended_after(&r, step);
+                    return self.finish(job, build, ended, vec![reason]);
+                }
+                Resume::At(step) => step,
+            };
+            if at == "bump" && job.train.branch_model == BranchModel::TagOnly {
+                self.step_event(&r, "bump", |project, train, build, step| {
+                    EventKind::ReleaseStepSkipped {
+                        project,
+                        train,
+                        build,
+                        step,
+                    }
+                })?;
+                continue;
+            }
+            let res = match at {
+                "releasable" | "gate" | "version" | "bump" | "push" => {
+                    if !self.enter(job, build, at)? {
+                        continue;
+                    }
+                    let res = match at {
+                        "releasable" => self.releasable(job),
+                        "gate" => self.gate(job, &r),
+                        "version" => version_refusal
+                            .as_ref()
+                            .map_or(Ok(()), |g| Err(before(g.to_string()))),
+                        "bump" => self.bump(job, &r),
+                        _ => self.push(job, &r),
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.done(job, build, at)?;
+                            continue;
+                        }
+                        Err(stop) => Err(stop),
+                    }
+                }
+                _ => self.settle(job, build),
+            };
+            match res {
+                Ok(()) => continue,
+                Err(stop) => {
+                    // `settle` marks its own steps failed; the others are marked here.
+                    let r = self.record(job, build)?;
+                    let marked = r
+                        .steps
+                        .iter()
+                        .any(|s| s.state == ReleaseStepState::Failed && s.name == at);
+                    let step = if matches!(at, "build" | "destinations" | "draft") {
+                        None
+                    } else {
+                        Some(at)
+                    };
+                    if let (Some(step), false) = (step, marked) {
+                        self.fail(job, build, step, &stop.reason)?;
+                    }
+                    return self.finish(job, build, stop.ended, vec![stop.reason]);
+                }
+            }
+        }
+    }
+
+    /// Where a failed step leaves the run, for a record that has no outcome yet (a restart
+    /// between the failure and the outcome).
+    fn ended_after(&self, r: &BuildRecord, step: &str) -> Ended {
+        if !matches!(step, "build" | "destinations" | "draft") {
+            return Ended::FailedBeforeUpload;
+        }
+        let Some(run) = run_of(r, "build") else {
+            return Ended::Unconfirmed;
+        };
+        match self.provider.outcome(&RunRef(run.run_id.clone())) {
+            Ok(e) => classify(&e).map_or(Ended::Unconfirmed, |o| ended_of(o, &e)),
+            Err(_) => Ended::Unconfirmed,
+        }
+    }
+
+    fn releasable(&self, job: &Job) -> Result<(), Stop> {
+        let secret = self
+            .host
+            .secret_missing(&job.train)
+            .map_err(|e| before(format!("cannot check the secrets: {e}")))?;
+        releasable(&destination_kinds(&job.train), secret.as_deref())
+            .map_err(|g| before(g.to_string()))
+    }
+
+    fn gate(&self, job: &Job, r: &BuildRecord) -> Result<(), Stop> {
+        let w = self.world().map_err(|e| before(e.to_string()))?;
+        let running = w
+            .releases
+            .values()
+            .find(|x| {
+                x.project == job.project
+                    && x.train == job.train.name
+                    && x.build != r.build
+                    && !x.finished()
+            })
+            .map(|x| x.build);
+        let local_sha = self.host.local_sha().map_err(before)?;
+        let facts = GateFacts {
+            base_red: self.host.base_red().map_err(before)?,
+            remote_sha: self.host.remote_sha().map_err(before)?,
+            ci: self.host.ci(&local_sha).map_err(before)?,
+            local_sha,
+            running,
+            ci_override: job.ci_override.clone(),
+        };
+        let log = gate(&facts).map_err(|g| before(g.to_string()))?;
+        for line in log {
+            self.emit(EventKind::ReleaseNotesDrafted {
+                project: r.project,
+                train: r.train.clone(),
+                build: r.build,
+                text: line,
+            })
+            .map_err(|e| before(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn bump(&self, job: &Job, r: &BuildRecord) -> Result<(), Stop> {
+        let commit = self
+            .host
+            .bump(&job.train, &r.version, r.build, &r.tag, &r.base_sha)
+            .map_err(|e| before(format!("the version bump did not land: {e}")))?;
+        self.attach_git(r, "bump", &commit)
+            .map_err(|e| before(e.to_string()))
+    }
+
+    /// The sha the tag is on: the bump commit, or the base when there is none.
+    fn tag_sha(r: &BuildRecord) -> String {
+        run_of(r, "bump").map_or_else(|| r.base_sha.clone(), |x| x.run_id.clone())
+    }
+
+    fn push(&self, job: &Job, r: &BuildRecord) -> Result<(), Stop> {
+        let sha = Self::tag_sha(r);
+        let rel = ReleaseRef {
+            version: r.version.clone(),
+            build: r.build,
+            sha: sha.clone(),
+            tag: r.tag.clone(),
+        };
+        // The draft first, so the workflows the tag fires have somewhere to upload.
+        self.provider
+            .create_draft(&rel)
+            .map_err(|e| before(format!("the draft could not be created: {e}")))?;
+        if let Err(e) = self.host.push_tag(&r.tag, &sha) {
+            return Err(before(format!("the tag {} was not pushed: {e}", r.tag)));
+        }
+        let _ = job;
+        self.attach_git(r, "push", &sha).map_err(|e| Stop {
+            reason: e.to_string(),
+            // The tag is out: whatever it started is not ours to call unstarted.
+            ended: Ended::Unconfirmed,
+        })
+    }
+
+    /// The `build`, `destinations` and `draft` steps: follow the provider's run to its end.
+    fn settle(&self, job: &Job, build: u64) -> Result<(), Stop> {
+        let unconfirmed = |reason: String| Stop {
+            reason,
+            ended: Ended::Unconfirmed,
+        };
+        let r = self
+            .record(job, build)
+            .map_err(|e| unconfirmed(e.to_string()))?;
+        let rel = ReleaseRef {
+            version: r.version.clone(),
+            build: r.build,
+            sha: Self::tag_sha(&r),
+            tag: r.tag.clone(),
+        };
+        let enter = |s| {
+            self.enter(job, build, s)
+                .map_err(|e| unconfirmed(e.to_string()))
+        };
+        // A step already ended (a re-run into the same tag) is not ended twice.
+        let open = |s: &str| {
+            self.record(job, build)
+                .map(|r| {
+                    r.steps
+                        .iter()
+                        .any(|x| x.name == s && x.state == ReleaseStepState::Started)
+                })
+                .map_err(|e| unconfirmed(e.to_string()))
+        };
+        let fail = |s: &str, why: &str| {
+            if open(s)? {
+                self.fail(job, build, s, why)
+                    .map_err(|e| unconfirmed(e.to_string()))?;
+            }
+            Ok(())
+        };
+        let ok = |s: &str| {
+            if open(s)? {
+                self.done(job, build, s)
+                    .map_err(|e| unconfirmed(e.to_string()))?;
+            }
+            Ok(())
+        };
+
+        enter("build")?;
+        // The run: the one recorded, else the provider's own for this tag, else a new one.
+        let run = match run_of(&r, "build") {
+            Some(x) => RunRef(x.run_id.clone()),
+            None => {
+                let found = self
+                    .provider
+                    .locate(&rel.tag, &rel.sha)
+                    .and_then(|l| match l {
+                        Some(x) => Ok(x),
+                        None => self.provider.start(&rel),
+                    });
+                match found {
+                    Ok(x) => {
+                        self.attach(&r, "build", &x)
+                            .map_err(|e| unconfirmed(e.to_string()))?;
+                        x
+                    }
+                    Err(e) => {
+                        let why = format!("the build could not be started or found: {e}");
+                        fail("build", &why)?;
+                        return Err(unconfirmed(why));
+                    }
+                }
+            }
+        };
+        let started = Instant::now();
+        let evidence = loop {
+            (self.hook)("polling");
+            match self.provider.outcome(&run) {
+                Ok(e) if e.run != RunEnd::Running => break e,
+                Ok(_) => {}
+                Err(e) if e.kind == ErrorKind::NotFound => {
+                    let why = format!("the provider no longer knows the run: {e}");
+                    fail("build", &why)?;
+                    return Err(unconfirmed(why));
+                }
+                // An outage: keep looking until the wait is up.
+                Err(_) => {}
+            }
+            if started.elapsed() > self.wait {
+                let why = "the build was not seen to end in time".to_string();
+                fail("build", &why)?;
+                return Err(unconfirmed(why));
+            }
+            std::thread::sleep(self.poll);
+        };
+        if let Ok(list) = self.provider.artifacts(&run) {
+            for a in list {
+                let _ = self.emit(EventKind::ReleaseArtifactRecorded {
+                    project: r.project,
+                    train: r.train.clone(),
+                    build: r.build,
+                    name: a.name,
+                    location: a.url,
+                });
+            }
+        }
+        let class = classify(&evidence).unwrap_or(Outcome::Unconfirmed);
+        let ended = ended_of(class, &evidence);
+        let stop = |why: String| Stop { reason: why, ended };
+        if evidence.run != RunEnd::Succeeded {
+            let why = format!("the build run ended {:?}", evidence.run);
+            fail("build", &why)?;
+            return Err(stop(why));
+        }
+        ok("build")?;
+        if enter("destinations")? {
+            let bad: Vec<String> = evidence
+                .destinations
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.state,
+                        DestinationState::Failed | DestinationState::Unconfirmed
+                    )
+                })
+                .map(|d| format!("{} is {:?}", d.name, d.state))
+                .collect();
+            if bad.is_empty() {
+                ok("destinations")?;
+            } else {
+                let why = bad.join(", ");
+                fail("destinations", &why)?;
+                return Err(stop(why));
+            }
+        }
+        if enter("draft")? {
+            // This step only confirms the draft is there; #1696 adds the asset checks.
+            let seen = self.provider.visibility(&rel.tag);
+            let present = matches!(seen, Ok(Visibility::Draft | Visibility::Published));
+            if !present || !evidence.draft_complete {
+                let why = match seen {
+                    Ok(Visibility::Missing) => "the draft is gone".to_string(),
+                    Err(e) => format!("the draft could not be looked up: {e}"),
+                    _ => "the workflow did not complete the draft".to_string(),
+                };
+                fail("draft", &why)?;
+                return Err(Stop {
+                    reason: why,
+                    ended: if ended == Ended::Ready {
+                        Ended::FailedAfterUpload
+                    } else {
+                        ended
+                    },
+                });
+            }
+            ok("draft")?;
+        }
+        Ok(())
+    }
+
+    /// Clean up for how the run ended, and record the outcome. Cleanup errors are listed in
+    /// the outcome's errors; they never change what the outcome is.
+    fn finish(
+        &self,
+        job: &Job,
+        build: u64,
+        ended: Ended,
+        mut errors: Vec<String>,
+    ) -> Result<Finished, RunError> {
+        let r = self.record(job, build)?;
+        errors.retain(|e| !e.is_empty());
+        let run = run_of(&r, "build").map(|x| RunRef(x.run_id.clone()));
+        let pushed = run_of(&r, "push").is_some();
+        let mut ended = ended;
+        // "Nothing was uploaded" is not decided while a run may still be going.
+        if matches!(
+            ended,
+            Ended::FailedBeforeUpload | Ended::Cancelled { uploaded: false }
+        ) && pushed
+        {
+            let still = match &run {
+                Some(x) => self
+                    .provider
+                    .outcome(x)
+                    .map(|e| classify(&e).is_none())
+                    .unwrap_or(true),
+                None => true,
+            };
+            if still {
+                errors.push("the tag is pushed and the run is not known to have ended".into());
+                ended = Ended::Unconfirmed;
+            }
+        }
+        let c = cleanup(Some(ended)).expect("an ended build");
+        if c.delete_draft {
+            let by = if run.is_some() {
+                DeleteBy::RunnerFailedBeforeUpload
+            } else {
+                DeleteBy::RunnerNeverStarted
+            };
+            match self.provider.delete_draft(&r.tag, by) {
+                Ok(()) => {}
+                Err(e) if e.kind == ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("the draft of {} was not deleted: {e}", r.tag)),
+            }
+        }
+        // Only a tag the runner pushed is its to delete: a push that was refused because the
+        // tag exists is somebody else's tag.
+        if c.delete_tag && pushed {
+            if let Err(e) = self.host.delete_tag(&r.tag) {
+                errors.push(format!("the tag {} was not deleted: {e}", r.tag));
+            }
+        }
+        if c.revert_bump {
+            if let Some(b) = run_of(&r, "bump") {
+                if let Err(e) = self.host.revert_bump(&b.run_id) {
+                    errors.push(format!("the bump {} was not reverted: {e}", b.run_id));
+                }
+            }
+        }
+        if c.mark_draft_failed {
+            self.emit(EventKind::ReleaseVisibilityChanged {
+                project: r.project,
+                train: r.train.clone(),
+                build: r.build,
+                visibility: ReleaseVisibility::Failed,
+                observed: "the build failed after upload; the draft is kept".into(),
+            })?;
+        }
+        let outcome = outcome_of(ended);
+        if matches!(ended, Ended::Cancelled { .. }) {
+            self.emit(EventKind::ReleaseCancelled {
+                project: r.project,
+                train: r.train.clone(),
+                build: r.build,
+                reason: errors.join("; "),
+            })?;
+        } else {
+            self.emit(EventKind::ReleaseOutcomeRecorded {
+                project: r.project,
+                train: r.train.clone(),
+                build: r.build,
+                outcome,
+                errors,
+            })?;
+        }
+        Ok(finished(&self.record(job, build)?))
+    }
+}
+
+fn finished(r: &BuildRecord) -> Finished {
+    Finished {
+        build: r.build,
+        version: r.version.clone(),
+        tag: r.tag.clone(),
+        outcome: r.outcome.unwrap_or(ReleaseOutcome::Unconfirmed),
+        errors: r.errors.clone(),
+    }
+}
