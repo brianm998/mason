@@ -186,14 +186,17 @@ fn list(user: &str) -> Vec<Row> {
     if cfg!(target_os = "linux") {
         return list_proc();
     }
-    command_text("lsof", &["-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"])
-        .map(|t| parse_lsof(&t))
-        .unwrap_or_default()
+    command_text(
+        "/usr/sbin/lsof",
+        &["-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"],
+    )
+    .map(|t| parse_lsof(&t))
+    .unwrap_or_default()
 }
 
 /// Is `pid` running? A zombie (stopped, not yet collected by its parent) is not.
 pub fn alive(pid: u32) -> bool {
-    let state = Command::new("ps")
+    let state = Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .stderr(std::process::Stdio::null())
         .output()
@@ -202,19 +205,17 @@ pub fn alive(pid: u32) -> bool {
     !state.is_empty() && !state.starts_with('Z')
 }
 
-fn signal(sig: &str, pids: &[u32]) {
-    let _ = Command::new("kill")
-        .arg(sig)
-        .args(pids.iter().map(u32::to_string))
-        .stderr(std::process::Stdio::null())
-        .status();
+fn signal(sig: nix::sys::signal::Signal, pids: &[u32]) {
+    for p in pids {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(*p as i32), sig);
+    }
 }
 
 /// Stop what a finished job left inside `roots`: SIGTERM, then SIGKILL for what is still there
 /// after a few seconds. Logs each process; returns how many were stopped.
 pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
     let user = command_text(
-        "id",
+        "/usr/bin/id",
         &[if cfg!(target_os = "linux") {
             "-u"
         } else {
@@ -251,7 +252,7 @@ pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
     if pids.is_empty() {
         return 0;
     }
-    signal("-TERM", &pids);
+    signal(nix::sys::signal::Signal::SIGTERM, &pids);
     for _ in 0..30 {
         if !pids.iter().any(|p| alive(*p)) {
             return pids.len() as u32;
@@ -259,7 +260,7 @@ pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let stubborn: Vec<u32> = pids.iter().copied().filter(|p| alive(*p)).collect();
-    signal("-KILL", &stubborn);
+    signal(nix::sys::signal::Signal::SIGKILL, &stubborn);
     pids.len() as u32
 }
 
