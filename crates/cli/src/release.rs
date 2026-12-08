@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json]";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json]";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -20,6 +20,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
         "show" => show(a, d, json_out),
         "secrets" => secrets(a, d, json_out),
         "version" => version(a, d, json_out),
+        "downloads" => downloads(a, d, json_out),
         other => die(&format!("no release command {other:?}\n       {COMMANDS}")),
     }
 }
@@ -164,6 +165,150 @@ fn version(a: &mut Args, d: &Daemon, json_out: bool) {
     if r["check"]["ok"] == Value::Bool(false) {
         std::process::exit(1);
     }
+}
+
+fn downloads(a: &mut Args, d: &Daemon, json_out: bool) {
+    let train = a.opt("--train");
+    let by = a.opt("--by");
+    let release = a.opt("--release");
+    let all = a.flag("--all");
+    let project = a
+        .pos()
+        .unwrap_or_else(|| die("which project? mason release downloads <project>"));
+    finish(a);
+    let mut path = format!("/releases/downloads?project={}", enc(&project));
+    if let Some(t) = &train {
+        path.push_str(&format!("&train={}", enc(t)));
+    }
+    if let Some(b) = &by {
+        path.push_str(&format!("&by={}", enc(b)));
+    }
+    if let Some(x) = &release {
+        path.push_str(&format!("&release={}", enc(x)));
+    }
+    if all {
+        path.push_str("&other=1");
+    }
+    let r = or_die(d.call("GET", &path, None));
+    if json_out {
+        return println!("{r:#}");
+    }
+    print!(
+        "{}",
+        if release.is_some() {
+            format_assets(&r)
+        } else if by.is_some() {
+            format_buckets(&r)
+        } else {
+            format_downloads(&r)
+        }
+    );
+}
+
+fn n(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+/// The closing line of every downloads view.
+fn tracking_line(r: &Value) -> String {
+    match r["tracking_since"].as_str() {
+        Some(d) => format!(
+            "tracking since {d}; {} downloads before tracking\n",
+            n(&r["before_tracking"])
+        ),
+        None => "no downloads recorded yet\n".into(),
+    }
+}
+
+fn platform_line(r: &Value) -> String {
+    let p = &r["platforms"];
+    format!(
+        "platforms: macos {}  windows {}  linux {}  other {}\n",
+        n(&p["macos"]),
+        n(&p["windows"]),
+        n(&p["linux"]),
+        n(&p["other"])
+    )
+}
+
+/// The per-release table, then the platform totals and the tracking line. Pure.
+pub fn format_downloads(r: &Value) -> String {
+    let rows = r["releases"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return format!("no releases with downloads\n{}", tracking_line(r));
+    }
+    let mut o = format!(
+        "{:<28} {:<10} {:>8} {:>10} {:>11}\n",
+        "release", "published", "total", "last 7 d", "last 30 d"
+    );
+    for x in &rows {
+        o.push_str(&format!(
+            "{:<28} {:<10} {:>8} {:>10} {:>11}\n",
+            s(&x["tag"]),
+            s(&x["published"]),
+            n(&x["total"]),
+            n(&x["last_7d"]),
+            n(&x["last_30d"])
+        ));
+    }
+    o.push_str(&platform_line(r));
+    o.push_str(&tracking_line(r));
+    for note in r["notes"].as_array().into_iter().flatten() {
+        o.push_str(&format!("note: {}\n", s(note)));
+    }
+    o
+}
+
+/// The bucket table (`--by`). Pure.
+pub fn format_buckets(r: &Value) -> String {
+    let rows = r["buckets"].as_array().cloned().unwrap_or_default();
+    let by = s(&r["by"]);
+    let mut o = format!(
+        "{:<12} {:>7} {:>8} {:>7} {:>6} {:>7}\n",
+        by, "macos", "windows", "linux", "other", "total"
+    );
+    for b in &rows {
+        o.push_str(&format!(
+            "{:<12} {:>7} {:>8} {:>7} {:>6} {:>7}\n",
+            s(&b["start"]),
+            n(&b["macos"]),
+            n(&b["windows"]),
+            n(&b["linux"]),
+            n(&b["other"]),
+            n(&b["total"])
+        ));
+    }
+    if rows.is_empty() {
+        o.push_str("no downloads since tracking began\n");
+    }
+    o.push_str(&tracking_line(r));
+    o
+}
+
+/// One release's assets (`--release`). Pure.
+pub fn format_assets(r: &Value) -> String {
+    let rows = r["releases"].as_array().cloned().unwrap_or_default();
+    let Some(x) = rows.first() else {
+        return "no such release with downloads\n".into();
+    };
+    let mut o = format!(
+        "{}  published {}  total {}  before tracking {}  since {}\n",
+        s(&x["tag"]),
+        s(&x["published"]),
+        n(&x["total"]),
+        n(&x["before_tracking"]),
+        n(&x["since_tracking"])
+    );
+    for a in x["assets"].as_array().into_iter().flatten() {
+        o.push_str(&format!(
+            "  {:<44} {:<8} {:>7}\n",
+            s(&a["name"]),
+            s(&a["platform"]),
+            n(&a["total"])
+        ));
+    }
+    o.push_str(&tracking_line(r));
+    o
 }
 
 fn s(v: &Value) -> &str {
@@ -317,6 +462,45 @@ mod tests {
         assert!(!out.contains("* build 1"), "{out}");
         assert!(at("build 4") < at("build 3"));
         assert_eq!(format_list(&[]), "no releases\n");
+    }
+
+    fn canned() -> Value {
+        json!({"project": "star", "by": "week", "tracking_since": "2026-12-06",
+            "before_tracking": 400,
+            "platforms": {"macos": 289, "windows": 120, "linux": 33, "other": 0},
+            "releases": [{"tag": "release/1.0.0", "published": "2026-11-01", "total": 40,
+                "before_tracking": 38, "since_tracking": 2, "last_7d": 2, "last_30d": 2,
+                "assets": [{"name": "star.pkg", "platform": "macos", "total": 40}]}],
+            "buckets": [{"start": "2026-11-30", "macos": 2, "windows": 0, "linux": 0,
+                "other": 0, "total": 2}],
+            "notes": []})
+    }
+
+    #[test]
+    fn downloads_read_as_a_release_table_buckets_and_assets() {
+        let r = canned();
+        let t = format_downloads(&r);
+        assert!(
+            t.contains("release/1.0.0") && t.contains("last 30 d"),
+            "{t}"
+        );
+        assert!(
+            t.contains("platforms: macos 289  windows 120  linux 33"),
+            "{t}"
+        );
+        assert!(
+            t.ends_with("tracking since 2026-12-06; 400 downloads before tracking\n"),
+            "{t}"
+        );
+        let b = format_buckets(&r);
+        assert!(b.starts_with("week"), "{b}");
+        assert!(b.contains("2026-11-30"), "{b}");
+        let a = format_assets(&r);
+        assert!(a.contains("star.pkg") && a.contains("macos"), "{a}");
+        assert!(
+            format_downloads(&json!({"releases": [], "before_tracking": 0}))
+                .contains("no releases")
+        );
     }
 
     #[test]

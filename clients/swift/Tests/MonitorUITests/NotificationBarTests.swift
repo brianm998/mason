@@ -2,7 +2,7 @@
 
 import AppKit
 import MasonProtocol
-import MonitorCore
+@testable import MonitorCore
 import SwiftUI
 import XCTest
 
@@ -188,5 +188,57 @@ final class NotificationBarTests: XCTestCase {
         XCTAssertLessThanOrEqual(title.count, 91, "title: \(title)")
         XCTAssertLessThanOrEqual(title.count, row.text.count)
         XCTAssertNotNil(BannersView.listParts(row.detail), "detail: \(row.detail.prefix(200))")
+    }
+}
+
+/// s1789: pressing an extension notice's button sends the Raw POST. No window, no XCUITest.
+@MainActor
+final class NoticeActionPressTests: XCTestCase {
+    private final class Log { var commands: [Mason_V1_Command] = [] }
+
+    private func model(owner: Bool) -> (MonitorModel, Log) {
+        let m = MonitorModel()
+        m.connected = true
+        m.isOwner = owner
+        var b = Mason_V1_Banner()
+        b.kind = "extension"
+        b.level = "action"
+        b.text = "2 horizon submissions to review"
+        b.action = "notice:star/horizon-review"
+        b.actionLabel = "Review"
+        var h = HeaderView()
+        h.banners = [b]
+        m.header = h
+        let log = Log()
+        m.sender = { log.commands.append($0) }
+        return (m, log)
+    }
+
+    func testPressingSendsTheRawPostAndShowsWorkingThenTheMessage() {
+        let (m, log) = model(owner: true)
+        XCTAssertEqual(m.notificationRows().first?.button, "Review")
+        m.actOnNotice("notice:star/horizon-review")
+        XCTAssertEqual(log.commands.count, 1)
+        if case .raw(let r)? = log.commands.first?.body {
+            XCTAssertEqual(r.method, "POST")
+            XCTAssertEqual(r.path, "/notices/star/horizon-review/act")
+        } else { XCTFail("expected a Raw command") }
+        XCTAssertTrue(m.noticeWorking)
+        m.actOnNotice("notice:star/horizon-review")
+        XCTAssertEqual(log.commands.count, 1, "a second press while it works sends nothing")
+        var r = Mason_V1_CommandResult()
+        r.id = "notice-act"
+        r.ok = true
+        r.json = #"{"ok":true,"message":"Opened 2 reviews"}"#
+        m.handle(result: r)
+        XCTAssertFalse(m.noticeWorking)
+        XCTAssertEqual(m.noticeResult, "Opened 2 reviews")
+        XCTAssertEqual(m.notificationRows().count, 1, "the row stays")
+    }
+
+    func testReadOnlyViewerSendsNothing() {
+        let (m, log) = model(owner: false)
+        m.actOnNotice("notice:star/horizon-review")
+        XCTAssertTrue(log.commands.isEmpty)
     }
 }

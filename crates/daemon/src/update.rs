@@ -2069,6 +2069,56 @@ pub fn start_monitor_build(d: &Arc<Daemon>, kind: MonitorKind) -> Result<(), Str
     Ok(())
 }
 
+/// Pure: must a takeover that began waiting at `since_ms` wait for this batch? Not for one the
+/// new daemon reopens (#2033): forming, merged or in its first verification. It waits for one
+/// that a restart would lose work of: `promoting` (the push itself), `red` (the ladder), or in a
+/// later round. A batch that began after the wait did is not waited for either, so what the wait
+/// covers is what was running when it began and cannot grow.
+pub fn takeover_waits_for(b: &mason_store::BatchRow, busy: &[String], since_ms: u64) -> bool {
+    let reopened = matches!(b.phase.as_str(), "forming" | "merged" | "verifying") && b.round <= 1;
+    b.finished_at.is_none() && busy.contains(&b.project) && b.at <= since_ms && !reopened
+}
+
+/// The batches a takeover begun at `since_ms` waits for ([`takeover_waits_for`]); a row a dead
+/// daemon left is not one, only a batch running now.
+fn blocking_batches(d: &Daemon, since_ms: u64) -> Vec<mason_store::BatchRow> {
+    let busy: Vec<String> = d
+        .landing
+        .busy_projects()
+        .into_iter()
+        .filter_map(|p| d.project(p).map(|c| c.id.clone()))
+        .collect();
+    d.store
+        .batches(None, 200)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| takeover_waits_for(b, &busy, since_ms))
+        .collect()
+}
+
+fn batch_line(d: &Daemon, b: &mason_store::BatchRow) -> String {
+    let ci = d
+        .landing
+        .ci
+        .get(b.id)
+        .map(|c| format!(", {}", crate::batch_ci::wait_text(&c)))
+        .unwrap_or_default();
+    format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
+}
+
+/// The checks and suites a takeover begun at `since_ms` waits for: those that had begun by
+/// then. Work admitted during the wait because it was expected to end inside it does not
+/// extend it, so new checks cannot keep a takeover waiting.
+fn blocking_check_lines(d: &Daemon, since_ms: u64) -> Vec<String> {
+    let now = now_ms();
+    d.live
+        .running()
+        .iter()
+        .filter(|i| i.since_ms <= since_ms)
+        .map(|i| i.line(now))
+        .collect()
+}
+
 /// The unfinished landing batches, as `<project> #<batch> (<phase>)`.
 pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
     d.store
@@ -2117,10 +2167,12 @@ pub fn wait_text(checks: &[String], batches: &[String]) -> String {
     )
 }
 
-/// Wait until no project has a landing batch running and no check or test-step suite is
-/// running, so the takeover abandons none. While it waits queued tasks keep their place, and a
-/// new batch, check or suite starts only if it is expected to end before the wait would
-/// (`drainfill`); the takeover waits for those too. Gives up after
+/// Wait until no batch that a restart would lose work of (promoting, or past its first
+/// verification) and no check or test-step suite that began before the wait is running. Landing
+/// batches go on forming and running meanwhile: the new daemon reopens one in its first
+/// verification (`reopen`, #2033), so the wait does not hold them, and a batch or check begun
+/// after the wait did is not waited for, so the wait cannot be extended. A new check or suite
+/// still starts only if it is expected to end before the wait would (`drainfill`). Gives up after
 /// `takeover_wait_s` (update.toml) and says which batches will be abandoned. The flag is left
 /// set: [`drain_and_take_over`] clears it if the takeover fails.
 pub fn drain(d: &Arc<Daemon>) {
@@ -2137,6 +2189,7 @@ pub fn drain_cap(d: &Daemon) -> Duration {
 /// [`drain`] with the cap given (zero: do not wait at all).
 pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
     d.landing.set_draining(true);
+    d.landing.set_batches_survive(true);
     d.update_now.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + cap;
     let deadline_label = clock_after(cap);
@@ -2161,12 +2214,13 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
                 ));
             window_at = Some(Instant::now());
         }
-        let checks = running_check_lines(d);
-        if d.landing.busy_projects().is_empty() && checks.is_empty() {
+        let checks = blocking_check_lines(d, since_ms);
+        let blocking = blocking_batches(d, since_ms);
+        if blocking.is_empty() && checks.is_empty() {
             done(d);
             return;
         }
-        let lines = running_batch_lines(d);
+        let lines: Vec<String> = blocking.iter().map(|b| batch_line(d, b)).collect();
         let all: Vec<String> = checks.iter().chain(&lines).cloned().collect();
         let abandons = if all.is_empty() {
             "a running batch".into()
@@ -2211,12 +2265,8 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
 
 /// The unfinished batches with their tasks and windows.
 fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
-    let batches = d
-        .store
-        .batches(None, 200)
-        .unwrap_or_default()
+    let batches = blocking_batches(d, since_ms)
         .into_iter()
-        .filter(|b| b.finished_at.is_none())
         .map(|b| WaitBatch {
             window_min: d
                 .project_id_by_name(&b.project)
@@ -2234,7 +2284,7 @@ fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
         .collect();
     Wait {
         batches,
-        checks: running_check_lines(d),
+        checks: blocking_check_lines(d, since_ms),
         deadline: deadline.into(),
         since_ms,
     }
@@ -2952,6 +3002,45 @@ mod tests {
         // Only a check: nothing to say about batches, and Update now still names it.
         s.wait.as_mut().unwrap().batches.clear();
         assert!(button_for(&s, true).1.contains(&check));
+    }
+
+    fn brow(phase: &str, round: u64, at: u64) -> mason_store::BatchRow {
+        mason_store::BatchRow {
+            id: 1,
+            project: "p".into(),
+            at,
+            finished_at: None,
+            phase: phase.into(),
+            tasks: "1".into(),
+            landed: String::new(),
+            parked: String::new(),
+            note: String::new(),
+            head: String::new(),
+            round,
+            base_tip: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_takeover_waits_only_for_a_batch_a_restart_would_lose_work_of() {
+        let busy = vec!["p".to_string()];
+        let w = |b: &mason_store::BatchRow| takeover_waits_for(b, &busy, 100);
+        // Reopened by the new daemon: not waited for.
+        assert!(!w(&brow("forming", 0, 50)));
+        assert!(!w(&brow("merged", 1, 50)));
+        assert!(!w(&brow("verifying", 1, 50)));
+        // Lost by a restart: waited for.
+        assert!(w(&brow("promoting", 1, 50)));
+        assert!(w(&brow("verifying", 2, 50)));
+        assert!(w(&brow("red", 1, 50)));
+        // One that began after the wait did never extends it.
+        assert!(!w(&brow("promoting", 1, 150)));
+        // A row a dead daemon left (its project runs nothing) is not waited for.
+        assert!(!takeover_waits_for(&brow("promoting", 1, 50), &[], 100));
+        // Nor one that is finished.
+        let mut f = brow("promoting", 1, 50);
+        f.finished_at = Some(60);
+        assert!(!w(&f));
     }
 
     #[test]

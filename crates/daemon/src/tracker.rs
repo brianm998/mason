@@ -387,6 +387,18 @@ pub fn poll_once(
             .clone()
     };
     let listing = adapter.list(etag.as_deref());
+    match adapter.page_cap_hit() {
+        Some(cap) => d.landing().raise(
+            pid,
+            "tracker-pages",
+            "tracker",
+            &format!(
+                "{}: the tracker has more open issues than the {cap} pages read in one poll; the rest are not read",
+                p.id
+            ),
+        ),
+        None => d.landing().clear(pid, "tracker-pages"),
+    }
     let (observed, items) = match listing {
         Ok(Listing::NotModified) => (Observed::Unchanged, None),
         Ok(Listing::Items { items, etag }) => (Observed::Changed { etag }, Some(items)),
