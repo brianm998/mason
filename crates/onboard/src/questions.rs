@@ -264,6 +264,8 @@ pub struct Flags {
     pub force: bool,
     pub id: Option<String>,
     pub tracker: Option<String>,
+    pub shared_tracker: Option<String>,
+    pub ignore_labels: Option<String>,
     pub agent: Option<String>,
     pub agent_bin: Option<String>,
     pub sessions: Option<String>,
@@ -386,6 +388,8 @@ pub fn parse_flags(args: &mut Vec<String>) -> Result<Flags, String> {
             }
             "--id" => f.id = Some(take(args)?),
             "--tracker" => f.tracker = Some(take(args)?),
+            "--shared-tracker" => f.shared_tracker = Some(take(args)?),
+            "--ignore-labels" => f.ignore_labels = Some(take(args)?),
             "--agent" => f.agent = Some(take(args)?),
             "--agent-bin" => f.agent_bin = Some(take(args)?),
             "--test" => f.test = Some(take(args)?),
@@ -450,6 +454,10 @@ impl Land {
 pub struct Answers {
     pub id: String,
     pub tracker: Tracker,
+    /// The tracker is shared with another pipeline: import only labelled issues.
+    pub shared_tracker: bool,
+    /// Labels whose issues are filtered out of intake (globs).
+    pub ignore_labels: Vec<String>,
     pub agent: Agent,
     pub agent_bin: Option<String>,
     pub sessions: u32,
@@ -546,6 +554,47 @@ pub fn resolve(
         }
         o => return Err(format!("--tracker is local or github, not {o:?}")),
     };
+    // 2b. A tracker another pipeline also reads floods the intake list unless it is filtered.
+    let mut shared_tracker = false;
+    let mut ignore_labels: Vec<String> = vec![];
+    if tracker == Tracker::Github {
+        shared_tracker = match answer(
+            f.shared_tracker.as_ref(),
+            q(
+                "shared-tracker",
+                "Is this tracker shared with another pipeline? (yes imports only labelled issues)",
+                &["no", "yes"],
+                "no",
+                "--shared-tracker",
+            ),
+        )?
+        .as_str()
+        {
+            "no" => false,
+            "yes" => true,
+            o => return Err(format!("--shared-tracker is yes or no, not {o:?}")),
+        };
+        if shared_tracker {
+            let raw = answer(
+                f.ignore_labels.as_ref(),
+                q(
+                    "ignore-labels",
+                    "Labels whose issues belong to the other pipeline (comma-separated, globs allowed; empty for none)",
+                    &[],
+                    "",
+                    "--ignore-labels",
+                ),
+            )?;
+            ignore_labels = raw
+                .split(',')
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if ignore_labels.is_empty() {
+                notes.push("the tracker is shared but no ignore_labels were given: the other pipeline's issues will list as intake candidates (`mason doctor` warns)".into());
+            }
+        }
+    }
 
     // 3. LLM.
     let found: Vec<&str> = d.agents.iter().map(|(a, _)| a.name()).collect();
@@ -908,6 +957,8 @@ pub fn resolve(
     Ok(Answers {
         id,
         tracker,
+        shared_tracker,
+        ignore_labels,
         agent,
         agent_bin,
         sessions,
@@ -1047,6 +1098,12 @@ pub fn render_overlay(a: &Answers, d: &Detected, test_cmd: &str) -> String {
         }
         if a.tracker == Tracker::Github {
             s.push_str(&section("tracker", "github", &r.repo, tok));
+            if a.shared_tracker {
+                s.push_str("require_label = true\n");
+                if !a.ignore_labels.is_empty() {
+                    s.push_str(&format!("ignore_labels = {:?}\n", a.ignore_labels));
+                }
+            }
         }
     }
     if let Some(m) = &a.placement {
@@ -1675,6 +1732,8 @@ mod tests {
         let a = |landing, tracker| Answers {
             id: "r".into(),
             tracker,
+            shared_tracker: false,
+            ignore_labels: vec![],
             agent: Agent::Claude,
             agent_bin: Some("/x/claude".into()),
             sessions: 1,
@@ -1724,6 +1783,40 @@ mod tests {
         let t = render_notify(&[Alert::Sound, Alert::Email]);
         assert!(t.parse::<toml_edit::DocumentMut>().is_ok());
         assert!(t.contains("sound = 0") && !t.contains("email = 0"));
+    }
+
+    #[test]
+    fn a_shared_tracker_writes_require_label_and_ignore_labels() {
+        let d = detected();
+        let mut a = Answers {
+            id: "r".into(),
+            tracker: Tracker::Github,
+            shared_tracker: true,
+            ignore_labels: vec!["pipe:*".into(), "bot".into()],
+            agent: Agent::Claude,
+            agent_bin: Some("/x/claude".into()),
+            sessions: 1,
+            workflow: Workflow::SoloFast,
+            accept_suites: true,
+            base: "main".into(),
+            landing: Landing::Direct,
+            alerts: None,
+            ci_workflow: false,
+            land: Land::No,
+            prove: true,
+            token: Some("env:GITHUB_TOKEN".into()),
+            placement: None,
+            test: None,
+            notes: vec![],
+            warnings: vec![],
+        };
+        let o = render_overlay(&a, &d, "true");
+        assert!(
+            o.contains("require_label = true\nignore_labels = [\"pipe:*\", \"bot\"]\n"),
+            "{o}"
+        );
+        a.shared_tracker = false;
+        assert!(!render_overlay(&a, &d, "true").contains("require_label"));
     }
 
     #[test]

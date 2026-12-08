@@ -135,6 +135,8 @@ fn prepare(d: &Detected, args: &Args, config_dir: Option<&Path>) -> Result<Prepa
     let a = Answers {
         id: id.clone(),
         tracker: Tracker::Local,
+        shared_tracker: false,
+        ignore_labels: vec![],
         agent: Agent::Claude,
         agent_bin: args.agent_bin.clone(),
         sessions: 1,
