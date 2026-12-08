@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use mason_core::owner_action::{ActionItem, OWNER_ACTION_WAIT};
 use mason_core::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +28,8 @@ impl Clone for World {
             next_decision: self.next_decision,
             releases: self.releases.clone(),
             next_release: self.next_release,
+            owner_actions: self.owner_actions.clone(),
+            owner_ticks: self.owner_ticks.clone(),
         }
     }
 }
@@ -48,6 +51,10 @@ pub struct World {
     /// Every build of every train, by record id.
     pub releases: BTreeMap<ReleaseId, BuildRecord>,
     pub(crate) next_release: u64,
+    /// The checklist of each owner-action task. Such a task is never given to an agent.
+    pub owner_actions: BTreeMap<TaskId, Vec<ActionItem>>,
+    /// The checklist item names the owner ticked by hand, per owner-action task.
+    pub owner_ticks: BTreeMap<TaskId, BTreeSet<String>>,
 }
 
 impl World {
@@ -64,6 +71,9 @@ impl World {
             }
             _ if t.paused => Activity::Paused,
             State::Queued if !t.blockers.is_empty() => Activity::Held(t.blockers.clone()),
+            State::Queued if self.owner_actions.contains_key(&t.id) => {
+                Activity::Waiting(WaitReason::On(OWNER_ACTION_WAIT.into()))
+            }
             State::Queued => match t.not_before {
                 Some(nb) if nb > self.now => Activity::Waiting(WaitReason::NotBefore(nb)),
                 _ => Activity::Waiting(WaitReason::Slot),

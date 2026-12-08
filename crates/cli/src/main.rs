@@ -227,6 +227,7 @@ mason: command-line client for the MASON pipeline
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
+  mason llm policy [speed|spending]   show or set the spend policy: speed uses every account, spending never starts a session that costs extra
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
@@ -1924,6 +1925,27 @@ fn main() {
             ));
             println!("Lifted {} pause(s)", r["lifted"]);
         }
+        "llm" => {
+            if a.pos().as_deref() != Some("policy") {
+                die("usage: mason llm policy [speed|spending]");
+            }
+            let want = a.pos();
+            finish(&a);
+            match want {
+                None => {
+                    let r = or_die(d.call("GET", "/llm/policy", None));
+                    println!("{}", r["policy"].as_str().unwrap_or("?"));
+                }
+                Some(p) if p == "speed" || p == "spending" => {
+                    let by = std::env::var("MASON_AS")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_default();
+                    or_die(d.call("POST", "/llm/policy", Some(&json!({"policy": p, "by": by}))));
+                    println!("LLM policy is now {p}; the next admission uses it.");
+                }
+                Some(_) => die("usage: mason llm policy [speed|spending]"),
+            }
+        }
         "lan" => {
             if !matches!(a.pos().as_deref(), Some("status") | None) {
                 die("usage: mason lan status");
@@ -2745,6 +2767,22 @@ fn main() {
                             .as_str()
                             .map_or(String::new(), |e| format!(": {e}"))
                     );
+                    if let Some(w) = r["build_where"].as_str() {
+                        let secs = r["build_secs"].as_u64();
+                        println!(
+                            "build     {}",
+                            match (w, secs) {
+                                ("found", _) => "found a finished build; not built".to_string(),
+                                (w, Some(s)) if w.starts_with("building") => format!("{w} ({s} s)"),
+                                ("this machine", Some(s)) =>
+                                    format!("built on this machine in {s} s"),
+                                (w, Some(s)) => format!("built on {w} in {s} s"),
+                                (w, None) if w.starts_with("building") => w.to_string(),
+                                ("this machine", None) => "building on this machine".to_string(),
+                                (w, None) => format!("building on {w}"),
+                            }
+                        );
+                    }
                     if let (Some(since), Some(next)) =
                         (r["held_since_ms"].as_u64(), r["next_window_ms"].as_u64())
                     {
@@ -3741,6 +3779,13 @@ fn main() {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let owner_action: Option<Value> = a.opt("--owner-action").map(|f| {
+                        let text = std::fs::read_to_string(&f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")));
+                        serde_json::from_str(&text).unwrap_or_else(|e| {
+                            die(&format!("{f} is not JSON (a list of items): {e}"))
+                        })
+                    });
                     let run_on = a.opt("--run-on");
                     if let Some(r) = &run_on {
                         if !matches!(
@@ -3772,7 +3817,15 @@ fn main() {
                             )),
                         }
                     });
-                    let r = or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on}))));
+                    let mut req = json!({"project": project, "title": title, "after": after});
+                    if let Some(items) = &owner_action {
+                        req["owner_action"] = items.clone();
+                    }
+                    let r = if owner_action.is_some() {
+                        or_die(d.call("POST", "/tasks", Some(&req)))
+                    } else {
+                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on}))))
+                    };
                     if json_out {
                         return println!("{r:#}");
                     }
@@ -4208,6 +4261,19 @@ fn main() {
                         }
                         std::thread::sleep(Duration::from_millis(1000));
                     }
+                }
+                "tick" => {
+                    let id = task_id(&mut a);
+                    let item = a
+                        .pos()
+                        .unwrap_or_else(|| die("which item? mason task tick <task> <name>"));
+                    finish(&a);
+                    or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/tick"),
+                        Some(&json!({"item": item})),
+                    ));
+                    println!("Ticked {item} on task #{id}");
                 }
                 "cancel" => {
                     let id = task_id(&mut a);
