@@ -89,6 +89,7 @@ pub mod knownred;
 pub mod lan;
 pub mod landing;
 pub mod launchview;
+pub mod learning;
 pub mod livework;
 pub mod llmpolicy;
 pub mod localmodel;

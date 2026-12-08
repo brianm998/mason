@@ -39,6 +39,7 @@ fn finding(title: &str, impact: Impact, cost: Cost) -> Finding {
         before: None,
         impact,
         cost,
+        source_keys: vec![],
     }
 }
 
