@@ -84,6 +84,7 @@ mod landing_crash;
 mod landing_floor;
 mod landing_forget_red;
 mod landing_hop;
+mod landing_known_red;
 mod landing_lint_split;
 mod landing_modes;
 mod landing_newer_config;

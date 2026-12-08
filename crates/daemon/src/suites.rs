@@ -3631,8 +3631,18 @@ fn run_suite(
                         .collect(),
                     None => failures.clone(),
                 };
+                // What the ledger of the base's reds (`suite_red`) holds for this suite: red on
+                // develop already, so a landing batch is not blamed for it and need not prove it
+                // again (a batch red only on these used to be split anyway).
+                let ledger_red: Vec<String> = if who.task.is_none() && who.trust_base {
+                    ledger_red_tests(d, &who.project, &suite.name, &persistent, &quarantined)
+                } else {
+                    vec![]
+                };
                 // A known-red failure needs no base run: the ledger already excuses it.
-                let unexcused = persistent.iter().any(|t| !quarantined.contains(t));
+                let unexcused = persistent
+                    .iter()
+                    .any(|t| !quarantined.contains(t) && !ledger_red.contains(t));
                 let mut reuse_note: Option<String> = None;
                 let mut unknown_at_base: Vec<String> = vec![];
                 // A whole-suite baseline already known for this base is used as is.
@@ -3641,14 +3651,26 @@ fn run_suite(
                         .baseline(&tree.base, &suite.name)
                         .ok()
                         .flatten()
-                        .is_some();
+                        .is_some_and(|(failing, _)| {
+                            // A whole-suite baseline may come from another host than the one
+                            // this red ran on (a test red only on Apple silicon is green on
+                            // a runner). A landing batch whose rerun can name tests checks the
+                            // ones the baseline does not show red, by name, instead.
+                            !(who.task.is_none()
+                                && suite.rerun.is_some()
+                                && persistent.iter().any(|t| {
+                                    !quarantined.contains(t)
+                                        && !ledger_red.contains(t)
+                                        && !failing.contains(t)
+                                }))
+                        });
                 let base = if persistent.is_empty() || !unexcused || !who.trust_base {
                     None
                 } else if let (Some(tpl), false) = (suite.rerun.as_deref(), cached) {
                     // Only the tests that failed, not the suite (#494).
                     let ask: Vec<String> = persistent
                         .iter()
-                        .filter(|t| !quarantined.contains(t))
+                        .filter(|t| !quarantined.contains(t) && !ledger_red.contains(t))
                         .cloned()
                         .collect();
                     match failing_at_base(
@@ -3694,6 +3716,7 @@ fn run_suite(
                             .collect::<Vec<String>>()
                     })
                 };
+                let base = merge_ledger_red(base, &ledger_red);
                 let class = classify(&Inputs {
                     failing: failures,
                     output: &j.output,
@@ -8778,6 +8801,42 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
                 settle_debts(&d);
             }
         });
+}
+
+/// The tests of `persistent` that the ledger of the base's reds holds for `suite` (and that are
+/// not quarantined already): red on develop, not a batch's doing.
+fn ledger_red_tests(
+    d: &Daemon,
+    project: &str,
+    suite: &str,
+    persistent: &[String],
+    quarantined: &[String],
+) -> Vec<String> {
+    let Ok(Some((_, tests, _))) = d.store.suite_red(project, suite) else {
+        return vec![];
+    };
+    persistent
+        .iter()
+        .filter(|t| tests.contains(t) && !quarantined.contains(t))
+        .cloned()
+        .collect()
+}
+
+/// `base`, the tests that failed at the merge base, with the ledger's reds added: they are red
+/// on develop too. `None` stays `None` when the ledger adds nothing.
+fn merge_ledger_red(base: Option<Vec<String>>, ledger_red: &[String]) -> Option<Vec<String>> {
+    if ledger_red.is_empty() {
+        return base;
+    }
+    let mut b = base.unwrap_or_default();
+    b.extend(
+        ledger_red
+            .iter()
+            .filter(|t| !b.contains(t))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    Some(b)
 }
 
 /// What the note of a failure excused as also failing at the base says before its commit.
