@@ -56,7 +56,7 @@ extension MonitorModel {
         }
         out.append(.rule)
         out.append(.pageLink(title: "Landing", page: .landing))
-        out.append(.pageLink(title: "LLM usage", page: .usage))
+        out.append(.pageLink(title: "Providers", page: .usage))
         out.append(.pageLink(title: "Pipeline", page: .pipeline))
         out.append(.pageLink(title: "Health", page: .health))
         out.append(.pageLink(title: "Settings", page: .settings))

@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+
+/// One answer to "can this account take a session": the daemon's `availability` word.
+public enum ProviderAvailability: String, Equatable, Sendable {
+    case accepting, full, waiting, paused, notLoggedIn = "not_logged_in", down, unknown
+}
+
+/// One card of the Providers screen, as plain values made from a `ProviderStatus`, so the
+/// states can be tested without a view.
+public struct ProviderCard: Equatable, Sendable, Identifiable {
+    public var id: String { name }
+    public var name: String
+    /// "claude · opus" (the adapter, and the model when one is set).
+    public var adapterModel: String
+    /// free, subscription, subscription with overage, credits, paid.
+    public var priceCategory: String
+    /// "strong, 60 tok/s (as given)"; the measured figures are in `measured`.
+    public var tierSpeed: String
+    /// "mean 4 min per step, 12.0k tokens per step, 3 of 5 landed (7 days)", or "".
+    public var measured: String
+    public var availability: ProviderAvailability
+    public var availabilityText: String
+    public var costsExtra: Bool
+    public var sessions: String
+    public var paused: Bool
+    public var priority: Int?
+
+    public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current) {
+        name = p.name
+        let adapter = p.adapterName.isEmpty ? p.adapter : p.adapterName
+        adapterModel = p.model.isEmpty ? adapter : "\(adapter) · \(p.model)"
+        priceCategory = Self.category(billing: p.billing, overage: p.overage)
+        var t = p.tier.isEmpty ? "tier not set" : p.tier
+        t += p.speedTps > 0 ? String(format: ", %.0f tok/s (as given)", p.speedTps) : ", speed not given"
+        tierSpeed = t
+        measured = p.hasMeasured ? Self.measuredText(p.measured) : ""
+        let a = ProviderAvailability(rawValue: p.availability) ?? .unknown
+        availability = a
+        availabilityText = Self.availabilityText(a, p, timeZone: timeZone)
+        costsExtra = p.costsExtraNow
+        sessions = "\(p.sessionsUsed) of \(p.sessionsLimit) sessions"
+        paused = a == .paused
+        priority = p.hasPriority_p ? Int(p.priority) : nil
+    }
+
+    public static func category(billing: String, overage: String) -> String {
+        switch billing {
+        case "free": return "free"
+        case "subscription": return overage == "allow" ? "subscription with overage" : "subscription"
+        case "credits": return "credits"
+        case "api": return "paid"
+        default: return billing
+        }
+    }
+
+    static func availabilityText(_ a: ProviderAvailability, _ p: Mason_V1_ProviderStatus, timeZone: TimeZone) -> String {
+        let why = p.availabilityReason.isEmpty ? "" : " (\(p.availabilityReason))"
+        switch a {
+        case .accepting: return "can take a session now"
+        case .full: return "all sessions in use" + why
+        case .waiting:
+            if p.hasAvailableUntil_p {
+                var f = Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: timeZone)
+                f.locale = Locale(identifier: "en_US_POSIX")
+                let d = Date(timeIntervalSince1970: Double(p.availableUntilMs) / 1000)
+                return "waiting until \(d.formatted(f))" + why
+            }
+            return "waiting, end time unknown" + why
+        case .paused: return "paused" + why
+        case .notLoggedIn: return "not logged in" + why
+        case .down: return "down" + why
+        case .unknown: return p.status.isEmpty ? "status unknown" : p.status
+        }
+    }
+
+    static func measuredText(_ m: Mason_V1_ProviderMeasured) -> String {
+        if m.steps == 0 { return "nothing measured yet (\(m.days) days)" }
+        var parts: [String] = []
+        if m.hasMeanDuration_p { parts.append("mean \(Format.duration(ms: m.meanDurationMs)) per step") }
+        if m.hasTokensPerStep_p { parts.append("\(countText(m.tokensPerStep)) tokens per step") }
+        parts.append("\(m.landed) of \(m.tasks) tasks landed")
+        return parts.joined(separator: ", ") + " (\(m.days) days)"
+    }
+}
+
+/// A task that waits at an account's limit, as the Providers screen lists it.
+public struct ProviderWaitRow: Equatable, Sendable, Identifiable {
+    public var id: UInt64 { task }
+    public var task: UInt64
+    public var title: String
+    public var account: String
+    /// The daemon's own sentence: "waiting for claude limit, expected about ... (in 2 h)".
+    public var text: String
+}
+
+public enum ProviderCards {
+    /// The cards in the owner's priority order (those with no priority last, in the daemon's order).
+    public static func ordered(_ ps: [Mason_V1_ProviderStatus], timeZone: TimeZone = .current) -> [ProviderCard] {
+        let cards = ps.map { ProviderCard($0, timeZone: timeZone) }
+        let indexed = Array(cards.enumerated())
+        return indexed.sorted { a, b in
+            switch (a.element.priority, b.element.priority) {
+            case let (x?, y?): return x != y ? x < y : a.offset < b.offset
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return a.offset < b.offset
+            }
+        }.map(\.element)
+    }
+
+    /// The names after dragging the card at `from` to the place `to` (an index in the list after the move).
+    public static func move(_ names: [String], from: Int, to: Int) -> [String] {
+        guard names.indices.contains(from), to >= 0, to < names.count, from != to else { return names }
+        var out = names
+        out.insert(out.remove(at: from), at: to)
+        return out
+    }
+
+    /// Whether some account can take a session now, so "Move to another provider" has a place to go.
+    public static func anyAccepting(_ cards: [ProviderCard], except: String? = nil) -> Bool {
+        cards.contains { $0.availability == .accepting && $0.name != except }
+    }
+
+    /// The tasks waiting at a provider limit, from their `why_waiting` sentence.
+    public static func waits(_ rows: [Mason_V1_TaskRow]) -> [ProviderWaitRow] {
+        rows.compactMap { r in
+            let w = r.whyWaiting
+            guard w.hasPrefix("waiting for "), let end = w.range(of: " limit") else { return nil }
+            let account = String(w[w.index(w.startIndex, offsetBy: "waiting for ".count)..<end.lowerBound])
+            return ProviderWaitRow(task: r.id, title: r.title, account: account, text: w)
+        }
+    }
+
+    public static func otherPolicy(_ p: String) -> String { p == "speed" ? "spending" : "speed" }
+}
+
+/// What `GET /providers/adapters` says of one adapter.
+public struct AdapterInfo: Equatable, Sendable {
+    public var name: String
+    public var install: String
+    public var login: String
+    public var loginNote: String
+    public var billing: [String]
+    public var envFile: String
+
+    public static func list(json: String) -> [AdapterInfo] {
+        guard let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return [] }
+        return (o["adapters"] as? [[String: Any]] ?? []).map {
+            AdapterInfo(
+                name: $0["name"] as? String ?? "", install: $0["install"] as? String ?? "",
+                login: $0["login"] as? String ?? "", loginNote: $0["login_note"] as? String ?? "",
+                billing: $0["billing"] as? [String] ?? [], envFile: $0["env_file"] as? String ?? "")
+        }
+    }
+}
+
+/// The result of a provider's smoke test.
+public struct ProviderTestResult: Equatable, Sendable {
+    public var state: String
+    public var lines: [String]
+    public var running: Bool { state == "running" }
+
+    public init?(json: String) {
+        guard let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return nil }
+        let t = (o["test"] as? [String: Any]) ?? o
+        guard let s = t["state"] as? String else { return nil }
+        state = s
+        lines = t["lines"] as? [String] ?? []
+    }
+}
+
+/// The + dialog's state: the choices, the body for `POST /providers`, and what the daemon said.
+public struct AddProviderForm: Equatable, Sendable {
+    public var adapters: [AdapterInfo] = []
+    public var name = ""
+    public var adapter = ""
+    public var billing = ""
+    public var model = ""
+    public var envFile = ""
+    public var monthlyBudget = ""
+    public var monthlyCredit = ""
+    /// True once the daemon has taken the account (Test needs it to exist).
+    public var added = false
+    public var busy = false
+    public var refusal: String?
+    public var test: ProviderTestResult?
+
+    public init() {}
+
+    public var chosen: AdapterInfo? { adapters.first { $0.name == adapter } }
+    public var billingChoices: [String] { chosen?.billing ?? [] }
+    public var canSubmit: Bool {
+        !busy && !name.trimmingCharacters(in: .whitespaces).isEmpty && chosen != nil && billingChoices.contains(billing)
+    }
+
+    /// Pick an adapter: its first billing kind and its env file are the starting answers.
+    public mutating func choose(adapter a: String) {
+        adapter = a
+        billing = chosen?.billing.first ?? ""
+        envFile = chosen?.envFile ?? ""
+    }
+
+    public func body() -> String {
+        var m: [String: Any] = ["name": name.trimmingCharacters(in: .whitespaces), "adapter": adapter, "billing": billing]
+        if !model.isEmpty { m["model"] = model }
+        if !envFile.isEmpty { m["env_file"] = envFile }
+        if billing == "api", let b = Double(monthlyBudget) { m["monthly_budget_usd"] = b }
+        if billing == "credits", let c = Double(monthlyCredit) { m["monthly_credit_usd"] = c }
+        let d = (try? JSONSerialization.data(withJSONObject: m, options: [.sortedKeys])) ?? Data("{}".utf8)
+        return String(data: d, encoding: .utf8) ?? "{}"
+    }
+}
