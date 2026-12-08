@@ -7,7 +7,7 @@
 //! mason task edit <id> [--title T] [--body TEXT | --body-file F | --body -] [--reason R]
 //! mason task list [--state S] [--json]
 //! mason task show <id> [--json] [--watch] [--edits [--run N]]
-//! mason task cancel <id> [--delete-branch]
+//! mason task cancel <id> [--delete-branch] [--reason TEXT]
 //! mason task move <id> [--to <account>]
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
@@ -89,7 +89,7 @@ mason: command-line client for the MASON pipeline
   mason task revive <id>              put a canceled task whose branch was kept back in the queue (owner only)
   mason task show <id> [--json] [--watch]   with --watch, follow the live step progress
   mason task show <id> --edits [--run N]    the agent's file edits as compact diffs, and per file how often and whether undone
-  mason task cancel <id> [--delete-branch]
+  mason task cancel <id> [--delete-branch] [--reason TEXT]
   mason task move <id> [--to <account>]   restart a session waiting at a provider limit elsewhere
   mason task retry <id> [--from STEP] [--restart] [--message TEXT]
                                       the message is shown once in the next round's prompt
@@ -4432,11 +4432,15 @@ fn main() {
                 "cancel" => {
                     let id = task_id(&mut a);
                     let del = a.flag("--delete-branch");
+                    let reason = a.opt("--reason").unwrap_or_default();
+                    if !reason.is_empty() {
+                        std::env::set_var("MASON_REASON", &reason);
+                    }
                     finish(&a);
                     or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/cancel"),
-                        Some(&json!({"delete_branch": del})),
+                        Some(&json!({"delete_branch": del, "reason": reason})),
                     ));
                     println!(
                         "Cancelled task #{id}{}",

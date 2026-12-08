@@ -1469,11 +1469,29 @@ async fn releases_secrets(
     Ok(Json(v))
 }
 
+/// The reason a request body gives, when the `x-mason-reason` header (which the intervention
+/// already records) did not carry it.
+fn body_reason(headers: &axum::http::HeaderMap, body: Option<&Json<Value>>) -> Option<String> {
+    let in_header = headers
+        .get("x-mason-reason")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    if in_header {
+        return None;
+    }
+    body.and_then(|b| b["reason"].as_str())
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+}
+
 async fn cancel(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     body: Option<Json<Value>>,
 ) -> Res {
+    let extra = body_reason(&headers, body.as_ref());
+    let who = who_of(&headers);
     let delete = body.is_some_and(|b| b["delete_branch"].as_bool().unwrap_or(false));
     let d2 = d.clone();
     d.pool
@@ -1482,7 +1500,11 @@ async fn cancel(
                 task: TaskId(id),
                 delete_branch: delete,
             })
-            .map_err(store_err)
+            .map_err(store_err)?;
+            if let Some(r) = extra {
+                crate::attention::intervene(&d2, "cancel_reason", Some(TaskId(id)), &who, "", &r);
+            }
+            Ok(())
         })
         .await
         .map_err(pool_err)??;
@@ -1666,6 +1688,9 @@ pub fn retry_task(
         // daemon's own retries and diagnoses are not decisions.
         if !ask.auto {
             crate::ownernotes::append(&dir, crate::daemon::now_ms(), &step, m);
+            // The task's directory goes when it lands; the store keeps the note (task 2101).
+            let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
+            crate::attention::intervene(d, "retry_note", Some(TaskId(id)), &who, &step, m.trim());
         }
     }
     // Before the task can join a batch again, so the batch cannot find the old red.
@@ -2036,9 +2061,13 @@ async fn reject(
         .and_then(|b| b["reason"].as_str())
         .unwrap_or("no reason given")
         .to_string();
+    let extra = body_reason(&headers, body.as_ref());
     let d2 = d.clone();
     d.pool
         .run(move || {
+            if let Some(r) = &extra {
+                crate::attention::intervene(&d2, "reject_reason", Some(TaskId(id)), &who, "", r);
+            }
             let w = d2.world().map_err(store_err)?;
             let t = w
                 .tasks
