@@ -41,7 +41,7 @@ fun ReleasePlanPickerUi(model: MonitorModel) {
                     ids.forEach { t ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(t in s.selected, { model.toggleReleasePlanTask(t) }, enabled = canAct, modifier = Modifier.testTag("release-plan:task:$t"))
-                            Text("#$t", style = theme.body())
+                            Text("Task $t", style = theme.body())
                         }
                     }
                 }

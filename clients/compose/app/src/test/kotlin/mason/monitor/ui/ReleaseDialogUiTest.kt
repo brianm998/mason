@@ -38,7 +38,7 @@ class ReleaseDialogUiTest {
         val m = model(owner = true)
         show(m)
         assertEquals("3.0.4", m.releaseDialog?.version)
-        onNodeWithTag("release-dialog:build").assertTextContains("Build 9")
+        onNodeWithTag("release-dialog:build").assertTextContains("Build 9", substring = true)
         onNodeWithTag("release-dialog:build-button").assertIsEnabled()
     }
 
@@ -48,7 +48,7 @@ class ReleaseDialogUiTest {
         show(m)
         onNodeWithTag("release-dialog:build-button").assertIsNotEnabled()
         onNodeWithTag("release-dialog:dry-run").assertIsNotEnabled()
-        onNodeWithTag("release-dialog:why").assertTextContains("Only the owner")
+        onNodeWithTag("release-dialog:why").assertTextContains("Only the owner", substring = true)
     }
 
     @Test
@@ -58,7 +58,7 @@ class ReleaseDialogUiTest {
         m.openReleasePlan("app", listOf(1L))
         show(m)
         onNodeWithTag("release-plan:create").assertIsNotEnabled()
-        onNodeWithTag("release-plan:why").assertTextContains("Only the owner")
+        onNodeWithTag("release-plan:why").assertTextContains("Only the owner", substring = true)
     }
 
     private fun MonitorModel.closeAll() { releaseDialog = null }

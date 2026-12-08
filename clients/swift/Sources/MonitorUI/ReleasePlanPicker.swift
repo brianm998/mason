@@ -25,7 +25,7 @@ struct ReleasePlanPicker: View {
             ScrollView {
                 VStack(alignment: .leading) {
                     ForEach(ids, id: \.self) { t in
-                        Toggle("#\(t)", isOn: Binding(get: { state.selected.contains(t) }, set: { _ in model.toggleReleasePlanTask(t) }))
+                        Toggle("Task \(t)", isOn: Binding(get: { state.selected.contains(t) }, set: { _ in model.toggleReleasePlanTask(t) }))
                             .disabled(!canAct).accessibilityIdentifier("release-plan:task:\(t)")
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
