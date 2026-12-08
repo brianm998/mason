@@ -5,7 +5,9 @@
 //! turns them into the JSON the `/releases` routes return.
 
 pub mod accounting;
+pub mod alerts;
 pub mod downloads;
+pub mod fix;
 pub mod githost;
 pub mod runner;
 pub mod version;
