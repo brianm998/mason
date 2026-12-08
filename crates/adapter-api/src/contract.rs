@@ -50,6 +50,11 @@ pub enum StepKind {
     /// needs: more from a human, one task, or several (#1749). Not a step of the graph. It ends
     /// with `submit_brief`; nothing happens when it fails.
     Refine,
+    /// A read-only light-tier session the landing run asks about a red batch: whether a base's
+    /// red and a task's are the same cause, or which task a red the search could not pin belongs
+    /// to (#2100). Not a step of the graph. It ends with `submit_blame`; nothing happens when it
+    /// fails.
+    Judge,
 }
 
 /// The operational actions a health session may take, each one the owner can already take.
@@ -66,7 +71,8 @@ pub const HEALTH_ACTIONS: [&str; 5] = [
 /// tree. They have no side effects.
 pub const STATE_TOOLS: [&str; 3] = ["task_state", "batch_state", "node_state"];
 
-pub const ALL_TOOLS: [&str; 20] = [
+pub const ALL_TOOLS: [&str; 21] = [
+    "submit_blame",
     "submit_brief",
     "submit_critique",
     "submit_triage",
@@ -103,6 +109,7 @@ impl StepKind {
             StepKind::Critique => "critique",
             StepKind::Steps => "steps",
             StepKind::Refine => "refine",
+            StepKind::Judge => "judge",
         }
     }
 
@@ -119,6 +126,7 @@ impl StepKind {
             StepKind::Critique,
             StepKind::Steps,
             StepKind::Refine,
+            StepKind::Judge,
         ]
         .into_iter()
         .find(|k| k.name() == s)
@@ -175,6 +183,7 @@ impl StepKind {
             StepKind::Critique => &["submit_critique", "report_progress"],
             StepKind::Steps => &["revise_steps"],
             StepKind::Refine => &["submit_brief", "report_progress"],
+            StepKind::Judge => &["submit_blame", "report_progress"],
         }
     }
 
@@ -192,6 +201,7 @@ impl StepKind {
             StepKind::Critique => &["submit_critique"],
             StepKind::Steps => &[],
             StepKind::Refine => &["submit_brief"],
+            StepKind::Judge => &["submit_blame"],
         }
     }
 
@@ -514,6 +524,21 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "description": "split: 2 or more parts, in the order they must land"}
             }),
             &["estimated_minutes", "verdict"],
+        ),
+        "submit_blame" => s(
+            "End your reading of a red landing batch with one answer. verdict 'same' or \
+             'different': the base's red and the task's red have the same cause, or not. \
+             'send_back': name in `tasks` the one task (or the interacting pair) whose change \
+             makes the batch red, with a `note` that tells the author what to fix. 'unsure' or \
+             'none': you cannot tell, or no task is to blame; today's answer stands. Always \
+             give a short `reason`. You may not change files.",
+            json!({
+                "verdict": {"type": "string", "enum": ["same", "different", "unsure", "send_back", "none"]},
+                "tasks": {"type": "array", "maxItems": 2, "items": {"type": "integer"}, "description": "send_back: the task or pair to send back"},
+                "note": {"type": "string", "description": "send_back: what to tell the author"},
+                "reason": {"type": "string", "description": "One short paragraph"}
+            }),
+            &["verdict", "reason"],
         ),
         "submit_brief" => s(
             "End your reading of the issue with a brief. verdict 'needs_owner': nobody can act on \
@@ -1624,6 +1649,23 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
         },
         "submit_critique" => critique_problems(a, &mut p),
         "submit_brief" => brief_problems(a, &mut p),
+        "submit_blame" => {
+            text(a, "reason", 2000, &mut p);
+            match a.get("verdict").and_then(Value::as_str) {
+                Some("same" | "different" | "unsure" | "none") => {}
+                Some("send_back") => {
+                    let n = a
+                        .get("tasks")
+                        .and_then(Value::as_array)
+                        .map_or(0, |t| t.iter().filter(|x| x.as_u64().is_some()).count());
+                    if !(1..=2).contains(&n) {
+                        p.push("tasks: send_back names one task or an interacting pair".into());
+                    }
+                    text(a, "note", 4000, &mut p);
+                }
+                _ => p.push("verdict: required, same, different, unsure, send_back or none".into()),
+            }
+        }
         "submit_review" => {
             text(a, "summary", 4000, &mut p);
             let findings: &[Value] = a
@@ -2975,7 +3017,8 @@ mod tests {
                     StepKind::Triage,
                     StepKind::Critique,
                     StepKind::Steps,
-                    StepKind::Refine
+                    StepKind::Refine,
+                    StepKind::Judge
                 ]
                 .iter()
                 .any(|s| s.tools().contains(&t)),

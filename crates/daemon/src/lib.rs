@@ -25,6 +25,7 @@ pub mod batch_ci;
 pub mod batch_jobs;
 pub mod batch_progress;
 pub mod bg;
+pub mod blamejudge;
 pub mod blockers;
 mod cargo_targets;
 pub mod ci_schedule;

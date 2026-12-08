@@ -87,6 +87,7 @@ mod introspection_policy;
 mod keychain_alert;
 mod known_red_output;
 mod landing;
+mod landing_blame_proof;
 mod landing_cards;
 mod landing_cheap_ladder;
 mod landing_collect;
