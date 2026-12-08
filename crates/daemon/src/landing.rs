@@ -9318,10 +9318,24 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Does a path as a lint printed it name the repo-relative `known` path? Equal after a leading
+/// `./`, or an absolute printed path ends with `/` + `known`, as when the lint ran on a runner or
+/// node and printed its checkout path. The match is on whole components, so `xlib.rs` is not
+/// `lib.rs`. A relative printed path is already repo-relative, so `crates/a/Cargo.toml` never
+/// names the top-level `Cargo.toml`.
+fn path_names(printed: &str, known: &str) -> bool {
+    let p = printed.trim_start_matches("./");
+    let k = known.trim_start_matches("./");
+    !k.is_empty()
+        && (p == k
+            || (p.starts_with('/') && p.strip_suffix(k).is_some_and(|head| head.ends_with('/'))))
+}
+
 /// The distinct files a lint's output names, without lines: rustfmt's `Diff in file:line`
 /// and clippy's `--> file:line:col`, plus the repository's own guards' `<path>: <message>` and
 /// `<path>:<line>: <message>`, the last only for a path in `known` (the batch's union diff), so
-/// a prose line with a colon never names a file.
+/// a prose line with a colon never names a file. A path that ends in one of `known` (an absolute
+/// path from a runner or node) is returned as that repo-relative `known` path.
 fn lint_files(output: &str, known: &[String]) -> Vec<String> {
     let norm = |f: &str| f.trim_start_matches("./").to_string();
     let output = strip_ansi(output);
@@ -9343,10 +9357,16 @@ fn lint_files(output: &str, known: &[String]) -> Vec<String> {
                 _ => head,
             };
             let path = norm(path);
-            known.iter().find(|k| norm(k) == path).map(|k| norm(k))
+            known.iter().find(|k| path_names(&path, k)).map(|k| norm(k))
         } else {
             None
         };
+        let f = f.map(|f| {
+            known
+                .iter()
+                .find(|k| path_names(&f, k))
+                .map_or(f, |k| norm(k))
+        });
         if let Some(f) = f {
             if !f.is_empty() && !v.contains(&f) {
                 v.push(f);
@@ -9356,21 +9376,21 @@ fn lint_files(output: &str, known: &[String]) -> Vec<String> {
     v
 }
 
-/// The tasks whose diff touches one of `files` (paths match as written or by suffix, as
-/// rustfmt may print them with a leading `./`).
+/// The tasks whose diff touches one of `files`. A lint path matches a diff path when they are
+/// equal (a leading `./` ignored) or the lint path ends with `/` + the diff path (see
+/// `path_names`), so absolute paths printed on a runner or node still blame the right task.
 fn blame_by_files(
     files: &[String],
     active: &[BatchTask],
     fps: &HashMap<u64, Footprint>,
 ) -> Vec<u64> {
-    let norm = |f: &str| f.trim_start_matches("./").to_string();
     active
         .iter()
         .filter(|t| {
             fps.get(&t.id).is_some_and(|fp| {
                 fp.files
                     .iter()
-                    .any(|x| files.iter().any(|f| norm(f) == norm(x)))
+                    .any(|x| files.iter().any(|f| path_names(f, x)))
             })
         })
         .map(|t| t.id)
@@ -9676,6 +9696,86 @@ mod tests {
         );
         assert!(lint_files("scripts/other.sh: x\nnote: y\n", &known).is_empty());
         assert!(lint_files(out, &[]).is_empty());
+    }
+
+    fn blame_tasks(files: &[&str], diffs: &[(u64, &str)]) -> Vec<u64> {
+        let active: Vec<BatchTask> = diffs
+            .iter()
+            .map(|(id, _)| BatchTask {
+                id: *id,
+                branch: format!("b{id}"),
+                head: String::new(),
+                removes: vec![],
+            })
+            .collect();
+        let fps: HashMap<u64, Footprint> = diffs
+            .iter()
+            .map(|(id, f)| (*id, Footprint::new([*f], [])))
+            .collect();
+        let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
+        blame_by_files(&files, &active, &fps)
+    }
+
+    #[test]
+    fn lint_blame_matches_absolute_runner_and_node_paths() {
+        let diffs = [(1, "crates/x/src/lib.rs"), (2, "crates/x/src/a.rs")];
+        let known: Vec<String> = diffs.iter().map(|(_, f)| f.to_string()).collect();
+        let clippy = "error: x\n  --> /home/runner/work/mason/mason/crates/x/src/lib.rs:25:1\n";
+        let files = lint_files(clippy, &known);
+        assert_eq!(files, vec!["crates/x/src/lib.rs"]);
+        assert_eq!(
+            blame_tasks(
+                &["/home/runner/work/mason/mason/crates/x/src/lib.rs"],
+                &diffs
+            ),
+            vec![1]
+        );
+
+        let node =
+            "  --> /Volumes/rp/mn/node/work/abc/mason/mason-slot-5/crates/x/src/lib.rs:7:3\n";
+        assert_eq!(lint_files(node, &known), vec!["crates/x/src/lib.rs"]);
+        let node_path = "/Volumes/rp/mn/node/work/abc/mason/mason-slot-5/crates/x/src/lib.rs";
+        assert_eq!(blame_tasks(&[node_path], &diffs), vec![1]);
+
+        let fmt = "Diff in /home/runner/work/mason/mason/crates/x/src/a.rs at line 3:\n";
+        assert_eq!(lint_files(fmt, &known), vec!["crates/x/src/a.rs"]);
+        // With no known paths the printed path is kept, and blame still finds the task.
+        let raw = lint_files(fmt, &[]);
+        assert_eq!(raw, vec!["/home/runner/work/mason/mason/crates/x/src/a.rs"]);
+        assert_eq!(blame_tasks(&[raw[0].as_str()], &diffs), vec![2]);
+
+        // A guard line with an absolute path is read when the file is in the diff.
+        let guard = "/home/runner/work/mason/mason/crates/x/src/a.rs:4: bad\n";
+        assert_eq!(lint_files(guard, &known), vec!["crates/x/src/a.rs"]);
+    }
+
+    #[test]
+    fn lint_blame_matches_whole_path_components_only() {
+        let diffs = [(1, "crates/x/src/lib.rs")];
+        // A longer name that merely ends in the same letters is another file.
+        assert!(blame_tasks(&["crates/x/src/xlib.rs"], &diffs).is_empty());
+        assert!(blame_tasks(&["/w/crates/x/src/xlib.rs"], &diffs).is_empty());
+        assert!(
+            lint_files(
+                "--> /w/crates/x/src/xlib.rs:1:1\n",
+                &["crates/x/src/lib.rs".into()]
+            ) == vec!["/w/crates/x/src/xlib.rs"]
+        );
+        // A lint path shorter than the diff path (crate-relative) does not match.
+        assert!(blame_tasks(&["src/lib.rs"], &diffs).is_empty());
+        // A different directory prefix on a shared tail is a different file...
+        assert!(blame_tasks(&["crates/y/src/lib.rs"], &diffs).is_empty());
+        // A relative path is repo-relative already: no prefix is stripped from it, so a
+        // nested file never blames a change to the top-level one.
+        assert!(blame_tasks(&["other/crates/x/src/lib.rs"], &diffs).is_empty());
+        assert!(blame_tasks(&["crates/a/Cargo.toml"], &[(2, "Cargo.toml")]).is_empty());
+        assert_eq!(
+            blame_tasks(&["/w/Cargo.toml"], &[(2, "Cargo.toml")]),
+            vec![2]
+        );
+        // Relative paths work as before, with or without `./`.
+        assert_eq!(blame_tasks(&["crates/x/src/lib.rs"], &diffs), vec![1]);
+        assert_eq!(blame_tasks(&["./crates/x/src/lib.rs"], &diffs), vec![1]);
     }
 
     #[test]
