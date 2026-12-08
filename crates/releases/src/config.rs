@@ -62,6 +62,30 @@ pub struct Train {
     pub assets: Assets,
     pub notes: NotesStyle,
     pub destinations: Vec<Destination>,
+    /// The release-fix loop (`[train.fix]`); off unless the file turns it on.
+    pub fix: FixConfig,
+}
+
+/// `[train.fix]` (task 1705): whether a red build files its own fix task and builds again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixConfig {
+    pub enabled: bool,
+    /// How many new builds the loop may start for one failure chain.
+    pub attempts: u32,
+}
+
+impl FixConfig {
+    pub const DEFAULT_ATTEMPTS: u32 = 2;
+    pub const MAX_ATTEMPTS: u32 = 5;
+}
+
+impl Default for FixConfig {
+    fn default() -> Self {
+        FixConfig {
+            enabled: false,
+            attempts: Self::DEFAULT_ATTEMPTS,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -298,7 +322,7 @@ pub fn parse_track(s: &str) -> Result<PlayTrack, String> {
 // Parsing
 
 const TOP_KEYS: [&str; 2] = ["schema", "train"];
-const TRAIN_KEYS: [&str; 15] = [
+const TRAIN_KEYS: [&str; 16] = [
     "name",
     "scope",
     "tag",
@@ -314,6 +338,7 @@ const TRAIN_KEYS: [&str; 15] = [
     "script",
     "assets",
     "notes",
+    "fix",
 ];
 
 type Span = Option<Range<usize>>;
@@ -565,6 +590,7 @@ impl<'s> Cx<'s> {
         let assets = self.assets(t, f);
         let notes = self.notes(t, f);
         let destinations = self.destinations(t, f);
+        let fix = self.fix(t, f);
         Train {
             name,
             scope,
@@ -579,6 +605,7 @@ impl<'s> Cx<'s> {
             assets,
             notes,
             destinations,
+            fix,
         }
     }
 
@@ -996,6 +1023,33 @@ impl<'s> Cx<'s> {
         }
     }
 
+    fn fix(&mut self, t: &dyn TableLike, f: &str) -> FixConfig {
+        let mut out = FixConfig::default();
+        let Some((s, _)) = self.sub(t, f, "fix") else {
+            return out;
+        };
+        let p = join(f, "fix");
+        self.unknown_keys(s, &p, &["enabled", "attempts"]);
+        if let Some(b) = self.boolean(s, &p, "enabled") {
+            out.enabled = b;
+        }
+        if let Some(item) = s.get("attempts") {
+            match item.as_integer() {
+                Some(n) if n >= 1 => {
+                    out.attempts = u32::try_from(n)
+                        .unwrap_or(u32::MAX)
+                        .min(FixConfig::MAX_ATTEMPTS);
+                }
+                _ => self.bad(
+                    item.span(),
+                    &join(&p, "attempts"),
+                    "must be a whole number of at least 1 (more than 5 is cut to 5)",
+                ),
+            }
+        }
+        out
+    }
+
     fn destinations(&mut self, t: &dyn TableLike, f: &str) -> Vec<Destination> {
         let Some(rows) = self.rows(t, f, "destinations") else {
             return vec![Destination::GithubDraft];
@@ -1287,5 +1341,53 @@ mod tests {
     fn no_train_is_a_problem() {
         let e = parse("schema = 1\n").unwrap_err();
         assert_eq!(e[0].field, "train");
+    }
+
+    const FIX_TRAIN: &str = r#"schema = 1
+
+[[train]]
+name = "app"
+tag = "v{version}-{build}"
+provider = "github-actions"
+destinations = [{ kind = "github-draft" }]
+
+[train.version]
+scheme = "semver"
+files = [{ path = "VERSION", pattern = '^(\d+\.\d+\.\d+)$' }]
+
+[train.build]
+files = [{ path = "BUILD", pattern = '^(\d+)$' }]
+
+[train.github]
+workflows = [{ file = ".github/workflows/release.yml", required = true }]
+"#;
+
+    fn fix_of(extra: &str) -> Result<FixConfig, Vec<Problem>> {
+        parse(&format!("{FIX_TRAIN}{extra}")).map(|c| c.trains[0].fix)
+    }
+
+    #[test]
+    fn fix_is_off_by_default() {
+        let f = fix_of("").unwrap();
+        assert!(!f.enabled);
+        assert_eq!(f.attempts, 2);
+    }
+
+    #[test]
+    fn fix_attempts_are_capped_at_five() {
+        let f = fix_of("\n[train.fix]\nenabled = true\nattempts = 9\n").unwrap();
+        assert!(f.enabled);
+        assert_eq!(f.attempts, 5);
+        let f = fix_of("\n[train.fix]\nenabled = true\nattempts = 3\n").unwrap();
+        assert_eq!(f.attempts, 3);
+        assert!(fix_of("\n[train.fix]\nattempts = 0\n").is_err());
+    }
+
+    #[test]
+    fn fix_refuses_unknown_keys() {
+        let e = fix_of("\n[train.fix]\nenabled = true\nretries = 1\n").unwrap_err();
+        assert!(e
+            .iter()
+            .any(|p| p.message.contains("unknown key `retries`")));
     }
 }
