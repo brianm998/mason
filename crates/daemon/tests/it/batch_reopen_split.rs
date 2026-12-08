@@ -169,13 +169,9 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         "a batch was abandoned: {:?}",
         note_of()
     );
-    assert!(
-        batches
-            .iter()
-            .any(|b| b.note.contains("reopened after a restart")),
-        "{:?}",
-        note_of()
-    );
+    // The same batch finished the work: a batch abandoned and formed again would be a second one.
+    assert_eq!(batches.len(), 1, "{:?}", note_of());
+    assert!(batches[0].phase == "landed", "{:?}", note_of());
     // No tree ran twice after the restart that had a verdict before it.
     let all: Vec<String> = std::fs::read_to_string(&runs)
         .unwrap()
