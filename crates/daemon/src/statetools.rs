@@ -241,3 +241,27 @@ pub fn node_state(d: &Daemon, name: Option<&str>) -> Result<String, String> {
     }
     Ok(fence("STATE OF NODES", &s))
 }
+
+#[cfg(test)]
+mod hook_tests {
+    /// Every session builder that makes a contract offering the state tools must attach the
+    /// hook (task 1987): a source that builds a `StepKind::Diagnose` contract also calls
+    /// `statetools::attach` or `read_only_contract`.
+    #[test]
+    fn diagnosis_builders_attach_the_state_hook() {
+        for (name, src) in [
+            ("diagnose.rs", include_str!("diagnose.rs")),
+            ("diagcause.rs", include_str!("diagcause.rs")),
+            ("repeatred.rs", include_str!("repeatred.rs")),
+        ] {
+            assert!(
+                src.contains("ContractHandle::with_validator(StepKind::Diagnose"),
+                "{name}: builder moved, update this test"
+            );
+            assert!(
+                src.contains("crate::statetools::attach(&contract, d)"),
+                "{name}: diagnosis contract has no state-tool hook"
+            );
+        }
+    }
+}

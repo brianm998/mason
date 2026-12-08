@@ -842,7 +842,7 @@ fn diagnose(
     });
     let contract =
         ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
-    crate::ownersteps::attach_hosts(&contract, d);
+    crate::statetools::attach(&contract, d);
     let key = format!("t{}r{}diag{}", task.0, run.0, so_far);
     let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
     if let Err(e) = contract.serve(&sock) {
