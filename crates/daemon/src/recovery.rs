@@ -199,6 +199,48 @@ pub fn restart_lost(d: &Arc<Daemon>) {
     }
 }
 
+/// The start of the reason a `waiting` row gives when no recovery session could be started.
+const NO_SESSION: &str = "no session started";
+
+/// How long a "no session started" row explains a failure before it is tried again.
+pub const NO_SESSION_COOLDOWN_MS: u64 = 10 * 60 * 1000;
+
+/// Whether `r` is a "no session started" wait that has stood past the cooldown at `now`.
+fn stale_no_session(r: &mason_store::RecoveryRow, now: u64) -> bool {
+    r.decision == "waiting"
+        && r.why.starts_with(NO_SESSION)
+        && now.saturating_sub(r.at_ms) >= NO_SESSION_COOLDOWN_MS
+}
+
+/// A failed task whose last word is a "no session started" wait past the cooldown (the agent
+/// CLI was down, say) gets its recovery decided again. Called with each health pass.
+pub fn retry_no_session(d: &Arc<Daemon>, now: u64) {
+    let failed: Vec<(TaskId, u64)> = match d.world() {
+        Ok(w) => w
+            .tasks
+            .values()
+            .filter(|t| t.state == State::Failed)
+            .map(|t| (t.id, t.state_entered_at.0))
+            .collect(),
+        Err(_) => return,
+    };
+    for (task, failed_at) in failed {
+        let rows = d.store.recoveries(Some(task.0)).unwrap_or_default();
+        let Some(last) = rows.iter().rfind(|r| r.failed_at == failed_at) else {
+            continue;
+        };
+        if !stale_no_session(last, now) {
+            continue;
+        }
+        let cause = match last.cause.as_str() {
+            "gave_up" => Cause::GaveUp,
+            "step_failed" => Cause::StepFailed(State::Testing),
+            _ => continue,
+        };
+        on_stuck(d, task, cause);
+    }
+}
+
 /// One recovery row per decision; a wait is not logged again while it is the last word.
 fn log(d: &Daemon, task: u64, key: &str, dec: &Decision, why: &str, failed_at: u64) {
     let rows = d.store.recoveries(Some(task)).unwrap_or_default();
@@ -992,7 +1034,9 @@ pub fn explained(d: &Daemon, task: u64, failed_at: u64) -> bool {
     if lost_session(&rows, &diagnoses, failed_at).is_some() {
         return false;
     }
-    rows.iter().any(|r| r.failed_at == failed_at)
+    let now = now_ms();
+    rows.iter()
+        .any(|r| r.failed_at == failed_at && !stale_no_session(r, now))
 }
 
 /// Per-task stuck findings that have stood for a whole cooldown get a recovery session. The key
