@@ -77,6 +77,7 @@ fn each_kind_of_transition_sets_it_to_the_event_time() {
             task: t,
             reason: "x".into(),
             class: None,
+            cause: None,
         },
     )
     .unwrap();

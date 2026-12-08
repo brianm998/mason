@@ -2255,11 +2255,86 @@ public nonisolated struct Mason_V1_TaskRow: @unchecked Sendable {
     set {_uniqueStorage()._diagnosis = newValue}
   }
 
+  /// The refine pass's state on a task imported from the tracker that is still proposed or
+  /// deferred (#1752). Absent for every other task. Additive.
+  public var refine: Mason_V1_IntakeRefine {
+    get {_storage._refine ?? Mason_V1_IntakeRefine()}
+    set {_uniqueStorage()._refine = newValue}
+  }
+  /// Returns true if `refine` has been explicitly set.
+  public var hasRefine: Bool {_storage._refine != nil}
+  /// Clears the value of `refine`. Subsequent reads from it will return its default value.
+  public mutating func clearRefine() {_uniqueStorage()._refine = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// What the refine pass made of one imported issue, for the Intake page.
+public nonisolated struct Mason_V1_IntakeRefine: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// "refining" while a session is queued or running, else the marker the brief left:
+  /// "needs_owner", "refined" (ready), "split_proposed"; "" when there is no brief yet.
+  public var marker: String = String()
+
+  /// "ready", "needs_owner", "split" or "".
+  public var verdict: String = String()
+
+  /// The brief's one line.
+  public var summary: String = String()
+
+  /// `needs_owner`: why, and what to ask.
+  public var why: String = String()
+
+  public var questionsForOwner: [String] = []
+
+  public var questionsForReporter: [String] = []
+
+  /// The issue or its notes changed after the brief was made.
+  public var stale: Bool = false
+
+  /// Automatic refines left before the daemon stops and waits for the owner.
+  public var retriesLeft: UInt32 = 0
+
+  /// `split`: the parts, in order.
+  public var parts: [Mason_V1_IntakeSplitPart] = []
+
+  /// Earlier briefs kept for this task.
+  public var earlierBriefs: UInt32 = 0
+
+  /// Milliseconds since the epoch the brief was made (0: none).
+  public var briefMs: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_IntakeSplitPart: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var title: String = String()
+
+  public var body: String = String()
+
+  public var priority: String = String()
+
+  public var exitTest: String = String()
+
+  /// Indices of the parts this one comes after.
+  public var after: [UInt32] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// One party in a wait: a task, or a `mason run` lease that belongs to no task (a person's
@@ -10076,7 +10151,7 @@ nonisolated extension Mason_V1_TodoItem: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_TaskRow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskRow"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}state\0\u{1}activity\0\u{3}why_waiting\0\u{3}enqueued_ms\0\u{3}in_state_ms\0\u{1}model\0\u{1}progress\0\u{3}allowed_actions\0\u{1}blockers\0\u{1}typical\0\u{1}slow\0\u{1}step\0\u{1}body\0\u{1}blocks\0\u{1}display\0\u{3}model_use\0\u{1}proposal\0\u{1}issue\0\u{3}issue_url\0\u{3}blocker_links\0\u{3}last_run\0\u{3}owner_session\0\u{1}wait\0\u{1}check\0\u{1}doing\0\u{3}test_immune\0\u{3}state_since_ms\0\u{3}run_on_override\0\u{1}diagnosis\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}state\0\u{1}activity\0\u{3}why_waiting\0\u{3}enqueued_ms\0\u{3}in_state_ms\0\u{1}model\0\u{1}progress\0\u{3}allowed_actions\0\u{1}blockers\0\u{1}typical\0\u{1}slow\0\u{1}step\0\u{1}body\0\u{1}blocks\0\u{1}display\0\u{3}model_use\0\u{1}proposal\0\u{1}issue\0\u{3}issue_url\0\u{3}blocker_links\0\u{3}last_run\0\u{3}owner_session\0\u{1}wait\0\u{1}check\0\u{1}doing\0\u{3}test_immune\0\u{3}state_since_ms\0\u{3}run_on_override\0\u{1}diagnosis\0\u{1}refine\0")
 
   fileprivate class _StorageClass {
     var _id: UInt64 = 0
@@ -10112,6 +10187,7 @@ nonisolated extension Mason_V1_TaskRow: SwiftProtobuf.Message, SwiftProtobuf._Me
     var _stateSinceMs: UInt64 = 0
     var _runOnOverride: String = String()
     var _diagnosis: String = String()
+    var _refine: Mason_V1_IntakeRefine? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -10155,6 +10231,7 @@ nonisolated extension Mason_V1_TaskRow: SwiftProtobuf.Message, SwiftProtobuf._Me
       _stateSinceMs = source._stateSinceMs
       _runOnOverride = source._runOnOverride
       _diagnosis = source._diagnosis
+      _refine = source._refine
     }
   }
 
@@ -10206,6 +10283,7 @@ nonisolated extension Mason_V1_TaskRow: SwiftProtobuf.Message, SwiftProtobuf._Me
         case 31: try { try decoder.decodeSingularUInt64Field(value: &_storage._stateSinceMs) }()
         case 32: try { try decoder.decodeSingularStringField(value: &_storage._runOnOverride) }()
         case 33: try { try decoder.decodeSingularStringField(value: &_storage._diagnosis) }()
+        case 34: try { try decoder.decodeSingularMessageField(value: &_storage._refine) }()
         default: break
         }
       }
@@ -10317,6 +10395,9 @@ nonisolated extension Mason_V1_TaskRow: SwiftProtobuf.Message, SwiftProtobuf._Me
       if !_storage._diagnosis.isEmpty {
         try visitor.visitSingularStringField(value: _storage._diagnosis, fieldNumber: 33)
       }
+      try { if let v = _storage._refine {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 34)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -10359,10 +10440,141 @@ nonisolated extension Mason_V1_TaskRow: SwiftProtobuf.Message, SwiftProtobuf._Me
         if _storage._stateSinceMs != rhs_storage._stateSinceMs {return false}
         if _storage._runOnOverride != rhs_storage._runOnOverride {return false}
         if _storage._diagnosis != rhs_storage._diagnosis {return false}
+        if _storage._refine != rhs_storage._refine {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_IntakeRefine: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".IntakeRefine"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}marker\0\u{1}verdict\0\u{1}summary\0\u{1}why\0\u{3}questions_for_owner\0\u{3}questions_for_reporter\0\u{1}stale\0\u{3}retries_left\0\u{1}parts\0\u{3}earlier_briefs\0\u{3}brief_ms\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.marker) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.verdict) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.summary) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.why) }()
+      case 5: try { try decoder.decodeRepeatedStringField(value: &self.questionsForOwner) }()
+      case 6: try { try decoder.decodeRepeatedStringField(value: &self.questionsForReporter) }()
+      case 7: try { try decoder.decodeSingularBoolField(value: &self.stale) }()
+      case 8: try { try decoder.decodeSingularUInt32Field(value: &self.retriesLeft) }()
+      case 9: try { try decoder.decodeRepeatedMessageField(value: &self.parts) }()
+      case 10: try { try decoder.decodeSingularUInt32Field(value: &self.earlierBriefs) }()
+      case 11: try { try decoder.decodeSingularUInt64Field(value: &self.briefMs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.marker.isEmpty {
+      try visitor.visitSingularStringField(value: self.marker, fieldNumber: 1)
+    }
+    if !self.verdict.isEmpty {
+      try visitor.visitSingularStringField(value: self.verdict, fieldNumber: 2)
+    }
+    if !self.summary.isEmpty {
+      try visitor.visitSingularStringField(value: self.summary, fieldNumber: 3)
+    }
+    if !self.why.isEmpty {
+      try visitor.visitSingularStringField(value: self.why, fieldNumber: 4)
+    }
+    if !self.questionsForOwner.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.questionsForOwner, fieldNumber: 5)
+    }
+    if !self.questionsForReporter.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.questionsForReporter, fieldNumber: 6)
+    }
+    if self.stale != false {
+      try visitor.visitSingularBoolField(value: self.stale, fieldNumber: 7)
+    }
+    if self.retriesLeft != 0 {
+      try visitor.visitSingularUInt32Field(value: self.retriesLeft, fieldNumber: 8)
+    }
+    if !self.parts.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.parts, fieldNumber: 9)
+    }
+    if self.earlierBriefs != 0 {
+      try visitor.visitSingularUInt32Field(value: self.earlierBriefs, fieldNumber: 10)
+    }
+    if self.briefMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.briefMs, fieldNumber: 11)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_IntakeRefine, rhs: Mason_V1_IntakeRefine) -> Bool {
+    if lhs.marker != rhs.marker {return false}
+    if lhs.verdict != rhs.verdict {return false}
+    if lhs.summary != rhs.summary {return false}
+    if lhs.why != rhs.why {return false}
+    if lhs.questionsForOwner != rhs.questionsForOwner {return false}
+    if lhs.questionsForReporter != rhs.questionsForReporter {return false}
+    if lhs.stale != rhs.stale {return false}
+    if lhs.retriesLeft != rhs.retriesLeft {return false}
+    if lhs.parts != rhs.parts {return false}
+    if lhs.earlierBriefs != rhs.earlierBriefs {return false}
+    if lhs.briefMs != rhs.briefMs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_IntakeSplitPart: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".IntakeSplitPart"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}title\0\u{1}body\0\u{1}priority\0\u{3}exit_test\0\u{1}after\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.title) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.body) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.priority) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.exitTest) }()
+      case 5: try { try decoder.decodeRepeatedUInt32Field(value: &self.after) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.title.isEmpty {
+      try visitor.visitSingularStringField(value: self.title, fieldNumber: 1)
+    }
+    if !self.body.isEmpty {
+      try visitor.visitSingularStringField(value: self.body, fieldNumber: 2)
+    }
+    if !self.priority.isEmpty {
+      try visitor.visitSingularStringField(value: self.priority, fieldNumber: 3)
+    }
+    if !self.exitTest.isEmpty {
+      try visitor.visitSingularStringField(value: self.exitTest, fieldNumber: 4)
+    }
+    if !self.after.isEmpty {
+      try visitor.visitPackedUInt32Field(value: self.after, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_IntakeSplitPart, rhs: Mason_V1_IntakeSplitPart) -> Bool {
+    if lhs.title != rhs.title {return false}
+    if lhs.body != rhs.body {return false}
+    if lhs.priority != rhs.priority {return false}
+    if lhs.exitTest != rhs.exitTest {return false}
+    if lhs.after != rhs.after {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

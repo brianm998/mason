@@ -1,0 +1,3 @@
+# 1911: the wand opens a review popup
+
+The wand's one-line box becomes a popup with a Review tab (default) and a Quick idea tab, so the owner can read and edit the review prompt and pick the provider, model and effort before anything is created. Only Start calls `POST /sessions/review`; Cancel creates nothing. The chat's picker is extracted as `ChoiceMenu` and reused rather than copied. Phone and iPad keep the quick-idea box because they have no agent sessions. The daemon's active-session label for a review session is "Pipeline review". `clients/features.toml` gains `review-popup` with Compose `todo`.

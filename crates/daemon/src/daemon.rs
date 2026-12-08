@@ -1126,6 +1126,7 @@ impl Daemon {
                             reason: "internal error: the step's job panicked".into(),
                             // A pipeline bug is never charged to the task's code.
                             class: Some(mason_core::FailClass::Outside),
+                            cause: None,
                         },
                     );
                 }
@@ -1616,6 +1617,8 @@ impl Daemon {
                 let req = self.proxy_request(t);
                 match crate::proxy::select(&self.accounts, &st, &req) {
                     crate::proxy::Choice::Use { account, .. } => {
+                        // Shadow only: logs what measured statistics would have preferred.
+                        crate::learning::shadow_observe(self, t.id, &account, &st, &req);
                         chosen.borrow_mut().insert(t.id, account);
                         true
                     }

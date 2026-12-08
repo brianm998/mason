@@ -66,7 +66,7 @@ public struct PhoneRootView: View {
         }
         .onChange(of: model.page) { _, page in nav.follow(page) }
         .sheet(isPresented: $adding) { AddTaskSheet(model: model, isPresented: $adding) }
-        .sheet(isPresented: $improving) { ImproveSheet(model: model, isPresented: $improving) }
+        .sheet(isPresented: $improving) { ImprovePopup(model: model, isPresented: $improving, allowsReview: false) }
     }
 
     /// The attention count in the status line opens the first task that needs the owner.

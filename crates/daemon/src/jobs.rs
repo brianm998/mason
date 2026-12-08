@@ -205,6 +205,8 @@ pub struct Ctx {
     /// Set when the agent CLI could not be started: nothing is concluded, and the step is
     /// run again once the project's agent resolves (s1287).
     pub(crate) agent_wait: std::sync::atomic::AtomicBool,
+    /// The typed cause the raise site named for the failure being concluded (#2095).
+    pub(crate) cause: std::sync::Mutex<Option<FailCause>>,
     /// The second of two develop attempts (task 1392): its leases are held beside the step's
     /// own, and it reports no live progress.
     pub(crate) alt: bool,
@@ -276,7 +278,9 @@ impl Ctx {
     /// The reason for a step that ran out of time. When more than half of the run was spent
     /// waiting (for a slot, a pause, a hold) the time was not the step's own: the reason says
     /// so, and the failure counts as outside the code (s392).
-    pub(crate) fn timeout_reason(&self) -> String {
+    ///
+    /// Returns the percentage of the run that went to waiting as well.
+    pub(crate) fn timeout_reason_and_share(&self) -> (String, u8) {
         let started = self
             .d
             .world()
@@ -290,7 +294,12 @@ impl Ctx {
             .and_then(|t| t.trim().parse::<u64>().ok())
             .unwrap_or(0);
         let waited = wait_total(self.run.0).max(kept);
-        timeout_text(waited, elapsed)
+        let pct = if elapsed == 0 {
+            0
+        } else {
+            waited.saturating_mul(100).div_ceil(elapsed).min(100) as u8
+        };
+        (timeout_text(waited, elapsed), pct)
     }
 
     /// End the step and let the graph say what follows.
@@ -484,15 +493,23 @@ impl Ctx {
                 let network = outcome == Outcome::Fail
                     && reason.starts_with("suite `")
                     && reason.contains(crate::net::SUITE_REASON);
-                let class = Some(if network {
-                    FailClass::Outside
+                let named = self.cause.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let cause = if network {
+                    Some(FailCause::Network)
+                } else if let Some(c) = named {
+                    Some(c)
+                } else if outcome == Outcome::Red {
+                    Some(FailCause::RedRounds)
                 } else {
-                    FailClass::classify(self.state, &reason)
-                });
+                    // A raise site that names no cause: the text decides (the fallback).
+                    FailCause::detect(self.state, &reason)
+                };
+                let class = Some(cause.map_or(FailClass::Code, |c| c.class()));
                 self.emit(EventKind::StepFailed {
                     task: self.task,
                     reason,
                     class,
+                    cause,
                 });
                 // The recovery entry point looks at it from `Daemon::emit` (task 1111): every
                 // way into Failed goes through there, this one included.
@@ -540,6 +557,13 @@ impl Ctx {
     }
 
     pub(crate) fn fail(&self, reason: impl Into<String>) {
+        self.conclude(Outcome::Fail, reason.into(), None);
+    }
+
+    /// Fail the step with a cause named here, where the failure is raised: its class comes from
+    /// the cause, whatever the reason's wording (#2095).
+    pub(crate) fn fail_cause(&self, cause: FailCause, reason: impl Into<String>) {
+        *self.cause.lock().unwrap_or_else(|e| e.into_inner()) = Some(cause);
         self.conclude(Outcome::Fail, reason.into(), None);
     }
 
@@ -741,6 +765,7 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         res,
         lease: Arc::new(std::sync::Mutex::new(None)),
         agent_wait: Default::default(),
+        cause: Default::default(),
         alt: false,
         spent: Default::default(),
     })
@@ -771,6 +796,7 @@ fn run_inner(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
                         task,
                         reason: why,
                         class: Some(FailClass::Code),
+                        cause: Some(FailCause::CodeOther),
                     },
                 );
                 return;
@@ -6419,6 +6445,8 @@ fn agent_job(c: &Ctx) {
         StepKind::Critique => "critique",
         StepKind::Steps | StepKind::PipelineReview => "chat",
         StepKind::Refine => "refine",
+        StepKind::Judge => "judge",
+        StepKind::ReleaseSetup => "chat",
     };
     // Only while the feedback it was written with is still there.
     let round_reason = if conflicts.is_some() {
@@ -6519,7 +6547,9 @@ fn agent_job(c: &Ctx) {
             | StepKind::Triage
             | StepKind::Critique
             | StepKind::Refine
+            | StepKind::Judge
             | StepKind::Steps
+            | StepKind::ReleaseSetup
             | StepKind::PipelineReview => String::new(),
         }
     };
@@ -8223,14 +8253,29 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
         // A long check is not used yet; if one appears, say so.
         StepEnd::Suspended { check_id } => c.fail(format!("unexpected suspended check {check_id}")),
         StepEnd::Failed(why) => {
-            let reason = match why {
-                FailReason::NoResult { nudges } => format!("the agent ended its turn {} times without submitting", nudges + 1),
-                FailReason::Timeout => c.timeout_reason(),
-                FailReason::Crash { detail } => format!("the agent failed: {detail}"),
+            let (reason, cause) = match why {
+                FailReason::NoResult { nudges } => (
+                    format!("the agent ended its turn {} times without submitting", nudges + 1),
+                    FailCause::AgentError,
+                ),
+                FailReason::Timeout => {
+                    let (r, pct) = c.timeout_reason_and_share();
+                    (r, FailCause::Timeout { queue_pct: pct })
+                }
+                FailReason::Crash { detail } => {
+                    let cause = if detail.contains(mason_core::AGENT_UNREACHABLE) {
+                        FailCause::ApiUnreachable
+                    } else if detail.starts_with("the CLI exited with status") && detail.contains("and no result") {
+                        FailCause::NoResult
+                    } else {
+                        FailCause::AgentError
+                    };
+                    (format!("the agent failed: {detail}"), cause)
+                }
                 // Restarted until it could not be (see `settle_all`); the text names the losses.
-                FailReason::HostLost { detail } => detail,
+                FailReason::HostLost { detail } => (detail, FailCause::HostLost),
             };
-            c.fail(reason);
+            c.fail_cause(cause, reason);
         }
         StepEnd::Hold(_) => {} // handled by the caller's loop
     }
@@ -9369,7 +9414,16 @@ fn land_job(c: &Ctx) {
             }
         }
         crate::landing::Verdict::Conflict { reason, feedback } => c.conflict(reason, feedback),
-        crate::landing::Verdict::Failed(why) => c.fail(format!("landing failed: {why}")),
+        crate::landing::Verdict::Failed(why) => {
+            // A configuration landing refuses is about the code; everything else landing could
+            // not do (push, fetch, auth, CI service) is outside it.
+            let cause = if why.starts_with("landing is not configured") {
+                FailCause::CodeOther
+            } else {
+                FailCause::LandingService
+            };
+            c.fail_cause(cause, format!("landing failed: {why}"))
+        }
         crate::landing::Verdict::Held => {}
     }
 }
@@ -9503,6 +9557,7 @@ pub fn conclude_approval(
                 task,
                 reason: format!("{}{reason} ({why})", crate::recovery::REJECTED_PREFIX),
                 class: Some(FailClass::Code),
+                cause: Some(FailCause::Review),
             }
         }
     };

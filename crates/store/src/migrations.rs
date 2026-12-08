@@ -1267,6 +1267,10 @@ const STEPS: &[&str] = &[
          served_ms INTEGER NOT NULL DEFAULT 0,
          body TEXT NOT NULL
      );",
+    // The project a session is about when it has no task: the release-setup chat (task 1692).
+    // Additive; NULL for every earlier session.
+    "ALTER TABLE owner_sessions ADD COLUMN project INTEGER;",
+    "ALTER TABLE findings ADD COLUMN source_keys TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

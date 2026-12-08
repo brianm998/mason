@@ -137,6 +137,7 @@ fn script() -> Vec<Vec<EventKind>> {
             task: TaskId(3),
             reason: "the agent ended its turn 3 times without submitting".into(),
             class: None,
+            cause: None,
         }],
         vec![
             next(0, "test", State::Testing),

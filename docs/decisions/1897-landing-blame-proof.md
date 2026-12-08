@@ -1,0 +1,3 @@
+# 1897: blame is proved, and an LLM is asked only where the rules cannot tell
+
+Impact says who might be to blame, not who is, so it narrows the bisect and does not send tasks back. A first-line comparison cannot tell a reordered compile log from a new failure, so a light session is asked and its answer is advisory: only an explicit `same` changes a verdict, and an unreadable or missing reply keeps today's answer. For a red nothing pinned, the session may name one task; naming none leaves every task going back. The session path for a landing red is behind `llm_blame` (off unless set) so a project without a working agent loses nothing. Everything the session was given and said is written beside the batch or step logs.
