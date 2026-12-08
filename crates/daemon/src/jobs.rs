@@ -447,6 +447,8 @@ impl Ctx {
                 });
                 // What was skipped and asked to run later runs now.
                 crate::suites::after_landing(&self.d, self.task);
+                // Release plans waiting on this task.
+                crate::releases::plans::after_landing(&self.d);
             }
             Transition::SendBack { step } => {
                 keep();

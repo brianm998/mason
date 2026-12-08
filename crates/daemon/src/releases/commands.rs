@@ -45,7 +45,7 @@ impl Refusal {
             extra: Value::Null,
         }
     }
-    fn conflict(reason: impl Into<String>) -> Refusal {
+    pub(super) fn conflict(reason: impl Into<String>) -> Refusal {
         Refusal::new(409, reason)
     }
     /// The JSON body of the refusal's reply.
@@ -78,9 +78,12 @@ pub struct Service {
     /// By (project, train). In memory only: a restart forgets it, the records do not.
     last: Mutex<BTreeMap<(u64, String), Value>>,
     kit: Mutex<Option<Kit>>,
+    /// Plans whose build this process is starting (task 1700). A plan that is `Starting` in
+    /// the log and not here was cut off by a restart.
+    pub(super) starting: Mutex<std::collections::BTreeSet<u64>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -216,12 +219,12 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
     })
 }
 
-fn project_of(d: &Daemon, name: &str) -> Result<ProjectId, Refusal> {
+pub(super) fn project_of(d: &Daemon, name: &str) -> Result<ProjectId, Refusal> {
     d.project_id_by_name(name)
         .ok_or_else(|| Refusal::new(404, format!("no project {name:?}")))
 }
 
-fn world(d: &Daemon) -> Result<Arc<World>, Refusal> {
+pub(super) fn world(d: &Daemon) -> Result<Arc<World>, Refusal> {
     d.world().map_err(|e| Refusal::new(500, e.to_string()))
 }
 
@@ -261,6 +264,9 @@ pub struct StartReq {
     pub dry_run: bool,
     /// The owner's reason for building on a sha whose CI is not green.
     pub ci_override: Option<String>,
+    /// What the record says started the build; `owner` when empty. Set in code, never read from
+    /// the request.
+    pub trigger: Option<String>,
 }
 
 impl StartReq {
@@ -278,6 +284,7 @@ impl StartReq {
             allow_empty: v["allow_empty"].as_bool().unwrap_or(false),
             dry_run: v["dry_run"].as_bool().unwrap_or(false),
             ci_override: text("ci_override"),
+            trigger: None,
         }
     }
 }
@@ -292,7 +299,7 @@ pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
     let job = Job {
         project: pid,
         train: c.train.clone(),
-        trigger: "owner".into(),
+        trigger: req.trigger.clone().unwrap_or_else(|| "owner".into()),
         version: req.version.clone(),
         ci_override: req.ci_override.clone(),
     };
@@ -719,6 +726,13 @@ pub fn ws_call(
             Ok(f.id.trim().to_string())
         }
     };
+    let need_plan = || {
+        if f.plan.trim().is_empty() {
+            Err(format!("`{action}` needs the plan's number"))
+        } else {
+            Ok(f.plan.trim().to_string())
+        }
+    };
     Ok(match action {
         "start" => (
             "POST",
@@ -748,6 +762,43 @@ pub fn ws_call(
             ),
             None,
         ),
+        "plan-create" => (
+            "POST",
+            "/releases/plans".into(),
+            Some(json!({
+                "project": f.project, "train": f.train, "tasks": f.tasks,
+                "version": f.version, "action": f.plan_action, "ci_override": f.ci_override,
+            })),
+        ),
+        "plan-add" | "plan-drop" => (
+            "POST",
+            format!("/releases/plans/{}/{}", enc(&need_plan()?), &action[5..]),
+            Some(json!({"tasks": f.tasks})),
+        ),
+        "plan-cancel" => (
+            "POST",
+            format!("/releases/plans/{}/cancel", enc(&need_plan()?)),
+            None,
+        ),
+        "plan-answer" => (
+            "POST",
+            format!("/releases/plans/{}/answer", enc(&need_plan()?)),
+            Some(json!({"answer": f.answer})),
+        ),
+        "plan-show" => (
+            "GET",
+            format!("/releases/plans/{}", enc(&need_plan()?)),
+            None,
+        ),
+        "plan-list" => (
+            "GET",
+            format!(
+                "/releases/plans?project={}&train={}",
+                enc(&f.project),
+                enc(&f.train)
+            ),
+            None,
+        ),
         other => return Err(format!("no release command {other:?}")),
     })
 }
@@ -762,6 +813,10 @@ pub struct WsFields {
     pub allow_empty: bool,
     pub dry_run: bool,
     pub ci_override: String,
+    pub tasks: Vec<u64>,
+    pub plan: String,
+    pub answer: String,
+    pub plan_action: String,
 }
 
 fn enc(s: &str) -> String {
@@ -796,6 +851,25 @@ mod tests {
         assert_eq!(b.unwrap()["project"], "star");
         assert!(ws_call("retry", &WsFields::default()).is_err());
         assert!(ws_call("publish", &f).is_err());
+        let f = WsFields {
+            plan: "3".into(),
+            tasks: vec![4, 5],
+            answer: "build".into(),
+            ..Default::default()
+        };
+        let (m, p, b) = ws_call("plan-drop", &f).unwrap();
+        assert_eq!(
+            (m, p.as_str(), b),
+            (
+                "POST",
+                "/releases/plans/3/drop",
+                Some(json!({"tasks": [4, 5]}))
+            )
+        );
+        let (_, p, b) = ws_call("plan-answer", &f).unwrap();
+        assert_eq!(p, "/releases/plans/3/answer");
+        assert_eq!(b.unwrap()["answer"], "build");
+        assert!(ws_call("plan-show", &WsFields::default()).is_err());
     }
 
     #[test]

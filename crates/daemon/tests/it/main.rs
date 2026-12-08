@@ -152,6 +152,7 @@ mod release_commands;
 mod release_config;
 mod release_downloads_route;
 mod release_fix;
+mod release_plans;
 mod release_provider;
 mod release_runner;
 mod release_version;
