@@ -128,20 +128,17 @@ fn an_event_with_no_cause_is_classified_from_its_text_as_before() {
 }
 
 #[test]
-fn outside_failures_are_retried_three_times_then_stay_failed() {
-    let (_s, d) = world();
-    let t = failed(&d, "x", Some(FailCause::GitRemote), false);
-    for n in 1..=3 {
-        assert_eq!(pass_retries(&d, t), n);
-        d.emit(EventKind::StepFailed {
-            task: t,
-            reason: "x".into(),
-            class: Some(FailClass::Outside),
-            cause: Some(FailCause::GitRemote),
-        })
-        .unwrap();
-    }
-    assert_eq!(pass_retries(&d, t), 3, "the fourth failure stays failed");
+fn the_default_backoff_is_two_ten_and_sixty_minutes_then_the_task_stays_failed() {
+    use mason_daemon::autoretry::{due, Due};
+    let delays = mason_daemon::config::DaemonConfig::new("/x", "/y", "/h".into(), "/m".into())
+        .auto_retry_delays;
+    let mins: Vec<u64> = delays.iter().map(|d| d.as_secs() / 60).collect();
+    assert_eq!(mins, vec![2, 10, 60]);
+    // The clock is a parameter: no waiting.
+    let t0 = 1_000_000;
+    assert_eq!(due(&delays, 0, t0, t0 + 119_000), Due::At(t0 + 120_000));
+    assert_eq!(due(&delays, 2, t0, t0 + 3_600_000), Due::Now);
+    assert_eq!(due(&delays, 3, t0, u64::MAX / 2), Due::GiveUp);
 }
 
 #[test]
