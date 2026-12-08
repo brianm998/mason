@@ -37,6 +37,9 @@ pub struct Snap {
     pub public_tag: Option<String>,
     pub build_tag: Option<String>,
     pub account: Account,
+    /// The version plan from the local tags and the base commit's files (no remote, no hook),
+    /// for the Releases view's next build. `None` when it could not be read.
+    pub plan: Option<mason_releases::Plan>,
 }
 
 /// One project's trains, or why they could not be worked out.
@@ -200,6 +203,7 @@ fn project_snap(
             })
             .max_by_key(|r| r.id)
             .map(|r| r.tag.clone());
+        let view_plan = super::version::plan_local(&facts, p, t, crate::daemon::now_ms());
         let since_public = commits_since(p, public_tag.as_deref())?;
         let since_build = commits_since(p, build_tag.as_deref())?;
         let account = acct::account(t, &since_public, &since_build, &preds, &waiters);
@@ -209,6 +213,7 @@ fn project_snap(
                 public_tag,
                 build_tag,
                 account,
+                plan: view_plan,
             },
         );
     }

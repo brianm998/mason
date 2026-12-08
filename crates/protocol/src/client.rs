@@ -182,6 +182,7 @@ impl Client {
                 row_bodies,
                 projects: vec![],
                 session: 0,
+                release: 0,
             })),
         })
     }

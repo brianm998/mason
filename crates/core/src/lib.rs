@@ -27,6 +27,7 @@ pub mod progress_text;
 pub mod proposal;
 pub mod red_base;
 pub mod release;
+pub mod release_auto;
 pub mod reset_text;
 pub mod restart;
 mod task;

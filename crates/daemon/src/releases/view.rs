@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The Releases and Release views (#1690). Both read the accounting snapshot and the world's
+//! build records and nothing else: no git run and no network call happens while a view is
+//! built (the version plan is worked out on the refresh thread, see `accounting`). The one
+//! file read is the bounded tail of a build's log. The rules that decide anything are
+//! `mason_releases::view` and `mason_releases::history`.
+
+use super::accounting::{ProjectSnap, Snap};
+use mason_core::*;
+use mason_engine::World;
+use mason_protocol as pb;
+use mason_releases::view as rules;
+
+/// The most log lines a view carries, and the most bytes read to find them.
+const LOG_LINES: usize = 40;
+const LOG_BYTES: u64 = 16 * 1024;
+
+fn open(r: &BuildRecord) -> bool {
+    !r.finished() && r.cancel_reason.is_empty()
+}
+
+fn rref(r: &BuildRecord) -> pb::ReleaseRef {
+    pb::ReleaseRef {
+        version: r.version.clone(),
+        build: r.build,
+        tag: r.tag.clone(),
+        at_ms: r.created_at.0,
+        id: r.id.0,
+    }
+}
+
+fn failed(r: &BuildRecord) -> bool {
+    matches!(
+        r.outcome,
+        Some(ReleaseOutcome::FailedBeforeUpload | ReleaseOutcome::FailedAfterUpload)
+    )
+}
+
+fn train_view(
+    name: &str,
+    snap: Option<&Snap>,
+    records: &[&BuildRecord],
+    problem: &str,
+) -> pb::TrainReleases {
+    let by = |v: ReleaseVisibility| records.iter().filter(move |r| r.visibility == v);
+    let drafts: Vec<&&BuildRecord> = by(ReleaseVisibility::Draft).collect();
+    let newest_draft = drafts.iter().max_by_key(|r| r.build);
+    let plan = snap.and_then(|s| s.plan.as_ref());
+    let last_public = plan
+        .and_then(|p| p.last_public.as_ref())
+        .map(|e| {
+            let rec = records.iter().find(|r| r.tag == e.tag);
+            pb::ReleaseRef {
+                version: e.version.clone(),
+                build: e.build.unwrap_or(0),
+                tag: e.tag.clone(),
+                at_ms: rec.map_or(0, |r| r.created_at.0),
+                id: rec.map_or(0, |r| r.id.0),
+            }
+        })
+        .or_else(|| {
+            by(ReleaseVisibility::Public)
+                .max_by_key(|r| r.build)
+                .map(|r| rref(r))
+        });
+    let next = plan.map(|p| {
+        let default_version = p.default_version.clone().unwrap_or_default();
+        let check = match p.default_version.as_deref().map(|v| p.check(v)) {
+            Some(Ok(_)) => pb::VersionCheck {
+                ok: true,
+                ..Default::default()
+            },
+            Some(Err(r)) => pb::VersionCheck {
+                ok: false,
+                rule: r.rule.name().into(),
+                message: r.message,
+            },
+            None => pb::VersionCheck {
+                ok: false,
+                rule: String::new(),
+                message: "no version can be proposed".into(),
+            },
+        };
+        pb::NextBuild {
+            default_version,
+            build: p.next_build,
+            check: Some(check),
+        }
+    });
+    let counts = snap.map(|s| {
+        let a = &s.account;
+        let n = |l: &mason_releases::accounting::Landed| (l.tasks.len() + l.untasked.len()) as u32;
+        pb::ReleaseCounts {
+            since_public: n(&a.since_public),
+            since_build: n(&a.since_build),
+            in_flight: a.in_flight.len() as u32,
+            waiting: a.waiting.len() as u32,
+        }
+    });
+    let any_open = records.iter().any(|r| open(r));
+    let latest = records.iter().max_by_key(|r| r.id);
+    let phase = if any_open {
+        "running"
+    } else if latest.is_some_and(|r| failed(r)) {
+        "failed"
+    } else {
+        "idle"
+    };
+    let (enabled, reason) =
+        rules::release_now(true, (!problem.is_empty()).then_some(problem), any_open);
+    pb::TrainReleases {
+        name: name.into(),
+        setup: pb::SetupState::SetupConfigured as i32,
+        last_public,
+        drafts: Some(pb::DraftsSummary {
+            count: drafts.len() as u32,
+            newest_version: newest_draft.map_or_else(String::new, |r| r.version.clone()),
+            newest_build: newest_draft.map_or(0, |r| r.build),
+        }),
+        superseded: by(ReleaseVisibility::Superseded).count() as u32,
+        next,
+        counts,
+        phase: phase.into(),
+        outlook: String::new(),
+        triggers: vec![],
+        plan: Some(pb::PlanProgress::default()),
+        release_now: Some(pb::ReleaseNow { enabled, reason }),
+        problem: problem.into(),
+    }
+}
+
+/// The Releases view of `project` (a name).
+pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb::ReleasesView {
+    let pid = w
+        .projects
+        .values()
+        .find(|p| p.name == project)
+        .map(|p| p.id);
+    let Some(snap) = snap.filter(|s| !s.trains.is_empty() || s.error.is_some()) else {
+        return pb::ReleasesView {
+            project: project.into(),
+            setup: pb::SetupState::SetupNone as i32,
+            ..Default::default()
+        };
+    };
+    let problem = snap.error.clone().unwrap_or_default();
+    let trains = snap
+        .trains
+        .iter()
+        .map(|(name, s)| {
+            let records: Vec<&BuildRecord> = w
+                .releases
+                .values()
+                .filter(|r| Some(r.project) == pid && &r.train == name)
+                .collect();
+            train_view(name, Some(s), &records, &problem)
+        })
+        .collect();
+    pb::ReleasesView {
+        project: project.into(),
+        setup: pb::SetupState::SetupConfigured as i32,
+        trains,
+        problem,
+    }
+}
+
+/// The last lines of the log at `path`, from a bounded read at its end.
+fn log_tail(path: &str) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if path.is_empty() {
+        return vec![];
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return vec![];
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let start = len.saturating_sub(LOG_BYTES);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return vec![];
+    }
+    let mut buf = Vec::new();
+    if f.take(LOG_BYTES).read_to_end(&mut buf).is_err() {
+        return vec![];
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A read that starts mid-file begins in the middle of a line.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let skip = lines.len().saturating_sub(LOG_LINES);
+    lines[skip..].iter().map(|l| l.to_string()).collect()
+}
+
+/// The Release view of build `id`. `found` is false when no build has the id.
+pub fn release_view(w: &World, id: u64, now: u64) -> pb::ReleaseView {
+    let Some(r) = w.releases.get(&ReleaseId(id)) else {
+        return pb::ReleaseView {
+            id,
+            ..Default::default()
+        };
+    };
+    let project = w.projects.get(&r.project).map_or("", |p| p.name.as_str());
+    let steps = r
+        .steps
+        .iter()
+        .map(|s| pb::ReleaseStepView {
+            name: s.name.clone(),
+            state: s.state.name().into(),
+            started_ms: s.started_at.0,
+            elapsed_ms: s
+                .ended_at
+                .map_or(now, |e| e.0)
+                .saturating_sub(s.started_at.0),
+            typical_ms: 0,
+            reason: s.reason.clone(),
+        })
+        .collect();
+    let siblings: Vec<&BuildRecord> = w
+        .releases
+        .values()
+        .filter(|x| x.project == r.project && x.train == r.train)
+        .collect();
+    let history = rules::group_history(
+        &siblings
+            .iter()
+            .map(|x| rules::Row {
+                id: x.id.0,
+                version: x.version.clone(),
+                build: x.build,
+                public: x.visibility == ReleaseVisibility::Public,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_iter()
+    .map(|g| pb::ReleaseHistoryRow {
+        builds: g
+            .builds
+            .iter()
+            .filter_map(|b| siblings.iter().find(|x| x.id.0 == b.id).map(|x| rref(x)))
+            .collect(),
+        public_build: g.public_build.unwrap_or(0),
+        version: g.version,
+    })
+    .collect();
+    let outcome = r.outcome.map_or("", |o| o.name());
+    pb::ReleaseView {
+        project: project.into(),
+        train: r.train.clone(),
+        id,
+        version: r.version.clone(),
+        build: r.build,
+        tag: r.tag.clone(),
+        visibility: r.visibility.name().into(),
+        outcome: outcome.into(),
+        steps,
+        runs: r
+            .runs
+            .iter()
+            .map(|x| pb::ReleaseRunView {
+                step: x.step.clone(),
+                provider: x.provider.clone(),
+                run_id: x.run_id.clone(),
+                url: x.url.clone(),
+            })
+            .collect(),
+        artifacts: r
+            .artifacts
+            .iter()
+            .map(|x| pb::ReleaseArtifactView {
+                name: x.name.clone(),
+                location: x.location.clone(),
+            })
+            .collect(),
+        log_tail: log_tail(&r.log_path),
+        errors: Some(pb::ReleaseErrors {
+            messages: r.errors.clone(),
+            next_action: rules::next_action(outcome).into(),
+        }),
+        notes: r.notes.clone(),
+        notes_edited: r.notes_edited,
+        draft_url: String::new(),
+        landed: r.landed,
+        incoming: r.incoming,
+        base_sha: r.base_sha.clone(),
+        history,
+        created_ms: r.created_at.0,
+        found: true,
+    }
+}

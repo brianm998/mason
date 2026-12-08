@@ -47,6 +47,8 @@ struct Sub {
     cpu_span_ms: u64,
     disk_span_ms: u64,
     row_bodies: bool,
+    /// The release build for the Release view (0: none).
+    release: u64,
     /// The monitor's selected projects, for the landing cards (empty: all).
     projects: Vec<String>,
     /// The owner chat session whose updates are pushed (0: none).
@@ -63,6 +65,7 @@ impl Default for Sub {
             cpu_span_ms: 0,
             disk_span_ms: 0,
             row_bodies: false,
+            release: 0,
             projects: vec![],
             session: 0,
         }
@@ -170,6 +173,7 @@ fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     };
     let mut ctx = Ctx::new(d, &w);
     ctx.row_bodies = sub.row_bodies;
+    ctx.release = sub.release;
     ctx.projects = sub.projects.clone();
     let views = sub
         .views
@@ -322,6 +326,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                     cpu_span_ms: sub.cpu_span_ms,
                     disk_span_ms: sub.disk_span_ms,
                     row_bodies: sub.row_bodies,
+                    release: sub.release,
                     projects: sub.projects.clone(),
                     session: sub.session,
                 },
@@ -472,6 +477,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                             cpu_span_ms: s.cpu_span_ms,
                             disk_span_ms: s.disk_span_ms,
                             row_bodies: s.row_bodies,
+                            release: s.release,
                             projects: s.projects,
                             session: s.session,
                         });
@@ -481,6 +487,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                         let first: Vec<ViewKind> = sub.views.iter().copied().filter(|k| {
                             !old.views.contains(k)
                                 || (*k == ViewKind::TaskDetail && old.task != sub.task)
+                                || (*k == ViewKind::Release && old.release != sub.release)
                                 || (*k == ViewKind::Editor && old.editor_step != sub.editor_step)
                                 || (*k == ViewKind::CpuHistory && old.cpu_span_ms != sub.cpu_span_ms)
                                 || (*k == ViewKind::DiskHistory && old.disk_span_ms != sub.disk_span_ms)
@@ -774,6 +781,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             cpu_span_ms: sub.cpu_span_ms,
             disk_span_ms: sub.disk_span_ms,
             row_bodies: sub.row_bodies,
+            release: sub.release,
             projects: sub.projects.clone(),
             session: sub.session,
         },

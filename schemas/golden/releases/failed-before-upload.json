@@ -1,0 +1,103 @@
+{
+  "releases": {
+    "releases": {
+      "project": "app",
+      "setup": "SETUP_CONFIGURED",
+      "trains": [
+        {
+          "name": "scratch",
+          "setup": "SETUP_CONFIGURED",
+          "lastPublic": {
+            "version": "1.0.0",
+            "build": "1",
+            "tag": "v1.0.0-1",
+            "atMs": "1000",
+            "id": "1"
+          },
+          "drafts": {},
+          "next": {
+            "defaultVersion": "1.1.0",
+            "build": "3",
+            "check": {
+              "ok": true
+            }
+          },
+          "counts": {
+            "sincePublic": 1,
+            "sinceBuild": 1
+          },
+          "phase": "failed",
+          "plan": {},
+          "releaseNow": {
+            "enabled": true
+          }
+        }
+      ]
+    }
+  },
+  "release": {
+    "release": {
+      "project": "app",
+      "train": "scratch",
+      "id": "2",
+      "version": "1.1.0",
+      "build": "2",
+      "tag": "v1.1.0-2",
+      "visibility": "failed",
+      "outcome": "failed-before-upload",
+      "steps": [
+        {
+          "name": "releasable",
+          "state": "done",
+          "startedMs": "30100",
+          "elapsedMs": "800"
+        },
+        {
+          "name": "gate",
+          "state": "failed",
+          "startedMs": "31000",
+          "elapsedMs": "1000",
+          "reason": "the base is red"
+        }
+      ],
+      "errors": {
+        "messages": [
+          "gate: the base is red"
+        ],
+        "nextAction": "Nothing left the building and the tag and draft are gone. Fix the cause, then release again."
+      },
+      "landed": 2,
+      "incoming": 1,
+      "baseSha": "abc1234",
+      "history": [
+        {
+          "version": "1.1.0",
+          "builds": [
+            {
+              "version": "1.1.0",
+              "build": "2",
+              "tag": "v1.1.0-2",
+              "atMs": "30000",
+              "id": "2"
+            }
+          ]
+        },
+        {
+          "version": "1.0.0",
+          "builds": [
+            {
+              "version": "1.0.0",
+              "build": "1",
+              "tag": "v1.0.0-1",
+              "atMs": "1000",
+              "id": "1"
+            }
+          ],
+          "publicBuild": "1"
+        }
+      ],
+      "createdMs": "30000",
+      "found": true
+    }
+  }
+}

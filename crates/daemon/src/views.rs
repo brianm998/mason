@@ -99,6 +99,8 @@ pub struct Ctx<'a> {
     waits: std::sync::Arc<std::collections::BTreeMap<TaskId, String>>,
     /// Whether history rows keep their body (default); the sidebar search asks for them.
     pub row_bodies: bool,
+    /// The release build for the Release view (0: none).
+    pub release: u64,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
@@ -242,6 +244,7 @@ impl<'a> Ctx<'a> {
             blocks,
             waits: d.broker.waits_snapshot(),
             row_bodies: true,
+            release: 0,
             projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d
@@ -1158,7 +1161,7 @@ impl<'a> Ctx<'a> {
         SidebarView {
             project: project.to_string(),
             sections,
-            pages: ["landing", "usage", "pipeline", "health"]
+            pages: ["landing", "usage", "pipeline", "health", "releases"]
                 .map(String::from)
                 .to_vec(),
         }
@@ -1946,7 +1949,13 @@ impl<'a> Ctx<'a> {
             freezes,
             queue_idle_ms: idle,
             cards: vec![],
+            drain: String::new(),
+            drain_since_ms: 0,
         };
+        if let Some((line, since)) = crate::update::drain_page_line(self.d) {
+            view.drain = line;
+            view.drain_since_ms = since;
+        }
         view.cards = self.cards(cards, &view, &live, &mut histories, &in_flight);
         view
     }
@@ -2115,11 +2124,14 @@ impl<'a> Ctx<'a> {
                     status: "queued".into(),
                     allowed_actions: vec!["land_now".into()],
                     position,
-                    why: queued_why(
-                        frozen,
-                        self.d.landing().draining(),
-                        live.len(),
-                        cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                    why: with_update_hold(
+                        queued_why(
+                            frozen,
+                            false,
+                            live.len(),
+                            cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                        ),
+                        self.d.landing().holds_batch_work(*pid),
                     ),
                     ..Default::default()
                 });
@@ -2190,6 +2202,7 @@ impl<'a> Ctx<'a> {
                 .filter(|i| i.project == c.project)
                 .cloned()
                 .collect();
+            c.drain_hold = self.drain_hold(pid, v.drain_since_ms);
             c.freezes = v
                 .freezes
                 .iter()
@@ -2223,6 +2236,20 @@ impl<'a> Ctx<'a> {
                 .collect();
         }
         cards
+    }
+
+    /// The card header's hold while a masond update drain holds the project's batches, whatever
+    /// else holds it too (#2048). Empty when it does not.
+    fn drain_hold(&self, pid: ProjectId, since_ms: u64) -> String {
+        if !self.d.landing().holds_batch_work(pid) {
+            return String::new();
+        }
+        let since = if since_ms > 0 {
+            format!(" (since {})", crate::update::clock_at(since_ms))
+        } else {
+            String::new()
+        };
+        format!("not forming: held for the masond update{since}")
     }
 
     /// One freeze with its fix task's state and, for a base-CI freeze, the failing run and what
@@ -2660,6 +2687,16 @@ impl<'a> Ctx<'a> {
                 } else {
                     disk_span_ms
                 },
+            )),
+            ViewKind::Releases => Body::Releases(crate::releases::view::releases_view(
+                self.w,
+                project,
+                self.d.release_accounts().get(project),
+            )),
+            ViewKind::Release => Body::Release(crate::releases::view::release_view(
+                self.w,
+                self.release,
+                self.now,
             )),
             _ => return None,
         };
@@ -3374,6 +3411,15 @@ fn queued_why(
     }
 }
 
+/// A queued task's reason with ` · held: update` when a masond update drain holds its project.
+fn with_update_hold(why: String, held: bool) -> String {
+    if held {
+        format!("{why} · held: update")
+    } else {
+        why
+    }
+}
+
 /// The `gha` and `gha-macos` pools for the monitors' limit control (#1261): the limit, the
 /// account ceiling, MASON's units and the other workflows', and how many requests wait. Always
 /// sent, so an idle view can still raise the limit. A pool the daemon has no capacity for is left
@@ -3489,6 +3535,23 @@ mod batch_phase_tests {
         assert_eq!(batch_phase("verifying"), (2, "running suites"));
         assert_eq!(batch_phase("forming"), (0, "forming"));
         assert_eq!(batch_phase("promoting").0, 3);
+    }
+
+    #[test]
+    fn an_update_hold_ends_the_queued_reason() {
+        assert_eq!(
+            with_update_hold("behind 1 batch".into(), true),
+            "behind 1 batch · held: update"
+        );
+        assert_eq!(
+            with_update_hold("behind 1 batch".into(), false),
+            "behind 1 batch"
+        );
+        let frozen = queued_why(Some(Some(12)), false, 0, None);
+        assert_eq!(
+            with_update_hold(frozen, true),
+            "frozen until #12 lands · held: update"
+        );
     }
 
     #[test]
