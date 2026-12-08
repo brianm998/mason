@@ -278,11 +278,8 @@ impl Ctx {
     /// The reason for a step that ran out of time. When more than half of the run was spent
     /// waiting (for a slot, a pause, a hold) the time was not the step's own: the reason says
     /// so, and the failure counts as outside the code (s392).
-    pub(crate) fn timeout_reason(&self) -> String {
-        self.timeout_reason_and_share().0
-    }
-
-    /// [`Self::timeout_reason`] and the percentage of the run that went to waiting.
+    ///
+    /// Returns the percentage of the run that went to waiting as well.
     pub(crate) fn timeout_reason_and_share(&self) -> (String, u8) {
         let started = self
             .d
