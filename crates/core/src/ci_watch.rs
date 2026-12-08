@@ -808,6 +808,8 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                     || names_job(&t.body, &f.workflow, &f.job)))
                 || (f.why == Why::LongRed
                     && js.covered == 0
+                    // A task that landed before the red commit is a repeat, not cover.
+                    && !ctx.landed.get(&t.id).is_some_and(|l| *l <= f.at.at_ms)
                     && (t.title.contains(&k) || names_reusable_job(&t.title, &f.job)))
         }) {
             js.ticket = Some(t.id);
