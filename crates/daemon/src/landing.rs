@@ -5981,34 +5981,31 @@ impl Runner {
     ) -> Result<(Option<crate::sched::Lease>, crate::suites::BatchCover), String> {
         let (here, there) = self.by_placement(def, names);
         let needs = suites_needs(def, &here);
-        // A suite bound for GitHub asks the broker for the runner units of the jobs it starts
-        // (its shards, and `gha-macos` on a macOS runner) at the batch's landing rank, and
-        // takes no slot of this machine (#818). One hold covers both.
+        // A suite bound for GitHub takes no slot of this machine (#818), and the lease holds no
+        // runner unit for it: it asks the broker for the units of its jobs (its shards, and
+        // `gha-macos` on a macOS runner) at the batch's landing rank when it comes to run, and
+        // that request may move to a node's unit while it waits (`BatchCover::runner_lease`).
         let project = self.project().id.clone();
-        let mut units: std::collections::BTreeMap<String, u32> = Default::default();
-        for n in &there {
-            let Some(s) = def.testing.suite(n) else {
-                continue;
-            };
-            if let crate::remote::RunPlace::GitHub { units: u, .. } = crate::remote::run_place(
-                &self.d,
-                &project,
-                None,
-                Some(s),
-                &s.command,
-                crate::remote::Kind::Suite,
-            ) {
-                for (k, v) in u {
-                    let have = units.entry(k).or_insert(0);
-                    *have = (*have).max(v);
-                }
-            }
-        }
-        let lease = self.hold(def, hold_needs(needs.clone(), units), watch)?;
+        let bound = there.iter().any(|n| {
+            def.testing.suite(n).is_some_and(|s| {
+                matches!(
+                    crate::remote::run_place(
+                        &self.d,
+                        &project,
+                        None,
+                        Some(s),
+                        &s.command,
+                        crate::remote::Kind::Suite,
+                    ),
+                    crate::remote::RunPlace::GitHub { .. }
+                )
+            })
+        });
+        let lease = self.hold(def, needs.clone(), watch)?;
         let cover = crate::suites::BatchCover {
             owner: self.owner(def, watch)?.map(Arc::new),
-            held: lease.as_ref().map(|_| needs),
-            pool: lease.as_ref().and_then(crate::suites::BatchPool::new),
+            held: (lease.is_some() || bound).then_some(needs),
+            pool: None,
         };
         Ok((lease, cover))
     }
