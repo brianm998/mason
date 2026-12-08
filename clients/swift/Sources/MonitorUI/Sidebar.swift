@@ -53,7 +53,7 @@ struct SidebarPane: View {
                     model.scrollTarget = nil
                     // Next turn: the expanded section's rows are laid out by then. The pinned
                     // area is outside the ScrollView, so the top is below it.
-                    DispatchQueue.main.async { withAnimation { proxy.scrollTo(SidebarEntry.headerId(t), anchor: .top) } }
+                    DispatchQueue.main.async { proxy.scrollTo(SidebarEntry.headerId(t), anchor: .top) }
                 }
             }
             ActiveSessionsPanel(model: model)
