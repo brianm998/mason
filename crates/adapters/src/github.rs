@@ -72,6 +72,8 @@ pub struct GitHub {
     pub infra: Option<Vec<String>>,
     /// The repository's workflows, by id and by file path, read once and again on a miss.
     names: Arc<std::sync::Mutex<WorkflowNames>>,
+    /// The token's own account, kept once it has been read.
+    login: Arc<std::sync::OnceLock<String>>,
     /// The open pages of the last listing (ETag and items), for a page that answers 304.
     pages: Arc<std::sync::Mutex<KeptPages>>,
     /// Set to the cap when the last listing stopped at it.
@@ -187,6 +189,7 @@ impl GitHub {
             workflow: None,
             infra: None,
             names: Default::default(),
+            login: Default::default(),
             pages: Default::default(),
             cap_hit: Default::default(),
             last_read: Default::default(),
@@ -682,6 +685,18 @@ impl TrackerAdapter for GitHub {
         }
     }
 
+    fn own_login(&self) -> Option<String> {
+        if let Some(l) = self.login.get() {
+            return Some(l.clone());
+        }
+        let v = self
+            .json(Request::get(&format!("{}/user", self.api)))
+            .ok()?;
+        let l = v["login"].as_str()?.to_string();
+        let _ = self.login.set(l.clone());
+        Some(l)
+    }
+
     fn blocked_by(&self, number: u64) -> Result<Vec<Blocker>, ApiError> {
         let v = self.json(Request::get(&self.url(&format!(
             "/issues/{number}/dependencies/blocked_by?per_page=100"
@@ -914,6 +929,9 @@ fn item_of(v: &Value) -> Item {
         author: v["user"]["login"].as_str().unwrap_or_default().to_string(),
         open: v["state"] == "open",
         is_pr: v.get("pull_request").is_some(),
+        created_ms: iso_ms(v["created_at"].as_str().unwrap_or_default()),
+        updated_ms: iso_ms(v["updated_at"].as_str().unwrap_or_default()),
+        url: v["html_url"].as_str().unwrap_or_default().to_string(),
     }
 }
 

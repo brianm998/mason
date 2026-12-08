@@ -2,6 +2,36 @@
 
 import Foundation
 import MasonProtocol
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+/// Puts text on the pasteboard whole (the Copy button of a command the owner should run, s1800).
+/// `sink` writes the text and says whether it took; the default is the system pasteboard.
+public enum CommandPasteboard {
+    @discardableResult
+    public static func copy(_ s: String, into sink: (String) -> Bool = CommandPasteboard.system) -> Bool {
+        sink(s)
+    }
+
+    public static func system(_ s: String) -> Bool {
+        #if canImport(AppKit)
+        return write(s, to: .general)
+        #else
+        UIPasteboard.general.string = s
+        return true
+        #endif
+    }
+
+    #if canImport(AppKit)
+    public static func write(_ s: String, to board: NSPasteboard) -> Bool {
+        board.clearContents()
+        return board.setString(s, forType: .string)
+    }
+    #endif
+}
 
 /// One row of the notification bar: what it is, not where it sits.
 public struct NotificationRow: Equatable, Identifiable {
@@ -28,9 +58,11 @@ public struct NotificationRow: Equatable, Identifiable {
     public let clientID: String?
     /// The rest of `text` (#951): the reason, the error, what the owner can do. May be empty.
     public var detail: String = ""
+    /// A command the owner should run, shown in the "?" dialog in a block with a Copy button (s1800).
+    public var command: String = ""
 
     /// A row with more to say than its one line: the "?" button shows on it.
-    public var hasDetails: Bool { !detail.isEmpty || text.count > MonitorModel.notificationTextLimit }
+    public var hasDetails: Bool { !detail.isEmpty || !command.isEmpty || text.count > MonitorModel.notificationTextLimit }
 
     /// Every task the row names (`#12`), once each, in the order named: "Open task #N" actions.
     public var taskNumbers: [Int] {
@@ -50,6 +82,7 @@ extension NotificationRow {
         var r = NotificationRow(key: key, kind: kind, uiID: uiID, text: text, button: button, icon: icon, daemonKind: daemonKind,
                                 bannerIndex: bannerIndex, collapsed: collapsed, issue: issue, clientID: clientID)
         r.detail = detail
+        r.command = command
         return r
     }
 }
@@ -204,6 +237,7 @@ extension MonitorModel {
             let b = banners[rows[i].bannerIndex!]
             let one = Self.oneLine(rows[i].text, detail: b.detail)
             rows[i] = rows[i].with(text: one.text, detail: one.detail)
+            rows[i].command = b.command
         }
         for p in header?.pendingIssues ?? [] {
             rows.append(NotificationRow(key: "issue:\(p.number)", kind: .pending, uiID: "pending:\(p.project):\(p.number)",
