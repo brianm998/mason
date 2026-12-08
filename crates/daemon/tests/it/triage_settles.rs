@@ -127,7 +127,7 @@ fn cancel_first() -> Value {
     json!([
         {"label": "Cancel the task", "recommended": true, "action": "cancel"},
         {"label": "Retry with a hint", "recommended": false, "action": "retry",
-         "step": "develop", "note": "HINT-TWO write the gate"}])
+         "step": "develop", "note": "HINT-TWO write the marker"}])
 }
 
 #[test]
@@ -154,13 +154,13 @@ fn a_code_card_with_a_hint_is_retried_once_and_the_second_identical_failure_reac
     let t = failed(&d, "Fails in code");
     let first = task_of(&d, t).state_entered_at.0;
     let retry = |hint: &str| {
-        json!({"summary": "the gate file is missing", "cause": "code_defect",
+        json!({"summary": "the marker file is missing", "cause": "code_defect",
         "options": [
             {"label": "Retry with the hint", "recommended": true, "action": "retry",
              "step": "develop", "note": hint},
             {"label": "Cancel the task", "recommended": false, "action": "cancel"}]})
     };
-    mason_daemon::diagnose::record_verdict(&d, t, retry("HINT-ONE write the gate"));
+    mason_daemon::diagnose::record_verdict(&d, t, retry("HINT-ONE write the marker"));
     assert_eq!(retries(&d, t), 1, "applied by itself, no card");
     assert_eq!(d.store.diagnoses(Some(t.0)).unwrap()[0].status, "applied");
     wait_for("the second develop round", 600, || w.prompts().len() >= 2);
@@ -169,7 +169,7 @@ fn a_code_card_with_a_hint_is_retried_once_and_the_second_identical_failure_reac
         let k = task_of(&d, t);
         k.state == State::Failed && k.state_entered_at.0 != first
     });
-    mason_daemon::diagnose::record_verdict(&d, t, retry("HINT-ONE write the gate"));
+    mason_daemon::diagnose::record_verdict(&d, t, retry("HINT-ONE write the marker"));
     assert_eq!(retries(&d, t), 1, "the same signature is not retried again");
     let all = d.store.diagnoses(Some(t.0)).unwrap();
     assert_eq!(
@@ -188,10 +188,10 @@ fn a_cause_card_is_triaged() {
     let w = world(vec![pick("2")]);
     let d = w.s.start();
     let t = failed(&d, "Cause card");
-    let mut a = json!({"summary": "the gate file is missing", "cause": "code_defect",
+    let mut a = json!({"summary": "the marker file is missing", "cause": "code_defect",
         "options": cancel_first()});
     a["kind"] = json!("cause");
-    a["cause_key"] = json!("sig:scratch:gate");
+    a["cause_key"] = json!("sig:scratch:marker");
     a["project"] = json!("scratch");
     a["tasks"] = json!([t.0]);
     mason_daemon::diagcause::record_cause(&d, t, a);
@@ -207,7 +207,7 @@ fn a_guard_refused_card_still_reaches_the_owner() {
     let w = world(vec![pick("1")]);
     let d = w.s.start();
     let t = failed(&d, "Refused");
-    let a = json!({"summary": "the gate file is missing", "cause": "code_defect",
+    let a = json!({"summary": "the marker file is missing", "cause": "code_defect",
         "options": cancel_first()});
     mason_daemon::diagnose::record_verdict(&d, t, a);
     wait_for("triage's row", 120, || !rows(&d, t).is_empty());
