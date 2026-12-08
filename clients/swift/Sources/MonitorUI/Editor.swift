@@ -51,7 +51,7 @@ struct EditorPage: View {
     @State private var tab = Tab.graph
     @State private var message = ""
 
-    enum Tab: String, CaseIterable { case graph = "Graph", tests = "Tests", landing = "Landing", preview = "Preview" }
+    enum Tab: String, CaseIterable { case graph = "Graph", tests = "Tests", landing = "Landing", release = "Release", preview = "Preview" }
 
     /// The tabs a platform shows. Without graph editing only the read-only graph is left: the
     /// other tabs are forms and a simulator that change or apply the draft.
@@ -70,6 +70,7 @@ struct EditorPage: View {
                 case .graph: GraphTab(model: model, e: e)
                 case .tests: TestsTab(model: model, e: e)
                 case .landing: LandingTab(model: model, e: e)
+                case .release: ReleaseTab(model: model, e: e)
                 case .preview: PreviewTab(model: model, e: e)
                 }
             } else {
@@ -78,6 +79,15 @@ struct EditorPage: View {
         }
         .padding(theme.spacingLarge)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear { takeTabRequest() }
+        .onChange(of: model.editorTabRequest) { _, _ in takeTabRequest() }
+    }
+
+    /// The release settings sheet's link asks for the Release tab.
+    private func takeTabRequest() {
+        guard let r = model.editorTabRequest, let t = Tab(rawValue: r) else { return }
+        tab = t
+        model.editorTabRequest = nil
     }
 
     func toolbar(_ e: Mason_V1_EditorView) -> some View {
@@ -539,6 +549,90 @@ private struct LandingTab: View {
         HStack {
             Text(title).font(theme.body()).frame(width: 340, alignment: .leading)
             FieldText(initial: initial, commit: commit).id("\(title)\(initial)").frame(maxWidth: 220)
+        }
+    }
+}
+
+// MARK: the release editor (#1703)
+
+private struct ReleaseTab: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let e: Mason_V1_EditorView
+    @State private var newKind = "testflight"
+    @State private var newTrack = ""
+
+    var form: [String: Any] { (try? JSONSerialization.jsonObject(with: Data(e.release.utf8)) as? [String: Any]) ?? [:] }
+
+    func set(_ train: String, _ key: String, _ v: Any) { model.editorOp(["op": "release_set", "train": train, "key": key, "value": v]) }
+
+    func dests(_ train: String, _ list: [[String: Any]]) {
+        model.editorOp(["op": "release_set_destinations", "train": train, "destinations": list])
+    }
+
+    var body: some View {
+        let f = form
+        let trains = f["trains"] as? [[String: Any]] ?? []
+        let kinds = f["kinds"] as? [String] ?? []
+        ScrollView {
+            VStack(alignment: .leading, spacing: theme.spacingLarge) {
+                if trains.isEmpty {
+                    Text((f["problems"] as? [String])?.first ?? "This project has no release.toml.").font(theme.body()).foregroundStyle(theme.muted)
+                }
+                ForEach(Array(trains.enumerated()), id: \.offset) { _, t in
+                    let name = t["name"] as? String ?? ""
+                    let built = t["has_builds"] as? Bool ?? false
+                    let ds = t["destinations"] as? [[String: Any]] ?? []
+                    section("Train \(name)", theme: theme) {
+                        if built {
+                            Text("This train has builds: its tag pattern, version scheme and build-number placement can no longer change.")
+                                .font(theme.small()).foregroundStyle(theme.attention).accessibilityIdentifier("release:locked:\(name)")
+                        }
+                        row("Tag pattern", t["tag"] as? String ?? "", locked: built) { set(name, "tag", $0) }
+                        row("Version scheme (semver, calver, script)", t["scheme"] as? String ?? "", locked: built) { set(name, "version.scheme", $0) }
+                        Text("Build number: \(t["build_from"] as? String ?? "")").font(theme.body()).foregroundStyle(theme.muted)
+                        row("Notes style (changelog, user-facing)", t["notes"] as? String ?? "", locked: false) { set(name, "notes.style", $0) }
+                        row("Asset patterns (comma separated)", (t["assets"] as? [String] ?? []).joined(separator: ", "), locked: false) {
+                            set(name, "assets.patterns", $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+                        }
+                        Toggle("Assets must be signed", isOn: Binding(get: { t["require_signed"] as? Bool ?? false }, set: { set(name, "assets.require_signed", $0) }))
+                        ForEach(Array((t["workflows"] as? [[String: Any]] ?? []).enumerated()), id: \.offset) { _, w in
+                            Text("Workflow \(w["file"] as? String ?? "")\((w["required"] as? Bool ?? false) ? " (required)" : "")").font(theme.body())
+                        }
+                        Text("Destinations (private only)").font(theme.body(.semibold))
+                        ForEach(Array(ds.enumerated()), id: \.offset) { i, d in
+                            HStack {
+                                Text("\(d["kind"] as? String ?? "")\((d["track"] as? String).map { " · \($0)" } ?? "")").font(theme.body())
+                                Spacer()
+                                if (d["kind"] as? String) != "github-draft" {
+                                    Button("Remove", role: .destructive) { var l = ds; l.remove(at: i); dests(name, l) }
+                                }
+                            }
+                        }
+                        HStack {
+                            Picker("Add", selection: $newKind) { ForEach(kinds.filter { k in !ds.contains { ($0["kind"] as? String) == k } }, id: \.self) { Text($0).tag($0) } }
+                                .frame(maxWidth: 240).accessibilityIdentifier("release:add-kind:\(name)")
+                            if newKind == "play" { TextField("internal or closed:<name>", text: $newTrack).frame(maxWidth: 220) }
+                            Button("Add") {
+                                var d: [String: Any] = ["kind": newKind]
+                                if newKind == "play" { d["track"] = newTrack.isEmpty ? "internal" : newTrack }
+                                dests(name, ds + [d])
+                            }.accessibilityIdentifier("release:add-destination:\(name)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func row(_ title: String, _ initial: String, locked: Bool, _ commit: @escaping (String) -> Void) -> some View {
+        HStack {
+            Text(title).font(theme.body()).frame(width: 340, alignment: .leading)
+            if locked {
+                Text(initial).font(theme.body()).foregroundStyle(theme.muted)
+            } else {
+                FieldText(initial: initial, commit: commit).id("\(title)\(initial)").frame(maxWidth: 220)
+            }
         }
     }
 }

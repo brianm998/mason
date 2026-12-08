@@ -11,7 +11,7 @@ struct SettingsPage: View {
     let model: MonitorModel
 
     var body: some View {
-        ScrollView {
+        RestoringScroll(model: model, ready: model.settings != nil) {
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 Text("Settings").font(theme.title())
                 if let n = model.settingsNotice {

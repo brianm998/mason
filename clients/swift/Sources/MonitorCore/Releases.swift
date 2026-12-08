@@ -81,15 +81,44 @@ public enum Releases {
         }
     }
 
-    /// The gear: enabled only on a configured project. #1703 and #1692 fill what it opens for the
-    /// other states; until then those are disabled.
+    /// The gear: on a configured project it opens the Pipeline editor, on one with no releases it
+    /// asks whether to start the setup chat (#1692). While a setup is under way the card's Open chat
+    /// button is the way in, so the gear is off. #1703 fills the configured state's settings.
     public static func gear(_ setup: Mason_V1_SetupState) -> (enabled: Bool, label: String) {
         switch setup {
         case .setupConfigured: return (true, "Release settings")
         case .setupSettingUp: return (false, "Setting up")
-        default: return (false, "Not set up")
+        default: return (true, "Set up releases")
         }
     }
+
+    /// The status line of a card that is not configured.
+    public static func statusText(_ setup: Mason_V1_SetupState) -> String {
+        setup == .setupSettingUp ? "Setting up" : "Not set up"
+    }
+
+    /// What the confirmation asks (#1692).
+    public static func confirmSetupText(_ project: String) -> String {
+        "This will start an LLM session to help set up releases for \(project). Continue?"
+    }
+
+    /// The setup steps of a card being set up, each with its state (`pending`, `doing` or `done`),
+    /// from the line the daemon puts in `outlook`: "inventory: done · decisions: doing · ...".
+    public static func setupProgress(_ t: Mason_V1_TrainReleases) -> [(step: String, state: String)] {
+        guard t.setup == .setupSettingUp else { return [] }
+        return t.outlook.components(separatedBy: " · ").compactMap { part in
+            let kv = part.components(separatedBy: ": ")
+            return kv.count == 2 ? (kv[0], kv[1]) : nil
+        }
+    }
+
+    /// The open release-setup session of `project`, from the header's active sessions.
+    public static func setupSession(_ sessions: [Mason_V1_ActiveSession], project: String) -> UInt64? {
+        sessions.first { $0.kind == "release-setup" && $0.label == "Release setup: \(project)" }?.id
+    }
+
+    public static func setupOpenId(_ project: String) -> String { "releases-setup-open:\(project)" }
+    public static func setupProgressId(_ project: String) -> String { "releases-setup-progress:\(project)" }
 
     /// Release now: on only when the daemon says so, else its reason.
     public static func releaseNow(_ t: Mason_V1_TrainReleases) -> (enabled: Bool, reason: String) {
@@ -115,13 +144,56 @@ public enum Releases {
 }
 
 extension MonitorModel {
-    /// The one hook behind every gear. A configured project opens the Pipeline editor; #1703 and
-    /// #1692 replace this for the other states. Returns whether anything opened.
+    /// The one hook behind every gear. A configured project opens the release settings sheet; one with no
+    /// releases asks first (`releaseSetupAsk`; #1692). Returns
+    /// whether anything opened.
     @discardableResult
     public func openReleaseSetup(_ setup: Mason_V1_SetupState) -> Bool {
         guard Releases.gear(setup).enabled else { return false }
-        go(.pipeline)
+        if setup == .setupConfigured {
+            releaseTriggerDiff = nil
+            releaseTriggerNotice = nil
+            releaseSettingsOpen = true
+        } else {
+            guard !project.isEmpty else { return false }
+            releaseSetupAsk = project
+        }
         return true
+    }
+
+    /// The answer to the confirmation: Yes starts the setup session, No does nothing.
+    public func confirmReleaseSetup(_ yes: Bool) {
+        guard let p = releaseSetupAsk else { return }
+        releaseSetupAsk = nil
+        guard yes else { return }
+        var c = Mason_V1_Command()
+        c.release = .with { $0.action = "setup-start"; $0.project = p }
+        send(c)
+    }
+
+    /// The card's Open chat button: the project's setup session, when the header lists one.
+    @discardableResult
+    public func openReleaseSetupChat(project p: String) -> Bool {
+        guard let id = Releases.setupSession(header?.activeSessions ?? [], project: p) else { return false }
+        openOwnerSession(id)
+        return true
+    }
+
+    /// The sheet's link: close it and open the Pipeline editor on its Release tab.
+    public func openReleaseTab() {
+        releaseSettingsOpen = false
+        editorTabRequest = "Release"
+        go(.pipeline)
+    }
+
+    /// Ask what a trigger change would write, without writing it.
+    public func previewReleaseTriggers(_ t: ReleaseSettings.Triggers) {
+        raw("POST", SettingsPayload.settingsPath(project: editorProject), json: ReleaseSettings.body(t, preview: true), id: "release-trigger-preview")
+    }
+
+    /// Write a trigger change the owner has seen the preview of.
+    public func saveReleaseTriggers(_ t: ReleaseSettings.Triggers) {
+        raw("POST", SettingsPayload.settingsPath(project: editorProject), json: ReleaseSettings.body(t, preview: false), id: "release-trigger-save")
     }
 
     /// A sidebar row's tap: select its project and show the Releases page.
@@ -129,4 +201,51 @@ extension MonitorModel {
         if project != p { project = p }
         go(.releases)
     }
+}
+
+/// The "when" half of the release settings: registration keys of a `kind = "release"` schedule.
+/// The daemon catalogues them (`schedule.<name>.train`, `at`, `when_drained`, `settle`,
+/// `min_gap`); a change is previewed, then confirmed, and makes no commit.
+public enum ReleaseSettings {
+    public struct Triggers: Equatable, Sendable {
+        public var train = ""
+        /// "02:30", or empty for no nightly build.
+        public var at = ""
+        public var whenDrained = false
+        /// A duration like "10m"; empty leaves the default.
+        public var settle = ""
+        public var minGap = ""
+        public init(train: String = "", at: String = "", whenDrained: Bool = false, settle: String = "", minGap: String = "") {
+            self.train = train; self.at = at; self.whenDrained = whenDrained; self.settle = settle; self.minGap = minGap
+        }
+    }
+
+    /// The schedule row's name for a train.
+    public static func rowName(_ train: String) -> String { "release-\(train.isEmpty ? "main" : train)" }
+
+    /// The body of `POST /projects/<p>/settings` for `t`: the row is made (`kind`) and each trigger
+    /// set, or unset when empty. `preview` writes nothing; otherwise `confirm` is sent.
+    public static func body(_ t: Triggers, preview: Bool) -> String {
+        let n = "schedule.\(rowName(t.train))"
+        var set: [String: Any] = [
+            "\(n).kind": "release",
+            "\(n).when_drained": t.whenDrained,
+            "\(n).at": t.at.isEmpty ? NSNull() : t.at,
+            "\(n).settle": t.settle.isEmpty ? NSNull() : t.settle,
+            "\(n).min_gap": t.minGap.isEmpty ? NSNull() : t.minGap,
+        ]
+        set["\(n).train"] = t.train.isEmpty ? NSNull() : t.train
+        let o: [String: Any] = preview ? ["set": set, "preview": true] : ["set": set, "confirm": true]
+        guard let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) else { return "{}" }
+        return s
+    }
+
+    /// The diff of a preview answer.
+    public static func diff(json: String) -> String? {
+        guard let d = json.data(using: .utf8), let v = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        return v["diff"] as? String
+    }
+
+    /// A schedule needs a nightly time or the on-drain trigger, so Save is off without either.
+    public static func canSave(_ t: Triggers) -> Bool { !t.at.isEmpty || t.whenDrained }
 }

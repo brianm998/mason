@@ -5972,6 +5972,14 @@ public nonisolated struct Mason_V1_EditorView: @unchecked Sendable {
     set {_uniqueStorage()._protected = newValue}
   }
 
+  /// The release settings of the draft's .mason/release.toml, as JSON text (each train's tag,
+  /// version scheme, build source, workflows, assets, notes style and private destinations,
+  /// which fields are fixed because the train has builds, and the choices).
+  public var release: String {
+    get {_storage._release}
+    set {_uniqueStorage()._release = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -16841,7 +16849,7 @@ nonisolated extension Mason_V1_Inspector: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_EditorView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".EditorView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}text\0\u{1}steps\0\u{1}problems\0\u{1}hash\0\u{1}lanes\0\u{1}nodes\0\u{1}edges\0\u{1}grid\0\u{1}inspector\0\u{1}landing\0\u{1}palette\0\u{1}suites\0\u{3}step_names\0\u{1}dirty\0\u{3}can_undo\0\u{3}can_redo\0\u{1}diff\0\u{1}changes\0\u{1}affected\0\u{1}simulation\0\u{3}last_error\0\u{1}selected\0\u{1}protected\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}text\0\u{1}steps\0\u{1}problems\0\u{1}hash\0\u{1}lanes\0\u{1}nodes\0\u{1}edges\0\u{1}grid\0\u{1}inspector\0\u{1}landing\0\u{1}palette\0\u{1}suites\0\u{3}step_names\0\u{1}dirty\0\u{3}can_undo\0\u{3}can_redo\0\u{1}diff\0\u{1}changes\0\u{1}affected\0\u{1}simulation\0\u{3}last_error\0\u{1}selected\0\u{1}protected\0\u{1}release\0")
 
   fileprivate class _StorageClass {
     var _project: String = String()
@@ -16868,6 +16876,7 @@ nonisolated extension Mason_V1_EditorView: SwiftProtobuf.Message, SwiftProtobuf.
     var _lastError: [String] = []
     var _selected: String = String()
     var _protected: Bool = false
+    var _release: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -16902,6 +16911,7 @@ nonisolated extension Mason_V1_EditorView: SwiftProtobuf.Message, SwiftProtobuf.
       _lastError = source._lastError
       _selected = source._selected
       _protected = source._protected
+      _release = source._release
     }
   }
 
@@ -16944,6 +16954,7 @@ nonisolated extension Mason_V1_EditorView: SwiftProtobuf.Message, SwiftProtobuf.
         case 22: try { try decoder.decodeRepeatedStringField(value: &_storage._lastError) }()
         case 23: try { try decoder.decodeSingularStringField(value: &_storage._selected) }()
         case 24: try { try decoder.decodeSingularBoolField(value: &_storage._protected) }()
+        case 25: try { try decoder.decodeSingularStringField(value: &_storage._release) }()
         default: break
         }
       }
@@ -17028,6 +17039,9 @@ nonisolated extension Mason_V1_EditorView: SwiftProtobuf.Message, SwiftProtobuf.
       if _storage._protected != false {
         try visitor.visitSingularBoolField(value: _storage._protected, fieldNumber: 24)
       }
+      if !_storage._release.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._release, fieldNumber: 25)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -17061,6 +17075,7 @@ nonisolated extension Mason_V1_EditorView: SwiftProtobuf.Message, SwiftProtobuf.
         if _storage._lastError != rhs_storage._lastError {return false}
         if _storage._selected != rhs_storage._selected {return false}
         if _storage._protected != rhs_storage._protected {return false}
+        if _storage._release != rhs_storage._release {return false}
         return true
       }
       if !storagesAreEqual {return false}

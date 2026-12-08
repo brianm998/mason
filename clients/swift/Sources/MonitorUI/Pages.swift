@@ -21,6 +21,7 @@ struct MainPane: View {
             case .task(let id): TaskDetailPage(model: model, id: id)
             case .landing: LandingPage(model: model)
             case .releases: ReleasesPage(model: model)
+            case .release(let id): ReleaseBuildPage(model: model, id: id)
             case .landingBatch(let id): LandingBatchPage(model: model, id: id)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
@@ -1425,7 +1426,7 @@ struct SectionPage: View {
     var compact = false
 
     var body: some View {
-        ScrollView {
+        RestoringScroll(model: model, ready: model.home != nil) {
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 switch name {
                 case "active_models":

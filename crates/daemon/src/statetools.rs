@@ -169,6 +169,7 @@ pub fn task_state(d: &Daemon, id: u64) -> Result<String, String> {
     for o in open {
         s.push_str(&format!("- {o}\n"));
     }
+    s.push_str(&crate::owner_wait::land_line(d, t, now));
     for p in d.progress_of_task(TaskId(id)).iter().rev().take(5).rev() {
         s.push_str(&format!("progress: step {} {}\n", p.step, p.message));
     }

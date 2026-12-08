@@ -132,6 +132,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         v["triage"] = crate::triage::view(d, t.id.0);
         v["owner_notes"] = json!(crate::ownernotes::list(&d.task_dir(t.id)));
         v["refine"] = crate::refine::view(d, t);
+        v["reply_wait"] = crate::replies::view(d, t, crate::daemon::now_ms());
         v["review_findings"] = json!(crate::reviewfindings::lines(&d.task_dir(t.id)));
         v["review_rounds"] = json!(crate::reviewrounds::lines(&d.task_dir(t.id)));
         v["review_cap"] = crate::reviewcap::view(d, t);
@@ -475,7 +476,7 @@ async fn list_tasks(
 }
 
 /// The `after` field of a filing: a list of task ids.
-fn parse_after(v: &Value) -> Result<Vec<TaskId>, String> {
+pub(crate) fn parse_after(v: &Value) -> Result<Vec<TaskId>, String> {
     let Some(list) = v.as_array() else {
         return if v.is_null() {
             Ok(vec![])
@@ -1006,6 +1007,43 @@ async fn releases_start(
     release_cmd(d, move |d| crate::releases::commands::start(d, &req)).await
 }
 
+/// `POST /releases/setup/start` `{project}`: the open release-setup session of the project, or a
+/// new one (task 1692). Only the owner may start a session that files tasks.
+async fn release_setup_start(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "start a release setup session")?;
+    let project = b["project"].as_str().unwrap_or_default().to_string();
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::release_setup::start(&d2, &project, &who))
+        .await
+        .map_err(pool_err)?;
+    r.map(Json).map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /releases/setup/open` `{project}`: the same conversation again, reopening an ended one.
+async fn release_setup_open(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "open a release setup session")?;
+    let project = b["project"].as_str().unwrap_or_default().to_string();
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::release_setup::open(&d2, &project, &who))
+        .await
+        .map_err(pool_err)?;
+    r.map(Json).map_err(|(c, e)| fail(code(c), e))
+}
+
 /// `POST /releases/plans` `{project, train?, tasks, version?, action?, ci_override?}`.
 async fn plans_create(
     Shared(d): Shared<Arc<Daemon>>,
@@ -1377,7 +1415,14 @@ async fn owner_note_add(
                             ..Default::default()
                         };
                         match adapter.mirror(&item, &text) {
-                            Ok(()) => posted = json!(true),
+                            Ok(()) => {
+                                posted = json!(true);
+                                // The reporter is asked: the task waits for the answer.
+                                crate::replies::start_wait(
+                                    &d2.task_dir(TaskId(id)),
+                                    crate::daemon::now_ms(),
+                                );
+                            }
                             Err(e) => tracing::warn!(task = id, "posting the note failed: {e}"),
                         }
                     }
@@ -1469,11 +1514,29 @@ async fn releases_secrets(
     Ok(Json(v))
 }
 
+/// The reason a request body gives, when the `x-mason-reason` header (which the intervention
+/// already records) did not carry it.
+fn body_reason(headers: &axum::http::HeaderMap, body: Option<&Json<Value>>) -> Option<String> {
+    let in_header = headers
+        .get("x-mason-reason")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    if in_header {
+        return None;
+    }
+    body.and_then(|b| b["reason"].as_str())
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+}
+
 async fn cancel(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     body: Option<Json<Value>>,
 ) -> Res {
+    let extra = body_reason(&headers, body.as_ref());
+    let who = who_of(&headers);
     let delete = body.is_some_and(|b| b["delete_branch"].as_bool().unwrap_or(false));
     let d2 = d.clone();
     d.pool
@@ -1482,7 +1545,11 @@ async fn cancel(
                 task: TaskId(id),
                 delete_branch: delete,
             })
-            .map_err(store_err)
+            .map_err(store_err)?;
+            if let Some(r) = extra {
+                crate::attention::intervene(&d2, "cancel_reason", Some(TaskId(id)), &who, "", &r);
+            }
+            Ok(())
         })
         .await
         .map_err(pool_err)??;
@@ -1666,6 +1733,9 @@ pub fn retry_task(
         // daemon's own retries and diagnoses are not decisions.
         if !ask.auto {
             crate::ownernotes::append(&dir, crate::daemon::now_ms(), &step, m);
+            // The task's directory goes when it lands; the store keeps the note (task 2101).
+            let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
+            crate::attention::intervene(d, "retry_note", Some(TaskId(id)), &who, &step, m.trim());
         }
     }
     // Before the task can join a batch again, so the batch cannot find the old red.
@@ -2036,9 +2106,13 @@ async fn reject(
         .and_then(|b| b["reason"].as_str())
         .unwrap_or("no reason given")
         .to_string();
+    let extra = body_reason(&headers, body.as_ref());
     let d2 = d.clone();
     d.pool
         .run(move || {
+            if let Some(r) = &extra {
+                crate::attention::intervene(&d2, "reject_reason", Some(TaskId(id)), &who, "", r);
+            }
             let w = d2.world().map_err(store_err)?;
             let t = w
                 .tasks
@@ -3328,6 +3402,35 @@ async fn update_start(
     Ok(Json(json!({"started": true})))
 }
 
+/// What the latest takeovers cost the work in flight (#2088).
+async fn update_takeovers(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let n: usize = q.get("limit").and_then(|a| a.parse().ok()).unwrap_or(30);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::takeover_cost::history_json(&d2, n))
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// One takeover with its detail.
+async fn update_takeover_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::takeover_cost::show_json(&d2, id))
+        .await
+        .map_err(pool_err)?;
+    match v {
+        Some(v) => Ok(Json(v)),
+        None => Err(fail(StatusCode::NOT_FOUND, format!("no takeover #{id}"))),
+    }
+}
+
 /// The owner has seen the rollback alert.
 async fn update_ack(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
@@ -4330,6 +4433,36 @@ async fn owner_sessions_list(
 /// The accounts a chat can use, with each one's provider, models and effort levels.
 async fn owner_session_choices(Shared(d): Shared<Arc<Daemon>>) -> Res {
     Ok(Json(crate::usersession::choices(&d)))
+}
+
+/// The pipeline-review chat's default prompt and choice (task 2081).
+async fn review_session_draft(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    Ok(Json(crate::reviewchat::draft(&d)))
+}
+
+/// Open the pipeline-review chat with the owner's choice and prompt, or return the one open
+/// (owner only). Nothing is created or sent before this call.
+async fn review_session_open(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "open a review chat")?;
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::reviewchat::open(&d2, &who, &b))
+        .await
+        .map_err(pool_err)?;
+    match r {
+        Ok((s, created)) => {
+            let mut v = crate::usersession::session_json_in(&d, &s);
+            v["created"] = json!(created);
+            Ok(Json(json!({"session": v})))
+        }
+        Err((c, msg)) => Err(fail(code(c), msg)),
+    }
 }
 
 /// Change a session's account, model, effort or access between turns (owner only).
@@ -6128,6 +6261,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/last", get(releases_last))
         .route("/releases/last-attempt", get(releases_last_attempt))
         .route("/releases/start", post(releases_start))
+        .route("/releases/setup/start", post(release_setup_start))
+        .route("/releases/setup/open", post(release_setup_open))
         .route("/releases/plans", get(plans_list).post(plans_create))
         .route("/releases/plans/{id}", get(plans_show))
         .route("/releases/plans/{id}/add", post(plans_add))
@@ -6237,6 +6372,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         )
         .route("/sessions", get(owner_sessions_list))
         .route("/sessions/choices", get(owner_session_choices))
+        .route("/sessions/review", post(review_session_open))
+        .route("/sessions/review/draft", get(review_session_draft))
         .route("/sessions/{id}", get(owner_session_show))
         .route("/sessions/{id}/messages", post(owner_session_post))
         .route("/sessions/{id}/stop", post(owner_session_stop))
@@ -6292,6 +6429,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/hooks/github", post(github_hook))
         .route("/update", get(update_status).post(update_start))
         .route("/update/ack", post(update_ack))
+        .route("/update/takeovers", get(update_takeovers))
+        .route("/update/takeovers/{id}", get(update_takeover_show))
         .route("/update/now", post(update_now))
         .route("/update/monitor", post(monitor_update_start))
         .route("/update/monitor/cancel", post(monitor_update_cancel))

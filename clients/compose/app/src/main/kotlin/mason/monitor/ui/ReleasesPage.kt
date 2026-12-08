@@ -29,8 +29,17 @@ import mason.v1.TrainReleases
 @Composable
 fun ReleasesPage(model: MonitorModel) {
     val theme = LocalTheme.current
+    ReleaseSettingsSheet(model)
     Scrolling(model) {
         Text("Releases", style = theme.title())
+        model.releaseSetupAsk?.let { p ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { model.confirmReleaseSetup(false) },
+                text = { Text(Releases.confirmSetupText(p)) },
+                confirmButton = { TextButton(onClick = { model.confirmReleaseSetup(true) }, modifier = Modifier.testTag("releases-setup-yes")) { Text("Yes") } },
+                dismissButton = { TextButton(onClick = { model.confirmReleaseSetup(false) }, modifier = Modifier.testTag("releases-setup-no")) { Text("No") } },
+            )
+        }
         val r = model.releases
         if (model.project.isEmpty()) {
             Text("Pick a project to see its releases", style = theme.body(color = theme.muted), modifier = Modifier.testTag("releases:pick"))
@@ -70,7 +79,18 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             }
         }
         if (t.setup != mason.v1.SetupState.SETUP_CONFIGURED) {
-            Text(Releases.gear(t.setup).label, style = theme.body(color = theme.muted), modifier = Modifier.testTag("releases:setup:$project"))
+            Text(Releases.statusText(t.setup), style = theme.body(color = theme.muted), modifier = Modifier.testTag("releases:setup:$project"))
+            if (t.setup == mason.v1.SetupState.SETUP_SETTING_UP) {
+                Column(Modifier.testTag(Releases.setupProgressId(project))) {
+                    Releases.setupProgress(t).forEach { (step, state) ->
+                        val mark = when (state) { "done" -> "✓"; "doing" -> "…"; else -> "·" }
+                        Text("$mark $step", style = theme.small(color = if (state == "pending") theme.muted else theme.accent))
+                    }
+                }
+                if (!readOnly) {
+                    TextButton(onClick = { model.openReleaseSetupChat(project) }, modifier = Modifier.testTag(Releases.setupOpenId(project))) { Text("Open chat") }
+                }
+            }
             return@Column
         }
         Releases.buildingLine(t)?.let { Text(it, style = theme.body(), modifier = Modifier.testTag("releases:building:$project")) }
@@ -89,7 +109,11 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             modifier = Modifier.clickable { open = if (open == "not-counted") null else "not-counted" }.testTag(Releases.countsId("not-counted", project)),
         )
         if (open == "not-counted") NotInView()
-        Text(Releases.publicText(t), style = theme.body(), modifier = Modifier.testTag("releases:public:$project"))
+        val pub = t.last_public
+        Text(
+            Releases.publicText(t), style = theme.body(),
+            modifier = (if (pub != null && pub.id != 0L) Modifier.clickable { model.go(Page.Release(pub.id)) } else Modifier).testTag("releases:public:$project"),
+        )
         val drafts = t.drafts
         if (drafts != null && drafts.count > 0) {
             Text(
