@@ -308,6 +308,42 @@ pub fn default_accounts() -> Vec<Account> {
     )]
 }
 
+/// The daemon's accounts. Readers borrow a slice that stays valid for the life of the process:
+/// a reload (task 1647) leaks the old list and puts a new one in its place (a few KB per
+/// reload), the way the project registry does, so no reader holds a guard.
+pub struct Accounts(std::sync::RwLock<&'static [Account]>);
+
+impl Accounts {
+    pub fn new(v: Vec<Account>) -> Accounts {
+        Accounts(std::sync::RwLock::new(Box::leak(v.into_boxed_slice())))
+    }
+
+    /// The accounts now.
+    pub fn get(&self) -> &'static [Account] {
+        *self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replace the list (a reload of `providers.toml`).
+    pub fn set(&self, v: Vec<Account>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Box::leak(v.into_boxed_slice());
+    }
+}
+
+impl std::ops::Deref for Accounts {
+    type Target = [Account];
+    fn deref(&self) -> &[Account] {
+        self.get()
+    }
+}
+
+impl<'a> IntoIterator for &'a Accounts {
+    type Item = &'a Account;
+    type IntoIter = std::slice::Iter<'a, Account>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.get().iter()
+    }
+}
+
 fn err(name: &str, what: impl std::fmt::Display) -> String {
     format!("providers.toml: provider.{name}: {what}")
 }
@@ -734,6 +770,173 @@ pub fn load(config_dir: &Path) -> Result<Vec<Account>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_accounts()),
         Err(e) => Err(format!("providers.toml: {e}")),
     }
+}
+
+// ---- editing providers.toml (task 1647) ----
+//
+// Every edit works on the text with `toml_edit`, so the owner's comments and layout stay, and the
+// result is checked by `parse_providers` (the parser the daemon reads the file with) before it
+// is written.
+
+/// The keys `add` takes besides `name`, in the order they are written.
+const ADD_KEYS: &[&str] = &[
+    "adapter",
+    "billing",
+    "sessions",
+    "warn_at",
+    "overage",
+    "monthly_budget_usd",
+    "monthly_credit_usd",
+    "cycle_day",
+    "purchased",
+    "model",
+    "endpoint",
+    "server",
+    "node",
+    "env_file",
+    "priority",
+    "tier",
+    "speed_tps",
+    "context",
+    "where",
+];
+
+fn doc_of(text: &str) -> Result<toml_edit::DocumentMut, String> {
+    text.parse().map_err(|e| format!("providers.toml: {e}"))
+}
+
+/// The file's text, or the default account written out when there is no file (adding to an
+/// installation with none must keep the account it had).
+pub fn text_or_default(config_dir: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(config_dir.join("providers.toml")) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(format!(
+            "[provider.{}]\nadapter = \"claude\"\nbilling = \"subscription\"\n",
+            crate::sched::DEFAULT_ACCOUNT
+        )),
+        Err(e) => Err(format!("providers.toml: {e}")),
+    }
+}
+
+/// Parse `text` as `load` would, `env_file`s checked against `config_dir`.
+pub fn check_text(text: &str, config_dir: &Path) -> Result<Vec<Account>, String> {
+    let mut v = parse_providers(text)?;
+    resolve_files(&mut v, config_dir)?;
+    Ok(v)
+}
+
+/// `names` become priorities 1, 2, ... in that order. Every account must be named exactly once.
+pub fn order_text(text: &str, names: &[String]) -> Result<String, String> {
+    let have = parse_providers(text)?;
+    let mut want: Vec<&str> = names.iter().map(String::as_str).collect();
+    want.sort_unstable();
+    let mut all: Vec<&str> = have.iter().map(|a| a.name.as_str()).collect();
+    all.sort_unstable();
+    if want != all {
+        return Err(format!(
+            "the order must name every account once; the accounts are: {}",
+            all.join(", ")
+        ));
+    }
+    let mut doc = doc_of(text)?;
+    let table = doc["provider"]
+        .as_table_like_mut()
+        .ok_or("providers.toml: `provider` must hold `[provider.<name>]` tables")?;
+    for (i, n) in names.iter().enumerate() {
+        let a = table
+            .get_mut(n)
+            .and_then(|a| a.as_table_like_mut())
+            .ok_or_else(|| err(n, "must be a table"))?;
+        let mut v = toml_edit::Value::from(i as i64 + 1);
+        // A comment on the line stays.
+        if let Some(old) = a.get("priority").and_then(|o| o.as_value()) {
+            *v.decor_mut() = old.decor().clone();
+        }
+        a.insert("priority", toml_edit::Item::Value(v));
+    }
+    Ok(doc.to_string())
+}
+
+/// Add `[provider.<name>]` with the settings in `fields` (a JSON object of the keys of
+/// `providers.toml`).
+pub fn add_text(
+    text: &str,
+    name: &str,
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, String> {
+    use serde_json::Value as J;
+    if !crate::config::valid_id(name) {
+        return Err(err(
+            name,
+            "the account name must be lowercase letters, digits, - and _",
+        ));
+    }
+    let mut doc = doc_of(text)?;
+    if doc.get("provider").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        doc.insert("provider", toml_edit::Item::Table(t));
+    }
+    let table = doc["provider"]
+        .as_table_like_mut()
+        .ok_or("providers.toml: `provider` must hold `[provider.<name>]` tables")?;
+    if table.contains_key(name) {
+        return Err(err(name, "there is an account of that name already"));
+    }
+    for k in fields.keys() {
+        if !ADD_KEYS.contains(&k.as_str()) {
+            return Err(err(
+                name,
+                format!(
+                    "unknown key `{k}` (keys: {}; credentials never go in this file)",
+                    ADD_KEYS.join(", ")
+                ),
+            ));
+        }
+    }
+    let mut t = toml_edit::Table::new();
+    for k in ADD_KEYS {
+        let Some(v) = fields.get(*k) else { continue };
+        let val = match v {
+            J::String(s) => toml_edit::Value::from(s.as_str()),
+            J::Bool(b) => toml_edit::Value::from(*b),
+            J::Number(n) => match n.as_i64() {
+                Some(i) => toml_edit::Value::from(i),
+                None => toml_edit::Value::from(n.as_f64().unwrap_or(0.0)),
+            },
+            J::Null => continue,
+            _ => {
+                return Err(err(
+                    name,
+                    format!("`{k}` must be a string, number or boolean"),
+                ))
+            }
+        };
+        t.insert(k, toml_edit::Item::Value(val));
+    }
+    let mut item = toml_edit::Item::Table(t);
+    if let Some(t) = item.as_table_mut() {
+        t.decor_mut().set_prefix("\n");
+    }
+    table.insert(name, item);
+    Ok(doc.to_string())
+}
+
+/// Take `[provider.<name>]` out.
+pub fn remove_text(text: &str, name: &str) -> Result<String, String> {
+    let mut doc = doc_of(text)?;
+    let table = doc["provider"]
+        .as_table_like_mut()
+        .ok_or("providers.toml: `provider` must hold `[provider.<name>]` tables")?;
+    if table.remove(name).is_none() {
+        let have = parse_providers(text)?
+            .iter()
+            .map(|a| a.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("no account {name:?}; the accounts are: {have}"));
+    }
+    Ok(doc.to_string())
 }
 
 /// Which account a project uses: the one it names, else the first account
@@ -1175,5 +1378,68 @@ mod tests {
         ] {
             assert!(one(&format!("{bad}\n")).is_err(), "{bad}");
         }
+    }
+
+    const TWO: &str = "# mine\n[provider.a]\nadapter = \"claude\"\nbilling = \"free\"\npriority = 5 # old\n\n# spare\n[provider.b]\nadapter = \"codex\"\nbilling = \"api\"\n";
+
+    #[test]
+    fn order_text_keeps_comments_and_needs_every_account() {
+        let t = order_text(TWO, &["b".into(), "a".into()]).unwrap();
+        assert!(t.contains("# mine") && t.contains("# spare"), "{t}");
+        assert!(t.contains("priority = 2 # old"), "{t}");
+        let v = parse_providers(&t).unwrap();
+        assert_eq!(v.iter().find(|a| a.name == "b").unwrap().priority, Some(1));
+        assert!(order_text(TWO, &["a".into()]).is_err());
+        assert!(order_text(TWO, &["a".into(), "a".into()]).is_err());
+    }
+
+    #[test]
+    fn add_text_validates_with_the_parser_and_keeps_the_rest() {
+        let f = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let t = add_text(
+            TWO,
+            "c",
+            &f(serde_json::json!({"adapter": "claude", "billing": "free", "sessions": 2})),
+        )
+        .unwrap();
+        assert!(t.contains("# mine") && t.contains("# spare"), "{t}");
+        let v = parse_providers(&t).unwrap();
+        assert_eq!(v.iter().find(|a| a.name == "c").unwrap().sessions, Some(2));
+        assert!(add_text(TWO, "a", &f(serde_json::json!({})))
+            .unwrap_err()
+            .contains("already"));
+        assert!(add_text(TWO, "Bad Name", &f(serde_json::json!({}))).is_err());
+        assert!(add_text(TWO, "d", &f(serde_json::json!({"password": "x"})))
+            .unwrap_err()
+            .contains("unknown key"));
+        // The text is well formed, so the parser's own refusal is what the owner reads.
+        let t = add_text(
+            TWO,
+            "e",
+            &f(serde_json::json!({"adapter": "claude", "billing": "credits"})),
+        )
+        .unwrap();
+        assert!(parse_providers(&t)
+            .unwrap_err()
+            .contains("monthly_credit_usd"));
+    }
+
+    #[test]
+    fn remove_text_takes_one_account_out() {
+        let t = remove_text(TWO, "b").unwrap();
+        assert!(!t.contains("[provider.b]") && t.contains("# mine"), "{t}");
+        assert!(remove_text(TWO, "zz").unwrap_err().contains("no account"));
+        let one = remove_text(TWO, "a").unwrap();
+        assert!(parse_providers(&remove_text(&one, "b").unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_reloaded_accounts_list_shows_at_once() {
+        let a = Accounts::new(default_accounts());
+        let first: &[Account] = a.get();
+        assert_eq!(a.len(), 1);
+        a.set(parse_providers(TWO).unwrap());
+        assert_eq!(a.len(), 2);
+        assert_eq!(first.len(), 1, "a borrow taken before stays valid");
     }
 }

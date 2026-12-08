@@ -811,6 +811,7 @@ impl<'a> Ctx<'a> {
             let mut b = Banner {
                 kind: a.kind.clone(),
                 text: a.text.clone(),
+                command: a.command.clone(),
                 target: match task {
                     Some(t) => format!("mason://task/{t}"),
                     None if pid.is_some() => "mason://landing".into(),
@@ -1051,6 +1052,30 @@ impl<'a> Ctx<'a> {
                             title: w.title,
                             reason: w.reason,
                             url: issue_page(self.d, *pid, w.number),
+                        })
+                })
+                .collect(),
+            candidates: self
+                .d
+                .projects()
+                .iter()
+                .filter(|(_, p)| project.is_empty() || p.id == project)
+                .flat_map(|(pid, p)| {
+                    self.d
+                        .tracker
+                        .candidates(*pid)
+                        .into_iter()
+                        .map(move |c| IntakeCandidate {
+                            project: p.id.clone(),
+                            number: c.number,
+                            title: c.title,
+                            author: c.author,
+                            labels: c.labels,
+                            created_ms: c.created_ms,
+                            updated_ms: c.updated_ms,
+                            url: c.url,
+                            reason: c.reason,
+                            outsider: c.outsider,
                         })
                 })
                 .collect(),

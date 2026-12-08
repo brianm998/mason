@@ -54,7 +54,9 @@ pub struct Daemon {
     /// behind per reload are the price of not threading a guard through every reader.
     pub(crate) registry: std::sync::RwLock<BTreeMap<ProjectId, &'static ProjectCfg>>,
     /// The LLM provider accounts, in providers.toml order.
-    pub accounts: Vec<crate::providers::Account>,
+    pub accounts: crate::providers::Accounts,
+    /// The last `mason provider test` per account, started over the API (task 1647).
+    pub provider_tests: Mutex<std::collections::HashMap<String, crate::provider_api::TestRun>>,
     /// Blocking work for the async layer (the store, git).
     pub pool: Pool,
     /// View computation and event reads for the screens, apart from `pool` so
@@ -65,6 +67,8 @@ pub struct Daemon {
     pub started_ms: u64,
     jobs: Mutex<HashMap<StepRunId, TaskId>>,
     emit_lock: Mutex<()>,
+    /// Release accounting snapshots (#1686), recomputed off the emit path.
+    release_accounts: crate::releases::accounting::Accounts,
     admitting: AtomicBool,
     admit_again: AtomicBool,
     /// When each queued task was first held back for a shared file (s398); the hold's clock.
@@ -354,6 +358,7 @@ impl Daemon {
             started_ms: now_ms(),
             jobs: Mutex::default(),
             emit_lock: Mutex::default(),
+            release_accounts: Default::default(),
             admitting: AtomicBool::new(false),
             admit_again: AtomicBool::new(false),
             file_held: Mutex::default(),
@@ -391,7 +396,8 @@ impl Daemon {
             ws_slow_closed: AtomicU64::new(0),
             defs: crate::defs::Defs::default(),
             broker,
-            accounts,
+            accounts: crate::providers::Accounts::new(accounts),
+            provider_tests: Default::default(),
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
@@ -458,6 +464,7 @@ impl Daemon {
                 crate::shed::spawn(&d);
             }
             d.recover();
+            crate::landing::abandon_left_behind(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
             d.spawn_compile_watch();
@@ -603,6 +610,11 @@ impl Daemon {
         self.tracker.pending(p)
     }
 
+    /// Open issues not taken that the owner may want to look at (intake), as of the last pass.
+    pub fn intake_candidates(&self, p: ProjectId) -> Vec<crate::tracker::Candidate> {
+        self.tracker.candidates(p)
+    }
+
     /// How often the project's tracker is asked, as the running poller has it.
     pub fn tracker_interval(&self, p: ProjectId) -> Option<u64> {
         self.tracker.interval(p)
@@ -616,6 +628,10 @@ impl Daemon {
     /// The landing queues (for the views, and for tests).
     pub fn landing(&self) -> &crate::landing::Landing {
         &self.landing
+    }
+
+    pub fn release_accounts(&self) -> &crate::releases::accounting::Accounts {
+        &self.release_accounts
     }
 
     pub fn world(&self) -> Result<std::sync::Arc<mason_engine::World>, StoreError> {
@@ -927,6 +943,7 @@ impl Daemon {
             let _ = self.store.release_numbers(task.0);
         }
         let _ = self.bus.send(appended.seq);
+        crate::releases::accounting::on_event(self, &kind_for_release);
         self.handle_effects(&appended.effects);
         self.admit();
         self.recover_failed(failing);
@@ -1833,6 +1850,7 @@ impl Daemon {
             if read_at.is_none_or(|t| t.elapsed() >= crate::hung::EVERY) {
                 read_at = Some(std::time::Instant::now());
                 crate::hung::check(&d, &mut tracker, now_ms());
+                crate::jobs::stop_overlong_runs(&d, now_ms());
                 crate::hostedcheck::stop_unwanted(&d);
                 crate::node_exec::keep_alive(&d);
                 crate::remote::reap_adopted(&d);

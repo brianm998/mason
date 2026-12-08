@@ -47,6 +47,9 @@ pub struct DaemonConfig {
     pub watch_tick: Duration,
     pub host_bin: PathBuf,
     pub mcp_bin: PathBuf,
+    /// The `mason` CLI the daemon runs for `POST /providers/{name}/test` (task 1647); `None`:
+    /// the one beside `mcp_bin`.
+    pub cli_bin: Option<PathBuf>,
     /// 0 picks a free loopback port (written to `daemon.json`).
     pub port: u16,
     /// LAN access (Part 16): off unless the owner turns it on.
@@ -1486,6 +1489,7 @@ impl DaemonConfig {
             watch_tick: Duration::from_secs(5),
             host_bin,
             mcp_bin,
+            cli_bin: None,
             port: 0,
             lan: LanCfg::default(),
             node: NodeCfg::default(),
@@ -2258,6 +2262,11 @@ pub struct TrackerCfg {
     /// When true an issue is imported only if it carries `label`, whoever filed it (a
     /// tracker shared with another pipeline). Default false: the owner's issues also import.
     pub require_label: bool,
+    /// Label globs (`*`): an unadmitted issue carrying one is counted as filtered and never
+    /// listed as an intake candidate. Default empty.
+    pub ignore_labels: Vec<String>,
+    /// Authors whose unadmitted issues are filtered the same way. Default empty.
+    pub ignore_authors: Vec<String>,
 }
 
 /// The extension named by `kind = "plugin:<name>"`, if that is what `kind` says.
@@ -2703,6 +2712,20 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
                 .as_bool()
                 .ok_or_else(|| format!("{id}: `[tracker] require_label` is `true` or `false`"))?,
         };
+        let list = |key: &str| -> Result<Vec<String>, String> {
+            let bad = || format!("{id}: `[tracker] {key}` is a list of strings");
+            match t.get(key) {
+                None => Ok(vec![]),
+                Some(v) => v
+                    .as_array()
+                    .ok_or_else(bad)?
+                    .iter()
+                    .map(|x| x.as_str().map(String::from).ok_or_else(bad))
+                    .collect(),
+            }
+        };
+        let ignore_labels = list("ignore_labels")?;
+        let ignore_authors = list("ignore_authors")?;
         let (api, repo, token) = if tracker_plugin.is_some() {
             (String::new(), String::new(), String::new())
         } else {
@@ -2718,6 +2741,8 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             webhook_secret: secret,
             import_as,
             require_label,
+            ignore_labels,
+            ignore_authors,
         });
     }
     if let Some(v) = table("services").and_then(|s| s.get("crash")) {
@@ -3281,6 +3306,27 @@ mod tests {
         for bad in ["require_label=\"yes\"\n", "require_label=3\n"] {
             let e = t(bad).unwrap_err();
             assert!(e.contains("[tracker] require_label"), "{e}");
+        }
+    }
+
+    #[test]
+    fn ignore_lists_default_empty_and_are_validated() {
+        let base = "path=\"/r\"\nbase=\"main\"\ntest=\"t\"\n[tracker]\nkind=\"github\"\nrepo=\"o/r\"\ntoken=\"env:X\"\n";
+        let t = |extra: &str| {
+            parse_project("p", &format!("{base}{extra}")).map(|p| {
+                let t = p.services.tracker.unwrap();
+                (t.ignore_labels, t.ignore_authors)
+            })
+        };
+        assert_eq!(t("").unwrap(), (vec![], vec![]));
+        let (l, a) = t("ignore_labels=[\"pipe:*\", \"wip\"]\nignore_authors=[\"bot\"]\n").unwrap();
+        assert_eq!(
+            (l, a),
+            (vec!["pipe:*".into(), "wip".into()], vec!["bot".into()])
+        );
+        for bad in ["ignore_labels=\"x\"\n", "ignore_authors=[1]\n"] {
+            let e = t(bad).unwrap_err();
+            assert!(e.contains("is a list of strings"), "{e}");
         }
     }
 

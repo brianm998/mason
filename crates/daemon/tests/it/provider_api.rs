@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Task 1647: the Providers screen's API. Each endpoint, ordering that keeps the owner's comments,
+//! the parser's own message for a bad add, and accounts reloaded with no restart. The stand-in
+//! `mason` for the test endpoint is a shell script; nothing touches the network.
+
+use crate::support::*;
+use mason_core::State;
+use mason_daemon::Daemon;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const PROVIDERS: &str = "# my accounts\n[provider.alpha]\nadapter = \"claude\"\nbilling = \"free\"\n\
+    priority = 2 # second\n\n# the spare\n[provider.beta]\nadapter = \"claude\"\nbilling = \"free\"\n\
+    priority = 1\n";
+
+fn call(d: &Arc<Daemon>, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let d = d.clone();
+    let method = method.to_string();
+    let path = path.to_string();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            use tower::ServiceExt;
+            let req = axum::http::Request::builder()
+                .method(method.as_str())
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let resp = mason_daemon::http::api_router(d)
+                .oneshot(req)
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        })
+}
+
+fn world(providers: &str) -> (Scratch, Arc<Daemon>) {
+    let s = Scratch::new("test -f hello.txt", happy_script());
+    std::fs::write(s.config_dir.join("providers.toml"), providers).unwrap();
+    s.write_project("scratch", "test -f hello.txt", "");
+    let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
+    (s, d)
+}
+
+fn names(d: &Daemon) -> Vec<String> {
+    mason_daemon::proxy::by_priority(d.accounts.get())
+        .iter()
+        .map(|a| a.name.clone())
+        .collect()
+}
+
+fn file(s: &Scratch) -> String {
+    std::fs::read_to_string(s.config_dir.join("providers.toml")).unwrap()
+}
+
+#[test]
+fn the_list_is_in_the_owners_order_with_a_description() {
+    let (_s, d) = world(PROVIDERS);
+    let (code, v) = call(&d, "GET", "/providers", Value::Null);
+    assert_eq!(code, 200, "{v}");
+    let rows = v["providers"].as_array().unwrap();
+    let got: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(got, ["beta", "alpha"]);
+    assert!(rows[0]["description"].as_str().unwrap().contains("tier"));
+    assert!(rows[0]["test"].is_null());
+    assert!(v["policy"].is_string());
+}
+
+#[test]
+fn the_adapters_say_what_each_needs() {
+    let (_s, d) = world(PROVIDERS);
+    let (code, v) = call(&d, "GET", "/providers/adapters", Value::Null);
+    assert_eq!(code, 200);
+    let rows = v["adapters"].as_array().unwrap();
+    let claude = rows.iter().find(|r| r["name"] == "claude").unwrap();
+    assert!(!claude["install"].as_str().unwrap().is_empty());
+    assert!(!claude["login"].as_str().unwrap().is_empty());
+    assert!(claude["billing"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("credits")));
+    assert_eq!(rows.len(), mason_daemon::adapter_registry::names().len());
+}
+
+#[test]
+fn ordering_rewrites_priority_and_keeps_comments_and_applies_at_once() {
+    let (s, d) = world(PROVIDERS);
+    assert_eq!(names(&d), ["beta", "alpha"]);
+    let (code, v) = call(
+        &d,
+        "POST",
+        "/providers/order",
+        json!({"order": ["alpha", "beta"]}),
+    );
+    assert_eq!(code, 200, "{v}");
+    let text = file(&s);
+    assert!(text.contains("# my accounts"), "{text}");
+    assert!(text.contains("# the spare"), "{text}");
+    assert!(text.contains("priority = 1 # second"), "{text}");
+    assert_eq!(names(&d), ["alpha", "beta"]);
+    // Naming too few accounts, or an unknown one, changes nothing.
+    let (code, v) = call(&d, "POST", "/providers/order", json!({"order": ["alpha"]}));
+    assert_eq!(code, 400);
+    assert!(
+        v["error"].as_str().unwrap().contains("every account"),
+        "{v}"
+    );
+    assert_eq!(file(&s), text);
+}
+
+#[test]
+fn an_invalid_add_gets_the_parsers_message_and_changes_nothing() {
+    let (s, d) = world(PROVIDERS);
+    let before = file(&s);
+    let (code, v) = call(
+        &d,
+        "POST",
+        "/providers",
+        json!({"name": "gamma", "adapter": "claude", "billing": "credits"}),
+    );
+    assert_eq!(code, 400);
+    assert!(
+        v["error"].as_str().unwrap().contains("monthly_credit_usd"),
+        "{v}"
+    );
+    let (code, v) = call(
+        &d,
+        "POST",
+        "/providers",
+        json!({"name": "gamma", "adapter": "nope", "billing": "free"}),
+    );
+    assert_eq!(code, 400);
+    assert!(v["error"].as_str().unwrap().contains("adapter"), "{v}");
+    let (code, _) = call(
+        &d,
+        "POST",
+        "/providers",
+        json!({"name": "alpha", "adapter": "claude", "billing": "free"}),
+    );
+    assert_eq!(code, 400, "a name already there");
+    assert_eq!(file(&s), before);
+    assert_eq!(d.accounts.len(), 2);
+}
+
+#[test]
+fn an_add_is_live_without_a_restart_and_returns_the_owners_steps() {
+    let (s, d) = world(PROVIDERS);
+    let (code, v) = call(
+        &d,
+        "POST",
+        "/providers",
+        json!({"name": "gamma", "adapter": "codex", "billing": "free", "priority": 0}),
+    );
+    assert_eq!(code, 200, "{v}");
+    let steps: Vec<&str> = v["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        steps.iter().any(|l| l.contains("Log it in yourself")),
+        "{steps:?}"
+    );
+    assert!(file(&s).contains("# my accounts"));
+    assert_eq!(names(&d), ["gamma", "beta", "alpha"]);
+    let limit = d.broker.limit(&mason_daemon::sched::llm_resource("gamma"));
+    assert!(limit.is_some_and(|n| n > 0), "the new account has sessions");
+    // The file is what a restart would read.
+    let again = mason_daemon::providers::load(&s.config_dir).unwrap();
+    assert_eq!(again.len(), 3);
+}
+
+#[test]
+fn a_remove_is_refused_while_a_session_runs_and_goes_through_after() {
+    let (s, d) = world(PROVIDERS);
+    let uses = [("llm:alpha".to_string(), 1)].into();
+    let lease = d.broker.lease_open("busy", &uses);
+    wait_for("the lease", 10, || {
+        matches!(
+            d.broker.lease_poll(lease),
+            mason_daemon::sched::LeaseState::Granted { .. }
+        )
+    });
+    let (code, v) = call(&d, "DELETE", "/providers/alpha", Value::Null);
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("running"), "{v}");
+    assert_eq!(d.accounts.len(), 2);
+    let (code, v) = call(&d, "DELETE", "/providers/beta", Value::Null);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(names(&d), ["alpha"]);
+    assert!(!file(&s).contains("beta"));
+    assert!(file(&s).contains("# my accounts"));
+    // It is still busy; and the last account could not go in any case (no accounts is not a
+    // configuration).
+    let (code, _) = call(&d, "DELETE", "/providers/alpha", Value::Null);
+    assert_eq!(code, 409);
+    let (code, _) = call(&d, "DELETE", "/providers/nobody", Value::Null);
+    assert_eq!(code, 404);
+}
+
+// The stand-in CLI is a sh script with Unix permissions; Windows has none yet, so it and the
+// tests that use it are Unix-only.
+#[cfg(unix)]
+fn stand_in_cli(s: &Scratch, body: &str) -> std::path::PathBuf {
+    let p = s.config_dir.join("fake-mason.sh");
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[cfg(unix)]
+fn wait_test(d: &Arc<Daemon>, name: &str) -> Value {
+    let mut last = Value::Null;
+    wait_for("the test to end", 60, || {
+        last = call(d, "GET", &format!("/providers/{name}/test"), Value::Null).1;
+        last["state"].as_str().is_some_and(|s| s != "running")
+    });
+    last
+}
+
+#[cfg(unix)]
+#[test]
+fn a_test_runs_the_cli_in_the_background_and_keeps_its_progress_and_result() {
+    let s = Scratch::new("test -f hello.txt", happy_script());
+    std::fs::write(s.config_dir.join("providers.toml"), PROVIDERS).unwrap();
+    s.write_project("scratch", "test -f hello.txt", "");
+    let cli = stand_in_cli(
+        &s,
+        "echo \"args: $*\"; echo \"config: $MASON_CONFIG_DIR\"; test \"$3\" = alpha",
+    );
+    let d = s.start_with(|c| c.cli_bin = Some(cli.clone()));
+    let (code, v) = call(&d, "POST", "/providers/alpha/test", json!({}));
+    assert_eq!(code, 200, "{v}");
+    let done = wait_test(&d, "alpha");
+    assert_eq!(done["state"], "passed", "{done}");
+    let lines = done["lines"].to_string();
+    assert!(lines.contains("provider test alpha"), "{lines}");
+    // The list carries the result too.
+    let (_, list) = call(&d, "GET", "/providers", Value::Null);
+    let row = list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "alpha")
+        .unwrap();
+    assert_eq!(row["test"]["state"], "passed");
+    // A failing command is a failed test, with its exit code.
+    let (code, _) = call(&d, "POST", "/providers/beta/test", json!({}));
+    assert_eq!(code, 200);
+    let done = wait_test(&d, "beta");
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(done["exit"], 1);
+    let (code, _) = call(&d, "POST", "/providers/nobody/test", json!({}));
+    assert_eq!(code, 404);
+}
+
+#[test]
+fn a_hand_edit_is_picked_up_by_a_reload() {
+    let (s, d) = world(PROVIDERS);
+    std::fs::write(
+        s.config_dir.join("providers.toml"),
+        format!("{PROVIDERS}\n[provider.delta]\nadapter = \"claude\"\nbilling = \"free\"\n"),
+    )
+    .unwrap();
+    assert_eq!(d.accounts.len(), 2);
+    assert_eq!(mason_daemon::provider_api::reload(&d).unwrap(), 3);
+    assert_eq!(d.accounts.len(), 3);
+}
+
+/// The exit test's flow in one process: add an account, put it first, test it, and a task lands
+/// on it, with the same daemon throughout.
+#[cfg(unix)]
+#[test]
+fn a_task_lands_on_an_account_added_while_the_daemon_runs() {
+    let s = Scratch::new("test -f hello.txt", happy_script());
+    std::fs::write(
+        s.config_dir.join("providers.toml"),
+        "[provider.base]\nadapter = \"claude\"\nbilling = \"free\"\n",
+    )
+    .unwrap();
+    s.write_project("scratch", "test -f hello.txt", "");
+    let cli = stand_in_cli(&s, "echo ok");
+    let d = s.start_with(|c| c.cli_bin = Some(cli.clone()));
+    let (code, v) = call(
+        &d,
+        "POST",
+        "/providers",
+        json!({"name": "fake", "adapter": "claude", "billing": "free"}),
+    );
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = call(
+        &d,
+        "POST",
+        "/providers/order",
+        json!({"order": ["fake", "base"]}),
+    );
+    assert_eq!(code, 200, "{v}");
+    call(&d, "POST", "/providers/fake/test", json!({}));
+    assert_eq!(wait_test(&d, "fake")["state"], "passed");
+    let t = file_task(&d, "Add a hello file");
+    wait_state(&d, t, State::Landed, 90);
+    assert_eq!(d.chosen_account(t).as_deref(), Some("fake"));
+}

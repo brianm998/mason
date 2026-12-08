@@ -1,0 +1,41 @@
+[
+ {
+  "method": "GET",
+  "url": "/releases?per_page=100",
+  "response": {
+   "status": 200,
+   "body": []
+  }
+ },
+ {
+  "method": "POST",
+  "url": "/releases",
+  "response": {
+   "status": 201,
+   "body": {
+    "id": 77,
+    "tag_name": "v1.0-7",
+    "name": "1.0 (build 7)",
+    "draft": true,
+    "prerelease": false,
+    "target_commitish": "1111111111111111111111111111111111111111"
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/releases?per_page=100",
+  "response": {
+   "status": 200,
+   "body": [
+    {
+     "id": 77,
+     "tag_name": "v1.0-7",
+     "name": "1.0 (build 7)",
+     "draft": true,
+     "target_commitish": "1111111111111111111111111111111111111111"
+    }
+   ]
+  }
+ }
+]

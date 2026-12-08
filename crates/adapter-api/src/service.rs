@@ -384,7 +384,7 @@ pub struct Blocker {
     pub open: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
     pub number: u64,
@@ -397,6 +397,12 @@ pub struct Item {
     pub open: bool,
     /// A pull request, not an issue (trackers list both together).
     pub is_pr: bool,
+    /// When the issue was filed, milliseconds since the epoch; 0 when the tracker does not say.
+    pub created_ms: u64,
+    /// When it last changed, milliseconds since the epoch; 0 when not said.
+    pub updated_ms: u64,
+    /// The issue's page, when the tracker has one; empty otherwise.
+    pub url: String,
 }
 
 /// One poll of a list: new content with its ETag, or "unchanged".
@@ -414,6 +420,11 @@ pub trait TrackerAdapter: Send + Sync {
     fn capabilities(&self) -> TrackerCaps;
     /// Every open item, and the items closed since the last listing, conditionally on `etag`.
     fn list(&self, etag: Option<&str>) -> Result<Listing, ApiError>;
+    /// The account the tracker's token belongs to, when the tracker can say. Its own issues
+    /// are not intake candidates.
+    fn own_login(&self) -> Option<String> {
+        None
+    }
     /// The page cap, when the last `list` stopped at it with open items unread. The caller
     /// raises an attention item that names it.
     fn page_cap_hit(&self) -> Option<usize> {

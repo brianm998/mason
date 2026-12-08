@@ -10218,6 +10218,31 @@ pub fn end_run_leases(d: &Arc<Daemon>, task: TaskId) {
     }
 }
 
+/// Stop the task `mason run` commands that have held `compile` or `test-suite` units too long
+/// while others wait (#1955). TERM, then KILL after the grace period, as [`end_run_leases`]
+/// does; the units are released and the client prints why. Returns what was stopped.
+pub fn stop_overlong_runs(d: &Arc<Daemon>, now_ms: u64) -> Vec<crate::sched::RunStop> {
+    let stops = d.broker.overlong_task_runs(now_ms);
+    for s in &stops {
+        let who = s.waiting.join(", ");
+        let cmd = s.label.split('`').nth(1).unwrap_or(&s.label).to_string();
+        tracing::warn!(
+            task = s.task.0, lease = s.id, label = %s.label, held_min = s.held_min,
+            waiting = %who,
+            "stopped `{cmd}` after {} min: {who} were waiting", s.held_min
+        );
+        let (d, id, pid) = (d.clone(), s.id, s.pid);
+        std::thread::spawn(move || {
+            crate::abandon::stop_command(pid, crate::abandon::grace(), || {
+                !d.broker.lease_holds(id)
+            });
+            d.broker.lease_close(id);
+            let _ = d.broker.take_stopped(id);
+        });
+    }
+    stops
+}
+
 #[cfg(test)]
 mod waited_again_tests {
     use super::waited_again_note;
