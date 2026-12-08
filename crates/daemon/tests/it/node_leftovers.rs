@@ -29,9 +29,10 @@ fn a_finished_jobs_detached_process_is_stopped_and_counted() {
             mirror.to_str().unwrap(),
         ],
     );
-    // A signed copy of a small binary, started from the slot and detached from the job.
+    // A signed copy of a small binary, started from the slot in a session of its own, so that the
+    // step host's stopping of the job's process group does not reach it.
     let command = "cp /bin/sleep ./leftover && { codesign -s - ./leftover 2>/dev/null || true; } \
-                   && { ./leftover 600 >/dev/null 2>&1 </dev/null & echo $! > leftover.pid; }";
+                   && { perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' ./leftover 600 >/dev/null 2>&1 </dev/null & echo $! > leftover.pid; }";
     let req = StartReq {
         id: "left-1".into(),
         project: "scratch".into(),
