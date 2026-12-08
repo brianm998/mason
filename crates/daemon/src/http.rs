@@ -132,6 +132,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         v["triage"] = crate::triage::view(d, t.id.0);
         v["owner_notes"] = json!(crate::ownernotes::list(&d.task_dir(t.id)));
         v["refine"] = crate::refine::view(d, t);
+        v["reply_wait"] = crate::replies::view(d, t, crate::daemon::now_ms());
         v["review_findings"] = json!(crate::reviewfindings::lines(&d.task_dir(t.id)));
         v["review_rounds"] = json!(crate::reviewrounds::lines(&d.task_dir(t.id)));
         v["review_cap"] = crate::reviewcap::view(d, t);
@@ -1333,7 +1334,14 @@ async fn owner_note_add(
                             ..Default::default()
                         };
                         match adapter.mirror(&item, &text) {
-                            Ok(()) => posted = json!(true),
+                            Ok(()) => {
+                                posted = json!(true);
+                                // The reporter is asked: the task waits for the answer.
+                                crate::replies::start_wait(
+                                    &d2.task_dir(TaskId(id)),
+                                    crate::daemon::now_ms(),
+                                );
+                            }
                             Err(e) => tracing::warn!(task = id, "posting the note failed: {e}"),
                         }
                     }
