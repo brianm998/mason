@@ -39,7 +39,7 @@ category = "landing"
 
 [suite.fast]
 command = "echo RAN-FAST; printf '1..1\\nok 1\\n'"
-dev_command = "echo RAN-FAST-DEV; printf '1..1\\nok 1\\n'"
+dev_command = "echo RAN-FAST-DEV {tests_for_change}; printf '1..1\\nok 1\\n'"
 parser = "tap"
 min_tests = 1
 level = "unit"

@@ -3470,8 +3470,8 @@ mod tests {
             !c.call("run_check", &json!({"name": "tests", "changed": "yes"}))
                 .ok
         );
-        // Only the accepted call got through.
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        // Only the accepted calls got through: the plain one and the diagnostic one.
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]
