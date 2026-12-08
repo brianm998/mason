@@ -136,6 +136,18 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         if states.iter().any(|x| x.as_deref() == Some("landed")) {
             break;
         }
+        if states.iter().all(|x| x.as_deref() == Some("failed")) {
+            let b = Store::open(s.data_dir.join("store.db"))
+                .unwrap()
+                .batches(None, 50)
+                .unwrap();
+            let why: Vec<_> = b
+                .iter()
+                .map(|b| (b.id, &b.phase, b.round, &b.note))
+                .collect();
+            let t: Vec<Value> = (0..2).map(|i| state_of(&s, i)).collect();
+            panic!("both failed: {why:?} {t:?}");
+        }
         assert!(Instant::now() < end, "nothing landed: {states:?}");
         std::thread::sleep(Duration::from_millis(100));
     }
