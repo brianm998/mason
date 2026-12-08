@@ -1685,6 +1685,20 @@ message FreezeLine {
   string reason = 2;
   uint64 fix_task = 3;
   uint64 since_ms = 4;
+  // The fix task's state ("proposed", "deferred", "failed", ...; empty: no fix task or not found).
+  string fix_task_state = 5;
+  // Who set the freeze: "post-land" or "ci" (the base branch's own CI).
+  string source = 6;
+  // The freeze in words, as the banner says it.
+  string text = 7;
+  // What the fix task is doing for the freeze, or what lifts it when there is none.
+  string fix_note = 8;
+  // True when the fix task waits for the owner (proposed or deferred): Approve is offered.
+  bool fix_needs_approval = 9;
+  // A CI freeze: the failing run on the base branch.
+  string run_url = 10;
+  // A CI freeze: the newest run since, e.g. "lifting: CI running on abc1234" (empty: none).
+  string lifting = 11;
 }
 
 message LandingView {
@@ -1730,6 +1744,9 @@ message ProjectLanding {
   uint32 max_size = 10;
   uint64 window_s = 11;
   uint32 parallel = 12;
+  // Every reason landing is held for this project, in order: freeze, takeover drain, pause,
+  // batch cap. Empty: nothing holds it.
+  repeated string holds = 13;
 }
 
 // A group of queued tasks that would form one batch (#1568). Built by the same rules as the

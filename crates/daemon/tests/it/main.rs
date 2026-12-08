@@ -88,6 +88,7 @@ mod landing_collect;
 mod landing_crash;
 mod landing_floor;
 mod landing_forget_red;
+mod landing_freeze_card;
 mod landing_hop;
 mod landing_known_red;
 mod landing_lint_split;

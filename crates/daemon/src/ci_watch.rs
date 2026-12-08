@@ -192,6 +192,18 @@ pub struct Saved {
     /// Why the last pass could not look, until one can.
     pub error: Option<String>,
     pub checked_at: u64,
+    /// The newest run of the base branch seen in the last pass, finished or not.
+    pub latest: Option<LatestRun>,
+}
+
+/// The newest CI run on the base branch: shown on a freeze as what may lift it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LatestRun {
+    pub sha: String,
+    pub url: String,
+    pub created_ms: u64,
+    /// `None`: still running.
+    pub conclusion: Option<String>,
 }
 
 fn opt(v: Option<u64>) -> Value {
@@ -242,8 +254,12 @@ pub fn encode(s: &Saved) -> String {
                    "proposed": f.proposed, "auto": f.auto, "url": f.url})
         })
         .collect();
-    json!({"workflows": wfs, "filed": filed, "error": s.error, "checked_at": s.checked_at})
-        .to_string()
+    let latest = s.latest.as_ref().map(|l| {
+        json!({"sha": l.sha, "url": l.url, "created_ms": l.created_ms, "conclusion": l.conclusion})
+    });
+    json!({"workflows": wfs, "filed": filed, "error": s.error, "checked_at": s.checked_at,
+           "latest": latest})
+    .to_string()
 }
 
 pub fn decode(text: &str) -> Saved {
@@ -252,6 +268,12 @@ pub fn decode(text: &str) -> Saved {
     let mut s = Saved {
         error: v["error"].as_str().map(String::from),
         checked_at: u(&v["checked_at"]),
+        latest: v["latest"].as_object().map(|_| LatestRun {
+            sha: v["latest"]["sha"].as_str().unwrap_or_default().to_string(),
+            url: v["latest"]["url"].as_str().unwrap_or_default().to_string(),
+            created_ms: u(&v["latest"]["created_ms"]),
+            conclusion: v["latest"]["conclusion"].as_str().map(String::from),
+        }),
         ..Saved::default()
     };
     for (w, wv) in v["workflows"].as_object().into_iter().flatten() {
@@ -478,6 +500,22 @@ pub fn migrate_keys(saved: &mut Saved, runs: &[ActionsRun]) -> Vec<String> {
     stale
 }
 
+/// What the card of a base-CI freeze shows: the failing run and the newest run since.
+/// Returns `(failing run url, failing sha, newest run)`.
+pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<LatestRun>) {
+    let s = load(d, project);
+    let red = s
+        .state
+        .workflows
+        .values()
+        .flat_map(|w| w.jobs.values())
+        .filter(|j| j.red && j.freeze)
+        .map(|j| j.last_red.clone())
+        .max_by_key(|r| r.at_ms)
+        .unwrap_or_default();
+    (red.url, red.sha, s.latest)
+}
+
 /// One look at the base branch's runs, one pass of the rules, and the filing and freezing that
 /// follow. State is kept only when everything it decided was done, so a failed pass is repeated.
 pub fn pass(
@@ -496,6 +534,12 @@ pub fn pass(
     let mut saved = load(d, &p.id);
     let runs = src.runs(&p.base)?;
     migrate_keys(&mut saved, &runs);
+    saved.latest = runs.iter().max_by_key(|a| a.created_ms).map(|a| LatestRun {
+        sha: a.sha.clone(),
+        url: a.url.clone(),
+        created_ms: a.created_ms,
+        conclusion: a.conclusion.clone(),
+    });
     let mut recs: Vec<RunRec> = runs
         .iter()
         .map(|a| RunRec {
