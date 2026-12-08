@@ -5,6 +5,7 @@
 //! `mason` for the test endpoint is a shell script; nothing touches the network.
 
 use crate::support::*;
+#[cfg(unix)]
 use mason_core::State;
 use mason_daemon::Daemon;
 use serde_json::{json, Value};

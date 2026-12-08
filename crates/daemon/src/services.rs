@@ -85,9 +85,10 @@ pub fn release(
         Some(ReleaseCfg::Script {
             command,
             watch,
+            dry_run_command,
             exit,
-        }) => Some(Arc::new(
-            mason_adapters::release_script::ScriptRelease::new(
+        }) => {
+            let mut s = mason_adapters::release_script::ScriptRelease::new(
                 &p.id,
                 command.clone(),
                 watch.clone(),
@@ -95,8 +96,10 @@ pub fn release(
                 &data_dir.join("releases"),
                 &p.path,
                 p.remote.clone(),
-            ),
-        )),
+            );
+            s.dry_run_command = dry_run_command.clone();
+            Some(Arc::new(s))
+        }
         Some(ReleaseCfg::Plugin { name }) => {
             let (l, m) = plugin_parts(p, "release", name)?;
             Some(Arc::new(PluginRelease::new(

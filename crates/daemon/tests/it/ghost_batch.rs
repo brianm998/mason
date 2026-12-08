@@ -40,3 +40,19 @@ fn the_start_sweep_abandons_unfinished_batches_without_any_task_landing() {
     assert!(b.finished_at.is_some(), "{b:?}");
     assert_eq!(b.phase, "abandoned");
 }
+
+#[test]
+fn a_verifying_batch_with_a_resume_record_is_left_for_the_reopen_decision() {
+    let w = world(LANDING, &[]);
+    let id = w.d.store.add_batch("scratch", "1,2", 1_000).unwrap();
+    w.d.store
+        .set_batch(id, "verifying", "", "", "", "", false, 2_000)
+        .unwrap();
+    w.d.store
+        .put_batch_resume(id, "scratch", "1:aa,2:bb", "base", 1, 2_000)
+        .unwrap();
+    landing::abandon_left_behind(&w.d);
+    let b = w.d.store.batch(id).unwrap().unwrap();
+    assert!(b.finished_at.is_none(), "{b:?}");
+    assert_eq!(b.phase, "verifying");
+}
