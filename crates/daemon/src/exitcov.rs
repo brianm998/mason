@@ -680,7 +680,25 @@ pub fn select(c: &Ctx) -> Selection {
     }
     let mut all: Option<String> = None;
     for d in c.diffs {
-        if is_runnable(&d.path) || d.path.starts_with("scripts/exit/") && d.path.ends_with(".sh") {
+        if d.path.starts_with("scripts/exit/") && d.path.ends_with(".sh") {
+            // The script itself was picked above. Scripts that opened it (a guard reading every
+            // exit script) run too; for a new file, those that enumerate its directory.
+            if d.status == Status::Added {
+                for s in dir_readers(map, &d.path) {
+                    picked
+                        .entry(s.to_string())
+                        .or_insert_with(|| "reads every file in scripts/exit/".to_string());
+                }
+            } else {
+                for s in touching_reads(map, &d.path) {
+                    picked
+                        .entry(s.to_string())
+                        .or_insert_with(|| format!("read {}", d.path));
+                }
+            }
+            continue;
+        }
+        if is_runnable(&d.path) {
             continue;
         }
         // A file the script opened (measured, not matched against text).
@@ -792,6 +810,24 @@ fn touching_reads<'a>(map: &'a ExitMap, path: &'a str) -> impl Iterator<Item = &
     map.scripts
         .iter()
         .filter(move |(_, e)| e.reads.contains(path))
+        .map(|(p, _)| p.as_str())
+}
+
+/// The scripts that opened at least two files of `path`'s directory and at least half as many as
+/// the map holds scripts: they enumerate the directory, so a new file there is read by them.
+fn dir_readers<'a>(map: &'a ExitMap, path: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let total = map.scripts.len();
+    map.scripts
+        .iter()
+        .filter(move |(_, e)| {
+            let n = e
+                .reads
+                .iter()
+                .filter(|r| r.rsplit_once('/').is_some_and(|(d, _)| d == dir))
+                .count();
+            n >= 2 && n * 2 >= total
+        })
         .map(|(p, _)| p.as_str())
 }
 
@@ -1453,6 +1489,46 @@ mod tests {
             picked(&run(deleted, Some(&map()), &BTreeSet::new())),
             ["s1.sh", "s2.sh"]
         );
+    }
+
+    #[test]
+    fn exit_script_changes_select_the_scripts_that_read_them() {
+        let mut m = map();
+        m.scripts.insert(
+            "scripts/exit/s1.sh".into(),
+            entry(1, &[], &[], &["scripts/exit/s2.sh", "scripts/exit/s3.sh"]),
+        );
+        let mut sc = scripts();
+        sc.insert("scripts/exit/s9.sh".into(), 9);
+        let go = |diff: &str| {
+            let diffs = parse_diff(diff);
+            let read = |_: &str, _: bool| None;
+            let s = select(&Ctx {
+                map: Some(&m),
+                scripts: &sc,
+                diffs: &diffs,
+                moved: Some(&BTreeSet::new()),
+                tracked: &[],
+                read: &read,
+            });
+            s.picked
+                .into_iter()
+                .map(|(k, v)| (k.trim_start_matches("scripts/exit/").to_string(), v))
+                .collect::<Vec<_>>()
+        };
+        let edit = "diff --git a/scripts/exit/s2.sh b/scripts/exit/s2.sh\n--- a/scripts/exit/s2.sh\n+++ b/scripts/exit/s2.sh\n@@ -1 +1 @@\n-a\n+b\n";
+        let got = go(edit);
+        let names: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["s1.sh", "s2.sh"]);
+        assert_eq!(got[0].1, "read scripts/exit/s2.sh");
+        let new = "diff --git a/scripts/exit/s9.sh b/scripts/exit/s9.sh\nnew file mode 100755\n--- /dev/null\n+++ b/scripts/exit/s9.sh\n@@ -0,0 +1 @@\n+echo\n";
+        let got = go(new);
+        let names: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["s1.sh", "s9.sh"]);
+        assert_eq!(got[0].1, "reads every file in scripts/exit/");
+        // A new Rust file still selects nothing.
+        let rs = "diff --git a/crates/x/src/new.rs b/crates/x/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n";
+        assert!(go(rs).is_empty());
     }
 
     #[test]
