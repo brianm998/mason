@@ -143,6 +143,7 @@ pub mod releases;
 pub mod remote;
 pub mod remote_runs;
 pub mod rename;
+pub mod reopen;
 pub mod repeatred;
 pub mod report;
 pub mod rerun;
