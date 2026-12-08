@@ -448,6 +448,31 @@ pub fn beat_message(suite: &str, jobs: &[Job]) -> String {
     format!("batch: {suite} on GitHub: {}", github_activity(jobs, false))
 }
 
+/// The message a task's own run shows while it is out on GitHub (not a landing batch's).
+pub fn task_beat_message(suite: &str, jobs: &[Job]) -> String {
+    format!("{suite} on GitHub: {}", github_activity(jobs, false))
+}
+
+/// A poll of a task's GitHub run answered: the step's row says what the run is doing and counts
+/// the poll as activity, so "no output for" means GitHub showed no change.
+pub fn task_beat(
+    d: &Arc<Daemon>,
+    run: mason_core::StepRunId,
+    suite: &str,
+    jobs: &[Job],
+    every_ms: u64,
+) {
+    let message = task_beat_message(suite, jobs);
+    d.progress_report(run, |p, now| beat(p, &message, now, every_ms));
+}
+
+/// A phase or wait text of a task's run (waiting for runner units, queued on GitHub): shown on
+/// the step's row, and a change of it is activity.
+pub fn task_phase(d: &Arc<Daemon>, run: mason_core::StepRunId, suite: &str, text: &str) {
+    let message = format!("{suite}: {text}");
+    d.progress_report(run, |p, now| p.set_message(&message, now));
+}
+
 /// A poll of the GitHub run `run_id` got an answer. When it is a landing batch's, each member's
 /// landing record says what the run is doing and is heartbeated.
 pub fn github_beat(d: &Arc<Daemon>, run_id: &str, suite: &str, jobs: &[Job], every_ms: u64) {
@@ -499,6 +524,22 @@ mod tests {
             steps_total: 7,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_task_beat_names_the_job_step_and_counts_as_activity() {
+        let m = task_beat_message("cargo-workspace", &[job("running", "cargo test", 4)]);
+        assert_eq!(m, "cargo-workspace on GitHub: step 4 of 7 (cargo test)");
+        let mut p = Progress::default();
+        assert_ne!(beat(&mut p, &m, 5_000, 10_000), Change::None);
+        assert_eq!(p.updated_at_ms, 5_000);
+        assert_eq!(p.message, m);
+    }
+
+    #[test]
+    fn a_task_beat_while_queued_says_so_not_no_output() {
+        let m = task_beat_message("s", &[job("queued", "", 0)]);
+        assert!(m.contains("waiting for a runner"), "{m}");
     }
 
     #[test]

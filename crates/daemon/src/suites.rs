@@ -1087,6 +1087,18 @@ fn run_remote(
         rm::Grant::borrowed_given_up(giver)
     };
     grant.note_hold(&rm::holds_dir(&d.cfg.hosts_dir()), &spec.id);
+    // A task's own run: its step's row shows each poll and wait, and its suite count follows the
+    // result (#2108).
+    if let (Some(step), Some(w)) = (run, watch) {
+        let (dd, name) = (d.clone(), w.name.clone());
+        site.on_poll = Some(Arc::new(move |_id, _suite, jobs, every_ms| {
+            crate::batch_progress::task_beat(&dd, step, &name, &rm::job_view(jobs), every_ms);
+        }));
+        let (dd, name) = (d.clone(), w.name.clone());
+        site.on_phase = Some(Arc::new(move |t: &str| {
+            crate::batch_progress::task_phase(&dd, step, &name, t);
+        }));
+    }
     let _hold = rm::HoldGuard::new(
         &d.cfg.hosts_dir(),
         &spec,
@@ -1119,7 +1131,22 @@ fn run_remote(
                 resumed: None,
                 ran_on: None,
             }),
-            Some(rm::Outcome::Done(f)) => Some(remote_ran(f, watch)),
+            Some(rm::Outcome::Done(f)) => {
+                let ran = remote_ran(f, watch);
+                if let (Some(step), Some(s)) = (run, watch) {
+                    if s.plugin_parser.is_none() {
+                        if let Some(r) = parse(s.parser, &ran.output, s) {
+                            let n = r.executed() as u64;
+                            d.progress_sub(step, &s.name, None, |x| {
+                                x.unit = "tests".into();
+                                x.done = Figure::counted(n);
+                                x.total = Figure::counted(n);
+                            });
+                        }
+                    }
+                }
+                Some(ran)
+            }
         },
     )
 }
