@@ -1324,7 +1324,32 @@ pub fn follow(
             return Err(Fail::Environmental(why));
         }
     }
-    if !bound && (finished.code != 0 || finished.signal != 0) {
+    // A job cut off at its limit that named no failing test and left none running says nothing
+    // of the code (#2028): it is made again once somewhere else, and never charged to the task.
+    let cut_off = !bound && is_no_result(finished.timed_out, &finished.output);
+    if cut_off {
+        record_no_result(
+            &d.cfg.hosts_dir(),
+            &name,
+            &spec.project,
+            &spec.suite,
+            &spec.id,
+        );
+        if first_no_result(&spec.id) {
+            let why = format!(
+                "node {name} cut `{}` off at its limit of {} s before any test failed",
+                spec.suite,
+                spec.limit.as_secs()
+            );
+            let _ = std::fs::write(dir.join(format!("{}.where", spec.id)), format!("{why}\n"));
+            _ended.outcome.set("cancelled");
+            let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+            let _ = std::fs::remove_file(&rec_path);
+            return Err(Fail::Environmental(why));
+        }
+        forget_no_result(&spec.id);
+    }
+    if !bound && !cut_off && (finished.code != 0 || finished.signal != 0) {
         note_node_red(dir, &spec.id, &spec.suite, &rec.nid);
     }
     // Kept on disk before the node is told it may forget the job: a replay of the call after a
@@ -1333,6 +1358,56 @@ pub fn follow(
     let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
     let _ = std::fs::remove_file(&rec_path);
     Ok(Outcome::Done(finished))
+}
+
+/// Is a finished node job no result (#2028)? It reached its limit, no failing test is named
+/// and no test is left running. A named failure, or tests that started and never finished, is
+/// a result, as on GitHub. Pure.
+pub fn is_no_result(timed_out: bool, output: &str) -> bool {
+    timed_out
+        && crate::rerun::failing_names(output).is_empty()
+        && crate::suites::still_running(output).is_empty()
+}
+
+/// What the answer says of a second run that was cut off the same way.
+pub fn no_result_answer(limit_s: u64) -> String {
+    format!(
+        "no result: the run was cut off at its limit of {limit_s} s before any test failed; run it again"
+    )
+}
+
+fn seen_no_result() -> &'static Mutex<std::collections::HashSet<String>> {
+    static S: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// True the first time run `id` has no result: it is made again once.
+fn first_no_result(id: &str) -> bool {
+    seen_no_result()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string())
+}
+
+fn forget_no_result(id: &str) {
+    seen_no_result()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+}
+
+/// One line per node no-result in `<hosts>/node-no-result.tsv`: time, node, project, suite key,
+/// run. Placement by run time counts them.
+fn record_no_result(hosts: &Path, node: &str, project: &str, suite: &str, run: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(hosts);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(hosts.join("node-no-result.tsv"))
+    {
+        let _ = writeln!(f, "{}\t{node}\t{project}\t{suite}\t{run}", now_ms());
+    }
 }
 
 /// How long into a phase a missing tool still shows: a command that ran longer than this did
@@ -1453,6 +1528,19 @@ pub fn node_of_red(task_dir: &Path, run: u64, scope: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_off_node_job_that_names_no_test_is_no_result() {
+        assert!(is_no_result(true, "Compiling foo\n"));
+        assert!(!is_no_result(true, "test a::b ... FAILED\n"));
+        assert!(!is_no_result(
+            true,
+            "test a::slow has been running for over 60 seconds\n"
+        ));
+        assert!(!is_no_result(false, "Compiling foo\n"));
+        assert!(no_result_answer(3600)
+            .starts_with("no result: the run was cut off at its limit of 3600 s"));
+    }
 
     #[test]
     fn a_missing_tool_at_the_start_is_the_machines_and_other_reds_are_the_runs() {
