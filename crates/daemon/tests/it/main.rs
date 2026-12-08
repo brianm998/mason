@@ -225,6 +225,7 @@ mod suites_schedule;
 mod sweep;
 mod takeover_cost;
 mod takeover_drain;
+mod takeover_survivors;
 mod targets;
 mod task_priority;
 mod task_run_hold;

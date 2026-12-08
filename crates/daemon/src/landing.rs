@@ -229,6 +229,9 @@ struct State {
     /// While draining: batches go on forming and running, because a takeover reopens a batch in
     /// its first verification instead of abandoning it ([`crate::reopen`]).
     survive: bool,
+    /// While draining: checks and suites whose run a restart finds again (GitHub, node, step
+    /// host) are not held at their door (#2090).
+    work_survives: bool,
     /// Batches of a dead daemon that may be reopened, per project, until their tasks rejoin
     /// the queue (or cannot).
     offers: HashMap<ProjectId, Vec<crate::reopen::Offer>>,
@@ -412,10 +415,16 @@ impl Landing {
             let mut g = self.lock();
             g.draining = on;
             g.survive = false;
+            g.work_survives = false;
             g.drain_work = None;
             g.admitted.clear();
         }
         self.wake();
+    }
+
+    /// While draining: let checks and suites that survive a restart start at their door.
+    pub fn set_work_survives(&self, on: bool) {
+        self.lock().work_survives = on;
     }
 
     /// While draining: let batches form and run on, as the takeover reopens them.
@@ -479,7 +488,7 @@ impl Landing {
     /// long? Not one that fits the work window; one of unknown length is always held.
     pub fn holds_work(&self, expected: Option<Duration>) -> bool {
         let g = self.lock();
-        g.draining && !crate::drainfill::admits(g.drain_work, expected)
+        g.draining && !g.work_survives && !crate::drainfill::admits(g.drain_work, expected)
     }
 
     /// While draining: may a batch start in `p` now? Only with no batch running there and one
