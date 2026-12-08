@@ -1161,9 +1161,9 @@ mod tests {
             why: String::new(),
             failed_at: 5,
         };
-        assert!(!settled(&[row("waiting")], 5, "step_failed"));
-        assert!(settled(&[row("session")], 5, "step_failed"));
-        assert!(!settled(&[row("session")], 6, "step_failed"));
-        assert!(!settled(&[row("session")], 5, "gave_up"));
+        assert!(!settled(&[row("waiting")], &[], false, 5, "step_failed"));
+        assert!(settled(&[row("handoff")], &[], false, 5, "step_failed"));
+        assert!(!settled(&[row("handoff")], &[], false, 6, "step_failed"));
+        assert!(!settled(&[row("handoff")], &[], false, 5, "gave_up"));
     }
 }

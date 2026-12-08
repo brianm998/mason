@@ -127,7 +127,11 @@ fn a_session_with_a_diagnosis_for_the_failure_is_not_lost() {
 #[test]
 fn a_second_lost_session_hands_off_without_a_third_start() {
     let (s, d, t, at) = failed();
-    for (decision, why) in [("session", "looks"), ("lost", "again"), ("session", "looks")] {
+    for (decision, why) in [
+        ("session", "looks"),
+        ("lost", "again"),
+        ("session", "looks"),
+    ] {
         d.store
             .add_recovery(t.0, "step_failed", decision, why, at, 1)
             .unwrap();
