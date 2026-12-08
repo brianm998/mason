@@ -262,6 +262,13 @@ and `mason release downloads <project> [--train T] [--by ...] [--release TAG] [-
 turn the download snapshots into totals per release and asset, a "before tracking began" figure,
 and UTC buckets by platform. History starts at the first snapshot; see decision 1786.
 
+### Downloads in the protocol (D4)
+
+`ViewKind DOWNLOADS` (with `Subscribe.project`, `downloads_by` = day|week|month, `downloads_other`)
+carries the same report as the route. `TrainReleases.downloads` (total, last 7 and 30 days, a
+30-day sparkline) and `ReleaseView.downloads` (per-asset counts, day, week and month totals) are
+unset for a project with no GitHub repo. Decision 1858.
+
 ## Announcements
 
 Optional, per train, in the project's registration file (not the repository):

@@ -5,7 +5,8 @@
 #  2. A candidate red with a test failure is sent back with one CI trigger.
 #  3. On recorded GitHub responses: timed_out and a shutdown-signal log are infrastructure,
 #     a compile error and a failed XCTest assertion are real, a mix is not rerun, logs are
-#     fetched for failed jobs only and without the token at the redirect target.
+#     fetched for failed jobs only and without the token at the redirect target; with the judge
+#     off nothing is judged, and a failed job's log is still kept for the task.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo build -q --workspace --bins
@@ -27,7 +28,7 @@ for n in a_timed_out_job_is_infrastructure_without_fetching_its_log \
   a_mix_names_each_job_and_only_the_failure_job_has_its_log_fetched \
   a_job_cancelled_with_no_step_run_never_got_a_runner \
   a_log_that_cannot_be_fetched_counts_as_a_real_failure \
-  with_the_judge_off_no_log_is_requested_and_no_job_is_reported; do
+  with_the_judge_off_nothing_is_judged_but_the_log_is_kept_for_the_task; do
   t mason-adapters github "$n"
 done
 echo "s153 OK"

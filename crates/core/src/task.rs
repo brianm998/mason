@@ -195,6 +195,9 @@ pub struct Task {
     pub force_explore: bool,
     /// What the refine pass is doing with a proposed task from the tracker (#1749).
     pub refine: Option<RefineMark>,
+    /// The tasks an approved split made out of this one (#1750). The task is then an umbrella:
+    /// `Canceled`, never worked on, its reason "split into #a, #b".
+    pub split_into: Vec<TaskId>,
     /// When the task was first admitted (#1273). Every queue orders work of one priority by it,
     /// earliest first. Send-backs, retries, takeovers and moves between states keep it; a
     /// canceled task that is revived gets a new one. `None` until the first admission.

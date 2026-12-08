@@ -49,6 +49,9 @@ struct Sub {
     row_bodies: bool,
     /// The release build for the Release view (0: none).
     release: u64,
+    /// The bucket width and the other-releases switch of the Downloads view.
+    downloads_by: String,
+    downloads_other: bool,
     /// The monitor's selected projects, for the landing cards (empty: all).
     projects: Vec<String>,
     /// The owner chat session whose updates are pushed (0: none).
@@ -66,6 +69,8 @@ impl Default for Sub {
             disk_span_ms: 0,
             row_bodies: false,
             release: 0,
+            downloads_by: String::new(),
+            downloads_other: false,
             projects: vec![],
             session: 0,
         }
@@ -174,6 +179,8 @@ fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     let mut ctx = Ctx::new(d, &w);
     ctx.row_bodies = sub.row_bodies;
     ctx.release = sub.release;
+    ctx.downloads_by = sub.downloads_by.clone();
+    ctx.downloads_other = sub.downloads_other;
     ctx.projects = sub.projects.clone();
     let views = sub
         .views
@@ -327,6 +334,8 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                     disk_span_ms: sub.disk_span_ms,
                     row_bodies: sub.row_bodies,
                     release: sub.release,
+                    downloads_by: sub.downloads_by.clone(),
+                    downloads_other: sub.downloads_other,
                     projects: sub.projects.clone(),
                     session: sub.session,
                 },
@@ -478,6 +487,8 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                             disk_span_ms: s.disk_span_ms,
                             row_bodies: s.row_bodies,
                             release: s.release,
+                            downloads_by: s.downloads_by,
+                            downloads_other: s.downloads_other,
                             projects: s.projects,
                             session: s.session,
                         });
@@ -488,6 +499,9 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                             !old.views.contains(k)
                                 || (*k == ViewKind::TaskDetail && old.task != sub.task)
                                 || (*k == ViewKind::Release && old.release != sub.release)
+                                || (*k == ViewKind::Downloads
+                                    && (old.downloads_by != sub.downloads_by
+                                        || old.downloads_other != sub.downloads_other))
                                 || (*k == ViewKind::Editor && old.editor_step != sub.editor_step)
                                 || (*k == ViewKind::CpuHistory && old.cpu_span_ms != sub.cpu_span_ms)
                                 || (*k == ViewKind::DiskHistory && old.disk_span_ms != sub.disk_span_ms)
@@ -782,6 +796,8 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             disk_span_ms: sub.disk_span_ms,
             row_bodies: sub.row_bodies,
             release: sub.release,
+            downloads_by: sub.downloads_by.clone(),
+            downloads_other: sub.downloads_other,
             projects: sub.projects.clone(),
             session: sub.session,
         },

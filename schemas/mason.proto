@@ -65,6 +65,9 @@ enum ViewKind {
   RELEASES = 10;
   // One build of a train; `Subscribe.release` picks it.
   RELEASE = 11;
+  // The download counts of a project's GitHub releases (release-downloads D4);
+  // `Subscribe.project` picks it, `downloads_by` and `downloads_other` shape it.
+  DOWNLOADS = 12;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -91,6 +94,10 @@ message Subscribe {
   uint64 session = 9;
   // The release build for RELEASE (0: none). Additive (#1690).
   uint64 release = 10;
+  // The bucket width for DOWNLOADS: `day`, `week` or `month` (empty: day). Additive (D4).
+  string downloads_by = 11;
+  // DOWNLOADS also lists the releases that are no train's or version's (CI data). Additive (D4).
+  bool downloads_other = 12;
 }
 
 message Ping {
@@ -494,6 +501,7 @@ message View {
     DiskHistory disk_history = 9;
     ReleasesView releases = 10;
     ReleaseView release = 11;
+    Downloads downloads = 12;
   }
 }
 
@@ -2207,6 +2215,9 @@ message TrainReleases {
   ReleaseNow release_now = 12;
   // Why the numbers are missing, when they are.
   string problem = 13;
+  // Download numbers of this train's releases on GitHub; unset when the project has no
+  // GitHub repo. Additive (D4).
+  DownloadsSummary downloads = 14;
 }
 
 message ReleasesView {
@@ -2278,4 +2289,108 @@ message ReleaseView {
   uint64 created_ms = 21;
   // False when no build has this id.
   bool found = 22;
+  // Download counts of this build's draft and its assets; unset when the project has no
+  // GitHub repo. Additive (D4).
+  BuildDownloads downloads = 23;
+}
+
+// A train's downloads for the Releases card. Day and week figures are UTC; history starts at
+// MASON's first snapshot, so earlier downloads are not in last_7d, last_30d or daily_30.
+message DownloadsSummary {
+  uint64 total = 1;
+  uint64 last_7d = 2;
+  uint64 last_30d = 3;
+  // 30 entries, the oldest UTC day first, the last being the day of `as_of_ms`.
+  repeated uint32 daily_30 = 4;
+  // The last poll of GitHub (0: none yet).
+  uint64 as_of_ms = 5;
+  // The first snapshot (0: none yet).
+  uint64 tracking_since_ms = 6;
+}
+
+message DownloadAsset {
+  uint64 id = 1;
+  string name = 2;
+  // `macos`, `windows`, `linux` or `other`.
+  string platform = 3;
+  uint64 total = 4;
+  uint64 before_tracking = 5;
+  uint64 since_tracking = 6;
+  int64 corrections = 7;
+  uint64 lowered = 8;
+}
+
+message DownloadRelease {
+  uint64 id = 1;
+  string repo = 2;
+  string tag = 3;
+  // `train`, `versioned` or `other`.
+  string class = 4;
+  string train = 5;
+  string version = 6;
+  // 0: none.
+  uint64 build = 7;
+  bool legacy = 8;
+  // `YYYY-MM-DD` (UTC), empty when GitHub gave none.
+  string published = 9;
+  uint64 total = 10;
+  uint64 before_tracking = 11;
+  uint64 since_tracking = 12;
+  int64 corrections = 13;
+  uint64 last_7d = 14;
+  uint64 last_30d = 15;
+  uint64 lowered = 16;
+  repeated DownloadAsset assets = 17;
+}
+
+// Downloads gained in one bucket, by platform.
+message DownloadBucket {
+  // `YYYY-MM-DD`: the day, the Monday or the first of the month.
+  string start = 1;
+  uint64 macos = 2;
+  uint64 windows = 3;
+  uint64 linux = 4;
+  uint64 other = 5;
+  uint64 total = 6;
+}
+
+message DownloadPlatforms {
+  uint64 macos = 1;
+  uint64 windows = 2;
+  uint64 linux = 3;
+  uint64 other = 4;
+}
+
+// The DOWNLOADS view: the numbers behind GET /releases/downloads.
+message Downloads {
+  string project = 1;
+  // `day`, `week` or `month`.
+  string by = 2;
+  uint64 as_of_ms = 3;
+  // `YYYY-MM-DD` of the first snapshot, empty when there is none.
+  string tracking_since = 4;
+  repeated DownloadRelease releases = 5;
+  repeated DownloadBucket buckets = 6;
+  DownloadPlatforms platforms = 7;
+  // Downloads of the shown releases before tracking began.
+  uint64 before_tracking = 8;
+  // Releases left out because they are no train's or version's (CI data).
+  uint32 hidden_other = 9;
+  repeated string notes = 10;
+  // True when `Subscribe.downloads_other` was set.
+  bool other = 11;
+  // False when the project has no GitHub repo.
+  bool has_repo = 12;
+}
+
+message BuildDownloads {
+  uint64 total = 1;
+  // Downloads gained in the UTC day, week (from Monday) and month of `as_of_ms`.
+  uint64 day_total = 2;
+  uint64 week_total = 3;
+  uint64 month_total = 4;
+  // The draft's assets by name.
+  repeated DownloadAsset assets = 5;
+  uint64 as_of_ms = 6;
+  uint64 tracking_since_ms = 7;
 }

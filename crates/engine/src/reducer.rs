@@ -112,6 +112,7 @@ fn file_task(
         approved: false,
         force_explore: false,
         refine: None,
+        split_into: vec![],
         started_at: None,
     };
     w.tasks.insert(id, task);
@@ -130,6 +131,7 @@ fn name(k: &EventKind) -> &'static str {
         Approved { .. } => "Approved",
         ApprovedRefined { .. } => "ApprovedRefined",
         RefineMarked { .. } => "RefineMarked",
+        TaskSplit { .. } => "TaskSplit",
         Rejected { .. } => "Rejected",
         Deferred { .. } => "Deferred",
         Undeferred { .. } => "Undeferred",
@@ -254,6 +256,14 @@ pub fn reduce_in_place(
             touched.tasks.push(id);
         }
     }
+    // A split files several tasks besides its own: they are touched too.
+    if matches!(event.kind, EventKind::TaskSplit { .. }) {
+        for e in &fx {
+            if let Effect::TaskCreated { task } = e {
+                touched.tasks.push(*task);
+            }
+        }
+    }
     for task in w.refresh(&mut touched.tasks) {
         fx.push(Effect::WakeScheduler { task });
     }
@@ -296,6 +306,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ReleasePlanCancelled { .. } => None,
         OwnerActionTicked { task, .. }
         | Approved { task }
+        | TaskSplit { parent: task, .. }
         | Rejected { task }
         | Deferred { task }
         | Undeferred { task }
@@ -616,6 +627,37 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             t.approved = true;
             t.explored = true;
             t.refine = None;
+        }
+        E::TaskSplit { parent, parts } => {
+            let from = get(w, *parent)?.state;
+            if !matches!(from, S::Proposed | S::Deferred) || parts.is_empty() {
+                return Err(illegal(from, k));
+            }
+            let (project, trust) = {
+                let t = get(w, *parent)?;
+                (t.project, t.trust)
+            };
+            if parts
+                .iter()
+                .enumerate()
+                .any(|(i, p)| p.after.iter().any(|a| *a >= i))
+            {
+                return Err(illegal(from, k));
+            }
+            let mut made: Vec<TaskId> = vec![];
+            for p in parts {
+                let blockers: Vec<TaskId> = p.after.iter().map(|a| made[*a]).collect();
+                let id = file_task(
+                    w, fx, project, &p.title, &p.body, p.priority, trust, true, false, &blockers,
+                    None,
+                )?;
+                w.tasks.get_mut(&id).expect("exists").approved = true;
+                made.push(id);
+            }
+            let t = w.tasks.get_mut(parent).expect("exists");
+            t.state = S::Canceled;
+            t.refine = None;
+            t.split_into = made;
         }
         E::RefineMarked { task, mark } => {
             let from = get(w, *task)?.state;

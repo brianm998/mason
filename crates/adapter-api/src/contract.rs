@@ -1810,6 +1810,16 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
     }
 }
 
+/// The marker the updater writes in the data directory before it execs the new daemon and the
+/// new daemon removes once it serves: while it exists `mason-mcp` waits for the controller
+/// socket for every tool (#2087). `sock` is a contract socket (`<data>/s/<key>.sock`).
+pub fn takeover_marker_for(sock: &Path) -> Option<PathBuf> {
+    Some(sock.parent()?.parent()?.join(TAKEOVER_MARKER))
+}
+
+/// The marker's file name in the data directory.
+pub const TAKEOVER_MARKER: &str = "takeover";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolReply {
     pub ok: bool,
@@ -2045,6 +2055,24 @@ struct Inner {
     stop: AtomicBool,
     /// Calls being answered right now.
     in_flight: std::sync::atomic::AtomicUsize,
+    /// The answers given to calls that carry a `call_id` (see [`ContractHandle::call_once`]).
+    replies: Replies,
+}
+
+/// What is known of a call id: being answered, or answered.
+#[derive(Clone)]
+enum Seen {
+    Pending,
+    Done(ToolReply),
+}
+
+/// The answer given to each call id of the run, kept in a file so that it survives a
+/// controller restart.
+#[derive(Default)]
+struct Replies {
+    map: Mutex<std::collections::HashMap<String, Seen>>,
+    cv: std::sync::Condvar,
+    file: Mutex<Option<PathBuf>>,
 }
 
 /// Counts a call while it is being answered.
@@ -2090,6 +2118,7 @@ impl ContractHandle {
             sock: Mutex::new(None),
             stop: AtomicBool::new(false),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
+            replies: Replies::default(),
         }))
     }
 
@@ -2248,6 +2277,87 @@ impl ContractHandle {
     /// An agent waiting on one is not silent, however long it takes.
     pub fn call_in_flight(&self) -> bool {
         self.0.in_flight.load(Ordering::SeqCst) > 0
+    }
+
+    /// Keep the answers to calls that carry a `call_id` in `file` (one JSON line each), and
+    /// load those a former controller left there. A replay of such a call, after the
+    /// controller went away before the agent had the answer, gets the same answer and is not
+    /// applied again.
+    pub fn set_replay_file(&self, file: &Path) {
+        let mut map = self.0.replies.map.lock().unwrap_or_else(|e| e.into_inner());
+        for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if let Some(id) = v["id"].as_str() {
+                map.insert(
+                    id.to_string(),
+                    Seen::Done(ToolReply {
+                        ok: v["ok"].as_bool().unwrap_or(false),
+                        text: v["text"].as_str().unwrap_or_default().to_string(),
+                    }),
+                );
+            }
+        }
+        *self
+            .0
+            .replies
+            .file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(file.to_path_buf());
+    }
+
+    /// Answer a call once per `call_id`: a call whose id was answered gets that answer again
+    /// and is not applied; one being answered waits for it; a new id is a first call. A call
+    /// with no id, and `run_check` (which continues a call by its id itself, #1051), pass
+    /// straight through.
+    fn call_once(&self, tool: &str, args: &Value) -> ToolReply {
+        let id = (tool != "run_check" && tool != HOOK_EDIT)
+            .then(|| CheckScope::from_args(args).call)
+            .flatten();
+        let Some(id) = id else {
+            return self.call(tool, args);
+        };
+        // The id is not part of the call.
+        let mut bare = args.clone();
+        if let Some(o) = bare.as_object_mut() {
+            o.remove("call_id");
+        }
+        let r = &self.0.replies;
+        {
+            let mut map = r.map.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match map.get(&id) {
+                    Some(Seen::Done(reply)) => return reply.clone(),
+                    Some(Seen::Pending) => {
+                        map = r.cv.wait(map).unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => {
+                        map.insert(id.clone(), Seen::Pending);
+                        break;
+                    }
+                }
+            }
+        }
+        let reply = self.call(tool, &bare);
+        // Durable before the agent is told, like an accepted submission.
+        if let Some(f) = r.file.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let line = json!({"id": id, "ok": reply.ok, "text": reply.text});
+            if let Ok(mut o) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(f)
+            {
+                let _ = writeln!(o, "{line}");
+                let _ = o.sync_all();
+            }
+        }
+        r.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Seen::Done(reply.clone()));
+        r.cv.notify_all();
+        reply
     }
 
     pub fn call(&self, tool: &str, args: &Value) -> ToolReply {
@@ -2576,7 +2686,7 @@ impl ContractHandle {
             let line = line?;
             let reply = match serde_json::from_str::<Value>(&line) {
                 Ok(v) => match v.get("tool").and_then(Value::as_str) {
-                    Some(t) => self.call(t, v.get("args").unwrap_or(&json!({}))),
+                    Some(t) => self.call_once(t, v.get("args").unwrap_or(&json!({}))),
                     None => ToolReply {
                         ok: false,
                         text: "request needs a \"tool\"".into(),

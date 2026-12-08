@@ -233,3 +233,102 @@ fn a_check_is_sent_again_when_the_controller_goes_away_before_answering() {
     assert!(text.contains("PASSED"), "{text}");
     server.join().unwrap();
 }
+
+/// A controller that drops the connection after the real one has applied the first call and
+/// before the answer reaches the agent, then proxies normally: what a takeover does.
+#[cfg(unix)]
+fn drop_first_reply(
+    front: std::path::PathBuf,
+    back: std::path::PathBuf,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> std::thread::JoinHandle<()> {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let listener = UnixListener::bind(&front).unwrap();
+    std::thread::spawn(move || {
+        for n in 0..2 {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&c).read_line(&mut line).unwrap();
+            seen.lock().unwrap().push(line.clone());
+            let mut b = UnixStream::connect(&back).unwrap();
+            writeln!(b, "{}", line.trim_end()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(&b).read_line(&mut reply).unwrap();
+            if n == 0 {
+                continue; // dropped: the agent never has this answer
+            }
+            write!(c, "{reply}").unwrap();
+        }
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_submission_whose_reply_was_lost_is_answered_again_and_recorded_once() {
+    let d = tempfile::tempdir().unwrap();
+    let back = d.path().join("back.sock");
+    let c = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = accepted.clone();
+    c.set_on_accept(Box::new(move |_, _| {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    c.set_replay_file(&d.path().join("replies.jsonl"));
+    c.serve(&back).unwrap();
+    let seen = Default::default();
+    let server = drop_first_reply(sock(&d), back, std::sync::Arc::clone(&seen));
+    let mut b = Bridge::start("explore", &sock(&d), 5);
+    let (err, text) = b.tool("submit_plan", valid_plan());
+    assert!(!err && text == "accepted", "{text}");
+    server.join().unwrap();
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let id = |l: &str| serde_json::from_str::<Value>(l).unwrap()["args"]["call_id"].clone();
+    assert!(id(&seen[0]).is_string() && id(&seen[0]) == id(&seen[1]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replayed_ask_asks_once_and_the_answer_survives_a_restart() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("replies.jsonl");
+    let card = json!({"ask": "Which?", "why": "only the owner knows", "options": [
+        {"label": "A", "recommended": true}, {"label": "B"}], "call_id": "x-1"});
+    let c = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+    c.set_replay_file(&file);
+    c.serve(&sock(&d)).unwrap();
+    let call = |card: &Value| {
+        use std::os::unix::net::UnixStream;
+        let mut s = UnixStream::connect(sock(&d)).unwrap();
+        writeln!(s, "{}", json!({"tool": "ask", "args": card})).unwrap();
+        let mut l = String::new();
+        BufReader::new(s).read_line(&mut l).unwrap();
+        l
+    };
+    let first = call(&card);
+    let again = call(&card);
+    assert_eq!(first, again);
+    assert_eq!(c.state().calls, vec!["ask"], "asked once");
+    // A new controller reads the answers the old one gave.
+    let c2 = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+    c2.set_replay_file(&file);
+    c2.serve(&sock(&d)).unwrap();
+    assert_eq!(call(&card), first);
+    assert!(c2.state().calls.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_call_id_the_controller_never_saw_is_a_first_call() {
+    let d = tempfile::tempdir().unwrap();
+    let c = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+    c.set_replay_file(&d.path().join("replies.jsonl"));
+    c.serve(&sock(&d)).unwrap();
+    let mut b = Bridge::start("explore", &sock(&d), 2);
+    let (err, text) = b.tool("report_progress", json!({"message": "one"}));
+    assert!(!err, "{text}");
+    let (err, _) = b.tool("report_progress", json!({"message": "two"}));
+    assert!(!err);
+    assert_eq!(c.state().progress, vec!["one", "two"]);
+}

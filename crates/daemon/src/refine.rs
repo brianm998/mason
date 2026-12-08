@@ -296,6 +296,269 @@ pub fn write_plan(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ---- approving a split (#1750) -----------------------------------------------------------------
+
+/// The owner's edits to a split brief's parts: `{brief_at_ms, parts}`. Used only while the
+/// brief it was made from is the current one.
+const SPLIT_EDIT_FILE: &str = "split-edit.json";
+
+fn priority_of(name: &str) -> Option<Priority> {
+    match name {
+        "urgent" => Some(Priority::Urgent),
+        "high" => Some(Priority::High),
+        "normal" => Some(Priority::Normal),
+        "low" => Some(Priority::Low),
+        _ => None,
+    }
+}
+
+/// Parts as the owner left them: parts marked `"drop": true` go, and the `after` indexes of
+/// the rest are renumbered (a dependency on a dropped part is gone with it). Refuses no
+/// parts, a part with no title, and an order with a cycle.
+pub fn normalize_parts(parts: &[Value]) -> Result<Vec<Value>, String> {
+    let mut map: Vec<Option<usize>> = vec![];
+    let mut next = 0;
+    for p in parts {
+        if p["drop"].as_bool() == Some(true) {
+            map.push(None);
+        } else {
+            map.push(Some(next));
+            next += 1;
+        }
+    }
+    let mut out = vec![];
+    for p in parts.iter().filter(|p| p["drop"].as_bool() != Some(true)) {
+        let mut q = p.clone();
+        if let Some(o) = q.as_object_mut() {
+            o.remove("drop");
+        }
+        let after: Vec<Value> = p["after"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter_map(|a| map.get(a as usize).copied().flatten())
+            .map(|a| json!(a))
+            .collect();
+        q["after"] = json!(after);
+        if q["title"].as_str().is_none_or(|t| t.trim().is_empty()) {
+            return Err("every part needs a title".into());
+        }
+        out.push(q);
+    }
+    if out.is_empty() {
+        return Err("a split needs at least one part".into());
+    }
+    if let Some(m) = mason_adapter_api::contract::brief_order_problem(&out) {
+        return Err(m);
+    }
+    Ok(out)
+}
+
+/// The parts of the task's current split brief, with the owner's edits when they were made
+/// from it; and whether they are edited.
+pub fn split_parts(dir: &Path) -> Result<(Vec<Value>, bool), String> {
+    let b = current(dir).ok_or("the task has no brief")?;
+    if b["verdict"].as_str() != Some("split") {
+        return Err("the current brief is not a split".into());
+    }
+    if let Some(e) = read_json(&dir.join(SPLIT_EDIT_FILE)) {
+        if e["brief_at_ms"] == b["at_ms"] {
+            if let Some(v) = e["parts"].as_array() {
+                return Ok((v.clone(), true));
+            }
+        }
+    }
+    let parts = b["brief"]["parts"].as_array().cloned().unwrap_or_default();
+    Ok((parts, false))
+}
+
+/// Keep the owner's edited parts (`mason task split --edit`). Returns the parts as kept.
+pub fn save_split_edit(dir: &Path, parts: &[Value]) -> Result<Vec<Value>, String> {
+    let b = current(dir).ok_or("the task has no brief")?;
+    if b["verdict"].as_str() != Some("split") {
+        return Err("the current brief is not a split".into());
+    }
+    let kept = normalize_parts(parts)?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if !write_json(
+        &dir.join(SPLIT_EDIT_FILE),
+        &json!({"brief_at_ms": b["at_ms"], "parts": kept}),
+    ) {
+        return Err("the edit could not be written".into());
+    }
+    Ok(kept)
+}
+
+fn field(v: &Value, k: &str) -> String {
+    v[k].as_str().unwrap_or("").trim().to_string()
+}
+
+/// A part as a `ready` brief: the same fields, with the title as its summary.
+fn part_brief(part: &Value) -> Value {
+    let mut b = part.clone();
+    if field(&b, "summary").is_empty() {
+        b["summary"] = json!(field(part, "title"));
+    }
+    b
+}
+
+/// The text of a child task: its part (the owner approved it) and the issue it came from
+/// (someone else's words when the issue is, which the child's trust fences).
+fn child_body(part: &Value, i: usize, n: usize, issue: Option<(u64, &str, &str)>) -> String {
+    let mut t = format!(
+        "{}\n\nProblem: {}\nCause: {}\nChange: {}\nTouches: {}\nExit test: {}\n",
+        field(part, "title"),
+        field(part, "problem"),
+        field(part, "cause"),
+        field(part, "change"),
+        list_of(part, "touches").join(", "),
+        field(part, "exit_test"),
+    );
+    if let Some((number, title, body)) = issue {
+        t.push_str(&format!(
+            "\nThis is part {} of {} of issue #{number}. The original issue, as it was written:\n\n{title}\n\n{body}\n",
+            i + 1,
+            n
+        ));
+    }
+    t
+}
+
+/// Write what a child of a split needs before it can run: its part as `plan.json` and as an
+/// approved brief (so the develop prompt carries it as the owner's plan), and the parent's notes.
+fn write_child(
+    d: &Daemon,
+    child: TaskId,
+    parent: TaskId,
+    part: &Value,
+    now_ms: u64,
+) -> Result<(), String> {
+    let dir = d.task_dir(child);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let pb = part_brief(part);
+    if !write_json(&dir.join("plan.json"), &plan_of(&pb)) {
+        return Err(format!("plan.json of #{} could not be written", child.0));
+    }
+    let entry = json!({
+        "at_ms": now_ms, "basis_ms": now_ms, "verdict": "ready", "brief": pb,
+        "approved": true, "split_of": parent.0,
+    });
+    if !write_json(&dir.join(BRIEF_FILE), &entry) {
+        return Err(format!("the brief of #{} could not be written", child.0));
+    }
+    if !crate::ownernotes::list(&dir).is_empty() {
+        return Ok(());
+    }
+    for n in crate::ownernotes::list(&d.task_dir(parent)) {
+        crate::ownernotes::append_with(
+            &dir,
+            n["at_ms"].as_u64().unwrap_or(now_ms),
+            n["step"].as_str().unwrap_or(crate::ownernotes::NOTE_STEP),
+            n["note"].as_str().unwrap_or(""),
+            n["kind"].as_str().unwrap_or("owner"),
+            n["by"].as_str().unwrap_or("owner"),
+            json!({}),
+        );
+    }
+    Ok(())
+}
+
+/// Approve the split the task's current brief proposes (with the owner's edits): one queued,
+/// explored, approved task per part, the parent an umbrella that ends canceled. The children's
+/// files are written before the event, at the ids they will get, so no step sees one without
+/// its plan.
+pub fn approve_split(d: &Arc<Daemon>, task: TaskId) -> Result<Vec<TaskId>, String> {
+    let w = d.world().map_err(|e| e.to_string())?;
+    let t = w
+        .tasks
+        .get(&task)
+        .cloned()
+        .ok_or_else(|| format!("no task #{}", task.0))?;
+    if !matches!(t.state, State::Proposed | State::Deferred) {
+        return Err(format!(
+            "task #{} is {:?}; only a proposed or deferred task is split",
+            task.0, t.state
+        ));
+    }
+    let dir = d.task_dir(task);
+    if stale(&dir) {
+        spawn_manual(d, task, None);
+        return Err(format!(
+            "the brief on task #{} is out of date (the issue or its notes changed since); it is being refined again. Approve the split again when that is done",
+            task.0
+        ));
+    }
+    let (parts, _) = split_parts(&dir)?;
+    let parts = normalize_parts(&parts)?;
+    let p = d.project(t.project).ok_or("no such project")?;
+    let row = d
+        .store
+        .tracker_items(&p.id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.task == task.0);
+    let issue = row
+        .as_ref()
+        .map(|r| (r.number, r.title.as_str(), r.body.as_str()));
+    let n = parts.len();
+    let split: Vec<SplitPart> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| SplitPart {
+            title: field(part, "title"),
+            body: child_body(part, i, n, issue),
+            priority: priority_of(&field(part, "priority")).unwrap_or(t.priority),
+            after: part["after"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_u64().map(|a| a as usize))
+                .collect(),
+        })
+        .collect();
+    let now = now_ms();
+    // The ids are handed out in order, so the next one follows the highest.
+    let first = w.tasks.keys().map(|t| t.0).max().map_or(1, |m| m + 1);
+    for (i, part) in parts.iter().enumerate() {
+        write_child(d, TaskId(first + i as u64), task, part, now)?;
+    }
+    let appended = d
+        .emit(EventKind::TaskSplit {
+            parent: task,
+            parts: split,
+        })
+        .map_err(|e| e.to_string())?;
+    let kids: Vec<TaskId> = appended
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .collect();
+    // Another filing took an id in between: the files go where the children really are.
+    for (i, k) in kids.iter().enumerate() {
+        if k.0 != first + i as u64 {
+            write_child(d, *k, task, &parts[i], now)?;
+        }
+    }
+    if let Some(r) = &row {
+        for k in &kids {
+            let _ = d.store.add_tracker_item_task(&p.id, r.number, k.0);
+        }
+    }
+    if let Some(mut b) = current(&dir) {
+        b["approved"] = json!(true);
+        b["split_into"] = json!(kids.iter().map(|k| k.0).collect::<Vec<_>>());
+        write_json(&dir.join(BRIEF_FILE), &b);
+    }
+    crate::proposals::note_decision(d, task.0, true, "");
+    d.tracker.refresh(t.project);
+    d.poke();
+    Ok(kids)
+}
+
 // ---- when to run ----------------------------------------------------------------------------
 
 /// The tasks of project `pid` whose refine is due at `now_ms`, for `cfg`.

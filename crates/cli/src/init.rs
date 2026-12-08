@@ -256,6 +256,8 @@ mod tests {
         Answers {
             id: "r".into(),
             tracker,
+            shared_tracker: false,
+            ignore_labels: vec![],
             agent: Agent::Claude,
             agent_bin: Some("/x/claude".into()),
             sessions: 1,
