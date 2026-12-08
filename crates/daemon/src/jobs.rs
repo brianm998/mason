@@ -3097,7 +3097,9 @@ impl TestChecks {
                             .entry((tests_mode, name.clone()))
                             .or_insert_with(|| {
                                 kept.as_deref().map_or(Err("no paths".to_string()), |p| {
-                                    crate::scope::narrow_for(&self.wt, p, tests_mode, false, &named)
+                                    crate::scope::narrow_for_fine(
+                                        &self.wt, p, tests_mode, false, &named,
+                                    )
                                 })
                             })
                             .clone();
@@ -3146,7 +3148,7 @@ impl TestChecks {
                                         if kind == Some("unit") {
                                             crate::scope::unit_narrow(&self.wt, p)
                                         } else {
-                                            crate::scope::narrow_for(
+                                            crate::scope::narrow_for_fine(
                                                 &self.wt, p, tests_mode, false, &named,
                                             )
                                         }
@@ -3252,8 +3254,10 @@ impl TestChecks {
                                 // How a directory target's modules were picked (#656).
                                 if kind.is_none() && crate::scope::wants_tests(&dc) {
                                     if let Some((_, notes)) = kept.as_deref().and_then(|p| {
-                                        crate::scope::narrow_noted(&self.wt, p, true, false, &named)
-                                            .ok()
+                                        crate::scope::narrow_noted_fine(
+                                            &self.wt, p, true, false, &named,
+                                        )
+                                        .ok()
                                     }) {
                                         narrowed.extend(
                                             notes.into_iter().map(|n| format!("{name}: {n}")),

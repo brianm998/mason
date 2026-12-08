@@ -1214,8 +1214,19 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         c.args([name, "--exact"])
             .current_dir(cwd)
             .env("LLVM_PROFILE_FILE", dir.join("p-%p-%m.profraw"))
-            .output()
-            .map_err(|e| format!("run: {e}"))?;
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // A test that hangs would hold its shard until the runner's own limit cancels the whole
+        // run and loses every result of the shard (2026-12-06: 400 of 419 measured, then nothing,
+        // and no map since 2026-12-05). One killed here is left out, so it stays pending and
+        // selection always runs it.
+        if crate::exitcov_job::run_limited(&mut c, std::time::Duration::from_secs(TEST_LIMIT_SECS))?
+            .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("over {TEST_LIMIT_SECS} s, killed"));
+        }
         let reads = if strace {
             std::fs::read_to_string(dir.join("strace.txt"))
                 .map(|t| reads_from_strace(&t, &root, cwd, &tracked, &dirs))
@@ -1330,6 +1341,10 @@ pub const CHANGED: &str = "covmap-changed.txt";
 /// How long the job measures before it stops and returns a partial map (seconds): inside
 /// [`REMOTE_LIMIT`], which also covers the build and the upload.
 const BUDGET_SECS: u64 = 85 * 60;
+
+/// The longest the job lets one test run while measuring it (seconds). A test over it is killed
+/// and stays pending, which selection always runs.
+pub const TEST_LIMIT_SECS: u64 = 900;
 
 /// `masond covmap-job`: make the map of the checkout in the current directory, or one shard of it
 /// (`MASON_SHARD`, `MASON_SHARDS`), and write it to [`results_name`]. The commit comes from

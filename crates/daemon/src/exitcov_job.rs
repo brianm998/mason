@@ -94,7 +94,7 @@ fn strace_flags() -> Option<Vec<&'static str>> {
 }
 
 /// Run `cmd` to its end or `limit`; on the limit its whole process group is killed.
-fn run_limited(cmd: &mut Command, limit: Duration) -> Result<Option<i32>, String> {
+pub(crate) fn run_limited(cmd: &mut Command, limit: Duration) -> Result<Option<i32>, String> {
     let mut child = mason_platform::process::spawn_group(cmd).map_err(|e| e.to_string())?;
     let end = Instant::now() + limit;
     loop {
