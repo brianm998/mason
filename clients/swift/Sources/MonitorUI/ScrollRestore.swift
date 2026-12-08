@@ -2,11 +2,59 @@
 
 import MonitorCore
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#endif
 
 private struct ScrollMetrics: Equatable {
     var offset: CGFloat = 0
     var height: CGFloat = 0
 }
+
+#if canImport(AppKit)
+/// The AppKit scroll view that holds the page. SwiftUI's preferences do not follow every scroll
+/// of it, so on the Mac the offset is read from its clip view and the page is put back through it.
+@MainActor
+final class ScrollHandle {
+    weak var clip: NSClipView?
+    var token: NSObjectProtocol?
+    var onOffset: (CGFloat) -> Void = { _ in }
+
+    var offset: CGFloat { clip?.bounds.origin.y ?? 0 }
+    var maxOffset: CGFloat {
+        guard let c = clip, let d = c.documentView else { return 0 }
+        return max(0, d.frame.height - c.bounds.height)
+    }
+
+    func attach(_ view: NSView) {
+        guard let sv = view.enclosingScrollView, sv.contentView !== clip else { return }
+        if let token { NotificationCenter.default.removeObserver(token) }
+        clip = sv.contentView
+        sv.contentView.postsBoundsChangedNotifications = true
+        token = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: sv.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if let self { self.onOffset(self.offset) } }
+        }
+    }
+
+    func scroll(to y: CGFloat) {
+        guard let c = clip, let sv = c.superview as? NSScrollView else { return }
+        c.scroll(to: NSPoint(x: c.bounds.origin.x, y: max(0, min(y, maxOffset))))
+        sv.reflectScrolledClipView(c)
+    }
+
+    deinit { if let token { NotificationCenter.default.removeObserver(token) } }
+}
+
+private struct ScrollProbe: NSViewRepresentable {
+    let handle: ScrollHandle
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ v: NSView, context: Context) {
+        let h = handle
+        DispatchQueue.main.async { h.attach(v) }
+    }
+}
+#endif
 
 private struct RestoreKey: Equatable { var ready: Bool; var tall: Bool }
 
@@ -28,6 +76,9 @@ struct RestoringScroll<Content: View>: View {
     @State private var target: Double
     @State private var settled: Bool
     @State private var metrics = ScrollMetrics()
+    #if canImport(AppKit)
+    @State private var handle = ScrollHandle()
+    #endif
 
     private static var space: String { "mason.scroll" }
     private static var marker: String { "mason.scroll.restore" }
@@ -45,6 +96,9 @@ struct RestoringScroll<Content: View>: View {
         ScrollViewReader { proxy in
             ScrollView {
                 content()
+                    #if canImport(AppKit)
+                    .background(ScrollProbe(handle: handle))
+                    #endif
                     .background(GeometryReader { g in
                         Color.clear.preference(
                             key: ScrollMetricsKey.self,
@@ -62,19 +116,40 @@ struct RestoringScroll<Content: View>: View {
                     }
             }
             .coordinateSpace(name: Self.space)
+            #if canImport(AppKit)
+            .onAppear {
+                handle.onOffset = { y in
+                    if settled || y >= 1 { model.reportScroll(Double(y)) }
+                }
+            }
+            #endif
             .onPreferenceChange(ScrollMetricsKey.self) { m in
                 metrics = m
+                #if !canImport(AppKit)
                 if settled || m.offset >= 1 { model.reportScroll(Double(m.offset)) }
+                #endif
             }
             .task(id: RestoreKey(ready: ready, tall: metrics.height > CGFloat(target))) {
                 guard ready, !settled else { return }
                 // Let the content lay out, then put the page back unless the owner has scrolled.
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 if Task.isCancelled { return }
+                #if canImport(AppKit)
+                var waits = 0
+                while handle.clip == nil, waits < 40 {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    waits += 1
+                }
+                if Task.isCancelled { return }
+                if handle.offset < 1 { handle.scroll(to: CGFloat(target)) }
+                let reached = handle.maxOffset >= CGFloat(target) - 1 || handle.offset >= 1
+                #else
                 if metrics.offset < 1 { proxy.scrollTo(Self.marker, anchor: .top) }
+                let reached = metrics.height > CGFloat(target) || metrics.offset >= 1
+                #endif
                 // Content still shorter than the target: data may yet arrive, so stay unsettled
                 // and restore again when it has grown.
-                if metrics.height > CGFloat(target) || metrics.offset >= 1 { settled = true }
+                if reached { settled = true }
             }
         }
     }
