@@ -46,7 +46,7 @@ class DownloadsViewTest {
     @Test
     fun aProjectTrackedForOneDayHasOneWeekBucket() {
         val d = view("one-day").downloads!!
-        assertEquals("week", d.by)
+        assertEquals("2026-11-30", d.buckets.single().start)
         assertEquals(3L, d.buckets.single().total)
         assertEquals(10L, d.before_tracking)
     }
