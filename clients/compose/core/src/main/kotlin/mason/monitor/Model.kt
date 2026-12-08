@@ -50,6 +50,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var landing by mutableStateOf<LandingView?>(null)
     /** The release trains of the current project (#1691); the sidebar block and the Releases page read it. */
     var releases by mutableStateOf<ReleasesView?>(null)
+    /** The release build page's view (#1702), for the build the page shows. */
+    var releaseBuild by mutableStateOf<mason.v1.ReleaseView?>(null)
+    /** Superseded drafts the daemon listed and the owner has not yet confirmed deleting; null: no list asked. */
+    var releaseCleanupList by mutableStateOf<List<String>?>(null)
+    /** What the last cleanup said. */
+    var releaseCleanupResult by mutableStateOf<String?>(null)
     var usage by mutableStateOf<UsageView?>(null)
     /** The Providers screen's + dialog while it is open, the spend policy, and the last refusal. */
     var addProvider by mutableStateOf<AddProviderForm?>(null)
@@ -1551,6 +1557,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 if (r.ok && (r.id == "settings-save" || r.id == "notify-save")) loadSettings()
                 if (r.ok && r.id == "remote-save") raw("GET", "/remote", id = "remote")
             }
+            handleReleaseCleanup(r)
             if (r.id.startsWith("publish:") && r.ok) publishPreview = PublishPreview.parse(r.json)
             if (r.id.startsWith("onboard-")) onboardingResult(r)
             if (r.id.startsWith("prov-")) providersResult(r)
@@ -1606,6 +1613,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
         v.releases?.let { if (releases != it) releases = it }
+        // Only the build the page shows; a view for another id is dropped.
+        v.release?.let { x -> (page as? Page.Release)?.takeIf { it.id == x.id }?.let { if (releaseBuild != x) releaseBuild = x } }
         v.usage?.let { usage = it }
         v.editor?.let { editor = it }
     }
