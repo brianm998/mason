@@ -2651,6 +2651,7 @@ impl<'a> Ctx<'a> {
             last_error: strs(&m["last_error"]),
             selected: m["selected"].as_str().unwrap_or_default().into(),
             protected: m["protected"].as_bool().unwrap_or(false),
+            release: m["release"].to_string(),
         }
     }
 

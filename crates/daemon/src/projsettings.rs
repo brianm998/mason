@@ -710,6 +710,18 @@ pub static KEYS: &[K] = &[
     k("schedule.*.ref", "proposals", Str, "null", Plain, Live),
     k("schedule.*.run_name", "proposals", Str, "null", Plain, Live),
     k("schedule.*.at", "proposals", Str, "null", Plain, Live),
+    // The release triggers (kind = "release", #1703); the schedule reads them on reload.
+    k("schedule.*.train", "proposals", Str, "null", Plain, Live),
+    k(
+        "schedule.*.when_drained",
+        "proposals",
+        Bool,
+        "false",
+        Plain,
+        Live,
+    ),
+    k("schedule.*.settle", "proposals", Str, "null", Plain, Live),
+    k("schedule.*.min_gap", "proposals", Str, "null", Plain, Live),
     k(
         "schedule.*.paths_from",
         "proposals",
@@ -1379,6 +1391,10 @@ pub fn apply_set(
 ) -> Result<Vec<&'static K>, Refused> {
     let mut touched = vec![];
     for (path, v) in set {
+        if matches_pattern("schedule.*.kind", path) {
+            make_release_row(doc, path, v)?;
+            continue;
+        }
         let key = find(path).ok_or_else(|| bad(format!("the catalogue has no key `{path}`")))?;
         if key.sens == Fixed {
             return Err((
@@ -1427,6 +1443,32 @@ pub fn apply_set(
         touched.push(key);
     }
     Ok(touched)
+}
+
+/// `schedule.<name>.kind = "release"` makes a release schedule row. It is the only kind the
+/// page can make, and only when the row has no kind yet: an existing row's kind is its
+/// identity and stays as it is.
+fn make_release_row(doc: &mut DocumentMut, path: &str, v: &Value) -> Result<(), Refused> {
+    if v.as_str() != Some("release") {
+        return Err(bad(format!(
+            "`{path}`: a schedule's kind is its identity; the page only makes `release` rows"
+        )));
+    }
+    let name = path.split('.').nth(1).unwrap_or_default();
+    let have = doc
+        .get("schedule")
+        .and_then(|s| s.as_table_like())
+        .and_then(|s| s.get(name))
+        .and_then(|r| r.as_table_like())
+        .and_then(|r| r.get("kind"))
+        .and_then(|k| k.as_str().map(String::from));
+    match have.as_deref() {
+        Some("release") => Ok(()),
+        Some(other) => Err(bad(format!(
+            "`{path}`: the schedule is `{other}`; its kind cannot change here"
+        ))),
+        None => set_at(doc, path, value("release")),
+    }
 }
 
 /// After the edit: the loading parsers, the overlay's own checks and the project-file mapping

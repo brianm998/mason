@@ -118,11 +118,66 @@ object Releases {
     fun cardId(project: String) = "releases-card:$project"
 }
 
-/** The one hook behind every gear: a configured project opens the Pipeline editor; #1703 and #1692 replace the rest. */
+/** The one hook behind every gear: a configured project opens the release settings sheet; #1692 replaces the rest. */
 fun MonitorModel.openReleaseSetup(setup: SetupState): Boolean {
     if (!Releases.gear(setup).enabled) return false
-    go(Page.Pipeline)
+    releaseTriggerDiff = null
+    releaseTriggerNotice = null
+    releaseSettingsOpen = true
     return true
+}
+
+/** The sheet's link: close it and open the Pipeline editor on its Release tab. */
+fun MonitorModel.openReleaseTab() {
+    releaseSettingsOpen = false
+    editorTabRequest = "Release"
+    go(Page.Pipeline)
+}
+
+/** Ask what a trigger change would write, without writing it. */
+fun MonitorModel.previewReleaseTriggers(t: ReleaseSettings.Triggers) =
+    raw("POST", SettingsPayload.path(editorProject), id = "release-trigger-preview", json = ReleaseSettings.body(t, preview = true))
+
+/** Write a trigger change the owner has seen the preview of. */
+fun MonitorModel.saveReleaseTriggers(t: ReleaseSettings.Triggers) =
+    raw("POST", SettingsPayload.path(editorProject), id = "release-trigger-save", json = ReleaseSettings.body(t, preview = false))
+
+/**
+ * The "when" half of the release settings: registration keys of a `kind = "release"` schedule. The
+ * daemon catalogues them; a change is previewed, then confirmed, and makes no commit.
+ */
+object ReleaseSettings {
+    data class Triggers(
+        val train: String = "",
+        /** "02:30", or empty for no nightly build. */
+        val at: String = "",
+        val whenDrained: Boolean = false,
+        /** A duration like "10m"; empty leaves the default. */
+        val settle: String = "",
+        val minGap: String = "",
+    )
+
+    fun rowName(train: String) = "release-${train.ifEmpty { "main" }}"
+
+    /** The body of `POST /projects/<p>/settings` for [t]: the row is made and each trigger set, or unset when empty. */
+    fun body(t: Triggers, preview: Boolean): String {
+        val n = "schedule.${rowName(t.train)}"
+        val set = mapOf(
+            "$n.kind" to "release",
+            "$n.train" to t.train.ifEmpty { null },
+            "$n.at" to t.at.ifEmpty { null },
+            "$n.when_drained" to t.whenDrained,
+            "$n.settle" to t.settle.ifEmpty { null },
+            "$n.min_gap" to t.minGap.ifEmpty { null },
+        )
+        return EditorJson.text(if (preview) mapOf("set" to set, "preview" to true) else mapOf("set" to set, "confirm" to true))
+    }
+
+    /** The diff of a preview answer. */
+    fun diff(json: String): String? = EditorJson.parse(json).optString("diff", "").ifEmpty { null }
+
+    /** A schedule needs a nightly time or the on-drain trigger, so Save is off without either. */
+    fun canSave(t: Triggers) = t.at.isNotEmpty() || t.whenDrained
 }
 
 /** A sidebar row's tap: select its project and show the Releases page. */

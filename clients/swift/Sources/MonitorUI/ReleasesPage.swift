@@ -39,6 +39,9 @@ struct ReleasesPage: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(get: { model.releaseSettingsOpen }, set: { model.releaseSettingsOpen = $0 })) {
+            ReleaseSettingsSheet(model: model)
+        }
     }
 }
 

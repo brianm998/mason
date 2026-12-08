@@ -2130,6 +2130,10 @@ message EditorView {
   string selected = 23;
   // This is MASON's own repository: its `.mason/` is protected.
   bool protected = 24;
+  // The release settings of the draft's .mason/release.toml, as JSON text (each train's tag,
+  // version scheme, build source, workflows, assets, notes style and private destinations,
+  // which fields are fixed because the train has builds, and the choices).
+  string release = 25;
 }
 
 // ---- releases (#1690) ------------------------------------------------------

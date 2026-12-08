@@ -62,6 +62,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var settings by mutableStateOf<SettingsSnapshot?>(null)
     var notifySettings by mutableStateOf<NotifySettings?>(null)
     var settingsNotice by mutableStateOf<String?>(null)
+    /** The release settings sheet (the gear on a configured project, #1703) is showing. */
+    var releaseSettingsOpen by mutableStateOf(false)
+    /** The preview of the trigger change the sheet asked for (a unified diff), and the answer to a confirmed one. */
+    var releaseTriggerDiff by mutableStateOf<String?>(null)
+    var releaseTriggerNotice by mutableStateOf<String?>(null)
+    /** A tab the Pipeline editor opens on when it next shows ("Release" from the sheet's link). */
+    var editorTabRequest by mutableStateOf<String?>(null)
     /** An extension notice's button is running its action (s1789), and what it answered. */
     var noticeWorking by mutableStateOf(false)
     var noticeResult by mutableStateOf<String?>(null)
@@ -1541,6 +1548,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             if (r.id == "notice-act") {
                 noticeWorking = false
                 noticeResult = if (r.ok) NoticeAction.message(r.json) else r.error
+            }
+            if (r.id == "release-trigger-preview") {
+                releaseTriggerDiff = if (r.ok) ReleaseSettings.diff(r.json) else null
+                releaseTriggerNotice = if (r.ok) null else r.error
+            }
+            if (r.id == "release-trigger-save") {
+                releaseTriggerDiff = null
+                releaseTriggerNotice = if (r.ok) "Saved. The schedule reloaded." else r.error
+                if (r.ok) loadSettings()
             }
             if (r.id in SETTINGS_RESULTS) {
                 settingsNotice = if (r.ok) SettingsPayload.done(r.id) else r.error
