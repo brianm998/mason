@@ -5,6 +5,7 @@
 //! time, only for the events the session stores.
 
 use crate::support;
+use mason_core::TrustSource;
 use mason_daemon::daemon::now_ms;
 use mason_daemon::releases::view::setting_up_view;
 use mason_daemon::{release_setup as rs, usersession as us, Daemon};
@@ -132,7 +133,25 @@ fn a_setup_session_belongs_to_the_project_files_tasks_and_is_the_same_conversati
 
 #[test]
 fn a_filing_selfguard_refuses_is_refused_and_no_task_is_made() {
-    let (_s, d) = world("[self]\nmax_open = 0\n", json!([{"say": "ready"}]));
+    let gate = tempfile::tempdir().unwrap();
+    let gate_file = gate.path().join("go");
+    let hold =
+        json!([{"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate_file.display())}]);
+    let s = Scratch::new(
+        "true",
+        json!({"steps": {"release-setup": [[{"say": "ready"}]], "explore": [hold]}}),
+    );
+    s.write_project("scratch", "true", "[self]\nmax_open = 1\n");
+    let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
+    // One self-task is open, which is the whole allowance.
+    file_task_as(
+        &d,
+        "A self task",
+        "Hold.",
+        false,
+        TrustSource::OwnerAgent,
+        false,
+    );
     let sid = sid_of(&rs::start(&d, "scratch", "brian").unwrap());
     wait_idle(&d, sid);
     let before = d.world().unwrap().tasks.len();
@@ -145,6 +164,7 @@ fn a_filing_selfguard_refuses_is_refused_and_no_task_is_made() {
     assert_eq!(d.world().unwrap().tasks.len(), before);
     let said = d.store.owner_messages(sid, 0).unwrap();
     assert!(said.iter().any(|m| m.text.contains("filing refused")));
+    std::fs::write(&gate_file, "").unwrap();
 }
 
 #[test]
