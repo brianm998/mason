@@ -174,6 +174,8 @@ impl ProjectCfg {
 #[derive(Default)]
 pub struct Runtime {
     pub(crate) running: Mutex<BTreeSet<String>>,
+    /// Tasks whose shadow routing comparison was logged (task 2102).
+    pub(crate) shadow_seen: Mutex<BTreeSet<u64>>,
     /// The last cycle's summary, for the Health page.
     last: Mutex<Option<Value>>,
     /// The quiet timer of each full-test schedule, by row name (s782). Kept in memory: a
@@ -791,6 +793,7 @@ fn stats_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, to: u6
         },
         active_ms: sumo(&rep.state_ms),
         compile_cap: d.broker.compile_capacity(),
+        ..Default::default()
     }
 }
 
@@ -894,15 +897,34 @@ pub fn cycle(d: &Arc<Daemon>) -> Value {
         }
     }
     let closed_now = close_loops(d);
+    // Rules that earn nothing, and eval cases from corrected tasks (task 2102).
+    let mut learned: Vec<u64> = vec![];
+    for (_, p) in &names {
+        if !p.introspect().enabled {
+            continue;
+        }
+        let ids: Vec<String> = crate::rules::load(&p.path, &p.base)
+            .rules
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        learned.extend(
+            crate::learning::file_rule_expiry(d, &p.id, &ids, now)
+                .iter()
+                .map(|t| t.0),
+        );
+    }
+    learned.extend(crate::learning::file_eval_cases(d, now).iter().map(|t| t.0));
     let summary = format!(
-        "{found_total} found, {} filed, {skipped} already known, {} refused; {} verdict(s) reached",
+        "{found_total} found, {} filed, {skipped} already known, {} refused; {} verdict(s) reached; {} rule or eval proposal(s)",
         filed.len(),
         refused.len(),
-        closed_now.len()
+        closed_now.len(),
+        learned.len()
     );
     let v = json!({
         "at": now, "found": found_total, "filed": filed, "skipped": skipped,
-        "refused": refused, "verdicts": closed_now, "summary": summary,
+        "refused": refused, "verdicts": closed_now, "learned": learned, "summary": summary,
     });
     *d.intro.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
     tracing::info!(%summary, "introspection cycle");
@@ -948,10 +970,17 @@ pub fn file_finding(
         ),
         None => format!("{} is a snapshot with no window to compare", f.metric),
     };
+    let metric_part = if f.metric.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "**Metric expected to move:** `{}`. {metric_line}.\n\n",
+            f.metric
+        )
+    };
     let body = format!(
-        "{}\n\n**Metric expected to move:** `{}`. {metric_line}.\n\n_Found by the daily introspection detector; project `{}`._",
+        "{}\n\n{metric_part}_Found by the daily introspection detector; project `{}`._",
         f.body.trim(),
-        f.metric,
         f.project
     );
     let filed = crate::proposals::file(
@@ -991,6 +1020,7 @@ fn note_finding(d: &Daemon, f: &Finding, task: TaskId) -> Result<(), String> {
             before_den: b.den,
             before_n: b.n,
             at: now_ms(),
+            source_keys: f.source_keys.join("\n"),
             ..Default::default()
         })
         .map_err(|e| e.to_string())?;
@@ -1044,7 +1074,12 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                 let Some((landed_at, _)) = rep.lands.get(&f.task).cloned() else {
                     continue;
                 };
-                let after_stats = stats_from(d, &rep, Some(&f.project), landed_at, now);
+                let mut after_stats = stats_from(d, &rep, Some(&f.project), landed_at, now);
+                if f.metric == "correction_recurrence" {
+                    after_stats.keys = crate::learning::keys_of(&f);
+                    after_stats.corrections =
+                        crate::learning::corrections_in(d, Some(&f.project), landed_at, now);
+                }
                 let before = Some(Measure {
                     num: f.before_num,
                     den: f.before_den,
@@ -1066,9 +1101,19 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                     .close_finding(f.id, v.name(), &text, (a.num, a.den, a.n), landed_at, now)
                     .unwrap_or(false)
                 {
-                    out.push(
-                        json!({"finding": f.id, "task": f.task, "verdict": v.name(), "text": text}),
-                    );
+                    let mut line =
+                        json!({"finding": f.id, "task": f.task, "verdict": v.name(), "text": text});
+                    // A fix that did not help is followed by a proposal to revert it or try
+                    // another, with the numbers (task 2102). The owner approves it as any other.
+                    if let Verdict::DidntHelp { before, after } = v {
+                        let mut closed = f.clone();
+                        (closed.after_num, closed.after_den, closed.after_n) = (a.num, a.den, a.n);
+                        match crate::learning::file_revert(d, &closed, before, after, &text) {
+                            Ok(t) => line["revert_proposal"] = json!(t.0),
+                            Err(why) => line["revert_refused"] = json!(why),
+                        }
+                    }
+                    out.push(line);
                 }
             }
             _ => {}
@@ -1129,7 +1174,7 @@ pub fn review_body(d: &Daemon, since: u64, now: u64, max_proposals: u32) -> Stri
          Group them by the correction they make (`repeated` is a first grouping by identical text; merge others that say the same). \
          When the same correction appears on two or more tasks, of any project, propose ONE change as a finding with category `{lesson}`: a one-line CLAUDE.md addition (repository or project), a prompt-pack line, \
          or a `.mason/rules` rule (only if rules exist in the repository; otherwise CLAUDE.md or a pack line). Put the one-line change in the body, quote each source item and name its tasks. \
-         Set `project` to the project the change belongs to. A correction seen on one task only produces nothing. One line per concept, at most {max_lessons} such findings per review. \
+         Set `project` to the project the change belongs to, and `source_keys` to the short phrases the corrections share (lower case words that appear in each). A correction seen on one task only produces nothing. One line per concept, at most {max_lessons} such findings per review. \
          This part is not one of the six required sections. Never edit a file: the owner approves or rejects the task as usual.\n\n\
          ## What to read\n\
          The facts are files in `{facts}/` in your worktree (start with `{facts}/README.md`). They are computed from recorded data. \
@@ -1151,7 +1196,7 @@ pub fn review_body(d: &Daemon, since: u64, now: u64, max_proposals: u32) -> Stri
          ```json\n{{\n  \"findings\": [{{\"category\": \"one of: {categories}, {lesson}\", \"title\": \"1 to 120 characters\", \"body\": \"the ticket\", \
          \"evidence\": \"a file and line or recorded output that shows it, e.g. crates/daemon/src/sched.rs:120\", \
          \"project\": \"the project it is for (leave out for {own})\", \"metric\": \"optional, one of: {metrics}\", \
-         \"severity\": \"low or high\", \"cost\": \"small or large\"}}],\n  \
+         \"severity\": \"low or high\", \"cost\": \"small or large\", \"source_keys\": [\"lesson only: 1 to 3 short phrases the source corrections share, so MASON can count whether they stop\"]}}],\n  \
          \"duplicates\": [{{\"category\": \"...\", \"idea\": \"what you did not file\", \"task\": 123}}],\n  \
          \"nothing_found\": [{{\"category\": \"...\", \"because\": \"...\"}}]\n}}\n```\n\n\
          Each of the six categories must appear in `findings`, `duplicates` or `nothing_found`. A finding with no evidence naming a file is refused.",
@@ -1192,6 +1237,14 @@ pub fn parse_result(text: &str) -> Result<ReviewResult, String> {
                 metric: s(x, "metric"),
                 severity: s(x, "severity"),
                 cost: s(x, "cost"),
+                source_keys: x["source_keys"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|k| k.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             },
             s(x, "project"),
         ));
@@ -1356,6 +1409,9 @@ fn file_result(d: &Arc<Daemon>, task: TaskId, own: &str, result: &ReviewResult, 
             capped.push(f.title);
             continue;
         }
+        if is_lesson && f.metric.is_empty() && !f.source_keys.is_empty() {
+            f.metric = "correction_recurrence".into();
+        }
         if !f.metric.is_empty() {
             let stats = windows.entry(f.project.clone()).or_insert_with(|| {
                 let window = d
@@ -1366,7 +1422,19 @@ fn file_result(d: &Arc<Daemon>, task: TaskId, own: &str, result: &ReviewResult, 
                     .window_ms;
                 stats_for(d, Some(&f.project), now.saturating_sub(window), now)
             });
-            f.before = measure(&f.metric, stats);
+            f.before = if f.metric == "correction_recurrence" {
+                let mut s = stats.clone();
+                s.keys = f.source_keys.clone();
+                s.corrections = crate::learning::corrections_in(
+                    d,
+                    Some(&f.project),
+                    now.saturating_sub(14 * 24 * 3_600_000),
+                    now,
+                );
+                measure(&f.metric, &s)
+            } else {
+                measure(&f.metric, stats)
+            };
         }
         match file_review_finding(d, task, &f) {
             Ok(t) => {
@@ -1734,6 +1802,11 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
         "debts_outstanding": open_debts,
         "triage": triage_counts(&tri),
         "findings": findings,
+        "critic_estimate": crate::learning::critic_error(d, from).map(|e| json!({
+            "tasks": e.n, "mean_error_min": e.mean_error_min,
+            "mean_abs_error_min": e.mean_abs_error_min, "text": e.sentence(),
+        })),
+        "shadow_routing": crate::learning::shadow_json(d),
         "attempts": stats.attempts.len(),
         "trace": {
             "events_replayed": rep.events,
@@ -2277,6 +2350,7 @@ mod tests {
                     task: TaskId(0),
                     reason: "the step host was lost 3 times".into(),
                     class: Some(FailClass::Outside),
+                    cause: None,
                 },
             ),
             ev(

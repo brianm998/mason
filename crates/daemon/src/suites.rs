@@ -5867,7 +5867,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             match (suite, RedKind::parse(&w.kind)) {
                 (Some(suite), Some(kind)) => {
                     let fe = w.first_error.clone();
-                    match base_red::gate(c, &who, &lock, &suite, &tree.base, kind, &fe, Some(w)) {
+                    match base_red::gate(c, &who, &lock, &suite, &tree.base, kind, &fe, "", Some(w))
+                    {
                         base_red::Gate::Cleared => {
                             again.set(true);
                             return;
@@ -6091,6 +6092,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                     &tree.base,
                                     RedKind::Build,
                                     &err,
+                                    base_red::output_of(&feedback),
                                     None,
                                 ) {
                                     base_red::Gate::Cleared => {
@@ -6450,7 +6452,17 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 red,
             } => {
                 if let (true, Some((kind, err))) = (builds, red) {
-                    match base_red::gate(c, &who, &lock, &suite, &tree.base, kind, &err, None) {
+                    match base_red::gate(
+                        c,
+                        &who,
+                        &lock,
+                        &suite,
+                        &tree.base,
+                        kind,
+                        &err,
+                        base_red::output_of(&feedback),
+                        None,
+                    ) {
                         base_red::Gate::Cleared => {
                             again.set(true);
                             return;

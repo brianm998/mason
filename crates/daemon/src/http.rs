@@ -5012,8 +5012,11 @@ async fn provider_stats(
                     "the store cannot be read",
                 )
             })?;
-            serde_json::to_value(&s)
-                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            let mut v = serde_json::to_value(&s)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            // Task 2102: how often the measured preference agreed with the proxy's choice.
+            v["shadowRouting"] = crate::learning::shadow_json(&d2);
+            Ok::<_, (StatusCode, Json<Value>)>(v)
         })
         .await
         .map_err(pool_err)??;
