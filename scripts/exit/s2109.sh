@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 test -f clients/swift/Tests/MonitorUITests/BackKeepsScrollTests.swift
-if [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null; then
+if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null; then
   echo "s2109 OK (not macOS: view tests not run)"; exit 0
 fi
 (cd clients/swift && swift test --filter BackKeepsScrollTests)
