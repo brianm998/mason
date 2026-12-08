@@ -39,7 +39,7 @@ data class ProviderCard(
 
     companion object {
         fun of(p: ProviderStatus, zone: ZoneId = ZoneId.systemDefault()): ProviderCard {
-            val adapter = p.adapter
+            val adapter = p.adapter_name
             val a = ProviderAvailability.of(p.availability)
             var t = p.tier.ifEmpty { "tier not set" }
             t += if (p.speed_tps > 0) String.format(Locale.ROOT, ", %.0f tok/s (as given)", p.speed_tps) else ", speed not given"

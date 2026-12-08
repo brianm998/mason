@@ -19,7 +19,7 @@ class ProvidersTest {
         name: String, billing: String = "subscription", overage: String = "hold",
         availability: String = "accepting", priority: Long? = null,
     ) = ProviderStatus(
-        name = name, adapter = "claude", model = "opus", billing = billing, overage = overage,
+        name = name, adapter_name = "claude", model = "opus", billing = billing, overage = overage,
         availability = availability, tier = "strong", speed_tps = 60.0, sessions_used = 1, sessions_limit = 3,
         has_priority = priority != null, priority = priority ?: 0L,
     )
