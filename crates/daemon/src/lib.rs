@@ -192,6 +192,7 @@ pub mod sweep;
 pub mod takeover_cost;
 pub mod targets;
 pub mod targettimes;
+pub mod task_graph_view;
 pub mod taskcache;
 pub mod taskedit;
 pub mod telemetry;

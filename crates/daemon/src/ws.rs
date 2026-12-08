@@ -621,7 +621,7 @@ fn wants_progress(d: &Daemon, sub: &Sub, u: &crate::progress::Update) -> bool {
     let lists = sub
         .views
         .iter()
-        .any(|v| matches!(v, ViewKind::Sidebar | ViewKind::Home));
+        .any(|v| matches!(v, ViewKind::Sidebar | ViewKind::Home | ViewKind::TaskGraph));
     lists
         && (sub.project.is_empty()
             || d.project(ProjectId(u.project))

@@ -31,6 +31,7 @@ pub mod release_auto;
 pub mod reset_text;
 pub mod restart;
 mod task;
+pub mod task_graph;
 pub mod usage_text;
 
 pub use entities::*;

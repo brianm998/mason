@@ -226,6 +226,7 @@ mod sweep;
 mod takeover_cost;
 mod takeover_drain;
 mod targets;
+mod task_graph;
 mod task_priority;
 mod task_run_hold;
 mod taskcache;

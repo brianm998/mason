@@ -145,6 +145,9 @@ pub struct Daemon {
     pub(crate) landing: crate::landing::Landing,
     pub(crate) tracker: crate::tracker::Hub,
     pub update_status: Mutex<crate::update::Status>,
+    /// The tasks a current health `stuck` finding names, with its summary: kept by the health
+    /// loop so the task graph (#2091) colours them without judging again.
+    pub health_stuck: Mutex<std::collections::BTreeMap<u64, String>>,
     /// The owner chose "Update now" while a takeover waits for landing batches.
     pub update_now: AtomicBool,
     /// What the last look at the update channel found.
@@ -432,6 +435,7 @@ impl Daemon {
                 &cfg.data_dir.join(crate::cpuhistory::FILE),
                 now_ms(),
             )),
+            health_stuck: Mutex::default(),
             update_status: Mutex::new(crate::update::Status {
                 phase: "idle".into(),
                 ..Default::default()
