@@ -30,6 +30,8 @@ pub struct FindingRow {
     pub after_n: u64,
     pub landed_at: u64,
     pub closed_at: u64,
+    /// Task 2102: the corrections a lesson answers, one key per line (empty for other findings).
+    pub source_keys: String,
 }
 
 /// A recurring job's memory.
@@ -182,11 +184,11 @@ impl Store {
         let f = f.clone();
         self.write(move |c| {
             c.execute(
-                "INSERT INTO findings(rule, subject, project, metric, title, task, before_num, before_den, before_n, at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO findings(rule, subject, project, metric, title, task, before_num, before_den, before_n, at, source_keys)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     f.rule, f.subject, f.project, f.metric, f.title, f.task as i64,
-                    f.before_num, f.before_den, f.before_n as i64, f.at as i64
+                    f.before_num, f.before_den, f.before_n as i64, f.at as i64, f.source_keys
                 ],
             )?;
             Ok(c.last_insert_rowid() as u64)
@@ -197,7 +199,7 @@ impl Store {
         self.read(|c| {
             let mut st = c.prepare(
                 "SELECT id, rule, subject, project, metric, title, task, before_num, before_den, before_n, at,
-                        verdict, verdict_text, after_num, after_den, after_n, landed_at, closed_at
+                        verdict, verdict_text, after_num, after_den, after_n, landed_at, closed_at, source_keys
                  FROM findings ORDER BY id",
             )?;
             let rows = st.query_map([], |r| {
@@ -220,6 +222,7 @@ impl Store {
                     after_n: r.get::<_, i64>(15)? as u64,
                     landed_at: r.get::<_, i64>(16)? as u64,
                     closed_at: r.get::<_, i64>(17)? as u64,
+                    source_keys: r.get(18)?,
                 })
             })?;
             rows.collect()
