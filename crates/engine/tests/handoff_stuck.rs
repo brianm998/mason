@@ -8,14 +8,14 @@ use EventKind as E;
 use State as S;
 
 fn admitted_exploring(sim: &mut Sim) -> TaskId {
-    let t = sim.file(true, false);
+    let t = sim.file(false, false);
     sim.ok(E::Admitted {
         task: t,
         entry: Some(Entry {
             def: "h".into(),
             step: "explore".into(),
             state: S::Exploring,
-            route: Route::Flag,
+            route: Route::Explore,
         }),
     });
     t
