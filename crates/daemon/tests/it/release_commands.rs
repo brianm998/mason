@@ -76,7 +76,10 @@ fn rig() -> T {
         ],
         "release setup",
     );
-    sh(&w.s.repo, &["pull", "-q", "--ff-only", "origin", "main"]);
+    // The local base is the origin's (the runner refuses a base that is not the remote's).
+    sh(&w.s.repo, &["fetch", "-q", "origin"]);
+    sh(&w.s.repo, &["update-ref", "refs/heads/main", "origin/main"]);
+    sh(&w.s.repo, &["reset", "-q", "--hard", "HEAD"]);
     let fake = Arc::new(FakeRelease::new());
     let stub = Arc::new(Stub {
         ci: Mutex::new(Ci::Green),
@@ -277,7 +280,7 @@ fn exit_a_version_below_the_public_one_is_refused_with_its_reason() {
 fn exit_a_retry_after_a_failure_after_upload_runs_the_failed_jobs_into_the_same_build() {
     let t = rig();
     t.fake.script(Scenario::FailedAfterUpload);
-    t.start(json!({}));
+    assert_eq!(t.start(json!({})).0, 200);
     let rec = t.until(1, ReleaseOutcome::FailedAfterUpload);
     // The failure is the train's last attempt.
     let (_, last) = t.owner("GET", LAST, Value::Null);
@@ -303,7 +306,7 @@ fn exit_a_retry_after_a_failure_after_upload_runs_the_failed_jobs_into_the_same_
 fn exit_a_retry_after_a_failure_before_upload_is_a_new_build_of_the_same_version() {
     let t = rig();
     t.fake.script(Scenario::FailedBeforeUpload);
-    t.start(json!({}));
+    assert_eq!(t.start(json!({})).0, 200);
     let rec = t.until(1, ReleaseOutcome::FailedBeforeUpload);
     t.fake.script(Scenario::Ready);
     let (code, r) = t.owner("POST", &format!("/releases/{}/retry", rec.tag), Value::Null);
@@ -327,7 +330,7 @@ fn exit_a_retry_after_a_failure_before_upload_is_a_new_build_of_the_same_version
 fn exit_clear_failed_deletes_the_kept_draft_never_the_tag_and_a_retry_starts_a_new_build() {
     let t = rig();
     t.fake.script(Scenario::FailedAfterUpload);
-    t.start(json!({}));
+    assert_eq!(t.start(json!({})).0, 200);
     let rec = t.until(1, ReleaseOutcome::FailedAfterUpload);
     assert!(t.origin_tags().contains(&rec.tag));
     let (code, r) = t.owner(
@@ -390,7 +393,7 @@ fn exit_cancel_stops_a_running_build_and_refuses_an_ended_one() {
 fn exit_watch_shows_an_ended_build() {
     let t = rig();
     t.fake.script(Scenario::Ready);
-    t.start(json!({}));
+    assert_eq!(t.start(json!({})).0, 200);
     let rec = t.until(1, ReleaseOutcome::Ready);
     let (code, w) = t.owner("POST", &format!("/releases/{}/watch", rec.tag), Value::Null);
     assert_eq!(code, 200, "{w}");
