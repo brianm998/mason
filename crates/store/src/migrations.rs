@@ -1248,6 +1248,14 @@ const STEPS: &[&str] = &[
         last_run_ms INTEGER NOT NULL,
         PRIMARY KEY (project, number)
      );",
+    // The tasks an approved split made from one issue (#1750). `tracker_items.task` keeps the
+    // umbrella parent; these rows are the children. Not rebuilt by event replay.
+    "CREATE TABLE tracker_item_tasks (
+         project TEXT NOT NULL,
+         number  INTEGER NOT NULL,
+         task    INTEGER NOT NULL,
+         PRIMARY KEY (project, number, task)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

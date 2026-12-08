@@ -83,6 +83,7 @@ mod hosted_check;
 mod idle;
 mod inflight_cap;
 mod intake;
+mod intake_split;
 mod introspection_policy;
 mod keychain_alert;
 mod known_red_output;
