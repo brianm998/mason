@@ -86,6 +86,7 @@ mod keychain_alert;
 mod known_red_output;
 mod landing;
 mod landing_cards;
+mod landing_cheap_ladder;
 mod landing_collect;
 mod landing_crash;
 mod landing_drain_line;

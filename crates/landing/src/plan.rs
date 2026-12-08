@@ -225,6 +225,114 @@ pub fn blame_by_impact(failed: &BTreeSet<String>, tasks: &[(u64, &Footprint)]) -
         .collect()
 }
 
+/// What a red tells about whose change it is: the files of the failing tests (found by name,
+/// or named in the failure text), the files those tests are measured to run, and the words of
+/// the failure text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Evidence {
+    /// Files that define a failing test, or that the failure text names.
+    pub test_files: BTreeSet<String>,
+    /// Files the failing tests execute, from the coverage map.
+    pub covered_files: BTreeSet<String>,
+    /// Identifiers of the failure text (see [`failure_tokens`]).
+    pub tokens: BTreeSet<String>,
+}
+
+/// One task's change, for [`rank_suspects`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskDiff {
+    pub id: u64,
+    pub files: BTreeSet<String>,
+    /// The lines the task adds, as one text.
+    pub added: String,
+}
+
+/// Does `a` name `b`: the same path, or one is the other's tail (a log prints `src/a.rs`, the
+/// repository says `crates/x/src/a.rs`)?
+fn same_file(a: &str, b: &str) -> bool {
+    let a = a.trim_start_matches("./");
+    let b = b.trim_start_matches("./");
+    !a.is_empty()
+        && !b.is_empty()
+        && (a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}")))
+}
+
+/// The identifiers of a failure text that a change could have introduced: runs of letters,
+/// digits and `_ . -` of at least five characters with a letter in them, and the pieces of
+/// those between the dots and dashes (`painter.testpaint` gives itself, `painter` and
+/// `testpaint`). Hex strings (commits, hashes) are left out. At most 400.
+pub fn failure_tokens(text: &str) -> BTreeSet<String> {
+    const KEEP: usize = 400;
+    let mut out = BTreeSet::new();
+    let keep = |t: &str| -> Option<String> {
+        let t = t.trim_matches(|c: char| c == '.' || c == '-' || c == '_');
+        let hex = t.len() >= 7 && t.chars().all(|c| c.is_ascii_hexdigit());
+        (t.chars().count() >= 5 && t.chars().any(char::is_alphabetic) && !hex)
+            .then(|| t.to_string())
+    };
+    for w in text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))) {
+        if out.len() >= KEEP {
+            break;
+        }
+        out.extend(keep(w));
+        if w.contains(['.', '-']) {
+            out.extend(w.split(['.', '-']).filter_map(keep));
+        }
+    }
+    out
+}
+
+/// Rank the tasks of a red batch by how likely each one's change is the cause, best first
+/// (ties keep the batch's order). A task scores
+///
+/// - 3 for each failing-test file its change touches,
+/// - 1 for each file the failing tests execute that it touches (at most 3),
+/// - for each word of the failure text that its added lines contain, 1 divided by the number
+///   of tasks that add that word: a word only one task adds points at it, a word every task
+///   adds points at nobody.
+pub fn rank_suspects(ev: &Evidence, tasks: &[TaskDiff]) -> Vec<(u64, f64)> {
+    let adders = |t: &str| tasks.iter().filter(|d| d.added.contains(t)).count();
+    let shared: Vec<(&String, usize)> = ev
+        .tokens
+        .iter()
+        .map(|t| (t, adders(t)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    let mut out: Vec<(u64, f64)> = tasks
+        .iter()
+        .map(|d| {
+            let test = ev
+                .test_files
+                .iter()
+                .filter(|f| d.files.iter().any(|x| same_file(f, x)))
+                .count();
+            let covered = ev
+                .covered_files
+                .iter()
+                .filter(|f| d.files.iter().any(|x| same_file(f, x)))
+                .count()
+                .min(3);
+            let words: f64 = shared
+                .iter()
+                .filter(|(t, _)| d.added.contains(t.as_str()))
+                .map(|(_, n)| 1.0 / *n as f64)
+                .sum();
+            (d.id, 3.0 * test as f64 + covered as f64 + words)
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// The one task to try alone first: the best of `ranked` when it scores at least 1 (one
+/// failing-test file, or one word only it adds) and clearly more than the next. `None` when
+/// the evidence does not single anyone out; the search then goes as it always has.
+pub fn top_suspect(ranked: &[(u64, f64)]) -> Option<u64> {
+    let (id, best) = *ranked.first()?;
+    let next = ranked.get(1).map_or(0.0, |r| r.1);
+    (best >= 1.0 && best >= next * 1.5 + 0.01).then_some(id)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Bisect {
     /// Red on its own.
@@ -305,6 +413,26 @@ pub fn pin_early(
     passed: &mut dyn FnMut(&[u64]),
     base_first: bool,
 ) -> Pin {
+    pin_with(ids, red, pair, passed, base_first)
+}
+
+/// [`pin_early`] that first runs `suspect` alone (one `red` call, when there is more than one task
+/// and the suspect is among them). Red alone, it is the answer: a group of that one task, and
+/// nothing else is run. Green alone, the search goes on over every task as [`pin_early`]
+/// does: the suspect may still be needed with another to break it.
+pub fn pin_early_guessed(
+    ids: &[u64],
+    suspect: Option<u64>,
+    red: &mut dyn FnMut(&[u64]) -> bool,
+    pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+    base_first: bool,
+) -> Pin {
+    if let Some(s) = suspect.filter(|s| ids.len() > 1 && ids.contains(s)) {
+        if red(&[s]) {
+            return Pin::Groups(vec![vec![s]]);
+        }
+    }
     pin_with(ids, red, pair, passed, base_first)
 }
 
@@ -798,6 +926,155 @@ mod tests {
         assert!(needs_reverify(&["src/a.rs".into()], &batch, &impacts));
         assert!(!needs_reverify(&["README.md".into()], &batch, &impacts));
         assert!(!needs_reverify(&[], &batch, &impacts));
+    }
+
+    // ---- who a red points at ----------------------------------------------------------------
+
+    fn diff(id: u64, files: &[&str], added: &str) -> TaskDiff {
+        TaskDiff {
+            id,
+            files: files.iter().map(|f| f.to_string()).collect(),
+            added: added.into(),
+        }
+    }
+
+    #[test]
+    fn failure_words_keep_identifiers_and_drop_noise() {
+        let t = failure_tokens(
+            "XCTAssertEqual failed: but was: <[painter.testpaint]> at 3f9a1c2d4e commit ab 12",
+        );
+        assert!(t.contains("painter.testpaint"));
+        assert!(t.contains("painter") && t.contains("testpaint"));
+        assert!(t.contains("XCTAssertEqual"));
+        // Too short, a number, a hex hash.
+        assert!(!t.contains("ab") && !t.contains("12") && !t.contains("3f9a1c2d4e"));
+    }
+
+    #[test]
+    fn the_only_task_that_adds_the_word_in_the_failure_is_the_suspect() {
+        // Batch #1260: the id the failing test complained about was in one diff alone.
+        let ev = Evidence {
+            tokens: failure_tokens("but was: <[painter.testpaint]>"),
+            ..Default::default()
+        };
+        let tasks = [
+            diff(2024, &["a/x.swift"], "let a = 1"),
+            diff(2026, &["a/y.swift"], "ids.append(\"painter.testpaint\")"),
+            diff(2027, &["a/z.swift"], "let z = 3"),
+        ];
+        let ranked = rank_suspects(&ev, &tasks);
+        assert_eq!(ranked[0].0, 2026);
+        assert_eq!(top_suspect(&ranked), Some(2026));
+    }
+
+    #[test]
+    fn a_task_that_touches_the_failing_tests_file_outranks_a_word_it_shares() {
+        let ev = Evidence {
+            test_files: ["Tests/PaintTests.swift".to_string()].into(),
+            tokens: failure_tokens("testpaint failed"),
+            ..Default::default()
+        };
+        let tasks = [
+            diff(1, &["Sources/Other.swift"], "testpaint"),
+            diff(2, &["repo/Tests/PaintTests.swift"], "other"),
+            diff(3, &["Sources/Third.swift"], "testpaint"),
+        ];
+        let ranked = rank_suspects(&ev, &tasks);
+        assert_eq!(top_suspect(&ranked), Some(2));
+    }
+
+    #[test]
+    fn covered_files_count_less_than_the_test_file() {
+        let ev = Evidence {
+            covered_files: ["src/lib.rs".to_string(), "src/a.rs".to_string()].into(),
+            ..Default::default()
+        };
+        let tasks = [
+            diff(1, &["src/lib.rs"], ""),
+            diff(2, &["src/a.rs", "src/lib.rs"], ""),
+        ];
+        let ranked = rank_suspects(&ev, &tasks);
+        assert_eq!(ranked[0], (2, 2.0));
+        assert_eq!(top_suspect(&ranked), Some(2));
+    }
+
+    #[test]
+    fn nobody_is_singled_out_when_the_evidence_is_shared_or_absent() {
+        let ev = Evidence {
+            tokens: failure_tokens("assertion failed in render_frame"),
+            ..Default::default()
+        };
+        // Both add the word: half a point each, nobody stands out.
+        let tasks = [
+            diff(1, &[], "render_frame()"),
+            diff(2, &[], "render_frame()"),
+            diff(3, &[], "other"),
+        ];
+        assert_eq!(top_suspect(&rank_suspects(&ev, &tasks)), None);
+        assert_eq!(
+            top_suspect(&rank_suspects(&Evidence::default(), &tasks)),
+            None
+        );
+        assert_eq!(top_suspect(&[]), None);
+    }
+
+    #[test]
+    fn the_suspect_red_alone_is_the_whole_search_and_green_alone_leaves_it_as_it_was() {
+        // Red alone: one run, and the task is the answer.
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_early_guessed(
+            &[1, 2, 3, 4],
+            Some(3),
+            &mut |s| {
+                asked.push(s.to_vec());
+                s.contains(&3)
+            },
+            None,
+            &mut |_| {},
+            false,
+        );
+        assert_eq!(found, Pin::Groups(vec![vec![3]]));
+        assert_eq!(asked, vec![vec![3]]);
+        // Green alone (it needs 2 as well): the search finds the pair, one run dearer.
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_early_guessed(
+            &[1, 2, 3, 4],
+            Some(3),
+            &mut |s| {
+                asked.push(s.to_vec());
+                s.contains(&3) && s.contains(&2)
+            },
+            None,
+            &mut |_| {},
+            false,
+        );
+        assert_eq!(asked[0], vec![3]);
+        assert_eq!(found, Pin::Groups(vec![vec![2, 3]]));
+        // No suspect, or one that is not in the batch: the plain search.
+        let mut n = 0;
+        let _ = pin_early_guessed(
+            &[1, 2],
+            Some(9),
+            &mut |s| {
+                n += 1;
+                s.contains(&1)
+            },
+            None,
+            &mut |_| {},
+            false,
+        );
+        let mut m = 0;
+        let _ = pin_early(
+            &[1, 2],
+            &mut |s| {
+                m += 1;
+                s.contains(&1)
+            },
+            None,
+            &mut |_| {},
+            false,
+        );
+        assert_eq!(n, m);
     }
 
     proptest! {

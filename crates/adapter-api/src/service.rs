@@ -489,6 +489,24 @@ pub enum JobVerdict {
     Red(Vec<String>),
 }
 
+/// What a CI run says about the jobs a re-run of a red batch is judged by (`focus_verdict`).
+/// Stricter than [`JobVerdict`]: a job that was skipped, never ran, or ended cancelled / timed
+/// out / failed to start proves nothing, and is not a pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FocusVerdict {
+    /// At least one of the jobs has not finished (or the run has not started); the unfinished
+    /// jobs of each workflow, for the stuck watch.
+    Pending(Vec<CiRunJobs>),
+    /// Every one of the jobs passed.
+    Green,
+    /// These jobs failed for a reason of the change (their `infra` is `None`).
+    Red(Vec<JobFailure>),
+    /// No job failed for a reason of the change, but some gave no answer: cancelled, timed out,
+    /// failed to start, never ran, or failed for a reason of the runner (their `infra` says
+    /// which). Nobody is to be blamed for it.
+    NotVerified(Vec<JobFailure>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem(pub String);
 
@@ -546,6 +564,50 @@ pub trait BuildSystemAdapter: Send + Sync {
                     JobVerdict::Green
                 } else {
                     JobVerdict::Red(hit)
+                }
+            }
+        })
+    }
+    /// How the named `jobs` of a run are doing, for judging a half of a split red batch by the
+    /// jobs that were red (no other job decides, and nothing is waited for once these have an
+    /// answer). Unlike [`Self::job_verdict`] it never reads a job that did not pass as a pass,
+    /// and it does not cancel anything: the caller cancels the run when it has its answer. The
+    /// default reads the whole run: red for others only counts as green for the jobs, a red whose
+    /// every failed job looks like infrastructure as not verified.
+    fn focus_verdict(
+        &self,
+        run: &str,
+        _git_ref: &str,
+        jobs: &[String],
+    ) -> Result<FocusVerdict, ApiError> {
+        let (state, detail) = self.status_detail(run)?;
+        Ok(match state {
+            CiState::Pending => FocusVerdict::Pending(detail),
+            CiState::Green => FocusVerdict::Green,
+            CiState::Red {
+                failed, jobs: js, ..
+            } => {
+                let hit: Vec<JobFailure> = if js.is_empty() {
+                    failed
+                        .iter()
+                        .filter(|f| jobs.contains(f))
+                        .map(|f| JobFailure {
+                            workflow: String::new(),
+                            job: f.clone(),
+                            infra: None,
+                            log: None,
+                            url: None,
+                        })
+                        .collect()
+                } else {
+                    js.into_iter().filter(|j| jobs.contains(&j.job)).collect()
+                };
+                if hit.is_empty() {
+                    FocusVerdict::Green
+                } else if hit.iter().all(|j| j.infra.is_some()) {
+                    FocusVerdict::NotVerified(hit)
+                } else {
+                    FocusVerdict::Red(hit.into_iter().filter(|j| j.infra.is_none()).collect())
                 }
             }
         })

@@ -345,10 +345,13 @@ impl GitHub {
         JobFailure {
             workflow: workflow.into(),
             job: job.into(),
+            // A job that was cancelled, timed out or failed to start says nothing about the
+            // change, whether or not the project asked for its logs to be judged; only the log
+            // patterns need `infra_judge`.
             infra: if self.infra.is_some() {
                 crate::ci_infra::judge(conclusion, steps_run, log.as_deref(), &extra)
             } else {
-                None
+                crate::ci_infra::judge(conclusion, steps_run, None, &[])
             },
             log: log.map(|l| tail_lines(&l, KEEP_LOG_LINES)),
             url: url.filter(|u| !u.is_empty()).map(String::from),
@@ -1456,6 +1459,117 @@ impl BuildSystemAdapter for GitHub {
         })
     }
 
+    /// The named jobs of the runs of this commit on this branch, strictly (see the trait): green
+    /// when every one of them passed, red as soon as one failed for a reason of the change, and
+    /// "not verified" when the runs are over, or every job still to answer has already failed
+    /// as infrastructure, and some job gave no pass (cancelled, timed out, failed to start,
+    /// skipped, or never listed). Jobs that are not named do not count, and nothing is cancelled.
+    fn focus_verdict(
+        &self,
+        run: &str,
+        git_ref: &str,
+        jobs: &[String],
+    ) -> Result<FocusVerdict, ApiError> {
+        let v = self.json(Request::get(
+            &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
+        ))?;
+        let runs: Vec<Value> = self
+            .owned(
+                run,
+                v["workflow_runs"].as_array().cloned().unwrap_or_default(),
+            )
+            .into_iter()
+            .filter(|r| git_ref.is_empty() || r["head_branch"].as_str() == Some(git_ref))
+            .collect();
+        if runs.is_empty() {
+            return Ok(FocusVerdict::Pending(vec![]));
+        }
+        let mut passed: std::collections::BTreeSet<String> = Default::default();
+        let mut real: Vec<JobFailure> = vec![];
+        let mut gave_none: Vec<JobFailure> = vec![];
+        let mut detail = vec![];
+        for r in &runs {
+            let Some(id) = r["id"].as_u64() else { continue };
+            let read = self.json(Request::get(&self.url(&format!(
+                "/actions/runs/{id}/jobs?filter=latest&per_page=100"
+            ))))?;
+            let wf = r["name"].as_str().unwrap_or("?");
+            let mut counts = CiJobCounts::default();
+            for j in read["jobs"].as_array().into_iter().flatten() {
+                let name = j["name"].as_str().unwrap_or("?");
+                counts.add(
+                    name,
+                    j["status"].as_str().unwrap_or_default(),
+                    j["conclusion"].as_str(),
+                );
+                if !jobs.iter().any(|n| n == name) {
+                    continue;
+                }
+                match j["conclusion"].as_str() {
+                    None => {}
+                    Some("success" | "neutral") => {
+                        passed.insert(name.to_string());
+                    }
+                    // Skipped (a job it needs failed, or its condition did not hold): no pass.
+                    Some("skipped") => gave_none.push(JobFailure {
+                        workflow: wf.into(),
+                        job: name.into(),
+                        infra: Some("skipped".into()),
+                        log: None,
+                        url: None,
+                    }),
+                    Some(c) => {
+                        let steps_run = j["steps"].as_array().into_iter().flatten().any(|st| {
+                            matches!(st["conclusion"].as_str(), Some("success" | "failure"))
+                        });
+                        let jf = self.judge_job(
+                            wf,
+                            name,
+                            c,
+                            steps_run,
+                            j["id"].as_u64(),
+                            j["html_url"].as_str(),
+                        );
+                        if jf.infra.is_some() {
+                            gave_none.push(jf);
+                        } else {
+                            real.push(jf);
+                        }
+                    }
+                }
+            }
+            detail.push(CiRunJobs {
+                workflow: self.workflow_name(r),
+                jobs: counts,
+            });
+        }
+        if !real.is_empty() {
+            return Ok(FocusVerdict::Red(real));
+        }
+        // A job that ended without a pass is final; one never listed may still be queued.
+        let over = runs.iter().all(|r| r["status"] == "completed");
+        let missing: Vec<&String> = jobs
+            .iter()
+            .filter(|n| !passed.contains(*n) && !gave_none.iter().any(|g| &g.job == *n))
+            .collect();
+        if missing.is_empty() && gave_none.is_empty() {
+            return Ok(FocusVerdict::Green);
+        }
+        if over || missing.is_empty() {
+            for m in missing {
+                gave_none.push(JobFailure {
+                    workflow: String::new(),
+                    job: m.clone(),
+                    infra: Some("never ran".into()),
+                    log: None,
+                    url: None,
+                });
+            }
+            return Ok(FocusVerdict::NotVerified(gave_none));
+        }
+        Ok(FocusVerdict::Pending(detail))
+    }
+
     /// The jobs by state for each run of the commit. Asked right after an unfinished
     /// `status_detail` of the same commit (the landing does, every poll), it uses what that
     /// read: the list of runs and the jobs of each unfinished one, so a poll costs one set of
@@ -1519,6 +1633,7 @@ impl GitHub {
         let mut judged = vec![];
         for r in &bad {
             if let Some(id) = r["id"].as_u64() {
+                let before = failed.len();
                 let jobs =
                     self.json(Request::get(&self.url(&format!("/actions/runs/{id}/jobs"))))?;
                 for j in jobs["jobs"].as_array().into_iter().flatten() {
@@ -1541,6 +1656,21 @@ impl GitHub {
                             ));
                         }
                     }
+                }
+                // A run that ended without one job to blame (it failed to start, or was
+                // cancelled before any job was listed) is named itself, with its conclusion:
+                // an empty list of failed jobs would read as a red with nothing failing.
+                if failed.len() == before {
+                    let name = r["name"].as_str().unwrap_or("?").to_string();
+                    failed.push(name.clone());
+                    judged.push(self.judge_job(
+                        &name,
+                        &name,
+                        r["conclusion"].as_str().unwrap_or("cancelled"),
+                        false,
+                        None,
+                        r["html_url"].as_str(),
+                    ));
                 }
             }
         }
