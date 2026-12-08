@@ -1953,6 +1953,66 @@ fn form_and_start(
 }
 
 /// Why a batch gave up on a base that kept moving under it.
+/// The base moves a promoting batch has chased, for the landing view.
+#[derive(Default)]
+struct Chase {
+    /// The base tip the batch was last folded onto.
+    prev: String,
+    fold: u32,
+    moved: u32,
+    counted: u32,
+    uncounted: u32,
+    commits: Vec<String>,
+}
+
+/// The state a promote starts in, before the base has moved.
+fn chase_start(now_ms: u64) -> crate::batch_progress::Promote {
+    crate::batch_progress::Promote {
+        step: "merging".into(),
+        at_ms: now_ms,
+        ..Default::default()
+    }
+}
+
+impl Chase {
+    /// The base moved from `prev` to `tip`; `counted` says whether it touched the batch's files.
+    fn note_move(&mut self, repo: &std::path::Path, tip: &str, counted: bool, _now_ms: u64) {
+        self.fold += 1;
+        if counted {
+            self.counted += 1;
+        } else {
+            self.uncounted += 1;
+        }
+        if !self.prev.is_empty() && !tip.is_empty() {
+            let range = format!("{}..{tip}", self.prev);
+            if let Ok(out) = git::run(
+                repo,
+                &["log", "--no-merges", "-n", "5", "--format=%h %s", &range],
+            ) {
+                self.commits = out.lines().map(str::to_string).collect();
+            }
+            if let Ok(n) = git::run(repo, &["rev-list", "--count", &range]) {
+                self.moved = n.trim().parse().unwrap_or(0);
+            }
+        }
+        if !tip.is_empty() {
+            self.prev = tip.to_string();
+        }
+    }
+
+    fn promote(&self, step: &str, now_ms: u64) -> crate::batch_progress::Promote {
+        crate::batch_progress::Promote {
+            step: step.into(),
+            fold: self.fold,
+            commits: self.commits.clone(),
+            moved: self.moved,
+            counted: self.counted,
+            uncounted: self.uncounted,
+            at_ms: now_ms,
+        }
+    }
+}
+
 fn base_busy_note(max_fold: u32) -> String {
     format!("the base moved more than {max_fold} times while landing")
 }
@@ -2729,7 +2789,7 @@ impl Runner {
         match phase {
             "merged" => self.phase(1, "integrating"),
             "verifying" => self.phase(2, "running suites"),
-            "promoting" => self.phase(3, "landing"),
+            "promoting" => self.phase(3, "pushing"),
             "landed" => self.phase(PHASES, "landed"),
             _ => {}
         }
@@ -3882,7 +3942,7 @@ impl Runner {
             };
             let legacy = self.legacy_cmd(&def);
             let wt_for_cmd = int_wt.clone();
-            let mut reverify = |moved: &[String]| -> bool {
+            let mut verify_moved = |moved: &[String]| -> bool {
                 if force || self.forced() {
                     return true;
                 }
@@ -4042,6 +4102,29 @@ impl Runner {
                 )
                 .green
             };
+            // What the page shows of a promote: the fold round, the commits chased, the step.
+            let mut chase = Chase {
+                prev: asm.base_tip.clone(),
+                ..Default::default()
+            };
+            let mut reverify = |moved: &[String]| -> bool {
+                let counted = moved.iter().any(|f| union_fp.files.contains(f));
+                let tip = git::rev_parse(&p.path, &batch.base_ref()).unwrap_or_default();
+                chase.note_move(&p.path, &tip, counted, crate::daemon::now_ms());
+                crate::batch_progress::set_promote(
+                    batch_id,
+                    chase.promote("re-checking", crate::daemon::now_ms()),
+                );
+                let ok = verify_moved(moved);
+                if ok {
+                    crate::batch_progress::set_promote(
+                        batch_id,
+                        chase.promote("pushing", crate::daemon::now_ms()),
+                    );
+                }
+                ok
+            };
+            crate::batch_progress::set_promote(batch_id, chase_start(crate::daemon::now_ms()));
             if self.cfg.mode.uses_pr() && !force {
                 let end = self.finish_pr(&batch, &int_wt);
                 match end {
@@ -4094,6 +4177,7 @@ impl Runner {
                     &point,
                 )
             });
+            crate::batch_progress::clear_promote(batch_id);
             match fin {
                 Err(e) => break Err(format!("landing failed: {e}")),
                 Ok(Err(_red)) => continue 'outer, // red after folding: assemble on the new base, blame properly
