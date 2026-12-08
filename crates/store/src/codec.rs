@@ -277,6 +277,22 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
                 .s(body); // last, so logs written before bodies existed still decode
             "task_filed"
         }
+        OwnerActionFiled {
+            project,
+            title,
+            checklist,
+            blockers,
+        } => {
+            w.n(project.0)
+                .s(title)
+                .ids(blockers)
+                .list(&owner_action::items_to_fields(checklist));
+            "owner_action_filed"
+        }
+        OwnerActionTicked { task, item } => {
+            w.n(task.0).s(item);
+            "owner_action_ticked"
+        }
         Approved { task } => {
             w.n(task.0);
             "approved"
@@ -625,6 +641,20 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             not_before: r.ts()?,
             body: r.opt_s()?,
         },
+        "owner_action_filed" => OwnerActionFiled {
+            project: ProjectId(r.n()?),
+            title: r.s()?,
+            blockers: r.ids()?,
+            checklist: {
+                let f = r.list()?;
+                owner_action::items_from_fields(&f)
+                    .ok_or_else(|| CodecError("bad owner action checklist".into()))?
+            },
+        },
+        "owner_action_ticked" => OwnerActionTicked {
+            task: t(&mut r)?,
+            item: r.s()?,
+        },
         "approved" => Approved { task: t(&mut r)? },
         "rejected" => Rejected { task: t(&mut r)? },
         "deferred" => Deferred { task: t(&mut r)? },
@@ -934,6 +964,22 @@ mod tests {
                 blockers: vec![],
                 not_before: None,
             },
+            OwnerActionFiled {
+                project: ProjectId(1),
+                title: nasty.into(),
+                checklist: vec![owner_action::ActionItem {
+                    name: nasty.into(),
+                    scope: owner_action::ActionScope::Env("prod".into()),
+                    how: nasty.into(),
+                    encode: String::new(),
+                    verify: nasty.into(),
+                }],
+                blockers: vec![TaskId(2)],
+            },
+            OwnerActionTicked {
+                task: t,
+                item: nasty.into(),
+            },
             Approved { task: t },
             Rejected { task: t },
             Deferred { task: t },
@@ -1174,7 +1220,7 @@ mod tests {
         let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 44, "one sample per EventKind variant");
+        assert_eq!(kinds.len(), 46, "one sample per EventKind variant");
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");

@@ -48,6 +48,15 @@ impl TokenRef {
     }
 }
 
+/// Which list of names `action_names` reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionNames<'a> {
+    Secrets,
+    Variables,
+    EnvSecrets(&'a str),
+    EnvVariables(&'a str),
+}
+
 #[derive(Clone)]
 pub struct GitHub {
     http: Arc<dyn Http>,
@@ -1543,6 +1552,35 @@ impl GitHub {
             }
         }
         Ok(deleted)
+    }
+
+    /// The names of the repository's secrets (`repo`), variables (`var`) or an environment's
+    /// secrets (`Some(env)`), from the list endpoints only. Names, never values: a variable's
+    /// list carries its value, and only the `name` field is read. A 401 or 403 is
+    /// `ErrorKind::Auth` (the token may not list them); a 404 is `ErrorKind::NotFound`.
+    pub fn action_names(&self, scope: ActionNames<'_>) -> Result<Vec<String>, ApiError> {
+        const PAGES: u32 = 20;
+        let (path, key) = match scope {
+            ActionNames::Secrets => ("/actions/secrets".to_string(), "secrets"),
+            ActionNames::Variables => ("/actions/variables".to_string(), "variables"),
+            ActionNames::EnvSecrets(e) => (format!("/environments/{e}/secrets"), "secrets"),
+            ActionNames::EnvVariables(e) => (format!("/environments/{e}/variables"), "variables"),
+        };
+        let mut names = vec![];
+        for page in 1..=PAGES {
+            let v = self.json(Request::get(
+                &self.url(&format!("{path}?per_page=100&page={page}")),
+            ))?;
+            let list = v[key].as_array().cloned().unwrap_or_default();
+            names.extend(
+                list.iter()
+                    .filter_map(|x| x["name"].as_str().map(String::from)),
+            );
+            if list.len() < 100 {
+                break;
+            }
+        }
+        Ok(names)
     }
 
     /// The bytes the repository's Actions caches use (`GET /actions/cache/usage`).

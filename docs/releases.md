@@ -180,7 +180,8 @@ A train has:
 - `provider`: `github-actions` or `script`, with the matching `[train.github]` or
   `[train.script]` table.
 - `secrets`: `[{ name, scope }]`, the names the train needs; `scope` is `repo`, `var` or
-  `env:<name>`. Checked by the later secrets task.
+  `env:<name>`. `mason release secrets <project>` lists, per train, which of these names exist
+  (names only, never values); see "Owner-action tasks" in docs/stages/s1723.md.
 - `destinations`: `[{ kind, track }]`. Private only: `github-draft` (required),
   `testflight`, `firebase`, `notarized`, `play` with `track` = `internal` or
   `closed:<name>`. A Play `production` or open track, and any publish, submit or
