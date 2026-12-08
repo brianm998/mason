@@ -26,6 +26,7 @@ mod batch_jobs;
 mod batch_remote_hold;
 mod batch_reopen;
 mod blockers;
+mod branch_manifest;
 mod bug_alerts;
 mod cancel_no_relaunch;
 mod cargo_only_reuse;
