@@ -25,7 +25,7 @@ mn() { "$bin/mason" --data-dir "$root/nd" --config-dir "$root/nc" "$@"; }
 jf() {  # FILTER: a python expression over the parsed document `j` on stdin
   python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"
 }
-fail() { echo "FAILED: $*" >&2; set +e; m alerts --json >&2 2>&1; m config show --project scratch >&2 2>&1; m node list >&2 2>&1; tail -30 "$root/masond.log" >&2; tail -30 "$root/node.log" >&2; exit 1; }
+fail() { echo "FAILED: $*" >&2; set +e; m alerts --json >&2 2>&1; m config show --project scratch >&2 2>&1; m node list >&2 2>&1; mn node status >&2 2>&1; tail -30 "$root/masond.log" >&2; tail -30 "$root/node.log" >&2; exit 1; }
 wait_for() {  # DESCRIPTION, python expression over the alerts JSON `j`
   local end=$((SECONDS + 120))
   until m alerts --json 2>/dev/null | jf "$2" | grep -q True; do
@@ -119,6 +119,11 @@ m node add --host "127.0.0.1:$(echo "$code" | jf "j['port']")" --fp "$(echo "$co
 mn node accept on >/dev/null || fail "accept on"
 m node use on >/dev/null || fail "node use on"
 m remote on >/dev/null
+end=$((SECONDS + 120))
+until m node list --json 2>/dev/null | jf "any(n.get('usable') for n in j['nodes'])" | grep -q True; do
+  [ $SECONDS -lt $end ] || fail "the coordinator never saw the node usable"
+  sleep 0.2
+done
 
 echo "== 1. locked: the node says so, with the command on a line of its own"
 out=$(mn node status)

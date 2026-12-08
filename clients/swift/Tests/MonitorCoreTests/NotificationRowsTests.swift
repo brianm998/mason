@@ -237,10 +237,13 @@ final class NotificationLevelTests: XCTestCase {
         XCTAssertEqual(rows.first { $0.daemonKind == "keychain-locked" }?.command, cmd)
         XCTAssertTrue(rows.first { $0.daemonKind == "keychain-locked" }?.hasDetails ?? false)
         XCTAssertEqual(rows.first { $0.daemonKind == "node" }?.command, "")
+        var copied: String?
+        XCTAssertTrue(CommandPasteboard.copy(rows[0].command) { copied = $0; return true })
+        XCTAssertEqual(copied, cmd)
         #if canImport(AppKit)
+        // A real pasteboard where the session has one (a node with no login session has none).
         let board = NSPasteboard(name: NSPasteboard.Name("mason.test.\(UUID().uuidString)"))
-        XCTAssertTrue(CommandPasteboard.copy(cmd, to: board))
-        XCTAssertEqual(board.string(forType: .string), cmd)
+        if CommandPasteboard.write(cmd, to: board) { XCTAssertEqual(board.string(forType: .string), cmd) }
         board.releaseGlobally()
         #endif
     }

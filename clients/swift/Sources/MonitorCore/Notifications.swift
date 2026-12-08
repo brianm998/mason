@@ -9,18 +9,26 @@ import UIKit
 #endif
 
 /// Puts text on the pasteboard whole (the Copy button of a command the owner should run, s1800).
+/// `sink` writes the text and says whether it took; the default is the system pasteboard.
 public enum CommandPasteboard {
-    #if canImport(AppKit)
     @discardableResult
-    public static func copy(_ s: String, to board: NSPasteboard = .general) -> Bool {
-        board.clearContents()
-        return board.setString(s, forType: .string)
+    public static func copy(_ s: String, into sink: (String) -> Bool = CommandPasteboard.system) -> Bool {
+        sink(s)
     }
-    #else
-    @discardableResult
-    public static func copy(_ s: String) -> Bool {
+
+    public static func system(_ s: String) -> Bool {
+        #if canImport(AppKit)
+        return write(s, to: .general)
+        #else
         UIPasteboard.general.string = s
         return true
+        #endif
+    }
+
+    #if canImport(AppKit)
+    public static func write(_ s: String, to board: NSPasteboard) -> Bool {
+        board.clearContents()
+        return board.setString(s, forType: .string)
     }
     #endif
 }
