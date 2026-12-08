@@ -278,10 +278,10 @@ def main():
         doc_cmd = []
     elif docs is None:
         doc_cmd = [] if shard_of([], "doc-tests", shards) != shard else \
-            doc_flags + ["--doc"] + filters + (["--"] + libtest if libtest else [])
+            flags + ["--doc"] + filters + (["--"] + libtest if libtest else [])
     else:
         mine = [n for n in docs if shard_of(lists, n, shards) == shard]
-        doc_cmd = doc_flags + ["--doc"] + filters + ["--", "--exact"] + mine + libtest if mine else []
+        doc_cmd = flags + ["--doc"] + filters + ["--", "--exact"] + mine + libtest if mine else []
         kept_total += len(mine)
     if doc_cmd:
         rc, out = run(doc_cmd, root, env, exe_limit())
