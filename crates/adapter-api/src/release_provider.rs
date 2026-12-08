@@ -219,6 +219,14 @@ pub trait ReleaseProvider: Send + Sync {
             format!("this provider cannot list the assets of {tag}"),
         ))
     }
+    /// Put `body` into the build's draft as its release notes (task 1697). Never a published
+    /// release. A provider that cannot says so, and the notes then stay in the record only.
+    fn set_notes(&self, tag: &str, _body: &str) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            crate::service::ErrorKind::Invalid,
+            format!("this provider cannot set the notes of {tag}"),
+        ))
+    }
     /// Draft, published or missing, as the forge reports it.
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError>;
     /// Only on the owner's command, or by the runner for its own `failed-before-upload`

@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json]";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json] | notes show <id|tag> [--ids] [--json] | notes edit <id|tag> (--text TEXT | --file PATH) | notes regenerate <id|tag> [--force]";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -27,6 +27,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
         "clear-failed" => clear_failed(a, d, json_out),
         "last-attempt" => last_attempt(a, d, json_out),
         "plan" => plan(a, d, json_out),
+        "notes" => notes(a, d, json_out),
         other => die(&format!("no release command {other:?}\n       {COMMANDS}")),
     }
 }
@@ -332,6 +333,147 @@ pub fn format_act(what: &str, r: &Value) -> String {
             }
         }
     }
+}
+
+/// `mason release notes show | edit | regenerate` (task 1697). Edit and regenerate are owner-only
+/// on the daemon; a regenerate never overwrites an edited body unless `--force`.
+fn notes(a: &mut Args, d: &Daemon, json_out: bool) {
+    let sub = a
+        .pos()
+        .unwrap_or_else(|| die("mason release notes show | edit | regenerate <id | tag>"));
+    match sub.as_str() {
+        "show" => {
+            let ids = a.flag("--ids");
+            let id = a
+                .pos()
+                .unwrap_or_else(|| die("which build? mason release notes show <id>"));
+            finish(a);
+            let n: u64 = id.trim_start_matches('#').parse().unwrap_or_else(|_| {
+                die(&format!(
+                    "{id:?} is not a release id; see `mason release list`"
+                ))
+            });
+            let r = or_die(d.call("GET", &format!("/releases/{n}"), None));
+            if json_out {
+                return println!("{r:#}");
+            }
+            print!("{}", format_notes(&r, ids));
+        }
+        "edit" => {
+            let text = a.opt("--text");
+            let file = a.opt("--file");
+            let id = a.pos().unwrap_or_else(|| {
+                die("which build? mason release notes edit <id|tag> --text TEXT")
+            });
+            finish(a);
+            let text = match (text, file) {
+                (Some(t), None) => t,
+                (None, Some(f)) => std::fs::read_to_string(&f)
+                    .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}"))),
+                _ => die("give the new notes with --text TEXT or --file PATH"),
+            };
+            let body = serde_json::json!({"text": text});
+            let r = or_die(d.call(
+                "POST",
+                &format!("/releases/{}/notes-edit", enc(&id)),
+                Some(&body),
+            ));
+            if json_out {
+                println!("{r:#}");
+            } else {
+                print!("{}", format_notes_act(&r));
+            }
+        }
+        "regenerate" => {
+            let force = a.flag("--force");
+            let id = a
+                .pos()
+                .unwrap_or_else(|| die("which build? mason release notes regenerate <id|tag>"));
+            finish(a);
+            let body = serde_json::json!({"force": force});
+            let r = or_die(d.call(
+                "POST",
+                &format!("/releases/{}/notes-regenerate", enc(&id)),
+                Some(&body),
+            ));
+            if json_out {
+                println!("{r:#}");
+            } else {
+                print!("{}", format_notes_act(&r));
+            }
+        }
+        other => die(&format!(
+            "no notes command {other:?}: show | edit | regenerate"
+        )),
+    }
+}
+
+/// The notes of a record: the body, then (with `ids`) each line's ids, the monitor-only list and
+/// the stale flag. Pure.
+pub fn format_notes(r: &Value, ids: bool) -> String {
+    let mut o = format!(
+        "{}/{} build {}: notes from {}{}\n",
+        s(&r["project"]),
+        s(&r["train"]),
+        r["build"],
+        match s(&r["notes_source"]) {
+            "" => "nothing yet",
+            x => x,
+        },
+        if r["notes_edited"] == Value::Bool(true) {
+            " (edited by the owner)"
+        } else {
+            ""
+        }
+    );
+    if let Some(b) = r["stale_for"].as_u64() {
+        o.push_str(&format!("  may repeat what build {b} shipped\n"));
+    }
+    o.push_str(s(&r["notes"]));
+    o.push('\n');
+    if ids {
+        for l in r["notes_lines"].as_array().into_iter().flatten() {
+            let ids: Vec<&str> = l["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            o.push_str(&format!(
+                "  [{}] {}  ({})\n",
+                s(&l["section"]),
+                s(&l["text"]),
+                ids.join(", ")
+            ));
+        }
+        let since: Vec<&str> = r["since_build"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !since.is_empty() {
+            o.push_str(&format!("  new since build {}:\n", n(&r["previous_build"])));
+            for x in since {
+                o.push_str(&format!("    {x}\n"));
+            }
+        }
+    }
+    o
+}
+
+/// The answer to an edit or a regenerate. Pure.
+pub fn format_notes_act(r: &Value) -> String {
+    let mut o = format!(
+        "build {}: notes {} ({})\n",
+        n(&r["build"]),
+        s(&r["state"]),
+        s(&r["source"])
+    );
+    if let Some(w) = r["warning"].as_str() {
+        o.push_str(&format!("  {w}\n"));
+    }
+    o
 }
 
 fn clear_failed(a: &mut Args, d: &Daemon, json_out: bool) {

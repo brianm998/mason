@@ -10,6 +10,7 @@ pub mod commands;
 pub mod downloads;
 pub mod fix;
 pub mod githost;
+pub mod notes;
 pub mod plans;
 pub mod runner;
 pub mod version;
@@ -80,6 +81,13 @@ pub fn record_json(w: &World, r: &BuildRecord) -> Value {
         })).collect::<Vec<_>>(),
         "notes": r.notes,
         "notes_edited": r.notes_edited,
+        "notes_lines": r.notes_lines.iter().map(|l| json!({
+            "section": l.section, "text": l.text, "ids": l.ids,
+        })).collect::<Vec<_>>(),
+        "since_build": r.since_build,
+        "notes_source": r.notes_source,
+        "notes_baseline": r.notes_baseline,
+        "stale_for": r.stale_for,
         "outcome": r.outcome.map(|o| o.name()),
         "errors": r.errors,
         "cancel_reason": r.cancel_reason,

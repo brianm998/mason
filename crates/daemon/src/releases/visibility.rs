@@ -125,6 +125,42 @@ pub fn pass(
     Ok(applied)
 }
 
+/// [`pass`], then the notes of every newer draft of a train that has a build that turned public
+/// (task 1697): written again from the new baseline, or flagged when the owner edited them.
+/// With `background` the notes are made on a thread of their own, so a long session does not
+/// hold the pass up.
+pub fn pass_with_notes(
+    d: &Arc<Daemon>,
+    provider: &dyn ReleaseProvider,
+    project: ProjectId,
+    trains: &[String],
+    background: bool,
+) -> Result<Vec<Applied>, String> {
+    let applied = pass(d, provider, project, trains)?;
+    let public: Vec<(String, u64)> = applied
+        .iter()
+        .filter(|a| a.to == ReleaseVisibility::Public)
+        .map(|a| (a.train.clone(), a.build))
+        .collect();
+    if public.is_empty() {
+        return Ok(applied);
+    }
+    let d2 = d.clone();
+    let work = move || {
+        for (train, build) in public {
+            super::notes::on_public(&d2, project, &train, build);
+        }
+    };
+    if background {
+        let _ = std::thread::Builder::new()
+            .name("release-notes".into())
+            .spawn(work);
+    } else {
+        work();
+    }
+    Ok(applied)
+}
+
 /// What a cleanup did or would do.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cleanup {
@@ -293,7 +329,7 @@ pub fn spawn(d: &Arc<Daemon>) {
                 continue;
             };
             github_budget::paced(poll_s(), Priority::Background);
-            if let Err(e) = pass(&d, p.as_ref(), pid, &trains) {
+            if let Err(e) = pass_with_notes(&d, p.as_ref(), pid, &trains, true) {
                 tracing::warn!(project = %cfg.id, "release visibility: {e}");
             }
         }
