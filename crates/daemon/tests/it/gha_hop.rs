@@ -19,9 +19,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-const NID: &str = "n1";
+pub(crate) const NID: &str = "n1";
 
-fn status(running: u64, xcode: bool) -> Value {
+pub(crate) fn status(running: u64, xcode: bool) -> Value {
     json!({
         "accepting": true,
         "jobs": {"max": 2, "running": running},
@@ -31,7 +31,7 @@ fn status(running: u64, xcode: bool) -> Value {
 }
 
 /// A scratch world whose project goes to GitHub or a node (`remote` mode), with `[nodes]` on.
-fn world(nodes_toml: &str) -> (Scratch, Arc<Daemon>) {
+pub(crate) fn world(nodes_toml: &str) -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", happy_script());
     let (url, _) = crate::landing::silent_github();
     std::env::set_var("MASON_T1956_TOKEN", "x");
@@ -52,7 +52,7 @@ fn world(nodes_toml: &str) -> (Scratch, Arc<Daemon>) {
     (s, d)
 }
 
-fn suite(runs_on: Option<&str>) -> Arc<Suite> {
+pub(crate) fn suite(runs_on: Option<&str>) -> Arc<Suite> {
     let mut s = Suite::new("cargo-workspace", "cargo test", ParserKind::Regex);
     s.runs_on = runs_on.map(String::from);
     Arc::new(s)
@@ -97,7 +97,7 @@ fn ask(
     rx
 }
 
-fn hold(d: &Arc<Daemon>, resource: &str, task: u64) -> Lease {
+pub(crate) fn hold(d: &Arc<Daemon>, resource: &str, task: u64) -> Lease {
     d.broker
         .acquire(
             TaskId(task),
@@ -110,20 +110,20 @@ fn hold(d: &Arc<Daemon>, resource: &str, task: u64) -> Lease {
         .unwrap()
 }
 
-fn queued(d: &Arc<Daemon>, n: usize) {
+pub(crate) fn queued(d: &Arc<Daemon>, n: usize) {
     wait_for("the request queued for runner units", 60, || {
         d.broker.hop_candidates().len() >= n
     });
 }
 
-fn node_full(d: &Arc<Daemon>) -> Lease {
+pub(crate) fn node_full(d: &Arc<Daemon>) -> Lease {
     let res = mason_daemon::nodes::resource(NID);
     d.nodes.seed(NID, "marmot", status(1, false));
     d.broker.set_pool_units(&res, 1);
     hold(d, &res, 900)
 }
 
-const ON: &str = "[nodes]\nenabled = true\n";
+pub(crate) const ON: &str = "[nodes]\nenabled = true\n";
 
 #[test]
 fn a_step_waiting_for_a_full_github_pool_moves_to_the_node_when_it_has_room() {

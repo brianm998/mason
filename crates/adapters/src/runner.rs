@@ -228,6 +228,8 @@ pub struct StepReport {
     pub proposals: Vec<Value>,
     /// Writes the harness refused: `{tool, path, old, new, detail}` each (task 1713).
     pub denied: Vec<Value>,
+    /// Wall-clock milliseconds the session ran, summed over its turns (task 1646).
+    pub elapsed_ms: u64,
 }
 
 impl StepReport {
@@ -245,6 +247,7 @@ impl StepReport {
             progress: vec![],
             proposals: vec![],
             denied: vec![],
+            elapsed_ms: 0,
         }
     }
 }
@@ -348,6 +351,21 @@ impl<'a> StepRunner<'a> {
 
     fn drive(
         &self,
+        r: StepReport,
+        handle: Box<dyn mason_adapter_api::SessionHandle>,
+        spec: SessionSpec,
+        contract: &ContractHandle,
+    ) -> StepReport {
+        let started = std::time::Instant::now();
+        let mut r = self.drive_turns(r, handle, spec, contract);
+        r.elapsed_ms = r
+            .elapsed_ms
+            .saturating_add(started.elapsed().as_millis() as u64);
+        r
+    }
+
+    fn drive_turns(
+        &self,
         mut r: StepReport,
         mut handle: Box<dyn mason_adapter_api::SessionHandle>,
         spec: SessionSpec,
@@ -414,7 +432,13 @@ impl<'a> StepRunner<'a> {
                             f(&ev);
                         }
                     }
-                    Some(AgentEvent::Text(_)) => go_live(&spec),
+                    Some(ev @ AgentEvent::Text(_)) => {
+                        go_live(&spec);
+                        // The daemon keeps the last messages for a handoff (task 1645).
+                        if let Some(f) = &spec.on_agent_event {
+                            f(&ev);
+                        }
+                    }
                     // Pieces of a text whose whole arrives as `Text`: nothing to keep.
                     Some(AgentEvent::TextDelta(_)) => {}
                     Some(ev @ (AgentEvent::Context { .. } | AgentEvent::Compacted { .. })) => {

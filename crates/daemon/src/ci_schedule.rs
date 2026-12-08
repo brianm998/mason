@@ -490,6 +490,60 @@ pub(crate) struct Asked {
     said: String,
     /// Not answered yet, or made to wait by the runner limit: the tick asks again.
     waits: bool,
+    /// When it was asked (ms); counts toward the gap even while the run is deferred.
+    at_ms: u64,
+}
+
+/// The least time between two full tests that landing batches ask a schedule for: 6 h. Every
+/// landing moves the base tip, so without it each batch behind a red full test dispatches a new
+/// full run (36 GitHub jobs). Set per schedule with `request_gap`.
+pub const REQUEST_GAP_MS: u64 = 6 * 3_600_000;
+
+/// Whether a batch's request for a full test goes ahead, and if not, why (for the batch note).
+///
+/// `last_ms` is the latest start or request of a full test of this schedule, whatever became of
+/// it: a run that was cancelled or cut off still counts, so cancelling one does not make the
+/// next batch ask again. `next_timed_ms` is when the schedule's own timed run is next due.
+pub(crate) fn request_gap_refusal(
+    last_ms: Option<u64>,
+    next_timed_ms: Option<u64>,
+    now: u64,
+    gap_ms: u64,
+) -> Option<String> {
+    let gap = span_text(gap_ms);
+    let timed = next_timed_ms
+        .filter(|n| n.saturating_sub(now) <= gap_ms)
+        .map(|n| when_text(n, now));
+    if let Some(last) = last_ms.filter(|l| now.saturating_sub(*l) < gap_ms) {
+        let next = timed
+            .map(|t| format!("; the next is the nightly at {t}"))
+            .unwrap_or_default();
+        return Some(format!(
+            "no new full test is requested: one was requested {} ago (gap {gap}){next}",
+            span_text(now.saturating_sub(last)),
+        ));
+    }
+    timed.map(|t| {
+        format!(
+            "no new full test is requested: the nightly at {t} is within the gap ({gap}) and tests a newer tip"
+        )
+    })
+}
+
+/// `1 h 40 min`, `35 min`, `6 h`.
+fn span_text(ms: u64) -> String {
+    let min = ms / 60_000;
+    match (min / 60, min % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// The next time of day `at_min` (minutes after local midnight) strictly after `now`, in ms.
+pub(crate) fn next_timed_run(now: u64, at_min: u32, tz_min: i32) -> u64 {
+    let latest = mason_core::ci_schedule::latest_start(now, at_min, tz_min);
+    (latest + 86_400_000) as u64
 }
 
 /// Ask the project's full-test schedule (the first with a trigger) for a run of the base tip
@@ -553,12 +607,32 @@ pub fn request_full(d: &Arc<Daemon>, project: &ProjectCfg) -> Option<String> {
             if a.waits { " and waits" } else { "" }
         ));
     }
+    // One full test per gap, not one per landing: the last start or request counts whatever
+    // became of it, and so does the schedule's own timed run when it is due within the gap.
+    let ci = spec.ci.as_ref();
+    let gap_ms = ci.map_or(REQUEST_GAP_MS, |c| c.request_gap_ms);
+    let now = crate::daemon::now_ms();
+    let last = specs
+        .iter()
+        .filter(|s| s.ci.is_some())
+        .filter_map(|s| d.store.full_tests(&project.id, &s.name).ok())
+        .flatten()
+        .map(|r| r.started_ms)
+        .chain(asked.get(&key).map(|a| a.at_ms))
+        .max();
+    let next_timed = ci
+        .and_then(|c| c.at)
+        .map(|at| next_timed_run(now, at, local_offset_min()));
+    if let Some(why) = request_gap_refusal(last, next_timed, now, gap_ms) {
+        return Some(why);
+    }
     asked.insert(
         key,
         Asked {
             tip: tip.clone(),
             said: String::new(),
             waits: true,
+            at_ms: now,
         },
     );
     drop(asked);
@@ -1742,5 +1816,63 @@ mod max_runners_tests {
         assert_eq!(off.iter().filter(|(k, _)| k == "macos").count(), 1);
         let on = dispatch_inputs(&CiSpec::default(), 4, false);
         assert_eq!(get(&on, "macos"), Some("true"));
+    }
+
+    const H: u64 = 3_600_000;
+    const GAP: u64 = REQUEST_GAP_MS;
+
+    #[test]
+    fn a_request_inside_the_gap_is_refused_and_says_when_the_last_one_was() {
+        let now = 100 * H;
+        let why = request_gap_refusal(Some(now - H - 40 * 60_000), None, now, GAP).unwrap();
+        assert!(
+            why.starts_with(
+                "no new full test is requested: one was requested 1 h 40 min ago (gap 6 h)"
+            ),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_run_inside_the_gap_still_counts() {
+        // The row of a cancelled run keeps its start; the verdict plays no part.
+        let now = 100 * H;
+        assert!(request_gap_refusal(Some(now - 30 * 60_000), None, now, GAP).is_some());
+    }
+
+    #[test]
+    fn a_request_after_the_gap_goes_ahead() {
+        let now = 100 * H;
+        assert_eq!(request_gap_refusal(Some(now - GAP), None, now, GAP), None);
+        assert_eq!(request_gap_refusal(None, None, now, GAP), None);
+        // A nightly further off than the gap does not hold it back.
+        assert_eq!(
+            request_gap_refusal(None, Some(now + GAP + 1), now, GAP),
+            None
+        );
+    }
+
+    #[test]
+    fn a_nightly_due_within_the_gap_refuses() {
+        let now = 100 * H;
+        let why = request_gap_refusal(None, Some(now + 2 * H), now, GAP).unwrap();
+        assert!(
+            why.starts_with("no new full test is requested: the nightly at "),
+            "{why}"
+        );
+        let both = request_gap_refusal(Some(now - H), Some(now + 2 * H), now, GAP).unwrap();
+        assert!(both.contains("; the next is the nightly at "), "{both}");
+    }
+
+    #[test]
+    fn the_next_timed_run_is_after_now() {
+        let now = 100 * H + 12_345;
+        for at in [0, 60, 13 * 60, 23 * 60 + 59] {
+            let n = next_timed_run(now, at, 0);
+            assert!(n > now && n - now <= 24 * H, "{at}: {n}");
+        }
+        // 01:00 UTC on day 4 is 96 h + 1 h.
+        assert_eq!(next_timed_run(96 * H, 60, 0), 97 * H);
+        assert_eq!(next_timed_run(97 * H, 60, 0), 121 * H);
     }
 }

@@ -32,7 +32,9 @@ import mason.monitor.topBarMascot
 import mason.monitor.topBarMascotTooltip
 import mason.monitor.topBarMascotClicked
 import mason.monitor.MonitorModel
+import mason.monitor.NoticeAction
 import mason.monitor.NoticeText
+import kotlinx.coroutines.delay
 import androidx.compose.ui.text.style.TextOverflow
 
 /**
@@ -246,7 +248,7 @@ private fun ProjectFilter(model: MonitorModel) {
 @Composable
 private fun updateRow(
     model: MonitorModel, text: String, button: String?, id: String, theme: Theme, icon: String? = null,
-    sep: @Composable () -> Unit = {}, detail: String = "", daemonUpdate: Boolean = false, action: () -> Unit,
+    sep: @Composable () -> Unit = {}, detail: String = "", daemonUpdate: Boolean = false, buttonEnabled: Boolean = true, action: () -> Unit,
 ) {
     sep()
     val one = NoticeText.oneLine(text, detail)
@@ -259,7 +261,7 @@ private fun updateRow(
         Text(one.text, style = theme.body(FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).semantics { contentDescription = if (one.detail.isEmpty()) one.text else "${one.text}. ${one.detail}" })
         if (id == "daemon-update") AdviceBadge(model, theme)
-        if (button != null) Button(onClick = action, modifier = Modifier.testTag(id)) { Text(button) }
+        if (button != null) Button(onClick = action, enabled = buttonEnabled, modifier = Modifier.testTag(id)) { Text(button) }
         DetailsButton(model, one, id, button, daemonUpdate, action)
     }
 }
@@ -386,6 +388,17 @@ fun BannersView(model: MonitorModel) {
             } else if (b.kind == "paused") {
                 // The whole pause group is drawn once, where the first pause is.
                 if (i == model.header?.banners?.indexOfFirst { it.kind == "paused" }) PauseGroup(model, theme, sep)
+            } else if (NoticeAction.path(b.action) != null) {
+                // An extension notice (s1789): the button runs its action; owner only.
+                val button = NoticeAction.button(b, model.canAct)
+                val label = if (model.noticeWorking) "Working…" else button?.title
+                updateRow(model, b.text, label, b.action, theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail, buttonEnabled = !model.noticeWorking) {
+                    model.actOnNotice(b.action)
+                }
+                model.noticeResult?.let { r ->
+                    Text(r, style = theme.small(), modifier = Modifier.padding(horizontal = theme.spacingLarge).testTag("notice-result"))
+                    LaunchedEffect(r) { delay(6000); if (model.noticeResult == r) model.noticeResult = null }
+                }
             } else if (b.target.isNotEmpty()) {
                 // "Open it to look" (#1259): the button follows the banner's own address.
                 updateRow(model, b.text, "Open", "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {

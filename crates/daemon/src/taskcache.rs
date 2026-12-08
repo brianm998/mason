@@ -293,7 +293,7 @@ pub fn prepare_dir(
 }
 
 /// The prefix of a directory renamed aside; the sweep finds leftovers by it.
-const ASIDE: &str = ".removing-";
+pub(crate) const ASIDE: &str = ".removing-";
 
 /// Remove `path` one at a time, at background I/O priority (`taskpolicy -b`), on a thread of its
 /// own. A million unlinks at normal priority starve the builds that share the disk.
@@ -312,7 +312,7 @@ pub fn remove_aside_in_background(path: PathBuf) {
 }
 
 /// Queue the removal of every directory a restart left renamed aside in `parent`.
-fn resume_removals(parent: &Path) {
+pub(crate) fn resume_removals(parent: &Path) {
     let Ok(rd) = std::fs::read_dir(parent) else {
         return;
     };

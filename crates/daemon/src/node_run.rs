@@ -787,6 +787,32 @@ impl Jobs {
             <= 1
     }
 
+    /// How many jobs hold a slot directory called `name` (any coordinator or project): the
+    /// cache directory `~/.cache/mason-target/<name>` is shared by them.
+    fn slot_name_held(&self, name: &str) -> usize {
+        self.busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, p, k)| format!("{p}-slot-{k}") == name)
+            .count()
+    }
+
+    /// The build directories of every slot with the size of each `deps` (one `stat` each).
+    pub fn build_dirs(&self) -> Value {
+        match std::env::var_os("HOME") {
+            Some(h) => crate::node_builddirs::status(&self.root.join("work"), Path::new(&h)),
+            None => Value::Array(vec![]),
+        }
+    }
+
+    /// Queue the removal of what a restart left renamed aside.
+    pub fn resume_removals(&self) {
+        if let Some(h) = std::env::var_os("HOME") {
+            crate::node_builddirs::resume_all(&self.root.join("work"), Path::new(&h));
+        }
+    }
+
     fn free_slot(&self, job: &Job) {
         self.busy
             .lock()
@@ -814,7 +840,7 @@ impl Jobs {
         let dir = self.job_dir(coord, id);
         let mut out = Vec::new();
         let mut at = 0u64;
-        for part in ["build.log", "run.log"] {
+        for part in ["prepare.log", "build.log", "run.log"] {
             let Ok(mut f) = std::fs::File::open(dir.join(part)) else {
                 continue;
             };
@@ -882,6 +908,10 @@ impl Jobs {
                 "started_ms": j.started_ms, "ended_ms": j.ended_ms,
             },
             "results": files,
+            "marked": std::fs::read(dir.join("marked.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .unwrap_or_else(|| json!([])),
         }))
     }
 
@@ -1162,7 +1192,9 @@ pub fn prepare_slot(mirror: &Path, slot: &Path, sha: &str) -> Result<(), String>
     if slot.join(".git").exists() {
         git::run(slot, &["checkout", "-q", "--detach", "-f", sha]).map_err(|e| e.to_string())?;
         let mut args = vec!["clean", "-ffdxq"];
-        let keep: Vec<String> = KEEP.iter().map(|k| format!("/{k}")).collect();
+        let mut keep: Vec<String> = KEEP.iter().map(|k| format!("/{k}")).collect();
+        // A directory renamed aside is being removed in the background: not the clean's to do.
+        keep.push("/.removing-*".into());
         for k in &keep {
             args.push("-e");
             args.push(k);
@@ -1676,6 +1708,43 @@ fn run_phase(
     })
 }
 
+/// Prepare the build directories the job will use, as the coordinator does its own (decision
+/// 1785), and say what was done in the job's output (`prepare.log`) and the node's log. Only the
+/// job that holds the slot gets here, so the slot's `target` is its own.
+fn prepare_build_dirs(jobs: &Jobs, job: &Job, slot: &Path) {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let shims = jobs.root.join("shims");
+    let base = |k: &str| std::env::var(k).ok();
+    let env = job_env(job, slot, &shims, &base);
+    let name = slot.file_name().map(|n| n.to_owned()).unwrap_or_default();
+    let cache_in_use = jobs.slot_name_held(&name.to_string_lossy()) > 1;
+    let commands: Vec<&str> = job
+        .build
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(job.command.as_str()))
+        .collect();
+    let notes = crate::node_builddirs::prepare_job_now(&crate::node_builddirs::Plan {
+        slot,
+        home: &home,
+        commands: &commands,
+        env: &env,
+        cache_in_use,
+        now_ms: now_ms(),
+    });
+    if notes.is_empty() {
+        return;
+    }
+    for n in &notes {
+        eprintln!("node job {} of coordinator {}: {n}", job.id, job.coord);
+    }
+    let dir = jobs.job_dir(&job.coord, &job.id);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("prepare.log"), notes.join("\n") + "\n");
+}
+
 /// Run a job to its end. Safe to call again for a job a restart found: a step host that exists is
 /// only collected, and a phase that ended is not run again.
 fn drive(jobs: &Arc<Jobs>, d: &Arc<Daemon>, h: &Arc<Handle>) {
@@ -1696,6 +1765,7 @@ fn drive(jobs: &Arc<Jobs>, d: &Arc<Daemon>, h: &Arc<Handle>) {
                         job.id, job.coord, job.base_state
                     );
                 }
+                prepare_build_dirs(jobs, &job, &slot);
                 job.prepared = true;
                 job.phase = if job.build.is_some() { "build" } else { "run" }.into();
                 if let Ok(mut j) = h.job.lock() {
@@ -1797,9 +1867,28 @@ fn drive(jobs: &Arc<Jobs>, d: &Arc<Daemon>, h: &Arc<Handle>) {
                 .status();
         }
     }
-    // The whole output in one file, the build's then the command's.
+    // Files the output names with a `<NAME>-RESULTS <path>` line, for a parser plugin that
+    // reads them on the coordinator.
     let jdir = jobs.job_dir(&job.coord, &job.id);
-    let mut all = std::fs::read(jdir.join("build.log")).unwrap_or_default();
+    if !cancelled {
+        let mut text = String::new();
+        for f in ["build.log", "run.log"] {
+            text.push_str(&String::from_utf8_lossy(
+                &std::fs::read(jdir.join(f)).unwrap_or_default(),
+            ));
+        }
+        let got = crate::node_marked::collect(&text, &slot, &jdir.join("results"));
+        if !got.is_empty() {
+            let v: Vec<Value> = got
+                .iter()
+                .map(|(from, path)| json!({"from": from, "path": path}))
+                .collect();
+            let _ = std::fs::write(jdir.join("marked.json"), Value::Array(v).to_string());
+        }
+    }
+    // The whole output in one file, the build's then the command's.
+    let mut all = std::fs::read(jdir.join("prepare.log")).unwrap_or_default();
+    all.extend(std::fs::read(jdir.join("build.log")).unwrap_or_default());
     all.extend(std::fs::read(jdir.join("run.log")).unwrap_or_default());
     let _ = std::fs::write(jdir.join("output.log"), all);
     finish(jobs, h, |j| {
