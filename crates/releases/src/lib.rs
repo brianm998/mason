@@ -15,6 +15,7 @@ pub mod announce;
 pub mod assets;
 pub mod config;
 pub mod downloads;
+pub mod edit;
 pub mod failure;
 pub mod history;
 pub mod notes;

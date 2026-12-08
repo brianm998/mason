@@ -1287,6 +1287,16 @@ pub struct HealthCfg {
     /// Proposals a health session may file per week for MASON's own project; they do not
     /// count against `[self] per_week` (s1175).
     pub health_proposals_per_week: u32,
+    /// An unanswered question or cause card on the low-risk list takes its recommended option
+    /// after this many hours; any other gets one reminder then and stays (#2098). 0 turns the
+    /// expiry and the reminder off.
+    pub owner_wait_window_h: u64,
+    /// A pending cause card stops holding automatic retries after this many hours (#2098);
+    /// 0: it holds until answered.
+    pub cause_hold_ttl_h: u64,
+    /// A task in landing that no batch holds, no queue holds and no run is working on, for this
+    /// many minutes, is queued for landing again (#2098); 0: never.
+    pub land_orphan_m: u64,
 }
 
 impl Default for HealthCfg {
@@ -1296,6 +1306,9 @@ impl Default for HealthCfg {
             limits: Default::default(),
             needs_owner_ttl_m: 120,
             health_proposals_per_week: 10,
+            owner_wait_window_h: 24,
+            cause_hold_ttl_h: 6,
+            land_orphan_m: 30,
         }
     }
 }
@@ -1350,6 +1363,9 @@ pub fn parse_health(text: &str) -> Result<Option<HealthCfg>, String> {
             "checks_max" => l.checks_max = n as u32,
             "needs_owner_ttl_m" => c.needs_owner_ttl_m = n,
             "health_proposals_per_week" => c.health_proposals_per_week = n as u32,
+            "owner_wait_window_h" => c.owner_wait_window_h = n,
+            "cause_hold_ttl_h" => c.cause_hold_ttl_h = n,
+            "land_orphan_m" => c.land_orphan_m = n,
             other => return Err(format!("daemon.toml: health.{other} is not a known key")),
         }
     }
@@ -2329,6 +2345,9 @@ pub struct TrackerCfg {
     /// Seconds after the last change (issue edit, owner note, reporter reply) before a
     /// re-refine. Default 300.
     pub refine_quiet_s: u64,
+    /// Days a task may wait on the reporter's answer before the Intake page flags it (#1751).
+    /// Default 14.
+    pub reply_wait_days: u64,
 }
 
 /// `[tracker] refine`.
@@ -2356,6 +2375,7 @@ impl Default for TrackerCfg {
             refine: RefineMode::Auto,
             refine_max: 3,
             refine_quiet_s: 300,
+            reply_wait_days: 14,
         }
     }
 }
@@ -2854,6 +2874,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
         };
         let refine_max = count("refine_max", 3, 100)? as u32;
         let refine_quiet_s = count("refine_quiet_s", 300, 86_400)?;
+        let reply_wait_days = count("reply_wait_days", 14, 3650)?;
         let (api, repo, token) = if tracker_plugin.is_some() {
             (String::new(), String::new(), String::new())
         } else {
@@ -2874,6 +2895,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             refine,
             refine_max,
             refine_quiet_s,
+            reply_wait_days,
         });
     }
     if let Some(v) = table("services").and_then(|s| s.get("crash")) {

@@ -154,6 +154,25 @@ pub fn answer_with_steps(
 pub enum Actor {
     Owner,
     Triage,
+    /// The clock: a low-risk card whose window passed takes its recommended option
+    /// ([`crate::owner_wait`], task 2098).
+    Expiry,
+}
+
+/// What the next agent is told about an answer the clock gave.
+pub const EXPIRY_NOTE: &str =
+    "(Nobody answered within the window, so the recommended option was taken. The owner has not seen this.)";
+
+/// The recommended option of a low-risk card whose window passed. Everything an owner's answer
+/// must satisfy holds, except that the answerer is not the owner: [`crate::owner_wait::takeable`]
+/// must allow the card, and only a numbered option is taken.
+pub fn answer_as_expiry(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    answer: &str,
+    hash: &str,
+) -> Result<String, Refusal> {
+    answer_by(d, task, answer, hash, "expiry", None, None, Actor::Expiry)
 }
 
 /// The name triage answers under.
@@ -312,24 +331,43 @@ fn answer_inner(
     let picked = card
         .pick(answer)
         .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)));
-    if actor == Actor::Triage && card.key == crate::reviewcap::KEY {
+    // At the review round cap triage may pick one more round and nothing else: landing and
+    // cancelling are the owner's call (task 2096).
+    if actor == Actor::Triage
+        && card.key == crate::reviewcap::KEY
+        && picked != Some(crate::reviewcap::ROUND_OPTION)
+    {
         return Err((
             403,
-            "triage may not answer this: what happens at the review round cap is the owner's call"
+            "triage may not answer this: at the review round cap it may only pick one more round; landing or cancelling is the owner's call"
                 .into(),
         ));
     }
     if actor == Actor::Triage {
         triage_may_answer(&card, &text, diagnosis.as_ref(), picked)?;
     }
+    if actor == Actor::Expiry {
+        let stored_card = diagnosis
+            .as_ref()
+            .map(|r| serde_json::from_str::<Value>(&r.card).unwrap_or(Value::Null));
+        if picked.is_none() || crate::owner_wait::takeable(&card, stored_card.as_ref()) != picked {
+            return Err((
+                403,
+                "the clock may not answer this: it is not a low-risk card's recommended option"
+                    .into(),
+            ));
+        }
+    }
     let stored = match actor {
         Actor::Owner => stored,
         Actor::Triage => format!("{stored}\n{TRIAGE_NOTE}"),
+        Actor::Expiry => format!("{stored}\n{EXPIRY_NOTE}"),
     };
     // Who is on record as having answered.
     let record = |d: &Daemon, ask: &str| match actor {
         Actor::Owner => remember(d, task, ask, &stored),
         Actor::Triage => remember_by(d, task, ask, &stored, "Triage"),
+        Actor::Expiry => remember_by(d, task, ask, &stored, "The clock"),
     };
     let intervened = |d: &Daemon| {
         // Triage's answers are counted by its own rows, not as the owner's interventions.
@@ -358,7 +396,7 @@ fn answer_inner(
         .unwrap_or_default();
     // An explorer's close waiting for a veto (s254): "Close now" closes it; any other answer
     // reopens it, back in exploring with the owner's words.
-    if actor == Actor::Triage && matches!(d.store.explore_close(task.0), Ok(Some(_))) {
+    if actor != Actor::Owner && matches!(d.store.explore_close(task.0), Ok(Some(_))) {
         return Err((
             403,
             "an explorer's close is the owner's to confirm; triage may not answer it".into(),
@@ -440,7 +478,9 @@ fn triage_may_answer(
     picked: Option<usize>,
 ) -> Result<(), Refusal> {
     let refuse = |why: String| Err((403, format!("triage may not answer this: {why}")));
-    if let Some(why) = crate::triageguard::question_refusal(card, diagnosis.is_none()) {
+    // The review-cap card has "land it now" among its options; only the one it may pick is read.
+    let capped = card.key == crate::reviewcap::KEY;
+    if let Some(why) = crate::triageguard::question_refusal(card, diagnosis.is_none() && !capped) {
         return refuse(why);
     }
     if let Some(row) = diagnosis {

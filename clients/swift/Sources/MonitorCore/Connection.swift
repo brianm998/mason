@@ -205,11 +205,13 @@ public final class MonitorConnection {
     public func sendSubscription() {
         var views: [Mason_V1_ViewKind] = [.header, .sidebar, .home, .usage]
         var taskId: UInt64 = 0
+        var releaseId: UInt64 = 0
         if !model.visible { views = [.header, .sidebar] }
         else { switch model.page {
         case .task(let id): views.append(.taskDetail); taskId = id
         case .landing: views.append(.landing)
         case .releases: views.append(.releases)
+        case .release(let id): views.append(.release); releaseId = id
         case .home, .section("cpu"), .section("disk"): views.append(contentsOf: [.cpuHistory, .diskHistory])
         case .pipeline: views.append(.editor)
         case .health:
@@ -223,6 +225,7 @@ public final class MonitorConnection {
         s.views = views
         s.project = model.project
         s.task = taskId
+        s.release = releaseId
         s.editorStep = model.editorStep
         s.cpuSpanMs = model.cpu.span.ms
         s.rowBodies = model.search.wantsRowBodies

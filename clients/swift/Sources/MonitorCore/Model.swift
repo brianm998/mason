@@ -66,6 +66,12 @@ public final class MonitorModel {
     public var landing: LandingView?
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
+    /// The release build page's view (#1702), for the build the page shows.
+    public var releaseBuild: Mason_V1_ReleaseView?
+    /// Superseded drafts the daemon listed and the owner has not yet confirmed deleting; nil: no list asked.
+    public var releaseCleanupList: [String]?
+    /// What the last cleanup said.
+    public var releaseCleanupResult: String?
     public var usage: UsageView?
     public var editor: EditorView?
     public var health: HealthSnapshot?
@@ -75,6 +81,14 @@ public final class MonitorModel {
     public var settings: SettingsSnapshot?
     public var notifySettings: NotifySettings?
     public var settingsNotice: String?
+    /// The release settings sheet (the gear on a configured project, #1703) is showing.
+    public var releaseSettingsOpen = false
+    /// The preview of the trigger change the sheet asked for (a unified diff), and the daemon's
+    /// answer to a confirmed one; nil until there is one.
+    public var releaseTriggerDiff: String?
+    public var releaseTriggerNotice: String?
+    /// A tab the Pipeline editor opens on when it next shows ("Release" from the sheet's link).
+    public var editorTabRequest: String?
     /// An extension notice's button is running its action (s1789), and what it answered.
     public var noticeWorking = false
     public var noticeResult: String?
@@ -1732,6 +1746,9 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .releases(let x)?: if releases != x { releases = x }
+        case .release(let x)?:
+            // Only the build the page shows; a view for another id is dropped.
+            if case .release(let id) = page, id == x.id, releaseBuild != x { releaseBuild = x }
         case .usage(let x)?: if usage != x { usage = x }
         case .editor(let x)?: if editor != x { editor = x }
         default: break
@@ -1758,6 +1775,7 @@ public final class MonitorModel {
         if r.id.hasPrefix("onb-") { handleOnboarding(r) }
         if r.id.hasPrefix("release-") { handleReleases(r) }
         if r.id.hasPrefix("prov-") { handleProviders(r) }
+        handleReleaseCleanup(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }
         if r.id.hasPrefix("session:"), let task = UInt64(r.id.dropFirst("session:".count)) {
             switch OpenSession.decide(ok: r.ok, json: r.json, error: r.error) {
@@ -1818,6 +1836,15 @@ public final class MonitorModel {
         }
         if r.id == "remote-save" {
             if r.ok { settingsNotice = Self.settingsDone(r.id); raw("GET", "/remote", id: "remote") } else { settingsNotice = r.error }
+        }
+        if r.id == "release-trigger-preview" {
+            releaseTriggerDiff = r.ok ? ReleaseSettings.diff(json: r.json) : nil
+            releaseTriggerNotice = r.ok ? nil : r.error
+        }
+        if r.id == "release-trigger-save" {
+            releaseTriggerDiff = nil
+            releaseTriggerNotice = r.ok ? "Saved. The schedule reloaded." : r.error
+            if r.ok { loadSettings() }
         }
         if ["settings-save", "notify-save", "notify-test", "schedule-run"].contains(r.id) {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error

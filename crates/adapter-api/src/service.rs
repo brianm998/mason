@@ -384,6 +384,17 @@ pub struct Blocker {
     pub open: bool,
 }
 
+/// One comment on an issue, as the tracker has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Comment {
+    /// The tracker's own id for it; a comment is never taken in twice.
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    /// When it was written, in ms; 0 when the tracker does not say.
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
@@ -445,6 +456,14 @@ pub trait TrackerAdapter: Send + Sync {
     /// its own priority.
     fn set_priority(&self, _number: u64, _priority: &str) -> Result<(), ApiError> {
         Ok(())
+    }
+    /// The comments on issue `number` written at or after `since_ms`, oldest first. The default
+    /// says the tracker cannot (its capabilities say `comments: false`).
+    fn comments(&self, _number: u64, _since_ms: u64) -> Result<Vec<Comment>, ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            format!("the {} tracker cannot list comments", self.name()),
+        ))
     }
     /// Put `label` on issue `number` (the owner took it into MASON). The default says the
     /// tracker cannot, and the caller records the admission itself.

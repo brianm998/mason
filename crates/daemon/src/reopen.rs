@@ -8,8 +8,11 @@
 //! the batch id and round, so a batch started again under the same id, in the same integration
 //! worktree, with the same tasks at the same heads, attaches to what is already running. Nothing
 //! else is trusted: a head that moved, a task that did not come back, a worktree that no longer
-//! holds the verified tree, a batch in a later round, stacked, forced or promoting: the batch
-//! is abandoned as before, and its note says which.
+//! holds the verified tree, a batch stacked, forced or promoting: the batch
+//! is abandoned as before, and its note says which. A batch in a later round (a red one
+//! re-running or splitting, #2089) is reopened the same way, in that round: the verdicts of its
+//! split are in the store (`batch_runs`), so the search replays over them and runs only what had
+//! no verdict, attaching to the runs still out.
 //!
 //! This module holds the pure decisions; `landing.rs` acts on them.
 
@@ -35,6 +38,8 @@ pub struct Offer {
     pub base: String,
     /// The integration slot (worktree) it ran in.
     pub slot: usize,
+    /// The verification round it was in (a red batch splitting is in a later one).
+    pub round: u64,
     /// When the offer was made (ms since the epoch).
     pub since_ms: u64,
 }
@@ -71,16 +76,10 @@ pub fn format_heads(v: &[(u64, String)]) -> String {
 
 /// Can this unfinished batch of a dead daemon be reopened? `Err` says why not.
 pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result<Offer, String> {
-    if b.phase != "verifying" {
+    if b.phase != "verifying" && b.phase != "red" {
         return Err(format!(
-            "it was {}; only a batch verifying for the first time is reopened",
+            "it was {}; only a batch verifying or red is reopened",
             b.phase
-        ));
-    }
-    if b.round > 1 {
-        return Err(format!(
-            "it was in round {}; only a batch verifying for the first time is reopened",
-            b.round
         ));
     }
     let r =
@@ -93,6 +92,7 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
         head: b.head.clone(),
         base: r.base.clone(),
         slot: r.slot as usize,
+        round: b.round.max(1),
         since_ms: now_ms,
     })
 }
@@ -143,6 +143,7 @@ pub fn on_start(d: &Arc<Daemon>, pid: ProjectId, project: &str) {
 }
 
 fn abandon_one(d: &Arc<Daemon>, b: &BatchRow, why: &str, now: u64) {
+    crate::takeover_cost::batch(d, b.id, "abandoned", why);
     let _ = d.store.abandon_batch(
         b.id,
         &format!("the daemon restarted; {why}; its tasks were queued again"),
@@ -167,6 +168,12 @@ pub fn abandon_unreopenable(d: &Arc<Daemon>, project: &str, now: u64) {
 
 /// Abandon an offered batch that cannot be reopened, saying why.
 pub fn give_up(d: &Arc<Daemon>, o: &Offer, why: &str) {
+    crate::takeover_cost::batch(
+        d,
+        o.batch,
+        "abandoned",
+        &format!("could not be reopened: {why}"),
+    );
     let _ = d.store.abandon_batch(
         o.batch,
         &format!(
@@ -189,6 +196,7 @@ mod tests {
             head: "h".into(),
             base: "b".into(),
             slot: 1,
+            round: 1,
             since_ms: 1_000,
         }
     }
@@ -228,12 +236,15 @@ mod tests {
         let o = classify(&row("verifying", 1), Some(&r), 5).unwrap();
         assert_eq!(o.tasks.len(), 2);
         assert_eq!(o.slot, 1);
+        assert!(classify(&row("red", 2), Some(&r), 5).is_ok());
         assert!(classify(&row("promoting", 1), Some(&r), 5)
             .unwrap_err()
             .contains("promoting"));
-        assert!(classify(&row("verifying", 2), Some(&r), 5)
-            .unwrap_err()
-            .contains("round 2"));
+        // A red batch in a later round is reopened in that round (#2089).
+        assert_eq!(
+            classify(&row("verifying", 2), Some(&r), 5).unwrap().round,
+            2
+        );
         assert!(classify(&row("verifying", 1), None, 5)
             .unwrap_err()
             .contains("no record"));
@@ -247,6 +258,17 @@ mod tests {
             (9, "zz".into()),
         ];
         assert_eq!(decide(&offer(), &q, 2_000), Decision::Reopen);
+    }
+
+    #[test]
+    fn a_task_whose_head_moved_drops_a_later_round_batch_with_that_reason() {
+        let mut o = offer();
+        o.round = 2;
+        let q = vec![(1, "aa".to_string()), (2, "moved".to_string())];
+        assert_eq!(
+            decide(&o, &q, 2_000),
+            Decision::Drop("the head of task #2 moved".into())
+        );
     }
 
     #[test]

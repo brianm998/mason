@@ -4530,7 +4530,14 @@ fn lease_suite(
         Some(p) => d.landing.holds_batch_work(p),
         None => d.landing.holds_work(expected),
     };
-    let open = crate::livework::Live::hold_new(&held, &|| check() == Stop::No);
+    let door = crate::takeover_cost::door_enter(&format!("suite {}", suite.name), c.task.0);
+    let (open, waited) = crate::livework::Live::hold_new_timed(
+        &held,
+        &|| check() == Stop::No,
+        &crate::daemon::now_ms,
+        &|| std::thread::sleep(Duration::from_millis(200)),
+    );
+    crate::takeover_cost::door_leave(door, waited);
     if !open {
         return match check() {
             Stop::Skipped => Leased::Skipped,

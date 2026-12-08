@@ -61,12 +61,41 @@ class ReleasesCardsTest {
     }
 
     @Test
-    fun theGearOpensThePipelineEditorOnlyWhenConfigured() {
+    fun theGearOpensTheReleaseSettingsSheetOnlyWhenConfigured() {
         val m = MonitorModel()
         assertFalse(m.openReleaseSetup(SetupState.SETUP_NONE))
         assertEquals(Page.Home, m.page)
+        assertFalse(m.releaseSettingsOpen)
         assertTrue(m.openReleaseSetup(SetupState.SETUP_CONFIGURED))
+        assertTrue(m.releaseSettingsOpen)
+        assertEquals(Page.Home, m.page)
+    }
+
+    @Test
+    fun theSheetLinksToTheReleaseTab() {
+        val m = MonitorModel()
+        m.openReleaseSetup(SetupState.SETUP_CONFIGURED)
+        m.openReleaseTab()
+        assertFalse(m.releaseSettingsOpen)
+        assertEquals("Release", m.editorTabRequest)
         assertEquals(Page.Pipeline, m.page)
+    }
+
+    @Test
+    fun theNightlyTriggerBodyIsARegistrationChange() {
+        val t = ReleaseSettings.Triggers(train = "app", at = "02:30", whenDrained = true, settle = "15m")
+        assertTrue(ReleaseSettings.canSave(t))
+        assertFalse(ReleaseSettings.canSave(ReleaseSettings.Triggers()))
+        val p = EditorJson.parse(ReleaseSettings.body(t, preview = true))
+        assertTrue(p.getBoolean("preview"))
+        assertFalse(p.has("confirm"))
+        val set = p.getJSONObject("set")
+        assertEquals("release", set.getString("schedule.release-app.kind"))
+        assertEquals("02:30", set.getString("schedule.release-app.at"))
+        assertTrue(set.getBoolean("schedule.release-app.when_drained"))
+        assertTrue(set.isNull("schedule.release-app.min_gap"))
+        assertTrue(EditorJson.parse(ReleaseSettings.body(t, preview = false)).getBoolean("confirm"))
+        assertEquals("+at", ReleaseSettings.diff("{\"result\":\"preview\",\"diff\":\"+at\"}"))
     }
 
     @Test
