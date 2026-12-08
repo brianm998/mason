@@ -63,10 +63,45 @@ pub fn parse_meminfo(text: &str) -> (Option<u32>, Option<u64>) {
 }
 
 fn command_text(prog: &str, args: &[&str]) -> Option<String> {
-    let o = Command::new(prog).args(args).output().ok()?;
-    o.status
-        .success()
-        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    command_text_within(prog, args, std::time::Duration::from_secs(30))
+}
+
+/// Run a program and read its output, giving up (and killing it) after `limit`: a listing that
+/// blocks on a stale mount must not hold the job thread, and with it the slot, for ever.
+fn command_text_within(prog: &str, args: &[&str], limit: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let buf = reader.join().ok()?;
+    status
+        .filter(|s| s.success())
+        .map(|_| String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Read the machine. `MASON_TEST_MEM_PRESSURE` and `MASON_TEST_SWAP_USED_MB` replace a reading
@@ -188,7 +223,7 @@ fn list(user: &str) -> Vec<Row> {
     }
     command_text(
         "/usr/sbin/lsof",
-        &["-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"],
+        &["-b", "-w", "-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"],
     )
     .map(|t| parse_lsof(&t))
     .unwrap_or_default()
@@ -196,12 +231,13 @@ fn list(user: &str) -> Vec<Row> {
 
 /// Is `pid` running? A zombie (stopped, not yet collected by its parent) is not.
 pub fn alive(pid: u32) -> bool {
-    let state = Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let state = command_text_within(
+        "/bin/ps",
+        &["-o", "stat=", "-p", &pid.to_string()],
+        std::time::Duration::from_secs(10),
+    )
+    .map(|t| t.trim().to_string())
+    .unwrap_or_default();
     !state.is_empty() && !state.starts_with('Z')
 }
 
