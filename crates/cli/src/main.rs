@@ -871,6 +871,7 @@ fn main() {
         return;
     }
     if cmd == "release" {
+        act_as_owner();
         release::run(&mut a, &d, json_out);
         return;
     }
@@ -961,11 +962,7 @@ fn main() {
         finish(&a);
         if let Some(to) = &to {
             // Changing where runs go is the owner's act: say who.
-            if std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
-            }
+            act_as_owner();
             let r = or_die(d.call(
                 "POST",
                 "/remote",
@@ -1039,11 +1036,7 @@ fn main() {
                     .unwrap_or_else(|| die("give the new limit as a whole number"));
                 finish(&a);
                 // Changing a limit is the owner's act: say who.
-                if std::env::var("MASON_AS").is_err() {
-                    if let Ok(u) = std::env::var("USER") {
-                        std::env::set_var("MASON_AS", u);
-                    }
-                }
+                act_as_owner();
                 resources::limit(&d, &name, units).unwrap_or_else(|e| die(&e));
             }
             Some("gate") => {
@@ -1061,11 +1054,7 @@ fn main() {
                     };
                 finish(&a);
                 // Changing a gate is the owner's act: say who.
-                if std::env::var("MASON_AS").is_err() {
-                    if let Ok(u) = std::env::var("USER") {
-                        std::env::set_var("MASON_AS", u);
-                    }
-                }
+                act_as_owner();
                 resources::gate(&d, &name, value).unwrap_or_else(|e| die(&e));
             }
             Some(other) => die(&format!("unknown resources command {other:?}\n\n{HELP}")),
@@ -1100,11 +1089,7 @@ fn main() {
                 .unwrap_or_else(|| die("ssh-key list | ssh-key use <path>"));
             let project = project_of(&mut a);
             // Choosing a key is the owner's act: say who.
-            if std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
-            }
+            act_as_owner();
             match sub.as_str() {
                 "list" => {
                     let json = a.flag("--json");
@@ -1169,10 +1154,8 @@ fn main() {
                 None
             };
             // Applying is the owner's act: say who.
-            if sub == "apply" && std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
+            if sub == "apply" {
+                act_as_owner();
             }
             finish(&a);
             let base = format!("/projects/{project}/editor");
@@ -1406,11 +1389,7 @@ fn main() {
                         body["comment"] = json!(a.flag("--comment"));
                     }
                     finish(&a);
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let r = or_die(d.call(
                         "POST",
                         &format!("/intake/{project}/{number}/{act}"),
@@ -1482,11 +1461,7 @@ fn main() {
                         die("notice act <project>/<name>")
                     };
                     // Running the button is the owner's act: say who.
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     finish(&a);
                     let r = or_die(d.call("POST", &format!("/notices/{project}/{name}/act"), None));
                     if json_out {
@@ -1513,10 +1488,8 @@ fn main() {
             let name = a.pos();
             let project = project_of(&mut a);
             // Approving is the owner's act: say who.
-            if sub == "approve" && std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
+            if sub == "approve" {
+                act_as_owner();
             }
             finish(&a);
             let base = format!("/projects/{project}/extensions");
@@ -2243,11 +2216,7 @@ fn main() {
         }
         "session" => {
             // The owner's identity, as `approve` takes it: this user's, unless MASON_AS says otherwise.
-            if std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
-            }
+            act_as_owner();
             let sub = a.pos().unwrap_or_else(|| "list".into());
             let sid = |a: &mut Args| -> u64 {
                 let s = a
@@ -2548,6 +2517,7 @@ fn main() {
                     die("mason alerts ack KEY")
                 };
                 finish(&a);
+                act_as_owner();
                 or_die(d.call("POST", "/alerts/ack", Some(&json!({"key": key}))));
                 return println!(
                     "Acknowledged {key}: it stays listed while it is true, and stops reminding."
@@ -2627,11 +2597,7 @@ fn main() {
         }
         "schedule" => {
             let sub = a.pos().unwrap_or_default();
-            if std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
-            }
+            act_as_owner();
             match sub.as_str() {
                 "list" => {
                     finish(&a);
@@ -2684,11 +2650,7 @@ fn main() {
         }
         "review" => {
             let sub = a.pos().unwrap_or_else(|| "status".into());
-            if std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
-            }
+            act_as_owner();
             match sub.as_str() {
                 "status" => {
                     finish(&a);
@@ -2746,11 +2708,7 @@ fn main() {
         }
         "triage" => {
             let sub = a.pos().unwrap_or_default();
-            if std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
-            }
+            act_as_owner();
             match sub.as_str() {
                 "list" => {
                     finish(&a);
@@ -2812,11 +2770,7 @@ fn main() {
             Some("clean") => {
                 let dry_run = a.flag("--dry-run");
                 finish(&a);
-                if std::env::var("MASON_AS").is_err() {
-                    if let Ok(u) = std::env::var("USER") {
-                        std::env::set_var("MASON_AS", u);
-                    }
-                }
+                act_as_owner();
                 let body = json!({"dry_run": dry_run});
                 let r = or_die(d.call("POST", "/disk/clean", Some(&body)));
                 if json_out {
@@ -3160,11 +3114,7 @@ fn main() {
         }
         "proposal" => {
             let sub = a.pos().unwrap_or_default();
-            if std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
-            }
+            act_as_owner();
             match sub.as_str() {
                 "show" => {
                     let id = task_id(&mut a);
@@ -3322,11 +3272,7 @@ fn main() {
                 .pos()
                 .unwrap_or_else(|| die("say what to improve: mason improve \"<text>\""));
             finish(&a);
-            if std::env::var("MASON_AS").is_err() {
-                if let Ok(u) = std::env::var("USER") {
-                    std::env::set_var("MASON_AS", u);
-                }
-            }
+            act_as_owner();
             let project = project.unwrap_or_else(|| {
                 let r = or_die(d.call("GET", "/self", None));
                 r["projects"]
@@ -3591,11 +3537,7 @@ fn main() {
                     .unwrap_or_else(|| die("a waiver needs a reason: --reason \"why\""));
                 finish(&a);
                 // Writing a debt off is the owner's act: say who.
-                if std::env::var("MASON_AS").is_err() {
-                    if let Ok(u) = std::env::var("USER") {
-                        std::env::set_var("MASON_AS", u);
-                    }
-                }
+                act_as_owner();
                 let r = or_die(d.call(
                     "POST",
                     &format!("/debts/{id}/waive"),
@@ -4578,6 +4520,7 @@ fn main() {
                 "diagnose" => {
                     let id = task_id(&mut a);
                     finish(&a);
+                    act_as_owner();
                     or_die(d.call("POST", &format!("/tasks/{id}/diagnose"), Some(&json!({}))));
                     println!("Diagnosis of task #{id} started; see `mason task diagnosis {id}`");
                 }
@@ -4769,11 +4712,7 @@ fn main() {
                     finish(&a);
                     // A change to MASON's own rules is approved by the owner's identity: this
                     // user's, unless `--as` said otherwise.
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let mut body = json!({});
                     if let Some(p) = &priority {
                         body["priority"] = json!(p);
@@ -4792,11 +4731,7 @@ fn main() {
                     let id = task_id(&mut a);
                     let note = a.opt("--note");
                     finish(&a);
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/refine"),
@@ -4808,11 +4743,7 @@ fn main() {
                     let id = task_id(&mut a);
                     let off = a.flag("--off");
                     finish(&a);
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let r = or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/approve-protected"),
@@ -4827,11 +4758,7 @@ fn main() {
                 "waive-weakening" => {
                     let id = task_id(&mut a);
                     finish(&a);
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let r = or_die(d.call("POST", &format!("/tasks/{id}/waive-weakening"), None));
                     println!(
                         "Waived the weakening findings of task #{id} for diff {}; any further commit needs a new waiver",
@@ -4876,11 +4803,7 @@ fn main() {
                     };
                     finish(&a);
                     // The owner's identity, as `approve` takes it: this user's, unless MASON_AS says otherwise.
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let r = or_die(d.call("POST", &format!("/tasks/{id}/{sub}"), body.as_ref()));
                     println!("{}", r["message"].as_str().unwrap_or("done"));
                 }
@@ -4891,11 +4814,7 @@ fn main() {
                         .and_then(|v| v.trim_start_matches('#').parse().ok())
                         .unwrap_or_else(|| die("which issue? --issue N"));
                     finish(&a);
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/relink"),
@@ -4952,11 +4871,7 @@ fn main() {
                         die("give --text T, --file F or - (stdin)")
                     };
                     finish(&a);
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let r = or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/notes"),
@@ -4977,11 +4892,7 @@ fn main() {
                     finish(&a);
                     if clear {
                         // Owner only, as `priority` is.
-                        if std::env::var("MASON_AS").is_err() {
-                            if let Ok(u) = std::env::var("USER") {
-                                std::env::set_var("MASON_AS", u);
-                            }
-                        }
+                        act_as_owner();
                         let r = or_die(d.call(
                             "POST",
                             &format!("/tasks/{id}/owner-notes/clear"),
@@ -5023,11 +4934,7 @@ fn main() {
                     };
                     let reason = a.opt("--reason").unwrap_or_default();
                     finish(&a);
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let r = or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/edit"),
@@ -5045,11 +4952,7 @@ fn main() {
                         .unwrap_or_else(|| die("which priority? urgent, high, normal or low"));
                     finish(&a);
                     // Owner only: this user's identity, as `unblock` takes it, unless MASON_AS says otherwise.
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let r = or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/priority"),
@@ -5070,11 +4973,7 @@ fn main() {
                         die("which update priority? urgent or normal");
                     }
                     // Owner only, as `priority` is.
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/update-priority"),
@@ -5098,11 +4997,7 @@ fn main() {
                         die("where? local, remote, favor-local, favor-remote or default");
                     }
                     // Owner only, as `priority` is.
-                    if std::env::var("MASON_AS").is_err() {
-                        if let Ok(u) = std::env::var("USER") {
-                            std::env::set_var("MASON_AS", u);
-                        }
-                    }
+                    act_as_owner();
                     let r = or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/run_on"),
@@ -6128,6 +6023,16 @@ fn github_line(r: &Value) -> Option<String> {
     Some(format!("{head}: {}{mac}", parts.join(", ")))
 }
 
+/// Name this user as the actor for an owner-only act, unless `--as` or the
+/// environment already named one.
+fn act_as_owner() {
+    if std::env::var("MASON_AS").is_err() {
+        if let Ok(u) = std::env::var("USER") {
+            std::env::set_var("MASON_AS", u);
+        }
+    }
+}
+
 /// The owner's identity as the daemon's default owner list takes it: MASON_AS, else USER,
 /// else LOGNAME, else "owner".
 fn owner_identity() -> String {
@@ -6217,6 +6122,20 @@ mod notice_tests {
         for bad in ["star", "/x", "star/", "a/b/c", ""] {
             assert_eq!(split_notice(bad), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod act_as_owner_tests {
+    #[test]
+    fn act_as_owner_fills_only_an_unset_identity() {
+        std::env::set_var("USER", "someone");
+        std::env::remove_var("MASON_AS");
+        super::act_as_owner();
+        assert_eq!(std::env::var("MASON_AS").unwrap(), "someone");
+        std::env::set_var("MASON_AS", "named");
+        super::act_as_owner();
+        assert_eq!(std::env::var("MASON_AS").unwrap(), "named");
     }
 }
 

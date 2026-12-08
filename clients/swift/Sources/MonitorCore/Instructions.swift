@@ -53,6 +53,28 @@ public enum OwnerStepsRules {
         return "needs you on \(list)"
     }
 
+    /// "Open instructions: 3 steps on marmot and the coordinator ›"; nil for an option without steps.
+    public static func hint(_ o: Mason_V1_CardOption) -> String? {
+        guard !o.steps.isEmpty else { return nil }
+        let h = hosts(o).map(hostName)
+        let list = h.count == 1 ? h[0] : h.dropLast().joined(separator: ", ") + " and " + h[h.count - 1]
+        let n = o.steps.count
+        return "Open instructions: \(n) step\(n == 1 ? "" : "s") on \(list) ›"
+    }
+
+    /// The first step's command on one line, cut to `max` characters with an ellipsis; nil without steps.
+    public static func preview(_ o: Mason_V1_CardOption, max: Int = 60) -> String? {
+        guard let s = o.steps.first else { return nil }
+        let line = s.run.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .joined(separator: " ")
+        return line.count <= max ? line : String(line.prefix(max - 1)) + "…"
+    }
+
+    /// What the row says to assistive tech and in its tooltip: the label, and that it opens instructions.
+    public static func accessibility(_ o: Mason_V1_CardOption) -> String {
+        opensDialog(o) ? "\(o.label). Opens the instructions; does not send an answer." : o.label
+    }
+
     /// The command with its directory in front, as one line to paste: `cd <dir> && <run>`.
     public static func oneLine(_ s: Mason_V1_OwnerStep) -> String {
         s.dir.isEmpty ? s.run : "cd \(OpenSession.shellQuote(s.dir)) && \(s.run)"

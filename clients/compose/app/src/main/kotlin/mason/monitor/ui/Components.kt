@@ -446,7 +446,10 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             card.options.forEachIndexed { i, o ->
                 val needs = OwnerStepsRules.marker(o)
-                val label = "${i + 1}.  ${o.label}${if (needs != null) "   $needs" else ""}${if (o.recommended) "   recommended" else ""}"
+                val first = "${i + 1}.  ${o.label}${if (needs != null) "   $needs" else ""}${if (o.recommended) "   recommended" else ""}"
+                val hint = OwnerStepsRules.hint(o)
+                val label = if (hint == null) first else
+                    first + "\n" + hint + (OwnerStepsRules.preview(o)?.let { "\n$it" } ?: "")
                 if (model.canAct && card.multi_select) {
                     // Several answers: a checkbox per option; Send sends the checked ones.
                     Row(
@@ -465,6 +468,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                         prominent = o.recommended,
                         modifier = Modifier.fillMaxWidth()
                             .border(BorderStroke(if (selection.index == i) 2.dp else 0.dp, theme.text), shape)
+                            .semantics { contentDescription = OwnerStepsRules.accessibility(o) }
                             .testTag("card:$task:option:${i + 1}"),
                     ) {
                         // An option with owner steps opens the Instructions dialog; the answer is sent from there.
