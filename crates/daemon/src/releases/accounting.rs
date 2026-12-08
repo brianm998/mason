@@ -335,10 +335,11 @@ fn group_of(w: &World, t: &Task, owner_action: &BTreeSet<u64>) -> Option<Group> 
         .decisions
         .values()
         .any(|x| x.task == t.id && x.answer.is_none());
-    if t.state == State::NeedsAttention {
-        Some(Group::NeedsAttention)
-    } else if open_card {
+    // A task that asked a question is in NeedsAttention too; the card is the more exact reason.
+    if open_card {
         Some(Group::Decision)
+    } else if t.state == State::NeedsAttention {
+        Some(Group::NeedsAttention)
     } else if t.state == State::Proposed {
         Some(Group::Proposed)
     } else if owner_action.contains(&t.id.0) {
