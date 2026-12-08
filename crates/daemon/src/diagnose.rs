@@ -649,7 +649,10 @@ pub fn prompt(
          and have no option you would recommend, give `handoff` with a `brief` instead of \
          `options`. Say in the summary why the recommended option beats the others. Set \
          `no_code_change` only if the code is right and running it again is expected to pass; \
-         MASON then retries by itself. {causes} Put the decisive lines that back the cause in `evidence_lines`, and copy the lines your diagnosis rests on, exactly, into `quote` \
+         MASON then retries by itself. If settling the cause needs a suite run on another machine \
+         and you have `run_check`, call it with `suite` and `tests` (a diagnostic run of that one \
+         suite with filters, answered with its output) before you put a question to the owner; \
+         ask the owner only for what no suite can do (hardware, accounts, physical access). {causes} Put the decisive lines that back the cause in `evidence_lines`, and copy the lines your diagnosis rests on, exactly, into `quote` \
          (1 to 10 lines from the failure, the test logs or the code you blame; a quote that is not found is refused).\n\n\
          # The task\n{title}\n\n{body}\n\n\
          # The plan\n{plan}\n\n\
