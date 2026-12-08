@@ -1574,9 +1574,11 @@ mod tests {
     }
 
     fn gap_input(priority: Priority, cost: Cost, since_last_min: u64) -> DecideInput {
+        let base = input(priority, cost);
         DecideInput {
-            last_takeover_ms: Some(1_000_000 - since_last_min * 60_000),
-            ..input(priority, cost)
+            now_ms: 100_000_000,
+            last_takeover_ms: Some(100_000_000 - since_last_min * 60_000),
+            ..base
         }
     }
 
@@ -1584,7 +1586,7 @@ mod tests {
     fn a_normal_update_inside_the_gap_waits_for_its_end() {
         let c = AutoCfg::default();
         let i = gap_input(Priority::Normal, check_without_call(), 41);
-        let end = 1_000_000 + 79 * 60_000;
+        let end = 100_000_000 + 79 * 60_000;
         match decide(&c, &i) {
             Verdict::Wait {
                 for_what,
@@ -1613,7 +1615,7 @@ mod tests {
         assert!(matches!(decide(&c, &i), Verdict::Go(_)));
         let i = gap_input(Priority::Urgent, check_without_call(), 60);
         assert_eq!(
-            matches!(decide(&c, &i), Verdict::Wait { latest_ms, .. } if latest_ms == 1_000_000 + 60 * 60_000),
+            matches!(decide(&c, &i), Verdict::Wait { latest_ms, .. } if latest_ms == 100_000_000 + 60 * 60_000),
             true
         );
         let i = gap_input(Priority::Urgent, Cost::default(), 60);
