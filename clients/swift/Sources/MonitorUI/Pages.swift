@@ -824,8 +824,25 @@ struct ProjectLandingCard: View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(card.project).font(theme.title())
             ForEach(card.freezes, id: \.project) { f in
-                LinkedText(model: model, text: "Frozen: \(f.reason)\(f.fixTask > 0 ? " (fix: task #\(f.fixTask))" : "")",
-                           color: theme.attention)
+                VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                    LinkedText(model: model, text: "Frozen: \(f.reason)", color: theme.attention)
+                    ForEach(LandingCards.freezeLines(f), id: \.self) { line in
+                        LinkedText(model: model, text: line, color: theme.muted)
+                    }
+                    if f.fixTask > 0 {
+                        HStack {
+                            if LandingCards.canApproveFix(f) {
+                                Button("Approve") { model.approve(f.fixTask) }
+                                    .accessibilityIdentifier("landing-fix-approve:\(f.project)")
+                            }
+                            Button("Open") { model.go(.task(f.fixTask)) }
+                                .accessibilityIdentifier("landing-fix-open:\(f.project)")
+                        }
+                    }
+                }
+            }
+            ForEach(LandingCards.holdLines(card), id: \.self) { h in
+                Text("Held: \(h)").font(theme.small()).foregroundStyle(theme.attention)
             }
             if !card.mode.isEmpty && card.mode != "default" {
                 Text(card.mode).font(theme.small()).foregroundStyle(theme.muted)

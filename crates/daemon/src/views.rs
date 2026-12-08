@@ -951,17 +951,7 @@ impl<'a> Ctx<'a> {
                 banners.push(Banner {
                     kind: "landing_frozen".into(),
                     text: format!("Landing is frozen for {}", f.project),
-                    detail: if f.source == "ci" {
-                        format!(
-                            "Landing is frozen for {}: only the fix task lands until that job is green on the base branch ({})",
-                            f.project, f.reason
-                        )
-                    } else {
-                        format!(
-                            "Landing is frozen for {}: only the fix task lands until the post-land suites are green ({})",
-                            f.project, f.reason
-                        )
-                    },
+                    detail: freeze_text(&f.project, &f.source, &f.reason),
                     ..Default::default()
                 });
             }
@@ -1822,12 +1812,7 @@ impl<'a> Ctx<'a> {
             .unwrap_or_default()
             .iter()
             .filter(|f| in_scope(&f.project))
-            .map(|f| FreezeLine {
-                project: f.project.clone(),
-                reason: f.reason.clone(),
-                fix_task: f.fix_task.unwrap_or(0),
-                since_ms: f.since,
-            })
+            .map(|f| self.freeze_line(f))
             .collect();
         let mut modes = vec![];
         let mut cards: Vec<ProjectLanding> = vec![];
@@ -1900,8 +1885,14 @@ impl<'a> Ctx<'a> {
                 .collect(),
             frozen: !freezes.is_empty(),
             note: if !freezes.is_empty() {
-                "Landing is frozen: only the fix task lands until the post-land suites are green."
-                    .into()
+                let scope: Vec<String> = self
+                    .d
+                    .projects()
+                    .iter()
+                    .filter(|(_, p)| in_scope(&p.id))
+                    .map(|(_, p)| p.id.clone())
+                    .collect();
+                freeze_note(&freezes, &scope)
             } else if running_total > 0 {
                 format!("{running_total} batch(es) landing now.")
             } else {
@@ -2197,6 +2188,7 @@ impl<'a> Ctx<'a> {
                 .collect();
             let groups = crate::landing::planned_groups(self.d, pid);
             let first = self.first_group_starts(pid, &c.project, &c.freezes, &groups);
+            c.holds = self.hold_reasons(pid, &c.project, &c.freezes, !groups.is_empty());
             c.planned = groups
                 .iter()
                 .enumerate()
@@ -2206,6 +2198,77 @@ impl<'a> Ctx<'a> {
                 .collect();
         }
         cards
+    }
+
+    /// One freeze with its fix task's state and, for a base-CI freeze, the failing run and what
+    /// ran since.
+    fn freeze_line(&self, f: &mason_store::FreezeRow) -> FreezeLine {
+        let fix = f.fix_task.unwrap_or(0);
+        let state = (fix > 0)
+            .then(|| self.w.tasks.get(&TaskId(fix)))
+            .flatten()
+            .map(|t| t.state);
+        let needs = matches!(state, Some(State::Proposed | State::Deferred));
+        let ci = f.source == "ci";
+        let (run_url, lifting) = if ci {
+            let (url, red_sha, latest) = crate::ci_watch::freeze_evidence(self.d, &f.project);
+            (url, lifting_text(&red_sha, latest.as_ref()))
+        } else {
+            (String::new(), String::new())
+        };
+        FreezeLine {
+            project: f.project.clone(),
+            reason: f.reason.clone(),
+            fix_task: fix,
+            since_ms: f.since,
+            fix_task_state: state.map(state_name).unwrap_or_default().to_string(),
+            source: f.source.clone(),
+            text: freeze_text(&f.project, &f.source, &f.reason),
+            fix_note: fix_note(fix, state, ci),
+            fix_needs_approval: needs,
+            run_url,
+            lifting,
+        }
+    }
+
+    /// Every reason landing is held for the project: freeze, takeover drain, pause, batch cap.
+    fn hold_reasons(
+        &self,
+        pid: ProjectId,
+        project: &str,
+        freezes: &[FreezeLine],
+        queued: bool,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = freezes
+            .iter()
+            .map(|f| format!("frozen: {}", f.reason))
+            .collect();
+        if self.d.landing().draining() {
+            let why = crate::drainfill::hold_reason(
+                self.d.landing().drain_work_window(),
+                crate::drainfill::typical_batch(self.d, project),
+            );
+            out.push(format!("held for the takeover ({why})"));
+        }
+        if let Some(p) = crate::attention::paused(self.d, project, crate::attention::What::Landing)
+        {
+            out.push(format!("paused ({} pause by {})", p.mode, p.owner));
+        }
+        let running = self
+            .d
+            .store
+            .batches(Some(project), 50)
+            .unwrap_or_default()
+            .iter()
+            .filter(|b| b.finished_at.is_none())
+            .count();
+        let cap = crate::landing::load_config(self.d, pid)
+            .map(|c| c.parallel.max(1))
+            .unwrap_or(1);
+        if queued && running >= cap {
+            out.push(format!("batch cap reached ({running} of {cap} running)"));
+        }
+        out
     }
 
     /// When the first planned group is expected to start.
@@ -4242,5 +4305,139 @@ mod landing_card_tests {
             (2, "window", 40)
         );
         assert_eq!(b.ends_text, "window ends in 40 s");
+    }
+}
+
+/// The freeze in words; the banner and the Landing page say it the same way.
+fn freeze_text(project: &str, source: &str, reason: &str) -> String {
+    if source == "ci" {
+        format!(
+            "Landing is frozen for {project}: only the fix task lands until that job is green on the base branch ({reason})"
+        )
+    } else {
+        format!(
+            "Landing is frozen for {project}: only the fix task lands until the post-land suites are green ({reason})"
+        )
+    }
+}
+
+/// The page note: which projects are frozen, each with its own reason; the others are named.
+fn freeze_note(freezes: &[FreezeLine], scope: &[String]) -> String {
+    let mut note = freezes
+        .iter()
+        .map(|f| f.text.clone())
+        .collect::<Vec<_>>()
+        .join(". ");
+    let others: Vec<&str> = scope
+        .iter()
+        .filter(|p| !freezes.iter().any(|f| &f.project == *p))
+        .map(String::as_str)
+        .collect();
+    if !others.is_empty() {
+        note.push_str(&format!(". Not frozen: {}.", others.join(", ")));
+    }
+    note
+}
+
+/// What the fix task is doing for a freeze, or what lifts it when there is none.
+fn fix_note(fix: u64, state: Option<State>, ci: bool) -> String {
+    if fix == 0 {
+        return if ci {
+            "no fix task; the freeze lifts when the red job is green on the base branch".into()
+        } else {
+            "no fix task; the freeze lifts when the post-land suites are green".into()
+        };
+    }
+    match state {
+        Some(State::Proposed) => format!("fix task #{fix} is waiting for your approval"),
+        Some(State::Deferred) => {
+            format!("fix task #{fix} is deferred; approve it or the freeze will not lift")
+        }
+        Some(State::Failed) => format!("fix task #{fix} failed; the freeze needs a new fix"),
+        Some(State::Canceled) => {
+            format!("fix task #{fix} was canceled; the freeze needs a new fix")
+        }
+        Some(State::Landed) => format!("fix task #{fix} has landed; waiting for green"),
+        Some(s) => format!("fix task #{fix} is {}", state_name(s)),
+        None => format!("fix task #{fix} was not found"),
+    }
+}
+
+/// For a base-CI freeze: what the newest run since the failing one is doing.
+fn lifting_text(red_sha: &str, latest: Option<&crate::ci_watch::LatestRun>) -> String {
+    let Some(l) = latest else {
+        return String::new();
+    };
+    if l.sha.is_empty() || (!red_sha.is_empty() && l.sha == red_sha) {
+        return String::new();
+    }
+    let sha = &l.sha[..l.sha.len().min(7)];
+    match l.conclusion.as_deref() {
+        None => format!("lifting: CI running on {sha}"),
+        Some(c) => format!("latest CI run on the base branch: {sha} finished {c}"),
+    }
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    use super::*;
+
+    fn line(project: &str, reason: &str, source: &str) -> FreezeLine {
+        FreezeLine {
+            project: project.into(),
+            reason: reason.into(),
+            text: freeze_text(project, source, reason),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn one_of_two_projects_frozen_names_that_project_and_its_reason() {
+        let f = [line("star", "static red on main", "ci")];
+        let note = freeze_note(&f, &["mason".into(), "star".into()]);
+        assert!(
+            note.contains("frozen for star") && note.contains("static red on main"),
+            "{note}"
+        );
+        assert!(note.contains("green on the base branch"), "{note}");
+        assert!(note.contains("Not frozen: mason"), "{note}");
+        assert!(!note.contains("post-land"), "{note}");
+    }
+
+    #[test]
+    fn each_freeze_keeps_its_own_reason() {
+        let f = [line("a", "r1", "ci"), line("b", "r2", "post-land")];
+        let note = freeze_note(&f, &["a".into(), "b".into()]);
+        assert!(note.contains("(r1)") && note.contains("(r2)"), "{note}");
+        assert!(!note.contains("Not frozen"), "{note}");
+    }
+
+    #[test]
+    fn a_proposed_fix_task_waits_for_approval() {
+        assert_eq!(
+            fix_note(7, Some(State::Proposed), true),
+            "fix task #7 is waiting for your approval"
+        );
+        assert!(fix_note(7, Some(State::Deferred), true).contains("deferred"));
+        assert!(fix_note(7, Some(State::Failed), true).contains("failed"));
+        assert!(fix_note(7, Some(State::Canceled), false).contains("canceled"));
+        assert!(fix_note(0, None, true).contains("green on the base branch"));
+        assert!(fix_note(0, None, false).contains("post-land suites"));
+    }
+
+    #[test]
+    fn a_newer_run_shows_as_lifting() {
+        let run = |c: Option<&str>| crate::ci_watch::LatestRun {
+            sha: "bbbbbbbbbb".into(),
+            conclusion: c.map(String::from),
+            ..Default::default()
+        };
+        assert_eq!(
+            lifting_text("aaaa", Some(&run(None))),
+            "lifting: CI running on bbbbbbb"
+        );
+        assert!(lifting_text("aaaa", Some(&run(Some("success")))).contains("finished success"));
+        assert_eq!(lifting_text("bbbbbbbbbb", Some(&run(None))), "");
+        assert_eq!(lifting_text("aaaa", None), "");
     }
 }

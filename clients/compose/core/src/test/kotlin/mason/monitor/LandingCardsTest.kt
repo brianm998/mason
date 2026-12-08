@@ -3,6 +3,7 @@ package mason.monitor
 
 import mason.v1.BatchLine
 import mason.v1.DebtLine
+import mason.v1.FreezeLine
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
 import mason.v1.TaskLanding
@@ -85,5 +86,23 @@ class LandingCardsTest {
         assertEquals("1 unresolved debt", LandingCards.debtLine(1))
         assertEquals("3 unresolved debts", LandingCards.debtLine(3))
         assertEquals(Page.Section("landing-debts:p"), LandingCards.debtRoute("p"))
+    }
+
+    @Test
+    fun aFreezeCardShowsTheFixTaskLineTheRunAndEveryHold() {
+        val f = FreezeLine(
+            project = "star", fix_task = 2045, fix_needs_approval = true,
+            fix_note = "fix task #2045 is waiting for your approval",
+            lifting = "lifting: CI running on abc1234", run_url = "https://example.test/runs/1",
+        )
+        assertEquals(
+            listOf("fix task #2045 is waiting for your approval", "lifting: CI running on abc1234", "failing run: https://example.test/runs/1"),
+            LandingCards.freezeLines(f),
+        )
+        assertTrue(LandingCards.canApproveFix(f))
+        assertTrue(!LandingCards.canApproveFix(f.copy(fix_needs_approval = false)))
+        val c = ProjectLanding(project = "star", freezes = listOf(f), holds = listOf("frozen: static red", "held for the takeover (no time)"))
+        assertEquals(2, LandingCards.holdLines(c).size)
+        assertTrue(!LandingCards.isIdle(c))
     }
 }

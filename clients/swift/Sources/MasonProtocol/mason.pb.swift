@@ -4460,6 +4460,27 @@ public nonisolated struct Mason_V1_FreezeLine: Sendable {
 
   public var sinceMs: UInt64 = 0
 
+  /// The fix task's state ("proposed", "deferred", "failed", ...; empty: no fix task or not found).
+  public var fixTaskState: String = String()
+
+  /// Who set the freeze: "post-land" or "ci" (the base branch's own CI).
+  public var source: String = String()
+
+  /// The freeze in words, as the banner says it.
+  public var text: String = String()
+
+  /// What the fix task is doing for the freeze, or what lifts it when there is none.
+  public var fixNote: String = String()
+
+  /// True when the fix task waits for the owner (proposed or deferred): Approve is offered.
+  public var fixNeedsApproval: Bool = false
+
+  /// A CI freeze: the failing run on the base branch.
+  public var runURL: String = String()
+
+  /// A CI freeze: the newest run since, e.g. "lifting: CI running on abc1234" (empty: none).
+  public var lifting: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -4542,6 +4563,10 @@ public nonisolated struct Mason_V1_ProjectLanding: Sendable {
   public var windowS: UInt64 = 0
 
   public var parallel: UInt32 = 0
+
+  /// Every reason landing is held for this project, in order: freeze, takeover drain, pause,
+  /// batch cap. Empty: nothing holds it.
+  public var holds: [String] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -13313,7 +13338,7 @@ nonisolated extension Mason_V1_BatchCi: SwiftProtobuf.Message, SwiftProtobuf._Me
 
 nonisolated extension Mason_V1_FreezeLine: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".FreezeLine"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}reason\0\u{3}fix_task\0\u{3}since_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}reason\0\u{3}fix_task\0\u{3}since_ms\0\u{3}fix_task_state\0\u{1}source\0\u{1}text\0\u{3}fix_note\0\u{3}fix_needs_approval\0\u{3}run_url\0\u{1}lifting\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -13325,6 +13350,13 @@ nonisolated extension Mason_V1_FreezeLine: SwiftProtobuf.Message, SwiftProtobuf.
       case 2: try { try decoder.decodeSingularStringField(value: &self.reason) }()
       case 3: try { try decoder.decodeSingularUInt64Field(value: &self.fixTask) }()
       case 4: try { try decoder.decodeSingularUInt64Field(value: &self.sinceMs) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.fixTaskState) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.source) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.text) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self.fixNote) }()
+      case 9: try { try decoder.decodeSingularBoolField(value: &self.fixNeedsApproval) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.runURL) }()
+      case 11: try { try decoder.decodeSingularStringField(value: &self.lifting) }()
       default: break
       }
     }
@@ -13343,6 +13375,27 @@ nonisolated extension Mason_V1_FreezeLine: SwiftProtobuf.Message, SwiftProtobuf.
     if self.sinceMs != 0 {
       try visitor.visitSingularUInt64Field(value: self.sinceMs, fieldNumber: 4)
     }
+    if !self.fixTaskState.isEmpty {
+      try visitor.visitSingularStringField(value: self.fixTaskState, fieldNumber: 5)
+    }
+    if !self.source.isEmpty {
+      try visitor.visitSingularStringField(value: self.source, fieldNumber: 6)
+    }
+    if !self.text.isEmpty {
+      try visitor.visitSingularStringField(value: self.text, fieldNumber: 7)
+    }
+    if !self.fixNote.isEmpty {
+      try visitor.visitSingularStringField(value: self.fixNote, fieldNumber: 8)
+    }
+    if self.fixNeedsApproval != false {
+      try visitor.visitSingularBoolField(value: self.fixNeedsApproval, fieldNumber: 9)
+    }
+    if !self.runURL.isEmpty {
+      try visitor.visitSingularStringField(value: self.runURL, fieldNumber: 10)
+    }
+    if !self.lifting.isEmpty {
+      try visitor.visitSingularStringField(value: self.lifting, fieldNumber: 11)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -13351,6 +13404,13 @@ nonisolated extension Mason_V1_FreezeLine: SwiftProtobuf.Message, SwiftProtobuf.
     if lhs.reason != rhs.reason {return false}
     if lhs.fixTask != rhs.fixTask {return false}
     if lhs.sinceMs != rhs.sinceMs {return false}
+    if lhs.fixTaskState != rhs.fixTaskState {return false}
+    if lhs.source != rhs.source {return false}
+    if lhs.text != rhs.text {return false}
+    if lhs.fixNote != rhs.fixNote {return false}
+    if lhs.fixNeedsApproval != rhs.fixNeedsApproval {return false}
+    if lhs.runURL != rhs.runURL {return false}
+    if lhs.lifting != rhs.lifting {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -13443,7 +13503,7 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{1}holds\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -13463,6 +13523,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       case 10: try { try decoder.decodeSingularUInt32Field(value: &self.maxSize) }()
       case 11: try { try decoder.decodeSingularUInt64Field(value: &self.windowS) }()
       case 12: try { try decoder.decodeSingularUInt32Field(value: &self.parallel) }()
+      case 13: try { try decoder.decodeRepeatedStringField(value: &self.holds) }()
       default: break
       }
     }
@@ -13505,6 +13566,9 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     if self.parallel != 0 {
       try visitor.visitSingularUInt32Field(value: self.parallel, fieldNumber: 12)
     }
+    if !self.holds.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.holds, fieldNumber: 13)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -13521,6 +13585,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     if lhs.maxSize != rhs.maxSize {return false}
     if lhs.windowS != rhs.windowS {return false}
     if lhs.parallel != rhs.parallel {return false}
+    if lhs.holds != rhs.holds {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
