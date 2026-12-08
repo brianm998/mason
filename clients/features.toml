@@ -330,6 +330,21 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.releases-page]
+description = "The Releases page (#1691): one card per release train of the selected project, laid out like the Landing page: the counts (landed since public, since last build, in flight, waiting on you, each opening its list), the last public release, the drafts with publish-on-GitHub wording, the next build, the triggers, Release now (on only when the daemon says so, else its reason) and a gear that opens the Pipeline editor on a configured project and is off, reading Not set up or Setting up, otherwise; phones show the read-only view"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
+[feature.releases-sidebar-page]
+description = "The sidebar's Releases block (#1691): one row per train of the selected project with a status dot, the last public build, the drafts and the counts, or the building line while a build runs; a click selects the project and opens the Releases page; with no project selected it says Pick a project to see its releases"
+swift = "done"
+compose = "done"
+platform_reason = "The phone apps (ios, android) have a plain Releases row on their sidebar screen, not the block's status line and dot"
+ios = "todo"
+android = "todo"
+
 [feature.landing-batch-ci]
 description = "The landing page shows each batch's CI under it: per workflow the jobs queued, running, passed and failed (failed in the alert colour), 'queued for a runner' while none has started, and a link that opens the run's http(s) address"
 swift = "done"

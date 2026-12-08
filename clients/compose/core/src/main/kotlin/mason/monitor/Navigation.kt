@@ -8,6 +8,8 @@ sealed class Page {
     data object Home : Page()
     data class Task(val id: Long) : Page()
     data object Landing : Page()
+    /** The release trains of the current project (#1691). */
+    data object Releases : Page()
     data object Usage : Page()
     data object Pipeline : Page()
     data object Health : Page()
@@ -21,6 +23,7 @@ sealed class Page {
             Home -> "mason://home"
             is Task -> "mason://task/$id"
             Landing -> "mason://landing"
+            Releases -> "mason://releases"
             Usage -> "mason://usage"
             Pipeline -> "mason://pipeline"
             Health -> "mason://health"
@@ -50,6 +53,7 @@ sealed class Page {
                 "home" -> if (rest.isEmpty()) Home else null
                 "task" -> rest.singleOrNull()?.toLongOrNull()?.takeIf { it >= 0 }?.let(::Task)
                 "landing" -> if (rest.isEmpty()) Landing else null
+                "releases" -> if (rest.isEmpty()) Releases else null
                 "usage" -> if (rest.isEmpty()) Usage else null
                 "pipeline" -> if (rest.isEmpty()) Pipeline else null
                 "health" -> if (rest.isEmpty()) Health else null

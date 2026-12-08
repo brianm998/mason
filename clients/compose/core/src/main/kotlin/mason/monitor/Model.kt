@@ -48,6 +48,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     var taskDetail by mutableStateOf<TaskDetailView?>(null)
     var landing by mutableStateOf<LandingView?>(null)
+    /** The release trains of the current project (#1691); the sidebar block and the Releases page read it. */
+    var releases by mutableStateOf<ReleasesView?>(null)
     var usage by mutableStateOf<UsageView?>(null)
     var editor by mutableStateOf<EditorView?>(null)
     var health by mutableStateOf<HealthSnapshot?>(null)
@@ -1481,11 +1483,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         sidebar = null
         home = null
         landing = null
+        releases = null
     }
 
     /** The project a view was computed for, when it is one of the project-scoped views. */
     private fun scopeOf(v: View): String? =
-        v.header_?.project ?: v.sidebar?.project ?: v.home?.project ?: v.landing?.project
+        v.header_?.project ?: v.sidebar?.project ?: v.home?.project ?: v.landing?.project ?: v.releases?.project
 
     /** Chime once when a task that needs the owner appears that was not there before. */
     internal fun noteAttention(s: SidebarView) {
@@ -1520,6 +1523,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.cpu_history?.let { cpuHistory = it }
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
+        v.releases?.let { if (releases != it) releases = it }
         v.usage?.let { usage = it }
         v.editor?.let { editor = it }
     }

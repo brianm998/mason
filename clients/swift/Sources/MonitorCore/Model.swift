@@ -13,6 +13,7 @@ public typealias HostView = Mason_V1_HostView
 public typealias HostRun = Mason_V1_HostRun
 public typealias TaskDetailView = Mason_V1_TaskDetailView
 public typealias LandingView = Mason_V1_LandingView
+public typealias ReleasesView = Mason_V1_ReleasesView
 public typealias UsageView = Mason_V1_UsageView
 public typealias EditorView = Mason_V1_EditorView
 public typealias StateCount = Mason_V1_StateCount
@@ -63,6 +64,8 @@ public final class MonitorModel {
     public let disk: DiskModel
     public var taskDetail: TaskDetailView? { didSet { linkRevision &+= 1 } }
     public var landing: LandingView?
+    /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
+    public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     public var usage: UsageView?
     public var editor: EditorView?
     public var health: HealthSnapshot?
@@ -393,6 +396,7 @@ public final class MonitorModel {
         heldHeader = nil
         home = nil
         landing = nil
+        releases = nil
     }
     /// Called (on the main actor) when something new needs the owner and the monitor is not
     /// muted: a task asked a question, waits for approval, was proposed, or failed. The app
@@ -1675,6 +1679,7 @@ public final class MonitorModel {
         case .sidebar(let x)?: return x.project
         case .home(let x)?: return x.project
         case .landing(let x)?: return x.project
+        case .releases(let x)?: return x.project
         default: return nil
         }
     }
@@ -1723,6 +1728,7 @@ public final class MonitorModel {
             if liveLog != lines { liveLog = lines }
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
+        case .releases(let x)?: if releases != x { releases = x }
         case .usage(let x)?: if usage != x { usage = x }
         case .editor(let x)?: if editor != x { editor = x }
         default: break
