@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use support::*;
 
 fn step(host: &str, run: &str) -> Value {
-    json!({"host": host, "run": run, "why": "the relay must be up", "expect": "prints ok"})
+    json!({"host": host, "dir": "/tmp", "run": run, "why": "the relay must be up", "expect": "prints ok"})
 }
 
 fn steps_card(hosts: [&str; 2]) -> Value {
@@ -203,4 +203,65 @@ fn a_revision_with_an_unknown_host_is_refused_and_stores_nothing() {
     assert!(ownersteps::revise(&d, sid, &args).is_err());
     assert!(d.store.step_versions(t.0, &h).unwrap().is_empty());
     assert_eq!(ownersteps::current(&d, t, &h, &c, 1).unwrap().version, 0);
+}
+
+fn branch_card(extra: Value) -> Value {
+    let mut s = json!({"host": "marmot", "run": "git fetch origin && git checkout mason/scratch/t1",
+                       "why": "run the failing test there"});
+    for (k, v) in extra.as_object().unwrap() {
+        s[k] = v.clone();
+    }
+    json!({
+        "ask": "Should the failing test be run on marmot?",
+        "why": "Only the owner can reach that machine.",
+        "options": [
+            {"label": "Run the test on marmot and report", "recommended": true, "owner_steps": [s]},
+            {"label": "Skip the check"}
+        ],
+        "evidence": ["the test fails only there"]
+    })
+}
+
+#[test]
+fn a_node_step_without_dir_and_expect_is_refused_and_a_complete_one_pushes_the_task_branch() {
+    // The first card has neither; the agent is told both and the card is rebuilt.
+    let (s, d) = world(vec![ask(branch_card(json!({}))), develop_turn()]);
+    let t = file_it(&d);
+    assert_eq!(t.0, 1);
+    wait_state(&d, t, State::NeedsAttention, 60);
+    let (c, _) = attention::card_of(&d, &task_of(&d, t)).expect("a card");
+    assert_eq!(c.origin, card::Origin::Fallback);
+    assert!(
+        c.problems.iter().any(|p| p.contains(".dir: required")),
+        "{:?}",
+        c.problems
+    );
+    assert!(
+        c.problems.iter().any(|p| p.contains(".expect: required")),
+        "{:?}",
+        c.problems
+    );
+    // Nothing was pushed for a card that was refused.
+    let heads = sh(
+        &s.origin,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    );
+    assert!(!heads.contains("mason/scratch/t1"), "{heads}");
+
+    // A corrected card is accepted, and the branch is on the remote.
+    let (s, d) = world(vec![
+        ask(branch_card(
+            json!({"dir": "~/git/scratch", "expect": "test passes; else paste the output"}),
+        )),
+        develop_turn(),
+    ]);
+    let t = file_it(&d);
+    wait_state(&d, t, State::NeedsAttention, 60);
+    let (c, _) = attention::card_of(&d, &task_of(&d, t)).expect("a card");
+    assert_eq!(c.origin, card::Origin::Agent, "{:?}", c.problems);
+    let heads = sh(
+        &s.origin,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    );
+    assert!(heads.contains("mason/scratch/t1"), "{heads}");
 }

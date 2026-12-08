@@ -6710,7 +6710,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         v => v,
     };
     let contract = ContractHandle::with_validator(kind, checks, validator);
-    crate::ownersteps::attach_hosts(&contract, &c.d);
+    crate::ownersteps::attach_hosts_for(&contract, &c.d, Some(c.task));
     if let Some(tools) = &c.step.tools {
         contract.restrict_tools(tools.clone());
     }
