@@ -98,9 +98,7 @@ devs=$(m task show 0 --json | grep -c '"step": "developing"' || true)
 echo "landed exactly once; one develop step; the same agent session carried on; no bugs filed"
 m task show 0 | sed -n '1,8p;/^steps:/,$p'
 
-# Everything else: the crash-injection harness, the reconcile sweep, the end-to-end
-# tests, replay of recorded runs, and the git and landing tests.
+# The crate tests (crash-injection harness, reconcile sweep, end-to-end tests, replay,
+# git and landing tests) run in s2124.sh, under their own time limit.
 trap - EXIT; cleanup
-# (CI sets MASON_TESTS_ALREADY_RAN after `cargo test --workspace`.)
-[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -p mason-landing -p mason-daemon -p mason-pipeline
 echo "s06 OK"
