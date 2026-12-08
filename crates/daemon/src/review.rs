@@ -670,6 +670,7 @@ fn note(
             task,
             reason,
             class,
+            ..
         } => {
             if let Some((t, project)) = of(task) {
                 out.failed.push(json!({

@@ -164,6 +164,7 @@ fn fail(d: &Arc<Daemon>, t: TaskId) {
         task: t,
         reason: "broke".into(),
         class: Some(FailClass::Code),
+        cause: None,
     })
     .unwrap();
 }

@@ -68,6 +68,7 @@ mod escalate;
 mod exit_follow_up;
 mod exitcov_carry;
 mod extension_notices;
+mod fail_cause;
 mod fallback_lease;
 mod fdlimit;
 mod fetch_alert;

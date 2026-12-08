@@ -113,7 +113,7 @@ pub struct DaemonConfig {
     /// branch has moved (s246).
     pub base_red_poll: Duration,
     /// Automatic retries of failures outside the code (s247): how long after the failure the
-    /// first and the second retry come (a third outside failure in `auto_retry_window` stays
+    /// first, second and third retry come (a fourth outside failure in `auto_retry_window` stays
     /// failed), how often the loop looks, and the window the retries are counted in.
     pub auto_retry_delays: Vec<Duration>,
     pub auto_retry_window: Duration,
@@ -1561,7 +1561,11 @@ impl DaemonConfig {
             network_agent_hold: Duration::from_secs(1800),
             landing_window_always: false,
             base_red_poll: Duration::from_secs(60),
-            auto_retry_delays: vec![Duration::from_secs(120), Duration::from_secs(600)],
+            auto_retry_delays: vec![
+                Duration::from_secs(120),
+                Duration::from_secs(600),
+                Duration::from_secs(3600),
+            ],
             auto_retry_window: Duration::from_secs(24 * 3600),
             auto_retry_tick: Duration::from_secs(30),
             close_window_owner: Duration::from_secs(24 * 3600),

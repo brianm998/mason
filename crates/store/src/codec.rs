@@ -399,10 +399,15 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             task,
             reason,
             class,
+            cause,
         } => {
             w.n(task.0).s(reason);
-            if let Some(c) = class {
-                w.word(c.name());
+            // The class field stays empty when only a cause follows it.
+            if class.is_some() || cause.is_some() {
+                w.word(class.map_or("", |c| c.name()));
+            }
+            if let Some(c) = cause {
+                w.word(&c.name());
             }
             "step_failed"
         }
@@ -878,6 +883,7 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             task: t(&mut r)?,
             reason: r.s()?,
             class: FailClass::parse(&r.opt_s()?),
+            cause: FailCause::parse(&r.opt_s()?),
         },
         "retried" => Retried {
             task: t(&mut r)?,
@@ -1297,6 +1303,19 @@ mod tests {
                 task: t,
                 reason: nasty.into(),
                 class: None,
+                cause: None,
+            },
+            StepFailed {
+                task: t,
+                reason: nasty.into(),
+                class: None,
+                cause: Some(FailCause::Timeout { queue_pct: 70 }),
+            },
+            StepFailed {
+                task: t,
+                reason: nasty.into(),
+                class: Some(FailClass::Outside),
+                cause: Some(FailCause::HostLost),
             },
             ReviewCapped {
                 task: t,

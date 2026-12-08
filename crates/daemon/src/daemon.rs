@@ -1122,6 +1122,7 @@ impl Daemon {
                             reason: "internal error: the step's job panicked".into(),
                             // A pipeline bug is never charged to the task's code.
                             class: Some(mason_core::FailClass::Outside),
+                            cause: None,
                         },
                     );
                 }
