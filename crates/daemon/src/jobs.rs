@@ -741,6 +741,7 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
 
 pub fn run(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
     run_inner(d, task, step, run);
+    d.provider_waits.forget(task.0);
     // A task that was the account's probe is not any longer once its job is over.
     crate::holds::task_done(d, task.0);
 }
@@ -1093,10 +1094,17 @@ fn wait_open(c: &Ctx) -> Result<(), ()> {
                         return Err(());
                     }
                 }
+                // A move asked for ends the wait; the caller starts the step elsewhere.
+                if c.d.provider_waits.moving(c.task.0).is_some() {
+                    return Err(());
+                }
                 std::thread::sleep(HOLD_POLL);
                 n += 1;
-                if n.is_multiple_of(5) && !still_open(c) {
-                    return Err(());
+                if n.is_multiple_of(5) {
+                    if !still_open(c) {
+                        return Err(());
+                    }
+                    crate::moves::auto(&c.d, c.task.0, now_ms());
                 }
             }
         }
@@ -6463,7 +6471,14 @@ struct Session {
 /// attempt.
 fn session_key(c: &Ctx) -> String {
     let alt = if c.alt { "-alt" } else { "" };
-    format!("t{}r{}{alt}", c.task.0, c.run.0)
+    // A step moved to another account starts its sessions under a key of its own (task 1645).
+    let moved = crate::moves::moves_done(&c.d.task_dir(c.task));
+    let moved = if moved > 0 {
+        format!("m{moved}")
+    } else {
+        String::new()
+    };
+    format!("t{}r{}{moved}{alt}", c.task.0, c.run.0)
 }
 
 /// What a session's `run_check` runs, with its records kept in `dir`.
@@ -6966,11 +6981,17 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     {
         let (d, run) = (c.d.clone(), c.run);
+        let run_task = c.task.0;
         let seen = seen.clone();
         let task_dir = dir.clone();
         let alt = c.alt;
         spec.on_agent_event = Some(Arc::new(move |ev| {
             seen.touch();
+            if let mason_adapter_api::AgentEvent::Text(t) = ev {
+                if !alt {
+                    d.provider_waits.note_text(run_task, t);
+                }
+            }
             if let mason_adapter_api::AgentEvent::Skill { name } = ev {
                 crate::skills::record(&task_dir, run.0, name);
             }
@@ -7288,16 +7309,83 @@ fn settle_holds(
         // refused and backs off further.
         crate::holds::observe_end(&c.d, account, c.task.0, reason);
         crate::holds::session_ended(&c.d, account, c.task.0, true);
+        // A usage limit is shown as the wait it is, with when it should pass (task 1645).
+        if !c.alt
+            && matches!(
+                reason,
+                mason_adapters::runner::HoldReason::UsageLimit { .. }
+            )
+        {
+            c.d.provider_waits.begin(
+                c.task.0,
+                crate::moves::ProviderWait {
+                    account: account.clone(),
+                    until_ms: crate::holds::hold_of(&c.d, account).and_then(|h| h.until_ms),
+                    reason: "usage limit".into(),
+                    since_ms: now_ms(),
+                },
+            );
+        }
         // The session slot goes back while the account waits.
         c.release_lease();
         if get_lease(c).is_err() {
+            // Moved by the owner (or by `move_after`): the step starts again on another
+            // account, in the same worktree, from `run_inner`'s loop.
+            if let Some(to) = c.d.provider_waits.moving(c.task.0) {
+                move_session(c, account, &to);
+                c.agent_wait.store(true, Ordering::SeqCst);
+            }
+            c.d.provider_waits.end(c.task.0);
             return None;
         }
+        c.d.provider_waits.end(c.task.0);
         rec.write(c, "resume", spec);
         report = runner.resume(report, hold_note(), spec.clone(), contract);
     }
     crate::holds::session_ended(&c.d, &c.project.account, c.task.0, false);
     Some(report)
+}
+
+/// End the wait at `from`'s limit and make the step start again on `to` (task 1645): the
+/// handoff note goes in as the step's one-shot note, the new account is recorded for the task,
+/// and later sessions use a key of their own.
+fn move_session(c: &Ctx, from: &str, to: &str) {
+    let dir = c.task_dir();
+    let plan = std::fs::read_to_string(dir.join("plan.json")).ok();
+    let diff = git::run(&c.wt, &["diff", &c.project.base_ref()]).unwrap_or_default();
+    let (progress, messages) = {
+        let mut lines = vec![];
+        if let Some(p) = c.d.progress_of(c.run.0) {
+            if !p.message.is_empty() {
+                lines.push(p.message.clone());
+            }
+            lines.extend(p.todo.iter().map(|t| format!("[{}] {}", t.status, t.text)));
+        }
+        (lines, c.d.provider_waits.take_texts(c.task.0))
+    };
+    let note = crate::moves::handoff_note(&crate::moves::Handoff {
+        from,
+        to,
+        task: c.task.0,
+        title: &c.title,
+        body: &c.body,
+        plan: plan.as_deref(),
+        diff: &diff,
+        progress: &progress,
+        messages: &messages,
+    });
+    let earlier = std::fs::read_to_string(dir.join(RETRY_NOTE)).unwrap_or_default();
+    let note = if earlier.trim().is_empty() {
+        note
+    } else {
+        format!("{}\n\n{note}", earlier.trim())
+    };
+    let _ = std::fs::write(dir.join(RETRY_NOTE), note);
+    crate::moves::count_move(&dir);
+    c.d.record_account(c.task, to);
+    let said = format!("moved from {from} to {to}: its limit had not passed");
+    c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
+    tracing::info!(task = c.task.0, %from, %to, "{said}");
 }
 
 /// Does this crash say the session's transcript is gone, so it cannot be resumed?
