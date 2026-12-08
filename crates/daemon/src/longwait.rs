@@ -344,13 +344,16 @@ pub trait AgentSlot: Send + Sync {
 /// The key of a check call: its name and what it narrows to, not the call's id.
 fn key_of(name: &str, scope: &CheckScope) -> String {
     format!(
-        "{name}|{:?}|{:?}|{}|{}|{}",
-        scope.tests, scope.packages, scope.changed, scope.full, scope.merge_base
+        "{name}|{:?}|{:?}|{}|{}|{}|{:?}",
+        scope.tests, scope.packages, scope.changed, scope.full, scope.merge_base, scope.suite
     )
 }
 
 fn scope_words(scope: &CheckScope) -> String {
     let mut parts = vec![];
+    if let Some(s) = &scope.suite {
+        parts.push(format!("suite {s}"));
+    }
     if !scope.tests.is_empty() {
         parts.push(format!("tests {}", scope.tests.join(", ")));
     }

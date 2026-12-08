@@ -41,6 +41,26 @@ object OwnerStepsRules {
         return "needs you on $list"
     }
 
+    /** "Open instructions: 3 steps on marmot and the coordinator ›"; null for an option without steps. */
+    fun hint(o: CardOption): String? {
+        if (o.steps.isEmpty()) return null
+        val h = hosts(o).map(::hostName)
+        val list = if (h.size == 1) h[0] else h.dropLast(1).joinToString(", ") + " and " + h.last()
+        val n = o.steps.size
+        return "Open instructions: $n step${if (n == 1) "" else "s"} on $list ›"
+    }
+
+    /** The first step's command on one line, cut to [max] characters with an ellipsis; null without steps. */
+    fun preview(o: CardOption, max: Int = 60): String? {
+        val s = o.steps.firstOrNull() ?: return null
+        val line = s.run.lines().joinToString(" ") { it.trim() }
+        return if (line.length <= max) line else line.take(max - 1) + "…"
+    }
+
+    /** What the row says to assistive tech and in its tooltip. */
+    fun accessibility(o: CardOption): String =
+        if (opensDialog(o)) "${o.label}. Opens the instructions; does not send an answer." else o.label
+
     /** The command with its directory in front, as one line to paste: `cd <dir> && <run>`. */
     fun oneLine(s: OwnerStep): String = if (s.dir.isEmpty()) s.run else "cd ${OpenSession.quote(s.dir)} && ${s.run}"
 }

@@ -204,7 +204,9 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     // A recovery row that says why it waited (or what it decided) is an agent's
                     // answer: not "undiagnosed".
                     undiagnosed: wants
-                        && !diagnoses.iter().any(|r| r.task == t.id.0)
+                        && !diagnoses
+                            .iter()
+                            .any(|r| r.task == t.id.0 && r.failed_at == t.state_entered_at.0)
                         && !crate::recovery::explained(d, t.id.0, t.state_entered_at.0),
                 });
             }
@@ -288,6 +290,8 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             x.tasks.push(TaskFact {
                 id: t.id.0,
                 queued_to_land,
+                queue_held: t.state == State::Landing
+                    && (d.landing.draining() || d.landing.offline(t.project)),
                 suites_running,
                 state: mason_store::state_name(t.state).to_string(),
                 is_step: true,
@@ -328,6 +332,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     capacity_wait_ms: 0,
                     held: false,
                     queued_to_land: false,
+                    queue_held: false,
                     suites_running: false,
                     ci_progress_ms: 0,
                 });
@@ -590,6 +595,7 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         })
         .map(|f| f.key.clone())
         .collect();
+    crate::recovery::restart_lost(d);
     crate::recovery::on_findings(d, &stuck, now, limits.cooldown_ms);
     // A failed task that has no diagnosis and no recovery row for longer than a cooldown is a bug
     // of the recovery entry point, not of the task.
@@ -778,6 +784,8 @@ pub fn on_start(d: &Arc<Daemon>) {
             end_session(d, s.id);
         }
     }
+    // A recovery session the last daemon took with it starts again (task 2069).
+    crate::recovery::restart_lost(d);
     let every = d.cfg.health.interval_m;
     if every == 0 {
         return;
