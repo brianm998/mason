@@ -4,24 +4,30 @@
 //! one process; when a dropped daemon's loops slept out their whole interval (minutes to hours)
 //! before noticing it was gone, the threads piled up until `thread::spawn` failed with EAGAIN
 //! on a macOS runner ("failed to spawn thread", nightly run 48024943419).
+// Counts threads through /proc or `ps -M`: unix only.
+#![cfg(unix)]
 
 mod support;
 use serde_json::json;
 use support::*;
 
-/// The threads of this process.
+/// The threads of this process: one entry per thread under /proc on Linux; on macOS `ps -M`
+/// prints a header line, then one line per thread. (`ps -M` on Linux means something else.)
 fn threads() -> usize {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-M", "-p", &std::process::id().to_string()])
-        .output();
-    match out {
-        // macOS: a header line, then one line per thread.
-        Ok(o) if o.status.success() && !o.stdout.is_empty() => {
-            String::from_utf8_lossy(&o.stdout).lines().count().saturating_sub(1)
-        }
-        // Linux: one entry per thread under /proc.
-        _ => std::fs::read_dir("/proc/self/task").map_or(0, |d| d.count()),
+    if let Ok(d) = std::fs::read_dir("/proc/self/task") {
+        return d.count();
     }
+    std::process::Command::new("/bin/ps")
+        .args(["-M", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or(0, |o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .count()
+                .saturating_sub(1)
+        })
 }
 
 #[test]
