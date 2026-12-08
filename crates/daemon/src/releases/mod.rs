@@ -5,6 +5,7 @@
 //! turns them into the JSON the `/releases` routes return.
 
 pub mod accounting;
+pub mod downloads;
 pub mod version;
 
 use mason_core::*;
