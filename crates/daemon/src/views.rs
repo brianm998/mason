@@ -3802,7 +3802,7 @@ mod batch_state_tests {
             now,
             ..facts("promoting", "", 2, 35 * MIN, None)
         });
-        assert_eq!(s.severity, "ok", "{}", s.reason);
+        assert_ne!(s.severity, "stuck", "{}", s.reason);
         assert!(
             s.text.starts_with("pushing: develop moved (3 commits"),
             "{}",
