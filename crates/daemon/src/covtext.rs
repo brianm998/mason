@@ -35,6 +35,17 @@ fn put(lines: &mut Vec<String>, c: char) {
 /// blank or comment-only line. Strings (also raw ones) and character literals are kept as they
 /// are. The result has one entry per line, so entry `n - 1` is line `n`.
 pub fn code_lines(text: &str) -> Vec<String> {
+    scan_lines(text, false)
+}
+
+/// [`code_lines`] with the inside of every string and character literal blanked to `_` (the
+/// quotes stay), so that counting brackets sees only code.
+fn masked_lines(text: &str) -> Vec<String> {
+    scan_lines(text, true)
+}
+
+fn scan_lines(text: &str, mask: bool) -> Vec<String> {
+    let lit = |c: char| if mask && c != '\n' { '_' } else { c };
     #[derive(Clone, Copy)]
     enum St {
         Code,
@@ -87,15 +98,19 @@ pub fn code_lines(text: &str) -> Vec<String> {
                         while j < b.len() && b[j] != '\'' {
                             j += 1;
                         }
-                        for &ch in &b[i..=j.min(b.len() - 1)] {
-                            put(&mut lines, ch);
+                        let end = j.min(b.len() - 1);
+                        for (k, &ch) in b[i..=end].iter().enumerate() {
+                            put(
+                                &mut lines,
+                                if k == 0 || i + k == end { ch } else { lit(ch) },
+                            );
                         }
                         i = j + 1;
                         continue;
                     } else if b.get(i + 2) == Some(&'\'') {
-                        for &ch in &b[i..i + 3] {
-                            put(&mut lines, ch);
-                        }
+                        put(&mut lines, b[i]);
+                        put(&mut lines, lit(b[i + 1]));
+                        put(&mut lines, b[i + 2]);
                         i += 3;
                         continue;
                     }
@@ -105,21 +120,23 @@ pub fn code_lines(text: &str) -> Vec<String> {
                 }
             }
             St::Str => {
-                put(&mut lines, c);
                 if c == '\\' {
+                    put(&mut lines, lit(c));
                     if let Some(n) = b.get(i + 1) {
-                        put(&mut lines, *n);
+                        put(&mut lines, lit(*n));
                     }
                     i += 2;
                     continue;
                 }
+                put(&mut lines, if c == '"' { c } else { lit(c) });
                 if c == '"' {
                     st = St::Code;
                 }
             }
             St::Raw(h) => {
-                put(&mut lines, c);
-                if c == '"' && (1..=h).all(|k| b.get(i + k) == Some(&'#')) {
+                let closing = c == '"' && (1..=h).all(|k| b.get(i + k) == Some(&'#'));
+                put(&mut lines, if closing { c } else { lit(c) });
+                if closing {
                     for _ in 0..h {
                         put(&mut lines, '#');
                     }
@@ -250,6 +267,166 @@ pub fn residue_hash(text: &str) -> u64 {
     h
 }
 
+/// The residue of a file as the lines [`residue_hash`] hashes, each with the number of the
+/// top-level item it belongs to. An item runs to the line at which every bracket is closed and
+/// the line ends in `;` or `}`; the attributes above it and a header over several lines belong
+/// to it.
+fn residue_units(text: &str) -> Vec<(String, usize)> {
+    let code = code_lines(text);
+    let masked = masked_lines(text);
+    let mut inside = vec![false; code.len()];
+    for (_, a, _, z) in spans_with_attrs(text, &code) {
+        for l in a..=z {
+            if let Some(x) = inside.get_mut(l as usize - 1) {
+                *x = true;
+            }
+        }
+    }
+    let mut item_of = vec![0usize; code.len()];
+    let (mut item, mut depth, mut closed) = (0usize, 0i32, false);
+    for (i, m) in masked.iter().enumerate().take(code.len()) {
+        if m.is_empty() {
+            item_of[i] = item;
+            continue;
+        }
+        if closed {
+            item += 1;
+            closed = false;
+        }
+        item_of[i] = item;
+        for ch in m.chars() {
+            match ch {
+                '{' | '(' | '[' => depth += 1,
+                '}' | ')' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth <= 0 && (m.ends_with(';') || m.ends_with('}')) {
+            depth = 0;
+            closed = true;
+        }
+    }
+    let mut out = vec![];
+    let mut attrs: Vec<(&str, usize)> = vec![];
+    for (i, l) in code.iter().enumerate() {
+        if inside[i] || l.is_empty() {
+            continue;
+        }
+        if is_attr(l) {
+            attrs.push((l, item_of[i]));
+        } else if is_decl(l) {
+            attrs.clear();
+        } else {
+            for (a, it) in attrs.drain(..) {
+                out.push((a.to_string(), it));
+            }
+            out.push((l.clone(), item_of[i]));
+        }
+    }
+    for (a, it) in attrs {
+        out.push((a.to_string(), it));
+    }
+    out
+}
+
+/// The attributes a new item may carry and still be one nothing existing can reach: they add no
+/// code to the program beyond the item itself (a derive's methods are the item's own).
+const PLAIN_ATTRS: &[&str] = &[
+    "derive",
+    "doc",
+    "allow",
+    "warn",
+    "cfg",
+    "must_use",
+    "inline",
+    "deprecated",
+    "repr",
+    "serde",
+];
+
+/// Is this item (its residue lines in order) a plain new definition: a struct, enum, union,
+/// const, static, type alias, trait or inherent `impl` block? Nothing that already exists can
+/// name such an item, so what runs it must be new or changed code. A trait `impl` is not one: it
+/// can give existing code a behaviour it did not have (a `Drop`, a `Deref`).
+fn plain_new_item(units: &[&str]) -> bool {
+    let mut head = None;
+    for u in units {
+        if let Some(a) = u.strip_prefix("#[") {
+            let name = a
+                .split(['(', ']', '='])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches("::");
+            if !PLAIN_ATTRS.contains(&name) {
+                return false;
+            }
+        } else {
+            head = Some(*u);
+            break;
+        }
+    }
+    let Some(h) = head else { return false };
+    let mut h = h.trim_start();
+    if let Some(r) = h.strip_prefix("pub") {
+        h = r.trim_start();
+        if h.starts_with('(') {
+            h = h.split_once(')').map_or("", |(_, r)| r.trim_start());
+        }
+    }
+    let word = h.split(|c: char| !(c.is_alphanumeric() || c == '_')).next();
+    match word {
+        Some("struct" | "enum" | "union" | "const" | "static" | "type" | "trait") => true,
+        Some("impl") => {
+            let header: String = units
+                .iter()
+                .filter(|u| !u.starts_with("#["))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let header = header.split('{').next().unwrap_or("");
+            !header.split_whitespace().any(|w| w == "for")
+        }
+        _ => false,
+    }
+}
+
+/// Did `new` differ from `old` outside the functions only by whole new items ([`plain_new_item`]),
+/// with every residue line of `old` still there and no item of `old` touched? Such a change
+/// selects no test by itself: an item that did not exist cannot be reached by code that did not
+/// change. Anything else (a field added to a struct, an element to a list, a line changed) is not.
+pub fn residue_only_new_items(old: &str, new: &str) -> bool {
+    let (o, n) = (residue_units(old), residue_units(new));
+    let mut kept = vec![false; n.len()];
+    let mut j = 0;
+    for (t, _) in &o {
+        loop {
+            let Some(u) = n.get(j) else { return false };
+            j += 1;
+            if u.0 == *t {
+                kept[j - 1] = true;
+                break;
+            }
+        }
+    }
+    let touched: BTreeSet<usize> = n
+        .iter()
+        .zip(&kept)
+        .filter(|(_, k)| **k)
+        .map(|(u, _)| u.1)
+        .collect();
+    let mut added: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    for ((t, it), k) in n.iter().zip(&kept) {
+        if !*k {
+            if touched.contains(it) {
+                return false;
+            }
+            added.entry(*it).or_default().push(t);
+        }
+    }
+    !added.is_empty() && added.values().all(|u| plain_new_item(u))
+}
+
 /// The names of the functions of `text` that are tests: an attribute above them ends in `test`
 /// (`#[test]`, `#[tokio::test]`, `#[tokio::test(flavor = "x")]`).
 pub fn test_fns(text: &str) -> BTreeSet<String> {
@@ -280,6 +457,8 @@ pub struct Change {
     pub tests: BTreeSet<String>,
     /// Something outside the functions changed (not a `mod`/`use` line, a comment or a blank).
     pub residue: bool,
+    /// The residue differs only by whole new plain items ([`residue_only_new_items`]).
+    pub residue_new_items: bool,
     /// There was no old text: the file is new.
     pub is_new: bool,
     /// There is no new text: the file is gone.
@@ -313,6 +492,8 @@ pub fn compare(old: Option<&str>, new: Option<&str>) -> Change {
         }
     }
     c.residue = matches!((old, new), (Some(o), Some(n)) if residue_hash(o) != residue_hash(n));
+    c.residue_new_items =
+        c.residue && matches!((old, new), (Some(o), Some(n)) if residue_only_new_items(o, n));
     if let Some(t) = new {
         c.tests = test_fns(t).intersection(&c.fns).cloned().collect();
     }
@@ -363,6 +544,50 @@ mod tests {
         assert!(ch.residue && ch.fns.is_empty());
         let d = "struct S {\n    x: u8,\n}\nfn f() {}\n";
         assert!(compare(Some(a), Some(d)).residue);
+    }
+
+    #[test]
+    fn whole_new_plain_items_are_residue_but_only_new_items() {
+        let a = "use a::b;\n#[derive(Clone)]\npub struct Old {\n    x: u8,\n}\nconst N: u32 = 1;\nfn f() {}\n";
+        // A new struct, a new const and a new inherent impl with a method.
+        let b = "use a::b;\n#[derive(Clone)]\npub struct Old {\n    x: u8,\n}\nconst N: u32 = 1;\n/// New.\n#[derive(Clone, Debug, Default)]\npub struct Fresh {\n    y: u8,\n}\nimpl Fresh {\n    pub fn get(&self) -> u8 {\n        self.y\n    }\n}\npub const M: &str = \"a { b\";\nfn f() {}\n";
+        let c = compare(Some(a), Some(b));
+        assert!(c.residue && c.residue_new_items, "{c:?}");
+        // A field added to an existing struct touches an old item.
+        let field = "use a::b;\n#[derive(Clone)]\npub struct Old {\n    x: u8,\n    z: u8,\n}\nconst N: u32 = 1;\nfn f() {}\n";
+        let c = compare(Some(a), Some(field));
+        assert!(c.residue && !c.residue_new_items);
+        // A line of an old item changed or gone.
+        let changed = "use a::b;\n#[derive(Clone)]\npub struct Old {\n    x: u8,\n}\nconst N: u32 = 2;\nfn f() {}\n";
+        assert!(!compare(Some(a), Some(changed)).residue_new_items);
+        let derive = "use a::b;\n#[derive(Clone, Debug)]\npub struct Old {\n    x: u8,\n}\nconst N: u32 = 1;\nfn f() {}\n";
+        assert!(!compare(Some(a), Some(derive)).residue_new_items);
+        let gone = "use a::b;\nconst N: u32 = 1;\nfn f() {}\n";
+        assert!(!compare(Some(a), Some(gone)).residue_new_items);
+        // A new item and a change to an old one together are not new items only.
+        let both = "use a::b;\n#[derive(Clone)]\npub struct Old {\n    x: u8,\n    z: u8,\n}\nconst N: u32 = 1;\nconst K: u32 = 2;\nfn f() {}\n";
+        assert!(!compare(Some(a), Some(both)).residue_new_items);
+    }
+
+    #[test]
+    fn a_trait_impl_a_macro_or_an_odd_attribute_is_not_a_plain_new_item() {
+        let a = "const N: u32 = 1;\nfn f() {}\n";
+        for add in [
+            "struct D;\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n",
+            "inventory::submit! {\n    Thing(1)\n}\n",
+            "macro_rules! m {\n    () => {};\n}\n",
+            "#[used]\nstatic S: u8 = 1;\n",
+            "mod inner {\n    pub const A: u8 = 1;\n}\n",
+        ] {
+            let b = format!("{a}{add}");
+            let c = compare(Some(a), Some(&b));
+            assert!(c.residue && !c.residue_new_items, "{add}");
+        }
+        // Brackets inside strings and characters do not end or open an item.
+        let b = format!(
+            "{a}pub const Q: &str = \"}}\";\nconst C: char = '{{';\nstatic L: [u8; 1] = [1];\n"
+        );
+        assert!(compare(Some(a), Some(&b)).residue_new_items);
     }
 
     #[test]

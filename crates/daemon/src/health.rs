@@ -298,6 +298,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 holders: hf.clone(),
                 held,
                 pool_wait: crate::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.id.0),
+                pool_only_wait: crate::remote_runs::pool_only_waiting(&d.cfg.hosts_dir(), t.id.0),
                 capacity_wait_ms: health::capacity_wait_ms(
                     &wait_events,
                     t.id,
@@ -323,6 +324,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     waiting: Some((r, in_state)),
                     holders: hf.clone(),
                     pool_wait: false,
+                    pool_only_wait: false,
                     capacity_wait_ms: 0,
                     held: false,
                     queued_to_land: false,
@@ -970,7 +972,11 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
         .entry(tier, mason_definition::tiers::Level::default());
     let adapter = crate::jobs::adapter_for(d, &project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let contract = crate::statetools::read_only_contract(StepKind::Health, d);
+    let contract = crate::statetools::read_only_contract_with(
+        StepKind::Health,
+        Some(crate::statetools::health_evidence_validator()),
+        d,
+    );
     let key = format!("health{sid}");
     if contract
         .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))

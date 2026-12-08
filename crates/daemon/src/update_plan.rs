@@ -77,6 +77,9 @@ pub struct AutoCfg {
     /// so masond starts none of its own until the owner turns this on.
     pub enabled: bool,
     pub normal_max_wait_s: u64,
+    /// The least gap after a takeover before an urgent update goes (`urgent_min_gap_s`); `None`
+    /// uses `min_gap_s`, 0 goes at once.
+    pub urgent_min_gap_s: Option<u64>,
     /// The off-peak window as minutes of the local day, `(from, to)`; `None` has no window.
     pub offpeak: Option<(u32, u32)>,
     /// A normal update goes when a takeover would interrupt at most this many things.
@@ -91,6 +94,7 @@ impl Default for AutoCfg {
         AutoCfg {
             enabled: false,
             normal_max_wait_s: DEFAULT_NORMAL_MAX_WAIT_S,
+            urgent_min_gap_s: None,
             offpeak: parse_window(DEFAULT_OFFPEAK),
             cost_max: DEFAULT_COST_MAX,
             none: None,
@@ -123,6 +127,9 @@ impl AutoCfg {
         }
         if let Some(n) = int("normal_max_wait_s") {
             c.normal_max_wait_s = n;
+        }
+        if let Some(n) = int("urgent_min_gap_s") {
+            c.urgent_min_gap_s = Some(n);
         }
         if let Some(n) = int("cost_max") {
             c.cost_max = n.min(1000) as u32;
@@ -452,6 +459,10 @@ pub struct DecideInput {
     pub minute: u32,
     /// No agent is past its first hour, no landing verifies and no step runs.
     pub quiet: bool,
+    /// When the daemon last took over to a new runtime; `None`: never, or unknown.
+    pub last_takeover_ms: Option<u64>,
+    /// `min_gap_s` of `update.toml`: the least gap between planned takeovers.
+    pub min_gap_s: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -466,7 +477,35 @@ pub enum Verdict {
     Never,
 }
 
+/// A planned update inside the gap since the last takeover waits for the gap's end, unless a
+/// takeover would interrupt nothing. `Some(wait)` is that wait.
+fn gap_wait(cfg: &AutoCfg, i: &DecideInput) -> Option<Verdict> {
+    let gap_s = if i.priority == Priority::Urgent {
+        cfg.urgent_min_gap_s.unwrap_or(i.min_gap_s)
+    } else {
+        i.min_gap_s
+    };
+    let last = i.last_takeover_ms?;
+    let end = last.saturating_add(gap_s.saturating_mul(1000));
+    if gap_s == 0 || i.now_ms >= end || (i.cost.total() == 0 && !i.cost.exclusive) {
+        return None;
+    }
+    let ago_min = i.now_ms.saturating_sub(last) / 60_000;
+    Some(Verdict::Wait {
+        for_what: format!(
+            "the gap: last takeover {ago_min} min ago, goes at {}",
+            update::clock_at(end)
+        ),
+        latest_ms: end,
+    })
+}
+
 pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
+    if i.priority != Priority::None {
+        if let Some(w) = gap_wait(cfg, i) {
+            return w;
+        }
+    }
     match i.priority {
         Priority::None => Verdict::Never,
         Priority::Urgent => Verdict::Go("urgent".into()),
@@ -616,6 +655,9 @@ pub struct PlanState {
     pub none_target: Option<(String, String)>,
     /// A target whose build failed, and when: not tried again for an hour.
     pub failed: Option<(String, u64)>,
+    /// A target whose update failed because a host or the network was away: the target, how
+    /// many tries failed, when to try again (ms), and why (#2012).
+    pub retry: Option<Retry>,
     /// What the last look found in the range running..target, whether or not `[auto]` is on.
     pub range: Option<RangeFacts>,
     /// The built, proven target that waits for the drain to end, and when the drain gives up
@@ -626,6 +668,63 @@ pub struct PlanState {
 }
 
 const RETRY_AFTER_FAILURE_MS: u64 = 3_600_000;
+
+/// An update waiting to be tried again after an environmental failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retry {
+    pub target: String,
+    pub tries: u32,
+    pub at_ms: u64,
+    pub why: String,
+}
+
+/// Pure: how long to wait after the `tries`-th environmental failure of one target:
+/// 2, 5, 10, 20 minutes, then hourly.
+pub fn backoff_ms(tries: u32) -> u64 {
+    const STEPS_MIN: [u64; 4] = [2, 5, 10, 20];
+    match tries {
+        0 => 0,
+        n => STEPS_MIN
+            .get(n as usize - 1)
+            .map_or(RETRY_AFTER_FAILURE_MS, |m| m * 60_000),
+    }
+}
+
+/// Pure: is `target` not to be filed now, because it failed lately (an hour) or an
+/// environmental failure's backoff has not run out?
+pub fn held_back(
+    failed: Option<&(String, u64)>,
+    retry: Option<&Retry>,
+    target: &str,
+    now: u64,
+) -> bool {
+    failed.is_some_and(|(t, at)| t == target && now.saturating_sub(*at) < RETRY_AFTER_FAILURE_MS)
+        || retry.is_some_and(|r| r.target == target && now < r.at_ms)
+}
+
+/// Pure: record how an update failed.
+pub fn note_failure(p: &mut PlanState, target: &str, err: &str, now: u64) {
+    if update::is_try_later(err) {
+        let tries = p
+            .retry
+            .as_ref()
+            .filter(|r| r.target == target)
+            .map_or(0, |r| r.tries)
+            + 1;
+        let why = err.lines().next().unwrap_or("").to_string();
+        p.retry = Some(Retry {
+            target: target.to_string(),
+            tries,
+            at_ms: now + backoff_ms(tries),
+            why,
+        });
+        p.failed = None;
+    } else {
+        p.failed = Some((target.to_string(), now));
+        p.retry = None;
+    }
+    p.running = None;
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1028,10 +1127,7 @@ pub fn found_newer(d: &Arc<Daemon>, cfg: &UpdateCfg, target: &str) {
     if p.running.as_deref() == Some(target) {
         return;
     }
-    if p.failed
-        .as_ref()
-        .is_some_and(|(t, at)| t == target && now_ms().saturating_sub(*at) < RETRY_AFTER_FAILURE_MS)
-    {
+    if held_back(p.failed.as_ref(), p.retry.as_ref(), target, now_ms()) {
         return;
     }
     if priority == Priority::None {
@@ -1110,6 +1206,8 @@ pub fn tick(d: &Arc<Daemon>) {
             cost,
             minute,
             quiet: n == 0 && oldest < 3_600_000 && d.landing.busy_projects().is_empty(),
+            last_takeover_ms: last_takeover_ms(d),
+            min_gap_s: cfg.min_gap_s,
         },
     );
     match v {
@@ -1121,6 +1219,9 @@ pub fn tick(d: &Arc<Daemon>) {
             latest_ms,
         } => {
             if pending.waiting_for != for_what || pending.latest_ms != latest_ms {
+                if for_what.starts_with("the gap:") && pending.waiting_for != for_what {
+                    tracing::info!("auto-update to {} waits for {for_what}", pending.target);
+                }
                 pending.waiting_for = for_what;
                 pending.latest_ms = latest_ms;
                 p.pending = Some(pending);
@@ -1148,6 +1249,17 @@ pub fn tick(d: &Arc<Daemon>) {
     }
 }
 
+/// When the daemon last took over to a new runtime, from the boot log (as `gap_input` reads it).
+fn last_takeover_ms(d: &Daemon) -> Option<u64> {
+    let rt = Runtimes::new(&d.cfg.data_dir);
+    update::Boots::new(&rt)
+        .all()
+        .iter()
+        .rev()
+        .find(|b| b.event == "start")
+        .map(|b| b.at_ms)
+}
+
 /// Local minute of the day (`date` knows the time zone).
 fn clock_minute(now: u64) -> u32 {
     let t = update::clock_at(now);
@@ -1171,9 +1283,7 @@ fn run_planned(d: &Arc<Daemon>, cur: Pending) {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!("auto-update to {} did not go: {e}", cur.target);
-            let mut p = lock(&d.update_plan);
-            p.failed = Some((cur.target.clone(), now_ms()));
-            p.running = None;
+            note_failure(&mut lock(&d.update_plan), &cur.target, &e, now_ms());
             return;
         }
     };
@@ -1220,6 +1330,14 @@ pub fn drain_line(cur: &str, deadline_ms: u64, next: Option<&str>) -> String {
 pub fn status_lines(d: &Daemon, now: u64) -> Vec<String> {
     let p = lock(&d.update_plan);
     let mut out = vec![];
+    if let Some(r) = &p.retry {
+        out.push(format!(
+            "auto-update to {}: {}, trying again at {}",
+            &r.target[..r.target.len().min(8)],
+            r.why,
+            update::clock_at(r.at_ms)
+        ));
+    }
     if let Some((cur, at)) = &p.draining {
         out.push(drain_line(
             cur,
@@ -1272,6 +1390,59 @@ pub fn cost_line(d: &Daemon) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environmental_failure_retries_on_backoff_real_failure_waits_an_hour() {
+        let mut p = PlanState::default();
+        let t0 = 1_000_000u64;
+        note_failure(&mut p, "aaa", "try again later: marmot unreachable", t0);
+        let r = p.retry.clone().unwrap();
+        assert_eq!(r.at_ms, t0 + 120_000);
+        assert!(held_back(
+            p.failed.as_ref(),
+            p.retry.as_ref(),
+            "aaa",
+            t0 + 119_999
+        ));
+        assert!(!held_back(
+            p.failed.as_ref(),
+            p.retry.as_ref(),
+            "aaa",
+            t0 + 120_000
+        ));
+        // A newer target is not held back.
+        assert!(!held_back(p.failed.as_ref(), p.retry.as_ref(), "bbb", t0));
+        // Backoff grows, then is hourly.
+        note_failure(&mut p, "aaa", "try again later: x", t0);
+        assert_eq!(p.retry.as_ref().unwrap().at_ms, t0 + 300_000);
+        for _ in 0..5 {
+            note_failure(&mut p, "aaa", "try again later: x", t0);
+        }
+        assert_eq!(p.retry.as_ref().unwrap().at_ms, t0 + 3_600_000);
+        // A real failure waits the hour.
+        note_failure(&mut p, "aaa", "self-test failed", t0);
+        assert!(p.retry.is_none());
+        assert!(held_back(
+            p.failed.as_ref(),
+            p.retry.as_ref(),
+            "aaa",
+            t0 + 3_599_999
+        ));
+        assert!(!held_back(
+            p.failed.as_ref(),
+            p.retry.as_ref(),
+            "aaa",
+            t0 + 3_600_000
+        ));
+        assert!(!held_back(p.failed.as_ref(), p.retry.as_ref(), "bbb", t0));
+    }
+
+    #[test]
+    fn retry_shows_in_status_lines_shape() {
+        assert_eq!(backoff_ms(0), 0);
+        assert_eq!(backoff_ms(4), 1_200_000);
+        assert_eq!(backoff_ms(5), 3_600_000);
+    }
 
     #[test]
     fn drain_line_names_the_target_deadline_and_follower() {
@@ -1432,6 +1603,8 @@ mod tests {
             cost,
             minute: 12 * 60,
             quiet: false,
+            last_takeover_ms: None,
+            min_gap_s: 7200,
         }
     }
     fn check_without_call() -> Cost {
@@ -1514,6 +1687,88 @@ mod tests {
             ..noon
         };
         assert!(matches!(decide(&c, &quiet), Verdict::Go(_)));
+    }
+
+    fn gap_input(priority: Priority, cost: Cost, since_last_min: u64) -> DecideInput {
+        let base = input(priority, cost);
+        DecideInput {
+            now_ms: 100_000_000,
+            last_takeover_ms: Some(100_000_000 - since_last_min * 60_000),
+            ..base
+        }
+    }
+
+    #[test]
+    fn a_normal_update_inside_the_gap_waits_for_its_end() {
+        let c = AutoCfg::default();
+        let i = gap_input(Priority::Normal, check_without_call(), 41);
+        let end = 100_000_000 + 79 * 60_000;
+        match decide(&c, &i) {
+            Verdict::Wait {
+                for_what,
+                latest_ms,
+            } => {
+                assert_eq!(latest_ms, end);
+                assert!(
+                    for_what.starts_with("the gap: last takeover 41 min ago"),
+                    "{for_what}"
+                );
+            }
+            v => panic!("{v:?}"),
+        }
+        // Nothing to interrupt: it goes.
+        let i = gap_input(Priority::Normal, Cost::default(), 41);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+        // Past the gap, as before.
+        let i = gap_input(Priority::Normal, Cost::default(), 121);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+    }
+
+    #[test]
+    fn an_urgent_update_keeps_the_gap_too() {
+        let c = AutoCfg::default();
+        let i = gap_input(Priority::Urgent, check_without_call(), 180);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+        let i = gap_input(Priority::Urgent, check_without_call(), 60);
+        assert!(
+            matches!(decide(&c, &i), Verdict::Wait { latest_ms, .. } if latest_ms == 100_000_000 + 60 * 60_000)
+        );
+        let i = gap_input(Priority::Urgent, Cost::default(), 60);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+        let zero = AutoCfg {
+            urgent_min_gap_s: Some(0),
+            ..AutoCfg::default()
+        };
+        let i = gap_input(Priority::Urgent, check_without_call(), 1);
+        assert!(matches!(decide(&zero, &i), Verdict::Go(_)));
+    }
+
+    #[test]
+    fn a_newer_target_keeps_the_earlier_wait() {
+        let mk = |t: &str, since| Pending {
+            target: t.into(),
+            priority: Priority::Urgent,
+            reasons: vec![],
+            since_ms: since,
+            waiting_for: String::new(),
+            latest_ms: 0,
+        };
+        let m = merge(Some(&mk("a", 5)), mk("b", 9));
+        assert_eq!((m.target.as_str(), m.since_ms), ("b", 5));
+    }
+
+    #[test]
+    fn the_urgent_gap_config_parses() {
+        let p = |t: &str| AutoCfg::from_doc(&t.parse::<toml_edit::DocumentMut>().unwrap());
+        assert_eq!(p("[auto]\n").urgent_min_gap_s, None);
+        assert_eq!(
+            p("[auto]\nurgent_min_gap_s = 0\n").urgent_min_gap_s,
+            Some(0)
+        );
+        assert_eq!(
+            p("[auto]\nurgent_min_gap_s = 900\n").urgent_min_gap_s,
+            Some(900)
+        );
     }
 
     #[test]

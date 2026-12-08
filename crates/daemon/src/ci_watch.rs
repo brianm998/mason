@@ -819,7 +819,7 @@ fn file_task(
     let (heading, tail) = failure_text(src, f.at.job);
     // The same failure as an open ticket of this run: attach, file nothing (task 1577).
     if f.signatures.is_empty() {
-        if let Some(t) = same_run_twin(d, pid, f, &tail) {
+        if let Some(t) = same_run_twin(d, pid, f, &tail).or_else(|| same_job_twin(d, pid, f)) {
             annotate_attached(
                 d,
                 &rules::Attached {
@@ -1084,6 +1084,39 @@ pub(crate) fn twin_in_run(tasks: &[(u64, String)], run_url: &str, excerpt: &str)
             last.iter().all(|l| body_norm.contains(l))
         })
         .map(|(id, _)| *id)
+}
+
+/// The open signature-less CI-watch ticket at `sha` filed for the same reusable job (`caller /
+/// reusable`, whatever workflow called it). Only a job name with ` / ` qualifies, and the ticket
+/// must have no `Failing:` signature, so unrelated failures of a plain job name are not merged.
+pub(crate) fn twin_by_job(tasks: &[(u64, String)], job: &str, sha: &str) -> Option<u64> {
+    if !job.contains(" / ") {
+        return None;
+    }
+    let suffix = format!("/{job}`");
+    tasks
+        .iter()
+        .find(|(_, b)| {
+            b.contains("Found by the base-branch CI watch.")
+                && b.contains(&format!("\nCommit: {sha}\n"))
+                && !b.contains("\nFailing: ")
+                && b.lines()
+                    .next()
+                    .and_then(|l| l.split(" is red on ").next())
+                    .is_some_and(|k| k.ends_with(&suffix))
+        })
+        .map(|(id, _)| *id)
+}
+
+fn same_job_twin(d: &Daemon, pid: ProjectId, f: &File) -> Option<u64> {
+    let w = d.world().ok()?;
+    let tasks: Vec<(u64, String)> = w
+        .tasks
+        .values()
+        .filter(|t| t.project == pid && !t.state.is_terminal())
+        .map(|t| (t.id.0, t.body.clone()))
+        .collect();
+    twin_by_job(&tasks, &f.job, &f.at.sha)
 }
 
 fn same_run_twin(d: &Daemon, pid: ProjectId, f: &File, excerpt: &str) -> Option<u64> {
@@ -1394,6 +1427,25 @@ mod tests {
         let tasks = vec![(1, ticket("https://x/runs/5", line))];
         assert_eq!(twin_in_run(&tasks, "https://x/runs/5", line), Some(1));
         assert_eq!(twin_in_run(&tasks, "https://x/runs/6", line), None);
+    }
+
+    fn job_ticket(key: &str, sha: &str, failing: bool) -> String {
+        let f = if failing { "\n\nFailing: `a`" } else { "" };
+        format!(
+            "`{key}` is red on `develop`: x.{f}\n\nRun: https://x/runs/9\nCommit: {sha}\n\nFound by the base-branch CI watch."
+        )
+    }
+
+    #[test]
+    fn the_same_reusable_job_in_another_workflow_attaches() {
+        let job = "OpenCV (windows) / OpenCV (Windows, MSVC 14.40)";
+        let tasks = vec![(1, job_ticket(&format!("CLI Build/{job}"), "abc", false))];
+        assert_eq!(twin_by_job(&tasks, job, "abc"), Some(1));
+        assert_eq!(twin_by_job(&tasks, "OpenCV (windows) / Other", "abc"), None);
+        assert_eq!(twin_by_job(&tasks, job, "def"), None);
+        assert_eq!(twin_by_job(&tasks, "plain", "abc"), None);
+        let signed = vec![(1, job_ticket(&format!("CLI Build/{job}"), "abc", true))];
+        assert_eq!(twin_by_job(&signed, job, "abc"), None);
     }
 
     #[test]

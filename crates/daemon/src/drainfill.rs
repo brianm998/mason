@@ -197,6 +197,26 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_whose_batches_survive_holds_no_batch_and_ends_with_the_drain() {
+        let l = Landing::default();
+        let (a, busy) = (ProjectId(1), ProjectId(2));
+        l.set_draining(true);
+        l.set_batches_survive(true);
+        // No window at all, a batch already running, a batch of unknown length: all go on.
+        l.test_set_running(busy, true);
+        assert!(l.drain_admits(a, None));
+        assert!(l.drain_admits(busy, None));
+        assert!(!l.holds_batch_work(a));
+        assert!(!l.holds_batch_work(busy));
+        // New checks and suites still need to fit the window.
+        assert!(l.holds_work(m(1)));
+        // The drain ends (or is begun again): the setting is not left behind.
+        l.set_draining(false);
+        l.set_draining(true);
+        assert!(l.holds_batch_work(ProjectId(9)));
+    }
+
+    #[test]
     fn landing_starts_a_fitting_batch_during_the_drain_and_holds_the_rest() {
         let l = Landing::default();
         let (short, long, busy) = (ProjectId(1), ProjectId(2), ProjectId(3));
