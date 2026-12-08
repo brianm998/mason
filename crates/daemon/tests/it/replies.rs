@@ -116,6 +116,7 @@ fn reporter_notes(d: &Arc<Daemon>, t: TaskId) -> Vec<serde_json::Value> {
 fn a_reporter_reply_is_a_fenced_note_ends_the_wait_and_stales_the_brief() {
     let (_s, d, pid, t) = start();
     let dir = d.task_dir(t);
+    std::fs::create_dir_all(&dir).unwrap();
     // A brief made before the question.
     std::fs::write(
         dir.join("brief.json"),
