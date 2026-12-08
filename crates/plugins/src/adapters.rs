@@ -287,6 +287,31 @@ impl TrackerAdapter for PluginTracker {
             )
             .map(|_| ())
     }
+    fn comments(&self, number: u64, since_ms: u64) -> Result<Vec<Comment>, ApiError> {
+        let v = self.link.call(
+            "tracker.comments",
+            json!({"number": number, "since_ms": since_ms}),
+        )?;
+        Ok(v["comments"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| {
+                        let id = c["id"]
+                            .as_str()
+                            .map(String::from)
+                            .or_else(|| c["id"].as_u64().map(|n| n.to_string()))?;
+                        Some(Comment {
+                            id,
+                            author: text(c, "author"),
+                            body: text(c, "body"),
+                            at_ms: c["at_ms"].as_u64().unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
     fn add_label(&self, number: u64, label: &str) -> Result<(), ApiError> {
         self.link
             .call(

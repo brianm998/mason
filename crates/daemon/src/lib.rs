@@ -154,6 +154,7 @@ pub mod remote_runs;
 pub mod rename;
 pub mod reopen;
 pub mod repeatred;
+pub mod replies;
 pub mod report;
 pub mod rerun;
 pub mod restartguard;
