@@ -186,6 +186,7 @@ mod review_validate;
 mod round_feedback;
 mod row_bodies;
 mod run_check_beside;
+mod run_check_diagnostic;
 mod run_check_kinds;
 mod run_check_own_exits;
 mod runner_limit;
