@@ -253,6 +253,8 @@ fn cfg() -> TrackerCfg {
         require_label: false,
         ignore_labels: vec![],
         ignore_authors: vec![],
+        refine: mason_daemon::config::RefineMode::Off,
+        ..Default::default()
     }
 }
 
