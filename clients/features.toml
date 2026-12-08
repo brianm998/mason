@@ -867,6 +867,7 @@ description = "The Providers screen: a card per LLM account (adapter and model, 
 swift = "done"
 compose = "todo"
 compose_reason = "Not in the Compose desktop client yet; the daemon's /providers API is what it will use"
+platform_reason = "The Compose desktop monitor has no Providers screen yet; the daemon's /providers API is what it will use, and the Android phone app has no screen for it (android_reason)"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
