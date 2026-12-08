@@ -86,9 +86,8 @@ fn a_four_unit_request_is_granted_in_a_pool_of_single_unit_requests() {
     }
     let big = b.lease_open("test step", &gha(4));
     // Each time a single finishes, another asks; the big one must still get its turn.
-    let mut next = 8;
     let mut done = false;
-    for _ in 0..400 {
+    for next in (8..).take(400) {
         if granted(&b, big) {
             done = true;
             break;
@@ -100,7 +99,6 @@ fn a_four_unit_request_is_granted_in_a_pool_of_single_unit_requests() {
             singles.push(id);
         }
         singles.push(b.lease_open(&format!("check {next}"), &gha(1)));
-        next += 1;
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(done, "the 4-unit request was starved");
