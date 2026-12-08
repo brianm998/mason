@@ -263,3 +263,28 @@ fn artifacts_carry_size_and_sha256() {
         Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
     );
 }
+
+#[test]
+fn create_draft_makes_one_draft_that_a_re_run_finds_and_is_never_latest() {
+    let r = ReleaseRef {
+        version: "1.0".into(),
+        build: 7,
+        sha: SHA.into(),
+        tag: "v1.0-7".into(),
+    };
+    let t = provider("create_draft.json", false);
+    let first = t.p.create_draft(&r).unwrap();
+    assert_eq!((first.created, first.id), (true, Some(77)));
+    let again = t.p.create_draft(&r).unwrap();
+    assert_eq!((again.created, again.id), (false, Some(77)));
+    let reqs = t.http.requests();
+    let posts: Vec<_> = reqs.iter().filter(|q| q.method == "POST").collect();
+    assert_eq!(posts.len(), 1, "created once");
+    let body: serde_json::Value = serde_json::from_str(posts[0].body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["tag_name"], "v1.0-7");
+    assert_eq!(body["name"], "1.0 (build 7)");
+    assert_eq!(body["draft"], true);
+    assert_eq!(body["make_latest"], "false");
+    assert_eq!(body["target_commitish"], SHA);
+    assert!(t.http.unused().is_empty(), "{:?}", t.http.unused());
+}

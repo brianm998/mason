@@ -697,6 +697,38 @@ impl ReleaseProvider for GitHubRelease {
         }))
     }
 
+    fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError> {
+        // A re-run finds the release of the tag (drafts are not found by tag, so the list).
+        let rels = self.releases_of(&r.tag)?;
+        if let Some(found) = rels.first() {
+            return Ok(Draft {
+                tag: r.tag.clone(),
+                id: found["id"].as_u64(),
+                created: false,
+            });
+        }
+        let made = self.gh.create_release(serde_json::json!({
+            "tag_name": r.tag,
+            "name": format!("{} (build {})", r.version, r.build),
+            "target_commitish": r.sha,
+            "draft": true,
+            "prerelease": false,
+            "make_latest": "false",
+            "generate_release_notes": false,
+        }))?;
+        if made["draft"].as_bool() != Some(true) {
+            return Err(invalid(format!(
+                "GitHub made the release of {} but did not report it as a draft",
+                r.tag
+            )));
+        }
+        Ok(Draft {
+            tag: r.tag.clone(),
+            id: made["id"].as_u64(),
+            created: true,
+        })
+    }
+
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError> {
         let rels = self.releases_of(tag)?;
         let draft = |r: &Value| r["draft"].as_bool() == Some(true);
@@ -722,6 +754,21 @@ impl ReleaseProvider for GitHubRelease {
                 ErrorKind::NotFound,
                 format!("{tag} has no draft"),
             ));
+        }
+        if by == DeleteBy::RunnerNeverStarted {
+            for r in &rels {
+                let sha = r["target_commitish"].as_str().unwrap_or_default();
+                let run = Run {
+                    tag: tag.into(),
+                    sha: sha.into(),
+                    since_ms: 0,
+                };
+                if self.seen(&run)?.iter().any(|s| s.run.is_some()) {
+                    return Err(invalid(format!(
+                        "a run of {tag} exists: its draft is not deleted as never started"
+                    )));
+                }
+            }
         }
         if by == DeleteBy::RunnerFailedBeforeUpload {
             for r in &rels {

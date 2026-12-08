@@ -367,6 +367,12 @@ impl ReleaseProvider for ScriptRelease {
         "script"
     }
 
+    fn create_draft(&self, _r: &ReleaseRef) -> Result<Draft, ApiError> {
+        Err(invalid(
+            "the script provider has no drafts: the script makes whatever release it makes",
+        ))
+    }
+
     fn plan(&self, r: &ReleaseRef) -> Result<Plan, ApiError> {
         self.check(r)?;
         let mut missing = Vec::new();

@@ -26,6 +26,15 @@ struct State {
     evidence: Option<RunEvidence>,
     visibility: Option<Visibility>,
     deleted: Vec<String>,
+    /// Drafts made by `create_draft`, in order (the tag of each).
+    drafts_created: Vec<String>,
+    create_calls: u32,
+    /// What the forge says about the draft's `make_latest`; always false here.
+    pub_latest: bool,
+    /// What the run `rerun_failed` starts reports (default: still running).
+    after_rerun: Option<(RunEvidence, Option<Visibility>)>,
+    no_rerun: bool,
+    reruns: u32,
 }
 
 pub struct FakeRelease {
@@ -110,12 +119,54 @@ impl FakeRelease {
         s.visibility = vis;
     }
 
+    /// What the run that `rerun_failed` starts will report; the next `script` call's
+    /// evidence is taken for it instead of the current one.
+    pub fn script_after_rerun(&self, sc: Scenario) {
+        let before = {
+            let s = self.s.lock().unwrap();
+            (s.evidence.clone(), s.visibility)
+        };
+        self.script(sc);
+        let mut s = self.s.lock().unwrap();
+        let ev = s.evidence.take().unwrap();
+        let vis = s.visibility;
+        s.after_rerun = Some((ev, vis));
+        s.evidence = before.0;
+        s.visibility = before.1;
+    }
+
+    /// The provider cannot run failed jobs again.
+    pub fn refuse_rerun(&self) {
+        self.s.lock().unwrap().no_rerun = true;
+    }
+
+    pub fn reruns(&self) -> u32 {
+        self.s.lock().unwrap().reruns
+    }
+
     /// Stands in for the owner's step outside MASON.
     pub fn owner_publishes(&self, tag: &str) {
         let mut s = self.s.lock().unwrap();
         if s.tag == tag {
             s.visibility = Some(Visibility::Published);
         }
+    }
+
+    /// The tags `create_draft` actually created (a find is not a creation).
+    pub fn drafts_created(&self) -> Vec<String> {
+        self.s.lock().unwrap().drafts_created.clone()
+    }
+
+    pub fn create_calls(&self) -> u32 {
+        self.s.lock().unwrap().create_calls
+    }
+
+    pub fn marked_latest(&self) -> bool {
+        self.s.lock().unwrap().pub_latest
+    }
+
+    pub fn runs_started(&self) -> u32 {
+        self.s.lock().unwrap().runs_started
     }
 
     pub fn deleted(&self) -> Vec<String> {
@@ -154,6 +205,31 @@ impl Default for FakeRelease {
 impl ReleaseProvider for FakeRelease {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError> {
+        let mut s = self.s.lock().unwrap();
+        s.create_calls += 1;
+        let exists = s.tag == r.tag
+            && matches!(
+                s.visibility,
+                Some(Visibility::Draft) | Some(Visibility::Published)
+            );
+        if exists {
+            return Ok(Draft {
+                tag: r.tag.clone(),
+                id: Some(1),
+                created: false,
+            });
+        }
+        s.tag = r.tag.clone();
+        s.sha = r.sha.clone();
+        s.visibility = Some(Visibility::Draft);
+        s.drafts_created.push(r.tag.clone());
+        Ok(Draft {
+            tag: r.tag.clone(),
+            id: Some(1),
+            created: true,
+        })
     }
     fn plan(&self, r: &ReleaseRef) -> Result<Plan, ApiError> {
         let mut p = Plan {
@@ -218,10 +294,20 @@ impl ReleaseProvider for FakeRelease {
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
         self.known(run)?;
         let mut s = self.s.lock().unwrap();
+        if s.no_rerun {
+            return Err(invalid("this provider cannot run failed jobs again"));
+        }
         s.runs_started += 1;
+        s.reruns += 1;
         let id = format!("run-{}", s.runs_started);
         s.run = Some(id.clone());
-        s.evidence = None;
+        match s.after_rerun.take() {
+            Some((e, v)) => {
+                s.evidence = Some(e);
+                s.visibility = v.or(s.visibility);
+            }
+            None => s.evidence = None,
+        }
         Ok(RunRef(id))
     }
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {
@@ -260,6 +346,9 @@ impl ReleaseProvider for FakeRelease {
                 return Err(invalid("a published release is not deleted"))
             }
             _ => return Err(ApiError::new(ErrorKind::NotFound, "no such draft")),
+        }
+        if by == DeleteBy::RunnerNeverStarted && s.run.is_some() {
+            return Err(invalid("a run exists: not deleted as never started"));
         }
         if by == DeleteBy::RunnerFailedBeforeUpload {
             let ev = s.evidence.as_ref();
