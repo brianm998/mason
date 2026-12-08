@@ -113,7 +113,7 @@ pub struct DaemonConfig {
     /// branch has moved (s246).
     pub base_red_poll: Duration,
     /// Automatic retries of failures outside the code (s247): how long after the failure the
-    /// first and the second retry come (a third outside failure in `auto_retry_window` stays
+    /// first, second and third retry come (a fourth outside failure in `auto_retry_window` stays
     /// failed), how often the loop looks, and the window the retries are counted in.
     pub auto_retry_delays: Vec<Duration>,
     pub auto_retry_window: Duration,
