@@ -99,6 +99,8 @@ pub struct Ctx<'a> {
     waits: std::sync::Arc<std::collections::BTreeMap<TaskId, String>>,
     /// Whether history rows keep their body (default); the sidebar search asks for them.
     pub row_bodies: bool,
+    /// The release build for the Release view (0: none).
+    pub release: u64,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
@@ -242,6 +244,7 @@ impl<'a> Ctx<'a> {
             blocks,
             waits: d.broker.waits_snapshot(),
             row_bodies: true,
+            release: 0,
             projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d
@@ -1168,7 +1171,7 @@ impl<'a> Ctx<'a> {
         SidebarView {
             project: project.to_string(),
             sections,
-            pages: ["landing", "usage", "pipeline", "health"]
+            pages: ["landing", "usage", "pipeline", "health", "releases"]
                 .map(String::from)
                 .to_vec(),
         }
@@ -2597,6 +2600,16 @@ impl<'a> Ctx<'a> {
                 } else {
                     disk_span_ms
                 },
+            )),
+            ViewKind::Releases => Body::Releases(crate::releases::view::releases_view(
+                self.w,
+                project,
+                self.d.release_accounts().get(project),
+            )),
+            ViewKind::Release => Body::Release(crate::releases::view::release_view(
+                self.w,
+                self.release,
+                self.now,
             )),
             _ => return None,
         };

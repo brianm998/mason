@@ -19,6 +19,7 @@ pub mod release_run;
 pub mod secrets;
 pub mod tags;
 pub mod version;
+pub mod view;
 pub mod write;
 
 pub use config::{
