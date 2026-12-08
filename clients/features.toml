@@ -893,3 +893,27 @@ compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.release-downloads-card]
+description = "The download counts on a train's Releases card: total, last 7 and 30 days and a 30-day sparkline (TrainReleases.downloads)"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
+[feature.release-downloads-page]
+description = "The per-project Downloads page: day, week or month buckets by platform, per-release and per-asset counts, the before-tracking figure and a switch for other releases (ViewKind DOWNLOADS)"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
+[feature.release-downloads-build]
+description = "Per-asset download counts and day, week and month totals on the Release page (ReleaseView.downloads)"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"

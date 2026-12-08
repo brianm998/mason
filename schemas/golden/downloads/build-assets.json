@@ -1,1 +1,119 @@
-{}
+{
+  "release": {
+    "release": {
+      "baseSha": "abc1234",
+      "build": "1",
+      "createdMs": "1000",
+      "downloads": {
+        "asOfMs": "1796299200000",
+        "assets": [
+          {
+            "beforeTracking": "40",
+            "id": "2",
+            "name": "app.exe",
+            "platform": "windows",
+            "total": "40"
+          },
+          {
+            "beforeTracking": "100",
+            "id": "1",
+            "name": "app.pkg",
+            "platform": "macos",
+            "sinceTracking": "6",
+            "total": "106"
+          }
+        ],
+        "monthTotal": "6",
+        "total": "146",
+        "trackingSinceMs": "1796040000000",
+        "weekTotal": "6"
+      },
+      "errors": {},
+      "found": true,
+      "history": [
+        {
+          "builds": [
+            {
+              "atMs": "1000",
+              "build": "1",
+              "id": "1",
+              "tag": "v1.0.0-1",
+              "version": "1.0.0"
+            }
+          ],
+          "version": "1.0.0"
+        }
+      ],
+      "id": "1",
+      "incoming": 1,
+      "landed": 2,
+      "project": "scratch",
+      "tag": "v1.0.0-1",
+      "train": "scratch",
+      "version": "1.0.0",
+      "visibility": "draft"
+    }
+  },
+  "releases": {
+    "releases": {
+      "project": "scratch",
+      "setup": "SETUP_CONFIGURED",
+      "trains": [
+        {
+          "counts": {},
+          "downloads": {
+            "asOfMs": "1796299200000",
+            "daily30": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              11,
+              0
+            ],
+            "last30d": "11",
+            "last7d": "11",
+            "total": "151",
+            "trackingSinceMs": "1796040000000"
+          },
+          "drafts": {
+            "count": 1,
+            "newestBuild": "1",
+            "newestVersion": "1.0.0"
+          },
+          "name": "scratch",
+          "phase": "running",
+          "plan": {},
+          "releaseNow": {
+            "reason": "A build of this train is already running."
+          },
+          "setup": "SETUP_CONFIGURED"
+        }
+      ]
+    }
+  }
+}
