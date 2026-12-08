@@ -611,6 +611,11 @@ impl Daemon {
         self.tracker.pending(p)
     }
 
+    /// Open issues not taken that the owner may want to look at (intake), as of the last pass.
+    pub fn intake_candidates(&self, p: ProjectId) -> Vec<crate::tracker::Candidate> {
+        self.tracker.candidates(p)
+    }
+
     /// How often the project's tracker is asked, as the running poller has it.
     pub fn tracker_interval(&self, p: ProjectId) -> Option<u64> {
         self.tracker.interval(p)

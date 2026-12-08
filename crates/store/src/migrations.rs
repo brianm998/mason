@@ -1198,6 +1198,16 @@ const STEPS: &[&str] = &[
         slot INTEGER NOT NULL,
         at INTEGER NOT NULL
      );",
+    // Intake candidates already announced (R1): one row per issue, kept for good, so a
+    // restart does not announce them again.
+    "CREATE TABLE intake_alerts (
+        project TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        alerted_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (project, number)
+     );",
+    // A command the owner should run, shown beside an alert and copied whole (s1800).
+    "ALTER TABLE alerts ADD COLUMN command TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
