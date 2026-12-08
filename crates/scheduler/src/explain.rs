@@ -95,6 +95,8 @@ pub struct Wait {
     /// A runner request whose reservation lapsed after `order.pool_reserve_max_s`: how long it
     /// has waited. Smaller requests that fit may pass it (#1960).
     pub reserve_lapsed_ms: Option<u64>,
+    /// A runner request that lapsed and reserves again (#2109): how long it has waited.
+    pub reserve_again_ms: Option<u64>,
     /// How many requests were granted past it in this plan, after its reservation lapsed.
     pub passed_by: u32,
     /// For a GitHub runner pool: (units held, limit), for "4 of 4 in use" (#700).
@@ -369,6 +371,12 @@ pub fn explain(w: &Wait, now_ms: u64) -> String {
         if w.passed_by > 0 {
             text.push_str(&format!("; passed by {} smaller requests", w.passed_by));
         }
+    }
+    if let Some(ms) = w.reserve_again_ms {
+        text.push_str(&format!(
+            "; reserving again after {} (smaller requests passed it)",
+            since(ms, 0)
+        ));
     }
     if let Some(p) = &w.next_ahead {
         let who = p.label.split_whitespace().next().unwrap_or(&p.label);
@@ -673,6 +681,7 @@ mod tests {
             thawed_ms: None,
             thawed_compile: false,
             reserve_lapsed_ms: None,
+            reserve_again_ms: None,
             passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],
@@ -844,6 +853,7 @@ mod tests {
             thawed_ms: None,
             thawed_compile: false,
             reserve_lapsed_ms: None,
+            reserve_again_ms: None,
             passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],
@@ -910,6 +920,7 @@ mod tests {
             thawed_ms: None,
             thawed_compile: false,
             reserve_lapsed_ms: None,
+            reserve_again_ms: None,
             passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],

@@ -89,3 +89,56 @@ fn a_debt_never_passes_a_waiting_request_of_work_even_after_the_reservation_laps
     let p = l.schedule(11 * MIN, None, None);
     assert_eq!(p.grants, vec![step], "{p:?}");
 }
+
+/// Pool of 8 kept full by eight 1-unit holders; returns the ledger and their ids.
+fn full_of_singles() -> (Ledger, Vec<u64>) {
+    let mut l = Ledger::new();
+    l.set_capacity("gha", 8, Kind::Pool);
+    let ids: Vec<u64> = (0..8).map(|_| l.adopt(gha(1), "single", 0)).collect();
+    l.set_pool_reserve_max(Some(10 * MIN));
+    (l, ids)
+}
+
+#[test]
+fn a_four_unit_waiter_is_granted_after_its_lapse_and_second_bound() {
+    let (mut l, ids) = full_of_singles();
+    let big = l.submit(rank(1, 1), gha(4), "test step", 0);
+    // Reserving: one unit frees, a 1-unit request waits behind the reservation.
+    l.release(ids[0]);
+    let s1 = l.submit(rank(2, 2), gha(1), "check", 1);
+    let p = l.schedule(5 * MIN, None, None);
+    assert!(p.grants.is_empty(), "{p:?}");
+    // Lapsed: the single passes, the pool is full again.
+    let p = l.schedule(11 * MIN, None, None);
+    assert_eq!(p.grants, vec![s1], "{p:?}");
+    assert_eq!(p.waits[&big].reserve_again_ms, None);
+    // Reserving again after the second bound: a freed unit is not taken by a new single.
+    l.release(ids[1]);
+    let s2 = l.submit(rank(3, 3), gha(1), "check", 2);
+    let p = l.schedule(21 * MIN, None, None);
+    assert!(p.grants.is_empty(), "{p:?}");
+    let w = &p.waits[&big];
+    assert_eq!(w.reserve_lapsed_ms, None);
+    assert_eq!(w.reserve_again_ms, Some(21 * MIN));
+    assert!(explain(w, 21 * MIN).contains("reserving again"));
+    // Units collect for it until 4 are free, then it is granted ahead of the single.
+    for id in &ids[2..4] {
+        l.release(*id);
+    }
+    l.release(s1);
+    let p = l.schedule(22 * MIN, None, None);
+    assert_eq!(p.grants, vec![big], "{p:?}");
+    let _ = s2;
+}
+
+#[test]
+fn the_waiter_alternates_so_smaller_requests_pass_again_later() {
+    let (mut l, ids) = full_of_singles();
+    let big = l.submit(rank(1, 1), gha(4), "test step", 0);
+    l.release(ids[0]);
+    let s = l.submit(rank(2, 2), gha(1), "check", 1);
+    // Third period: lapsed again.
+    let p = l.schedule(31 * MIN, None, None);
+    assert_eq!(p.grants, vec![s], "{p:?}");
+    assert_eq!(p.waits[&big].reserve_lapsed_ms, Some(31 * MIN));
+}

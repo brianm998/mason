@@ -32,6 +32,14 @@ fun ReleasesPage(model: MonitorModel) {
     ReleaseSettingsSheet(model)
     Scrolling(model) {
         Text("Releases", style = theme.title())
+        model.releaseSetupAsk?.let { p ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { model.confirmReleaseSetup(false) },
+                text = { Text(Releases.confirmSetupText(p)) },
+                confirmButton = { TextButton(onClick = { model.confirmReleaseSetup(true) }, modifier = Modifier.testTag("releases-setup-yes")) { Text("Yes") } },
+                dismissButton = { TextButton(onClick = { model.confirmReleaseSetup(false) }, modifier = Modifier.testTag("releases-setup-no")) { Text("No") } },
+            )
+        }
         val r = model.releases
         if (model.project.isEmpty()) {
             Text("Pick a project to see its releases", style = theme.body(color = theme.muted), modifier = Modifier.testTag("releases:pick"))
@@ -71,7 +79,18 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             }
         }
         if (t.setup != mason.v1.SetupState.SETUP_CONFIGURED) {
-            Text(Releases.gear(t.setup).label, style = theme.body(color = theme.muted), modifier = Modifier.testTag("releases:setup:$project"))
+            Text(Releases.statusText(t.setup), style = theme.body(color = theme.muted), modifier = Modifier.testTag("releases:setup:$project"))
+            if (t.setup == mason.v1.SetupState.SETUP_SETTING_UP) {
+                Column(Modifier.testTag(Releases.setupProgressId(project))) {
+                    Releases.setupProgress(t).forEach { (step, state) ->
+                        val mark = when (state) { "done" -> "✓"; "doing" -> "…"; else -> "·" }
+                        Text("$mark $step", style = theme.small(color = if (state == "pending") theme.muted else theme.accent))
+                    }
+                }
+                if (!readOnly) {
+                    TextButton(onClick = { model.openReleaseSetupChat(project) }, modifier = Modifier.testTag(Releases.setupOpenId(project))) { Text("Open chat") }
+                }
+            }
             return@Column
         }
         Releases.buildingLine(t)?.let { Text(it, style = theme.body(), modifier = Modifier.testTag("releases:building:$project")) }
