@@ -1363,12 +1363,35 @@ pub fn timeouts(state: &State, rules: &Rules) -> Vec<(String, usize, bool)> {
     v
 }
 
+/// The job's red names the tests (or scripts) that fail and nothing else, so landing can tell
+/// a candidate's own failure from this one. A compile error, or a log that gave no name, cannot
+/// be told apart: every candidate would fail the same way.
+pub fn names_tests(js: &JobState) -> bool {
+    !js.signatures.is_empty() && !js.signatures.iter().any(|s| s.starts_with(ERROR_SIG))
+}
+
 /// The jobs whose red holds the freeze: `workflow/job` and the task that fixes it.
 pub fn freezing(state: &State) -> Vec<(String, Option<u64>)> {
     let mut v = vec![];
     for (w, ws) in &state.workflows {
         for (j, js) in &ws.jobs {
-            if js.red && js.freeze {
+            // A red that names its failing tests is judged by landing (excused where a
+            // candidate fails the same test); only one that names none holds landing.
+            if js.red && js.freeze && !names_tests(js) {
+                v.push((key(w, j), js.ticket));
+            }
+        }
+    }
+    v
+}
+
+/// Gate jobs red on the base that name their failing tests: landing continues and excuses a
+/// candidate's red in the same tests. `(key, fix ticket)`.
+pub fn landing_continues(state: &State) -> Vec<(String, Option<u64>)> {
+    let mut v = vec![];
+    for (w, ws) in &state.workflows {
+        for (j, js) in &ws.jobs {
+            if js.red && js.freeze && names_tests(js) {
                 v.push((key(w, j), js.ticket));
             }
         }
@@ -1540,6 +1563,51 @@ mod tests {
         go(&mut s, &runs, 5000, &none(), 0);
         assert!(!s.workflows["CI"].jobs["a"].red);
         assert_eq!(s.workflows["CI"].last_run, 1);
+    }
+
+    #[test]
+    fn a_gate_red_that_names_its_tests_does_not_freeze_landing() {
+        let mut s = State::default();
+        go(
+            &mut s,
+            &[run(1, "CI", "success", &[("pr-gate", "success")])],
+            5000,
+            &none(),
+            0,
+        );
+        let mut red = run(2, "CI", "failure", &[("pr-gate", "failure")]);
+        red.jobs[0].signatures = vec!["suite::a_test".into()];
+        let f = go(&mut s, &[red], 6000, &none(), 0);
+        assert_eq!(f.len(), 1);
+        filed(&mut s, &f[0], Some(7), 6000, "u");
+        // Filed for (the fix task exists), but landing is not held.
+        assert!(freezing(&s).is_empty());
+        assert_eq!(
+            landing_continues(&s),
+            vec![("CI/pr-gate".to_string(), Some(7))]
+        );
+    }
+
+    #[test]
+    fn a_gate_red_that_names_nothing_still_freezes_landing() {
+        let mut s = State::default();
+        go(
+            &mut s,
+            &[run(1, "CI", "success", &[("pr-gate", "success")])],
+            5000,
+            &none(),
+            0,
+        );
+        let f = go(
+            &mut s,
+            &[run(2, "CI", "failure", &[("pr-gate", "failure")])],
+            6000,
+            &none(),
+            0,
+        );
+        filed(&mut s, &f[0], Some(7), 6000, "u");
+        assert_eq!(freezing(&s), vec![("CI/pr-gate".to_string(), Some(7))]);
+        assert!(landing_continues(&s).is_empty());
     }
 
     #[test]
@@ -2737,6 +2805,7 @@ mod tests {
         assert!(f.is_empty());
         assert!(s.attached[0].urgent);
         assert_eq!(freezing(&s), vec![("CI/pr-gate".to_string(), Some(7))]);
+        // A compile error names no test: landing cannot judge a candidate against it.
     }
 
     #[test]

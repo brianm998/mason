@@ -999,7 +999,7 @@ fn a_full_run_keeps_its_macos_legs_when_the_macos_pool_is_free() {
         .is_empty());
 }
 
-// ---- narrowing past a ticketed red (s1323) -------------------------------------------------
+// ---- the narrowing world, and the full test a batch may ask for (s1323, s1471) -------------------------------------------------
 
 /// Echoes the cargo words it is run with into the log named by `$1`.
 const NARROW: &str = r#"#!/bin/sh
@@ -1011,7 +1011,7 @@ echo "ok 1 - ran"
 
 /// A project whose batch tier narrows `cargo` over a two-crate workspace, with a full-test
 /// schedule behind it. `log` collects what each run of the suite was asked to run.
-fn narrowing_world(log: &std::path::Path) -> lw::W {
+pub(crate) fn narrowing_world(log: &std::path::Path) -> lw::W {
     narrowing_world_on(
         log,
         "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nrun_name = \"Full\"\nwhen_quiet = \"24h\"\n",
@@ -1019,7 +1019,7 @@ fn narrowing_world(log: &std::path::Path) -> lw::W {
 }
 
 /// As [`narrowing_world`] with this schedule.
-fn narrowing_world_on(log: &std::path::Path, text: &str) -> lw::W {
+pub(crate) fn narrowing_world_on(log: &std::path::Path, text: &str) -> lw::W {
     let def = format!(
         r#"schema = 1
 start = "develop"
@@ -1071,136 +1071,6 @@ level = "unit"
     )
 }
 
-/// A full test of `tipsha` whose jobs `test/linux` and `windows` are red on both attempts.
-fn red_full_test(d: &Arc<Daemon>, pid: ProjectId) {
-    d.store
-        .add_full_test(&mason_store::FullTestRow {
-            project: "scratch".into(),
-            schedule: "nightly".into(),
-            commit: "tipsha".into(),
-            trigger: "nightly".into(),
-            started_ms: 1,
-            ..Default::default()
-        })
-        .unwrap();
-    let f = Fake::default();
-    let red = [("test/linux", "failure"), ("windows", "failure")];
-    finished(&f, 9, &red, &red);
-    // The rerun's jobs are 950 and 951.
-    f.logs.lock().unwrap().insert(
-        950,
-        "test tests::broke ... FAILED\nerror: test failed, to rerun pass `-p b --lib`".into(),
-    );
-    let mut r = row();
-    r.follow = following(9, 500);
-    follow_all(d, pid, &spec(6), &f, &mut r);
-}
-
-fn gate(d: &Arc<Daemon>, pid: ProjectId) -> mason_core::full_test::Gate {
-    let cfg = mason_daemon::landing::load_config(d, pid).unwrap();
-    mason_daemon::landing::batch_gate(d, d.project(pid).unwrap(), &cfg).unwrap()
-}
-
-#[test]
-fn a_batch_past_a_ticketed_red_runs_the_narrowed_selection_plus_the_red_tests() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("ran");
-    let w = narrowing_world(&log);
-    let pid = w.d.project_id_by_name("scratch").unwrap();
-    red_full_test(&w.d, pid);
-    let rows = w.d.store.full_tests("scratch", "nightly").unwrap();
-    assert_eq!(rows[0].verdict, "red");
-    assert!(rows[0].red.contains("-p b --lib"), "{}", rows[0].red);
-    let filed: Vec<u64> = tasks(&w.d).iter().map(|t| t.id.0).collect();
-    assert_eq!(filed.len(), 2, "one ticket a red group");
-    let t = w.task("one", &[("crates/a/src/lib.rs", "// changed\n")]);
-    wait_for("the task to land", 120, || w.landed(t));
-    let ran = std::fs::read_to_string(&log).unwrap();
-    assert!(!ran.contains("whole"), "{ran}");
-    assert!(ran.lines().any(|l| l.contains("-p a")), "{ran}");
-    assert!(
-        ran.lines().any(|l| l == "-p b --lib -- tests::broke"),
-        "{ran}"
-    );
-    wait_for("the batch note", 30, || {
-        w.d.store
-            .batches(Some("scratch"), 10)
-            .unwrap()
-            .iter()
-            .any(|b| {
-                b.note.contains("every red job has an open ticket")
-                    && filed.iter().all(|n| b.note.contains(&format!("(#{n})")))
-            })
-    });
-}
-
-#[test]
-fn a_red_job_is_ticketed_by_an_open_task_the_ci_watch_or_a_quarantine_and_else_runs_whole() {
-    use mason_core::full_test::Gate;
-    let dir = tempfile::tempdir().unwrap();
-    let w = narrowing_world(&dir.path().join("ran"));
-    let pid = w.d.project_id_by_name("scratch").unwrap();
-    // A red with its jobs recorded and nothing filed for them.
-    let id =
-        w.d.store
-            .add_full_test(&mason_store::FullTestRow {
-                project: "scratch".into(),
-                schedule: "nightly".into(),
-                commit: "tipsha".into(),
-                trigger: "nightly".into(),
-                started_ms: 1,
-                ..Default::default()
-            })
-            .unwrap();
-    w.d.store
-        .set_full_test_red(
-            id,
-            r#"[{"workflow":"CI","job":"windows","group":"windows","signatures":[]},
-                {"workflow":"CI","job":"test/linux","group":"test","signatures":["-p b --lib","tests::broke"]}]"#,
-        )
-        .unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    w.d.store.finish_full_test(id, now, "red", "").unwrap();
-    let whole = |why: &str| match gate(&w.d, pid) {
-        Gate::Whole(w) => assert!(w.contains(why), "{w}"),
-        g => panic!("not whole: {g:?}"),
-    };
-    whole("no open ticket for CI/windows, CI/test/linux");
-    // The CI watch holds an open task for one job.
-    let held = file_task(&w.d, "the windows build");
-    let state = format!(
-        r#"{{"workflows":{{"CI":{{"last_run":1,"jobs":{{"windows":{{"red":true,"ticket":{}}}}}}}}}}}"#,
-        held.0
-    );
-    w.d.store
-        .put_ci_watch_state("scratch", &state, now)
-        .unwrap();
-    whole("no open ticket for CI/test/linux");
-    // The other job's one failing test is quarantined.
-    w.d.store
-        .put_quarantine("cargo", "tests::broke", "owner", now + 3_600_000, "", now)
-        .unwrap();
-    let Gate::NarrowPlus(jobs) = gate(&w.d, pid) else {
-        panic!("not NarrowPlus: {:?}", gate(&w.d, pid));
-    };
-    let held = format!("#{}", held.0);
-    assert_eq!(jobs[0].ticket.as_deref(), Some(held.as_str()));
-    assert_eq!(
-        jobs[1].ticket.as_deref(),
-        Some("quarantine of tests::broke")
-    );
-    // Without the quarantine, an open task whose title names the test stands behind it.
-    w.d.store
-        .remove_quarantine("cargo", "tests::broke")
-        .unwrap();
-    whole("no open ticket for CI/test/linux");
-    file_task(&w.d, "tests::broke fails on main");
-    assert!(matches!(gate(&w.d, pid), Gate::NarrowPlus(_)));
-}
-
 // ---- a batch asks for the full test that would let it narrow (s1471) ------------------------
 
 const SUITES_SCHEDULE: &str =
@@ -1208,11 +1078,6 @@ const SUITES_SCHEDULE: &str =
 
 /// A finished red full test of an older commit, with `red` as its red jobs ("" for none).
 fn old_red(d: &Arc<Daemon>, red: &str) {
-    old_red_aged(d, red, 0);
-}
-
-/// As [`old_red`], finished `age_ms` ago.
-fn old_red_aged(d: &Arc<Daemon>, red: &str, age_ms: u64) {
     let id = d
         .store
         .add_full_test(&mason_store::FullTestRow {
@@ -1231,23 +1096,13 @@ fn old_red_aged(d: &Arc<Daemon>, red: &str, age_ms: u64) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    d.store
-        .finish_full_test(id, now - age_ms, "red", "")
-        .unwrap();
+    d.store.finish_full_test(id, now, "red", "").unwrap();
 }
 
 fn asked_rows(d: &Arc<Daemon>) -> Vec<mason_store::FullTestRow> {
     let mut rows = d.store.full_tests("scratch", "nightly").unwrap();
     rows.retain(|r| r.trigger == "batch");
     rows
-}
-
-fn batch_noted(w: &lw::W, say: &str) -> bool {
-    w.d.store
-        .batches(Some("scratch"), 10)
-        .unwrap()
-        .iter()
-        .any(|b| b.note.contains(say))
 }
 
 #[test]
@@ -1257,10 +1112,6 @@ fn a_red_with_no_jobs_on_record_asks_for_one_full_test_of_a_tip() {
     let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
     let pid = w.d.project_id_by_name("scratch").unwrap();
     old_red(&w.d, "");
-    assert!(matches!(
-        gate(&w.d, pid),
-        mason_core::full_test::Gate::WholeUntilNewer(_)
-    ));
     let p = w.d.project(pid).unwrap();
     let first = request_full(&w.d, p).unwrap();
     assert!(first.starts_with("requested a full test of"), "{first}");
@@ -1272,58 +1123,6 @@ fn a_red_with_no_jobs_on_record_asks_for_one_full_test_of_a_tip() {
     let third = request_full(&w.d, p).unwrap();
     assert!(third.contains("ended green"), "{third}");
     assert_eq!(asked_rows(&w.d).len(), 1);
-}
-
-#[test]
-fn forming_a_batch_past_an_unrecorded_red_starts_a_full_test_and_says_so() {
-    let dir = tempfile::tempdir().unwrap();
-    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
-    old_red(&w.d, "");
-    let t = w.task("one", &[("crates/a/src/lib.rs", "// changed\n")]);
-    wait_for("the task to land", 120, || w.landed(t));
-    wait_for("the batch note", 30, || {
-        batch_noted(&w, "requested a full test of the base tip")
-    });
-    wait_for("the requested full test", 120, || {
-        asked_rows(&w.d).iter().any(|r| r.finished_ms > 0)
-    });
-    assert_eq!(asked_rows(&w.d).len(), 1);
-}
-
-#[test]
-fn a_batch_past_an_old_unticketed_red_asks_for_a_full_test() {
-    let dir = tempfile::tempdir().unwrap();
-    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
-    old_red_aged(
-        &w.d,
-        r#"[{"workflow":"CI","job":"windows","group":"windows","signatures":[]}]"#,
-        40 * 3_600_000,
-    );
-    let t = w.task("one", &[("crates/a/src/lib.rs", "// changed\n")]);
-    wait_for("the task to land", 120, || w.landed(t));
-    wait_for("the batch note", 30, || {
-        batch_noted(&w, "requested a full test of the base tip")
-    });
-    wait_for("the requested full test", 120, || {
-        asked_rows(&w.d).iter().any(|r| r.finished_ms > 0)
-    });
-}
-
-#[test]
-fn a_batch_past_an_unticketed_red_asks_for_no_full_test() {
-    let dir = tempfile::tempdir().unwrap();
-    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
-    old_red(
-        &w.d,
-        r#"[{"workflow":"CI","job":"windows","group":"windows","signatures":[]}]"#,
-    );
-    let t = w.task("one", &[("crates/a/src/lib.rs", "// changed\n")]);
-    wait_for("the task to land", 120, || w.landed(t));
-    wait_for("the batch note", 30, || {
-        batch_noted(&w, "no open ticket for CI/windows")
-    });
-    assert!(!batch_noted(&w, "requested"));
-    assert!(asked_rows(&w.d).is_empty());
 }
 
 fn open_row_of(d: &Arc<Daemon>, commit: &str, started: u64) -> u64 {

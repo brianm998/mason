@@ -2814,6 +2814,26 @@ fn ci_watch_banners(project: &str, v: &serde_json::Value) -> Vec<Banner> {
             ..banner("ci_watch", summary)
         });
     }
+    // A red gate job that names its failing tests does not stop landing.
+    let continues: Vec<String> = v["landing_continues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x["job"].as_str().map(String::from))
+        .collect();
+    if !continues.is_empty() {
+        banners.push(Banner {
+            level: "info".into(),
+            detail: format!(
+                "{project}: the base branch is red; landing continues and excuses those failures: {}",
+                continues.join(", ")
+            ),
+            ..banner(
+                "ci_watch",
+                format!("{project}: the base branch is red; landing continues and excuses those failures"),
+            )
+        });
+    }
     if let Some(t) = v["unconfirmed_text"].as_str() {
         banners.push(banner("ci_watch_quiet", format!("{project}: {t}")));
     }
@@ -4476,7 +4496,7 @@ mod landing_card_tests {
 fn freeze_text(project: &str, source: &str, reason: &str) -> String {
     if source == "ci" {
         format!(
-            "Landing is frozen for {project}: only the fix task lands until that job is green on the base branch ({reason})"
+            "Landing is frozen for {project}: the base branch is red and names no failing test, so landing cannot tell whose a failure is; only the fix task lands until that job is green on the base branch ({reason})"
         )
     } else {
         format!(

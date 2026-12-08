@@ -27,3 +27,5 @@ red, each new base tip with a batch asks for another run, one at a time.
 
 **Owner approval.** `crates/daemon/src/landing.rs` is protected. The change there adds the call
 and its note on the `WholeUntilNewer` answer; both answers still return the whole definition.
+
+**Superseded (owner, 2026-12-08).** Narrowing no longer depends on the last full test: batches narrow by the changed files and measured coverage alone, whatever that test's verdict or age. `narrow_past_red`, `full_test_max_age` and `request_full_test` are still accepted in `landing.toml` and ignored. The nightly full test finds reds and files a ticket per failing group; it does not decide what may be skipped.

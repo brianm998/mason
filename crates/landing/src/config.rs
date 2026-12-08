@@ -170,17 +170,16 @@ pub struct LandingConfig {
     /// `floor_where = "local" | "remote" | "github"` (#816): where the build floor runs. `None`
     /// is local. `remote` and `github` are the same: GitHub or a node, as placement decides.
     pub floor_where: Option<String>,
-    /// `full_test_max_age` (s804): how long a green full test may stand, with untested commits
-    /// since, before narrowed batches go back to the whole suite. `None`: 36 h.
+    /// `full_test_max_age` (s804). Obsolete and ignored: narrowing no longer looks at the last
+    /// full test, so its age decides nothing. Still accepted so existing files parse.
     pub full_test_max_age: Option<Duration>,
-    /// `request_full_test = false`: a narrowed batch that would run the whole suite until a newer
-    /// full test (old, or red with no jobs on record) does not ask the schedule for one; only the
-    /// schedule's own triggers (nightly, quiet) start full tests. Default `true`.
+    /// `request_full_test`. Obsolete and ignored: a batch never waits for a full test, so it has
+    /// none to request. Still accepted so existing files parse.
     pub request_full_test: bool,
-    /// `narrow_past_red = true`: a red or old full test never makes a batch run the whole suite.
-    /// It runs its narrowed selection (plus the red tests when jobs are on record), and the
-    /// nightly full test is the backstop. A project with no full test on record still runs
-    /// whole. Default `false`.
+    /// `narrow_past_red`. Obsolete and ignored: a batch narrows by the changed files and the
+    /// measured coverage alone, whatever the last full test's verdict or age. The nightly full
+    /// test finds reds and files tickets; it does not decide what may be skipped. Still accepted
+    /// so existing files parse.
     pub narrow_past_red: bool,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only

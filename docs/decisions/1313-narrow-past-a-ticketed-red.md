@@ -43,3 +43,5 @@ in the verdict itself. A local `kind = "suites"` full test records no red jobs, 
 batches whole.
 
 **Record.** `full_tests` has a new column `red` (JSON). Rows from before it read as unknown.
+
+**Superseded (owner, 2026-12-08).** Narrowing no longer depends on the last full test: batches narrow by the changed files and measured coverage alone, whatever that test's verdict or age. `narrow_past_red`, `full_test_max_age` and `request_full_test` are still accepted in `landing.toml` and ignored. The nightly full test finds reds and files a ticket per failing group; it does not decide what may be skipped.

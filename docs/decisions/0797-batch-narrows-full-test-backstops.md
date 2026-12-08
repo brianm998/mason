@@ -16,3 +16,5 @@ Landing ran the whole `cargo-workspace` suite once per batch (decision 0539), 22
 ## Consequences
 
 A regression in a test no narrowing picks now lands, and the next full test finds it; #782's range since the last green and blame candidates handle that. This trades some landing safety for 20+ minutes of machine time per batch. It is not enabled for MASON itself in this change.
+
+**Superseded (owner, 2026-12-08).** Narrowing no longer depends on the last full test: batches narrow by the changed files and measured coverage alone, whatever that test's verdict or age. `narrow_past_red`, `full_test_max_age` and `request_full_test` are still accepted in `landing.toml` and ignored. The nightly full test finds reds and files a ticket per failing group; it does not decide what may be skipped.
