@@ -1485,7 +1485,8 @@ fn taking_an_issue_posts_the_label_and_a_refusal_is_an_error() {
         .contains("\"mason\""));
     let e = g.gh.add_label(103, "mason").unwrap_err();
     assert_eq!(e.kind, ErrorKind::Auth);
-=======
+}
+
 // ---- trigger adopts the run already on the branch and commit ----------------------------------
 
 fn ci_run(id: u64, sha: &str, status: &str, conclusion: serde_json::Value) -> serde_json::Value {
@@ -1594,5 +1595,4 @@ fn trigger_dispatches_when_no_run_exists_or_the_one_there_was_cancelled() {
     g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap();
     assert_eq!(posts(&g).len(), 1);
     assert!(g.http.unused().is_empty());
->>>>>>> origin/develop
 }
