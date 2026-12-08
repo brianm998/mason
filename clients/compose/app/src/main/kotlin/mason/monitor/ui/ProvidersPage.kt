@@ -67,7 +67,7 @@ private fun ProviderWaitView(model: MonitorModel, w: ProviderWaitRow, canMove: B
     val theme = LocalTheme.current
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Column(Modifier.weight(1f)) {
-            Text("#${w.task} ${w.title}", style = theme.body(), modifier = Modifier.testTag("providers:wait:${w.task}"))
+            LinkedText(model, "#${w.task} ${w.title}", theme.body(), Modifier.testTag("providers:wait:${w.task}"))
             Text(w.text, style = theme.small(color = theme.attention))
         }
         if (canMove && model.canAct) {
