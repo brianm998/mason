@@ -1466,3 +1466,23 @@ fn releases_if_sends_the_etag_and_a_304_is_none() {
         .iter()
         .any(|(k, v)| k == "If-None-Match" && v == "\"r1\""));
 }
+
+#[test]
+fn taking_an_issue_posts_the_label_and_a_refusal_is_an_error() {
+    let g = gh("add_label.json");
+    g.gh.add_label(102, "mason").unwrap();
+    let reqs = g.http.requests();
+    assert_eq!(reqs[0].method, "POST");
+    assert!(
+        reqs[0].url.ends_with("/issues/102/labels"),
+        "{}",
+        reqs[0].url
+    );
+    assert!(reqs[0]
+        .body
+        .as_deref()
+        .unwrap_or_default()
+        .contains("\"mason\""));
+    let e = g.gh.add_label(103, "mason").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Auth);
+}

@@ -1,0 +1,20 @@
+[
+ {
+  "method": "POST",
+  "url": "/issues/102/labels",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": [{"name": "mason"}]
+  }
+ },
+ {
+  "method": "POST",
+  "url": "/issues/103/labels",
+  "response": {
+   "status": 403,
+   "headers": {},
+   "body": {"message": "Resource not accessible by personal access token"}
+  }
+ }
+]

@@ -314,6 +314,16 @@ pub enum EventKind {
         visibility: ReleaseVisibility,
         observed: String,
     },
+    /// The owner decided what MASON does with an open issue that is not a task: `take` (let
+    /// it in), `dismiss` (hide it) or `undismiss`. Nothing in the world changes; the log keeps
+    /// it and the monitors update by push. `detail` says how (`as=queued`, a reason).
+    IntakeDecided {
+        project: ProjectId,
+        number: u64,
+        decision: String,
+        by: String,
+        detail: String,
+    },
     /// Time passing, so not-before times can elapse.
     Tick,
 }

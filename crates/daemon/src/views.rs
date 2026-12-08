@@ -2949,6 +2949,14 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
             format!("owner action filed: {title} ({} items)", checklist.len())
         }
         EventKind::OwnerActionTicked { item, .. } => format!("owner ticked: {item}"),
+        EventKind::IntakeDecided {
+            number,
+            decision,
+            detail,
+            ..
+        } => format!("intake: #{number} {decision} {detail}")
+            .trim_end()
+            .to_string(),
         EventKind::StepFailed { reason, .. } => format!("failed: {reason}"),
         EventKind::SentBack { reason, .. } => format!("sent back: {reason}"),
         EventKind::Reopened { reason, .. } => format!("reopened: {reason}"),

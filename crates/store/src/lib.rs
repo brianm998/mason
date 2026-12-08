@@ -476,6 +476,18 @@ pub struct DownloadRow {
     pub seen_at: u64,
 }
 
+/// What the owner decided about an open issue that is not a task (intake).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntakeDecisionRow {
+    pub project: String,
+    pub number: u64,
+    /// `take`, `take-proposed`, `take-queued` or `dismiss`.
+    pub decision: String,
+    pub by: String,
+    pub at_ms: u64,
+    pub reason: String,
+}
+
 /// A crash-service issue that got a task (s1418).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrashIntakeRow {
@@ -4326,6 +4338,64 @@ impl Store {
             c.execute(
                 "INSERT OR IGNORE INTO intake_alerts(project, number, alerted_at_ms) VALUES (?1,?2,?3)",
                 params![p, number as i64, at_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// What the owner decided about issue `number` of `project`, if anything.
+    pub fn intake_decision(
+        &self,
+        project: &str,
+        number: u64,
+    ) -> Result<Option<IntakeDecisionRow>, StoreError> {
+        Ok(self
+            .intake_decisions(project)?
+            .into_iter()
+            .find(|r| r.number == number))
+    }
+
+    /// Every standing intake decision of `project`, by issue number.
+    pub fn intake_decisions(&self, project: &str) -> Result<Vec<IntakeDecisionRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT project, number, decision, by, at_ms, reason FROM intake_decisions
+                 WHERE project = ?1 ORDER BY number",
+            )?;
+            let rows = st.query_map(params![p], |r| {
+                Ok(IntakeDecisionRow {
+                    project: r.get(0)?,
+                    number: r.get::<_, i64>(1)? as u64,
+                    decision: r.get(2)?,
+                    by: r.get(3)?,
+                    at_ms: r.get::<_, i64>(4)? as u64,
+                    reason: r.get(5)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Record a decision; it replaces the one before for the same issue.
+    pub fn put_intake_decision(&self, row: &IntakeDecisionRow) -> Result<(), StoreError> {
+        let r = row.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO intake_decisions(project, number, decision, by, at_ms, reason) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![r.project, r.number as i64, r.decision, r.by, r.at_ms as i64, r.reason],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Forget the decision about an issue.
+    pub fn delete_intake_decision(&self, project: &str, number: u64) -> Result<(), StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM intake_decisions WHERE project = ?1 AND number = ?2",
+                params![p, number as i64],
             )
             .map(|_| ())
         })

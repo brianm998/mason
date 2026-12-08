@@ -218,7 +218,10 @@ mason: command-line client for the MASON pipeline
   mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10, the tasks in flight not counting those waiting to land; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
-  mason intake list [--project P] [--json]   open issues MASON did not take that you may want to look at, with why
+  mason intake list [--project P] [--all] [--json]   open issues MASON did not take that you may want to look at, with why (--all adds counts)
+  mason intake take <project> <issue#> [--as proposed|queued] [--priority P]   let an issue in (owner only)
+  mason intake dismiss <project> <issue#> [--reason R] [--comment]   hide it until the issue is edited (owner only)
+  mason intake undismiss <project> <issue#>   bring it back
   mason notice list [--project P] | act <project>/<name>   extension notices in the bar; act runs the notice's button (the owner's)
   mason node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]
                                       this Mac as a node, taking compile and test runs from a coordinator
@@ -1341,6 +1344,7 @@ fn main() {
                         .opt("--project")
                         .map(|p| format!("?project={p}"))
                         .unwrap_or_default();
+                    let all = a.flag("--all");
                     finish(&a);
                     let r = or_die(d.call("GET", &format!("/intake{q}"), None));
                     if json_out {
@@ -1360,8 +1364,75 @@ fn main() {
                             c["reason"].as_str().unwrap_or("")
                         );
                     }
+                    if all {
+                        for (project, n) in r["counts"].as_object().into_iter().flatten() {
+                            println!(
+                                "{project}: {} candidates, {} filtered, {} dismissed",
+                                n["candidates"], n["filtered"], n["dismissed"]
+                            );
+                        }
+                    }
                 }
-                other => die(&format!("intake {other}? use list")),
+                act @ ("take" | "dismiss" | "undismiss") => {
+                    let project = a
+                        .pos()
+                        .unwrap_or_else(|| die(&format!("intake {act} <project> <issue#>")));
+                    let number: u64 = a
+                        .pos()
+                        .and_then(|v| v.trim_start_matches('#').parse().ok())
+                        .unwrap_or_else(|| die("which issue? give its number"));
+                    let mut body = json!({});
+                    if act == "take" {
+                        if let Some(v) = a.opt("--as") {
+                            if v != "proposed" && v != "queued" {
+                                die("--as is proposed or queued");
+                            }
+                            body["as"] = json!(v);
+                        }
+                        if let Some(v) = a.opt("--priority") {
+                            body["priority"] = json!(v);
+                        }
+                    }
+                    if act == "dismiss" {
+                        if let Some(v) = a.opt("--reason") {
+                            body["reason"] = json!(v);
+                        }
+                        body["comment"] = json!(a.flag("--comment"));
+                    }
+                    finish(&a);
+                    if std::env::var("MASON_AS").is_err() {
+                        if let Ok(u) = std::env::var("USER") {
+                            std::env::set_var("MASON_AS", u);
+                        }
+                    }
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/intake/{project}/{number}/{act}"),
+                        Some(&body),
+                    ));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    match act {
+                        "take" if r["labelled"] == json!(true) => {
+                            println!("{project} #{number} taken (labelled)")
+                        }
+                        "take" => println!(
+                            "{project} #{number} taken here; the tracker would not label it: {}",
+                            r["label_error"].as_str().unwrap_or("")
+                        ),
+                        "dismiss" => println!("{project} #{number} dismissed"),
+                        _ => println!("{project} #{number} is a candidate again"),
+                    }
+                    if let Some(e) = r["sync"]["error"].as_str() {
+                        println!(
+                            "the look at the tracker failed ({e}); the next poll will catch up"
+                        );
+                    }
+                }
+                other => die(&format!(
+                    "intake {other}? use list, take, dismiss or undismiss"
+                )),
             }
         }
         "notice" => {

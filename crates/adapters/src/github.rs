@@ -905,6 +905,14 @@ impl TrackerAdapter for GitHub {
         }
         Ok(())
     }
+
+    fn add_label(&self, number: u64, label: &str) -> Result<(), ApiError> {
+        self.send(Request::post(
+            &self.url(&format!("/issues/{number}/labels")),
+            &Self::body(json!({"labels": [label]})),
+        ))
+        .map(|_| ())
+    }
 }
 
 fn item_of(v: &Value) -> Item {

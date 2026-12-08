@@ -24,7 +24,7 @@
 //!
 //! * `adapter:tracker:<n>`: `tracker.capabilities {}`, `tracker.list {etag?}`,
 //!   `tracker.mirror {item, note}`, `tracker.close {item, note}`,
-//!   `tracker.blocked_by {number}`, `tracker.set_priority {number, priority}`.
+//!   `tracker.blocked_by {number}`, `tracker.set_priority {number, priority}`, `tracker.add_label {number, label}`.
 //! * `adapter:host:<n>`: `host.capabilities {}`, `host.open_pr {base, head, title, body}`,
 //!   `host.pr_status {number}`, `host.merge_pr {number}`, `host.enqueue {number}`,
 //!   `host.close_pr {number}`.

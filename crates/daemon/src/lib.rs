@@ -80,6 +80,7 @@ pub mod http;
 pub mod hung;
 pub mod improve;
 pub mod inflight;
+pub mod intake;
 pub mod introspect;
 pub mod jobs;
 pub mod knownred;

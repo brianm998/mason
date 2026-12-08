@@ -446,6 +446,14 @@ pub trait TrackerAdapter: Send + Sync {
     fn set_priority(&self, _number: u64, _priority: &str) -> Result<(), ApiError> {
         Ok(())
     }
+    /// Put `label` on issue `number` (the owner took it into MASON). The default says the
+    /// tracker cannot, and the caller records the admission itself.
+    fn add_label(&self, _number: u64, _label: &str) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            format!("the {} tracker cannot label an issue", self.name()),
+        ))
+    }
 }
 
 // ---- build system ------------------------------------------------------------------

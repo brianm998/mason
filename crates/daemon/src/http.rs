@@ -3142,9 +3142,16 @@ async fn intake(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
         .pool
         .run(move || {
             let mut out = vec![];
+            let mut counts = serde_json::Map::new();
             for (pid, p) in &d2.projects() {
                 if q.get("project").is_some_and(|n| *n != p.id) {
                     continue;
+                }
+                if let Some(r) = d2.tracker.record(*pid) {
+                    counts.insert(
+                        p.id.clone(),
+                        json!({"candidates": r.summary.candidates, "filtered": r.summary.filtered, "dismissed": r.summary.dismissed}),
+                    );
                 }
                 for c in d2.tracker.candidates(*pid) {
                     out.push(json!({
@@ -3155,10 +3162,100 @@ async fn intake(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
                     }));
                 }
             }
-            json!({"candidates": out})
+            json!({"candidates": out, "counts": counts})
         })
         .await
         .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// The owner's action on one intake candidate: `take`, `dismiss` or `undismiss`.
+/// Body: `{as?: "proposed"|"queued", priority?, reason?, comment?}`. Owner only.
+async fn intake_act(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path((project, number, act)): Path<(String, u64, String)>,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_header(&headers);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            owner_only(&d2, &who, "act on intake candidates")?;
+            let (pid, p) = d2
+                .projects()
+                .into_iter()
+                .find(|(_, p)| p.id == project)
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no project {project:?}")))?;
+            let (adapter, cfg) = crate::services::tracker(p)
+                .map_err(|e| fail(StatusCode::CONFLICT, e))?
+                .ok_or_else(|| {
+                    fail(
+                        StatusCode::CONFLICT,
+                        format!("{project} has no tracker, so it has no intake"),
+                    )
+                })?;
+            let sync = |r: Result<crate::tracker::Summary, String>| match r {
+                Ok(s) => json!({"imported": s.imported, "candidates": s.candidates, "dismissed": s.dismissed}),
+                Err(e) => json!({"error": e}),
+            };
+            let conflict = |e: String| fail(StatusCode::CONFLICT, e);
+            match act.as_str() {
+                "take" => {
+                    let as_ = match b["as"].as_str() {
+                        None => None,
+                        Some("proposed") => Some(crate::config::ImportAs::Proposed),
+                        Some("queued") => Some(crate::config::ImportAs::Queued),
+                        Some(o) => {
+                            return Err(fail(
+                                StatusCode::BAD_REQUEST,
+                                format!("as must be proposed or queued, not {o:?}"),
+                            ))
+                        }
+                    };
+                    let t = crate::intake::take(
+                        &d2,
+                        pid,
+                        adapter.as_ref(),
+                        &cfg,
+                        number,
+                        as_,
+                        b["priority"].as_str(),
+                        &who,
+                    )
+                    .map_err(conflict)?;
+                    crate::attention::intervene(&d2, "intake_take", None, &who, &format!("{project} #{number}"), "");
+                    Ok(json!({"ok": true, "labelled": t.labelled, "label_error": t.label_error, "sync": sync(t.sync)}))
+                }
+                "dismiss" => {
+                    let r = crate::intake::dismiss(
+                        &d2,
+                        pid,
+                        adapter.as_ref(),
+                        &cfg,
+                        number,
+                        b["reason"].as_str().unwrap_or_default(),
+                        b["comment"].as_bool().unwrap_or(false),
+                        &who,
+                    )
+                    .map_err(conflict)?;
+                    crate::attention::intervene(&d2, "intake_dismiss", None, &who, &format!("{project} #{number}"), b["reason"].as_str().unwrap_or_default());
+                    Ok(json!({"ok": true, "sync": sync(r)}))
+                }
+                "undismiss" => {
+                    let r = crate::intake::undismiss(&d2, pid, adapter.as_ref(), &cfg, number, &who)
+                        .map_err(conflict)?;
+                    Ok(json!({"ok": true, "sync": sync(r)}))
+                }
+                other => Err(fail(
+                    StatusCode::NOT_FOUND,
+                    format!("intake {other}? use take, dismiss or undismiss"),
+                )),
+            }
+        })
+        .await
+        .map_err(pool_err)??;
     Ok(Json(v))
 }
 
@@ -5841,6 +5938,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/revive", post(revive_task))
         .route("/pending-issues", get(pending_issues))
         .route("/intake", get(intake))
+        .route("/intake/{project}/{number}/{act}", post(intake_act))
         .route("/proposals", get(proposals_list).post(proposal_file))
         .route("/proposals/poll", post(proposals_poll))
         .route("/proposals/held", get(proposals_held))
