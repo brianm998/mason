@@ -6291,6 +6291,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Triage => "triage",
         StepKind::Critique => "critique",
         StepKind::Steps => "chat",
+        StepKind::Refine => "refine",
         StepKind::ReleaseSetup => "chat",
     };
     // Only while the feedback it was written with is still there.
@@ -6391,6 +6392,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Health
             | StepKind::Triage
             | StepKind::Critique
+            | StepKind::Refine
             | StepKind::Steps
             | StepKind::ReleaseSetup => String::new(),
         }
@@ -6406,6 +6408,15 @@ fn agent_job(c: &Ctx) {
     // round that just got the one-shot note already has it in its feedback.
     let prompt = match crate::ownernotes::block(&dir) {
         Some(b) if kind == StepKind::Review || (kind == StepKind::Develop && !note_shown) => {
+            format!("{prompt}\n\n{b}")
+        }
+        _ => prompt,
+    };
+
+    // A refined brief the owner approved is the plan, and the owner's: the issue above stays
+    // outside text (#1749).
+    let prompt = match crate::prompts::approved_brief_block(&dir) {
+        Some(b) if matches!(kind, StepKind::Develop | StepKind::Review) => {
             format!("{prompt}\n\n{b}")
         }
         _ => prompt,

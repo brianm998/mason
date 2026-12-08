@@ -1239,6 +1239,15 @@ const STEPS: &[&str] = &[
      ALTER TABLE releases ADD COLUMN notes_source TEXT NOT NULL DEFAULT '';
      ALTER TABLE releases ADD COLUMN notes_baseline TEXT NOT NULL DEFAULT '';
      ALTER TABLE releases ADD COLUMN stale_for INTEGER;",
+    // How often an issue was refined by itself (#1749), and when the last run began: the cap on
+    // automatic refines survives a restart. Manual runs are not counted.
+    "CREATE TABLE intake_refines (
+        project TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        auto_runs INTEGER NOT NULL,
+        last_run_ms INTEGER NOT NULL,
+        PRIMARY KEY (project, number)
+     );",
     // The project a session is about when it has no task: the release-setup chat (task 1692).
     // Additive; NULL for every earlier session.
     "ALTER TABLE owner_sessions ADD COLUMN project INTEGER;",

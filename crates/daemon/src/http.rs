@@ -131,6 +131,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         }
         v["triage"] = crate::triage::view(d, t.id.0);
         v["owner_notes"] = json!(crate::ownernotes::list(&d.task_dir(t.id)));
+        v["refine"] = crate::refine::view(d, t);
         v["review_findings"] = json!(crate::reviewfindings::lines(&d.task_dir(t.id)));
         v["review_rounds"] = json!(crate::reviewrounds::lines(&d.task_dir(t.id)));
         v["review_cap"] = crate::reviewcap::view(d, t);
@@ -1265,6 +1266,47 @@ async fn owner_notes(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res
     ))
 }
 
+/// The owner runs refine by hand on a proposed or deferred task, and again (#1749). It runs
+/// in the background; manual runs are not counted against `refine_max`.
+async fn refine_task(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "refine a task")?;
+    let note = b["note"].as_str().map(|s| s.trim().to_string());
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let t = w
+                .tasks
+                .get(&TaskId(id))
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no task #{id}")))?;
+            if !matches!(t.state, State::Proposed | State::Deferred) {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "task #{id} is {:?}; only a proposed or deferred task is refined",
+                        t.state
+                    ),
+                ));
+            }
+            if !crate::refine::spawn_manual(&d2, TaskId(id), note) {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!("task #{id} is being refined already"),
+                ));
+            }
+            Ok(json!({"ok": true, "started": true}))
+        })
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+}
+
 /// The owner adds a note to a task, imported or not (task 1746). `post` also comments on the
 /// task's issue, best effort. The tracker never touches the note store.
 async fn owner_note_add(
@@ -1832,6 +1874,11 @@ async fn approve(
     let chosen = chosen
         .map(|n| parse_priority(&n).map(|(p, l)| (p, l, n)))
         .transpose()?;
+    // `--explore`: keep exploring even when the task has a refined brief (#1749).
+    let explore = body
+        .as_ref()
+        .and_then(|b| b["explore"].as_bool())
+        .unwrap_or(false);
     let d2 = d.clone();
     d.pool
         .run(move || {
@@ -1863,8 +1910,33 @@ async fn approve(
                 if chosen.is_some() {
                     owner_only(&d2, &who, "choose a priority")?;
                 }
-                d2.emit(EventKind::Approved { task: TaskId(id) })
-                    .map_err(store_err)?;
+                // A task whose current brief says `ready` skips exploring: the brief is written
+                // as its plan first, so no step ever sees the task without it (#1749).
+                let dir = d2.task_dir(TaskId(id));
+                let how = if explore {
+                    crate::refine::Approval::Plain
+                } else {
+                    crate::refine::approval(&dir)
+                };
+                match how {
+                    crate::refine::Approval::Stale => {
+                        crate::refine::spawn_manual(&d2, TaskId(id), None);
+                        return Err(fail(
+                            StatusCode::CONFLICT,
+                            format!("the brief on task #{id} is out of date (the issue or its notes changed since); it is being refined again. Approve again when that is done, or approve with --explore"),
+                        ));
+                    }
+                    crate::refine::Approval::Refined => {
+                        crate::refine::write_plan(&dir)
+                            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                        d2.emit(EventKind::ApprovedRefined { task: TaskId(id) })
+                            .map_err(store_err)?;
+                    }
+                    crate::refine::Approval::Plain => {
+                        d2.emit(EventKind::Approved { task: TaskId(id) })
+                            .map_err(store_err)?;
+                    }
+                }
                 // The same as `task priority` right after the approval.
                 if let Some((prio, level, name)) = &chosen {
                     apply_priority(&d2, id, *prio, *level, name)?;
@@ -6067,6 +6139,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/edits", get(task_edits))
         .route("/tasks/{id}/owner-notes", get(owner_notes))
         .route("/tasks/{id}/notes", post(owner_note_add))
+        .route("/tasks/{id}/refine", post(refine_task))
         .route("/tasks/{id}/owner-notes/clear", post(owner_notes_clear))
         .route("/tasks/{id}/retry", post(retry))
         .route("/tasks/{id}/diagnose", post(diagnose_now))

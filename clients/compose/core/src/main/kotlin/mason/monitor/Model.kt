@@ -240,6 +240,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm). */
     var landNowAsk by mutableStateOf<LandNowTarget?>(null)
+    /** The Release now dialog and the release-plan picker (#1701); null when closed. */
+    var releaseDialog by mutableStateOf<ReleaseDialogState?>(null)
+    var releasePlan by mutableStateOf<ReleasePlanState?>(null)
     /** The placement change the owner chose and has not yet confirmed (#834). */
     var placementAsk by mutableStateOf<PlacementAsk?>(null)
     /** The restart the owner pressed and has not yet confirmed. */
@@ -1508,6 +1511,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             }
             handleChat(r)
             handleInstructions(r)
+            if (r.id.startsWith("release-")) handleReleases(r)
             if (r.id.startsWith("ssh-keys:")) { if (r.ok) sshKeys = SshKeyList.parse(r.json) else sshKeyResult = r.error }
             if (r.id.startsWith("ssh-key:")) {
                 sshKeyBusy = false
