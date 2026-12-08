@@ -2586,16 +2586,34 @@ pub const ALL_TESTS: &str = "tests:all";
 /// The landing flag Land now sets on a task that is already in a running batch.
 pub const LAND_NOW_RUNNING: &str = "now_running";
 
-/// An open debt that skips this suite or its whole step (or all of the task's testing).
-pub(crate) fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64> {
+/// Whether `suite` of the task's definition is kept on a skip (`keep_on_skip`): only a debt that
+/// names the suite itself skips it, not a step or all-tests scope.
+pub fn kept_on_skip(d: &Daemon, task: TaskId, suite: &str) -> bool {
+    if suite.is_empty() {
+        return false;
+    }
+    let Ok(w) = d.world() else { return false };
+    let Some(t) = w.tasks.get(&task) else {
+        return false;
+    };
+    let def = d
+        .pinned_def(&t.def)
+        .filter(|_| !t.def.is_empty())
+        .unwrap_or_else(|| d.current_def(t.project));
+    def.testing.suite(suite).is_some_and(|s| s.keep_on_skip)
+}
+
+/// An open debt that skips this suite or its whole step (or all of the task's testing). A
+/// suite with `keep_on_skip` is skipped only by a debt that names it.
+pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64> {
+    let kept = kept_on_skip(d, task, suite);
     d.store
         .debts(Some(task.0), true)
         .ok()?
         .into_iter()
         .find(|x| {
-            x.scope == ALL_TESTS
-                || x.scope == format!("suite:{suite}")
-                || x.scope == format!("step:{step}")
+            x.scope == format!("suite:{suite}")
+                || (!kept && (x.scope == ALL_TESTS || x.scope == format!("step:{step}")))
         })
         .map(|x| x.id)
 }

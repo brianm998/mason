@@ -968,13 +968,22 @@ fn file_task(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        format!(
-            "\n\nRepeat failure: {} changed {} and it still fails on `{base}`; find why \
+        if named.is_empty() {
+            format!(
+                "\n\nRepeat failure: {} fixed this job and it still fails on `{base}`; find why \
+                 their fix did not hold.\n{}",
+                ids.join(" and "),
+                list.join("\n")
+            )
+        } else {
+            format!(
+                "\n\nRepeat failure: {} changed {} and it still fails on `{base}`; find why \
              their fix did not hold.\n{}",
-            ids.join(" and "),
-            named.join(", "),
-            list.join("\n")
-        )
+                ids.join(" and "),
+                named.join(", "),
+                list.join("\n")
+            )
+        }
     };
     let body = format!(
         "`{key}` is red on `{base}`: {why}.{failing}{shards}{others}{see}{repeats}{same_line}\n\nRun: {}\nCommit: {}\n\n\
