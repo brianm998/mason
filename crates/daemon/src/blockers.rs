@@ -519,6 +519,7 @@ mod credit_tests {
             cancel_keeps_branch: false,
             failure: None,
             failure_class: None,
+            failure_cause: None,
             def: String::new(),
             step: String::new(),
             step_attempts: BTreeMap::new(),

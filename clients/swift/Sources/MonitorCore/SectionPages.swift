@@ -45,6 +45,7 @@ extension MonitorModel {
         case "needs_attention": return "Needs you"
         case "proposed": return "Proposed"
         case "failed": return "Failed"
+        case "intake": return "Intake"
         default: return name
         }
     }

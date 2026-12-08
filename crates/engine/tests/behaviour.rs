@@ -219,6 +219,7 @@ fn exploration_request_charges_no_failure_but_step_failure_does() {
         task: t,
         reason: "x".into(),
         class: None,
+        cause: None,
     });
     assert_eq!((sim.state(t), sim.w.tasks[&t].failures), (S::Failed, 1));
 }
@@ -625,6 +626,7 @@ fn random_events_never_break_invariants() {
                 task,
                 reason: "r".into(),
                 class: None,
+                cause: None,
             },
             15 => E::Retried {
                 task,
@@ -1241,6 +1243,7 @@ fn an_edit_of_a_failed_task_applies_and_leaves_it_failed() {
         task: t,
         reason: "x".into(),
         class: None,
+        cause: None,
     });
     assert_eq!(sim.state(t), S::Failed);
     sim.ok(E::TrackerEdited {

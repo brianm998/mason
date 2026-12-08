@@ -55,6 +55,10 @@ suites = ["exit-scripts-landing"]
 [on_red]
 ladder = ["rerun-failed", "blame-by-impact", "bisect"]
 
+# A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
+# name one task (or an interacting pair). It names none: every task goes back as before (#2100).
+llm_blame = true
+
 # Every batch is linted before it lands, whether its tests ran or were skipped (s521): the
 # `command` of each suite named here, in the batch's worktree (so its build directory is reused).
 # A red parks the batch with the files and lines in its note. Separate from the `batch` tier above (s429).

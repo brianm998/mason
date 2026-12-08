@@ -179,6 +179,9 @@ pub struct Task {
     /// What kind of failure it was, when it was recorded (`None`: recorded before
     /// failures were classified).
     pub failure_class: Option<FailClass>,
+    /// The typed cause recorded where the failure was raised (`None`: an older event, or a
+    /// raise site that names none; the class then came from the reason's text).
+    pub failure_cause: Option<FailCause>,
     /// Hash of the definition the task is pinned to (set when it starts).
     pub def: String,
     /// The step it is in (or last was in).
@@ -279,35 +282,147 @@ impl FailClass {
         }
     }
 
-    /// Classify the failure of a step of `state` with this `reason`. A failure that is not about
-    /// the code is `Outside`: landing's "could not land" verdict (push, fetch, auth, CI service,
-    /// services unusable), a lost command, a lost or never-started step host, a fetch that timed
-    /// out, an agent CLI that exited with no result. Red rounds, weakenings, conflicts and agent
-    /// submissions are about the code, as is anything this does not name.
+    /// Classify the failure of a step of `state` with this `reason`: the class of the cause the
+    /// text names ([`FailCause::detect`]); anything it does not name is about the code. Only the
+    /// fallback for events and raise sites without a typed cause.
     pub fn classify(state: State, reason: &str) -> FailClass {
+        FailCause::detect(state, reason).map_or(FailClass::Code, |c| c.class())
+    }
+}
+
+/// Why a step failed, set where the failure is raised so rewording a message cannot change what
+/// kind of failure it is (#2095). `FailClass` derives from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FailCause {
+    /// The step ran out of time; `queue_pct` of the time went to queue and slot waits. Outside
+    /// the code when more than half did.
+    Timeout { queue_pct: u8 },
+    /// The step host, or the command in it, was lost.
+    HostLost,
+    /// The step host did not start.
+    HostStart,
+    /// The agent's API could not be reached.
+    ApiUnreachable,
+    /// A fetch, push or other git remote operation failed or timed out.
+    GitRemote,
+    /// The agent CLI exited with no result.
+    NoResult,
+    /// A suite could not reach the network.
+    Network,
+    /// A check (CI, a hosted run) gave no result.
+    CheckNoResult,
+    /// Landing could not land: CI service, push, auth, services unusable.
+    LandingService,
+    /// Red rounds used up.
+    RedRounds,
+    /// The owner or the review rejected the change.
+    Review,
+    /// The change weakens a test, limit or gate.
+    Weakening,
+    /// The agent failed in a way about its work.
+    AgentError,
+    /// A conflict with the base, a configuration landing refuses, or anything else about the code.
+    CodeOther,
+}
+
+impl FailCause {
+    pub fn class(self) -> FailClass {
+        match self {
+            FailCause::Timeout { queue_pct } if queue_pct > 50 => FailClass::Outside,
+            FailCause::HostLost
+            | FailCause::HostStart
+            | FailCause::ApiUnreachable
+            | FailCause::GitRemote
+            | FailCause::NoResult
+            | FailCause::Network
+            | FailCause::CheckNoResult
+            | FailCause::LandingService => FailClass::Outside,
+            _ => FailClass::Code,
+        }
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            FailCause::Timeout { queue_pct } => format!("timeout:{queue_pct}"),
+            FailCause::HostLost => "host_lost".into(),
+            FailCause::HostStart => "host_start".into(),
+            FailCause::ApiUnreachable => "api_unreachable".into(),
+            FailCause::GitRemote => "git_remote".into(),
+            FailCause::NoResult => "no_result".into(),
+            FailCause::Network => "network".into(),
+            FailCause::CheckNoResult => "check_no_result".into(),
+            FailCause::LandingService => "landing_service".into(),
+            FailCause::RedRounds => "red_rounds".into(),
+            FailCause::Review => "review".into(),
+            FailCause::Weakening => "weakening".into(),
+            FailCause::AgentError => "agent_error".into(),
+            FailCause::CodeOther => "code_other".into(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<FailCause> {
+        if let Some(n) = s.strip_prefix("timeout:") {
+            return Some(FailCause::Timeout {
+                queue_pct: n.parse().ok()?,
+            });
+        }
+        Some(match s {
+            "host_lost" => FailCause::HostLost,
+            "host_start" => FailCause::HostStart,
+            "api_unreachable" => FailCause::ApiUnreachable,
+            "git_remote" => FailCause::GitRemote,
+            "no_result" => FailCause::NoResult,
+            "network" => FailCause::Network,
+            "check_no_result" => FailCause::CheckNoResult,
+            "landing_service" => FailCause::LandingService,
+            "red_rounds" => FailCause::RedRounds,
+            "review" => FailCause::Review,
+            "weakening" => FailCause::Weakening,
+            "agent_error" => FailCause::AgentError,
+            "code_other" => FailCause::CodeOther,
+            _ => return None,
+        })
+    }
+
+    /// The cause a daemon reason text names, for failures logged without one. `None` for
+    /// anything about the code that no outside rule matches.
+    pub fn detect(state: State, reason: &str) -> Option<FailCause> {
         let r = reason;
         // A configuration landing refuses will be refused again: that is not an outside
         // failure to retry, so it goes back as one about the code (the file in the repository).
-        let outside = (state == State::Landing
+        if state == State::Landing
             && r.starts_with("landing failed: ")
-            && !r.starts_with("landing failed: landing is not configured"))
-            || r.contains("the command was lost")
-            || r.contains("the step host was lost")
-            || r.contains("step host did not start")
-            || (r.starts_with("the step ran out of time") && r.contains("mostly waiting"))
-            || r.starts_with("fetching the remote failed")
-            || (r.contains("git fetch") && r.contains("timed out"))
-            || (r.starts_with("the agent failed: the CLI exited with status")
-                && r.contains("and no result"))
-            || r.contains(AGENT_UNREACHABLE)
-            || r.contains("the check could not run on GitHub")
-            || r.contains("waiting for GitHub")
-            || (r.contains("mason/ci/") && (r.contains("push") || r.contains("refused")));
-        if outside {
-            FailClass::Outside
-        } else {
-            FailClass::Code
+            && !r.starts_with("landing failed: landing is not configured")
+        {
+            return Some(FailCause::LandingService);
         }
+        if r.contains("the command was lost") || r.contains("the step host was lost") {
+            return Some(FailCause::HostLost);
+        }
+        if r.contains("step host did not start") {
+            return Some(FailCause::HostStart);
+        }
+        if r.starts_with("the step ran out of time") && r.contains("mostly waiting") {
+            return Some(FailCause::Timeout { queue_pct: 51 });
+        }
+        if r.starts_with("fetching the remote failed")
+            || (r.contains("git fetch") && r.contains("timed out"))
+            || (r.contains("mason/ci/") && (r.contains("push") || r.contains("refused")))
+        {
+            return Some(FailCause::GitRemote);
+        }
+        if r.starts_with("the agent failed: the CLI exited with status")
+            && r.contains("and no result")
+        {
+            return Some(FailCause::NoResult);
+        }
+        if r.contains(AGENT_UNREACHABLE) {
+            return Some(FailCause::ApiUnreachable);
+        }
+        if r.contains("the check could not run on GitHub") || r.contains("waiting for GitHub") {
+            return Some(FailCause::CheckNoResult);
+        }
+        None
     }
 }
 

@@ -104,6 +104,7 @@ fn file_task(
         cancel_keeps_branch: true,
         failure: None,
         failure_class: None,
+        failure_cause: None,
         def: String::new(),
         step: String::new(),
         step_attempts: BTreeMap::new(),
@@ -883,6 +884,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             task,
             reason,
             class,
+            cause,
         } => {
             let from = get(w, *task)?.state;
             if !from.is_step() {
@@ -894,6 +896,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             t.failures += 1;
             t.failure = Some(reason.clone());
             t.failure_class = *class;
+            t.failure_cause = *cause;
         }
         E::Retried { task, to, step, .. } => {
             let from = get(w, *task)?.state;
@@ -910,6 +913,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             w.waits.remove(task);
             w.tasks.get_mut(task).expect("exists").failure = None;
             w.tasks.get_mut(task).expect("exists").failure_class = None;
+            w.tasks.get_mut(task).expect("exists").failure_cause = None;
             w.tasks.get_mut(task).expect("exists").decision = None;
             fx.push(Effect::CatchUpWithBase { task: *task });
             w.enter(*task, *to, step, fx);

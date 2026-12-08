@@ -91,6 +91,7 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
         res: c.res.clone(),
         lease: Default::default(),
         agent_wait: Default::default(),
+        cause: Default::default(),
         alt: true,
         spent: Default::default(),
     })

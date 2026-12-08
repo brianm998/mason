@@ -667,6 +667,10 @@ impl<'a> Ctx<'a> {
             state_since_ms: since,
             run_on_override: self.run_on.get(&t.id.0).cloned().unwrap_or_default(),
             diagnosis: self.diagnosis_state(t),
+            refine: self.issues.get(&t.id.0).and_then(|n| {
+                let p = self.d.project(t.project)?;
+                crate::refine::row(self.d, t, &p.id, *n)
+            }),
             model,
             display: model_use
                 .as_ref()
@@ -1027,6 +1031,7 @@ impl<'a> Ctx<'a> {
                             .tasks
                             .get(&TaskId(t))
                             .map_or_else(|| format!("#{t}"), |x| format!("#{t} {}", x.title)),
+                        None if s.kind == "review" => "Pipeline review".to_string(),
                         None if s.kind == crate::release_setup::KIND => format!(
                             "Release setup: {}",
                             s.project
@@ -3697,6 +3702,7 @@ mod section_order_tests {
             cancel_keeps_branch: false,
             failure: None,
             failure_class: None,
+            failure_cause: None,
             def: String::new(),
             step: String::new(),
             step_attempts: BTreeMap::new(),
