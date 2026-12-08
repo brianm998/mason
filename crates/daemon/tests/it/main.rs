@@ -55,6 +55,7 @@ mod deps_schedule;
 mod develop_red;
 mod diagnose_answer;
 mod diagnose_cause;
+mod diagnose_dupes;
 mod diagnose_retry;
 mod disk;
 mod dispatched_units;
