@@ -32,7 +32,8 @@ fn a_finished_jobs_detached_process_is_stopped_and_counted() {
     // A signed copy of a small binary, started from the slot in a session of its own, so that the
     // step host's stopping of the job's process group does not reach it.
     let command = "cp /bin/sleep ./leftover && { codesign -s - ./leftover 2>/dev/null || true; } \
-                   && { perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' ./leftover 600 >/dev/null 2>&1 </dev/null & echo $! > leftover.pid; }";
+                   && { perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' ./leftover 600 >/dev/null 2>leftover.err </dev/null & echo $! > leftover.pid; }; \
+                   sleep 1; ps -o pid,ppid,stat,args -p \"$(cat leftover.pid)\"; command -v perl";
     let req = StartReq {
         id: "left-1".into(),
         project: "scratch".into(),
@@ -63,8 +64,18 @@ fn a_finished_jobs_detached_process_is_stopped_and_counted() {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let slot1 = s.data_dir.join("node/work/coord/scratch/scratch-slot-1");
+        let err = std::fs::read_to_string(slot1.join("leftover.err")).unwrap_or_default();
+        let ps = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ps -eo pid,ppid,stat,args | grep -e leftover -e PID | grep -v grep",
+            ])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
         format!(
-            "job: {view}\nleftovers stopped: {}\nslots: {slots:?}\n{logs}",
+            "job: {view}\nleftovers stopped: {}\nslots: {slots:?}\nleftover.err: {err}\nps now:\n{ps}\n{logs}",
             jobs.leftovers_stopped()
         )
     };
