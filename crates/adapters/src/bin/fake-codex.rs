@@ -10,7 +10,7 @@
 //! `{"call": {"tool": "...", "args": {...}}}`, `{"api_retry": {"attempt": 1}}`,
 //! `{"sleep_ms": 100}`, `{"result": {"is_error": false, "text": "..."}}`,
 //! `{"stderr": "..."}`, `{"exit": 1}` and `{"sh": "..."}` (run in the working
-//! directory). `"$HEAD"` in call arguments becomes `git rev-parse HEAD`. A
+//! directory, with the prompt in `$FAKE_PROMPT` as in `fake-claude`). `"$HEAD"` in call arguments becomes `git rev-parse HEAD`. A
 //! turn with no `result` or `exit` gets a normal successful result. The model
 //! and sandbox it was started with are logged to `<script>.argv` for tests.
 
@@ -161,7 +161,10 @@ fn main() {
             out(&json!({"type": "error",
                 "message": format!("Reconnecting... {}/5", r["attempt"])}));
         } else if let Some(cmd) = a.get("sh").and_then(Value::as_str) {
-            let st = std::process::Command::new("sh").args(["-c", cmd]).status();
+            let st = std::process::Command::new("sh")
+                .args(["-c", cmd])
+                .env("FAKE_PROMPT", &prompt)
+                .status();
             items += 1;
             out(
                 &json!({"type": "item.completed", "item": {"id": format!("item_{items}"),
