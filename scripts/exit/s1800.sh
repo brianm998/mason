@@ -25,7 +25,12 @@ mn() { "$bin/mason" --data-dir "$root/nd" --config-dir "$root/nc" "$@"; }
 jf() {  # FILTER: a python expression over the parsed document `j` on stdin
   python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"
 }
-fail() { echo "FAILED: $*" >&2; set +e; m alerts --json >&2 2>&1; m config show --project scratch >&2 2>&1; m node list >&2 2>&1; mn node status >&2 2>&1; tail -30 "$root/masond.log" >&2; tail -30 "$root/node.log" >&2; exit 1; }
+fail() {
+  echo "FAILED: $*" >&2; set +e
+  m alerts --json >&2 2>&1; m config show --project scratch 2>&1 | grep -A3 'where suites run' >&2
+  m node list >&2 2>&1; tail -15 "$root/masond.log" >&2; tail -15 "$root/node.log" >&2
+  echo "FAILED: $*" >&2; exit 1
+}
 wait_for() {  # DESCRIPTION, python expression over the alerts JSON `j`
   local end=$((SECONDS + 120))
   until m alerts --json 2>/dev/null | jf "$2" | grep -q True; do
