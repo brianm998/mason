@@ -837,9 +837,14 @@ impl Jobs {
                 let j = h.job.lock().map(|j| j.clone());
                 if let Ok(j) = j {
                     // Before the slot is given back, so that no other job is in it meanwhile.
-                    // The build directory is the slot's `target`, inside it.
+                    // The slot's `target` is inside it; a build directory the job's cargo was
+                    // pointed at is `~/.cache/mason-target/<slot name>`.
                     let slot = jobs.slot_dir(&j.coord, &j.project, j.slot);
-                    let n = crate::node_mem::stop_leftovers(&[slot]);
+                    let mut roots = vec![slot.clone()];
+                    if let (Some(home), Some(name)) = (std::env::var_os("HOME"), slot.file_name()) {
+                        roots.push(crate::node_builddirs::cache_root(Path::new(&home)).join(name));
+                    }
+                    let n = crate::node_mem::stop_leftovers(&roots);
                     jobs.leftovers.fetch_add(n as u64, Ordering::SeqCst);
                     jobs.free_slot(&j);
                 }
