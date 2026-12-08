@@ -876,7 +876,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     out
 }
 
-fn spent_this_cycle(d: &Daemon, a: &Account) -> f64 {
+pub(crate) fn spent_this_cycle(d: &Daemon, a: &Account) -> f64 {
     let start = crate::usage::cycle_start(now_ms() / 1000, a.cycle_day.unwrap_or(1));
     d.store
         .usage_runs_since(start)

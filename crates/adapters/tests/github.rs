@@ -1380,6 +1380,72 @@ fn the_page_cap_is_reported() {
     assert_eq!(g.gh.page_cap_hit(), Some(mason_adapters::github::MAX_PAGES));
 }
 
+// ---- owner-action names (#1694) --------------------------------------------------------------
+
+#[test]
+fn names_are_read_from_the_four_list_endpoints_and_no_value_is_asked_for() {
+    use mason_adapters::github::ActionNames;
+    let g = inline_gh(
+        r#"[
+        {"method": "GET", "url": "/repos/o/r/actions/secrets?", "response": {"status": 200,
+          "body": {"total_count": 2, "secrets": [{"name": "A", "created_at": "x"}, {"name": "B"}]}}},
+        {"method": "GET", "url": "/repos/o/r/actions/variables?", "response": {"status": 200,
+          "body": {"total_count": 1, "variables": [{"name": "V", "value": "hunter2"}]}}},
+        {"method": "GET", "url": "/repos/o/r/environments/prod/secrets?", "response": {"status": 200,
+          "body": {"total_count": 1, "secrets": [{"name": "E"}]}}},
+        {"method": "GET", "url": "/repos/o/r/environments/prod/variables?", "response": {"status": 200,
+          "body": {"total_count": 1, "variables": [{"name": "EV", "value": "s3cret"}]}}}
+    ]"#,
+    );
+    assert_eq!(g.gh.action_names(ActionNames::Secrets).unwrap(), ["A", "B"]);
+    let v = g.gh.action_names(ActionNames::Variables).unwrap();
+    assert_eq!(v, ["V"]);
+    assert!(
+        !format!("{v:?}").contains("hunter2"),
+        "a value reached the result"
+    );
+    assert_eq!(
+        g.gh.action_names(ActionNames::EnvSecrets("prod")).unwrap(),
+        ["E"]
+    );
+    let ev =
+        g.gh.action_names(ActionNames::EnvVariables("prod"))
+            .unwrap();
+    assert_eq!(ev, ["EV"]);
+    // Only list endpoints: never `/secrets/{name}` or `/variables/{name}`, never a write.
+    for r in g.http.requests() {
+        let path = r.url.split('?').next().unwrap();
+        assert_eq!(r.method, "GET", "{}", r.url);
+        assert!(
+            path.ends_with("/actions/secrets")
+                || path.ends_with("/actions/variables")
+                || path.ends_with("/environments/prod/secrets")
+                || path.ends_with("/environments/prod/variables"),
+            "{path}"
+        );
+    }
+    assert!(g.http.unused().is_empty());
+}
+
+#[test]
+fn a_403_on_the_names_is_an_auth_error_and_a_404_is_not_found() {
+    use mason_adapters::github::ActionNames;
+    let g = inline_gh(
+        r#"[
+        {"method": "GET", "url": "/actions/secrets", "response": {"status": 403,
+          "body": {"message": "Resource not accessible by personal access token"}}},
+        {"method": "GET", "url": "/environments/gone/secrets", "response": {"status": 404,
+          "body": {"message": "Not Found"}}}
+    ]"#,
+    );
+    let e = g.gh.action_names(ActionNames::Secrets).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Auth);
+    let e =
+        g.gh.action_names(ActionNames::EnvSecrets("gone"))
+            .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound);
+}
+
 #[test]
 fn releases_if_sends_the_etag_and_a_304_is_none() {
     let g = inline_gh(
