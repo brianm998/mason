@@ -19,6 +19,7 @@ pub mod health;
 mod ids;
 pub mod introspect;
 pub mod notify;
+pub mod owner_action;
 pub mod progress;
 pub mod progress_text;
 pub mod proposal;
