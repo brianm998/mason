@@ -132,6 +132,7 @@ mod red_develop;
 mod registration;
 mod release_config;
 mod release_provider;
+mod release_runner;
 mod release_version;
 mod releases;
 mod remote_runs;

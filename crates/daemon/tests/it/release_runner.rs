@@ -1,0 +1,872 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The release runner (task 1695, decision 1791) over a scratch repository with an origin, a
+//! real event store and the fake provider: every gate, cleanup before and after upload, retry,
+//! resume from the replayed log, `create_draft`, and (the `exit_` tests, run by
+//! scripts/exit/s1801.sh) each injected failure point including `kill -9` mid-build.
+
+use crate::support::release_fake::{FakeRelease, Scenario};
+use mason_adapter_api::release_provider::{ReleaseProvider, ReleaseRef, Visibility};
+use mason_core::*;
+use mason_daemon::releases::githost::{GitHost, Judge};
+use mason_daemon::releases::runner::*;
+use mason_engine::World;
+use mason_landing::git;
+use mason_releases::release_run::Ci;
+use mason_releases::{Plan, Train};
+use mason_store::Store;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const TRAIN: &str = r#"# SPDX-License-Identifier: GPL-3.0-or-later
+schema = 1
+
+[[train]]
+name = "scratch"
+tag = "v{version}-{build}"
+provider = "github-actions"
+destinations = [{ kind = "github-draft" }]
+
+[train.version]
+scheme = "semver"
+files = [{ path = "VERSION", pattern = '^(\d+\.\d+\.\d+)$' }]
+
+[train.build]
+files = [{ path = "BUILD", pattern = '^(\d+)$' }]
+
+[train.github]
+workflows = [{ file = ".github/workflows/release.yml", required = true }]
+"#;
+
+const PROJECT: ProjectId = ProjectId(1);
+
+fn gi(dir: &Path, args: &[&str]) -> String {
+    git::run(dir, args).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+struct StoreLedger(Arc<Store>);
+
+impl Ledger for StoreLedger {
+    fn emit(&self, kind: EventKind) -> Result<(), String> {
+        self.0
+            .append(Event {
+                at: Timestamp(now()),
+                kind,
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    fn world(&self) -> Result<Arc<World>, String> {
+        self.0.world().map_err(|e| e.to_string())
+    }
+}
+
+struct Stub {
+    red: Mutex<bool>,
+    ci: Mutex<Ci>,
+    secret: Mutex<Option<String>>,
+    on_ci: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl Judge for Stub {
+    fn base_red(&self) -> Result<bool, String> {
+        Ok(*self.red.lock().unwrap())
+    }
+    fn ci(&self, _sha: &str) -> Result<Ci, String> {
+        if let Some(f) = self.on_ci.lock().unwrap().as_ref() {
+            f();
+        }
+        Ok(self.ci.lock().unwrap().clone())
+    }
+    fn secret_missing(&self, _t: &Train) -> Result<Option<String>, String> {
+        Ok(self.secret.lock().unwrap().clone())
+    }
+}
+
+/// A host that notes how many drafts existed when the tag went out.
+struct Spy {
+    inner: GitHost,
+    fake: Arc<FakeRelease>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Host for Spy {
+    fn base_red(&self) -> Result<bool, String> {
+        self.inner.base_red()
+    }
+    fn local_sha(&self) -> Result<String, String> {
+        self.inner.local_sha()
+    }
+    fn remote_sha(&self) -> Result<Option<String>, String> {
+        self.inner.remote_sha()
+    }
+    fn ci(&self, sha: &str) -> Result<Ci, String> {
+        self.inner.ci(sha)
+    }
+    fn secret_missing(&self, t: &Train) -> Result<Option<String>, String> {
+        self.inner.secret_missing(t)
+    }
+    fn plan(&self, t: &Train, w: &World) -> Result<Plan, String> {
+        self.inner.plan(t, w)
+    }
+    fn bump_branch(&self, t: &Train) -> Option<String> {
+        self.inner.bump_branch(t)
+    }
+    fn bump(&self, t: &Train, v: &str, b: u64, tag: &str, base: &str) -> Result<String, String> {
+        self.inner.bump(t, v, b, tag, base)
+    }
+    fn revert_bump(&self, c: &str) -> Result<(), String> {
+        self.inner.revert_bump(c)
+    }
+    fn push_tag(&self, tag: &str, sha: &str) -> Result<(), String> {
+        self.log.lock().unwrap().push(format!(
+            "push_tag after {} create_draft call(s)",
+            self.fake.create_calls()
+        ));
+        self.inner.push_tag(tag, sha)
+    }
+    fn delete_tag(&self, tag: &str) -> Result<(), String> {
+        self.inner.delete_tag(tag)
+    }
+}
+
+struct Rig {
+    root: PathBuf,
+    origin: PathBuf,
+    repo: PathBuf,
+    other: PathBuf,
+    store: Arc<Store>,
+    stub: Arc<Stub>,
+    fake: Arc<FakeRelease>,
+    spy_log: Arc<Mutex<Vec<String>>>,
+    runner: Runner,
+    train: Train,
+    _tmp: Option<tempfile::TempDir>,
+}
+
+fn build_runner(
+    root: &Path,
+    store: &Arc<Store>,
+    stub: &Arc<Stub>,
+    fake: &Arc<FakeRelease>,
+    hook: Arc<dyn Fn(&str) + Send + Sync>,
+    wait: Duration,
+) -> (Runner, Arc<Mutex<Vec<String>>>) {
+    let log = Arc::new(Mutex::new(vec![]));
+    let inner = GitHost {
+        project: PROJECT,
+        repo: mason_daemon::releases::version::Repo {
+            path: root.join("repo"),
+            base: "main".into(),
+            remote: Some("origin".into()),
+        },
+        judge: stub.clone(),
+        annotated: false,
+        now_ms: now,
+    };
+    let host = Spy {
+        inner,
+        fake: fake.clone(),
+        log: log.clone(),
+    };
+    let provider: Arc<dyn ReleaseProvider> = fake.clone();
+    (
+        Runner {
+            ledger: Arc::new(StoreLedger(store.clone())),
+            host: Arc::new(host),
+            provider,
+            locks: Arc::new(Locks::default()),
+            poll: Duration::from_millis(5),
+            wait,
+            hook,
+        },
+        log,
+    )
+}
+
+fn stub() -> Arc<Stub> {
+    Arc::new(Stub {
+        red: Mutex::new(false),
+        ci: Mutex::new(Ci::Green),
+        secret: Mutex::new(None),
+        on_ci: Mutex::new(None),
+    })
+}
+
+fn train() -> Train {
+    mason_releases::parse(TRAIN).unwrap().trains.remove(0)
+}
+
+impl Rig {
+    /// A fresh scratch world.
+    fn new() -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let origin = root.join("origin.git");
+        let repo = root.join("repo");
+        gi(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        gi(&root, &["init", "-q", "-b", "main", "repo"]);
+        std::fs::write(repo.join("VERSION"), "0.1.0\n").unwrap();
+        std::fs::write(repo.join("BUILD"), "0\n").unwrap();
+        std::fs::create_dir_all(repo.join(".mason")).unwrap();
+        std::fs::write(repo.join(".mason/release.toml"), TRAIN).unwrap();
+        gi(&repo, &["add", "."]);
+        gi(&repo, &["commit", "-q", "-m", "start"]);
+        gi(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        gi(&repo, &["push", "-q", "-u", "origin", "main"]);
+        gi(&root, &["clone", "-q", origin.to_str().unwrap(), "other"]);
+        let store = Arc::new(Store::open(root.join("events.db")).unwrap());
+        store
+            .append(Event {
+                at: Timestamp(now()),
+                kind: EventKind::ProjectRegistered {
+                    project: PROJECT,
+                    name: "scratch".into(),
+                },
+            })
+            .unwrap();
+        let mut r = Rig::at(&root, store, Arc::new(|_: &str| {}), Duration::from_secs(5));
+        r._tmp = Some(tmp);
+        r
+    }
+
+    /// The rig over an existing scratch world (after a restart, or in the child process).
+    fn at(
+        root: &Path,
+        store: Arc<Store>,
+        hook: Arc<dyn Fn(&str) + Send + Sync>,
+        wait: Duration,
+    ) -> Rig {
+        let stub = stub();
+        let fake = Arc::new(FakeRelease::new());
+        let (runner, spy_log) = build_runner(root, &store, &stub, &fake, hook, wait);
+        Rig {
+            root: root.to_path_buf(),
+            origin: root.join("origin.git"),
+            repo: root.join("repo"),
+            other: root.join("other"),
+            store,
+            stub,
+            fake,
+            spy_log,
+            runner,
+            train: train(),
+            _tmp: None,
+        }
+    }
+
+    fn job(&self) -> Job {
+        Job {
+            project: PROJECT,
+            train: self.train.clone(),
+            trigger: "test".into(),
+            version: Some("3.0.4".into()),
+            ci_override: None,
+        }
+    }
+
+    fn records(&self) -> Vec<BuildRecord> {
+        let mut v: Vec<_> = self
+            .store
+            .world()
+            .unwrap()
+            .releases
+            .values()
+            .cloned()
+            .collect();
+        v.sort_by_key(|r| r.build);
+        v
+    }
+
+    fn tags(&self) -> Vec<String> {
+        gi(&self.origin, &["tag", "--list"])
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    fn local_tags(&self) -> Vec<String> {
+        gi(&self.repo, &["tag", "--list"])
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    fn on_origin(&self, path: &str) -> String {
+        gi(&self.origin, &["show", &format!("main:{path}")])
+            .trim()
+            .to_string()
+    }
+
+    /// A landing: another clone pushes a commit to the origin's base.
+    fn land_elsewhere(&self) {
+        land_from(&self.other);
+    }
+
+    fn step_state(r: &BuildRecord, step: &str) -> Option<ReleaseStepState> {
+        r.steps.iter().find(|s| s.name == step).map(|s| s.state)
+    }
+}
+
+fn land_from(other: &Path) {
+    std::fs::write(other.join("landed.txt"), "x\n").unwrap();
+    gi(other, &["add", "."]);
+    gi(other, &["commit", "-q", "-m", "a landing"]);
+    gi(other, &["push", "-q", "origin", "main"]);
+}
+
+fn expect_before_upload(rig: &Rig, fin: &Finished, step: &str, needle: &str) {
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(
+        Rig::step_state(&r, step),
+        Some(ReleaseStepState::Failed),
+        "{r:?}"
+    );
+    let reason = &r.steps.iter().find(|s| s.name == step).unwrap().reason;
+    assert!(reason.contains(needle), "{reason}");
+    assert!(rig.tags().is_empty(), "{:?}", rig.tags());
+    assert!(rig.local_tags().is_empty());
+    assert!(rig.fake.drafts_created().is_empty());
+}
+
+fn created(build: u64, version: &str) -> EventKind {
+    EventKind::ReleaseBuildCreated {
+        project: PROJECT,
+        train: "scratch".into(),
+        build,
+        version: version.into(),
+        tag: format!("v{version}-{build}"),
+        base_sha: "abc".into(),
+        trigger: "test".into(),
+        previous_build: None,
+        last_public: None,
+        landed: 0,
+        incoming: 0,
+        log_path: String::new(),
+    }
+}
+
+#[test]
+fn every_gate_refuses_with_its_own_reason() {
+    // base red
+    let rig = Rig::new();
+    *rig.stub.red.lock().unwrap() = true;
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "gate", "base-red");
+
+    // local base not equal to the remote's
+    let rig = Rig::new();
+    rig.land_elsewhere();
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "gate", "base-not-remote");
+
+    // a build of the train is running
+    let rig = Rig::new();
+    rig.runner.ledger.emit(created(1, "3.0.3")).unwrap();
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.build, 2, "the number goes up");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(Rig::step_state(&r, "gate"), Some(ReleaseStepState::Failed));
+    assert!(r.steps[1].reason.contains("build-running"), "{r:?}");
+
+    // CI not green
+    let rig = Rig::new();
+    *rig.stub.ci.lock().unwrap() = Ci::Red;
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "gate", "ci-not-green");
+
+    // secret missing
+    let rig = Rig::new();
+    *rig.stub.secret.lock().unwrap() =
+        Some("secret `X` is missing: see owner-action task #9".into());
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "releasable", "secret-missing");
+
+    // the version does not pass
+    let rig = Rig::new();
+    let mut job = rig.job();
+    job.version = Some("v3".into());
+    let fin = rig.runner.start(&job).unwrap();
+    expect_before_upload(&rig, &fin, "version", "well-formed");
+    assert_eq!(rig.records().len(), 1, "the number is spent");
+}
+
+#[test]
+fn an_override_builds_on_red_ci_and_logs_why() {
+    let rig = Rig::new();
+    *rig.stub.ci.lock().unwrap() = Ci::Red;
+    rig.fake.script(Scenario::Ready);
+    let mut job = rig.job();
+    job.ci_override = Some("flaky lint job".into());
+    let fin = rig.runner.start(&job).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let r = rig.records().pop().unwrap();
+    assert!(
+        r.notes.contains("owner override") && r.notes.contains("flaky lint job"),
+        "{}",
+        r.notes
+    );
+}
+
+#[test]
+fn a_ready_build_bumps_pushes_and_leaves_a_draft_made_before_the_tag() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, fin.tag.as_str()), (1, "v3.0.4-1"));
+    assert_eq!(rig.on_origin("VERSION"), "3.0.4");
+    assert_eq!(rig.on_origin("BUILD"), "1");
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+    // The tag points at the bump commit, which is the origin's base and the local one.
+    let head = gi(&rig.origin, &["rev-parse", "main"]).trim().to_string();
+    assert_eq!(
+        gi(&rig.origin, &["rev-parse", "v3.0.4-1^{commit}"]).trim(),
+        head
+    );
+    assert_eq!(gi(&rig.repo, &["rev-parse", "main"]).trim(), head);
+    // The draft was made once, before the tag was pushed, and is not the latest release.
+    assert_eq!(rig.fake.drafts_created(), ["v3.0.4-1"]);
+    assert_eq!(
+        *rig.spy_log.lock().unwrap(),
+        ["push_tag after 1 create_draft call(s)"]
+    );
+    assert!(!rig.fake.marked_latest());
+    let r = rig.records().pop().unwrap();
+    for s in mason_releases::release_run::STEPS {
+        assert_eq!(Rig::step_state(&r, s), Some(ReleaseStepState::Done), "{s}");
+    }
+    assert_eq!(r.visibility, ReleaseVisibility::Draft);
+}
+
+#[test]
+fn a_tag_only_train_skips_the_bump() {
+    let rig = Rig::new();
+    let mut job = rig.job();
+    job.train.branch_model = mason_releases::BranchModel::TagOnly;
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&job).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(Rig::step_state(&r, "bump"), Some(ReleaseStepState::Skipped));
+    assert_eq!(rig.on_origin("VERSION"), "0.1.0");
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+}
+
+#[test]
+fn create_draft_is_idempotent_and_never_latest() {
+    let f = FakeRelease::new();
+    let r = ReleaseRef {
+        version: "3.0.4".into(),
+        build: 7,
+        sha: "abc".into(),
+        tag: "v3.0.4-7".into(),
+    };
+    assert!(f.create_draft(&r).unwrap().created);
+    assert!(!f.create_draft(&r).unwrap().created);
+    assert_eq!(f.drafts_created(), ["v3.0.4-7"]);
+    assert_eq!(f.visibility("v3.0.4-7").unwrap(), Visibility::Draft);
+    assert!(!f.marked_latest());
+}
+
+#[test]
+fn a_failure_before_upload_removes_the_tag_the_draft_and_the_bump() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert!(
+        fin.errors.iter().all(|e| !e.contains("not deleted")),
+        "{fin:?}"
+    );
+    assert!(rig.tags().is_empty() && rig.local_tags().is_empty());
+    assert_eq!(rig.fake.deleted(), ["v3.0.4-1"]);
+    assert_eq!(rig.on_origin("VERSION"), "0.1.0", "the bump is reverted");
+    assert_eq!(rig.on_origin("BUILD"), "0");
+    assert_eq!(
+        gi(&rig.repo, &["rev-parse", "main"]),
+        gi(&rig.origin, &["rev-parse", "main"])
+    );
+    let r = rig.records().pop().unwrap();
+    assert_eq!(Rig::step_state(&r, "build"), Some(ReleaseStepState::Failed));
+}
+
+#[test]
+fn a_failure_after_upload_keeps_the_tag_the_draft_and_the_bump() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+    assert!(rig.fake.deleted().is_empty());
+    assert_eq!(rig.fake.visibility("v3.0.4-1").unwrap(), Visibility::Draft);
+    assert_eq!(rig.on_origin("VERSION"), "3.0.4");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(
+        r.visibility,
+        ReleaseVisibility::Failed,
+        "the draft is marked failed"
+    );
+}
+
+#[test]
+fn nothing_is_decided_while_the_run_is_in_progress() {
+    let rig = Rig::new();
+    let (runner, _) = build_runner(
+        &rig.root,
+        &rig.store,
+        &rig.stub,
+        &rig.fake,
+        Arc::new(|_: &str| {}),
+        Duration::from_millis(60),
+    );
+    rig.fake.script(Scenario::Running);
+    let fin = runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Unconfirmed, "{fin:?}");
+    assert_eq!(rig.tags(), ["v3.0.4-1"], "the tag stays");
+    assert!(rig.fake.deleted().is_empty(), "the draft stays");
+    assert_eq!(rig.on_origin("VERSION"), "3.0.4", "the bump stays");
+}
+
+#[test]
+fn a_retry_after_failure_after_upload_reruns_into_the_same_tag_and_draft() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    rig.fake.script_after_rerun(Scenario::Ready);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, fin.version.as_str()), (1, "3.0.4"));
+    assert_eq!(rig.records().len(), 1, "no new build");
+    assert_eq!(rig.fake.reruns(), 1);
+    assert_eq!(
+        rig.fake.drafts_created(),
+        ["v3.0.4-1"],
+        "the draft is not made again"
+    );
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+    let r = rig.records().pop().unwrap();
+    assert_eq!(
+        r.visibility,
+        ReleaseVisibility::Draft,
+        "no longer marked failed"
+    );
+}
+
+#[test]
+fn a_retry_the_provider_cannot_rerun_takes_the_next_build_number() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    rig.fake.refuse_rerun();
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(
+        (fin.build, fin.version.as_str(), fin.tag.as_str()),
+        (2, "3.0.4", "v3.0.4-2")
+    );
+    // The first build's tag is where it was: a pushed tag is never moved.
+    assert_eq!(rig.tags(), ["v3.0.4-1", "v3.0.4-2"]);
+    let recs = rig.records();
+    assert_eq!(recs[0].outcome, Some(ReleaseOutcome::FailedAfterUpload));
+    assert_eq!(recs[0].visibility, ReleaseVisibility::Failed);
+}
+
+#[test]
+fn a_retry_after_failure_before_upload_is_a_new_build_of_the_same_version() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    assert!(rig.tags().is_empty());
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, fin.version.as_str()), (2, "3.0.4"));
+    assert_eq!(rig.tags(), ["v3.0.4-2"]);
+    assert_eq!(rig.on_origin("BUILD"), "2");
+    // A ready build is not retried.
+    assert!(matches!(
+        rig.runner.retry(&rig.job(), 2),
+        Err(RunError::Refused(_))
+    ));
+}
+
+#[test]
+fn trains_that_bump_one_branch_share_a_lock() {
+    let rig = Rig::new();
+    let key = mason_releases::release_run::lock_key(1, Some("main"), "other-train");
+    let _held = rig.runner.locks.try_lock(&key).unwrap();
+    assert!(matches!(
+        rig.runner.start(&rig.job()),
+        Err(RunError::Busy(_))
+    ));
+    assert!(rig.records().is_empty(), "a refused start records nothing");
+}
+
+/// A build that got as far as its tag, as an earlier daemon left it in the event log.
+fn left_after_push(rig: &Rig) {
+    let t = &rig.train;
+    let base = rig.runner.host.local_sha().unwrap();
+    let w = rig.store.world().unwrap();
+    let plan = rig.runner.host.plan(t, &w).unwrap();
+    assert_eq!(plan.next_build, 1);
+    let emit = |k| rig.runner.ledger.emit(k).unwrap();
+    let mut first = created(1, "3.0.4");
+    if let EventKind::ReleaseBuildCreated { base_sha, .. } = &mut first {
+        *base_sha = base.clone();
+    }
+    emit(first);
+    let step = |name: &str, done: bool| {
+        emit(EventKind::ReleaseStepStarted {
+            project: PROJECT,
+            train: "scratch".into(),
+            build: 1,
+            step: name.into(),
+        });
+        if done {
+            emit(EventKind::ReleaseStepDone {
+                project: PROJECT,
+                train: "scratch".into(),
+                build: 1,
+                step: name.into(),
+            });
+        }
+    };
+    for s in ["releasable", "gate", "version", "bump"] {
+        step(s, true);
+    }
+    // The bump landed and the tag is out; the daemon died before it wrote the push.
+    let bump = rig
+        .runner
+        .host
+        .bump(t, "3.0.4", 1, "v3.0.4-1", &base)
+        .unwrap();
+    emit(EventKind::ReleaseProviderRunAttached {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: "bump".into(),
+        provider: "git".into(),
+        run_id: bump.clone(),
+        url: String::new(),
+    });
+    step("push", false);
+    rig.fake
+        .create_draft(&ReleaseRef {
+            version: "3.0.4".into(),
+            build: 1,
+            sha: bump.clone(),
+            tag: "v3.0.4-1".into(),
+        })
+        .unwrap();
+    rig.runner.host.push_tag("v3.0.4-1", &bump).unwrap();
+}
+
+fn resume_job(t: &Train) -> impl Fn(&BuildRecord) -> Option<Job> + '_ {
+    move |r: &BuildRecord| {
+        Some(Job {
+            project: r.project,
+            train: t.clone(),
+            trigger: "resume".into(),
+            version: None,
+            ci_override: None,
+        })
+    }
+}
+
+#[test]
+fn a_restart_resumes_from_the_replayed_log_without_a_second_build() {
+    let rig = Rig::new();
+    left_after_push(&rig);
+    // The daemon restarts: the store is opened again and the world replayed from its log.
+    let path = rig.store.path().to_path_buf();
+    let root = rig.root.clone();
+    let keep = rig._tmp;
+    drop(rig.runner);
+    drop(rig.store);
+    let store = Arc::new(Store::open(&path).unwrap());
+    let again = Rig::at(&root, store, Arc::new(|_: &str| {}), Duration::from_secs(5));
+    again.fake.script(Scenario::Ready);
+    let t = again.train.clone();
+    let out = again.runner.resume(PROJECT, &resume_job(&t));
+    assert_eq!(out.len(), 1);
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(again.records().len(), 1, "no second build started");
+    assert_eq!(again.tags(), ["v3.0.4-1"]);
+    assert_eq!(
+        again.on_origin("VERSION"),
+        "3.0.4",
+        "the bump is not made twice"
+    );
+    assert_eq!(again.fake.runs_started(), 1);
+    drop(keep);
+}
+
+// ---- the exit tests (scripts/exit/s1801.sh) ----
+
+#[test]
+fn exit_gate() {
+    let rig = Rig::new();
+    *rig.stub.ci.lock().unwrap() = Ci::Unknown;
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "gate", "ci-not-green");
+    assert_eq!(rig.on_origin("VERSION"), "0.1.0");
+}
+
+#[test]
+fn exit_bump_race_with_a_landing() {
+    let rig = Rig::new();
+    // The landing arrives after the gate has looked at the base and before the bump.
+    let other = rig.other.clone();
+    *rig.stub.on_ci.lock().unwrap() = Some(Box::new(move || land_from(&other)));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "bump", "landing got there first");
+    assert_eq!(
+        rig.on_origin("VERSION"),
+        "0.1.0",
+        "the landing wins, nothing is overwritten"
+    );
+    assert_eq!(rig.on_origin("landed.txt"), "x");
+    assert_eq!(
+        gi(&rig.origin, &["log", "--format=%s", "main"])
+            .lines()
+            .next(),
+        Some("a landing")
+    );
+}
+
+#[test]
+fn exit_red_before_upload() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload);
+    assert!(rig.tags().is_empty() && rig.local_tags().is_empty());
+    assert_eq!(rig.fake.deleted(), ["v3.0.4-1"]);
+    assert_eq!(
+        rig.fake.visibility("v3.0.4-1").unwrap(),
+        Visibility::Missing
+    );
+    assert_eq!(rig.on_origin("VERSION"), "0.1.0");
+}
+
+#[test]
+fn exit_red_after_upload() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload);
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+    assert_eq!(rig.fake.visibility("v3.0.4-1").unwrap(), Visibility::Draft);
+    assert_eq!(rig.on_origin("VERSION"), "3.0.4");
+}
+
+/// The child of `exit_kill_mid_build`: it runs a build whose provider never ends, and says
+/// when it is polling. It never returns on its own; the parent kills it.
+#[test]
+#[ignore]
+fn child_build() {
+    let Ok(dir) = std::env::var("MASON_RELEASE_CHILD") else {
+        return;
+    };
+    let root = PathBuf::from(dir);
+    let marker = root.join("polling");
+    let store = Arc::new(Store::open(root.join("events.db")).unwrap());
+    let hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |p: &str| {
+        if p == "polling" {
+            let _ = std::fs::write(&marker, "x");
+        }
+    });
+    let rig = Rig::at(&root, store, hook, Duration::from_secs(600));
+    rig.fake.script(Scenario::Running);
+    let _ = rig.runner.start(&rig.job());
+}
+
+#[test]
+fn exit_kill_mid_build() {
+    let rig = Rig::new();
+    let root = rig.root.clone();
+    let path = rig.store.path().to_path_buf();
+    let keep = rig._tmp;
+    // Only the child writes from here on.
+    drop(rig.runner);
+    drop(rig.store);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "release_runner::child_build",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("MASON_RELEASE_CHILD", &root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let marker = root.join("polling");
+    // A hang guard, not a speed check: the child has a generous two minutes to get there.
+    for _ in 0..2400 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "the child never reached the build");
+    // kill -9: no cleanup of any kind runs.
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &child.id().to_string()])
+        .status();
+    let _ = child.wait();
+
+    // The daemon comes back: the log is replayed and the same build is picked up.
+    let store = Arc::new(Store::open(&path).unwrap());
+    let again = Rig::at(&root, store, Arc::new(|_: &str| {}), Duration::from_secs(5));
+    let recs = again.records();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].outcome, None, "the killed build has no outcome yet");
+    assert_eq!(
+        Rig::step_state(&recs[0], "build"),
+        Some(ReleaseStepState::Started)
+    );
+    assert_eq!(again.tags(), ["v3.0.4-1"]);
+    // The forge still has the draft and the run the tag fired (the new fake stands in).
+    let sha = recs[0]
+        .runs
+        .iter()
+        .find(|r| r.step == "bump")
+        .unwrap()
+        .run_id
+        .clone();
+    let rel = ReleaseRef {
+        version: "3.0.4".into(),
+        build: 1,
+        sha,
+        tag: "v3.0.4-1".into(),
+    };
+    again.fake.create_draft(&rel).unwrap();
+    again.fake.start(&rel).unwrap();
+    again.fake.script(Scenario::Ready);
+    let t = again.train.clone();
+    let out = again.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(again.records().len(), 1, "no second build");
+    assert_eq!(again.tags(), ["v3.0.4-1"]);
+    assert_eq!(again.on_origin("VERSION"), "3.0.4");
+    assert_eq!(again.on_origin("BUILD"), "1");
+    drop(keep);
+}

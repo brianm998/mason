@@ -80,18 +80,36 @@ A build run goes through eight steps, in order: `releasable`, `gate`, `version`,
 
 | Step | What it does | Failure | Outcome | Tag and draft |
 |------|--------------|---------|---------|---------------|
-| `releasable` | checks there is something to release and secrets exist | nothing to release, secret missing | `failed-before-upload` | none exist yet |
-| `gate` | requires green CI on the base sha | CI red or unknown | `failed-before-upload` | none exist yet |
+| `releasable` | checks the train names no public destination and every secret it lists exists | public destination, secret missing | `failed-before-upload` | none exist yet; number spent |
+| `gate` | requires the base not red, the local base equal to the remote's, no build of the train running, and green CI on the sha (an owner override is logged with its reason) | any of them | `failed-before-upload` | none exist yet; number spent |
 | `version` | decides the version, allocates the build number | rule cannot decide | `failed-before-upload` | none exist yet; number spent |
-| `bump` | edits version and build files | edit fails | `failed-before-upload` | removed (if created) |
-| `push` | pushes the bump commit and the tag | push rejected | `failed-before-upload` | removed |
+| `bump` | edits version and build files and lands the commit on the base (skipped on `tag-only`) | edit fails, the base moved first | `failed-before-upload` | removed (if created) |
+| `push` | creates the draft (MASON creates it; workflows only upload), then pushes the tag | draft not created, push rejected | `failed-before-upload` | removed |
 | `build` | CI builds artifacts from the tag | a job fails before any upload | `failed-before-upload` | removed |
 | `build` | same | a job fails after an upload started | `failed-after-upload` | stay, draft failed |
 | `destinations` | uploads to private destinations | upload fails or is attempted | `failed-after-upload` | stay, draft failed |
 | `destinations` | same | result not seen in time | `unconfirmed` | stay |
-| `draft` | creates the draft and notes | draft cannot be completed | `failed-after-upload` | stay, draft failed |
+| `draft` | confirms the draft MASON created at `push` is there and complete | draft gone or incomplete | `failed-after-upload` | stay, draft failed |
 
 Any step: the owner cancels, giving `cancelled`.
+
+### The runner
+
+`crates/daemon/src/releases/runner.rs` drives the steps; the pure rules (gates, cleanup per
+outcome, retry choice, resume point, lock key) are `crates/releases/src/release_run.rs`.
+
+- The build number is recorded (`ReleaseBuildCreated`) before any step runs, so a refused gate
+  also spends one. Every step writes its events; after a restart `Runner::resume` replays them
+  and goes on at the first step not done. It never starts a build.
+- One build per train at a time; trains whose bump commits go to the same branch share a lock.
+- `push` calls the provider's `create_draft` (tag `{tag}`, title `{version} (build {build})`,
+  never latest, idempotent by tag) before it pushes the tag.
+- Cleanup: `failed-before-upload` deletes the tag and the draft and reverts the bump;
+  `failed-after-upload` keeps all three and marks the draft failed. Nothing is decided while a
+  run may still be going: a pushed tag whose run is not known to have ended is `unconfirmed`.
+- Retry: after `failed-after-upload`, the failed jobs run again into the same tag and draft
+  when the provider can; otherwise, and always after `failed-before-upload`, a new build of
+  the same version with the next build number. A pushed tag is never moved.
 
 ## Release contract
 

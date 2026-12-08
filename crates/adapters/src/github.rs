@@ -1941,6 +1941,11 @@ impl GitHub {
         Ok(Some((out, new_etag)))
     }
 
+    /// Create a release (`POST /releases`); the new release.
+    pub fn create_release(&self, body: Value) -> Result<Value, ApiError> {
+        self.json(Request::post(&self.url("/releases"), &Self::body(body)))
+    }
+
     /// Delete a release by id (`DELETE /releases/{id}`). The caller has checked it is a draft.
     pub fn delete_release(&self, id: u64) -> Result<(), ApiError> {
         self.send(Request::get(&self.url(&format!("/releases/{id}"))).method("DELETE"))

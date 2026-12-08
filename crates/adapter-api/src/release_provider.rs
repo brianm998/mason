@@ -81,6 +81,16 @@ pub enum Visibility {
     Missing,
 }
 
+/// The draft release of a build, as `create_draft` found or made it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Draft {
+    pub tag: String,
+    /// The forge's id of the release, when it has one.
+    pub id: Option<u64>,
+    /// `false`: the draft was already there (a re-run found it).
+    pub created: bool,
+}
+
 /// Who asks for a draft to be deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteBy {
@@ -88,6 +98,9 @@ pub enum DeleteBy {
     Owner,
     /// The runner, for its own `failed-before-upload` build.
     RunnerFailedBeforeUpload,
+    /// The runner, for its own build whose tag it never pushed (the push was refused), so
+    /// no run exists. Refused when the tag has a run.
+    RunnerNeverStarted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +199,11 @@ pub trait ReleaseProvider: Send + Sync {
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError>;
     /// Find the run of `tag` again after a restart.
     fn resume(&self, tag: &str) -> Result<Option<RunRef>, ApiError>;
+    /// Make the build's draft, before its tag is pushed so the workflows the tag fires have
+    /// somewhere to upload (decision 1665: MASON creates the draft, workflows only upload).
+    /// Titled `{version} (build {build})`, never marked latest, and idempotent: a re-run
+    /// finds the draft of the tag and returns it with `created: false`.
+    fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError>;
     /// Draft, published or missing, as the forge reports it.
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError>;
     /// Only on the owner's command, or by the runner for its own `failed-before-upload`
