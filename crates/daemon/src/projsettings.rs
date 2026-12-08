@@ -155,6 +155,14 @@ pub static KEYS: &[K] = &[
     k("max_retries", "models", Int(0, 5), "1", Plain, Step),
     k("escalate_model", "models", Str, "\"opus\"", Plain, Step),
     k("develop_attempts", "models", Bool, "false", Plain, Step),
+    k(
+        "llm_policy",
+        "models",
+        Choice(&["spending", "speed"]),
+        "null",
+        Plain,
+        Step,
+    ),
     k("diagnose", "models", Bool, "true", Plain, Live),
     k("diagnose_model", "models", Str, "null", Plain, Live),
     k("diagnose_effort", "models", Str, "null", Plain, Live),
@@ -914,6 +922,7 @@ fn effective_special(cfg: &crate::config::ProjectCfg, path: &str, legacy: &Value
         "accounts" => json!(agent.accounts),
         "escalate_model" => json!(agent.escalate_model),
         "develop_attempts" => json!(agent.develop_attempts),
+        "llm_policy" => json!(agent.llm_policy.map(|p| p.name())),
         "max_retries" => json!(agent.max_retries),
         "ladder" => json!(agent.ladder),
         "sandbox" => json!(format!("{:?}", agent.sandbox)
