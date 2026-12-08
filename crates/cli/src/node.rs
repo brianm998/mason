@@ -47,11 +47,7 @@ fn on_off(a: &mut Args, what: &str) -> bool {
 
 fn as_owner() {
     // Changing what a machine does is the owner's act: say who.
-    if std::env::var("MASON_AS").is_err() {
-        if let Ok(u) = std::env::var("USER") {
-            std::env::set_var("MASON_AS", u);
-        }
-    }
+    crate::act_as_owner();
 }
 
 fn pct(v: &Value) -> String {
