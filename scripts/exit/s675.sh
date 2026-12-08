@@ -15,7 +15,7 @@ cargo test -q -p mason-daemon --test it --no-run >/dev/null 2>&1 || { echo "s675
 root=""; tpid=""
 # The window is a few seconds on a fast machine: a run that ends before it was seen is run again.
 for attempt in 1 2 3; do
-  cargo test -q -p mason-daemon --test it a_takeover_waits_for_running_landing_batches >"$out" 2>&1 &
+  cargo test -q -p mason-daemon --test it a_takeover_does_not_wait_for_a_batch_verifying_and_new_batches_go_on >"$out" 2>&1 &
   cargo_pid=$!
   # Partway: the test binary is the `it` binary (cargo may be wrapped, so not necessarily its
   # child) that holds a new root's owner.lock, with a host under that root. Other runs on this
