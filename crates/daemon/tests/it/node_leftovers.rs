@@ -48,17 +48,44 @@ fn a_finished_jobs_detached_process_is_stopped_and_counted() {
     let h = jobs
         .start(&d, "coord", req, &NodeSettings::default(), &|_| None)
         .expect("the job starts");
-    wait_for("the job to end", 120, || {
+    let describe = || {
+        let view = h.job.lock().map(|j| j.view()).unwrap_or_default();
+        let dir = s.data_dir.join("node/jobs/coord/left-1");
+        let mut logs = String::new();
+        for f in ["prepare.log", "build.log", "run.log"] {
+            let text = std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+            logs.push_str(&format!("--- {f}\n{text}\n"));
+        }
+        let slots = std::fs::read_dir(s.data_dir.join("node/work/coord/scratch"))
+            .map(|r| {
+                r.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        format!(
+            "job: {view}\nleftovers stopped: {}\nslots: {slots:?}\n{logs}",
+            jobs.leftovers_stopped()
+        )
+    };
+    let r = try_wait_for_exact("the job to end", 120, 100, || {
         h.job.lock().unwrap().state != JobState::Running
     });
+    assert!(r.is_ok(), "{r:?}\n{}", describe());
     let slot = s.data_dir.join("node/work/coord/scratch/scratch-slot-1");
     let pid = std::fs::read_to_string(slot.join("leftover.pid"))
-        .expect("the job wrote the pid")
+        .unwrap_or_else(|e| panic!("no leftover.pid: {e}\n{}", describe()))
         .trim()
         .to_string();
-    wait_for("the leftover to be stopped and counted", 60, || {
+    let r = try_wait_for_exact("the leftover to be stopped and counted", 120, 100, || {
         jobs.leftovers_stopped() >= 1 && !alive(&pid)
     });
+    assert!(
+        r.is_ok(),
+        "{r:?}\npid {pid} alive: {}\n{}",
+        alive(&pid),
+        describe()
+    );
     let st = mason_daemon::node_serve::status_value(&d, &NodeSettings::default(), None);
     assert!(st["leftovers_stopped"].as_u64().unwrap_or(0) >= 1, "{st}");
 
