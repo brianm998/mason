@@ -4,6 +4,7 @@ package mason.monitor
 import mason.v1.BatchLine
 import mason.v1.DebtLine
 import mason.v1.FreezeLine
+import mason.v1.LandingView
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
 import mason.v1.TaskLanding
@@ -25,6 +26,18 @@ class LandingCardsTest {
             planned = listOf(PlannedGroup(ordinal = 1, tasks = listOf(4L))),
             debts = listOf(DebtLine(id = 1))),
     )
+
+    @Test
+    fun anUpdateDrainShowsOnThePageAndOnTheHeldCard() {
+        assertEquals(null, LandingCards.drainLine(LandingView()))
+        assertEquals("masond update is draining", LandingCards.drainLine(LandingView(drain = "masond update is draining")))
+        assertEquals(null, LandingCards.drainHold(ProjectLanding(project = "star")))
+        val held = ProjectLanding(
+            project = "star", drain_hold = "not forming: held for the masond update (since 18:48)",
+            freezes = listOf(FreezeLine(project = "star", reason = "red")),
+        )
+        assertEquals("not forming: held for the masond update (since 18:48)", LandingCards.drainHold(held))
+    }
 
     @Test
     fun cardsOrderMostContentFirstAndWaitingListsOnlyIdle() {

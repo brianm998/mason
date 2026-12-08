@@ -23,6 +23,19 @@ final class LandingCardsTests: XCTestCase {
         return c
     }
 
+    func testAnUpdateDrainShowsOnThePageAndOnTheHeldCard() {
+        var v = Mason_V1_LandingView()
+        XCTAssertNil(LandingCards.drainLine(v))
+        v.drain = "masond update to f1eef2be is draining since 18:48"
+        XCTAssertEqual(LandingCards.drainLine(v), v.drain)
+        var c = Mason_V1_ProjectLanding(); c.project = "star"
+        XCTAssertNil(LandingCards.drainHold(c))
+        c.drainHold = "not forming: held for the masond update (since 18:48)"
+        var f = Mason_V1_FreezeLine(); f.project = "star"; f.reason = "red"
+        c.freezes = [f]
+        XCTAssertEqual(LandingCards.drainHold(c), c.drainHold, "a freeze does not hide the drain")
+    }
+
     /// The fixture of the exit test: a split batch, only queued tasks, an idle project.
     static func fixture() -> [Mason_V1_ProjectLanding] {
         var split = Mason_V1_ProjectLanding()
