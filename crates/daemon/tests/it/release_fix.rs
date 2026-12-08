@@ -306,7 +306,7 @@ fn the_outcome_names_are_the_documented_ones() {
 #[test]
 fn each_failure_class_raises_an_alert_and_clearing_removes_it() {
     use ReleaseOutcome as O;
-    let cases: [(FailureClass, Option<(&str, &str)>, Option<O>, Option<&str>); 7] = [
+    let cases = [
         (
             FailureClass::GateRefused,
             Some(("gate", "base is red")),
