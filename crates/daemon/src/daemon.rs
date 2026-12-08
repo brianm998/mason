@@ -948,6 +948,7 @@ impl Daemon {
         }
         let _ = self.bus.send(appended.seq);
         crate::releases::accounting::on_event(self, &kind_for_release);
+        crate::announce::after_emit(self, &kind_for_release);
         self.handle_effects(&appended.effects);
         self.admit();
         self.recover_failed(failing);
