@@ -1753,6 +1753,12 @@ fn form_and_start(
                     take(d, pid, w.task);
                 }
                 d.landing.remove_offer(pid, o.batch);
+                crate::takeover_cost::batch(
+                    d,
+                    o.batch,
+                    "reopened",
+                    "its tasks rejoined the queue at the heads it was verified at",
+                );
                 d.landing.set_reopened(o);
                 start(d, pid, members, cfg.clone(), "batch", None);
             }

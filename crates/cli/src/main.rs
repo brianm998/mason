@@ -266,6 +266,7 @@ mason: command-line client for the MASON pipeline
   mason proposal poll                 look at the upstream pull requests now
   mason improve \"<what to improve>\" [--project P]   ask MASON to change its own code
   mason update [--channel stable|main|release|branch:X | --sha S] [--rollback] [--check] [--now] [--auto]
+  mason update --history [--limit N] | --show N   what each takeover cost the work in flight
   mason update status | ack           the runtimes, a rollback alert, an update in progress
   mason config show [--project P]     every step's settings and where each came from
   mason config set <key> <value> --for 2h [--project P] [--owner O]
@@ -2944,6 +2945,38 @@ fn main() {
                     finish(&a);
                     or_die(d.call("POST", "/update/ack", Some(&json!({}))));
                     println!("acknowledged");
+                }
+                _ if a.flag("--history") => {
+                    let limit: usize = a.opt("--limit").and_then(|v| v.parse().ok()).unwrap_or(30);
+                    finish(&a);
+                    let r =
+                        or_die(d.call("GET", &format!("/update/takeovers?limit={limit}"), None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    let list = r["takeovers"].as_array().cloned().unwrap_or_default();
+                    if list.is_empty() {
+                        println!("no takeover recorded yet");
+                    }
+                    for t in list {
+                        println!("{}", t["line"].as_str().unwrap_or("?"));
+                    }
+                }
+                _ if a.rest.iter().any(|w| w == "--show") => {
+                    let Some(n) = a
+                        .opt("--show")
+                        .and_then(|v| v.trim_start_matches('#').parse::<u64>().ok())
+                    else {
+                        die("mason update --show N: the number of a takeover from `mason update --history`")
+                    };
+                    finish(&a);
+                    let r = or_die(d.call("GET", &format!("/update/takeovers/{n}"), None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    for l in r["lines"].as_array().into_iter().flatten() {
+                        println!("{}", l.as_str().unwrap_or(""));
+                    }
                 }
                 _ => {
                     // `mason update [--channel C | --sha S] [--rollback] [--check] [--now]`

@@ -221,6 +221,7 @@ mod suite_builds;
 mod suite_github;
 mod suites_schedule;
 mod sweep;
+mod takeover_cost;
 mod takeover_drain;
 mod targets;
 mod task_priority;

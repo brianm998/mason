@@ -793,6 +793,13 @@ fn note_update(d: &Daemon, now: u64) {
 
 /// Record a daemon start, and run the loop.
 pub fn on_start(d: &Arc<Daemon>) {
+    // The row before this start says how the last daemon ended: a takeover (`planned`) or not.
+    let previous = d
+        .store
+        .health_since(&["start", "planned"], 0)
+        .ok()
+        .and_then(|v| v.last().map(|r| r.kind.clone()));
+    crate::takeover_cost::served(d, previous.as_deref());
     let _ = d.store.add_health("start", "", None, "", now_ms());
     // A session that was running when the daemon stopped did not finish: end it.
     for s in d.store.open_owner_sessions().unwrap_or_default() {
