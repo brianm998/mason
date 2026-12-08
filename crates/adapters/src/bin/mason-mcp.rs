@@ -8,8 +8,11 @@
 //! (default 30) before failing, so the agent is not disturbed. A `run_check`
 //! whose controller goes away before answering is sent again once it is back
 //! (a check has no effect of its own): a self-update must not cost the agent its
-//! result. The replay carries the same `call_id`, so the controller continues the call
-//! (no new fold, finished suites kept) instead of starting another.
+//! result. Every call carries a `call_id` and one whose controller went away before
+//! answering is sent again with the same id: the controller continues a `run_check` by it
+//! (#1051) and answers any other tool's replay with what it answered the first time,
+//! without applying it again (#2087). While a takeover marker exists (the updater writes it
+//! before `exec`, the new daemon removes it) a call waits up to 15 minutes for the controller.
 
 use mason_adapter_api::contract::{tool_spec, StepKind};
 use mason_platform::net::UnixStream;
@@ -20,7 +23,7 @@ use std::time::{Duration, Instant};
 /// How long a `run_check` waits for a controller that went away mid-check.
 const CHECK_RECONNECT: Duration = Duration::from_secs(180);
 
-/// A new id for a `run_check` call: this process, the clock and a count.
+/// A new id for a tool call: this process, the clock and a count.
 fn call_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -40,13 +43,62 @@ fn send(v: &Value) {
     let _ = o.flush();
 }
 
+/// How long a call waits for a controller while a takeover is in progress (or the marker
+/// cannot be read): the controller socket can be away for minutes while recovered jobs return.
+const TAKEOVER_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// Is a masond takeover in progress? The updater writes a marker next to the sockets'
+/// directory before it execs and the new daemon removes it once it serves. A marker that
+/// cannot be read counts as present; a missing one does not.
+fn takeover_marker(sock: &str) -> bool {
+    let Some(p) = mason_adapter_api::contract::takeover_marker_for(std::path::Path::new(sock))
+    else {
+        return false;
+    };
+    match std::fs::metadata(&p) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The time and the marker, injected so a test needs no real waiting.
+struct Env<'a> {
+    /// Time since the bridge's clock began.
+    now: &'a dyn Fn() -> Duration,
+    sleep: &'a dyn Fn(Duration),
+    takeover: &'a dyn Fn() -> bool,
+}
+
 fn forward(
     sock: &str,
     tool: &str,
     args: &Value,
     retry: Duration,
 ) -> Result<(bool, String), String> {
-    let mut end = Instant::now() + retry;
+    let t0 = Instant::now();
+    forward_with(
+        sock,
+        tool,
+        args,
+        retry,
+        &Env {
+            now: &|| t0.elapsed(),
+            sleep: &std::thread::sleep,
+            takeover: &|| takeover_marker(sock),
+        },
+    )
+}
+
+fn forward_with(
+    sock: &str,
+    tool: &str,
+    args: &Value,
+    retry: Duration,
+    env: &Env,
+) -> Result<(bool, String), String> {
+    // How long to keep trying, counted from `since`.
+    let mut base = retry;
+    let mut since = (env.now)();
     loop {
         match UnixStream::connect(sock) {
             Ok(mut s) => {
@@ -54,13 +106,19 @@ fn forward(
                     .map_err(|e| e.to_string())?;
                 let mut line = String::new();
                 let read = BufReader::new(s).read_line(&mut line);
-                if tool == "run_check" && (read.is_err() || line.is_empty()) {
-                    // The controller went away mid-check; wait for it to come back.
-                    end = Instant::now() + retry.max(CHECK_RECONNECT);
-                    std::thread::sleep(Duration::from_millis(200));
+                if read.is_err() || line.is_empty() {
+                    // The controller went away mid-call; wait for it to come back and send
+                    // the call again with the same id: it answers a call it has seen with
+                    // what it answered, and applies one it has not as new.
+                    base = if tool == "run_check" {
+                        retry.max(CHECK_RECONNECT)
+                    } else {
+                        retry
+                    };
+                    since = (env.now)();
+                    (env.sleep)(Duration::from_millis(200));
                     continue;
                 }
-                read.map_err(|e| e.to_string())?;
                 let v: Value =
                     serde_json::from_str(&line).map_err(|e| format!("bad reply: {e}"))?;
                 return Ok((
@@ -68,10 +126,17 @@ fn forward(
                     v["text"].as_str().unwrap_or_default().to_string(),
                 ));
             }
-            Err(e) if Instant::now() >= end => {
-                return Err(format!("pipeline controller unavailable: {e}"))
+            Err(e) => {
+                let window = if (env.takeover)() {
+                    base.max(TAKEOVER_WAIT)
+                } else {
+                    base
+                };
+                if (env.now)().saturating_sub(since) >= window {
+                    return Err(format!("pipeline controller unavailable: {e}"));
+                }
+                (env.sleep)(Duration::from_millis(200));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
         }
     }
 }
@@ -125,10 +190,10 @@ fn main() {
                 let mut args = m["params"].get("arguments").cloned().unwrap_or(json!({}));
                 // One id for the call, kept across the replays `forward` makes, so that the
                 // controller knows a replay for the same call and continues it (#1051).
-                if name == "run_check" {
-                    if let Some(o) = args.as_object_mut() {
-                        o.insert("call_id".into(), json!(call_id()));
-                    }
+                // Every tool carries one: the controller answers a replay of a call it has
+                // answered with the same answer (#2087).
+                if let Some(o) = args.as_object_mut() {
+                    o.insert("call_id".into(), json!(call_id()));
                 }
                 let (ok, text) = match forward(&sock, name, &args, retry) {
                     Ok(r) => r,
@@ -146,5 +211,61 @@ fn main() {
             }
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A clock that advances only when the bridge sleeps; nothing really waits.
+    fn run(retry: u64, tool: &str, takeover: &dyn Fn() -> bool, limit: u64) -> (bool, u64) {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("none.sock").display().to_string();
+        let t = Cell::new(0u64);
+        let r = forward_with(
+            &sock,
+            tool,
+            &json!({}),
+            Duration::from_secs(retry),
+            &Env {
+                now: &|| Duration::from_millis(t.get()),
+                sleep: &|x| {
+                    t.set(t.get() + x.as_millis() as u64);
+                    assert!(t.get() < limit * 1000, "still retrying at {limit} s");
+                },
+                takeover,
+            },
+        );
+        (r.is_err(), t.get() / 1000)
+    }
+
+    #[test]
+    fn without_a_takeover_the_old_window_applies() {
+        let (gave_up, at) = run(30, "submit_change", &|| false, 40);
+        assert!(gave_up);
+        assert!((30..40).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn during_a_takeover_every_tool_waits_past_30_and_180_seconds() {
+        for tool in ["submit_change", "ask", "run_check"] {
+            let (gave_up, at) = run(30, tool, &|| true, 2000);
+            assert!(gave_up);
+            assert!(at >= 900, "{tool}: {at}");
+        }
+    }
+
+    #[test]
+    fn a_takeover_that_ends_falls_back_to_the_old_window() {
+        let n = Cell::new(0);
+        let marker = || {
+            n.set(n.get() + 1);
+            n.get() < 300
+        };
+        let (gave_up, at) = run(30, "submit_change", &marker, 2000);
+        assert!(gave_up);
+        assert!(at >= 30, "{at}");
     }
 }
