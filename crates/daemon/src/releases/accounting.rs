@@ -102,7 +102,7 @@ pub fn schedule(d: &Arc<Daemon>) {
         return;
     }
     let d2 = d.clone();
-    let queued = d.pool.spawn(move || {
+    let queued = d.view_pool.spawn(move || {
         let a = d2.release_accounts();
         while a.dirty.swap(false, Ordering::SeqCst) {
             refresh(&d2);
@@ -120,6 +120,10 @@ pub fn schedule(d: &Arc<Daemon>) {
 
 /// Recompute every project's snapshot now (what the worker runs).
 pub fn refresh(d: &Daemon) {
+    // No project has a release.toml: nothing to count, and no reason to touch the store.
+    if !d.projects().values().any(|p| config_of(p).is_ok()) {
+        return;
+    }
     let Ok(w) = d.world() else { return };
     for (pid, p) in d.projects() {
         let snap = match project_snap(d, &w, pid, p) {
