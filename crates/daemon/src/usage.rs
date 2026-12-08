@@ -157,6 +157,7 @@ pub fn record_snapshot(d: &Daemon, account: &str, s: &UsageSnapshot) {
 }
 
 /// Who an attempt's figures belong to.
+#[derive(Default)]
 pub struct Attempt<'a> {
     pub key: &'a str,
     pub task: u64,
@@ -164,15 +165,21 @@ pub struct Attempt<'a> {
     pub step: &'a str,
     pub account: &'a str,
     pub model: Option<&'a str>,
+    /// The account's adapter ("claude", "codex", ...); empty when not known.
+    pub adapter: &'a str,
+    /// How long the session ran, in milliseconds.
+    pub elapsed_ms: u64,
 }
 
-/// Keep what one step attempt reported. Nothing reported: no row.
+/// Keep what one step attempt reported, with the adapter and how long it ran (task 1646).
+/// Nothing reported and no time: no row.
 pub fn record_tokens(d: &Daemon, who: &Attempt, t: &mason_adapters::runner::TokenTotals) {
     if t.input.is_none()
         && t.output.is_none()
         && t.cache_read.is_none()
         && t.cache_create.is_none()
         && t.cost_usd.is_none()
+        && who.elapsed_ms == 0
     {
         return;
     }
@@ -189,6 +196,8 @@ pub fn record_tokens(d: &Daemon, who: &Attempt, t: &mason_adapters::runner::Toke
         cache_create: t.cache_create,
         cost_usd: t.cost_usd,
         at: now_secs(),
+        adapter: who.adapter.into(),
+        duration_ms: who.elapsed_ms,
     };
     if let Err(e) = d.store.record_usage_run(row) {
         tracing::warn!(task = who.task, "cannot store the step's tokens: {e}");
@@ -246,6 +255,7 @@ impl Agg {
             attempts: self.attempts,
             age: words::age(now, self.newest),
             task,
+            ..Default::default()
         }
     }
 }
@@ -460,6 +470,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
         })
         .collect();
     let week_ago = now.saturating_sub(7 * DAY);
+    let measured = crate::provider_stats::view(d, now, crate::provider_stats::DEFAULT_DAYS);
     let runs = d
         .store
         .usage_runs_since(week_ago.min(month_start(now)))
@@ -631,6 +642,9 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             now_ms: now * 1000,
         });
         providers.push(ProviderStatus {
+            measured: measured
+                .as_ref()
+                .and_then(|m| crate::provider_stats::for_status(m, &a.name)),
             availability: avail.state.name().into(),
             has_available_until: avail.until_ms.is_some(),
             available_until_ms: avail.until_ms.unwrap_or(0),
@@ -710,6 +724,9 @@ pub fn step_tokens(d: &Daemon, task: u64, now: u64) -> Vec<TokenLine> {
     };
     let mut by: BTreeMap<String, Agg> = BTreeMap::new();
     let mut order: Vec<String> = vec![];
+    // The newest attempt of each step says who ran it.
+    let mut who: BTreeMap<String, (String, String, Option<String>)> = BTreeMap::new();
+    let mut took: BTreeMap<String, u64> = BTreeMap::new();
     for r in d
         .store
         .usage_runs_since(0)
@@ -726,8 +743,25 @@ pub fn step_tokens(d: &Daemon, task: u64, now: u64) -> Vec<TokenLine> {
             r.cost_usd = None;
         }
         by.entry(r.step.clone()).or_default().add(&r);
+        who.insert(
+            r.step.clone(),
+            (r.account.clone(), r.adapter.clone(), r.model.clone()),
+        );
+        *took.entry(r.step.clone()).or_default() += r.duration_ms;
     }
-    order.iter().map(|s| by[s].line(s, now, task)).collect()
+    order
+        .iter()
+        .map(|s| {
+            let mut l = by[s].line(s, now, task);
+            if let Some((account, adapter, model)) = who.get(s) {
+                l.account = account.clone();
+                l.adapter_name = adapter.clone();
+                l.model = model.clone().unwrap_or_default();
+            }
+            l.duration_ms = took.get(s).copied().unwrap_or(0);
+            l
+        })
+        .collect()
 }
 
 // ---- idle refresh ----
