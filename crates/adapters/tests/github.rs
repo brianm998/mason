@@ -1485,4 +1485,114 @@ fn taking_an_issue_posts_the_label_and_a_refusal_is_an_error() {
         .contains("\"mason\""));
     let e = g.gh.add_label(103, "mason").unwrap_err();
     assert_eq!(e.kind, ErrorKind::Auth);
+=======
+// ---- trigger adopts the run already on the branch and commit ----------------------------------
+
+fn ci_run(id: u64, sha: &str, status: &str, conclusion: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "name": "pr-gate", "head_branch": "mason/ci/p-b7-1", "head_sha": sha,
+        "status": status, "conclusion": conclusion, "event": "workflow_dispatch",
+        "path": ".github/workflows/ci.yml", "workflow_id": 77
+    })
+}
+
+/// A GitHub with workflow `ci.yml` whose run listing for the branch is `runs`, then `more`.
+fn trigger_gh(runs: Vec<serde_json::Value>, more: Vec<serde_json::Value>) -> Gh {
+    use serde_json::json;
+    let mut script = vec![
+        json!({"method": "GET", "url": "/actions/runs?branch=mason/ci/p-b7-1",
+        "response": ok(json!({"workflow_runs": runs}))}),
+    ];
+    script.extend(more);
+    let mut g = judged_gh(serde_json::Value::Array(script), false);
+    g.gh.workflow = Some("ci.yml".into());
+    g
+}
+
+fn posts(g: &Gh) -> Vec<String> {
+    g.http
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.url)
+        .collect()
+}
+
+#[test]
+fn trigger_adopts_an_unfinished_run_on_the_same_branch_and_commit() {
+    let g = trigger_gh(
+        vec![ci_run(9, "c0ffee", "in_progress", serde_json::Value::Null)],
+        vec![],
+    );
+    assert_eq!(g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap(), "c0ffee");
+    assert_eq!(posts(&g), Vec::<String>::new(), "no dispatch, no cancel");
+    assert!(g.http.unused().is_empty());
+}
+
+#[test]
+fn trigger_adopts_a_finished_run_on_the_same_branch_and_commit() {
+    let g = trigger_gh(
+        vec![ci_run(
+            9,
+            "c0ffee",
+            "completed",
+            serde_json::json!("failure"),
+        )],
+        vec![],
+    );
+    g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap();
+    assert_eq!(posts(&g), Vec::<String>::new());
+}
+
+#[test]
+fn trigger_cancels_a_stale_run_of_another_commit_and_dispatches() {
+    use serde_json::json;
+    let g = trigger_gh(
+        vec![
+            ci_run(8, "old111", "in_progress", serde_json::Value::Null),
+            ci_run(7, "old000", "completed", json!("success")),
+        ],
+        vec![
+            json!({"method": "POST", "url": "/actions/runs/8/cancel",
+                "response": {"status": 202, "headers": {}, "body": "{}"}}),
+            json!({"method": "POST", "url": "/actions/workflows/ci.yml/dispatches",
+                "response": {"status": 204, "headers": {}, "body": ""}}),
+        ],
+    );
+    assert_eq!(g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap(), "c0ffee");
+    assert_eq!(
+        posts(&g),
+        vec![
+            "https://api.github.com/repos/o/r/actions/runs/8/cancel".to_string(),
+            "https://api.github.com/repos/o/r/actions/workflows/ci.yml/dispatches".to_string(),
+        ]
+    );
+    assert!(g.http.unused().is_empty());
+}
+
+#[test]
+fn trigger_dispatches_when_no_run_exists_or_the_one_there_was_cancelled() {
+    use serde_json::json;
+    let dispatch = || {
+        vec![
+            json!({"method": "POST", "url": "/actions/workflows/ci.yml/dispatches",
+            "response": {"status": 204, "headers": {}, "body": ""}}),
+        ]
+    };
+    let g = trigger_gh(vec![], dispatch());
+    g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap();
+    assert_eq!(posts(&g).len(), 1);
+    assert!(g.http.unused().is_empty());
+    // A run of another workflow does not count, nor does one cancelled before.
+    let mut other = ci_run(5, "c0ffee", "in_progress", serde_json::Value::Null);
+    other["path"] = json!(".github/workflows/lint.yml");
+    other["workflow_id"] = json!(78);
+    let g = trigger_gh(
+        vec![other, ci_run(6, "c0ffee", "completed", json!("cancelled"))],
+        dispatch(),
+    );
+    g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap();
+    assert_eq!(posts(&g).len(), 1);
+    assert!(g.http.unused().is_empty());
+>>>>>>> origin/develop
 }
