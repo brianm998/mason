@@ -114,7 +114,9 @@ mode = "favor-remote"
 TOML
 printf '[node]\nserve = true\nport = 0\nbind = ["127.0.0.1"]\n\n[nodes.default]\nmax_jobs = 1\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\n' > "$root/nc/daemon.toml"
 # Placement is what is tested, not disk limits (#1246).
-printf '[nodes.default]\nmax_jobs = 4\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\n' > "$root/c/daemon.toml"
+# One job slot: a second job takes a slot never made before a used one, and the script plants stale
+# object sets in slot 1 only.
+printf '[nodes.default]\nmax_jobs = 1\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\n' > "$root/c/daemon.toml"
 
 # The node is a development build, says it has Rust, reads its CPU use from a file, and has no
 # MASON_S1795_X.
