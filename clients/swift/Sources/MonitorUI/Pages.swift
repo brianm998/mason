@@ -23,7 +23,7 @@ struct MainPane: View {
             case .landingBatch(let id): LandingBatchPage(model: model, id: id)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
-            case .usage: UsagePage(model: model)
+            case .usage: ProvidersPage(model: model)
             case .pipeline: EditorPage(model: model)
             case .health: HealthPage(model: model)
             case .settings: SettingsPage(model: model)
@@ -958,26 +958,6 @@ func batchCiFailed(_ ci: Mason_V1_BatchCi) -> Bool { ci.workflows.contains { $0.
 func batchCiURL(_ ci: Mason_V1_BatchCi) -> URL? {
     guard let u = URL(string: ci.url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else { return nil }
     return u
-}
-
-struct UsagePage: View {
-    @Environment(\.theme) var theme
-    let model: MonitorModel
-    var compact = false
-
-    var body: some View {
-        RestoringScroll(model: model) {
-            VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                Text("LLM usage").font(theme.title())
-                ForEach(model.usage?.providers ?? [], id: \.name) { p in
-                    UsageAccount(p: p)
-                }
-                if let n = model.usage?.note { Text(n).font(theme.body()).foregroundStyle(theme.muted) }
-                if compact { PhoneSessionStepper(model: model) } else { SessionStepper(model: model) }
-            }
-            .padding(theme.spacingLarge)
-        }
-    }
 }
 
 /// The text of a window's percentage, worded as the conformance runner words it.
