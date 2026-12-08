@@ -203,6 +203,12 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .map(|r| crate::running::run_json(r, now))
             .collect::<Vec<_>>());
         v["run_on"] = crate::place::effective_line(d, t.id.0);
+        // A session waiting at a provider limit, and where a move would go (task 1645).
+        if let Some(w) = d.provider_waits.get(t.id.0) {
+            let mut j = w.json(crate::daemon::now_ms());
+            j["move_to"] = crate::moves::offered(d, t.id.0).map_or(Value::Null, |a| json!(a));
+            v["waiting_for_provider"] = j;
+        }
         // What its agent waits for (#1524): the lines the home page's agent list is made from.
         if let Some(a) = crate::views::Ctx::new(d, w).agent_wait_of(t) {
             v["agent_wait"] = json!({
@@ -1162,6 +1168,24 @@ async fn cancel(
         .await
         .map_err(pool_err)??;
     Ok(Json(json!({"ok": true})))
+}
+
+/// `POST /tasks/{id}/move` (task 1645): end the wait at a provider limit and start the step
+/// again on another account. Body: `{"to": "<account>"}`, or none for the proxy's pick.
+async fn move_task(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let to = body.and_then(|b| b["to"].as_str().map(String::from));
+    let d2 = d.clone();
+    let account = d
+        .pool
+        .run(move || crate::moves::request(&d2, id, to.as_deref()))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| (StatusCode::CONFLICT, Json(json!({"error": e}))))?;
+    Ok(Json(json!({"ok": true, "to": account})))
 }
 
 /// The definition a task runs under.
@@ -2619,6 +2643,7 @@ fn override_kind(path: &str) -> Option<(&'static str, Option<u64>)> {
         ["tasks", id, what] => {
             let kind = match *what {
                 "cancel" => "cancel",
+                "move" => "move",
                 "retry" => "retry",
                 "approve" => "approve",
                 "reject" => "reject",
@@ -5510,6 +5535,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))
         .route("/tasks/{id}/cancel", post(cancel))
+        .route("/tasks/{id}/move", post(move_task))
         .route("/tasks/{id}/tick", post(owner_action_tick))
         .route("/tasks/{id}/edits", get(task_edits))
         .route("/tasks/{id}/owner-notes", get(owner_notes))
