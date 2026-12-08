@@ -149,11 +149,8 @@ mod registration;
 mod release_accounting;
 mod release_config;
 mod release_downloads_route;
-<<<<<<< HEAD
 mod release_draft;
-=======
 mod release_fix;
->>>>>>> origin/develop
 mod release_provider;
 mod release_runner;
 mod release_version;
