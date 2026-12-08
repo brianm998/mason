@@ -2,10 +2,13 @@
 
 //! Retrying failures outside the code by itself (s247, decision 0242).
 //!
-//! A task that failed with class `outside` (a lost host, a fetch that timed out, a refused push)
-//! is retried from the failed step: first 10 minutes after the failure, then 60 minutes after the
-//! next one. A third outside failure within 24 hours stays failed and raises the usual alert;
-//! the recovery entry point (`recovery::on_stuck`) sends an agent to it (task 1111).
+//! A task that failed with class `outside` (a lost host, a fetch that timed out, a refused push,
+//! an unreachable API, a run that mostly waited in queues) is retried from the failed step on a
+//! backoff: 2 minutes after the failure, 10 minutes after the next one, 60 minutes after the one
+//! after (`auto_retry_delays`, #2095). A fourth outside failure within 24 hours stays failed and
+//! raises the usual alert; the recovery entry point (`recovery::on_stuck`) sends an agent to it
+//! (task 1111). The class comes from the typed cause recorded where the failure was raised
+//! (`FailCause`); the reason's text decides only for an event logged without one.
 //! The retries are counted in the store (`auto_retries`), so a restart neither forgets nor
 //! repeats one. Failures about the code are never retried here.
 //!
@@ -89,11 +92,26 @@ fn is_fetch(reason: &str) -> bool {
 
 /// The class of a failed task; one logged without a class is classified from its reason.
 fn class_of(t: &Task) -> Option<FailClass> {
-    class_from(t.state, t.failure_class, t.failure.as_deref())
+    class_from(
+        t.state,
+        t.failure_cause,
+        t.failure_class,
+        t.failure.as_deref(),
+    )
 }
 
-fn class_from(state: State, class: Option<FailClass>, reason: Option<&str>) -> Option<FailClass> {
-    class.or_else(|| Some(FailClass::classify(state, reason?)))
+/// The cause decides; an event with none keeps its logged class, and one with neither is
+/// classified from its reason.
+fn class_from(
+    state: State,
+    cause: Option<FailCause>,
+    class: Option<FailClass>,
+    reason: Option<&str>,
+) -> Option<FailClass> {
+    cause
+        .map(|c| c.class())
+        .or(class)
+        .or_else(|| Some(FailClass::classify(state, reason?)))
 }
 
 /// The tasks that failed outside the code, newest state: class `outside`, in a project that has
@@ -325,10 +343,10 @@ mod tests {
     fn a_failure_logged_without_a_class_is_classified_from_its_reason() {
         let f = State::Failed;
         let lost = Some("the step host was lost 3 times");
-        assert_eq!(class_from(f, None, lost), Some(FailClass::Outside));
+        assert_eq!(class_from(f, None, None, lost), Some(FailClass::Outside));
         let red = Some("still red after 3 rounds");
-        assert_eq!(class_from(f, None, red), Some(FailClass::Code));
-        assert_eq!(class_from(f, None, None), None);
+        assert_eq!(class_from(f, None, None, red), Some(FailClass::Code));
+        assert_eq!(class_from(f, None, None, None), None);
     }
 
     fn secs(s: &[u64]) -> Vec<Duration> {

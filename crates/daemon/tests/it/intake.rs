@@ -441,3 +441,74 @@ fn a_caller_who_is_not_the_owner_is_refused() {
     assert_eq!(numbers(&d, pid), vec![102, 103]);
     assert!(f.labels.lock().unwrap().is_empty());
 }
+
+#[test]
+fn the_intake_page_reads_candidates_imports_with_their_brief_and_blocked_issues() {
+    use mason_daemon::views::Ctx;
+    let s = Scratch::new("true", json!({"steps": {}}));
+    let section = tracker_section("").replace("import_as = \"queued\"", "import_as = \"proposed\"");
+    s.write_project("scratch", "true", &section);
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let owner = d.cfg.owner_names[0].clone();
+    // #1 is imported (labelled), #2 is an outsider candidate.
+    let items = vec![
+        item(1, &owner, &["mason"]),
+        item(2, "stranger", &["question"]),
+    ];
+    sync_items(&d, pid, "mason", &items);
+    let row = d
+        .store
+        .tracker_items("scratch")
+        .unwrap()
+        .into_iter()
+        .find(|r| r.number == 1)
+        .unwrap();
+    // A needs_owner brief on its task, as refine leaves it.
+    let dir = d.task_dir(TaskId(row.task));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("brief.json"),
+        json!({"verdict": "needs_owner", "basis_ms": u64::MAX, "at_ms": 5, "brief": {
+            "why": "which screen?", "questions_for_owner": ["in scope?"],
+            "questions_for_reporter": ["which screen"]}})
+        .to_string(),
+    )
+    .unwrap();
+    let w = d.world().unwrap();
+    let ctx = Ctx::new(&d, &w);
+    let header = ctx.header("");
+    assert_eq!(
+        header
+            .candidates
+            .iter()
+            .map(|c| (c.number, c.outsider))
+            .collect::<Vec<_>>(),
+        vec![(2, true)]
+    );
+    let side = ctx.sidebar("");
+    let rows: Vec<_> = side
+        .sections
+        .iter()
+        .filter(|s| s.state == "proposed_imports")
+        .flat_map(|s| s.rows.iter())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    let r = rows[0]
+        .refine
+        .as_ref()
+        .expect("an imported proposal carries its refine state");
+    assert_eq!(r.verdict, "needs_owner");
+    assert_eq!(r.summary, "which screen?");
+    assert_eq!(r.questions_for_owner, vec!["in scope?".to_string()]);
+    assert_eq!(r.questions_for_reporter, vec!["which screen".to_string()]);
+    assert!(r.retries_left > 0);
+    // Rows that are not imports carry none.
+    assert!(side
+        .sections
+        .iter()
+        .filter(|s| s.state != "proposed_imports")
+        .flat_map(|s| s.rows.iter())
+        .all(|r| r.refine.is_none()));
+}

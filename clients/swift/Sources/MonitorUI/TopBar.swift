@@ -41,7 +41,7 @@ struct TopBar: View {
         .background(theme.surface)
         .onPreferenceChange(Probe.self) { onProbe?($0) }
         .sheet(isPresented: $adding) { AddTaskSheet(model: model, isPresented: $adding) }
-        .sheet(isPresented: $improving) { ImproveSheet(model: model, isPresented: $improving) }
+        .sheet(isPresented: $improving) { ImprovePopup(model: model, isPresented: $improving) }
         #if os(macOS)
         .sheet(isPresented: Binding(get: { model.addProject != nil }, set: { if !$0 { model.closeAddProject() } })) {
             AddProjectSheet(model: model)
@@ -160,25 +160,29 @@ struct TopBar: View {
     @ViewBuilder private func countTiles(twoRows: Bool) -> some View {
         let counts = model.header?.counts ?? []
         let pending = model.header?.pendingIssues.count ?? 0
-        let all = counts.count + (pending > 0 ? 1 : 0)
+        let intake = model.intakeCount
+        let all = counts.count + (pending > 0 ? 1 : 0) + (intake > 0 ? 1 : 0)
         let firstRow = twoRows ? (all + 1) / 2 : all
         if twoRows && all > 1 {
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                tileRow(0..<firstRow, counts: counts, pending: pending)
-                tileRow(firstRow..<all, counts: counts, pending: pending)
+                tileRow(0..<firstRow, counts: counts, pending: pending, intake: intake)
+                tileRow(firstRow..<all, counts: counts, pending: pending, intake: intake)
             }
         } else {
-            tileRow(0..<all, counts: counts, pending: pending)
+            tileRow(0..<all, counts: counts, pending: pending, intake: intake)
         }
     }
 
-    private func tileRow(_ range: Range<Int>, counts: [Mason_V1_StateCount], pending: Int) -> some View {
+    private func tileRow(_ range: Range<Int>, counts: [Mason_V1_StateCount], pending: Int, intake: Int) -> some View {
         HStack(spacing: theme.spacingSmall) {
             ForEach(Array(range), id: \.self) { i in
                 if i < counts.count {
                     CountTile(model: model, count: counts[i]).probe("tile:\(counts[i].state)")
-                } else {
+                } else if i == counts.count && pending > 0 {
                     PendingTile(count: pending).probe("tile:not_imported")
+                } else {
+                    IntakeTile(count: intake).probe("tile:intake")
+                        .onTapGesture { model.go(.section("intake")) }
                 }
             }
         }
@@ -754,6 +758,27 @@ struct PendingTile: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(count) not imported")
         .accessibilityIdentifier("tile:not_imported")
+    }
+}
+
+/// The Intake tile (#1752): issues from the tracker waiting for the owner. A tap opens the page.
+struct IntakeTile: View {
+    @Environment(\.theme) var theme
+    let count: Int
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(String(count)).font(theme.count()).foregroundStyle(theme.attention)
+            Text("intake").font(theme.small()).foregroundStyle(theme.muted).lineLimit(1).fixedSize()
+        }
+        .padding(.horizontal, theme.spacing)
+        .frame(minWidth: theme.tileMinWidth, minHeight: theme.tileHeight, maxHeight: theme.tileHeight)
+        .fixedSize(horizontal: true, vertical: false)
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.attentionTint))
+        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.attention, lineWidth: 1))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(count) in intake")
+        .accessibilityIdentifier("tile:intake")
     }
 }
 

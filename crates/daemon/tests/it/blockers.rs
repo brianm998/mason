@@ -148,6 +148,7 @@ fn a_failed_blocker_is_retried_not_revived() {
         task: x,
         reason: "r".into(),
         class: None,
+        cause: None,
     })
     .unwrap();
     let w = d.world().unwrap();

@@ -1067,6 +1067,102 @@ struct EditProposalSheet: View {
     }
 }
 
+/// The wand's popup (#2082): Review (default) starts an Opus review of the pipeline in the chat;
+/// Quick idea is the one-line box. Where there are no agent sessions it is the box alone.
+struct ImprovePopup: View {
+    enum Tab: Hashable { case review, quick }
+    @Environment(\.theme) var theme
+    @Environment(\.features) var features
+    let model: MonitorModel
+    @Binding var isPresented: Bool
+    /// False on the phone, which has no agent sessions whatever its environment says.
+    var allowsReview = true
+    @State private var tab = Tab.review
+
+    var body: some View {
+        if !allowsReview || !features.agentSessions {
+            ImproveSheet(model: model, isPresented: $isPresented)
+        } else {
+            VStack(spacing: 0) {
+                Picker("", selection: $tab) {
+                    Text("Review").tag(Tab.review)
+                    Text("Quick idea").tag(Tab.quick)
+                }
+                .pickerStyle(.segmented).labelsHidden()
+                .padding([.horizontal, .top], theme.spacingLarge)
+                .accessibilityIdentifier("improve:tabs")
+                switch tab {
+                case .review: ReviewTab(model: model, isPresented: $isPresented)
+                case .quick: ImproveSheet(model: model, isPresented: $isPresented)
+                }
+            }
+            .onAppear { if model.reviewPopup == nil { model.beginReview() } }
+            .onDisappear { model.cancelReview() }
+        }
+    }
+}
+
+/// The Review tab: the draft prompt in a large field, the choice, Cancel and Start.
+struct ReviewTab: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        let p = model.reviewPopup ?? ReviewPopup()
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text("Review the pipeline").font(theme.title())
+            Text("Starts a chat in which the agent reviews MASON and proposes tickets. Nothing is sent until you press Start.")
+                .font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true)
+            if let open = p.openSession {
+                HStack {
+                    Text("A review chat is already open.")
+                    Button("Open it") { model.openReviewChat(); isPresented = false }
+                        .accessibilityIdentifier("review:open")
+                }
+            }
+            TextEditor(text: Binding(get: { p.prompt }, set: { model.reviewPopup?.prompt = $0 }))
+                .font(theme.body()).frame(minHeight: 260)
+                .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
+                .accessibilityIdentifier("review:prompt")
+            if let c = model.chatChoices, !c.accounts.isEmpty {
+                HStack(spacing: theme.spacing) {
+                    Text(Self.choiceLine(p, c)).font(theme.small()).foregroundStyle(theme.muted)
+                        .accessibilityIdentifier("review:choice")
+                    ChoiceMenu(
+                        choices: c, account: p.account, model: p.model, effort: p.effort,
+                        onAccount: { model.reviewPopup?.choose(account: $0, in: c) },
+                        onModel: { model.reviewPopup?.model = $0 },
+                        onEffort: { model.reviewPopup?.effort = $0 })
+                }
+            }
+            if let e = p.error {
+                Text(e).font(theme.small()).foregroundStyle(theme.attention).accessibilityIdentifier("review:error")
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { model.cancelReview(); isPresented = false }
+                    .accessibilityIdentifier("review:cancel")
+                Button("Start") { model.startReview() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!p.canStart)
+                    .accessibilityIdentifier("review:start")
+            }
+        }
+        .padding(theme.spacingLarge)
+        .sheetWidth(640)
+        .onChange(of: model.reviewPopup == nil) { _, gone in if gone && model.ownerSessionDialog != nil { isPresented = false } }
+    }
+
+    /// "work (claude) · opus · medium": what Start would use.
+    static func choiceLine(_ p: ReviewPopup, _ c: ChatChoices) -> String {
+        var parts = [c.account(p.account)?.label ?? p.account]
+        parts.append(ChatChoices.modelLabel(p.model, defaultModel: c.account(p.account)?.defaultModel ?? ""))
+        if p.showsEffort(c) { parts.append(p.effort.isEmpty ? "default effort" : p.effort) }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// "Improve the pipeline": type what MASON should change about itself.
 struct ImproveSheet: View {
     @Environment(\.theme) var theme

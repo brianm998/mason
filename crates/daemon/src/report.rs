@@ -193,6 +193,7 @@ impl Collector {
                 task,
                 reason,
                 class,
+                ..
             } if inw => {
                 let p = self.project_of(task);
                 *self.failed.entry((day_of(at), p)).or_default() += 1;
@@ -846,6 +847,7 @@ mod tests {
                     task: TaskId(1),
                     reason: "the step host was lost 3 times".into(),
                     class: Some(FailClass::Outside),
+                    cause: None,
                 },
             ),
         ];

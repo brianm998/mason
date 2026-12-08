@@ -185,6 +185,9 @@ pub struct LandingConfig {
     /// test finds reds and files tickets; it does not decide what may be skipped. Still accepted
     /// so existing files parse.
     pub narrow_past_red: bool,
+    /// `llm_blame` (#2100): before a red that the ladder could not pin sends every task back, a
+    /// light LLM session may name the one task (or pair) to send back. Off unless set.
+    pub llm_blame: bool,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
@@ -237,6 +240,7 @@ impl Default for LandingConfig {
             full_test_max_age: None,
             request_full_test: true,
             narrow_past_red: false,
+            llm_blame: false,
             verify: Verify::Before,
             ignored: vec![],
         }
@@ -317,6 +321,7 @@ const TOP: &[&str] = &[
     "full_test_max_age",
     "request_full_test",
     "narrow_past_red",
+    "llm_blame",
     "verify",
 ];
 
@@ -396,6 +401,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "request_full_test" => match v.as_bool() {
                 Some(b) => c.request_full_test = b,
                 None => p.push("request_full_test: must be true or false".into()),
+            },
+            "llm_blame" => match v.as_bool() {
+                Some(b) => c.llm_blame = b,
+                None => p.push("llm_blame: must be true or false".into()),
             },
             "narrow_past_red" => match v.as_bool() {
                 Some(b) => c.narrow_past_red = b,
@@ -791,6 +800,13 @@ mod tests {
         assert!(c.narrow_past_red);
         assert!(parse("request_full_test = \"no\"\n").is_err());
         assert!(parse("narrow_past_red = 1\n").is_err());
+    }
+
+    #[test]
+    fn llm_blame_is_off_until_set() {
+        assert!(!parse("").unwrap().llm_blame);
+        assert!(parse("llm_blame = true\n").unwrap().llm_blame);
+        assert!(parse("llm_blame = 1\n").is_err());
     }
 
     #[test]

@@ -2447,6 +2447,7 @@ mod tests {
             StepKind::Triage,
             StepKind::Critique,
             StepKind::Refine,
+            StepKind::Judge,
         ] {
             let c = a.build_command(&spec(kind), None).unwrap();
             let at = |flag: &str| c.args.iter().position(|x| x == flag).unwrap();

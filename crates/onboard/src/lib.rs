@@ -10,6 +10,7 @@
 //! [`Validator`] the caller passes in (the daemon's own parser), with a TOML-level default.
 
 pub mod adopt;
+pub mod create;
 pub mod detect;
 pub mod land;
 pub mod questions;

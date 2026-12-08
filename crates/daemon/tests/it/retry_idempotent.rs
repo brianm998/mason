@@ -61,6 +61,7 @@ fn failed_task(d: &Arc<Daemon>) -> TaskId {
         task: x,
         reason: "r".into(),
         class: None,
+        cause: None,
     })
     .unwrap();
     x
