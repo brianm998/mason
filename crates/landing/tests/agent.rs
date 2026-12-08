@@ -80,7 +80,6 @@ impl ConflictAgent for Fake {
 struct Fx {
     _d: tempfile::TempDir,
     root: PathBuf,
-    origin: PathBuf,
     repo: PathBuf,
     int_wt: PathBuf,
 }
@@ -99,7 +98,6 @@ impl Fx {
         sh(&repo, &["push", "-q", "origin", "main"]);
         Fx {
             int_wt: root.join("int"),
-            origin,
             repo,
             root,
             _d: d,
