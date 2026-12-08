@@ -586,7 +586,18 @@ struct BannersView: View {
                 .accessibilityIdentifier(row.uiID + "-text")
                 .probe(row.uiID + "-text")
             if row.clientID == "daemon-update" { adviceView }
-            if let button = row.button { Button(button) { press(row) }.accessibilityIdentifier(row.uiID) }
+            if let button = row.button {
+                let working = row.uiID.hasPrefix("notice:") && model.noticeWorking
+                Button(working ? "Working…" : button) { press(row) }.disabled(working).accessibilityIdentifier(row.uiID)
+            }
+            if row.uiID.hasPrefix("notice:"), let result = model.noticeResult {
+                Text(result).font(theme.body(.medium)).foregroundStyle(theme.muted).lineLimit(1)
+                    .accessibilityIdentifier("notice-result")
+                    .task(id: result) {
+                        try? await Task.sleep(nanoseconds: 6_000_000_000)
+                        if model.noticeResult == result { model.noticeResult = nil }
+                    }
+            }
         }
         .accessibilityIdentifier(row.button == nil ? row.uiID : row.uiID + "-banner")
     }
@@ -627,7 +638,9 @@ struct BannersView: View {
         case .push: if let b { model.chooseSSHKey(project: MonitorModel.pushAuthProject(b)) }
         case .health: if let b { model.openOwnerSession(b.session) }
         default:
-            if row.kind == .banner, let b, !b.target.isEmpty, let url = URL(string: b.target) {
+            if row.kind == .banner, let b, MonitorModel.noticeActPath(b.action) != nil {
+                model.actOnNotice(b.action)
+            } else if row.kind == .banner, let b, !b.target.isEmpty, let url = URL(string: b.target) {
                 model.open(url: url)
             } else if row.clientID == "daemon-update" {
                 if model.downloadURL.isEmpty { model.pressUpdateDaemon() } else { model.openDownloadPage() }

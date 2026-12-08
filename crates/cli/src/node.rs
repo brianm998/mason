@@ -136,6 +136,21 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
             if let Some(cmd) = signing_unlock_command(&r["signing"]) {
                 println!("to unlock it, run on this Mac as an administrator:\n{cmd}");
             }
+            for sl in r["build_dirs"].as_array().into_iter().flatten() {
+                for dd in sl["dirs"].as_array().into_iter().flatten() {
+                    let mb = dd["deps_bytes"].as_u64().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+                    println!(
+                        "build dir {} {}: deps {mb:.1} MB{}",
+                        s(&sl["slot"]),
+                        s(&dd["path"]),
+                        if dd["over_limit"] == true {
+                            "  WARNING: over the limit, renamed aside before the next job there"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
             println!("serving as a node: {}", r["serving"]);
             println!("settings in force: {}", r["settings"]);
             let cs = r["coordinators"].as_array().cloned().unwrap_or_default();

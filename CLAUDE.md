@@ -35,6 +35,9 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   its `daemon.json`.
 - Don't add a line to `scripts/exit/weights.txt` for a new exit script: unknown scripts weigh 60 and
   `record-exit-weights.sh` measures them; appending there makes batch-mates conflict.
+- An exit-scripts `FAIL sN (not run: out of time; ...)` is not a failure: run the check again to
+  continue (or resubmit unchanged and say so); never rework the change for it, and treat only
+  scripts that ran and failed, and are not known red at the base, as yours.
 
 ## Stage notes and decision records
 

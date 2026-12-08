@@ -156,6 +156,23 @@ extension MonitorModel {
         return updateError ?? "A newer monitor is available (\(String(latestMonitor.prefix(8))))."
     }
 
+    /// `/notices/<project>/<name>/act` for an action `notice:<project>/<name>`; nil for any other action.
+    public static func noticeActPath(_ action: String) -> String? {
+        guard action.hasPrefix("notice:") else { return nil }
+        let rest = action.dropFirst("notice:".count)
+        let parts = rest.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+        return "/notices/\(rest)/act"
+    }
+
+    /// Press an extension notice's button: run its action on the daemon.
+    public func actOnNotice(_ action: String) {
+        guard canAct, let path = Self.noticeActPath(action), !noticeWorking else { return }
+        noticeWorking = true
+        noticeResult = nil
+        raw("POST", path, json: "{}", id: "notice-act")
+    }
+
     /// Every notification now showing or dismissed, in display order.
     public func allNotificationRows() -> [NotificationRow] {
         var rows: [NotificationRow] = []
@@ -205,8 +222,13 @@ extension MonitorModel {
                 }
             default:
                 // A banner that says where it leads (#1259) has an Open button that follows it.
-                rows.append(NotificationRow(key: key, kind: .banner, uiID: "banner:\(i)", text: b.text,
-                                            button: b.target.isEmpty ? nil : "Open", icon: icon, daemonKind: b.kind,
+                // An extension notice (s1789): its own button runs the extension's action.
+                let notice = Self.noticeActPath(b.action) != nil
+                let button: String? = notice
+                    ? (canAct ? (b.actionLabel.isEmpty ? "Open" : b.actionLabel) : nil)
+                    : (b.target.isEmpty ? nil : "Open")
+                rows.append(NotificationRow(key: key, kind: .banner, uiID: notice ? b.action : "banner:\(i)", text: b.text,
+                                            button: button, icon: icon, daemonKind: b.kind,
                                             bannerIndex: i, collapsed: [], issue: nil, clientID: nil))
             }
         }

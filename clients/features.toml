@@ -853,3 +853,11 @@ ios_reason = "Not in the first pass (#1714): the phone layout's task page does n
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no task page controls for it yet"
 platform_reason = "The desktop monitors first (#1714); the phone apps get it when the owner asks for it"
+
+[feature.extension-notice-action]
+description = "An extension's notice row has a button that runs its action"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"

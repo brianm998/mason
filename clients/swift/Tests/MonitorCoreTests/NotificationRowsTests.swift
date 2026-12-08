@@ -248,3 +248,61 @@ final class NotificationLevelTests: XCTestCase {
         #endif
     }
 }
+
+/// s1789: an extension notice's banner has its own button.
+@MainActor
+final class NoticeActionRowsTests: XCTestCase {
+    private func model(owner: Bool, _ b: Mason_V1_Banner) -> MonitorModel {
+        let m = MonitorModel(preferences: MemoryPreferences())
+        m.connected = true
+        m.isOwner = owner
+        var h = HeaderView()
+        h.banners = [b]
+        m.header = h
+        return m
+    }
+
+    private func notice() -> Mason_V1_Banner {
+        var b = Mason_V1_Banner()
+        b.kind = "extension"
+        b.level = "action"
+        b.text = "2 horizon submissions to review"
+        b.action = "notice:star/horizon-review"
+        b.actionLabel = "Review"
+        return b
+    }
+
+    func testNoticeBannerHasItsButtonAndUiID() {
+        let rows = model(owner: true, notice()).notificationRows()
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].button, "Review")
+        XCTAssertEqual(rows[0].uiID, "notice:star/horizon-review")
+    }
+
+    func testNoticeButtonFallsBackToOpen() {
+        var b = notice()
+        b.actionLabel = ""
+        XCTAssertEqual(model(owner: true, b).notificationRows()[0].button, "Open")
+    }
+
+    func testReadOnlyViewerGetsNoButton() {
+        XCTAssertNil(model(owner: false, notice()).notificationRows()[0].button)
+    }
+
+    func testTargetOnlyBannerIsUnchanged() {
+        var b = Mason_V1_Banner()
+        b.kind = "tracker"
+        b.level = "action"
+        b.text = "stopped"
+        b.target = "mason://landing"
+        let row = model(owner: true, b).notificationRows()[0]
+        XCTAssertEqual(row.button, "Open")
+        XCTAssertEqual(row.uiID, "banner:0")
+    }
+
+    func testActPath() {
+        XCTAssertEqual(MonitorModel.noticeActPath("notice:star/horizon-review"), "/notices/star/horizon-review/act")
+        XCTAssertNil(MonitorModel.noticeActPath("notice:star"))
+        XCTAssertNil(MonitorModel.noticeActPath(""))
+    }
+}

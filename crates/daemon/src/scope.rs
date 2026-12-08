@@ -223,8 +223,21 @@ pub fn narrow_for(
     narrow_noted(wt, paths, tests, smoke, named).map(|(n, _)| n)
 }
 
+/// [`narrow_for`] for a task's own checks and test step: the finer selection of
+/// [`crate::affected::select_with`]. The landing batch uses [`narrow_for`].
+pub fn narrow_for_fine(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+) -> Result<Narrow, String> {
+    narrow_noted_fine(wt, paths, tests, smoke, named).map(|(n, _)| n)
+}
+
 /// [`narrow_for`] with the notes on how each narrowed test binary's tests were picked
-/// ("mason-daemon/it: 7 of 983 tests, by the coverage map of 1a2b3c4").
+/// ("mason-daemon/it: 7 of 983 tests, by the coverage map of 1a2b3c4 (5 from changed
+/// functions)"), the first one the sum of them all.
 pub fn narrow_noted(
     wt: &Path,
     paths: &[String],
@@ -233,6 +246,17 @@ pub fn narrow_noted(
     named: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
     narrow_budgeted(wt, paths, tests, smoke, named, None).map(|(n, notes, _)| (n, notes))
+}
+
+/// [`narrow_noted`] for a task's own checks (see [`narrow_for_fine`]).
+pub fn narrow_noted_fine(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+) -> Result<(Narrow, Vec<String>), String> {
+    narrow_with(wt, paths, tests, smoke, named, None, true).map(|(n, notes, _)| (n, notes))
 }
 
 /// [`narrow_noted`] with a time budget on the map's impact picks; also gives the picks the budget
@@ -244,6 +268,19 @@ pub fn narrow_budgeted(
     smoke: bool,
     named: &str,
     budget: Option<&crate::affected::Budget>,
+) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
+    narrow_with(wt, paths, tests, smoke, named, budget, false)
+}
+
+/// [`narrow_budgeted`], with the finer selection when `fine` (a task's checks and test step).
+pub fn narrow_with(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+    budget: Option<&crate::affected::Budget>,
+    fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
     if !tests {
         return changed_packages(wt, paths)
@@ -286,7 +323,7 @@ pub fn narrow_budgeted(
         .ok()
         .map(|b| b.trim().to_string());
     let old = |p: &str| old_text(wt, base.as_deref(), p);
-    let picked = crate::affected::select_budgeted(
+    let picked = crate::affected::select_with(
         &pkgs,
         paths,
         &files,
@@ -295,6 +332,7 @@ pub fn narrow_budgeted(
         named,
         cov.as_ref(),
         budget,
+        fine,
     );
     let mut groups = match picked {
         crate::affected::Pick::Some(g) => g,
@@ -306,7 +344,12 @@ pub fn narrow_budgeted(
             raw = crate::affected::add_smoke(&mut groups, &text);
         }
     }
-    let notes: Vec<String> = groups.values().flat_map(|g| g.notes.clone()).collect();
+    let mut notes: Vec<String> = groups.values().flat_map(|g| g.notes.clone()).collect();
+    let bins: Vec<crate::affected::BinPick> =
+        groups.values().flat_map(|g| g.picks.clone()).collect();
+    if !bins.is_empty() {
+        notes.insert(0, crate::affected::summary(&bins));
+    }
     let deferred: Vec<String> = groups.values().flat_map(|g| g.deferred.clone()).collect();
     let mut runs = crate::affected::render(&groups);
     runs.extend(raw);

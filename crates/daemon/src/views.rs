@@ -496,6 +496,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn why_waiting(&self, t: &Task) -> String {
+        // A session waiting at a provider limit says so, with when it should pass (task 1645).
+        if let Some(l) = crate::moves::line(self.d, t.id.0) {
+            return l;
+        }
         if let Some(i) = self.own_command(t) {
             return i.sentence;
         }
