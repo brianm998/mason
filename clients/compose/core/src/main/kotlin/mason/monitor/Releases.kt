@@ -84,12 +84,38 @@ object Releases {
         }
     }
 
-    /** The gear: enabled only on a configured project. #1703 and #1692 fill what it opens for the other states. */
+    /**
+     * The gear: on a configured project it opens the Pipeline editor, on one with no releases it asks whether to
+     * start the setup chat (#1692). While a setup is under way the card's Open chat button is the way in.
+     */
     fun gear(setup: SetupState): Gear = when (setup) {
         SetupState.SETUP_CONFIGURED -> Gear(true, "Release settings")
         SetupState.SETUP_SETTING_UP -> Gear(false, "Setting up")
-        else -> Gear(false, "Not set up")
+        else -> Gear(true, "Set up releases")
     }
+
+    /** The status line of a card that is not configured. */
+    fun statusText(setup: SetupState): String = if (setup == SetupState.SETUP_SETTING_UP) "Setting up" else "Not set up"
+
+    /** What the confirmation asks (#1692). */
+    fun confirmSetupText(project: String): String =
+        "This will start an LLM session to help set up releases for $project. Continue?"
+
+    /** The setup steps of a card being set up with their states, from the daemon's `outlook` line. */
+    fun setupProgress(t: TrainReleases): List<Pair<String, String>> {
+        if (t.setup != SetupState.SETUP_SETTING_UP) return emptyList()
+        return t.outlook.split(" · ").mapNotNull { part ->
+            val kv = part.split(": ")
+            if (kv.size == 2) kv[0] to kv[1] else null
+        }
+    }
+
+    /** The open release-setup session of [project], from the header's active sessions. */
+    fun setupSession(sessions: List<mason.v1.ActiveSession>, project: String): Long? =
+        sessions.firstOrNull { it.kind == "release-setup" && it.label == "Release setup: $project" }?.id
+
+    fun setupOpenId(project: String) = "releases-setup-open:$project"
+    fun setupProgressId(project: String) = "releases-setup-progress:$project"
 
     /** Release now: on only when the daemon says so, else its reason. */
     fun releaseNow(t: TrainReleases): ReleaseNowState {
@@ -118,12 +144,35 @@ object Releases {
     fun cardId(project: String) = "releases-card:$project"
 }
 
-/** The one hook behind every gear: a configured project opens the release settings sheet; #1692 replaces the rest. */
+/**
+ * The one hook behind every gear: a configured project opens the release settings sheet; one with no releases asks
+ * first (`releaseSetupAsk`, #1692).
+ */
 fun MonitorModel.openReleaseSetup(setup: SetupState): Boolean {
     if (!Releases.gear(setup).enabled) return false
-    releaseTriggerDiff = null
-    releaseTriggerNotice = null
-    releaseSettingsOpen = true
+    if (setup == SetupState.SETUP_CONFIGURED) {
+        releaseTriggerDiff = null
+        releaseTriggerNotice = null
+        releaseSettingsOpen = true
+    } else {
+        if (project.isEmpty()) return false
+        releaseSetupAsk = project
+    }
+    return true
+}
+
+/** The answer to the confirmation: Yes starts the setup session, No does nothing. */
+fun MonitorModel.confirmReleaseSetup(yes: Boolean) {
+    val p = releaseSetupAsk ?: return
+    releaseSetupAsk = null
+    if (!yes) return
+    send(mason.v1.Command(release = mason.v1.ReleaseCommand(action = "setup-start", project = p)))
+}
+
+/** The card's Open chat button: the project's setup session, when the header lists one. */
+fun MonitorModel.openReleaseSetupChat(p: String): Boolean {
+    val id = Releases.setupSession(header?.active_sessions ?: emptyList(), p) ?: return false
+    openOwnerSession(id)
     return true
 }
 

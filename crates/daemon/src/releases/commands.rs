@@ -820,6 +820,11 @@ pub fn ws_call(
                 "ci_override": f.ci_override,
             })),
         ),
+        "setup-start" | "setup-open" => (
+            "POST",
+            format!("/releases/setup/{}", &action[6..]),
+            Some(json!({"project": f.project})),
+        ),
         "cancel" | "retry" | "watch" => (
             "POST",
             format!("/releases/{}/{action}", enc(&need_id()?)),
