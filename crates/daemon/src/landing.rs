@@ -1794,6 +1794,11 @@ fn form_and_start(
     (left, next_wait)
 }
 
+/// Why a batch gave up on a base that kept moving under it.
+fn base_busy_note(max_fold: u32) -> String {
+    format!("the base moved more than {max_fold} times while landing")
+}
+
 /// How long the project is still held for the network, if it is: at the time to look, a fetch
 /// of the base is tried, and one that works ends the hold.
 fn network_held(d: &Arc<Daemon>, pid: ProjectId) -> Option<Duration> {
@@ -2661,6 +2666,9 @@ impl Runner {
         // Tasks that conflict only with batch-mates: they stay in landing and wait for
         // the next batch (decision 0162).
         let mut deferred: Vec<u64> = vec![];
+        // Set when the base kept moving under the batch: contention, not a fault of the change.
+        let mut base_busy: Option<String> = None;
+        let mut keep_now: Vec<u64> = vec![];
         // A parked task goes back to development at once, not when the batch ends: a
         // batch may wait hours for a review it needs.
         let mut delivered: HashSet<u64> = HashSet::new();
@@ -3775,10 +3783,8 @@ impl Runner {
                                 deferred.push(t.id);
                             }
                         }
-                        break Err(format!(
-                            "the base moved more than {} times while landing",
-                            self.cfg.max_fold
-                        ));
+                        base_busy = Some(base_busy_note(self.cfg.max_fold));
+                        break Err(base_busy_note(self.cfg.max_fold));
                     }
                     Ok(PrEnd::ChangesRequested) | Ok(PrEnd::Closed(_)) => {
                         let why = match end_reason(&end) {
@@ -3818,10 +3824,8 @@ impl Runner {
                             deferred.push(t.id);
                         }
                     }
-                    break Err(format!(
-                        "the base moved more than {} times while landing",
-                        self.cfg.max_fold
-                    ));
+                    base_busy = Some(base_busy_note(self.cfg.max_fold));
+                    break Err(base_busy_note(self.cfg.max_fold));
                 }
                 Ok(Ok(Finish::LocalBaseCheckedOut(path))) => {
                     break Err(format!(
@@ -3863,6 +3867,15 @@ impl Runner {
             .take();
         let mut outcome = outcome;
         let mut held = false;
+        // The base kept moving under the batch (other batches landed meanwhile): nothing is
+        // wrong with it. Its tasks are already queued again, so the batch ends as yielded, with
+        // the reason in its note, not as failed. A task that was marked Land now keeps the mark.
+        if let (true, Some(why)) = (outcome.is_err(), base_busy.take()) {
+            held = true;
+            keep_now = deferred.clone();
+            note = format!("{why}; its tasks are back in the queue");
+            outcome = Ok(());
+        }
         if let (true, Some((why, wait))) = (outcome.is_err(), offline) {
             held = true;
             for t in &active {
@@ -3950,7 +3963,10 @@ impl Runner {
         let was_ok = outcome.is_ok();
         let all_ids: Vec<u64> = ids.clone();
         // Land now is for this batch: a task it did not land goes back to the ordinary queue.
-        for id in all_ids.iter().filter(|i| !landed.contains(i)) {
+        for id in all_ids
+            .iter()
+            .filter(|i| !landed.contains(i) && !keep_now.contains(i))
+        {
             if d.store.landing_flag(*id).ok().flatten().as_deref()
                 == Some(crate::suites::LAND_NOW_RUNNING)
             {

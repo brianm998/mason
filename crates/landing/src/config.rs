@@ -678,7 +678,10 @@ mod tests {
         assert_eq!(c.resolve.migrations, vec!["a".to_string()]);
         assert_eq!(c.ignored.len(), 3, "{:?}", c.ignored);
         assert!(c.ignored[0].contains("`future_key`") && c.ignored[0].contains("newer MASON"));
-        assert!(c.ignored.iter().any(|w| w.contains("tier[0]") && w.contains("`next_thing`")));
+        assert!(c
+            .ignored
+            .iter()
+            .any(|w| w.contains("tier[0]") && w.contains("`next_thing`")));
         assert!(c.ignored.iter().any(|w| w.contains("`fancy`")));
         // The strict parse, for editing and init, still refuses all of them.
         let e = parse(text).unwrap_err();
@@ -691,7 +694,11 @@ mod tests {
         assert!(parse_lenient("verify = \"later\"\n").is_err());
         assert!(parse_lenient("not toml [").is_err());
         let c = parse_lenient("modee = \"direct\"\n").unwrap();
-        assert!(c.ignored[0].contains("did you mean `mode`"), "{:?}", c.ignored);
+        assert!(
+            c.ignored[0].contains("did you mean `mode`"),
+            "{:?}",
+            c.ignored
+        );
         assert!(parse("modee = \"direct\"\n").unwrap_err()[0].contains("did you mean"));
     }
 
