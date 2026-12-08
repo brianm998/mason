@@ -201,7 +201,15 @@ struct Outcome {
 }
 
 fn rehearse(f: &Fixture) -> Outcome {
-    let s = Scratch::new("true", json!({"steps": {"release-setup": f.turns.clone()}}));
+    // An open task stays open: its explore step holds until the rehearsal ends.
+    let gate = tempfile::tempdir().unwrap();
+    let gate_file = gate.path().join("go");
+    let hold =
+        json!([{"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate_file.display())}]);
+    let s = Scratch::new(
+        "true",
+        json!({"steps": {"release-setup": f.turns.clone(), "explore": [hold]}}),
+    );
     // The canary sits in the environment the agent runs with.
     {
         use std::io::Write;
@@ -284,6 +292,7 @@ fn rehearse(f: &Fixture) -> Outcome {
     for (n, _) in opened.iter().zip(&f.open) {
         assert!(linked.contains(n), "#{n} should be linked");
     }
+    std::fs::write(&gate_file, "").unwrap();
     Outcome {
         filed,
         linked,
