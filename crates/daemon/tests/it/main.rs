@@ -51,6 +51,7 @@ mod deadline_extension;
 mod debt_moot;
 mod definitions;
 mod deps_schedule;
+mod develop_red;
 mod diagnose_answer;
 mod diagnose_cause;
 mod diagnose_retry;

@@ -509,7 +509,7 @@ pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<Lat
         .workflows
         .values()
         .flat_map(|w| w.jobs.values())
-        .filter(|j| j.red && j.freeze)
+        .filter(|j| j.red && j.freeze && !rules::names_tests(j))
         .map(|j| j.last_red.clone())
         .max_by_key(|r| r.at_ms)
         .unwrap_or_default();
@@ -1417,6 +1417,11 @@ pub fn view(d: &Daemon, pid: ProjectId) -> Value {
         .find(|f| f.project == p.id && f.source == "ci")
         .map(|f| json!({"reason": f.reason, "fix_task": f.fix_task, "since": f.since}));
     let held = held_view(&s.state, &r);
+    // Gate jobs red on the base with their failing tests named: landing goes on and excuses them.
+    let continues: Vec<Value> = rules::landing_continues(&s.state)
+        .into_iter()
+        .map(|(k, t)| json!({"job": k, "task": t}))
+        .collect();
     let timeouts: Vec<Value> = rules::timeouts(&s.state, &r)
         .into_iter()
         .map(|(k, n, filed)| json!({"job": k, "timed_out_runs": n, "agreement": r.agreement, "filed": filed}))
@@ -1434,6 +1439,7 @@ pub fn view(d: &Daemon, pid: ProjectId) -> Value {
         "timeouts": timeouts,
         "filed": filed,
         "freeze": freeze,
+        "landing_continues": continues,
         "error": s.error,
         "checked_at": s.checked_at,
     })

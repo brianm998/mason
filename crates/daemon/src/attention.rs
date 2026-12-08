@@ -1109,10 +1109,17 @@ fn freeze_alerts(d: &Daemon, w: &mason_engine::World) -> Vec<(String, String, St
         .into_iter()
         .map(|f| {
             let mins = now.saturating_sub(f.since) / 60_000;
-            let mut text = format!(
-                "{}: the base is frozen, only the fix may land ({}; frozen {mins} min)",
-                f.project, f.reason
-            );
+            let mut text = if f.source == "ci" {
+                format!(
+                    "{}: the base is red and names no failing test, so landing holds and only the fix may land ({}; held {mins} min)",
+                    f.project, f.reason
+                )
+            } else {
+                format!(
+                    "{}: the base is frozen, only the fix may land ({}; frozen {mins} min)",
+                    f.project, f.reason
+                )
+            };
             let fix = f.fix_task.and_then(|n| w.tasks.get(&TaskId(n)));
             match (f.fix_task, fix) {
                 (Some(n), Some(t)) => {
