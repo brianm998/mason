@@ -295,7 +295,12 @@ pub fn develop_prompt(
          is missing there (exit 127, \"not found\", \"SDK location not found\", a `*-MISSING` \
          preflight), that is the node's environment, not your change: do not edit code or suite \
          commands for it; file one MASON-project proposal naming the node and the tool, and ask \
-         once to re-run the step on this Mac.",
+         once to re-run the step on this Mac. When a failure needs one suite run on another \
+         machine (a node, GitHub), use run_check with `suite` (a suite of the test step, whatever \
+         its level) and `tests` (1 to 20 filters): it runs only those tests on that suite's own \
+         machine, on your worktree with uncommitted edits, and answers with the suite's output; it \
+         is a diagnostic and never counts as a green. Ask the owner only for what no suite can \
+         do (hardware, accounts, physical access).",
         progress = PROGRESS_LINE,
         proj = p.id,
         task_text = fenced(&format!("TASK #{task}: {title}"), trust, body),

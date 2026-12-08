@@ -1488,13 +1488,76 @@ mod tests {
         ]
     }
 
+    /// No wildcard arm: a new `EventKind` variant fails to compile here until
+    /// it is listed, which is the reminder to add a sample to `samples()`.
+    fn every_variant_is_listed(k: &EventKind) {
+        match k {
+            EventKind::ProjectRegistered { .. } => {}
+            EventKind::ProjectRenamed { .. } => {}
+            EventKind::TaskFiled { .. } => {}
+            EventKind::OwnerActionFiled { .. } => {}
+            EventKind::OwnerActionTicked { .. } => {}
+            EventKind::Approved { .. } => {}
+            EventKind::Rejected { .. } => {}
+            EventKind::Deferred { .. } => {}
+            EventKind::Undeferred { .. } => {}
+            EventKind::Admitted { .. } => {}
+            EventKind::StepSucceeded { .. } => {}
+            EventKind::SentBack { .. } => {}
+            EventKind::ExplorationRequested { .. } => {}
+            EventKind::ExploreAnyway { .. } => {}
+            EventKind::QuestionAsked { .. } => {}
+            EventKind::Answered { .. } => {}
+            EventKind::ReviewCapped { .. } => {}
+            EventKind::ReviewCapAccepted { .. } => {}
+            EventKind::StepFailed { .. } => {}
+            EventKind::Retried { .. } => {}
+            EventKind::Repinned { .. } => {}
+            EventKind::Canceled { .. } => {}
+            EventKind::ClosedNoChange { .. } => {}
+            EventKind::Paused { .. } => {}
+            EventKind::Resumed { .. } => {}
+            EventKind::WaitStarted { .. } => {}
+            EventKind::WaitEnded { .. } => {}
+            EventKind::BlockerAdded { .. } => {}
+            EventKind::BlockerRemoved { .. } => {}
+            EventKind::BlockersChanged { .. } => {}
+            EventKind::Reopened { .. } => {}
+            EventKind::Revived { .. } => {}
+            EventKind::TrackerEdited { .. } => {}
+            EventKind::ReleaseBuildCreated { .. } => {}
+            EventKind::ReleaseStepStarted { .. } => {}
+            EventKind::ReleaseStepDone { .. } => {}
+            EventKind::ReleaseStepFailed { .. } => {}
+            EventKind::ReleaseStepSkipped { .. } => {}
+            EventKind::ReleaseProviderRunAttached { .. } => {}
+            EventKind::ReleaseArtifactRecorded { .. } => {}
+            EventKind::ReleaseAssetRecorded { .. } => {}
+            EventKind::ReleaseNotesDrafted { .. } => {}
+            EventKind::ReleaseNotesEdited { .. } => {}
+            EventKind::ReleaseOutcomeRecorded { .. } => {}
+            EventKind::ReleaseCancelled { .. } => {}
+            EventKind::ReleaseVisibilityChanged { .. } => {}
+            EventKind::IntakeDecided { .. } => {}
+            EventKind::ReleasePlanCreated { .. } => {}
+            EventKind::ReleasePlanMembersChanged { .. } => {}
+            EventKind::ReleasePlanCardRaised { .. } => {}
+            EventKind::ReleasePlanCardAnswered { .. } => {}
+            EventKind::ReleasePlanStarting { .. } => {}
+            EventKind::ReleasePlanBuildStarted { .. } => {}
+            EventKind::ReleasePlanCancelled { .. } => {}
+            EventKind::Tick => {}
+        }
+    }
+
     #[test]
     fn every_event_kind_round_trips() {
         let all = samples();
+        all.iter().for_each(every_variant_is_listed);
         let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 57, "one sample per EventKind variant");
+        assert_eq!(kinds.len(), 55, "one sample per EventKind variant");
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");

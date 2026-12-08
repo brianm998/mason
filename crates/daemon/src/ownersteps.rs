@@ -52,8 +52,56 @@ fn parse_stored(text: &str) -> Vec<OwnerStep> {
         .collect()
 }
 
+/// When a step on a node names the task's branch, push that branch to the project's remote so
+/// the node can fetch it. The problems say why that could not be done.
+pub fn ensure_branch(d: &Daemon, task: TaskId, steps: &[OwnerStep]) -> Vec<String> {
+    let Ok(w) = d.world() else { return vec![] };
+    let Some(p) = w.tasks.get(&task).and_then(|t| d.project(t.project)) else {
+        return vec![];
+    };
+    let branch = p.branch(task.0);
+    let names = |s: &OwnerStep| s.run.contains(&branch);
+    if !steps
+        .iter()
+        .any(|s| !card::STEP_HOSTS.contains(&s.host.as_str()) && names(s))
+    {
+        return vec![];
+    }
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let pushed = match &p.remote {
+        Some(r) => {
+            mason_landing::git::run(&p.path, &["push", "--porcelain", "--force", r, &refspec])
+                .map_err(|e| e.to_string())
+        }
+        None => Err("the project has no remote".to_string()),
+    };
+    match pushed {
+        Ok(_) => vec![],
+        Err(e) => vec![format!(
+            "steps: branch not on the remote; push it or give the steps another way ({branch}: {e})"
+        )],
+    }
+}
+
 /// Have `contract` check each `owner_steps` host against the registered nodes.
 pub fn attach_hosts(contract: &mason_adapter_api::ContractHandle, d: &Arc<Daemon>) {
+    attach_hosts_for(contract, d, None)
+}
+
+/// As [`attach_hosts`]; with a task, a step naming its branch gets the branch pushed.
+pub fn attach_hosts_for(
+    contract: &mason_adapter_api::ContractHandle,
+    d: &Arc<Daemon>,
+    task: Option<TaskId>,
+) {
+    if let Some(task) = task {
+        let weak = Arc::downgrade(d);
+        contract.set_steps_hook(Arc::new(move |steps| {
+            weak.upgrade()
+                .map(|d| ensure_branch(&d, task, steps))
+                .unwrap_or_default()
+        }));
+    }
     let weak = Arc::downgrade(d);
     contract.set_host_lister(Arc::new(move || {
         weak.upgrade().map(|d| node_names(&d)).unwrap_or_default()
@@ -321,7 +369,12 @@ pub fn revise(d: &Arc<Daemon>, session: u64, args: &Value) -> Result<String, Str
     }
     let mut problems = vec![];
     let steps = card::parse_steps(args.get("steps"), "steps", &mut problems);
-    problems.extend(card::unknown_hosts(&steps, &node_names(d), "steps"));
+    let nodes = node_names(d);
+    problems.extend(card::unknown_hosts(&steps, &nodes, "steps"));
+    problems.extend(card::node_step_gaps(&steps, &nodes, "steps"));
+    if problems.is_empty() {
+        problems.extend(ensure_branch(d, task, &steps));
+    }
     if steps.is_empty() {
         problems.push("steps: at least one step".into());
     }

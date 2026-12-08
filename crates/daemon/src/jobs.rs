@@ -1805,6 +1805,7 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         id_prefix: format!("t{}r{}-repair-check", c.task.0, c.run.0),
         log_dir: c.task_dir(),
         suites: DevSuites::of(&c.def, c.project.base_ref()),
+        diag: DevSuites::of_step(&c.def, c.project.base_ref()),
         task: c.task.0,
         run: c.run.0,
         base_fold: None,
@@ -2291,6 +2292,9 @@ struct TestChecks {
     /// The test step's suites, when `run_check` runs those (some are bound to
     /// `development`); otherwise it runs the one command.
     suites: Option<DevSuites>,
+    /// The test step with every suite it lists, bound to development or not: what a diagnostic
+    /// `run_check` (`suite` and `tests`) names its suite from (#2074).
+    diag: Option<DevSuites>,
     task: u64,
     run: u64,
     /// A develop step's project and base: before a check the base is folded in when that is
@@ -2567,6 +2571,66 @@ impl DevSuites {
     }
 }
 
+impl DevSuites {
+    /// The test step whatever the bindings, for a diagnostic run. `None` without suites.
+    fn of_step(def: &mason_definition::Definition, base_ref: String) -> Option<DevSuites> {
+        let step = def.steps.iter().find(|s| s.kind == StepType::Test)?;
+        (!step.suites.is_empty()).then(|| DevSuites {
+            step: step.clone(),
+            base_ref,
+        })
+    }
+}
+
+/// The `kind` a diagnostic run (`run_check` with `suite`) goes through `run_suites_as` under.
+const DIAG_KIND: &str = "diagnostic";
+
+/// The definition and step view of one diagnostic run: only `suite` runs, at a level of its own
+/// bound to development, so the test step's own bindings and selection are never touched. The
+/// impact map still has its say, so a path the suite does not read is not run (`Err` names the
+/// valid suites when `suite` is not one of the step's, or cannot take filters).
+fn diag_view(
+    def: &mason_definition::Definition,
+    dev: &DevSuites,
+    suite: &str,
+) -> Result<(Arc<mason_definition::Definition>, DevSuites), String> {
+    const LEVEL: &str = "run-check-diagnostic";
+    let valid = || dev.step.suites.join(", ");
+    if !dev.step.suites.iter().any(|n| n == suite) {
+        return Err(format!(
+            "no suite {suite:?} in this project's test step. Valid suites: {}.",
+            valid()
+        ));
+    }
+    let mut def = def.clone();
+    let Some(s) = def.testing.suites.iter_mut().find(|s| s.name == suite) else {
+        return Err(format!(
+            "no suite {suite:?} in this project's test step. Valid suites: {}.",
+            valid()
+        ));
+    };
+    if s.rerun.is_none() {
+        return Err(format!(
+            "suite {suite:?} has no way to run named tests (no `rerun`), so it cannot run as a \
+             diagnostic; a diagnostic run is never a whole suite."
+        ));
+    }
+    s.level = LEVEL.into();
+    def.testing.bindings.push(mason_testing::Binding {
+        level: LEVEL.into(),
+        when: [mason_testing::When::Development].into_iter().collect(),
+    });
+    let mut step = dev.step.clone();
+    step.suites = vec![suite.to_string()];
+    Ok((
+        Arc::new(def),
+        DevSuites {
+            step,
+            base_ref: dev.base_ref.clone(),
+        },
+    ))
+}
+
 /// The `run_check` names that run the suites bound to them by `check` (the project's own
 /// mapping), beside `tests`, the one full check.
 const CHECK_NAMES: &[&str] = mason_testing::CHECK_KINDS;
@@ -2773,6 +2837,18 @@ impl TestChecks {
             .clone();
         let gating = gate_names.is_some();
         let (def, dev_own) = match (kind, &gate_names) {
+            (Some(DIAG_KIND), _) => {
+                match scope.suite.as_deref().map(|n| diag_view(&def, dev_in, n)) {
+                    Some(Ok((d, v))) => (d, Some(v)),
+                    Some(Err(why)) => {
+                        return CheckRun::Done {
+                            passed: false,
+                            summary: format!("Diagnostic run refused: {why}"),
+                        }
+                    }
+                    None => return CheckRun::Unknown,
+                }
+            }
             (Some(k), _) => match check_view(&def, dev_in, k) {
                 Some((d, v)) => (d, Some(v)),
                 None => return CheckRun::Unknown,
@@ -2785,7 +2861,13 @@ impl TestChecks {
         };
         let dev = dev_own.as_ref().unwrap_or(dev_in);
         let light = light && kind.is_none();
-        let paths = crate::suites::worktree_paths(&self.wt, &dev.base_ref);
+        // A diagnostic run is asked for by name: the impact map does not choose it away.
+        let diag = kind == Some(DIAG_KIND);
+        let paths = if diag {
+            None
+        } else {
+            crate::suites::worktree_paths(&self.wt, &dev.base_ref)
+        };
         let sels = crate::suites::plan_for(
             &def,
             &dev.step,
@@ -3739,15 +3821,20 @@ impl TestChecks {
                         if check_mine.is_some() {
                             crate::greenreuse::save_check_exit_red(&self.log_dir, &[]);
                         }
-                        self.reds.passed(&name);
-                        let _ = self
-                            .slots
-                            .d
-                            .store
-                            .clear_red_sightings(self.task, &name, None);
+                        // A diagnostic green says nothing about the suite's red sightings.
+                        if !diag {
+                            self.reds.passed(&name);
+                            let _ = self
+                                .slots
+                                .d
+                                .store
+                                .clear_red_sightings(self.task, &name, None);
+                        }
                     }
                     Ok(o) => {
-                        self.remember_red(&name, &o.id);
+                        if !diag {
+                            self.remember_red(&name, &o.id);
+                        }
                         if check_mine.is_some() {
                             let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
                                 .unwrap_or_else(|| o.full.clone());
@@ -3779,11 +3866,17 @@ impl TestChecks {
                     Err(_) => {}
                 }
                 match res {
-                    Ok(o) if o.passed => lines.push(format!(
-                        "{name}: passed ({}){}",
-                        crate::hostedcheck::where_ran(&self.slots.d, &rspec),
-                        waited_again_note(&o.output)
-                    )),
+                    Ok(o) if o.passed => {
+                        lines.push(format!(
+                            "{name}: passed ({}){}",
+                            crate::hostedcheck::where_ran(&self.slots.d, &rspec),
+                            waited_again_note(&o.output)
+                        ));
+                        // A diagnostic run is for its output: the passing tests' prints too.
+                        if diag {
+                            lines.push(format!("{name}: output:\n{}", o.output));
+                        }
+                    }
                     Ok(o) => {
                         failed = true;
                         {
@@ -4032,6 +4125,14 @@ impl TestChecks {
                 narrowed.join("; ")
             ));
         }
+        if diag {
+            lines.push(
+                "Diagnostic run: only the named tests of this one suite ran, so this result is \
+                 not a green of the test step, landing or any debt. The test step still runs \
+                 this suite by its own selection."
+                    .into(),
+            );
+        }
         if scope.full {
             lines.push(match &scope.why {
                 Some(w) => format!("Full run (why: {w})."),
@@ -4103,7 +4204,9 @@ mod last_red_tests {
 
 /// What a check asked to run, in words: "full", "changed packages", "2 packages", "tests: a, b".
 fn scope_text(s: &CheckScope) -> String {
-    if !s.tests.is_empty() {
+    if let Some(suite) = &s.suite {
+        format!("diagnostic {suite}, tests: {}", s.tests.join(", "))
+    } else if !s.tests.is_empty() {
         format!("tests: {}", s.tests.join(", "))
     } else if !s.packages.is_empty() {
         format!("{} packages", s.packages.len())
@@ -4422,14 +4525,16 @@ impl TestChecks {
         // check, or one that ends its wait for a slot (`CheckSlots::acquire`), is answered
         // with what happened, not run. Conflict markers are answered first: with testing
         // skipped, a merge the agent resolved badly is not built or read by anything else.
-        if name == "tests" {
+        if name == "tests" && scope.suite.is_none() {
             if let Some(refusal) = self.markers_refusal().or_else(|| self.content_refusal()) {
                 return refusal;
             }
         }
         // A skip does not make the change unchecked (#812): the build and the tests the change
         // adds still run, and a red of either is the agent's to fix before it submits.
-        let light = (name == "tests").then(|| self.skipped_by_owner()).flatten();
+        let light = (name == "tests" && scope.suite.is_none())
+            .then(|| self.skipped_by_owner())
+            .flatten();
         self.slots
             .light
             .store(light.is_some(), std::sync::atomic::Ordering::SeqCst);
@@ -4486,6 +4591,31 @@ impl TestChecks {
                 c.finish(result, &failing, now)
             });
         out
+    }
+
+    /// `run_check` with `suite` and `tests` (#2074): one suite of the test step, whatever its
+    /// level, runs with those filters where the suite is placed, on the agent's tree. Refused
+    /// without filters (the contract does that too), for a name that is not `tests`, and for a
+    /// suite the step does not list (the answer names the valid ones).
+    fn run_diagnostic(&self, name: &str, scope: &CheckScope) -> CheckRun {
+        let refuse = |why: String| CheckRun::Done {
+            passed: false,
+            summary: format!("Diagnostic run refused: {why}"),
+        };
+        if name != "tests" {
+            return refuse(
+                "a diagnostic run is `run_check` named `tests` with `suite` and `tests`.".into(),
+            );
+        }
+        if scope.tests.is_empty() {
+            return refuse(
+                "it needs `tests`, 1 to 20 filters; it is not a way to run a suite whole.".into(),
+            );
+        }
+        match &self.diag {
+            Some(dev) => self.run_suites_as(dev, scope, false, Some(DIAG_KIND)),
+            None => refuse("this project's test step has no suites.".into()),
+        }
     }
 
     fn check_replaced(&self, name: &str, scope: &CheckScope, light: Option<u64>) -> CheckRun {
@@ -4564,6 +4694,9 @@ impl TestChecks {
     }
 
     fn check_unskipped(&self, name: &str, scope: &CheckScope, light: bool) -> CheckRun {
+        if scope.suite.is_some() {
+            return self.run_diagnostic(name, scope);
+        }
         if name != "tests" {
             if let Some(r) = self.ci_job_check(name) {
                 return r;
@@ -6532,6 +6665,7 @@ fn test_checks(c: &Ctx, dir: &Path, extra: mason_adapter_api::DeadlineExtra) -> 
         id_prefix: format!("t{}r{}-check{alt}", c.task.0, c.run.0),
         log_dir: dir.to_path_buf(),
         suites: DevSuites::of(&c.def, c.project.base_ref()),
+        diag: DevSuites::of_step(&c.def, c.project.base_ref()),
         task: c.task.0,
         run: c.run.0,
         base_fold: None,
@@ -6710,7 +6844,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         v => v,
     };
     let contract = ContractHandle::with_validator(kind, checks, validator);
-    crate::ownersteps::attach_hosts(&contract, &c.d);
+    crate::ownersteps::attach_hosts_for(&contract, &c.d, Some(c.task));
     if let Some(tools) = &c.step.tools {
         contract.restrict_tools(tools.clone());
     }
