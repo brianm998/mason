@@ -12,7 +12,8 @@ struct ReleasesPage: View {
     var readOnly = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing) {
+        let ask = model.releaseSetupAsk
+        return VStack(alignment: .leading, spacing: theme.spacing) {
             Text("Releases").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
             if model.project.isEmpty {
                 Text("Pick a project to see its releases").font(theme.body()).foregroundStyle(theme.muted)
@@ -44,6 +45,14 @@ struct ReleasesPage: View {
         }
         .releaseDialogSheet(model)
         .releasePlanSheet(model)
+        .confirmationDialog(
+            ask.map { Releases.confirmSetupText($0) } ?? "",
+            isPresented: Binding(get: { model.releaseSetupAsk != nil }, set: { if !$0 { model.releaseSetupAsk = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Yes") { model.confirmReleaseSetup(true) }.accessibilityIdentifier("releases-setup-yes")
+            Button("No", role: .cancel) { model.confirmReleaseSetup(false) }.accessibilityIdentifier("releases-setup-no")
+        }
     }
 }
 
@@ -65,8 +74,9 @@ struct ReleasesCard: View {
                 if !readOnly { gear }
             }
             if train.setup != .setupConfigured {
-                Text(Releases.gear(train.setup).label).font(theme.body()).foregroundStyle(theme.muted)
+                Text(Releases.statusText(train.setup)).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("releases:setup:\(project)")
+                if train.setup == .setupSettingUp { settingUp }
             } else {
                 if let b = Releases.buildingLine(train) {
                     Text(b).font(theme.body(.semibold)).accessibilityIdentifier("releases:building:\(project)")
@@ -90,6 +100,21 @@ struct ReleasesCard: View {
                 }
                 if !train.outlook.isEmpty { Text(train.outlook).font(theme.small()).foregroundStyle(theme.muted) }
                 if !readOnly { releaseNow }
+            }
+        }
+    }
+
+    /// The setup's progress and the way into its chat (#1692).
+    private var settingUp: some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            ForEach(Releases.setupProgress(train), id: \.step) { item in
+                Text("\(item.state == "done" ? "✓" : item.state == "doing" ? "…" : "·") \(item.step)")
+                    .font(theme.small()).foregroundStyle(item.state == "pending" ? theme.muted : theme.accent)
+            }
+            .accessibilityIdentifier(Releases.setupProgressId(project))
+            if !readOnly {
+                Button("Open chat") { model.openReleaseSetupChat(project: project) }
+                    .accessibilityIdentifier(Releases.setupOpenId(project))
             }
         }
     }
