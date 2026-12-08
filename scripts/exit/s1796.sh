@@ -23,5 +23,5 @@ need 5 -p mason-releases --lib -- downloads::tests::buckets downloads::tests::an
 # the workspace test step. Here we only check that it is present and registered.
 grep -q 'fn ' crates/daemon/tests/it/release_downloads_route.rs || fail "route test missing"
 grep -q 'release_downloads_route' crates/daemon/tests/it/main.rs || fail "route test not registered"
-need 2 -p mason-pipeline --lib release::tests::downloads release::tests::a_record
+need 2 -p mason-pipeline --bin mason -- release::tests::downloads release::tests::a_record
 echo "s1796 OK"
