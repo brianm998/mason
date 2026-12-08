@@ -699,6 +699,23 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
     Ok(c)
 }
 
+/// What a batch that runs whole until a newer full test says about asking for one: `request`
+/// runs only when the project lets batches request full tests (`request_full_test`); otherwise
+/// the note says none is requested.
+pub(crate) fn whole_until_newer_notes(
+    requests: bool,
+    request: impl FnOnce() -> Option<String>,
+) -> Vec<String> {
+    if requests {
+        request().into_iter().collect()
+    } else {
+        vec![
+            "no full test is requested by batches (`request_full_test` is off); the nightly full test is the backstop"
+                .into(),
+        ]
+    }
+}
+
 /// What the `batch` tier runs now (s804): `None` when it does not narrow; `Some(Narrow)` when the
 /// scheduled full test stands behind it; `Some(NarrowPlus(jobs))` when it is red and every red
 /// job has an open ticket (s1323); `Some(Whole(why))` when it is red for an unticketed job or
@@ -709,6 +726,16 @@ pub fn batch_gate(
     p: &crate::config::ProjectCfg,
     cfg: &LandingConfig,
 ) -> Option<mason_core::full_test::Gate> {
+    batch_gate_why(d, p, cfg).map(|(g, _)| g)
+}
+
+/// [`batch_gate`] and the note that says why a batch narrowed past a red or old full test
+/// (`narrow_past_red`), when it did.
+pub fn batch_gate_why(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    cfg: &LandingConfig,
+) -> Option<(mason_core::full_test::Gate, Option<String>)> {
     use mason_core::full_test as full;
     if !cfg.narrows() {
         return None;
@@ -734,10 +761,11 @@ pub fn batch_gate(
         .full_test_max_age
         .map_or(full::DEFAULT_MAX_AGE_MS, |m| m.as_millis() as u64);
     let base = p.base_ref();
-    Some(full::narrow_gate(
+    Some(full::narrow_gate_why(
         &rows,
         now,
         max_age,
+        cfg.narrow_past_red,
         &|sha| {
             git::run(&p.path, &["rev-list", "--count", &format!("{sha}..{base}")])
                 .ok()
@@ -4168,7 +4196,14 @@ impl Runner {
         let tier = self.cfg.batch_suites()?;
         // The red tests of a ticketed red full test, run beside the narrowed selection.
         let mut extra: Vec<String> = vec![];
-        match crate::landing::batch_gate(&self.d, self.project(), &self.cfg)? {
+        let (gate, past_note) = crate::landing::batch_gate_why(&self.d, self.project(), &self.cfg)?;
+        if let Some(n) = past_note {
+            if local.iter().any(|s| tier.contains(s)) {
+                notes.push(n);
+            }
+        }
+        let past = self.cfg.narrow_past_red;
+        match gate {
             mason_core::full_test::Gate::Narrow => {}
             mason_core::full_test::Gate::NarrowPlus(red) => {
                 use mason_core::full_test as full;
@@ -4187,7 +4222,12 @@ impl Runner {
                     }
                     extra = full::red_groups(&red, &packages.unwrap_or_default());
                     notes.push(format!(
-                        "the batch narrows past a red full test, as every red job has an open ticket: {}; red test groups added: {}",
+                        "the batch narrows past a red full test{}: {}; red test groups added: {}",
+                        if past {
+                            ""
+                        } else {
+                            ", as every red job has an open ticket"
+                        },
                         full::backing_text(&red),
                         if extra.is_empty() {
                             "none (no red job named a cargo test)".to_string()
@@ -4206,7 +4246,9 @@ impl Runner {
             mason_core::full_test::Gate::WholeUntilNewer(why) => {
                 if local.iter().any(|s| tier.contains(s)) {
                     notes.push(format!("the batch runs the whole suite: {why}"));
-                    notes.extend(crate::ci_schedule::request_full(&self.d, self.project()));
+                    notes.extend(whole_until_newer_notes(self.cfg.request_full_test, || {
+                        crate::ci_schedule::request_full(&self.d, self.project())
+                    }));
                 }
                 return None;
             }
@@ -5474,6 +5516,20 @@ impl Runner {
         needs: mason_scheduler::Needs,
         watch: bool,
     ) -> Result<Option<crate::sched::Lease>, String> {
+        self.hold_hopping(def, needs, watch, None)
+    }
+
+    /// [`Self::hold`] for a request for runner units that may move to a node's unit while it
+    /// waits (`hop`, see [`crate::gha_hop`]): the next node poll that finds room for the suite
+    /// re-opens it for that node, keeping its place in line. The lease then holds the node's
+    /// unit and no runner unit, and the run it covers goes to that node.
+    fn hold_hopping(
+        &self,
+        def: &mason_definition::Definition,
+        needs: mason_scheduler::Needs,
+        watch: bool,
+        hop: Option<crate::sched::HopTarget>,
+    ) -> Result<Option<crate::sched::Lease>, String> {
         if !needs.exclusive && needs.amounts.is_empty() {
             return Ok(None);
         }
@@ -5496,20 +5552,28 @@ impl Runner {
             Err(e) => return Err(e),
         };
         let alive = || owner.alive(d);
-        d.broker
-            .acquire(
+        let label = format!(
+            "batch #{}",
+            self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        match hop {
+            Some(hop) => d.broker.acquire_hopping(
                 owner.task,
-                &format!(
-                    "batch #{}",
-                    self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
-                ),
+                &label,
                 owner.rank,
                 needs,
                 &alive,
                 &mut |_| {},
-            )
-            .map(Some)
-            .map_err(|_| "every task of the batch left the landing step while it waited".into())
+                false,
+                None,
+                hop,
+            ),
+            None => d
+                .broker
+                .acquire(owner.task, &label, owner.rank, needs, &alive, &mut |_| {}),
+        }
+        .map(Some)
+        .map_err(|_| "every task of the batch left the landing step while it waited".into())
     }
 
     /// Hold what `spec` needs, ranked as the batch's first task, then run it: a check that goes
@@ -5532,7 +5596,19 @@ impl Runner {
             .filter(|_| !crate::hostedcheck::pending(d, spec));
         let (lease, grant) = match units {
             Some(u) => {
-                let lease = self.hold(def, hold_needs(Default::default(), u), true)?;
+                // Queued for GitHub runner units, a check of a suite (the build floor) is also
+                // looked at after every node poll: a node with room takes it at once instead of
+                // it waiting in GitHub's queue behind MASON's own cap.
+                let hop = spec
+                    .place
+                    .as_ref()
+                    .filter(|_| crate::hostedcheck::node_hop(d, spec).is_some())
+                    .map(|(_, s)| crate::sched::HopTarget {
+                        project: self.project().id.clone(),
+                        task: None,
+                        suite: Arc::new((**s).clone()),
+                    });
+                let lease = self.hold_hopping(def, hold_needs(Default::default(), u), true, hop)?;
                 (
                     None,
                     lease.map_or_else(crate::remote::Grant::attached, crate::remote::Grant::of),
@@ -8677,6 +8753,23 @@ mod outage_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_requests_a_full_test_only_when_the_project_lets_it() {
+        let asked = std::cell::Cell::new(false);
+        let ask = || {
+            asked.set(true);
+            Some("asked".to_string())
+        };
+        let off = whole_until_newer_notes(false, ask);
+        assert!(!asked.get());
+        assert!(off[0].contains("no full test is requested by batches"));
+        assert_eq!(
+            whole_until_newer_notes(true, ask),
+            vec!["asked".to_string()]
+        );
+        assert!(asked.get());
+    }
 
     #[test]
     fn base_fix_body_names_the_failing_test_its_panic_and_the_log() {

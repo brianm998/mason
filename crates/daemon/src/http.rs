@@ -309,6 +309,13 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
                 "skills": crate::skills::invoked(&d.task_dir(t.id), r.id.0),
             }))
             .collect::<Vec<_>>());
+        // Who ran each step: account, adapter, model as reported, tokens, cost, time (task 1646).
+        v["step_providers"] = serde_json::to_value(crate::usage::step_tokens(
+            d,
+            t.id.0,
+            crate::daemon::now_ms() / 1000,
+        ))
+        .unwrap_or(Value::Null);
         // What each run said it tried and gave up (task 1128), newest first.
         v["tried"] = json!(crate::tried::rounds(&d.task_dir(t.id))
             .iter()
@@ -907,6 +914,35 @@ async fn releases_version(
                 q.get("check").map(String::as_str),
             )
         })
+        .await
+        .map_err(pool_err)?;
+    match v {
+        Ok(v) => Ok(Json(v)),
+        Err(crate::releases::version::Error::Missing(m)) => Err(missing(m)),
+        Err(crate::releases::version::Error::Cannot(e)) => Err(fail(StatusCode::BAD_REQUEST, e)),
+    }
+}
+
+/// `?project=NAME&train=T&by=day|week|month&release=TAG&other=1&since=MS`: download totals and
+/// buckets from the snapshot rows (decision 1786).
+async fn releases_downloads(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let Some(project) = q.get("project").cloned() else {
+        return Err(fail(StatusCode::BAD_REQUEST, "project is required"));
+    };
+    let ask = crate::releases::downloads::Query {
+        train: q.get("train").cloned(),
+        by: q.get("by").cloned(),
+        release: q.get("release").cloned(),
+        other: matches!(q.get("other").map(String::as_str), Some("1" | "true")),
+        since: q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0),
+    };
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::releases::downloads::downloads_json(&d2, &project, &ask))
         .await
         .map_err(pool_err)?;
     match v {
@@ -2692,7 +2728,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         {
                             None => json!("whole suite"),
                             Some(mason_core::full_test::Gate::Narrow) => json!("narrowed to the batch's tests; the scheduled full test is the backstop"),
-                            Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the ticketed reds of the last full test: {}", mason_core::full_test::backing_text(&red))),
+                            Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the red tests of the last full test: {}", mason_core::full_test::backing_text(&red))),
                             Some(mason_core::full_test::Gate::Whole(why) | mason_core::full_test::Gate::WholeUntilNewer(why)) => json!(format!("whole suite: {why}")),
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
@@ -4200,6 +4236,41 @@ async fn usage_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
     Ok(Json(v))
 }
 
+/// What MASON measured on each account's steps over `?days=` (default 14), as proto3 JSON.
+async fn provider_stats(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let days = match q.get("days") {
+        None => crate::provider_stats::DEFAULT_DAYS,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "days must be a positive number",
+                ))
+            }
+        },
+    };
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            let s = crate::provider_stats::view(&d2, now_ms() / 1000, days).ok_or_else(|| {
+                fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the store cannot be read",
+                )
+            })?;
+            serde_json::to_value(&s)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
 async fn pauses_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
     let (rows, lift) = d
@@ -5433,6 +5504,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/last", get(releases_last))
         .route("/releases/secrets", get(releases_secrets))
         .route("/releases/version", get(releases_version))
+        .route("/releases/downloads", get(releases_downloads))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))
@@ -5538,6 +5610,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/resume", post(pause_clear))
         .route("/pauses", get(pauses_list))
         .route("/usage", get(usage_status))
+        .route("/provider/stats", get(provider_stats))
         .route("/alerts", get(alerts_list))
         .route("/alerts/ack", post(alert_ack_body))
         .route("/alerts/{key}/ack", post(alert_ack))
