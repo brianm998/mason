@@ -261,7 +261,7 @@ const PUBLIC_WORDS: [&str; 9] = [
 const PUBLIC_MSG: &str =
     "would make a build public; MASON never publishes, that is the owner's step outside MASON";
 
-fn is_public_word(s: &str) -> bool {
+pub fn is_public_word(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
     PUBLIC_WORDS.iter().any(|w| l.contains(w))
 }

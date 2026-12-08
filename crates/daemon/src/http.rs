@@ -5163,7 +5163,7 @@ async fn lease_release(
 ) -> Res {
     let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let d2 = d.clone();
-    let (had, resume) = d
+    let (had, resume, stopped) = d
         .pool
         .run(move || {
             // A command that ran to the end on its own says how long it took (s400).
@@ -5178,15 +5178,18 @@ async fn lease_release(
                 );
             }
             let task = d2.broker.lease_task(id);
+            let stopped = d2.broker.take_stopped(id);
             let had = d2.broker.lease_close(id);
             // An agent that gave its session back for the command takes one before the
             // command returns to it (decision 1485).
             let resume = task.filter(|t| d2.resume_after_run(*t)).map(|t| t.0);
-            (had, resume)
+            (had, resume, stopped)
         })
         .await
         .map_err(pool_err)?;
-    Ok(Json(json!({"released": had, "resume_task": resume})))
+    Ok(Json(
+        json!({"released": had, "resume_task": resume, "stopped": stopped}),
+    ))
 }
 
 /// Does the agent of this task hold its session again? A `mason run` waits for it (1485).

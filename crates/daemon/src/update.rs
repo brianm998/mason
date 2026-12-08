@@ -68,7 +68,9 @@ pub struct UpdateCfg {
     pub channel: Channel,
     /// Where the source is: a path or a URL `git` can clone.
     pub repo: String,
-    /// Run in a clean copy of the source; produces the binaries.
+    /// Run in a clean copy of the source; produces the binaries. Exit code 75 means "a host or
+    /// the network is away, try again later": the planner then retries after 2, 5, 10 and 20
+    /// minutes, then hourly, instead of waiting an hour (#2012). Any other failure waits an hour.
     pub build: String,
     /// Where the build leaves them, relative to the source.
     pub out_dir: String,
@@ -507,8 +509,13 @@ pub(crate) fn shell(cwd: &Path, cmd: &str, log: &Path, env: &[(&str, &str)]) -> 
         Ok(())
     } else {
         let tail: Vec<&str> = text.lines().rev().take(12).collect();
+        let lead = if out.status.code() == Some(TRY_LATER_EXIT) {
+            format!("{TRY_LATER}: ")
+        } else {
+            String::new()
+        };
         Err(format!(
-            "`{cmd}` failed:\n{}",
+            "{lead}`{cmd}` failed:\n{}",
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         ))
     }
@@ -897,6 +904,19 @@ fn gap_input(d: &Daemon, cfg: &UpdateCfg, urgent: bool) -> GapInput {
 /// The prefix of the error of an automatic update that is held for the gap.
 pub const HELD: &str = "held for the update window";
 
+/// The exit code a build script uses for "a host or the network is away; try again later"
+/// (`EX_TEMPFAIL`).
+pub const TRY_LATER_EXIT: i32 = 75;
+
+/// Starts the error of an update that failed for a reason outside the build itself: a host or
+/// the network is briefly away. The planner retries those within minutes (#2012).
+pub const TRY_LATER: &str = "try again later";
+
+/// Is this update error an environmental one (see [`TRY_LATER`])?
+pub fn is_try_later(err: &str) -> bool {
+    err.starts_with(TRY_LATER)
+}
+
 /// Run the new build's own self-test (`masond selftest --db COPY`) on a copy of
 /// the database, with a time limit. Ok carries what it said.
 pub fn selftest(
@@ -1170,7 +1190,7 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
                 "fetching",
                 &format!("fetching the source of {}", cfg.repo),
             );
-            fetch_locked(d, &cfg, &rt)?;
+            fetch_locked(d, &cfg, &rt).map_err(|e| format!("{TRY_LATER}: {e}"))?;
             let target = match &req.sha {
                 Some(s) => git::rev_parse(&rt.mirror(), s)
                     .map_err(|_| format!("{s} is not a commit in the source"))?,
@@ -3216,6 +3236,17 @@ mod tests {
         }
         let there = |sha: &str| rt.monitors().join(format!("swift-{sha}")).exists();
         assert!(!there(&s[0]) && there(&s[1]) && there(&s[2]));
+    }
+
+    #[test]
+    fn a_build_exiting_75_is_a_try_later_failure_and_others_are_not() {
+        let (_d, rt, mut cfg, s) = source();
+        cfg.build = "echo host away >&2; exit 75".into();
+        let e = build(&cfg, &rt, &s[0]).unwrap_err();
+        assert!(is_try_later(&e), "{e}");
+        cfg.build = "exit 3".into();
+        let e = build(&cfg, &rt, &s[0]).unwrap_err();
+        assert!(!is_try_later(&e), "{e}");
     }
 
     #[test]
