@@ -681,7 +681,9 @@ when = ["development", "test_step"]
         ],
         "project setup",
     );
-    let d = s.start();
+    // A short environmental retry, as the other scratch runs use: the default 30 s could push
+    // the wait below out (s2118).
+    let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
     let t = file_task_as(
         &d,
         "Exits",
@@ -690,8 +692,17 @@ when = ["development", "test_step"]
         TrustSource::Owner,
         false,
     );
-    wait_state(&d, t, State::Landed, 120);
-    let ran = std::fs::read_to_string(marks.path().join("mark")).unwrap();
+    let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_state(&d, t, State::Landed, 120)
+    }));
+    let ran = std::fs::read_to_string(marks.path().join("mark"));
+    if waited.is_err() {
+        panic!(
+            "task did not land; mark file: {ran:?}\n{}",
+            describe_task(&d, t)
+        );
+    }
+    let ran = ran.unwrap();
     (ran, describe_task(&d, t))
 }
 

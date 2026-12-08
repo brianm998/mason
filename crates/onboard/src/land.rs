@@ -233,6 +233,8 @@ mod tests {
         let a = |landing| Answers {
             id: "r".into(),
             tracker: Tracker::Local,
+            shared_tracker: false,
+            ignore_labels: vec![],
             agent: Agent::Claude,
             agent_bin: None,
             sessions: 1,

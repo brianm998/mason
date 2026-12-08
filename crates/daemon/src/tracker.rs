@@ -22,6 +22,11 @@
 //! - **Adopt, don't duplicate**: an open task titled `... (GitHub #N)` with no
 //!   task linked to issue #N is linked, not imported twice. An issue whose task
 //!   was canceled raises an alert naming `mason task relink`.
+//! - **A split issue has several tasks** (#1750): the owner approving a refine brief's split
+//!   files one task per part; `tracker_items.task` keeps the umbrella parent (canceled, never
+//!   worked on) and `tracker_item_tasks` lists the children. The issue is not imported again,
+//!   closes when every child is landed or canceled and one landed, and stays open (listed as
+//!   waiting) while a child failed or when all were canceled.
 //! - **The tracker owns title, body, priority and closure**; the database owns
 //!   state. A change there reaches the task (`TrackerEdited`); a closure
 //!   cancels it. State goes back out as a comment or a close, best effort: a
@@ -704,6 +709,40 @@ fn find_cycle(edges: &BTreeMap<u64, Vec<u64>>) -> Option<Vec<u64>> {
     None
 }
 
+/// Where a split issue's children stand, from their states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SplitStatus {
+    /// Some child is still to land or be canceled.
+    Running,
+    /// Every child is landed or canceled and at least one landed: the issue closes.
+    Done,
+    /// Children that failed; the issue stays open until the owner retries or cancels them.
+    Failed(Vec<TaskId>),
+    /// Every child was canceled and none landed.
+    Abandoned,
+}
+
+/// The status of a split's children, given their states (a missing child counts as canceled).
+pub fn split_status(kids: &[(TaskId, Option<State>)]) -> SplitStatus {
+    let failed: Vec<TaskId> = kids
+        .iter()
+        .filter(|(_, s)| *s == Some(State::Failed))
+        .map(|(t, _)| *t)
+        .collect();
+    if !failed.is_empty() {
+        return SplitStatus::Failed(failed);
+    }
+    let over = |s: &Option<State>| matches!(s, Some(State::Landed) | Some(State::Canceled) | None);
+    if !kids.iter().all(|(_, s)| over(s)) {
+        return SplitStatus::Running;
+    }
+    if kids.iter().any(|(_, s)| *s == Some(State::Landed)) {
+        SplitStatus::Done
+    } else {
+        SplitStatus::Abandoned
+    }
+}
+
 /// The intake pass: every open issue that is not a task and is not admitted is a candidate
 /// (listed, with why) or filtered (counted). One alert for each new outsider candidate,
 /// ever: what was alerted is in the store, so a restart does not announce them again.
@@ -887,6 +926,8 @@ pub fn sync_with_rule(
         .map(|r| (r.number, r))
         .collect();
     let took = owner_took(d, &p.id);
+    // Issues the owner split into several tasks, and those tasks (#1750).
+    let splits = d.store.tracker_item_tasks(&p.id).unwrap_or_default();
     // The admission rule, or the owner took the issue here.
     let admit = |it: &Item| {
         admitted(by_owner(d, it), carries(it, label), require_label)
@@ -946,7 +987,9 @@ pub fn sync_with_rule(
                 .ok()
                 .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| t.state))
                 == Some(State::Canceled);
-            if canceled {
+            // A split issue's parent ends canceled for good: the issue is not filed again
+            // beside its children (decision 0131 does not apply).
+            if canceled && !splits.contains_key(&it.number) {
                 // Labelled after its task was canceled: not tied to that task any more.
                 // The import below files it anew; the old row stays until that works.
                 rows.remove(&it.number);
@@ -969,6 +1012,23 @@ pub fn sync_with_rule(
                 body: it.body.clone(),
                 priority: priority(tracker_priority),
             });
+            // A split issue's children are the owner's parts: they get a note, not the text.
+            if let Some(kids) = splits.get(&it.number) {
+                let now = crate::daemon::now_ms();
+                for k in kids {
+                    crate::ownernotes::append_as(
+                        &d.task_dir(TaskId(*k)),
+                        now,
+                        crate::ownernotes::NOTE_STEP,
+                        &format!(
+                            "The issue changed on the tracker (outside text). Its title is now {:?}; its body now reads:\n{}",
+                            it.title, it.body
+                        ),
+                        "reporter",
+                        "tracker",
+                    );
+                }
+            }
             // What a refined brief was made from has changed (#1749).
             if row.title != it.title || row.body != it.body {
                 crate::refine::note_edit(d, TaskId(row.task), crate::daemon::now_ms());
@@ -989,6 +1049,20 @@ pub fn sync_with_rule(
                     task: TaskId(row.task),
                     delete_branch: true,
                 });
+            }
+            // Every child of a split that has not landed stops the same way.
+            for k in splits.get(&it.number).into_iter().flatten() {
+                let st = d
+                    .world()
+                    .ok()
+                    .and_then(|w| w.tasks.get(&TaskId(*k)).map(|t| t.state));
+                if st.is_some_and(|s| !matches!(s, State::Landed | State::Canceled | State::Failed))
+                {
+                    let _ = d.emit(EventKind::Canceled {
+                        task: TaskId(*k),
+                        delete_branch: true,
+                    });
+                }
             }
             sum.closed += 1;
         }
@@ -1055,6 +1129,36 @@ pub fn sync_with_rule(
             };
             if require_label && !carries(it, label) {
                 // Not MASON's issue: another pipeline's, on a shared tracker.
+                continue;
+            }
+            if let Some(kids) = splits.get(&it.number) {
+                let states: Vec<(TaskId, Option<State>)> = kids
+                    .iter()
+                    .map(|k| (TaskId(*k), w.tasks.get(&TaskId(*k)).map(|t| t.state)))
+                    .collect();
+                match split_status(&states) {
+                    SplitStatus::Failed(f) => {
+                        for t in f {
+                            let idx = kids.iter().position(|k| *k == t.0).unwrap_or(0);
+                            pending.push(Waiting {
+                                number: it.number,
+                                title: it.title.clone(),
+                                reason: format!(
+                                    "split child #{} failed (part {} of {}); retry or cancel it",
+                                    t.0,
+                                    idx + 1,
+                                    kids.len()
+                                ),
+                            });
+                        }
+                    }
+                    SplitStatus::Abandoned => pending.push(Waiting {
+                        number: it.number,
+                        title: it.title.clone(),
+                        reason: "split abandoned: every child was canceled; close the issue, dismiss it or refine it again".into(),
+                    }),
+                    _ => {}
+                }
                 continue;
             }
             if w.tasks
@@ -1199,7 +1303,7 @@ pub fn sync_with_rule(
     sum.ignored += waiting.len();
     sum.refused = pending
         .iter()
-        .filter(|w| !w.reason.starts_with("linked to task"))
+        .filter(|w| !w.reason.starts_with("linked to task") && !w.reason.starts_with("split "))
         .count();
     // What is still waiting: a cycle among the waiting issues is named, and so
     // is an open blocker that will never be imported.
@@ -1480,7 +1584,12 @@ pub fn mirror_out(d: &Arc<Daemon>, pid: ProjectId, adapter: &dyn TrackerAdapter)
     }
     let Some(p) = d.project(pid) else { return };
     let Ok(w) = d.world() else { return };
+    let splits = d.store.tracker_item_tasks(&p.id).unwrap_or_default();
     for row in d.store.tracker_items(&p.id).unwrap_or_default() {
+        if let Some(kids) = splits.get(&row.number) {
+            mirror_split(d, adapter, &row, kids, &w);
+            continue;
+        }
         let Some(t) = w.tasks.get(&TaskId(row.task)) else {
             continue;
         };
@@ -1533,9 +1642,145 @@ pub fn mirror_out(d: &Arc<Daemon>, pid: ProjectId, adapter: &dyn TrackerAdapter)
     }
 }
 
+/// The tasks as `#a, #b, #c`.
+fn task_list(kids: &[u64]) -> String {
+    kids.iter()
+        .map(|k| format!("#{k}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// State back out for a split issue: one comment when the split was approved, one as each
+/// child lands, and the close when the children are done. `row.mirrored` holds `;`-separated
+/// keys (`split`, `<task>:landed`, `closed`) so each goes out once.
+fn mirror_split(
+    d: &Arc<Daemon>,
+    adapter: &dyn TrackerAdapter,
+    row: &TrackerItemRow,
+    kids: &[u64],
+    w: &mason_engine::World,
+) {
+    if !row.open {
+        return;
+    }
+    let mut done: BTreeSet<String> = row
+        .mirrored
+        .split(';')
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+        .collect();
+    let item = Item {
+        number: row.number,
+        title: row.title.clone(),
+        body: row.body.clone(),
+        priority: row.priority.clone(),
+        open: row.open,
+        ..Default::default()
+    };
+    let save = |done: &BTreeSet<String>, open: bool| {
+        let mut r = row.clone();
+        r.mirrored = done.iter().cloned().collect::<Vec<_>>().join(";");
+        r.open = open;
+        let _ = d.store.put_tracker_item(&r);
+    };
+    if !done.contains("split") {
+        let note = format!("Split into {} tasks: {}.", kids.len(), task_list(kids));
+        match adapter.mirror(&item, &note) {
+            Ok(()) => {
+                done.insert("split".into());
+                save(&done, true);
+            }
+            Err(e) => {
+                tracing::warn!(issue = row.number, "mirroring the split failed: {e}");
+                return;
+            }
+        }
+    }
+    let states: Vec<(TaskId, Option<State>)> = kids
+        .iter()
+        .map(|k| (TaskId(*k), w.tasks.get(&TaskId(*k)).map(|t| t.state)))
+        .collect();
+    let status = split_status(&states);
+    let landed: Vec<u64> = states
+        .iter()
+        .filter(|(_, s)| *s == Some(State::Landed))
+        .map(|(t, _)| t.0)
+        .collect();
+    let fresh: Vec<u64> = landed
+        .iter()
+        .copied()
+        .filter(|k| !done.contains(&format!("{k}:landed")))
+        .collect();
+    for (i, k) in fresh.iter().enumerate() {
+        let last = i + 1 == fresh.len();
+        let key = format!("{k}:landed");
+        let note = format!(
+            "Task #{k} of the split landed ({} of {} landed).",
+            landed.len(),
+            kids.len()
+        );
+        if last && status == SplitStatus::Done {
+            let note = format!(
+                "{note} All of {} are landed or canceled; closing this issue.",
+                task_list(kids)
+            );
+            match adapter.close(&item, &note) {
+                Ok(()) => {
+                    done.insert(key);
+                    done.insert("closed".into());
+                    save(&done, false);
+                }
+                Err(e) => tracing::warn!(issue = row.number, "closing the split issue failed: {e}"),
+            }
+        } else {
+            match adapter.mirror(&item, &note) {
+                Ok(()) => {
+                    done.insert(key);
+                    save(&done, true);
+                }
+                Err(e) => {
+                    tracing::warn!(issue = row.number, "mirroring a split child failed: {e}");
+                    return;
+                }
+            }
+        }
+    }
+    // Every landed child was already announced (or none landed before the last was canceled).
+    if fresh.is_empty() && status == SplitStatus::Done && !done.contains("closed") {
+        let note = format!(
+            "All of {} are landed or canceled; closing this issue.",
+            task_list(kids)
+        );
+        match adapter.close(&item, &note) {
+            Ok(()) => {
+                done.insert("closed".into());
+                save(&done, false);
+            }
+            Err(e) => tracing::warn!(issue = row.number, "closing the split issue failed: {e}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::adopted_number;
+    use super::{adopted_number, split_status, SplitStatus};
+    use mason_core::{State, TaskId};
+
+    #[test]
+    fn a_split_closes_when_all_are_over_and_one_landed() {
+        let k = |a: Option<State>, b: Option<State>| vec![(TaskId(1), a), (TaskId(2), b)];
+        let (l, c, r, f) = (
+            Some(State::Landed),
+            Some(State::Canceled),
+            Some(State::Developing),
+            Some(State::Failed),
+        );
+        assert_eq!(split_status(&k(l, l)), SplitStatus::Done);
+        assert_eq!(split_status(&k(l, c)), SplitStatus::Done);
+        assert_eq!(split_status(&k(l, r)), SplitStatus::Running);
+        assert_eq!(split_status(&k(c, c)), SplitStatus::Abandoned);
+        assert_eq!(split_status(&k(l, f)), SplitStatus::Failed(vec![TaskId(2)]));
+    }
 
     #[test]
     fn a_trailing_github_number_is_read() {

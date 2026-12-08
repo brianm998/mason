@@ -27,6 +27,16 @@ pub struct Event {
     pub kind: EventKind,
 }
 
+/// One task of a split (#1750): what the owner approved of the part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitPart {
+    pub title: String,
+    pub body: String,
+    pub priority: Priority,
+    /// Indexes of earlier parts this one waits for.
+    pub after: Vec<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventKind {
     ProjectRegistered {
@@ -72,6 +82,14 @@ pub enum EventKind {
     /// the task counts as explored (the brief is its plan), so it goes straight to developing.
     ApprovedRefined {
         task: TaskId,
+    },
+    /// The owner approved a split brief (#1750): the proposed `parent` becomes an umbrella (it
+    /// ends `Canceled`, `Task::split_into` names the children) and one queued task is filed
+    /// per part, with the parent's project and trust, `explored` set and approved. A part's
+    /// `after` holds indexes of earlier parts it waits for.
+    TaskSplit {
+        parent: TaskId,
+        parts: Vec<SplitPart>,
     },
     /// The refine pass's marker on a proposed task changed (`mark` is a `RefineMark` name; the
     /// empty one clears it).

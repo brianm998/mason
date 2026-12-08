@@ -183,6 +183,7 @@ impl Client {
                 projects: vec![],
                 session: 0,
                 release: 0,
+                ..Default::default()
             })),
         })
     }

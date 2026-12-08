@@ -7,6 +7,7 @@
 //! `mason_releases::view` and `mason_releases::history`.
 
 use super::accounting::{ProjectSnap, Snap};
+use super::downloads::{Numbers, TagNumbers, TrainNumbers};
 use mason_core::*;
 use mason_engine::World;
 use mason_protocol as pb;
@@ -42,6 +43,7 @@ fn train_view(
     snap: Option<&Snap>,
     records: &[&BuildRecord],
     problem: &str,
+    downloads: Option<&Numbers>,
 ) -> pb::TrainReleases {
     let by = |v: ReleaseVisibility| records.iter().filter(move |r| r.visibility == v);
     let drafts: Vec<&&BuildRecord> = by(ReleaseVisibility::Draft).collect();
@@ -127,6 +129,59 @@ fn train_view(
         plan: Some(pb::PlanProgress::default()),
         release_now: Some(pb::ReleaseNow { enabled, reason }),
         problem: problem.into(),
+        downloads: downloads.map(|n| summary(n.trains.get(name))),
+    }
+}
+
+/// The card's downloads; a train with no snapshot rows has zeros, not an unset summary.
+fn summary(t: Option<&TrainNumbers>) -> pb::DownloadsSummary {
+    let mut daily = vec![0u32; 30];
+    let Some(t) = t else {
+        return pb::DownloadsSummary {
+            daily_30: daily,
+            ..Default::default()
+        };
+    };
+    if t.daily_30.len() == 30 {
+        daily = t.daily_30.clone();
+    }
+    pb::DownloadsSummary {
+        total: t.total,
+        last_7d: t.last_7d,
+        last_30d: t.last_30d,
+        daily_30: daily,
+        as_of_ms: t.as_of,
+        tracking_since_ms: t.tracking_since,
+    }
+}
+
+fn build_downloads(n: &Numbers, tag: &str) -> pb::BuildDownloads {
+    let t = n.tags.get(tag).cloned().unwrap_or_else(TagNumbers::default);
+    let mut assets: Vec<_> = t.assets.iter().collect();
+    assets.sort_by(|a, b| a.name.cmp(&b.name));
+    pb::BuildDownloads {
+        total: t.total,
+        day_total: t.day,
+        week_total: t.week,
+        month_total: t.month,
+        assets: assets
+            .into_iter()
+            .map(|a| pb::DownloadAsset {
+                id: a.asset_id,
+                name: a.name.clone(),
+                platform: super::downloads::platform_name(
+                    mason_releases::downloads::platform_index(a.platform),
+                )
+                .into(),
+                total: a.total,
+                before_tracking: a.before_tracking,
+                since_tracking: a.since_tracking,
+                corrections: a.corrections,
+                lowered: a.lowered,
+            })
+            .collect(),
+        as_of_ms: t.as_of,
+        tracking_since_ms: t.tracking_since,
     }
 }
 
@@ -154,7 +209,7 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
                 .values()
                 .filter(|r| Some(r.project) == pid && &r.train == name)
                 .collect();
-            train_view(name, Some(s), &records, &problem)
+            train_view(name, Some(s), &records, &problem, snap.downloads.as_ref())
         })
         .collect();
     pb::ReleasesView {
@@ -232,8 +287,19 @@ fn log_tail(path: &str) -> Vec<String> {
     lines[skip..].iter().map(|l| l.to_string()).collect()
 }
 
-/// The Release view of build `id`. `found` is false when no build has the id.
+/// The Release view of build `id` with no download numbers.
 pub fn release_view(w: &World, id: u64, now: u64) -> pb::ReleaseView {
+    release_view_with(w, id, now, None)
+}
+
+/// The Release view of build `id`. `found` is false when no build has the id. `downloads` is
+/// the project's snapshot numbers, when it has a GitHub repo.
+pub fn release_view_with(
+    w: &World,
+    id: u64,
+    now: u64,
+    downloads: Option<&Numbers>,
+) -> pb::ReleaseView {
     let Some(r) = w.releases.get(&ReleaseId(id)) else {
         return pb::ReleaseView {
             id,
@@ -326,5 +392,6 @@ pub fn release_view(w: &World, id: u64, now: u64) -> pb::ReleaseView {
         history,
         created_ms: r.created_at.0,
         found: true,
+        downloads: downloads.map(|n| build_downloads(n, &r.tag)),
     }
 }
