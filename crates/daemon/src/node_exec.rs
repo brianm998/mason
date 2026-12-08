@@ -1223,19 +1223,39 @@ pub fn follow(
             _ => break,
         }
     }
-    if spec.results_file.is_some() {
-        for f in a["results"].as_array().into_iter().flatten() {
-            let (Some(rel), Some(bytes)) = (
-                f["path"].as_str().and_then(plain_relative),
-                f["b64"].as_str().and_then(base64_decode),
-            ) else {
-                continue;
-            };
-            let p = cwd.join(rel);
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(p, bytes);
+    // The files a marker line of the output names (`node_marked`): written where the run's
+    // directory is, and the marker's path in the output made that one.
+    let moved: Vec<(String, PathBuf)> = a["marked"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let rel = plain_relative(m["path"].as_str()?)?;
+            Some((m["from"].as_str()?.to_string(), rel))
+        })
+        .collect();
+    for f in a["results"].as_array().into_iter().flatten() {
+        let (Some(rel), Some(bytes)) = (
+            f["path"].as_str().and_then(plain_relative),
+            f["b64"].as_str().and_then(base64_decode),
+        ) else {
+            continue;
+        };
+        if spec.results_file.is_none() && !moved.iter().any(|(_, r)| *r == rel) {
+            continue;
+        }
+        let p = cwd.join(rel);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, bytes);
+    }
+    if !moved.is_empty() {
+        let moved: Vec<(String, PathBuf)> =
+            moved.into_iter().map(|(f, r)| (f, cwd.join(r))).collect();
+        if let Ok(text) = std::fs::read(&log) {
+            let text = String::from_utf8_lossy(&text);
+            let _ = std::fs::write(&log, crate::node_marked::rewrite(&text, &moved));
         }
     }
     let r = &a["result"];

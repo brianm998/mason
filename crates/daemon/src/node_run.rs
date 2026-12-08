@@ -889,6 +889,10 @@ impl Jobs {
                 "started_ms": j.started_ms, "ended_ms": j.ended_ms,
             },
             "results": files,
+            "marked": std::fs::read(dir.join("marked.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .unwrap_or_else(|| json!([])),
         }))
     }
 
@@ -1751,8 +1755,26 @@ fn drive(jobs: &Arc<Jobs>, d: &Arc<Daemon>, h: &Arc<Handle>) {
                 .status();
         }
     }
-    // The whole output in one file, the build's then the command's.
+    // Files the output names with a `<NAME>-RESULTS <path>` line, for a parser plugin that
+    // reads them on the coordinator.
     let jdir = jobs.job_dir(&job.coord, &job.id);
+    if !cancelled {
+        let mut text = String::new();
+        for f in ["build.log", "run.log"] {
+            text.push_str(&String::from_utf8_lossy(
+                &std::fs::read(jdir.join(f)).unwrap_or_default(),
+            ));
+        }
+        let got = crate::node_marked::collect(&text, &slot, &jdir.join("results"));
+        if !got.is_empty() {
+            let v: Vec<Value> = got
+                .iter()
+                .map(|(from, path)| json!({"from": from, "path": path}))
+                .collect();
+            let _ = std::fs::write(jdir.join("marked.json"), Value::Array(v).to_string());
+        }
+    }
+    // The whole output in one file, the build's then the command's.
     let mut all = std::fs::read(jdir.join("prepare.log")).unwrap_or_default();
     all.extend(std::fs::read(jdir.join("build.log")).unwrap_or_default());
     all.extend(std::fs::read(jdir.join("run.log")).unwrap_or_default());
