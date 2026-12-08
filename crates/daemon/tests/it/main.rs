@@ -107,6 +107,7 @@ mod llm_policy;
 mod local_model;
 mod log_plain;
 mod narrow_vacuous_whole;
+mod nightly_no_narrow_gate;
 mod nested_run;
 mod net_outage;
 mod node_leftovers;
