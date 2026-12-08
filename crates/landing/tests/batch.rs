@@ -679,3 +679,97 @@ fn a_glob_that_does_not_match_keeps_todays_behaviour() {
     assert_eq!(a.merged, [1]);
     assert_eq!(a.deferred.len(), 1);
 }
+
+/// A file of twenty lines the batch edits at the top and other landings edit at the bottom, so
+/// the two never conflict yet touch the same path.
+fn big_body(top: &str, bottom: &str) -> String {
+    let mut s = format!("{top}\n");
+    for i in 2..20 {
+        s.push_str(&format!("line {i}\n"));
+    }
+    s.push_str(&format!("{bottom}\n"));
+    s
+}
+
+fn land_big(fx: &Fx, top: &str, bottom: &str) {
+    let other = fx.root.join("other");
+    if !other.exists() {
+        sh(
+            &fx.root,
+            &[
+                "clone",
+                "-q",
+                fx.origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+    }
+    sh(&other, &["pull", "-q", "origin", "main"]);
+    write_commit(&other, "big.txt", &big_body(top, bottom));
+    sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+#[test]
+fn moves_that_touch_none_of_the_batchs_files_do_not_use_up_the_fold_limit() {
+    let fx = Fx::new();
+    let ts = [fx.branch("t1", "a.txt", "a\n")];
+    let b = fx.batch(None, true);
+    let a = b.assemble(&ts, &nop).unwrap();
+    land_elsewhere(&fx, "z0.txt");
+    let mut n = 0;
+    // Seven sibling landings during re-verification: more than max_fold (3), none touching a.txt.
+    let f = b
+        .finish(
+            &a,
+            &mut |_| {
+                n += 1;
+                if n < 8 {
+                    land_elsewhere(&fx, &format!("m{n}.txt"));
+                }
+                true
+            },
+            &nop,
+        )
+        .unwrap()
+        .unwrap();
+    let Finish::Promoted { commit, folds } = f else {
+        panic!("{f:?}")
+    };
+    assert!(folds > 3, "{folds}");
+    assert_eq!(fx.origin_main(), commit);
+}
+
+#[test]
+fn moves_that_touch_the_batchs_files_still_give_up_after_max_fold() {
+    let fx = Fx::new();
+    land_big(&fx, "line 1", "end");
+    sh(&fx.repo, &["fetch", "-q", "origin"]);
+    let ts = [fx.branch("t1", "big.txt", &big_body("top changed", "end"))];
+    let b = fx.batch(None, true);
+    let a = b.assemble(&ts, &nop).unwrap();
+    land_big(&fx, "line 1", "end 0");
+    let mut n = 0;
+    let f = b
+        .finish(
+            &a,
+            &mut |_| {
+                n += 1;
+                land_big(&fx, "line 1", &format!("end {n}"));
+                true
+            },
+            &nop,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(matches!(f, Finish::BaseKeptMoving), "{f:?}");
+    assert_eq!(
+        n, 3,
+        "the fourth touching move gives up before re-verifying"
+    );
+    assert!(
+        git::run(&fx.origin, &["show", "main:big.txt"])
+            .unwrap()
+            .starts_with("line 1\n"),
+        "an unverified tree reached the base"
+    );
+}

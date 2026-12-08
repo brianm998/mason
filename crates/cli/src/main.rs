@@ -3326,6 +3326,9 @@ fn main() {
                     p["running_batches"],
                     p["queue_idle_ms"].as_u64().unwrap_or(0) / 1000
                 );
+                for w in c["ignored"].as_array().into_iter().flatten() {
+                    println!("  warning: {}", w.as_str().unwrap_or("?"));
+                }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]
                     .as_array()
