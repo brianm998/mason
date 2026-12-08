@@ -298,7 +298,17 @@ pub fn prompt(
         list(current)
     );
     let base = crate::diagnose::prompt(
-        number, title, body, plan, &reason, history, tried, logs, diffstat, steps,
+        number,
+        title,
+        body,
+        plan,
+        &reason,
+        history,
+        tried,
+        logs,
+        diffstat,
+        steps,
+        &[],
     );
     format!(
         "THIS IS A REPEATED RED, NOT A FAILED TASK. You are a fresh pair of eyes: the agent \

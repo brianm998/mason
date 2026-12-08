@@ -303,6 +303,27 @@ pub enum EventKind {
         build: u64,
         text: String,
     },
+    /// Generated release notes (task 1697): the body for the draft, the lines it was made of
+    /// with their ids, the monitor-only "new since build N" list and where they came from.
+    ReleaseNotesRecorded {
+        project: ProjectId,
+        train: String,
+        build: u64,
+        body: String,
+        lines: Vec<NoteLine>,
+        since_build: Vec<String>,
+        /// `agent` or `fallback`.
+        source: String,
+        baseline: String,
+    },
+    /// A build turned public after the owner edited this build's notes: they are flagged, not
+    /// rewritten.
+    ReleaseNotesStale {
+        project: ProjectId,
+        train: String,
+        build: u64,
+        public_build: u64,
+    },
     ReleaseOutcomeRecorded {
         project: ProjectId,
         train: String,

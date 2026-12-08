@@ -209,6 +209,7 @@ public final class MonitorConnection {
         else { switch model.page {
         case .task(let id): views.append(.taskDetail); taskId = id
         case .landing: views.append(.landing)
+        case .releases: views.append(.releases)
         case .home, .section("cpu"), .section("disk"): views.append(contentsOf: [.cpuHistory, .diskHistory])
         case .pipeline: views.append(.editor)
         case .health:

@@ -74,13 +74,25 @@ pub(crate) fn write_record(conn: &Connection, r: &BuildRecord) -> rusqlite::Resu
         )
     };
     let errors = join(r.errors.iter().map(|e| vec![e.as_str()]).collect());
+    let lines = {
+        let ids: Vec<String> = r.notes_lines.iter().map(|l| l.ids.join(" ")).collect();
+        join(
+            r.notes_lines
+                .iter()
+                .zip(&ids)
+                .map(|(l, ids)| vec![&*l.section, &*l.text, ids.as_str()])
+                .collect(),
+        )
+    };
+    let since = join(r.since_build.iter().map(|e| vec![e.as_str()]).collect());
     conn.execute(
         "INSERT OR REPLACE INTO releases(id, project, train, build, version, tag, base_sha,
             trigger_text, previous_build, last_public, landed, incoming, log_path, created_at,
             steps, runs, artifacts, notes, notes_edited, outcome, errors, cancel_reason,
-            visibility, observed)
+            visibility, observed, notes_lines, since_build, notes_source, notes_baseline,
+            stale_for)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
         params![
             r.id.0 as i64,
             r.project.0 as i64,
@@ -106,6 +118,11 @@ pub(crate) fn write_record(conn: &Connection, r: &BuildRecord) -> rusqlite::Resu
             r.cancel_reason,
             r.visibility.name(),
             r.observed,
+            lines,
+            since,
+            r.notes_source,
+            r.notes_baseline,
+            r.stale_for.map(|b| b as i64),
         ],
     )?;
     Ok(())
@@ -113,7 +130,8 @@ pub(crate) fn write_record(conn: &Connection, r: &BuildRecord) -> rusqlite::Resu
 
 pub(crate) const COLUMNS: &str = "id, project, train, build, version, tag, base_sha, trigger_text,
     previous_build, last_public, landed, incoming, log_path, created_at, steps, runs, artifacts,
-    notes, notes_edited, outcome, errors, cancel_reason, visibility, observed";
+    notes, notes_edited, outcome, errors, cancel_reason, visibility, observed, notes_lines,
+    since_build, notes_source, notes_baseline, stale_for";
 
 pub(crate) fn read_record(r: &Row<'_>) -> rusqlite::Result<BuildRecord> {
     let steps: String = r.get(14)?;
@@ -122,6 +140,8 @@ pub(crate) fn read_record(r: &Row<'_>) -> rusqlite::Result<BuildRecord> {
     let errors: String = r.get(20)?;
     let outcome: String = r.get(19)?;
     let visibility: String = r.get(22)?;
+    let lines: String = r.get(24)?;
+    let since: String = r.get(25)?;
     let opt = |i: usize| -> rusqlite::Result<Option<u64>> {
         Ok(r.get::<_, Option<i64>>(i)?.map(|v| v as u64))
     };
@@ -179,6 +199,18 @@ pub(crate) fn read_record(r: &Row<'_>) -> rusqlite::Result<BuildRecord> {
         cancel_reason: r.get(21)?,
         visibility: ReleaseVisibility::from_name(&visibility).unwrap_or(ReleaseVisibility::Draft),
         observed: r.get(23)?,
+        notes_lines: split(&lines, 3)
+            .into_iter()
+            .map(|f| NoteLine {
+                section: f[0].clone(),
+                text: f[1].clone(),
+                ids: f[2].split_whitespace().map(String::from).collect(),
+            })
+            .collect(),
+        since_build: split(&since, 1).into_iter().map(|f| f[0].clone()).collect(),
+        notes_source: r.get(26)?,
+        notes_baseline: r.get(27)?,
+        stale_for: opt(28)?,
     })
 }
 

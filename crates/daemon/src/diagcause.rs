@@ -1694,6 +1694,8 @@ pub fn apply_all(
             act["task"] = json!(filed);
         }
         if matches!(name.as_str(), "file_task" | "open_session") {
+            // A cause card keeps its refusal of a duplicate filing (the card names the ticket).
+            act["keep_refusal"] = json!(true);
             let out = crate::diagnose::apply_args(d, primary, &name, &act, auto)?;
             if name == "file_task" {
                 filed = filed_number(&out);

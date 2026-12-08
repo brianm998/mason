@@ -595,6 +595,32 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.key(project, train, *build).s(text);
             "release_notes_edited"
         }
+        ReleaseNotesRecorded {
+            project,
+            train,
+            build,
+            body,
+            lines,
+            since_build,
+            source,
+            baseline,
+        } => {
+            w.key(project, train, *build).s(body).n(lines.len() as u64);
+            for l in lines {
+                w.s(&l.section).s(&l.text).list(&l.ids);
+            }
+            w.list(since_build).s(source).s(baseline);
+            "release_notes_recorded"
+        }
+        ReleaseNotesStale {
+            project,
+            train,
+            build,
+            public_build,
+        } => {
+            w.key(project, train, *build).n(*public_build);
+            "release_notes_stale"
+        }
         ReleaseOutcomeRecorded {
             project,
             train,
@@ -974,6 +1000,38 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
                 text: r.s()?,
             }
         }
+        "release_notes_recorded" => {
+            let (project, train, build) = r.key()?;
+            let body = r.s()?;
+            let n = r.n()?;
+            let mut lines = vec![];
+            for _ in 0..n {
+                lines.push(NoteLine {
+                    section: r.s()?,
+                    text: r.s()?,
+                    ids: r.list()?,
+                });
+            }
+            ReleaseNotesRecorded {
+                project,
+                train,
+                build,
+                body,
+                lines,
+                since_build: r.list()?,
+                source: r.s()?,
+                baseline: r.s()?,
+            }
+        }
+        "release_notes_stale" => {
+            let (project, train, build) = r.key()?;
+            ReleaseNotesStale {
+                project,
+                train,
+                build,
+                public_build: r.n()?,
+            }
+        }
         "release_outcome_recorded" => {
             let (project, train, build) = r.key()?;
             ReleaseOutcomeRecorded {
@@ -1328,6 +1386,26 @@ mod tests {
                 build: 4,
                 text: String::new(),
             },
+            ReleaseNotesRecorded {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                body: format!("body {nasty}"),
+                lines: vec![NoteLine {
+                    section: "fixed".into(),
+                    text: format!("line {nasty}"),
+                    ids: vec!["#12".into(), "abc1234".into()],
+                }],
+                since_build: vec![format!("new {nasty}")],
+                source: "agent".into(),
+                baseline: "v1.0-b3".into(),
+            },
+            ReleaseNotesStale {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                public_build: 3,
+            },
             ReleaseOutcomeRecorded {
                 project: ProjectId(1),
                 train: "app".into(),
@@ -1410,13 +1488,78 @@ mod tests {
         ]
     }
 
+    /// No wildcard arm: a new `EventKind` variant fails to compile here until
+    /// it is listed, which is the reminder to add a sample to `samples()`.
+    fn every_variant_is_listed(k: &EventKind) {
+        match k {
+            EventKind::ProjectRegistered { .. } => {}
+            EventKind::ProjectRenamed { .. } => {}
+            EventKind::TaskFiled { .. } => {}
+            EventKind::OwnerActionFiled { .. } => {}
+            EventKind::OwnerActionTicked { .. } => {}
+            EventKind::Approved { .. } => {}
+            EventKind::Rejected { .. } => {}
+            EventKind::Deferred { .. } => {}
+            EventKind::Undeferred { .. } => {}
+            EventKind::Admitted { .. } => {}
+            EventKind::StepSucceeded { .. } => {}
+            EventKind::SentBack { .. } => {}
+            EventKind::ExplorationRequested { .. } => {}
+            EventKind::ExploreAnyway { .. } => {}
+            EventKind::QuestionAsked { .. } => {}
+            EventKind::Answered { .. } => {}
+            EventKind::ReviewCapped { .. } => {}
+            EventKind::ReviewCapAccepted { .. } => {}
+            EventKind::StepFailed { .. } => {}
+            EventKind::Retried { .. } => {}
+            EventKind::Repinned { .. } => {}
+            EventKind::Canceled { .. } => {}
+            EventKind::ClosedNoChange { .. } => {}
+            EventKind::Paused { .. } => {}
+            EventKind::Resumed { .. } => {}
+            EventKind::WaitStarted { .. } => {}
+            EventKind::WaitEnded { .. } => {}
+            EventKind::BlockerAdded { .. } => {}
+            EventKind::BlockerRemoved { .. } => {}
+            EventKind::BlockersChanged { .. } => {}
+            EventKind::Reopened { .. } => {}
+            EventKind::Revived { .. } => {}
+            EventKind::TrackerEdited { .. } => {}
+            EventKind::ReleaseBuildCreated { .. } => {}
+            EventKind::ReleaseStepStarted { .. } => {}
+            EventKind::ReleaseStepDone { .. } => {}
+            EventKind::ReleaseStepFailed { .. } => {}
+            EventKind::ReleaseStepSkipped { .. } => {}
+            EventKind::ReleaseProviderRunAttached { .. } => {}
+            EventKind::ReleaseArtifactRecorded { .. } => {}
+            EventKind::ReleaseAssetRecorded { .. } => {}
+            EventKind::ReleaseNotesDrafted { .. } => {}
+            EventKind::ReleaseNotesEdited { .. } => {}
+            EventKind::ReleaseNotesRecorded { .. } => {}
+            EventKind::ReleaseNotesStale { .. } => {}
+            EventKind::ReleaseOutcomeRecorded { .. } => {}
+            EventKind::ReleaseCancelled { .. } => {}
+            EventKind::ReleaseVisibilityChanged { .. } => {}
+            EventKind::IntakeDecided { .. } => {}
+            EventKind::ReleasePlanCreated { .. } => {}
+            EventKind::ReleasePlanMembersChanged { .. } => {}
+            EventKind::ReleasePlanCardRaised { .. } => {}
+            EventKind::ReleasePlanCardAnswered { .. } => {}
+            EventKind::ReleasePlanStarting { .. } => {}
+            EventKind::ReleasePlanBuildStarted { .. } => {}
+            EventKind::ReleasePlanCancelled { .. } => {}
+            EventKind::Tick => {}
+        }
+    }
+
     #[test]
     fn every_event_kind_round_trips() {
         let all = samples();
+        all.iter().for_each(every_variant_is_listed);
         let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 54, "one sample per EventKind variant");
+        assert_eq!(kinds.len(), 57, "one sample per EventKind variant");
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");

@@ -784,6 +784,24 @@ impl ReleaseProvider for GitHubRelease {
         })
     }
 
+    fn set_notes(&self, tag: &str, body: &str) -> Result<(), ApiError> {
+        let rels = self.releases_of(tag)?;
+        let draft = |r: &Value| r["draft"].as_bool() == Some(true);
+        if rels.iter().any(|r| !draft(r)) {
+            return Err(invalid(format!(
+                "the release of {tag} is published: its notes are not changed"
+            )));
+        }
+        let Some(id) = rels.first().and_then(|r| r["id"].as_u64()) else {
+            return Err(ApiError::new(
+                ErrorKind::NotFound,
+                format!("{tag} has no draft"),
+            ));
+        };
+        self.gh
+            .update_release(id, serde_json::json!({ "body": body }))
+    }
+
     fn delete_draft(&self, tag: &str, by: DeleteBy) -> Result<(), ApiError> {
         let rels = self.releases_of(tag)?;
         let draft = |r: &Value| r["draft"].as_bool() == Some(true);
