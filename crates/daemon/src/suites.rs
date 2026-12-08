@@ -4914,16 +4914,17 @@ fn narrow_packages_for_step(
             .unwrap_or_default(),
         failed: reds.into_iter().flatten().cloned().collect(),
     });
-    let n = crate::scope::narrow_budgeted(
+    let n = crate::scope::narrow_with(
         &c.wt,
         &paths,
         crate::scope::wants_tests(dc),
         true,
         &named,
         budget.as_ref(),
+        true,
     );
-    let (n, deferred) = match n {
-        Ok((n, _, deferred)) => (n, deferred),
+    let (n, deferred, what_drove) = match n {
+        Ok((n, notes, deferred)) => (n, deferred, notes.first().cloned()),
         Err(why) => {
             // A path that reaches every target (a root file) or no cargo: the suite runs whole.
             eprintln!(
@@ -4959,6 +4960,11 @@ fn narrow_packages_for_step(
         Some(x) => format!("{note}; {x}"),
         None => note,
     };
+    // What made the pick the size it is (the first of the narrowing's notes).
+    if let Some(w) = what_drove {
+        eprintln!("suite {}: {w}", suite.name);
+        note = format!("{note}; {w}");
+    }
     if let Some(b) = suite.impact_budget.filter(|_| !deferred.is_empty()) {
         let line = deferred_line(deferred.len(), b);
         eprintln!("suite {}: {line}", suite.name);

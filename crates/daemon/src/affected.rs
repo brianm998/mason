@@ -59,6 +59,10 @@ pub struct Group {
     pub filters: BTreeMap<String, BTreeSet<String>>,
     /// One line per narrowed binary, how its tests were picked.
     pub notes: Vec<String>,
+    /// How each narrowed or whole-run binary was decided, as structure ([`summary`]).
+    pub picks: Vec<BinPick>,
+    /// Why the package runs whole, when a path of it says so (a manifest, a build script).
+    pub whole_why: Option<String>,
     /// Impact picks the budget deferred to the landing batch, as `bin id/test name`.
     pub deferred: Vec<String>,
 }
@@ -466,12 +470,117 @@ fn binaries(p: &Pkg) -> Vec<(String, String)> {
 #[derive(Default)]
 struct Acc {
     whole: bool,
+    /// Why it runs whole: the first reason found.
+    whole_why: Option<String>,
+    /// What drove the picks: cause to the filters (as in `names`) it added.
+    why: BTreeMap<String, BTreeSet<String>>,
     /// Libtest filters (substrings of a test's full name): full names from the map, `module::`
     /// prefixes, and the bare names of tests the diff adds or changes.
     names: BTreeSet<String>,
     /// With a budget: the map's impact picks, by exact test name to how close the map puts it
     /// (0 a function-level hit, 1 file-level), ranked and cut by [`Budget`] (decision 1667).
     extras: BTreeMap<String, u8>,
+}
+
+impl Acc {
+    /// Run the whole binary, for `why` (the first reason is kept).
+    fn run_whole(&mut self, why: impl Into<String>) {
+        self.whole = true;
+        self.whole_why.get_or_insert_with(|| why.into());
+    }
+
+    /// Note that `cause` added these filters.
+    fn because<I: IntoIterator<Item = S>, S: Into<String>>(&mut self, cause: &str, filters: I) {
+        self.why
+            .entry(cause.to_string())
+            .or_default()
+            .extend(filters.into_iter().map(Into::into));
+    }
+}
+
+/// How the run of one test binary was decided, for the notes of a check (what made it big).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BinPick {
+    pub id: String,
+    /// Tests the map holds for it (0 when it does not cover the binary).
+    pub total: usize,
+    /// Tests the pick names (all of them when it runs whole and the map knows them).
+    pub picked: usize,
+    /// Set when the binary runs whole: why.
+    pub whole: Option<String>,
+    /// Tests by cause; a test can have several.
+    pub causes: Vec<(String, usize)>,
+}
+
+impl BinPick {
+    /// The one-line account of the pick.
+    pub fn line(&self, commit: &str) -> String {
+        let id = &self.id;
+        match &self.whole {
+            Some(w) if self.total > 0 => format!("{id}: run whole ({} tests), {w}", self.total),
+            Some(w) => format!("{id}: run whole, {w}"),
+            None => {
+                let causes: Vec<String> = self
+                    .causes
+                    .iter()
+                    .map(|(c, n)| format!("{n} from {c}"))
+                    .collect();
+                format!(
+                    "{id}: {} of {} tests, by the coverage map of {commit}{}",
+                    self.picked,
+                    self.total,
+                    if causes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", causes.join("; "))
+                    }
+                )
+            }
+        }
+    }
+}
+
+/// The tests of `bins` in one line: how many binaries run whole and why, how many tests the
+/// narrowed ones pick, and what drove those picks most.
+pub fn summary(bins: &[BinPick]) -> String {
+    let whole: Vec<&BinPick> = bins.iter().filter(|b| b.whole.is_some()).collect();
+    let narrowed: Vec<&BinPick> = bins.iter().filter(|b| b.whole.is_none()).collect();
+    let (picked, total): (usize, usize) = narrowed
+        .iter()
+        .fold((0, 0), |(p, t), b| (p + b.picked, t + b.total));
+    let mut parts = vec![format!(
+        "{} test binaries narrowed to {picked} of {total} tests",
+        narrowed.len()
+    )];
+    let mut by_cause: BTreeMap<&str, usize> = BTreeMap::new();
+    for b in &narrowed {
+        for (c, n) in &b.causes {
+            *by_cause.entry(c.as_str()).or_default() += n;
+        }
+    }
+    let mut causes: Vec<(&str, usize)> = by_cause.into_iter().collect();
+    causes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    if !causes.is_empty() {
+        let top: Vec<String> = causes
+            .iter()
+            .take(4)
+            .map(|(c, n)| format!("{n} from {c}"))
+            .collect();
+        parts.push(format!("picked by: {}", top.join(", ")));
+    }
+    if !whole.is_empty() {
+        let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+        for b in &whole {
+            *why.entry(b.whole.as_deref().unwrap_or("")).or_default() += 1;
+        }
+        let why: Vec<String> = why.iter().map(|(w, n)| format!("{n}: {w}")).collect();
+        parts.push(format!(
+            "{} test binaries run whole ({})",
+            whole.len(),
+            why.join("; ")
+        ));
+    }
+    parts.join("; ")
 }
 
 /// A time budget on the extra tests a selection adds (decision 1667). Tests in files the change
@@ -622,6 +731,25 @@ pub fn select_budgeted(
     cov: Option<&CoverageMap>,
     budget: Option<&Budget>,
 ) -> Pick {
+    select_with(pkgs, changed, files, read, old, named, cov, budget, false)
+}
+
+/// [`select_budgeted`] for a task's checks and test step (`fine`): a change outside the functions
+/// of a file that only adds whole new plain items (a struct, a const, an inherent `impl`, see
+/// [`crate::covtext::residue_only_new_items`]) selects no test by itself, where otherwise it
+/// selects every test that ran any function of the file. The landing batch asks without it.
+#[allow(clippy::too_many_arguments)]
+pub fn select_with(
+    pkgs: &[Pkg],
+    changed: &[String],
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    old: &dyn Fn(&str) -> Old,
+    named: &str,
+    cov: Option<&CoverageMap>,
+    budget: Option<&Budget>,
+    fine: bool,
+) -> Pick {
     let all_bins: Vec<(&Pkg, String, String)> = pkgs
         .iter()
         .flat_map(|p| binaries(p).into_iter().map(move |(id, sel)| (p, id, sel)))
@@ -629,6 +757,7 @@ pub fn select_budgeted(
     let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
     // Packages run whole, with the integration targets of their dependents (rule 5).
     let mut whole_pkgs: BTreeSet<&str> = BTreeSet::new();
+    let mut whole_why: BTreeMap<&str, String> = BTreeMap::new();
     let mut doc_pkgs: BTreeSet<&str> = BTreeSet::new();
     let dirs: BTreeMap<String, DirTarget> = pkgs
         .iter()
@@ -649,6 +778,9 @@ pub fn select_budgeted(
         if let (Some(p), Some(r)) = (owner_pkg, &rel) {
             if r == "Cargo.toml" || r == "build.rs" {
                 whole_pkgs.insert(p.name.as_str());
+                whole_why
+                    .entry(p.name.as_str())
+                    .or_insert_with(|| format!("`{path}` changed"));
                 continue;
             }
         }
@@ -701,7 +833,9 @@ pub fn select_budgeted(
         // Without a map every binary this can reach runs whole (rule 6).
         let Some(c) = cov else {
             for b in candidates {
-                acc.entry(b.1.clone()).or_default().whole = true;
+                acc.entry(b.1.clone())
+                    .or_default()
+                    .run_whole("there is no coverage map");
             }
             continue;
         };
@@ -709,17 +843,23 @@ pub fn select_budgeted(
         // record of, cannot be placed: its target (or its package) runs whole.
         let unplaced = is_rs && (change.is_none() || (!is_new && !c.knows(path)));
         if unplaced {
+            let why = if change.is_none() {
+                format!("`{path}`: its text at the diff base could not be read")
+            } else {
+                format!("`{path}` is not in the coverage map")
+            };
             match (&owning, owner_pkg) {
                 (Some((p, t)), _) => {
                     let id = crate::covmap::bin_id(&p.name, "test", &t.name);
-                    acc.entry(id).or_default().whole = true;
+                    acc.entry(id).or_default().run_whole(why);
                 }
                 (None, Some(p)) => {
                     whole_pkgs.insert(p.name.as_str());
+                    whole_why.entry(p.name.as_str()).or_insert(why);
                 }
                 (None, None) => {
                     for b in &all_bins {
-                        acc.entry(b.1.clone()).or_default().whole = true;
+                        acc.entry(b.1.clone()).or_default().run_whole(why.clone());
                     }
                 }
             }
@@ -736,7 +876,9 @@ pub fn select_budgeted(
             .unwrap_or_default();
         for (_, id, _) in candidates {
             if !c.covers(id) {
-                acc.entry(id.clone()).or_default().whole = true;
+                acc.entry(id.clone())
+                    .or_default()
+                    .run_whole("the coverage map does not cover it");
                 continue;
             }
             let a = acc.entry(id.clone()).or_default();
@@ -762,34 +904,71 @@ pub fn select_budgeted(
                     match module {
                         Some(m) => {
                             a.names.insert(format!("{m}::"));
+                            a.because("new or edited tests", [format!("{m}::")]);
                         }
-                        None => a.names.extend(ch.tests.iter().cloned()),
+                        None => {
+                            a.names.extend(ch.tests.iter().cloned());
+                            a.because("new or edited tests", ch.tests.iter().cloned());
+                        }
                     }
                 } else {
                     a.names.extend(ch.tests.iter().cloned());
+                    a.because("new or edited tests", ch.tests.iter().cloned());
                 }
             }
-            if change.as_ref().is_some_and(|ch| ch.residue || ch.gone) {
-                picked.extend(c.tests_in_files(id, &BTreeSet::from([path.clone()])));
+            // A file that only gained whole new plain items has nothing old that reaches them
+            // (`fine` only: the landing batch keeps the file-level pick).
+            let new_items_only = fine
+                && change
+                    .as_ref()
+                    .is_some_and(|ch| ch.residue_new_items && !ch.gone);
+            let outside = change
+                .as_ref()
+                .is_some_and(|ch| (ch.residue && !new_items_only) || ch.gone);
+            let mut in_file: BTreeSet<&str> = BTreeSet::new();
+            if outside {
+                in_file = c.tests_in_files(id, &BTreeSet::from([path.clone()]));
+                picked.extend(in_file.iter().copied());
             }
+            let mut opened: BTreeSet<&str> = BTreeSet::new();
             // Tests that opened the path; for a file that came or went, tests that listed its
             // directory. Without read data, an existing file that is not Rust has no answer.
             if c.reads_measured {
                 if !is_new {
-                    picked.extend(c.tests_reading(id, path));
+                    opened.extend(c.tests_reading(id, path));
                 }
                 if is_new || gone {
-                    picked.extend(c.tests_reading(id, &parent));
+                    opened.extend(c.tests_reading(id, &parent));
                 }
+                picked.extend(opened.iter().copied());
             } else if !is_rs && !is_new {
-                a.whole = true;
+                a.run_whole(format!(
+                    "`{path}` is not Rust and the map has no record of which files tests open"
+                ));
             }
             // What the binary's compilation read (`include_str!`) reaches all of it.
             if !is_rs && c.inputs.get(id.as_str()).is_some_and(|i| i.contains(path)) {
-                a.whole = true;
+                a.run_whole(format!("`{path}` is read when it is built"));
                 if let Some(p) = owner_pkg {
                     whole_pkgs.insert(p.name.as_str());
                 }
+            }
+            if !near.is_empty() {
+                a.because("changed functions", near.iter().map(|t| t.to_string()));
+            }
+            if !in_file.is_empty() {
+                let cause = if gone && change.as_ref().is_some_and(|ch| !ch.residue) {
+                    format!("`{path}` gone")
+                } else {
+                    format!("`{path}` changed outside its functions")
+                };
+                a.because(&cause, in_file.iter().map(|t| t.to_string()));
+            }
+            if !opened.is_empty() {
+                a.because(
+                    &format!("files they open (`{path}`)"),
+                    opened.iter().map(|t| t.to_string()),
+                );
             }
             if budget.is_some() {
                 for t in near {
@@ -815,22 +994,40 @@ pub fn select_budgeted(
                 continue;
             }
             let prefix = format!("{id}/");
-            a.names.extend(
-                c.pending
-                    .iter()
-                    .filter_map(|k| k.strip_prefix(&prefix))
-                    .map(String::from),
-            );
+            let pending: Vec<String> = c
+                .pending
+                .iter()
+                .filter_map(|k| k.strip_prefix(&prefix))
+                .map(String::from)
+                .collect();
+            // A test counts for the first cause that picked it: these two only for what the
+            // diff's own picks did not already name.
+            let named_already = |a: &Acc, t: &str| a.names.iter().any(|n| picks(n, t));
+            let fresh: Vec<String> = pending
+                .iter()
+                .filter(|t| !named_already(a, t))
+                .cloned()
+                .collect();
+            a.names.extend(pending);
+            a.because("tests the map did not finish measuring", fresh);
+            let mut stale: Vec<String> = vec![];
             if c.legacy() {
-                a.names.extend(legacy_stale(c, id, pkgs, &dirs));
+                stale.extend(legacy_stale(c, id, pkgs, &dirs));
             } else {
                 for name in c.tests_of_bin(id) {
                     let key = crate::covmap::test_key(id, name);
                     if !crate::covmap::entry_holds(c, &key, &cur) {
-                        a.names.insert(name.to_string());
+                        stale.push(name.to_string());
                     }
                 }
             }
+            let fresh: Vec<String> = stale
+                .iter()
+                .filter(|t| !named_already(a, t))
+                .cloned()
+                .collect();
+            a.names.extend(stale);
+            a.because("code changed since the map was made", fresh);
         }
     }
     // The budget: rank the map's impact picks and keep what fits.
@@ -868,7 +1065,12 @@ pub fn select_budgeted(
         }
     }
     for name in &whole_pkgs {
-        out.entry(name.to_string()).or_default().whole = true;
+        let g = out.entry(name.to_string()).or_default();
+        g.whole = true;
+        g.whole_why = whole_why.get(name).cloned();
+        if let Some(w) = &g.whole_why {
+            g.notes.push(format!("{name}: run whole, {w}"));
+        }
         for q in pkgs
             .iter()
             .filter(|q| family(pkgs, name).contains(q.name.as_str()))
@@ -895,6 +1097,26 @@ pub fn select_budgeted(
             .iter()
             .filter(|t| a.names.iter().any(|n| picks(n, t)))
             .count();
+        let mut causes: Vec<(String, usize)> = a
+            .why
+            .iter()
+            .map(|(cause, filters)| {
+                let n = all_tests
+                    .iter()
+                    .filter(|t| filters.iter().any(|f| picks(f, t)))
+                    .count();
+                (cause.clone(), n)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        causes.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+        let mut pick = BinPick {
+            id: id.clone(),
+            total: all_tests.len(),
+            picked: n_picked,
+            whole: None,
+            causes,
+        };
         let names = if a.names.iter().map(|n| n.len() + 1).sum::<usize>() > MAX_FILTER_CHARS {
             compress(&a.names, &all_tests)
         } else {
@@ -914,24 +1136,16 @@ pub fn select_budgeted(
                     }
                 }
             }
-            if !a.whole {
-                g.notes.push(format!(
-                    "{id}: run whole ({n_picked} of {} tests picked{}), by the coverage map of {commit}",
-                    all_tests.len(),
-                    if too_long { ", too many to list" } else { "" }
-                ));
-            } else if cov.is_some_and(|c| !c.covers(id)) {
-                g.notes.push(format!(
-                    "{id}: run whole, the coverage map does not cover it"
-                ));
-            }
+            pick.whole = Some(match (&a.whole_why, a.whole) {
+                (Some(w), true) => w.clone(),
+                _ if too_long => "too many of its tests are picked to list".to_string(),
+                _ => "all of its tests are picked".to_string(),
+            });
         } else {
-            g.notes.push(format!(
-                "{id}: {n_picked} of {} tests, by the coverage map of {commit}",
-                all_tests.len()
-            ));
             g.filters.entry(sel.clone()).or_default().extend(names);
         }
+        g.notes.push(pick.line(&commit));
+        g.picks.push(pick);
     }
     for p in pkgs {
         if let Some(g) = out.get_mut(&p.name) {
@@ -1390,6 +1604,39 @@ mod tests {
             )
         }
 
+        /// The pick of a task's checks (`fine`) or of the landing batch (not).
+        fn pick_fine(&self, changed: &[&str], cov: Option<&CoverageMap>, fine: bool) -> Pick {
+            let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
+            let files: Vec<String> = self.files.keys().cloned().collect();
+            let old = |p: &str| match self.base.get(p) {
+                Some(t) => Old::Text(t.clone()),
+                None => Old::Absent,
+            };
+            select_with(
+                &self.pkgs,
+                &changed,
+                &files,
+                &|p| self.files.get(p).cloned(),
+                &old,
+                "cargo test",
+                cov,
+                None,
+                fine,
+            )
+        }
+
+        fn lines_fine(
+            &self,
+            changed: &[&str],
+            cov: Option<&CoverageMap>,
+            fine: bool,
+        ) -> Vec<String> {
+            match self.pick_fine(changed, cov, fine) {
+                Pick::Some(g) => render(&g),
+                Pick::All { because } => vec![format!("ALL {because}")],
+            }
+        }
+
         fn lines(&self, changed: &[&str], cov: Option<&CoverageMap>) -> Vec<String> {
             match self.pick_with(changed, "cargo test", cov) {
                 Pick::Some(g) => render(&g),
@@ -1425,9 +1672,10 @@ mod tests {
             panic!()
         };
         assert!(
-            g["leaf"]
-                .notes
-                .contains(&"leaf/lib: 1 of 2 tests, by the coverage map of abcdef0".to_string()),
+            g["leaf"].notes.contains(
+                &"leaf/lib: 1 of 2 tests, by the coverage map of abcdef0 (1 from changed functions)"
+                    .to_string()
+            ),
             "{:?}",
             g["leaf"].notes
         );
@@ -1439,6 +1687,142 @@ mod tests {
         assert!(fx
             .lines(&["crates/leaf/src/shapes.rs"], Some(&map))
             .is_empty());
+    }
+
+    /// `shapes.rs` with `area` calling a function the change adds, and a struct and an inherent
+    /// impl it adds beside it.
+    const SHAPES_NEW_FN: &str = "pub const SIDES: u32 = 4;\npub fn area() -> u32 {\n    fresh()\n}\nfn fresh() -> u32 {\n    7\n}\nfn helper() {\n    2;\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn area_works() {\n        assert_eq!(super::area(), 1);\n    }\n}\n";
+
+    #[test]
+    fn a_new_function_with_its_changed_caller_selects_the_callers_tests_and_not_the_binary() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_NEW_FN);
+        // `fresh` is in no test's record; `area`, its only caller, is, and it changed.
+        let want = vec![
+            "-p leaf --test own",
+            "-p top --test uses",
+            "-p leaf --lib -- shapes::tests::area_works",
+        ];
+        assert_eq!(fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map)), want);
+        assert_eq!(
+            fx.lines_fine(&["crates/leaf/src/shapes.rs"], Some(&map), true),
+            want
+        );
+        // A new function nothing calls selects nothing.
+        let alone = fx.base["crates/leaf/src/shapes.rs"].replace(
+            "fn helper() {",
+            "fn fresh() -> u32 {\n    7\n}\nfn helper() {",
+        );
+        fx.edit("crates/leaf/src/shapes.rs", &alone);
+        assert!(fx
+            .lines(&["crates/leaf/src/shapes.rs"], Some(&map))
+            .is_empty());
+    }
+
+    #[test]
+    fn whole_new_items_select_nothing_for_a_task_but_the_landing_batch_keeps_the_file_level_pick() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        let with_items = fx.base["crates/leaf/src/shapes.rs"].replace(
+            "fn helper() {",
+            "#[derive(Clone, Debug, Default)]\npub struct Fresh {\n    a: u8,\n}\nimpl Fresh {\n    pub fn a(&self) -> u8 {\n        self.a\n    }\n}\npub const MORE: u32 = 9;\nfn helper() {",
+        );
+        fx.edit("crates/leaf/src/shapes.rs", &with_items);
+        // The batch: every test that ran any function of the file.
+        assert_eq!(
+            fx.lines_fine(&["crates/leaf/src/shapes.rs"], Some(&map), false),
+            vec![
+                "-p leaf --test own",
+                "-p top --test uses",
+                "-p leaf --lib -- shapes::tests::area_works",
+            ]
+        );
+        // A task's check: no old code reaches a new item, so no test is picked by it.
+        assert!(fx
+            .lines_fine(&["crates/leaf/src/shapes.rs"], Some(&map), true)
+            .is_empty());
+        // A change to an existing item (the const) still picks by file, for both.
+        let changed_const =
+            with_items.replace("pub const SIDES: u32 = 4;", "pub const SIDES: u32 = 5;");
+        fx.edit("crates/leaf/src/shapes.rs", &changed_const);
+        for fine in [false, true] {
+            assert_eq!(
+                fx.lines_fine(&["crates/leaf/src/shapes.rs"], Some(&map), fine),
+                vec![
+                    "-p leaf --test own",
+                    "-p top --test uses",
+                    "-p leaf --lib -- shapes::tests::area_works",
+                ],
+                "fine={fine}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_trait_impl_in_a_task_still_picks_by_file() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        let with_impl = format!(
+            "{}struct D;\nimpl Drop for D {{\n    fn drop(&mut self) {{}}\n}}\n",
+            fx.base["crates/leaf/src/shapes.rs"]
+        );
+        fx.edit("crates/leaf/src/shapes.rs", &with_impl);
+        assert_eq!(
+            fx.lines_fine(&["crates/leaf/src/shapes.rs"], Some(&map), true),
+            vec![
+                "-p leaf --test own",
+                "-p top --test uses",
+                "-p leaf --lib -- shapes::tests::area_works",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_notes_say_what_drove_the_pick_and_why_a_binary_runs_whole() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        // `leaf/other` is not in the map's binaries.
+        map.bins.remove("leaf/other");
+        fx.edit(
+            "crates/leaf/src/shapes.rs",
+            &fx.base["crates/leaf/src/shapes.rs"].replace("SIDES: u32 = 4", "SIDES: u32 = 5"),
+        );
+        let Pick::Some(g) = fx.pick_fine(&["crates/leaf/src/shapes.rs"], Some(&map), true) else {
+            panic!()
+        };
+        let notes: Vec<String> = g.values().flat_map(|g| g.notes.clone()).collect();
+        assert!(
+            notes.contains(
+                &"leaf/lib: 1 of 2 tests, by the coverage map of abcdef0 (1 from `crates/leaf/src/shapes.rs` changed outside its functions)"
+                    .to_string()
+            ),
+            "{notes:?}"
+        );
+        assert!(
+            notes.contains(
+                &"leaf/other: run whole (1 tests), the coverage map does not cover it".to_string()
+            ),
+            "{notes:?}"
+        );
+        let picks: Vec<BinPick> = g.values().flat_map(|g| g.picks.clone()).collect();
+        let line = summary(&picks);
+        assert!(line.contains("narrowed to 1 of 2 tests"), "{line}");
+        assert!(
+            line.contains("1: the coverage map does not cover it"),
+            "{line}"
+        );
+        // No map at all: every binary says so.
+        let Pick::Some(none) = fx.pick_fine(&["crates/leaf/src/shapes.rs"], None, true) else {
+            panic!()
+        };
+        let line = summary(
+            &none
+                .values()
+                .flat_map(|g| g.picks.clone())
+                .collect::<Vec<_>>(),
+        );
+        assert!(line.contains("there is no coverage map"), "{line}");
     }
 
     #[test]
