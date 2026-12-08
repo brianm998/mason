@@ -699,6 +699,23 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
     Ok(c)
 }
 
+/// What a batch that runs whole until a newer full test says about asking for one: `request`
+/// runs only when the project lets batches request full tests (`request_full_test`); otherwise
+/// the note says none is requested.
+pub(crate) fn whole_until_newer_notes(
+    requests: bool,
+    request: impl FnOnce() -> Option<String>,
+) -> Vec<String> {
+    if requests {
+        request().into_iter().collect()
+    } else {
+        vec![
+            "no full test is requested by batches (`request_full_test` is off); the nightly full test is the backstop"
+                .into(),
+        ]
+    }
+}
+
 /// What the `batch` tier runs now (s804): `None` when it does not narrow; `Some(Narrow)` when the
 /// scheduled full test stands behind it; `Some(NarrowPlus(jobs))` when it is red and every red
 /// job has an open ticket (s1323); `Some(Whole(why))` when it is red for an unticketed job or
@@ -709,6 +726,16 @@ pub fn batch_gate(
     p: &crate::config::ProjectCfg,
     cfg: &LandingConfig,
 ) -> Option<mason_core::full_test::Gate> {
+    batch_gate_why(d, p, cfg).map(|(g, _)| g)
+}
+
+/// [`batch_gate`] and the note that says why a batch narrowed past a red or old full test
+/// (`narrow_past_red`), when it did.
+pub fn batch_gate_why(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    cfg: &LandingConfig,
+) -> Option<(mason_core::full_test::Gate, Option<String>)> {
     use mason_core::full_test as full;
     if !cfg.narrows() {
         return None;
@@ -734,10 +761,11 @@ pub fn batch_gate(
         .full_test_max_age
         .map_or(full::DEFAULT_MAX_AGE_MS, |m| m.as_millis() as u64);
     let base = p.base_ref();
-    Some(full::narrow_gate(
+    Some(full::narrow_gate_why(
         &rows,
         now,
         max_age,
+        cfg.narrow_past_red,
         &|sha| {
             git::run(&p.path, &["rev-list", "--count", &format!("{sha}..{base}")])
                 .ok()
@@ -4168,7 +4196,14 @@ impl Runner {
         let tier = self.cfg.batch_suites()?;
         // The red tests of a ticketed red full test, run beside the narrowed selection.
         let mut extra: Vec<String> = vec![];
-        match crate::landing::batch_gate(&self.d, self.project(), &self.cfg)? {
+        let (gate, past_note) = crate::landing::batch_gate_why(&self.d, self.project(), &self.cfg)?;
+        if let Some(n) = past_note {
+            if local.iter().any(|s| tier.contains(s)) {
+                notes.push(n);
+            }
+        }
+        let past = self.cfg.narrow_past_red;
+        match gate {
             mason_core::full_test::Gate::Narrow => {}
             mason_core::full_test::Gate::NarrowPlus(red) => {
                 use mason_core::full_test as full;
@@ -4187,7 +4222,12 @@ impl Runner {
                     }
                     extra = full::red_groups(&red, &packages.unwrap_or_default());
                     notes.push(format!(
-                        "the batch narrows past a red full test, as every red job has an open ticket: {}; red test groups added: {}",
+                        "the batch narrows past a red full test{}: {}; red test groups added: {}",
+                        if past {
+                            ""
+                        } else {
+                            ", as every red job has an open ticket"
+                        },
                         full::backing_text(&red),
                         if extra.is_empty() {
                             "none (no red job named a cargo test)".to_string()
@@ -4206,7 +4246,9 @@ impl Runner {
             mason_core::full_test::Gate::WholeUntilNewer(why) => {
                 if local.iter().any(|s| tier.contains(s)) {
                     notes.push(format!("the batch runs the whole suite: {why}"));
-                    notes.extend(crate::ci_schedule::request_full(&self.d, self.project()));
+                    notes.extend(whole_until_newer_notes(self.cfg.request_full_test, || {
+                        crate::ci_schedule::request_full(&self.d, self.project())
+                    }));
                 }
                 return None;
             }
@@ -8677,6 +8719,23 @@ mod outage_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_requests_a_full_test_only_when_the_project_lets_it() {
+        let asked = std::cell::Cell::new(false);
+        let ask = || {
+            asked.set(true);
+            Some("asked".to_string())
+        };
+        let off = whole_until_newer_notes(false, ask);
+        assert!(!asked.get());
+        assert!(off[0].contains("no full test is requested by batches"));
+        assert_eq!(
+            whole_until_newer_notes(true, ask),
+            vec!["asked".to_string()]
+        );
+        assert!(asked.get());
+    }
 
     #[test]
     fn base_fix_body_names_the_failing_test_its_panic_and_the_log() {

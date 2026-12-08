@@ -692,7 +692,13 @@ fun tokenLineText(l: mason.v1.TokenLine): String {
     if (l.has_cache_read) parts += "cache read ${countText(l.cache_read)}"
     if (l.has_cache_write) parts += "cache write ${countText(l.cache_write)}"
     if (l.has_cost) parts += String.format("\$%.2f", l.cost_usd)
-    return "${l.name}: " + (if (parts.isEmpty()) "nothing reported" else parts.joinToString(", ")) + " (${l.age})"
+    var who = ""
+    if (l.account.isNotEmpty()) {
+        val bits = mutableListOf(l.account, l.adapter_name, l.model).filter { it.isNotEmpty() }.toMutableList()
+        if (l.duration_ms > 0) bits += String.format("%.1f min", l.duration_ms / 60000.0)
+        who = " [" + bits.joinToString(", ") + "]"
+    }
+    return "${l.name}: " + (if (parts.isEmpty()) "nothing reported" else parts.joinToString(", ")) + who + " (${l.age})"
 }
 
 /**
