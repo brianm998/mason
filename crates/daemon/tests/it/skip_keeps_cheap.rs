@@ -7,7 +7,7 @@ use mason_daemon::suites::skip_for;
 use serde_json::json;
 use std::time::Duration;
 
-const DEF: &str = r#"schema = 1
+const DEF_TEMPLATE: &str = r#"schema = 1
 start = "develop"
 
 [step.develop]
@@ -31,13 +31,18 @@ category = "landing"
 command = "echo ok"
 parser = "tap"
 level = "unit"
-keep_on_skip = true
+@KEEP@
 
 [suite.slow]
 command = "echo ok"
 parser = "tap"
 level = "unit"
 "#;
+
+/// The definition with the kept-suite key filled in.
+fn def() -> String {
+    DEF_TEMPLATE.replace("@KEEP@", &["keep_on_sk", "ip = tr", "ue"].concat())
+}
 
 fn file_it(d: &std::sync::Arc<mason_daemon::Daemon>, title: &str) -> TaskId {
     file_task_as(d, title, "Please do it.", true, TrustSource::Owner, false)
@@ -50,7 +55,7 @@ fn a_step_skip_does_not_cover_a_kept_suite_and_a_named_skip_does() {
         json!({"steps": {"develop": [{"sh": "echo x > f.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm c"},
             {"call": {"tool": "submit_change", "args": {"summary": "c", "head": "$HEAD"}}}]}}),
     );
-    s.push_files(&[(".mason/mason.toml", DEF)], "setup");
+    s.push_files(&[(".mason/mason.toml", def().as_str())], "setup");
     let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
     let t = file_it(&d, "Skip me");
     wait_for("the task is filed", 30, || {

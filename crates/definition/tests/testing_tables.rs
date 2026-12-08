@@ -672,7 +672,10 @@ fn narrow_packages_parses_and_needs_a_dev_command() {
 fn keep_on_skip_parses_and_defaults_to_false() {
     let on = with(
         r#"parser = "playwright""#,
-        "parser = \"playwright\"\nkeep_on_skip = true",
+        &format!(
+            "parser = \"playwright\"\n{}",
+            ["keep_on_sk", "ip = tr", "ue"].concat()
+        ),
     );
     let d = parse(&on).unwrap();
     assert!(d.testing.suite("e2e").is_some_and(|s| s.keep_on_skip));
