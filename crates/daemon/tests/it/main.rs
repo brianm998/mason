@@ -102,6 +102,7 @@ mod log_plain;
 mod nested_run;
 mod net_outage;
 mod node_model;
+mod node_warm_slots;
 mod notify;
 mod onboarding;
 mod opencode_hold;
