@@ -654,7 +654,8 @@ fn a_command_outside_the_allowed_actions_is_refused_and_one_inside_works() {
         .unwrap();
     assert!(r.ok && r.json.contains("\"tasks\""), "{r:?}");
     let (r, _) = c
-        .command(raw("DELETE", "/status"), Duration::from_secs(5))
+        // DELETE is an allowed bridge method (the router answers 405), so PUT is refused.
+        .command(raw("PUT", "/status"), Duration::from_secs(5))
         .unwrap();
     assert!(!r.ok && r.error.contains("not part of the API"), "{r:?}");
 }
@@ -1162,7 +1163,12 @@ fn a_burst_of_ticks_queues_at_most_one_rebuild_for_a_session() {
     let (d, port, _dir) = demo();
     let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
-    collect(&mut c, Duration::from_secs(5), |m| !m.is_empty());
+    // The snapshot is queued on the view pool after the welcome: wait for it before
+    // holding threads.
+    collect(&mut c, Duration::from_secs(5), |m| {
+        m.iter()
+            .any(|m| matches!(m.body, Some(server_message::Body::Snapshot(_))))
+    });
     let gate = Arc::new(std::sync::Mutex::new(()));
     let held = gate.lock().unwrap();
     hold_threads(&d.view_pool, &gate, 4);
