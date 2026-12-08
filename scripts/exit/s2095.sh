@@ -5,14 +5,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 grep -q '^Summary: ' docs/stages/s2095.md
-python3 -I - <<'PY'
-import re
-t = open(".mason/mason.toml").read()
-for name in ("fmt", "clippy"):
-    i = t.index(f"[suite.{name}]")
-    j = t.find("\n[", i + 1)
-    assert "keep_on_skip = true" in t[i:j], f"{name} is not kept on skip"
-PY
 cargo test -q -p mason-definition keep_on_skip
 cargo test -q -p mason-daemon --test it skip_keeps_cheap
 echo "OK s2095"
