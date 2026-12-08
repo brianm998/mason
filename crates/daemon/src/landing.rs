@@ -1585,6 +1585,31 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
 
 /// One look at the queue: start whatever may start. Returns how many tasks
 /// wait and how long until the next batch is due.
+/// What an xcodebuild or similar build says when it fails without a test or a compile error.
+pub(crate) const ENV_BUILD_MARKS: [&str; 2] = ["TEST BUILD FAILED", "BUILD FAILED"];
+
+/// Is this red a build failure of the machine's rather than the change's: a failed build that
+/// names no failing test and shows no compile error? A compile error in a file the batch
+/// changed is a task's, so any `error:` line keeps the red a real one.
+pub(crate) fn env_build_red(r: &crate::suites::OverRun) -> bool {
+    if r.green || r.failed.is_empty() || !r.failing.is_empty() || !r.unfinished.is_empty() {
+        return false;
+    }
+    if !r
+        .notes
+        .iter()
+        .any(|n| ENV_BUILD_MARKS.iter().any(|m| n.contains(m)))
+    {
+        return false;
+    }
+    !r.notes.iter().any(|n| {
+        n.lines().any(|l| {
+            let l = l.trim();
+            l.contains("error:") || l.starts_with("error[") || l.contains("fatal error")
+        })
+    })
+}
+
 /// Batch-note markers (#1673): a landing that went alone under `verify = "after"`, and a red
 /// post-land run recorded on the batch it was run for. `mason report` counts both.
 pub const LANDED_ALONE: &str = "landed alone, verified after landing";
@@ -3338,11 +3363,54 @@ impl Runner {
                 if self.yield_now() {
                     yield_batch!('outer);
                 }
+                let mut env_checked = false;
                 for rung in &self.cfg.ladder {
                     // A red the CI judged a real failure is not rerun, blamed or bisected
                     // by guesswork: the tasks hear of it now.
                     if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
+                    }
+                    // A build failure that names no test and looks like the machine's, still red
+                    // after the rerun: the base is checked for the same before any task is
+                    // blamed, and where it is red there too, or cannot be checked, the batch
+                    // waits instead of parking innocent tasks.
+                    if matches!(rung, Rung::BlameByImpact | Rung::Bisect)
+                        && !env_checked
+                        && !floor
+                        && active.len() > 1
+                        && env_build_red(&vr)
+                    {
+                        env_checked = true;
+                        let failed: Vec<String> = vr.failed.iter().cloned().collect();
+                        let at_base = self.red_at_base_alone(
+                            &def, &batch, &lock, &failed, &log_dir, batch_id, rounds,
+                        );
+                        if let Some(e) = self.take_service_error() {
+                            break 'outer Err(e);
+                        }
+                        if self.yield_now() {
+                            yield_batch!('outer);
+                        }
+                        if at_base != Some(false) {
+                            let why = format!(
+                                "batch #{batch_id} is red in {} with a build failure that names no test ({}), twice; {} nobody is blamed and the batch waits",
+                                failed.join(", "),
+                                ENV_BUILD_MARKS.join(" / "),
+                                if at_base.is_some() {
+                                    "the base shows the same failure,"
+                                } else {
+                                    "the base could not be checked,"
+                                }
+                            );
+                            self.d.landing.raise(
+                                self.pid,
+                                "environment",
+                                "landing",
+                                &format!("{}: {why}", self.project().id),
+                            );
+                            self.d.poke();
+                            break 'outer Err(why);
+                        }
                     }
                     match rung {
                         Rung::RerunFailed if timeout_only => {
@@ -7108,6 +7176,39 @@ impl Runner {
         !failed.is_empty() && failed.iter().all(|f| tier.suites.contains(f))
     }
 
+    /// Run the failed suites on the base alone, with nothing of the batch: `Some(true)` when they
+    /// are red there too, `Some(false)` when green, `None` when the base cannot be assembled or
+    /// the run gave no result. The integration worktree is reused: the next round assembles again.
+    #[allow(clippy::too_many_arguments)]
+    fn red_at_base_alone(
+        &self,
+        def: &mason_definition::Definition,
+        batch: &Batch,
+        lock: &crate::daemon::RepoLock,
+        failed: &[String],
+        log_dir: &Path,
+        batch_id: u64,
+        rounds: usize,
+    ) -> Option<bool> {
+        let a = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            batch.assemble(&[], &|_| {})
+        }
+        .ok()?;
+        self.say(&format!(
+            "batch #{batch_id} is red with a build failure that names no test: checking the base for the same before blaming anyone"
+        ));
+        let r = self.verify(
+            def,
+            failed,
+            batch.int_wt,
+            &a.base_tip,
+            log_dir,
+            &format!("b{batch_id}-r{rounds}-envbase"),
+        );
+        Some(!r.green)
+    }
+
     /// Where the lint pointed, for a parked task's reason, when every failed suite is in the
     /// lint tier; empty otherwise.
     fn lint_reason_places(&self, vr: &crate::suites::OverRun) -> String {
@@ -7366,6 +7467,28 @@ impl Runner {
                         self.verify(def, &s, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
                     }
                 },
+            };
+            // A build failure of the machine's, naming no test, proves nothing about the subset:
+            // it is run once more before the search takes it for a red.
+            let r = if !r.green && alone.is_none() && !j.subset.is_empty() && env_build_red(&r) {
+                self.say(&format!(
+                    "batch #{batch_id} is red: a build failure that names no test in a split run, running it once more"
+                ));
+                let again = match mapped {
+                    Some(m) => self.run_local(def, m, &j.wt, &j.a.base_tip, log_dir, &j.prefix),
+                    None if lint_only => self.lint_checks(def, &j.wt, log_dir, &j.prefix),
+                    None => {
+                        let s = self.suites_for(def, batch, &j.a);
+                        self.verify(def, &s, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
+                    }
+                };
+                if again.green || !env_build_red(&again) {
+                    again
+                } else {
+                    r
+                }
+            } else {
+                r
             };
             self.keep_run(&j.a.base_tip, &j.run_key, &j.run_filter, &r);
             // A run that went the whole way green and was not a run of the failing tests alone.
@@ -8998,6 +9121,46 @@ mod outage_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn red_with(notes: &[&str], failing: &[&str]) -> crate::suites::OverRun {
+        let mut r = crate::suites::OverRun {
+            green: false,
+            ..Default::default()
+        };
+        r.failed.insert("test-gui".to_string());
+        r.notes = notes.iter().map(|s| s.to_string()).collect();
+        if !failing.is_empty() {
+            r.failing.insert(
+                "test-gui".to_string(),
+                failing.iter().map(|s| s.to_string()).collect(),
+            );
+        }
+        r
+    }
+
+    #[test]
+    fn a_build_failure_with_no_test_and_no_compile_error_is_the_machines() {
+        let env = red_with(
+            &["test-gui: CompileAssetCatalogVariant x\n** TEST BUILD FAILED **"],
+            &[],
+        );
+        assert!(env_build_red(&env));
+        // A compile error in a source file is the change's, whatever else the log says.
+        let own = red_with(
+            &["test-gui: Foo.swift:3:4: error: cannot find x\n** TEST BUILD FAILED **"],
+            &[],
+        );
+        assert!(!env_build_red(&own));
+        // A named failing test, a green run and a red with no build failure are not it.
+        assert!(!env_build_red(&red_with(
+            &["** TEST BUILD FAILED **"],
+            &["t"]
+        )));
+        assert!(!env_build_red(&red_with(&["test-gui: not ok 1 - t"], &[])));
+        let mut green = red_with(&["** TEST BUILD FAILED **"], &[]);
+        green.green = true;
+        assert!(!env_build_red(&green));
+    }
 
     #[test]
     fn a_batch_requests_a_full_test_only_when_the_project_lets_it() {
