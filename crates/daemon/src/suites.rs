@@ -1135,7 +1135,7 @@ fn run_remote(
                 let ran = remote_ran(f, watch);
                 if let (Some(step), Some(s)) = (run, watch) {
                     if s.plugin_parser.is_none() {
-                        if let Some(r) = parse(s.parser, &ran.output, s) {
+                        if let Ok(r) = parse(s.parser, &ran.output, s) {
                             let n = r.executed() as u64;
                             d.progress_sub(step, &s.name, None, |x| {
                                 x.unit = "tests".into();
