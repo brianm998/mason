@@ -675,14 +675,14 @@ impl Jobs {
         // The coordinator's per-task directory names the task: the same task's next job goes back
         // to the slot its last one built in. A landing, base or debt check has no task: its kind
         // (from its id) is the key.
-        let key = req
+        let slot_key = req
             .env
             .iter()
             .find(|(k, _)| k == "MASON_TASK_CACHE")
             .map(|(_, v)| v.clone())
             .or_else(|| kind_key(&req.id));
         let (slot, slot_hit) = self
-            .take_slot(coord, &req.project, settings.max_jobs, key.as_deref())
+            .take_slot(coord, &req.project, settings.max_jobs, slot_key.as_deref())
             .ok_or_else(|| {
                 StartError::Busy(format!("all {} job slots are in use", settings.max_jobs))
             })?;
@@ -703,7 +703,7 @@ impl Jobs {
             state: JobState::Running,
             phase: "setup".into(),
             slot,
-            slot_key: key.unwrap_or_default(),
+            slot_key: slot_key.unwrap_or_default(),
             slot_hit,
             prepared: false,
             started_ms: now,
