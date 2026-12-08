@@ -2277,6 +2277,14 @@ fn remove_refs(
     let Some(p) = d.project(pid) else { return };
     let host = crate::services::host(p).ok().flatten();
     let ci = crate::services::ci(p).ok().flatten();
+    let open_batches: Vec<u64> = d
+        .store
+        .batches(Some(p.id.as_str()), 50)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| b.finished_at.is_none())
+        .map(|b| b.id)
+        .collect();
     for r in d.store.open_refs(&p.id).unwrap_or_default() {
         if batch.is_some_and(|b| b != r.batch) {
             continue;
@@ -2284,7 +2292,11 @@ fn remove_refs(
         if let (Some(h), Some(n), "pr") = (&host, r.number, r.kind.as_str()) {
             let _ = h.close_pr(n);
         }
-        if let Some((ci, _)) = ci.as_ref().filter(|_| merged != Some(r.id)) {
+        // After a restart the run of a candidate ref whose batch is still open (to be reopened)
+        // is left going: the batch pushes the same commit again and `trigger` adopts the run,
+        // or cancels it when the commit is another one.
+        let reopens = batch.is_none() && r.kind == "ci" && open_batches.contains(&r.batch);
+        if let Some((ci, _)) = ci.as_ref().filter(|_| merged != Some(r.id) && !reopens) {
             // The ref row has no commit: the runs are found by the branch.
             let n = cancel_runs(ci.as_ref(), "", &r.name);
             let why = if batch.is_some() {

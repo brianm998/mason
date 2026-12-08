@@ -1,5 +1,16 @@
 [
  {
+  "method": "GET",
+  "url": "/actions/runs?branch=mason/ci/x-b1",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "workflow_runs": []
+   }
+  }
+ },
+ {
   "method": "POST",
   "url": "/actions/workflows/ci.yml/dispatches",
   "response": {
