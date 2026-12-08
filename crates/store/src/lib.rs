@@ -1918,6 +1918,65 @@ impl Store {
         })
     }
 
+    /// One finished run of `suite` on `host` (a node's name or `github`): how long it took, how
+    /// long it waited for a runner, and whether it was cut off at its limit (then `ms` is the
+    /// limit). The last ten per project, suite and host are kept (#2029).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_placement_time(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        ms: u64,
+        wait_ms: u64,
+        hit: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO placement_times(project, suite, host, ms, wait_ms, hit, at_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![p, s, h, ms as i64, wait_ms as i64, hit as i64, now_ms as i64],
+            )?;
+            c.execute(
+                "DELETE FROM placement_times WHERE project = ?1 AND suite = ?2 AND host = ?3 AND rowid NOT IN \
+                 (SELECT rowid FROM placement_times WHERE project = ?1 AND suite = ?2 AND host = ?3 \
+                  ORDER BY at_ms DESC, rowid DESC LIMIT 10)",
+                params![p, s, h],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The recorded runs of `suite` on `host` not older than `since_ms`, newest first, as
+    /// `(ms, wait_ms, hit, at_ms)`.
+    pub fn placement_times(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        since_ms: u64,
+    ) -> Result<Vec<(u64, u64, bool, u64)>, StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT ms, wait_ms, hit, at_ms FROM placement_times \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 AND at_ms >= ?4 \
+                 ORDER BY at_ms DESC, rowid DESC LIMIT 10",
+            )?;
+            let rows = st.query_map(params![p, s, h, since_ms as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// Record the wall time of one post-landing re-run of a suite's known-red tests, and the
     /// test-wait floor it ran under (task 1380).
     pub fn record_ledger_run(

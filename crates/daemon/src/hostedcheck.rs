@@ -1045,6 +1045,17 @@ fn remote_check(
                 phase: None,
             }),
             Ok((Some(rm::Outcome::Done(f)), notes)) => {
+                if let Some((_, ps)) = &spec.place {
+                    crate::placetimes::record_github(
+                        d,
+                        &project,
+                        crate::nodes::refusal_key(&ps.name, &ps.command),
+                        f.ran_ms,
+                        f.timed_out,
+                        &f.ran_on,
+                        rs.limit.as_millis() as u64,
+                    );
+                }
                 let retried: String = notes.iter().map(|n| format!("({n})\n")).collect();
                 let full = crate::node_split::keep_passes(&spec.env, &kept, &f.output);
                 let said = crate::node_split::out_of_time_note(
