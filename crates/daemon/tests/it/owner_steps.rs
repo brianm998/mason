@@ -206,7 +206,7 @@ fn a_revision_with_an_unknown_host_is_refused_and_stores_nothing() {
 }
 
 fn branch_card(extra: Value) -> Value {
-    let mut s = json!({"host": "marmot", "run": "git fetch origin && git checkout mason/scratch/t1",
+    let mut s = json!({"host": "marmot", "run": "git fetch origin && git checkout mason/scratch/t0",
                        "why": "run the failing test there"});
     for (k, v) in extra.as_object().unwrap() {
         s[k] = v.clone();
@@ -227,7 +227,7 @@ fn a_node_step_without_dir_and_expect_is_refused_and_a_complete_one_pushes_the_t
     // The first card has neither; the agent is told both and the card is rebuilt.
     let (s, d) = world(vec![ask(branch_card(json!({}))), develop_turn()]);
     let t = file_it(&d);
-    assert_eq!(t.0, 1);
+    assert_eq!(t.0, 0);
     wait_state(&d, t, State::NeedsAttention, 60);
     let (c, _) = attention::card_of(&d, &task_of(&d, t)).expect("a card");
     assert_eq!(c.origin, card::Origin::Fallback);
@@ -246,7 +246,7 @@ fn a_node_step_without_dir_and_expect_is_refused_and_a_complete_one_pushes_the_t
         &s.origin,
         &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
     );
-    assert!(!heads.contains("mason/scratch/t1"), "{heads}");
+    assert!(!heads.contains("mason/scratch/t0"), "{heads}");
 
     // A corrected card is accepted, and the branch is on the remote.
     let (s, d) = world(vec![
@@ -263,5 +263,5 @@ fn a_node_step_without_dir_and_expect_is_refused_and_a_complete_one_pushes_the_t
         &s.origin,
         &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
     );
-    assert!(heads.contains("mason/scratch/t1"), "{heads}");
+    assert!(heads.contains("mason/scratch/t0"), "{heads}");
 }
