@@ -1516,6 +1516,8 @@ mod tests {
             EventKind::OwnerActionFiled { .. } => {}
             EventKind::OwnerActionTicked { .. } => {}
             EventKind::Approved { .. } => {}
+            EventKind::ApprovedRefined { .. } => {}
+            EventKind::RefineMarked { .. } => {}
             EventKind::Rejected { .. } => {}
             EventKind::Deferred { .. } => {}
             EventKind::Undeferred { .. } => {}
