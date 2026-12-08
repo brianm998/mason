@@ -672,10 +672,12 @@ fn owner_only(d: &Daemon, who: &str, what: &str) -> Result<(), (StatusCode, Json
     if crate::attention::is_owner(d, who) {
         Ok(())
     } else {
-        Err(fail(
-            StatusCode::FORBIDDEN,
-            format!("{who:?} is not the owner's identity; only the owner can {what}"),
-        ))
+        let msg = if who.is_empty() {
+            format!("no identity was sent, and only the owner can {what}; pass --as <owner> (or set MASON_AS)")
+        } else {
+            format!("{who:?} is not the owner's identity; only the owner can {what}")
+        };
+        Err(fail(StatusCode::FORBIDDEN, msg))
     }
 }
 
