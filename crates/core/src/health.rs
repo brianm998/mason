@@ -490,6 +490,15 @@ pub fn unplanned_starts(events: &[&str]) -> u32 {
     n
 }
 
+/// The family of a finding key: the key without a trailing `:<id>` instance segment
+/// (`stuck:task:126` -> `stuck:task`). Keys without a numeric instance stay whole.
+pub fn family(key: &str) -> &str {
+    match key.rsplit_once(':') {
+        Some((head, last)) if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => key,
+    }
+}
+
 pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     let mut out = vec![];
     // stuck
@@ -1021,6 +1030,18 @@ pub fn cannot_land(x: &Facts, l: &Limits) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn family_drops_a_trailing_instance() {
+        assert_eq!(family("stuck:task:126"), "stuck:task");
+        assert_eq!(family("stuck:host:1743"), "stuck:host");
+        assert_eq!(
+            family("stuck:task:landing-yield"),
+            "stuck:task:landing-yield"
+        );
+        assert_eq!(family("threshold"), "threshold");
+        assert_eq!(family("stuck:queue"), "stuck:queue");
+    }
+
     use super::*;
 
     fn keys(v: &[Finding]) -> Vec<String> {
