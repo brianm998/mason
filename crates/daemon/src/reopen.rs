@@ -135,18 +135,34 @@ pub fn on_start(d: &Arc<Daemon>, pid: ProjectId, project: &str) {
         let resume = d.store.batch_resume(b.id).ok().flatten();
         match classify(&b, resume.as_ref(), now) {
             Ok(o) => offers.push(o),
-            Err(why) => {
-                let _ = d.store.abandon_batch(
-                    b.id,
-                    &format!("the daemon restarted; {why}; its tasks were queued again"),
-                    now,
-                );
-                d.stop_hosts(&format!("b{}-", b.id));
-            }
+            Err(why) => abandon_one(d, &b, &why, now),
         }
     }
     d.landing.set_offers(pid, offers);
     let _ = d.store.prune_batch_resume();
+}
+
+fn abandon_one(d: &Arc<Daemon>, b: &BatchRow, why: &str, now: u64) {
+    let _ = d.store.abandon_batch(
+        b.id,
+        &format!("the daemon restarted; {why}; its tasks were queued again"),
+        now,
+    );
+    d.stop_hosts(&format!("b{}-", b.id));
+}
+
+/// At daemon start, for every unfinished batch of `project` that cannot be reopened: abandon it
+/// now. Batches that can be reopened are left for the coordinator's first pass.
+pub fn abandon_unreopenable(d: &Arc<Daemon>, project: &str, now: u64) {
+    for b in d.store.batches(Some(project), 50).unwrap_or_default() {
+        if b.finished_at.is_some() {
+            continue;
+        }
+        let resume = d.store.batch_resume(b.id).ok().flatten();
+        if let Err(why) = classify(&b, resume.as_ref(), now) {
+            abandon_one(d, &b, &why, now);
+        }
+    }
 }
 
 /// Abandon an offered batch that cannot be reopened, saying why.

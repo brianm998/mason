@@ -1322,8 +1322,8 @@ pub fn abandon_left_behind(d: &Arc<Daemon>) {
 }
 
 /// One project's share of [`abandon_left_behind`]: the dead batch's tasks show that they wait to
-/// land again. The batches themselves are reopened or abandoned by `reopen::on_start` in the
-/// coordinator's first pass (#2033); until then `update::live_batches` ignores them (#2014).
+/// land again. A batch that cannot be reopened is abandoned here; the rest are reopened or
+/// abandoned by `reopen::on_start` in the coordinator's first pass (#2033).
 fn abandon_project_left_behind(d: &Arc<Daemon>, pid: &str) {
     {
         for b in d.store.batches(Some(pid), 50).unwrap_or_default() {
@@ -1343,6 +1343,7 @@ fn abandon_project_left_behind(d: &Arc<Daemon>, pid: &str) {
             }
         }
     }
+    crate::reopen::abandon_unreopenable(d, pid, now_ms());
 }
 
 // ---- the coordinator ----------------------------------------------------------------

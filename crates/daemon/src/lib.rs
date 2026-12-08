@@ -121,6 +121,7 @@ pub mod ownersteps;
 pub mod ownwait;
 pub mod pacing;
 pub mod place;
+pub mod placetimes;
 pub mod plan_view;
 pub mod plugins;
 pub mod policyd;
