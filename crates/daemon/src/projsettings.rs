@@ -666,8 +666,9 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
-    // Who may answer is a trust setting (task 1271): turning it on is the owner's, on the machine.
-    k("triage.answer", "proposals", Bool, "false", Guard, Live),
+    // Who may answer is a trust setting (task 1271): changing it is the owner's, on the machine.
+    // On unless a project says otherwise (task 2096).
+    k("triage.answer", "proposals", Bool, "true", Guard, Live),
     k("triage.enabled", "proposals", Bool, "false", Plain, Live),
     k(
         "triage.sample_percent",
