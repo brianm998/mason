@@ -85,6 +85,8 @@ pub fn wants(k: &EventKind) -> bool {
             | EventKind::ReleaseArtifactRecorded { .. }
             | EventKind::ReleaseNotesDrafted { .. }
             | EventKind::ReleaseNotesEdited { .. }
+            | EventKind::ReleaseNotesRecorded { .. }
+            | EventKind::ReleaseNotesStale { .. }
     )
 }
 
@@ -160,13 +162,7 @@ fn project_snap(
         // No release.toml: the project has no trains and nothing to count.
         Err(_) => return Ok(ProjectSnap::default()),
     };
-    let local = git::run(&p.path, &["tag", "--list"]).map_err(|e| e.to_string())?;
-    let tags: Vec<String> = local
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect();
+    let tags = local_tags(p)?;
     let (preds, waiters) = open_tasks(d, w, pid, p);
     let mut out = ProjectSnap::default();
     for t in &cfg.trains {
@@ -175,23 +171,7 @@ fn project_snap(
             .values()
             .filter(|r| r.project == pid && r.train == t.name)
             .collect();
-        let facts = Facts {
-            remote_tags: tags.clone(),
-            local_tags: tags.clone(),
-            records: records
-                .iter()
-                .map(|r| Record {
-                    tag: r.tag.clone(),
-                    version: r.version.clone(),
-                    build: r.build,
-                    public: matches!(
-                        r.visibility,
-                        ReleaseVisibility::Public | ReleaseVisibility::Superseded
-                    ),
-                })
-                .collect(),
-            ..Default::default()
-        };
+        let facts = facts_of(&records, &tags);
         let public_tag = plan(t, &facts).last_public.map(|e| e.tag);
         let build_tag = records
             .iter()
@@ -220,10 +200,51 @@ fn project_snap(
     Ok(out)
 }
 
-/// The first-parent commits of `<tag>..<base>`, newest first, each with its files and task.
-/// A tag the repository does not have starts the range at the root.
+/// The version facts of one train from the local tags and its records (what the snapshot and
+/// the release notes both count the last public build from).
+pub(super) fn facts_of(records: &[&BuildRecord], tags: &[String]) -> Facts {
+    Facts {
+        remote_tags: tags.to_vec(),
+        local_tags: tags.to_vec(),
+        records: records
+            .iter()
+            .map(|r| Record {
+                tag: r.tag.clone(),
+                version: r.version.clone(),
+                build: r.build,
+                public: matches!(
+                    r.visibility,
+                    ReleaseVisibility::Public | ReleaseVisibility::Superseded
+                ),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The local tags of the project's repository.
+pub(super) fn local_tags(p: &ProjectCfg) -> Result<Vec<String>, String> {
+    let local = git::run(&p.path, &["tag", "--list"]).map_err(|e| e.to_string())?;
+    Ok(local
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
 fn commits_since(p: &ProjectCfg, tag: Option<&str>) -> Result<Vec<Commit>, String> {
-    let base = p.base_ref();
+    commits_range(p, tag, &p.base_ref())
+}
+
+/// The first-parent commits of `<tag>..<end>`, newest first, each with its files and task.
+/// A start the repository does not have starts the range at the root.
+pub(super) fn commits_range(
+    p: &ProjectCfg,
+    tag: Option<&str>,
+    end: &str,
+) -> Result<Vec<Commit>, String> {
+    let base = end.to_string();
     let range = match tag {
         Some(t)
             if git::ok(

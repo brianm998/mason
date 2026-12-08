@@ -1232,6 +1232,13 @@ const STEPS: &[&str] = &[
         reason TEXT NOT NULL,
         PRIMARY KEY (project, number)
      );",
+    // Release notes lines, the monitor-only list, their source and baseline, and the build the
+    // notes may repeat (task 1697).
+    "ALTER TABLE releases ADD COLUMN notes_lines TEXT NOT NULL DEFAULT '';
+     ALTER TABLE releases ADD COLUMN since_build TEXT NOT NULL DEFAULT '';
+     ALTER TABLE releases ADD COLUMN notes_source TEXT NOT NULL DEFAULT '';
+     ALTER TABLE releases ADD COLUMN notes_baseline TEXT NOT NULL DEFAULT '';
+     ALTER TABLE releases ADD COLUMN stale_for INTEGER;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

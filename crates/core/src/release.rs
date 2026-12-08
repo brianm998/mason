@@ -135,6 +135,17 @@ pub struct ReleaseArtifact {
     pub sha256: String,
 }
 
+/// One line of a build's release notes, with the ids of the tasks and commits it traces to
+/// (task 1697). The ids are kept in the record and not printed in the body by default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteLine {
+    /// `new`, `fixed`, `changed` or `internal`.
+    pub section: String,
+    pub text: String,
+    /// Task ids (`#1234`) and short commit shas.
+    pub ids: Vec<String>,
+}
+
 /// One build of a train.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildRecord {
@@ -159,6 +170,17 @@ pub struct BuildRecord {
     pub notes: String,
     /// The owner (or anyone) edited the notes after they were drafted.
     pub notes_edited: bool,
+    /// The lines the notes were made of, each with its task or commit ids.
+    pub notes_lines: Vec<NoteLine>,
+    /// The monitor-only "new since the previous build" list; never in the body.
+    pub since_build: Vec<String>,
+    /// `agent`, `fallback`, or empty when no notes were generated.
+    pub notes_source: String,
+    /// The tag the notes were counted from (the last public build then); empty when none.
+    pub notes_baseline: String,
+    /// A build that turned public after the owner edited these notes: they may repeat what
+    /// that build shipped.
+    pub stale_for: Option<u64>,
     pub outcome: Option<ReleaseOutcome>,
     pub errors: Vec<String>,
     /// Why the build was cancelled; empty when it was not.
