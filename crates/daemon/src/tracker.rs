@@ -71,6 +71,16 @@ pub struct Hub {
 }
 
 impl Hub {
+    /// The last listing the tracker gave for `pid` (empty before the first look).
+    pub fn seen_items(&self, pid: ProjectId) -> Vec<Item> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .map(|s| s.items.clone())
+            .unwrap_or_default()
+    }
+
     /// Remember a priority to push to the tracker's issue.
     pub fn set_owner_priority(&self, pid: ProjectId, number: u64, priority: &str) {
         self.owner_priority
@@ -576,6 +586,8 @@ pub fn poll_once(
             );
     }
     mirror_out(d, pid, adapter);
+    // Proposed tasks from the tracker that are due for a refine (#1749).
+    crate::refine::tick(d, pid, cfg, crate::daemon::now_ms());
     d.tracker
         .set_record(pid, looked.then(|| summary.clone()), None);
     d.poke();
@@ -957,6 +969,10 @@ pub fn sync_with_rule(
                 body: it.body.clone(),
                 priority: priority(tracker_priority),
             });
+            // What a refined brief was made from has changed (#1749).
+            if row.title != it.title || row.body != it.body {
+                crate::refine::note_edit(d, TaskId(row.task), crate::daemon::now_ms());
+            }
             row.title = it.title.clone();
             row.body = it.body.clone();
             row.priority = tracker_priority.to_string();

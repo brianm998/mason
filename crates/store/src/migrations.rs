@@ -1232,6 +1232,15 @@ const STEPS: &[&str] = &[
         reason TEXT NOT NULL,
         PRIMARY KEY (project, number)
      );",
+    // How often an issue was refined by itself (#1749), and when the last run began: the cap on
+    // automatic refines survives a restart. Manual runs are not counted.
+    "CREATE TABLE intake_refines (
+        project TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        auto_runs INTEGER NOT NULL,
+        last_run_ms INTEGER NOT NULL,
+        PRIMARY KEY (project, number)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

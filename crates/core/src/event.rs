@@ -68,6 +68,17 @@ pub enum EventKind {
     Approved {
         task: TaskId,
     },
+    /// The owner approved a proposed task whose current brief is `ready`: like `Approved`, and
+    /// the task counts as explored (the brief is its plan), so it goes straight to developing.
+    ApprovedRefined {
+        task: TaskId,
+    },
+    /// The refine pass's marker on a proposed task changed (`mark` is a `RefineMark` name; the
+    /// empty one clears it).
+    RefineMarked {
+        task: TaskId,
+        mark: String,
+    },
     Rejected {
         task: TaskId,
     },

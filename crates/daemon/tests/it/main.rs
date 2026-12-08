@@ -149,6 +149,7 @@ mod push_auth;
 mod recovery;
 mod red_base;
 mod red_develop;
+mod refine;
 mod registration;
 mod release_accounting;
 mod release_auto;

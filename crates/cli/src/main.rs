@@ -101,8 +101,13 @@ mason: command-line client for the MASON pipeline
                                       advance (holds = owner), or stop doing so
   mason task waive-weakening <id>           owner only: accept the branch's weakening findings for
                                       its current diff (a later commit needs a new waiver)
-  mason task approve <id> [--priority P]   let a proposed or deferred task start (queued at P: urgent,
-                                      high, normal or low), or an approval step go on
+  mason task approve <id> [--priority P] [--explore]   let a proposed or deferred task start (queued
+                                      at P: urgent, high, normal or low), or an approval step go on.
+                                      A task whose refined brief says `ready` skips exploring and
+                                      develops from the brief; --explore explores anyway
+  mason task refine <id> [--note TEXT]   owner only: run the refine pass by hand on a proposed or
+                                      deferred task (again, if it was refined): it reads the issue,
+                                      the notes and the code and says what the task needs
   mason task defer <id>               put a proposed task aside (state deferred); it comes back only
                                       by hand: approve, reject or undefer
   mason task undefer <id>             move a deferred task back to proposed
@@ -4760,6 +4765,7 @@ fn main() {
                 "approve" => {
                     let id = task_id(&mut a);
                     let priority = a.opt("--priority");
+                    let explore = a.flag("--explore");
                     finish(&a);
                     // A change to MASON's own rules is approved by the owner's identity: this
                     // user's, unless `--as` said otherwise.
@@ -4768,12 +4774,35 @@ fn main() {
                             std::env::set_var("MASON_AS", u);
                         }
                     }
-                    let body = priority.as_ref().map(|p| json!({"priority": p}));
+                    let mut body = json!({});
+                    if let Some(p) = &priority {
+                        body["priority"] = json!(p);
+                    }
+                    if explore {
+                        body["explore"] = json!(true);
+                    }
+                    let body = (priority.is_some() || explore).then_some(body);
                     or_die(d.call("POST", &format!("/tasks/{id}/approve"), body.as_ref()));
                     match priority {
                         Some(p) => println!("Approved task #{id} at priority {p}"),
                         None => println!("Approved task #{id}"),
                     }
+                }
+                "refine" => {
+                    let id = task_id(&mut a);
+                    let note = a.opt("--note");
+                    finish(&a);
+                    if std::env::var("MASON_AS").is_err() {
+                        if let Ok(u) = std::env::var("USER") {
+                            std::env::set_var("MASON_AS", u);
+                        }
+                    }
+                    or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/refine"),
+                        Some(&json!({"note": note})),
+                    ));
+                    println!("Task #{id}: refining; the brief arrives as a note (see `mason task notes {id}`)");
                 }
                 "approve-protected" => {
                     let id = task_id(&mut a);

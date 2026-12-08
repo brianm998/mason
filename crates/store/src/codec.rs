@@ -297,6 +297,14 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0);
             "approved"
         }
+        ApprovedRefined { task } => {
+            w.n(task.0);
+            "approved_refined"
+        }
+        RefineMarked { task, mark } => {
+            w.n(task.0).s(mark);
+            "refine_marked"
+        }
         Rejected { task } => {
             w.n(task.0);
             "rejected"
@@ -738,6 +746,11 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             item: r.s()?,
         },
         "approved" => Approved { task: t(&mut r)? },
+        "approved_refined" => ApprovedRefined { task: t(&mut r)? },
+        "refine_marked" => RefineMarked {
+            task: t(&mut r)?,
+            mark: r.s()?,
+        },
         "rejected" => Rejected { task: t(&mut r)? },
         "deferred" => Deferred { task: t(&mut r)? },
         "undeferred" => Undeferred { task: t(&mut r)? },
@@ -1117,6 +1130,11 @@ mod tests {
                 item: nasty.into(),
             },
             Approved { task: t },
+            ApprovedRefined { task: t },
+            RefineMarked {
+                task: t,
+                mark: nasty.into(),
+            },
             Rejected { task: t },
             Deferred { task: t },
             Undeferred { task: t },
