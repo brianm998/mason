@@ -67,6 +67,8 @@ pub struct Daemon {
     pub started_ms: u64,
     jobs: Mutex<HashMap<StepRunId, TaskId>>,
     emit_lock: Mutex<()>,
+    /// Release accounting snapshots (#1686), recomputed off the emit path.
+    release_accounts: crate::releases::accounting::Accounts,
     admitting: AtomicBool,
     admit_again: AtomicBool,
     /// When each queued task was first held back for a shared file (s398); the hold's clock.
@@ -356,6 +358,7 @@ impl Daemon {
             started_ms: now_ms(),
             jobs: Mutex::default(),
             emit_lock: Mutex::default(),
+            release_accounts: Default::default(),
             admitting: AtomicBool::new(false),
             admit_again: AtomicBool::new(false),
             file_held: Mutex::default(),
@@ -461,6 +464,7 @@ impl Daemon {
                 crate::shed::spawn(&d);
             }
             d.recover();
+            crate::landing::abandon_left_behind(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
             d.spawn_compile_watch();
@@ -619,6 +623,10 @@ impl Daemon {
     /// The landing queues (for the views, and for tests).
     pub fn landing(&self) -> &crate::landing::Landing {
         &self.landing
+    }
+
+    pub fn release_accounts(&self) -> &crate::releases::accounting::Accounts {
+        &self.release_accounts
     }
 
     pub fn world(&self) -> Result<std::sync::Arc<mason_engine::World>, StoreError> {
@@ -930,6 +938,7 @@ impl Daemon {
             let _ = self.store.release_numbers(task.0);
         }
         let _ = self.bus.send(appended.seq);
+        crate::releases::accounting::on_event(self, &kind_for_release);
         self.handle_effects(&appended.effects);
         self.admit();
         self.recover_failed(failing);
