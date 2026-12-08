@@ -173,6 +173,15 @@ pub struct LandingConfig {
     /// `full_test_max_age` (s804): how long a green full test may stand, with untested commits
     /// since, before narrowed batches go back to the whole suite. `None`: 36 h.
     pub full_test_max_age: Option<Duration>,
+    /// `request_full_test = false`: a narrowed batch that would run the whole suite until a newer
+    /// full test (old, or red with no jobs on record) does not ask the schedule for one; only the
+    /// schedule's own triggers (nightly, quiet) start full tests. Default `true`.
+    pub request_full_test: bool,
+    /// `narrow_past_red = true`: a red or old full test never makes a batch run the whole suite.
+    /// It runs its narrowed selection (plus the red tests when jobs are on record), and the
+    /// nightly full test is the backstop. A project with no full test on record still runs
+    /// whole. Default `false`.
+    pub narrow_past_red: bool,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
@@ -219,6 +228,8 @@ impl Default for LandingConfig {
             ci_local: Default::default(),
             floor_where: None,
             full_test_max_age: None,
+            request_full_test: true,
+            narrow_past_red: false,
             verify: Verify::Before,
         }
     }
@@ -295,6 +306,8 @@ const TOP: &[&str] = &[
     "ci",
     "floor_where",
     "full_test_max_age",
+    "request_full_test",
+    "narrow_past_red",
     "verify",
 ];
 
@@ -355,6 +368,14 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
                     "full_test_max_age: must be a duration of at least an hour, like \"36h\""
                         .into(),
                 ),
+            },
+            "request_full_test" => match v.as_bool() {
+                Some(b) => c.request_full_test = b,
+                None => p.push("request_full_test: must be true or false".into()),
+            },
+            "narrow_past_red" => match v.as_bool() {
+                Some(b) => c.narrow_past_red = b,
+                None => p.push("narrow_past_red: must be true or false".into()),
             },
             "resolver" => match v.as_str() {
                 Some(s) if !s.trim().is_empty() => c.resolver = Some(s.into()),
@@ -689,6 +710,18 @@ mod tests {
         assert_eq!(parse("verify = \"after\"\n").unwrap().verify, Verify::After);
         assert!(parse("verify = \"later\"\n").is_err());
         assert!(parse("verify = 1\n").is_err());
+    }
+
+    #[test]
+    fn request_full_test_and_narrow_past_red_read_booleans() {
+        let c = parse("").unwrap();
+        assert!(c.request_full_test);
+        assert!(!c.narrow_past_red);
+        let c = parse("request_full_test = false\nnarrow_past_red = true\n").unwrap();
+        assert!(!c.request_full_test);
+        assert!(c.narrow_past_red);
+        assert!(parse("request_full_test = \"no\"\n").is_err());
+        assert!(parse("narrow_past_red = 1\n").is_err());
     }
 
     #[test]

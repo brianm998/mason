@@ -2692,7 +2692,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         {
                             None => json!("whole suite"),
                             Some(mason_core::full_test::Gate::Narrow) => json!("narrowed to the batch's tests; the scheduled full test is the backstop"),
-                            Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the ticketed reds of the last full test: {}", mason_core::full_test::backing_text(&red))),
+                            Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the red tests of the last full test: {}", mason_core::full_test::backing_text(&red))),
                             Some(mason_core::full_test::Gate::Whole(why) | mason_core::full_test::Gate::WholeUntilNewer(why)) => json!(format!("whole suite: {why}")),
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
