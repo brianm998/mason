@@ -14,6 +14,6 @@ assert "act_as_owner();" in arm, "the diagnose arm does not call act_as_owner"
 body = s.replace(s[s.index("fn act_as_owner()"):s.index("fn owner_identity()")], "")
 assert not re.search(r'set_var\("MASON_AS", u\)', body), "a hand-copied MASON_AS block remains"
 PY
-cargo test -q -p mason-cli act_as_owner
+cargo test -q -p mason-pipeline act_as_owner
 cargo test -q -p mason-daemon --test it owner_identity
 echo "OK s2090"
