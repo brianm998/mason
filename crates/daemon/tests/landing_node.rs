@@ -63,6 +63,9 @@ fn node_for(w: &support::lw::W) -> (Scratch, tokio::runtime::Runtime) {
 }
 
 fn env() {
+    // The checks script reads MASON_NODE to tell where it ran. When this test itself runs on a
+    // node the variable is inherited, so every local run would look remote.
+    std::env::remove_var("MASON_NODE");
     std::env::set_var(
         "MASON_NODE_TOOLCHAINS",
         r#"{"rust":["1.96.0"],"xcode":[],"java":[]}"#,

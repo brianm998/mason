@@ -585,6 +585,21 @@ const HOST_LOSS_ALERT_MS: u64 = 3_600_000;
 /// Hosts of different tasks lost within this long of each other were lost together.
 const TOGETHER_MS: u64 = 5_000;
 
+/// The boot time every report names when each says the Mac restarted (#2009).
+fn shared_restart<'a>(details: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mark = mason_step_host::registry::RESTART_MARK;
+    let mut at: Option<&str> = None;
+    for d in details {
+        let rest = d.split_once(mark)?.1;
+        let t = rest.split_once(" (boot time)")?.0;
+        if at.is_some_and(|a| a != t) {
+            return None;
+        }
+        at = Some(t);
+    }
+    at.map(str::to_string)
+}
+
 /// Alerts for lost step hosts (oldest first in `rows`): one for each cluster of
 /// two or more tasks' hosts lost within five seconds of each other ("something
 /// killed them"), and one for a task whose host was lost again after its step
@@ -626,11 +641,15 @@ pub fn host_loss_alerts(rows: &[mason_store::HostLossRow]) -> Vec<(String, Strin
             .map(|r| format!("task #{} {}: {}", r.task, r.step, r.detail))
             .collect::<Vec<_>>()
             .join("; ");
+        let cause = match shared_restart(c.iter().map(|r| r.detail.as_str())) {
+            Some(at) => format!("lost in the restart at {at}"),
+            None => "something killed them".to_string(),
+        };
         out.push((
             format!("hosts_lost_together:{}", c[0].host_id),
             "host_lost".into(),
             format!(
-                "{} step hosts were lost at the same time (tasks {list}): something killed them. {details}",
+                "{} step hosts were lost at the same time (tasks {list}): {cause}. {details}",
                 c.len()
             ),
         ));

@@ -139,6 +139,9 @@ pub struct DaemonConfig {
     /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
     /// second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.
     pub second_stage: bool,
+    /// `[llm] move_after` in `daemon.toml` (task 1645): a session waiting at a provider limit
+    /// for this long is moved to another account that is accepting. `None`: never by itself.
+    pub move_after_ms: Option<u64>,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,
     /// The commit of the runtime this process is (set when started from
@@ -1361,6 +1364,40 @@ pub fn load_second_stage(config_dir: &std::path::Path) -> Result<bool, String> {
     }
 }
 
+/// `move_after` from `[llm]` in `daemon.toml` (`"30m"`, `"2h"`, bare seconds), if set.
+pub fn parse_move_after(text: &str) -> Result<Option<u64>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("llm") else {
+        return Ok(None);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: llm must be a table")?;
+    let mut out = None;
+    for (k, v) in t.iter() {
+        match k {
+            "move_after" => {
+                out = Some(
+                    v.as_str()
+                        .and_then(mason_core::notify::parse_span)
+                        .filter(|ms| *ms > 0)
+                        .ok_or("daemon.toml: llm.move_after must be a span such as \"30m\"")?,
+                )
+            }
+            other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
+        }
+    }
+    Ok(out)
+}
+
+pub fn load_move_after(config_dir: &std::path::Path) -> Result<Option<u64>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_move_after(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 pub fn load_idle_end_h(config_dir: &std::path::Path) -> Result<Option<u64>, String> {
     match std::fs::read_to_string(config_dir.join("daemon.toml")) {
         Ok(t) => parse_idle_end_h(&t),
@@ -1501,6 +1538,7 @@ impl DaemonConfig {
             idle_end_h: DEFAULT_IDLE_END_H,
             health: HealthCfg::default(),
             second_stage: false,
+            move_after_ms: None,
             onboarding: OnboardingCfg::default(),
         }
     }

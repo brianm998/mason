@@ -169,6 +169,8 @@ pub struct Daemon {
     pub(crate) drafts: crate::editor::Drafts,
     /// The one probe session per held account (see `holds`).
     pub probes: crate::holds::Probes,
+    /// Sessions waiting at a provider limit, and a request to move them (task 1645).
+    pub provider_waits: crate::moves::Waits,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
     pub(crate) intro: crate::introspect::Runtime,
@@ -402,6 +404,7 @@ impl Daemon {
             tracker: Default::default(),
             drafts: Default::default(),
             probes: Default::default(),
+            provider_waits: Default::default(),
             cap_held_since: Default::default(),
             intro: Default::default(),
             notify: Default::default(),
@@ -1320,7 +1323,7 @@ impl Daemon {
     }
 
     /// Record the proxy's choice for a task.
-    fn record_account(&self, task: TaskId, account: &str) {
+    pub(crate) fn record_account(&self, task: TaskId, account: &str) {
         if self.chosen_account(task).as_deref() == Some(account) {
             return;
         }
@@ -1442,6 +1445,31 @@ impl Daemon {
             w,
         );
         crate::proxy::select(&self.accounts, &st, &self.proxy_request(t))
+    }
+
+    /// Where a task whose session waits at a provider limit on `from` could go instead (task
+    /// 1645): `to` if named, else the account the proxy picks. `Err` says why not.
+    pub fn move_target(
+        &self,
+        w: &mason_engine::World,
+        t: &Task,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<String, String> {
+        let free: std::collections::HashMap<&str, u32> = self
+            .accounts
+            .iter()
+            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
+            .collect();
+        let st = self.proxy_states(
+            t,
+            &free,
+            &self.proxy_holds(),
+            crate::usage::now_secs(),
+            &mut Default::default(),
+            w,
+        );
+        crate::moves::pick(&self.accounts, &st, &self.proxy_request(t), from, to)
     }
 
     /// The proxy's answer for each queued task that waits for a session: where it would go, or
