@@ -237,6 +237,7 @@ pub fn render(case: &Case, p: &ProjectCfg, rev: &str) -> Result<String, String> 
                 case.logs.as_deref().unwrap_or("(not recorded)"),
                 &diffstat,
                 &["exploring", "developing", "testing", "review"].map(String::from),
+                &[],
             )
         }
         other => return Err(format!("no prompt for step {other}")),
