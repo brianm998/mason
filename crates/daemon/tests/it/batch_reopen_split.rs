@@ -105,11 +105,6 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         std::thread::sleep(Duration::from_millis(50));
     }
     let _first = first;
-    let before: Vec<String> = std::fs::read_to_string(&runs)
-        .unwrap_or_default()
-        .lines()
-        .map(String::from)
-        .collect();
     let mut second = s.masond(&[], &[]);
     let started = Instant::now();
     while !s.mason(&["status", "--json"]).status.success() {
@@ -172,14 +167,14 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
     // The same batch finished the work: a batch abandoned and formed again would be a second one.
     assert_eq!(batches.len(), 1, "{:?}", note_of());
     assert!(batches[0].phase == "landed", "{:?}", note_of());
-    // No tree ran twice after the restart that had a verdict before it.
-    let all: Vec<String> = std::fs::read_to_string(&runs)
-        .unwrap()
-        .lines()
-        .map(String::from)
-        .collect();
-    for line in before.iter().filter(|l| l.split_whitespace().count() == 1) {
-        let n = all.iter().filter(|l| *l == line).count();
-        assert!(n <= 1, "the tree {line:?} ran {n} times: {all:?}");
+    // No subset that had a verdict before the restart was run again: of the split's rows, a
+    // subset has at most one that came from a real run (the others reuse a kept result).
+    let rows = store.batch_splits(batches[0].id).unwrap();
+    assert!(!rows.is_empty(), "the split left no rows");
+    let mut seen: Vec<(u64, Vec<u64>)> = vec![];
+    for r in rows.iter().filter(|r| r.why.contains("(run")) {
+        let k = (r.round, r.tasks.clone());
+        assert!(!seen.contains(&k), "a subset ran twice: {rows:?}");
+        seen.push(k);
     }
 }
