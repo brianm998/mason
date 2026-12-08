@@ -532,6 +532,8 @@ pub struct NodeSettings {
     pub lease_s: u64,
     /// 0: the node's own thermal defaults.
     pub max_die_c: u32,
+    /// The node takes no job while more swap than this (GB) is in use. 0: not checked.
+    pub max_swap_used_gb: u64,
 }
 
 impl Default for NodeSettings {
@@ -544,6 +546,7 @@ impl Default for NodeSettings {
             on_switch_off: OnSwitchOff::Drain,
             lease_s: 300,
             max_die_c: 0,
+            max_swap_used_gb: 4,
         }
     }
 }
@@ -558,6 +561,7 @@ pub struct SettingsPatch {
     pub on_switch_off: Option<OnSwitchOff>,
     pub lease_s: Option<u64>,
     pub max_die_c: Option<u32>,
+    pub max_swap_used_gb: Option<u64>,
 }
 
 impl SettingsPatch {
@@ -576,6 +580,7 @@ impl SettingsPatch {
             "min_disk_free_gb" => self.min_disk_free_gb = Some(int(0, 100_000)? as u64),
             "min_other_disk_free_gb" => self.min_other_disk_free_gb = Some(int(0, 100_000)? as u64),
             "lease_s" => self.lease_s = Some(int(10, 3600)? as u64),
+            "max_swap_used_gb" => self.max_swap_used_gb = Some(int(0, 100_000)? as u64),
             "max_die_c" => {
                 let n = int(0, 110)?;
                 if n != 0 && n < 50 {
@@ -626,6 +631,9 @@ impl SettingsPatch {
         if let Some(v) = self.max_die_c {
             s.max_die_c = v;
         }
+        if let Some(v) = self.max_swap_used_gb {
+            s.max_swap_used_gb = v;
+        }
     }
 }
 
@@ -639,6 +647,7 @@ impl NodeSettings {
             "on_switch_off": self.on_switch_off.name(),
             "lease_s": self.lease_s,
             "max_die_c": self.max_die_c,
+            "max_swap_used_gb": self.max_swap_used_gb,
         })
     }
 
@@ -688,6 +697,11 @@ impl NodeSettings {
             },
             lease_s: a.lease_s.min(b.lease_s),
             max_die_c: match (a.max_die_c, b.max_die_c) {
+                (0, x) | (x, 0) => x,
+                (x, y) => x.min(y),
+            },
+            // 0 means "not checked": no opinion.
+            max_swap_used_gb: match (a.max_swap_used_gb, b.max_swap_used_gb) {
                 (0, x) | (x, 0) => x,
                 (x, y) => x.min(y),
             },
@@ -2092,6 +2106,20 @@ pub struct ServicesCfg {
     /// `[services.secrets]`: the token that lists secret and variable names, so owner-action
     /// tasks close themselves (#1694).
     pub secrets: Option<SecretsCfg>,
+    /// `[announce.<train>]`: chat webhook posts about builds, by train name (#1706).
+    pub announce: std::collections::BTreeMap<String, AnnounceCfg>,
+}
+
+/// `[announce.<train>]` of the project file. Both posts are off unless switched on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnnounceCfg {
+    /// `env:NAME` or `file:/path` holding the webhook URL; never the URL itself.
+    pub webhook: String,
+    /// Post when a build is ready for testers.
+    pub ready: bool,
+    /// Post when a build is recorded as public.
+    pub public: bool,
+    pub format: mason_releases::announce::Format,
 }
 
 /// `[services.secrets]` of the project file. Names only are ever read.
@@ -2806,6 +2834,46 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             token: token(t, sec)?,
             recheck_s: int(t, "recheck_s", 900).max(1),
         });
+    }
+    if let Some(v) = doc.get("announce") {
+        let tables = v
+            .as_table_like()
+            .ok_or_else(|| format!("{id}: `[announce]` must hold one table per train"))?;
+        for (train, v) in tables.iter() {
+            let sec = format!("announce.{train}");
+            let t = v
+                .as_table_like()
+                .ok_or_else(|| format!("{id}: `[{sec}]` must be a table"))?;
+            let flag = |k: &str| -> Result<bool, String> {
+                match t.get(k) {
+                    None => Ok(false),
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| format!("{id}: `[{sec}] {k}` is true or false")),
+                }
+            };
+            let webhook = need(t, &sec, "webhook")?;
+            if !(webhook.starts_with("env:") || webhook.starts_with("file:")) {
+                return Err(format!(
+                    "{id}: `[{sec}] webhook` is a reference, `env:NAME` or `file:/path`, never the URL itself"
+                ));
+            }
+            let format = match get(t, "format") {
+                None => Default::default(),
+                Some(f) => mason_releases::announce::Format::parse(&f).ok_or_else(|| {
+                    format!("{id}: `[{sec}] format` is `text` or `discord`, not {f:?}")
+                })?,
+            };
+            out.announce.insert(
+                train.to_string(),
+                AnnounceCfg {
+                    webhook,
+                    ready: flag("ready")?,
+                    public: flag("public")?,
+                    format,
+                },
+            );
+        }
     }
     Ok(out)
 }
@@ -3685,6 +3753,36 @@ mod tests {
     }
 
     #[test]
+    fn announce_tables_are_per_train_refs_and_off_by_default() {
+        let base = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n";
+        assert!(parse_project("p", base)
+            .unwrap()
+            .services
+            .announce
+            .is_empty());
+        let ok = format!("{base}[announce.ios]\nwebhook=\"env:HOOK\"\nready=true\n[announce.web]\nwebhook=\"file:/h\"\nformat=\"discord\"\n");
+        let a = parse_project("p", &ok).unwrap().services.announce;
+        assert_eq!((a["ios"].ready, a["ios"].public), (true, false));
+        assert_eq!((a["web"].ready, a["web"].public), (false, false));
+        assert_eq!(a["web"].format, mason_releases::announce::Format::Discord);
+        let lit = format!("{base}[announce.ios]\nwebhook=\"https://hooks.example/x\"\n");
+        let e = parse_project("p", &lit).unwrap_err();
+        assert!(
+            e.contains("`[announce.ios] webhook`") && e.contains("never the URL"),
+            "{e}"
+        );
+        assert!(!e.contains("hooks.example"), "{e}");
+        let none = format!("{base}[announce.ios]\nready=true\n");
+        assert!(parse_project("p", &none)
+            .unwrap_err()
+            .contains("`[announce.ios] webhook` is required"));
+        let bad = format!("{base}[announce.ios]\nwebhook=\"env:H\"\nready=\"yes\"\n");
+        assert!(parse_project("p", &bad)
+            .unwrap_err()
+            .contains("`[announce.ios] ready`"));
+    }
+
+    #[test]
     fn remote_runs_sit_beside_the_git_remote_key() {
         let f = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"origin\"\n[ci]\nkind=\"github-actions\"\nrepo=\"o/r\"\ntoken=\"env:T\"\n[remote_runs]\nkind=\"github-actions\"\n";
         let p = parse_project("p", f).unwrap();
@@ -4133,6 +4231,7 @@ mod tests {
             min_other_disk_free_gb: 5,
             lease_s: 300,
             max_die_c: 0,
+            max_swap_used_gb: 0,
             on_switch_off: OnSwitchOff::Drain,
         };
         let b = NodeSettings {
@@ -4142,6 +4241,7 @@ mod tests {
             min_other_disk_free_gb: 8,
             lease_s: 120,
             max_die_c: 85,
+            max_swap_used_gb: 6,
             on_switch_off: OnSwitchOff::Cancel,
         };
         let m = NodeSettings::strictest(&[a, b]);
@@ -4153,9 +4253,10 @@ mod tests {
                 m.min_other_disk_free_gb,
                 m.lease_s,
                 m.max_die_c,
+                m.max_swap_used_gb,
                 m.on_switch_off
             ),
-            (2, 60, 40, 8, 120, 85, OnSwitchOff::Cancel)
+            (2, 60, 40, 8, 120, 85, 6, OnSwitchOff::Cancel)
         );
         assert_eq!(NodeSettings::strictest(&[]), NodeSettings::default());
         assert_eq!(NodeSettings::strictest(&[a]), a);

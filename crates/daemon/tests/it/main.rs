@@ -11,6 +11,7 @@ mod support;
 
 mod abandoned_run;
 mod agent_bin;
+mod announce;
 mod apns;
 mod approvals;
 mod attempts;
@@ -108,6 +109,7 @@ mod log_plain;
 mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
+mod node_leftovers;
 mod node_model;
 mod node_warm_slots;
 mod notify;
