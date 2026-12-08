@@ -977,7 +977,13 @@ func tokenLineText(_ l: Mason_V1_TokenLine) -> String {
     if l.hasCacheRead_p { parts.append("cache read \(countText(l.cacheRead))") }
     if l.hasCacheWrite_p { parts.append("cache write \(countText(l.cacheWrite))") }
     if l.hasCost_p { parts.append(String(format: "$%.2f", l.costUsd)) }
-    return "\(l.name): " + (parts.isEmpty ? "nothing reported" : parts.joined(separator: ", ")) + " (\(l.age))"
+    var who = ""
+    if !l.account.isEmpty {
+        var bits = [l.account, l.adapterName, l.model].filter { !$0.isEmpty }
+        if l.durationMs > 0 { bits.append(String(format: "%.1f min", Double(l.durationMs) / 60_000)) }
+        who = " [" + bits.joined(separator: ", ") + "]"
+    }
+    return "\(l.name): " + (parts.isEmpty ? "nothing reported" : parts.joined(separator: ", ")) + who + " (\(l.age))"
 }
 
 func countText(_ n: UInt64) -> String {
