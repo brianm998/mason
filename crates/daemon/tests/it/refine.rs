@@ -80,7 +80,8 @@ impl World {
         let develop = json!([
             {"sh": format!("printf '%s' \"$FAKE_PROMPT\" > {}/develop.txt", rec.path().display())},
             {"sh": TASK_SCRIPT_COMMIT},
-            {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}
+            {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD",
+                "criteria": [{"status": "met", "evidence": "hello.txt"}]}}}
         ]);
         let s = Scratch::new(
             "true",
@@ -320,7 +321,9 @@ fn approving_a_ready_brief_skips_explore_and_the_brief_is_the_plan() {
     let fence_end = prompt.find("=== end of TASK").unwrap();
     assert!(fence_end < brief);
     assert!(prompt.find("other/file.rs").unwrap() < fence_end);
-    assert!(prompt[brief..].contains("hello.txt exists") && prompt[brief..].contains("src/greeting.rs"));
+    assert!(
+        prompt[brief..].contains("hello.txt exists") && prompt[brief..].contains("src/greeting.rs")
+    );
     let _ = &w.s;
 }
 
