@@ -53,59 +53,29 @@ fn log(w: &W) -> String {
     w.d.update_status.lock().unwrap().log.join("\n")
 }
 
+/// #2033: a batch in its first verification is reopened by the new daemon, so the takeover does
+/// not wait for it and landing goes on forming and running batches while it drains.
 #[test]
-fn a_takeover_waits_for_running_landing_batches_and_holds_new_ones() {
+fn a_takeover_does_not_wait_for_a_batch_verifying_and_new_batches_go_on() {
     let (w, rel) = blocked_world();
     let t1 = w.task("one", &[("x/one.txt", "1")]);
     running(&w);
-    let d = w.d.clone();
-    let waiter = std::thread::spawn(move || update::drain(&d));
-    wait_for("the update to say it waits", 60, || {
-        phase(&w) == "waiting for landing"
-    });
+    let p = pid(&w);
+    // Nothing is waited for: the drain ends at once, with the batch still running.
+    update::drain(&w.d);
+    assert_eq!(w.d.landing().running_batches(p), 1);
     assert!(
-        log(&w).contains("waiting for 1 batch: scratch #"),
-        "{}",
+        !log(&w).contains("waiting for"),
+        "the takeover waited: {}",
         log(&w)
     );
-    // A task that arrives now stays queued: no batch starts for it.
-    let t2 = w.task("two", &[("x/two.txt", "2")]);
-    let p = pid(&w);
-    wait_for("the second task to queue", 60, || {
-        w.d.landing().queued(p).contains(&t2)
-    });
+    // The flag stays set until the takeover is over; landing is not held meanwhile.
     assert!(w.d.landing().draining());
-    assert_eq!(w.d.landing().running_batches(p), 1);
-    assert_eq!(w.d.store.batches(Some("scratch"), 10).unwrap().len(), 1);
-    // The batch finishes; only then does the wait end.
+    let t2 = w.task("two", &[("x/two.txt", "2")]);
     release(&rel);
-    waiter.join().unwrap();
-    assert!(w.d.landing().busy_projects().is_empty());
-    wait_for("the first task to land", 90, || w.landed(t1));
-    assert!(
-        w.d.landing().queued(p).contains(&t2),
-        "t2 must still be queued"
-    );
-    assert!(!w.landed(t2));
-    // Landing resumes when the drain is let go; the queued task loses nothing.
-    w.d.landing().set_draining(false);
-    wait_for("the queued task to land", 90, || w.landed(t2));
-}
-
-#[test]
-fn a_takeover_past_its_cap_names_the_batches_it_abandons() {
-    let (w, rel) = blocked_world();
-    let _t1 = w.task("one", &[("x/one.txt", "1")]);
-    running(&w);
-    update::drain_within(&w.d, Duration::ZERO);
-    let id = w.d.store.batches(Some("scratch"), 10).unwrap()[0].id;
-    let l = log(&w);
-    assert!(
-        l.contains("taking over anyway") && l.contains(&format!("scratch #{id}")),
-        "{l}"
-    );
-    assert_eq!(phase(&w), "taking over");
-    release(&rel);
+    wait_for("both tasks to land while the drain is set", 120, || {
+        w.landed(t1) && w.landed(t2)
+    });
     w.d.landing().set_draining(false);
 }
 
@@ -124,42 +94,6 @@ fn a_failed_takeover_lets_landing_resume() {
     assert!(!why.is_empty());
     assert!(!w.d.landing().draining());
     wait_for("the queued task to land", 90, || w.landed(t));
-}
-
-#[test]
-fn update_now_stops_the_wait_and_names_the_batches_it_abandons() {
-    let (w, rel) = blocked_world();
-    let _t1 = w.task("one", &[("x/one.txt", "1")]);
-    running(&w);
-    // Nothing waits yet: refused with a reason.
-    assert!(update::update_now(&w.d)
-        .unwrap_err()
-        .contains("no update is waiting"));
-    let d = w.d.clone();
-    let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
-    wait_for("the update to say it waits", 60, || {
-        phase(&w) == "waiting for landing"
-    });
-    // Still waiting: the flag is unset, so the wait does not end.
-    assert!(!waiter.is_finished());
-    let (text, button, confirm) = update::wait_view(&w.d.update_status.lock().unwrap(), true);
-    assert!(text.contains("scratch #"), "{text}");
-    assert_eq!(button, "Update now");
-    assert!(
-        confirm.contains("scratch #") && confirm.contains("tasks #"),
-        "{confirm}"
-    );
-    update::update_now(&w.d).unwrap();
-    waiter.join().unwrap();
-    let id = w.d.store.batches(Some("scratch"), 10).unwrap()[0].id;
-    let l = log(&w);
-    assert!(
-        l.contains("chose Update now") && l.contains(&format!("scratch #{id}")),
-        "{l}"
-    );
-    assert_eq!(phase(&w), "taking over");
-    release(&rel);
-    w.d.landing().set_draining(false);
 }
 
 // ---- #1329: running checks and test-step suites hold the takeover too ------------------------

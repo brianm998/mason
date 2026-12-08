@@ -357,6 +357,17 @@ pub struct BatchRow {
     pub base_tip: String,
 }
 
+/// What a batch in its first verification kept so a restarted daemon can reopen it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeRow {
+    /// `task:head` pairs, comma separated, in landing order.
+    pub heads: String,
+    /// The base tip the batch was built on.
+    pub base: String,
+    /// The integration slot it ran in.
+    pub slot: u64,
+}
+
 /// One run of a batch's split search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchSplitRow {
@@ -4124,6 +4135,68 @@ impl Store {
                 params![p, now_ms as i64],
             )?;
             Ok(ids)
+        })
+    }
+
+    /// Keep what a batch in its first verification needs to be reopened after a restart:
+    /// `heads` is `task:head` pairs, comma separated, in landing order.
+    pub fn put_batch_resume(
+        &self,
+        batch: u64,
+        project: &str,
+        heads: &str,
+        base: &str,
+        slot: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, h, b) = (project.to_string(), heads.to_string(), base.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO batch_resume(batch, project, heads, base, slot, at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![batch as i64, p, h, b, slot as i64, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// What [`Store::put_batch_resume`] kept for a batch.
+    pub fn batch_resume(&self, batch: u64) -> Result<Option<ResumeRow>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT heads, base, slot FROM batch_resume WHERE batch = ?1",
+                params![batch as i64],
+                |r| {
+                    Ok(ResumeRow {
+                        heads: r.get(0)?,
+                        base: r.get(1)?,
+                        slot: r.get::<_, i64>(2)? as u64,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Forget the resume rows of batches that are finished (or gone).
+    pub fn prune_batch_resume(&self) -> Result<(), StoreError> {
+        self.write(|c| {
+            c.execute(
+                "DELETE FROM batch_resume WHERE batch NOT IN (SELECT id FROM batches WHERE finished_at IS NULL)",
+                [],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Abandon one unfinished batch, saying why in its note.
+    pub fn abandon_batch(&self, id: u64, note: &str, now_ms: u64) -> Result<(), StoreError> {
+        let n = note.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE batches SET phase='abandoned', note=?2, finished_at=?3 WHERE id=?1 AND finished_at IS NULL",
+                params![id as i64, n, now_ms as i64],
+            )
+            .map(|_| ())
         })
     }
 

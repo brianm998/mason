@@ -1188,6 +1188,16 @@ const STEPS: &[&str] = &[
     // `usage_runs` already keeps. Empty / 0: not recorded (rows from before). Additive.
     "ALTER TABLE usage_runs ADD COLUMN adapter TEXT NOT NULL DEFAULT '';
      ALTER TABLE usage_runs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;",
+    // What a landing batch in its first verification needs to be reopened after a restart
+    // (its task heads, the base it was built on, the integration slot it ran in).
+    "CREATE TABLE batch_resume (
+        batch INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        heads TEXT NOT NULL,
+        base TEXT NOT NULL,
+        slot INTEGER NOT NULL,
+        at INTEGER NOT NULL
+     );",
     // Intake candidates already announced (R1): one row per issue, kept for good, so a
     // restart does not announce them again.
     "CREATE TABLE intake_alerts (

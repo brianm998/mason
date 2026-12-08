@@ -1772,7 +1772,20 @@ impl BatchPool {
             })
         })
     }
-    fn out(&self) -> bool {
+    /// The pool of the lease a landing batch took for one suite's runner units (see
+    /// [`BatchCover::runner_lease`]). Unlike [`BatchPool::new`] there is one when the request was
+    /// moved to a node's unit and holds no runner unit: it reads as given back, so a run that
+    /// goes to GitHub after all asks for its units at the batch's place in line instead of
+    /// claiming units the batch does not hold.
+    fn of_runner_lease(lease: &crate::sched::Lease) -> Arc<BatchPool> {
+        let units = lease.units();
+        Arc::new(BatchPool {
+            giver: lease.giver(),
+            out: std::sync::atomic::AtomicBool::new(!units.is_empty()),
+            units,
+        })
+    }
+    pub fn out(&self) -> bool {
         self.out.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// Give back whatever of the units the lease still holds (a run on GitHub gave back the
@@ -1826,6 +1839,82 @@ impl BatchCover {
             runners: None,
             pool: self.pool.clone(),
         }
+    }
+
+    /// The batch's own request for the runner units of one suite that is placed on GitHub, made
+    /// when that suite is about to run and ended when it has (each suite takes its own, so each
+    /// can move on its own: the batch's lease holds only this machine's slots). It is ranked as
+    /// the batch's first task and queued as a hopping request, so the next node poll that finds
+    /// room for the suite re-opens it for a node's unit ([`crate::gha_hop`]); the lease then
+    /// holds that unit and no runner unit. `None`: the suite is not placed on GitHub or the batch
+    /// has no owner, so there is nothing to hold. `Some(Err)`: the wait was ended (the batch's
+    /// tasks left the landing step, or the suite was skipped meanwhile).
+    pub fn runner_lease(
+        &self,
+        d: &Arc<Daemon>,
+        project: &str,
+        def: &Definition,
+        suite: &Suite,
+        members: &Members,
+        label: &str,
+    ) -> Option<Result<(crate::sched::Lease, Arc<BatchPool>), ()>> {
+        let owner = self.owner.as_ref()?;
+        let crate::remote::RunPlace::GitHub { units, .. } = crate::remote::run_place(
+            d,
+            project,
+            None,
+            Some(suite),
+            &suite.command,
+            crate::remote::Kind::Suite,
+        ) else {
+            return None;
+        };
+        if units.is_empty() {
+            return None;
+        }
+        for name in units.keys() {
+            d.broker
+                .declare(name, def.resources.get(name).copied().unwrap_or(1));
+        }
+        let needs = Needs {
+            exclusive: false,
+            amounts: units,
+            flex: false,
+        };
+        let alive = || owner.alive(d) && members.stop_running(d, &suite.name).is_none();
+        let hop = crate::sched::HopTarget {
+            project: project.to_string(),
+            task: None,
+            suite: Arc::new(suite.clone()),
+        };
+        Some(
+            d.broker
+                .acquire_hopping(
+                    owner.task,
+                    label,
+                    owner.rank,
+                    needs,
+                    &alive,
+                    &mut |_| {},
+                    true,
+                    None,
+                    hop,
+                )
+                .map(|lease| {
+                    let pool = BatchPool::of_runner_lease(&lease);
+                    (lease, pool)
+                })
+                .map_err(|_| ()),
+        )
+    }
+}
+
+impl Cover {
+    /// This run's runner units are the ones of `pool`, the lease its own request was granted.
+    fn with_runner_pool(mut self, pool: Arc<BatchPool>) -> Cover {
+        self.giver = Some(pool.giver.clone());
+        self.pool = Some(pool);
+        self
     }
 }
 
@@ -3631,8 +3720,18 @@ fn run_suite(
                         .collect(),
                     None => failures.clone(),
                 };
+                // What the ledger of the base's reds (`suite_red`) holds for this suite: red on
+                // develop already, so a landing batch is not blamed for it and need not prove it
+                // again (a batch red only on these used to be split anyway).
+                let ledger_red: Vec<String> = if who.task.is_none() && who.trust_base {
+                    ledger_red_tests(d, &who.project, &suite.name, &persistent, &quarantined)
+                } else {
+                    vec![]
+                };
                 // A known-red failure needs no base run: the ledger already excuses it.
-                let unexcused = persistent.iter().any(|t| !quarantined.contains(t));
+                let unexcused = persistent
+                    .iter()
+                    .any(|t| !quarantined.contains(t) && !ledger_red.contains(t));
                 let mut reuse_note: Option<String> = None;
                 let mut unknown_at_base: Vec<String> = vec![];
                 // A whole-suite baseline already known for this base is used as is.
@@ -3641,14 +3740,26 @@ fn run_suite(
                         .baseline(&tree.base, &suite.name)
                         .ok()
                         .flatten()
-                        .is_some();
+                        .is_some_and(|(failing, _)| {
+                            // A whole-suite baseline may come from another host than the one
+                            // this red ran on (a test red only on Apple silicon is green on
+                            // a runner). A landing batch whose rerun can name tests checks the
+                            // ones the baseline does not show red, by name, instead.
+                            !(who.task.is_none()
+                                && suite.rerun.is_some()
+                                && persistent.iter().any(|t| {
+                                    !quarantined.contains(t)
+                                        && !ledger_red.contains(t)
+                                        && !failing.contains(t)
+                                }))
+                        });
                 let base = if persistent.is_empty() || !unexcused || !who.trust_base {
                     None
                 } else if let (Some(tpl), false) = (suite.rerun.as_deref(), cached) {
                     // Only the tests that failed, not the suite (#494).
                     let ask: Vec<String> = persistent
                         .iter()
-                        .filter(|t| !quarantined.contains(t))
+                        .filter(|t| !quarantined.contains(t) && !ledger_red.contains(t))
                         .cloned()
                         .collect();
                     match failing_at_base(
@@ -3694,6 +3805,7 @@ fn run_suite(
                             .collect::<Vec<String>>()
                     })
                 };
+                let base = merge_ledger_red(base, &ledger_red);
                 let class = classify(&Inputs {
                     failing: failures,
                     output: &j.output,
@@ -4267,6 +4379,28 @@ pub fn run_alone(
             }
             None => suite,
         };
+        // A suite placed on GitHub queues for its own runner units, as the batch (see
+        // `run_over`), and may move to a node while it waits.
+        let mut own = who.clone();
+        let _runners = match cover.runner_lease(
+            d,
+            &p.id,
+            def,
+            &suite,
+            &who.members,
+            &format!("batch {id_prefix}"),
+        ) {
+            Some(Ok((lease, pool))) => {
+                own.cover = own.cover.clone().with_runner_pool(pool);
+                Some(lease)
+            }
+            Some(Err(())) => {
+                red(&mut out, format!("{name}: stopped"));
+                continue;
+            }
+            None => None,
+        };
+        let who = &own;
         if build {
             // On GitHub or a node the build is the first part of the suite's own run, as in a
             // test step: one made here would be thrown away.
@@ -4914,16 +5048,17 @@ fn narrow_packages_for_step(
             .unwrap_or_default(),
         failed: reds.into_iter().flatten().cloned().collect(),
     });
-    let n = crate::scope::narrow_budgeted(
+    let n = crate::scope::narrow_with(
         &c.wt,
         &paths,
         crate::scope::wants_tests(dc),
         true,
         &named,
         budget.as_ref(),
+        true,
     );
-    let (n, deferred) = match n {
-        Ok((n, _, deferred)) => (n, deferred),
+    let (n, deferred, what_drove) = match n {
+        Ok((n, notes, deferred)) => (n, deferred, notes.first().cloned()),
         Err(why) => {
             // A path that reaches every target (a root file) or no cargo: the suite runs whole.
             eprintln!(
@@ -4959,6 +5094,11 @@ fn narrow_packages_for_step(
         Some(x) => format!("{note}; {x}"),
         None => note,
     };
+    // What made the pick the size it is (the first of the narrowing's notes).
+    if let Some(w) = what_drove {
+        eprintln!("suite {}: {w}", suite.name);
+        note = format!("{note}; {w}");
+    }
     if let Some(b) = suite.impact_budget.filter(|_| !deferred.is_empty()) {
         let line = deferred_line(deferred.len(), b);
         eprintln!("suite {}: {line}", suite.name);
@@ -8780,6 +8920,42 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
         });
 }
 
+/// The tests of `persistent` that the ledger of the base's reds holds for `suite` (and that are
+/// not quarantined already): red on develop, not a batch's doing.
+fn ledger_red_tests(
+    d: &Daemon,
+    project: &str,
+    suite: &str,
+    persistent: &[String],
+    quarantined: &[String],
+) -> Vec<String> {
+    let Ok(Some((_, tests, _))) = d.store.suite_red(project, suite) else {
+        return vec![];
+    };
+    persistent
+        .iter()
+        .filter(|t| tests.contains(t) && !quarantined.contains(t))
+        .cloned()
+        .collect()
+}
+
+/// `base`, the tests that failed at the merge base, with the ledger's reds added: they are red
+/// on develop too. `None` stays `None` when the ledger adds nothing.
+fn merge_ledger_red(base: Option<Vec<String>>, ledger_red: &[String]) -> Option<Vec<String>> {
+    if ledger_red.is_empty() {
+        return base;
+    }
+    let mut b = base.unwrap_or_default();
+    b.extend(
+        ledger_red
+            .iter()
+            .filter(|t| !b.contains(t))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    Some(b)
+}
+
 /// What the note of a failure excused as also failing at the base says before its commit.
 const BASE_EXCUSED_MARK: &str = "excused, also failing at the merge base (";
 
@@ -9335,10 +9511,33 @@ pub fn run_over(
             }
         }
         let suite = left_out.as_ref().unwrap_or(suite);
+        // A suite placed on GitHub queues for its own runner units, as the batch, and may move
+        // to a node while it waits. One already green for this tree, or skipped, waits for none.
+        let runners = if proven(d, &tree, name) || members.stop_running(d, name).is_some() {
+            None
+        } else {
+            cover.runner_lease(d, &p.id, def, suite, members, &format!("batch {id_prefix}"))
+        };
+        let runners = match runners {
+            Some(Ok((lease, pool))) => {
+                who.cover = who.cover.clone().with_runner_pool(pool);
+                Some(lease)
+            }
+            // Skipped while it waited: `run_suite` sees the skip and runs nothing.
+            Some(Err(())) if members.stop_running(d, name).is_some() => None,
+            Some(Err(())) => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                out.notes.push(format!("{name}: stopped"));
+                continue;
+            }
+            None => None,
+        };
         let res = run_suite(&who, &p.path, &lock, def, suite, wt, &tree, &mut |_| {});
         // Whatever the run did not give back as its jobs ended goes now: the next suite takes
         // its own units when it goes to GitHub.
         who.cover.release_units();
+        drop(runners);
         if full && !matches!(res, SuiteRun::Gone | SuiteRun::Network { .. }) {
             note_full_run(&p.id);
         }

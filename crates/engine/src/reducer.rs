@@ -1036,8 +1036,17 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let at = r.steps.iter().position(|s| s.name == *step);
             match k {
                 E::ReleaseStepStarted { .. } => {
-                    if at.is_some() {
-                        return Err(order(name(k)));
+                    if let Some(i) = at {
+                        // A re-run into the same tag starts a failed step again.
+                        if r.steps[i].state != ReleaseStepState::Failed {
+                            return Err(order(name(k)));
+                        }
+                        let s = &mut r.steps[i];
+                        s.state = ReleaseStepState::Started;
+                        s.started_at = now;
+                        s.ended_at = None;
+                        s.reason = String::new();
+                        return Ok(());
                     }
                     r.steps.push(ReleaseStep {
                         name: step.clone(),
@@ -1085,6 +1094,15 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
         } => {
             let id = release_id(w, k)?;
             let r = w.releases.get_mut(&id).expect("found");
+            if r.outcome == Some(ReleaseOutcome::FailedAfterUpload) {
+                // The failed jobs were run again into the same tag and draft (decision 1791):
+                // the build is running again, and its draft is a draft again.
+                r.outcome = None;
+                r.errors.clear();
+                if r.visibility == ReleaseVisibility::Failed {
+                    r.visibility = ReleaseVisibility::Draft;
+                }
+            }
             if r.finished() {
                 return Err(ReduceError::ReleaseFinished(name(k)));
             }

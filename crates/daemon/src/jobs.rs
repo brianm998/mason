@@ -3097,7 +3097,9 @@ impl TestChecks {
                             .entry((tests_mode, name.clone()))
                             .or_insert_with(|| {
                                 kept.as_deref().map_or(Err("no paths".to_string()), |p| {
-                                    crate::scope::narrow_for(&self.wt, p, tests_mode, false, &named)
+                                    crate::scope::narrow_for_fine(
+                                        &self.wt, p, tests_mode, false, &named,
+                                    )
                                 })
                             })
                             .clone();
@@ -3146,7 +3148,7 @@ impl TestChecks {
                                         if kind == Some("unit") {
                                             crate::scope::unit_narrow(&self.wt, p)
                                         } else {
-                                            crate::scope::narrow_for(
+                                            crate::scope::narrow_for_fine(
                                                 &self.wt, p, tests_mode, false, &named,
                                             )
                                         }
@@ -3252,8 +3254,10 @@ impl TestChecks {
                                 // How a directory target's modules were picked (#656).
                                 if kind.is_none() && crate::scope::wants_tests(&dc) {
                                     if let Some((_, notes)) = kept.as_deref().and_then(|p| {
-                                        crate::scope::narrow_noted(&self.wt, p, true, false, &named)
-                                            .ok()
+                                        crate::scope::narrow_noted_fine(
+                                            &self.wt, p, true, false, &named,
+                                        )
+                                        .ok()
                                     }) {
                                         narrowed.extend(
                                             notes.into_iter().map(|n| format!("{name}: {n}")),
@@ -10212,6 +10216,31 @@ pub fn end_run_leases(d: &Arc<Daemon>, task: TaskId) {
             d.broker.lease_close(l.id);
         });
     }
+}
+
+/// Stop the task `mason run` commands that have held `compile` or `test-suite` units too long
+/// while others wait (#1955). TERM, then KILL after the grace period, as [`end_run_leases`]
+/// does; the units are released and the client prints why. Returns what was stopped.
+pub fn stop_overlong_runs(d: &Arc<Daemon>, now_ms: u64) -> Vec<crate::sched::RunStop> {
+    let stops = d.broker.overlong_task_runs(now_ms);
+    for s in &stops {
+        let who = s.waiting.join(", ");
+        let cmd = s.label.split('`').nth(1).unwrap_or(&s.label).to_string();
+        tracing::warn!(
+            task = s.task.0, lease = s.id, label = %s.label, held_min = s.held_min,
+            waiting = %who,
+            "stopped `{cmd}` after {} min: {who} were waiting", s.held_min
+        );
+        let (d, id, pid) = (d.clone(), s.id, s.pid);
+        std::thread::spawn(move || {
+            crate::abandon::stop_command(pid, crate::abandon::grace(), || {
+                !d.broker.lease_holds(id)
+            });
+            d.broker.lease_close(id);
+            let _ = d.broker.take_stopped(id);
+        });
+    }
+    stops
 }
 
 #[cfg(test)]

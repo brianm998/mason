@@ -54,7 +54,9 @@ pub struct Daemon {
     /// behind per reload are the price of not threading a guard through every reader.
     pub(crate) registry: std::sync::RwLock<BTreeMap<ProjectId, &'static ProjectCfg>>,
     /// The LLM provider accounts, in providers.toml order.
-    pub accounts: Vec<crate::providers::Account>,
+    pub accounts: crate::providers::Accounts,
+    /// The last `mason provider test` per account, started over the API (task 1647).
+    pub provider_tests: Mutex<std::collections::HashMap<String, crate::provider_api::TestRun>>,
     /// Blocking work for the async layer (the store, git).
     pub pool: Pool,
     /// View computation and event reads for the screens, apart from `pool` so
@@ -391,7 +393,8 @@ impl Daemon {
             ws_slow_closed: AtomicU64::new(0),
             defs: crate::defs::Defs::default(),
             broker,
-            accounts,
+            accounts: crate::providers::Accounts::new(accounts),
+            provider_tests: Default::default(),
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
@@ -1838,6 +1841,7 @@ impl Daemon {
             if read_at.is_none_or(|t| t.elapsed() >= crate::hung::EVERY) {
                 read_at = Some(std::time::Instant::now());
                 crate::hung::check(&d, &mut tracker, now_ms());
+                crate::jobs::stop_overlong_runs(&d, now_ms());
                 crate::hostedcheck::stop_unwanted(&d);
                 crate::node_exec::keep_alive(&d);
                 crate::remote::reap_adopted(&d);

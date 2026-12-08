@@ -541,6 +541,14 @@ impl ReleaseProvider for PluginRelease {
     fn name(&self) -> &'static str {
         self.name
     }
+    fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError> {
+        let v = self.link.call("release.create_draft", release_args(r))?;
+        Ok(Draft {
+            tag: r.tag.clone(),
+            id: v["id"].as_u64(),
+            created: v["created"].as_bool().unwrap_or(true),
+        })
+    }
     fn plan(&self, r: &ReleaseRef) -> Result<Plan, ApiError> {
         let v = self.link.call("release.plan", release_args(r))?;
         Ok(Plan {
@@ -670,6 +678,7 @@ impl ReleaseProvider for PluginRelease {
         let by = match by {
             DeleteBy::Owner => "owner",
             DeleteBy::RunnerFailedBeforeUpload => "runner-failed-before-upload",
+            DeleteBy::RunnerNeverStarted => "runner-never-started",
         };
         self.link
             .call("release.delete_draft", json!({"tag": tag, "by": by}))
