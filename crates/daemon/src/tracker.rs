@@ -271,6 +271,20 @@ impl Hub {
         self.cv.notify_all();
     }
 
+    /// Ask now and read the whole listing again, whatever the ETag says (the owner changed
+    /// what the poll admits without the tracker changing).
+    pub fn resync(&self, p: ProjectId) {
+        if let Some(poller) = self
+            .pollers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&p)
+        {
+            poller.etag = None;
+        }
+        self.refresh(p);
+    }
+
     pub fn refresh_all(&self) {
         for seen in self
             .seen
@@ -512,10 +526,13 @@ pub fn poll_once(
     };
     let looked = items.is_some();
     if let Some(items) = items {
+        let took = owner_took(d, &p.id);
         let native = adapter.capabilities().dependencies.then(|| {
             let mut m = NativeDeps::new();
             for it in items.iter().filter(|i| !i.is_pr && i.open) {
-                if !admitted(by_owner(d, it), carries(it, &cfg.label), cfg.require_label) {
+                if !admitted(by_owner(d, it), carries(it, &cfg.label), cfg.require_label)
+                    && !took.contains_key(&it.number)
+                {
                     continue;
                 }
                 match adapter.blocked_by(it.number) {
@@ -578,6 +595,25 @@ fn carries(it: &Item, label: &str) -> bool {
 /// or with `require_label` only a labelled one, whoever filed it.
 fn admitted(owner: bool, labeled: bool, require_label: bool) -> bool {
     mason_core::intake::admitted(owner, labeled, require_label)
+}
+
+/// The issues the owner took here (`mason intake take`), each with the way it was asked to
+/// come in (`None`: the project's `import_as`).
+fn owner_took(d: &Daemon, project: &str) -> HashMap<u64, Option<ImportAs>> {
+    d.store
+        .intake_decisions(project)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            let mode = match r.decision.as_str() {
+                "take" => None,
+                "take-proposed" => Some(ImportAs::Proposed),
+                "take-queued" => Some(ImportAs::Queued),
+                _ => return None,
+            };
+            Some((r.number, mode))
+        })
+        .collect()
 }
 
 fn by_owner(d: &Daemon, it: &Item) -> bool {
@@ -689,9 +725,15 @@ fn intake_pass(
         ignore_authors: ign_authors,
         own_login: own.as_deref(),
     };
+    let decisions = d.store.intake_decisions(&p.id).unwrap_or_default();
     let mut found: Vec<Candidate> = vec![];
     for it in items.iter().filter(|i| !i.is_pr && i.open) {
         if rows.contains_key(&it.number) {
+            continue;
+        }
+        let decision = decisions.iter().find(|r| r.number == it.number);
+        // The owner took it here: it is imported, not a candidate.
+        if decision.is_some_and(|r| r.decision.starts_with("take")) {
             continue;
         }
         let owner = by_owner(d, it);
@@ -703,6 +745,13 @@ fn intake_pass(
         match classify(&facts, &rules) {
             Class::Admitted => {}
             Class::Filtered(_) => sum.filtered += 1,
+            // Dismissed, and not edited since: remembered, hidden and counted.
+            Class::Candidate(_)
+                if decision
+                    .is_some_and(|r| r.decision == "dismiss" && it.updated_ms <= r.at_ms) =>
+            {
+                sum.dismissed += 1
+            }
             Class::Candidate(reason) => found.push(Candidate {
                 number: it.number,
                 title: it.title.clone(),
@@ -825,6 +874,12 @@ pub fn sync_with_rule(
         .into_iter()
         .map(|r| (r.number, r))
         .collect();
+    let took = owner_took(d, &p.id);
+    // The admission rule, or the owner took the issue here.
+    let admit = |it: &Item| {
+        admitted(by_owner(d, it), carries(it, label), require_label)
+            || took.contains_key(&it.number)
+    };
     let mut alerts: Vec<String> = vec![];
     let by_number: HashMap<u64, &Item> = items
         .iter()
@@ -944,7 +999,7 @@ pub fn sync_with_rule(
             if rows.contains_key(&it.number) {
                 continue;
             }
-            if !admitted(by_owner(d, it), carries(it, label), require_label) {
+            if !admit(it) {
                 continue;
             }
             let linked: BTreeSet<u64> = rows.values().map(|r| r.task).collect();
@@ -1014,7 +1069,7 @@ pub fn sync_with_rule(
             sum.gone += 1;
             continue;
         }
-        if !admitted(by_owner(d, it), carries(it, label), require_label) {
+        if !admit(it) {
             sum.ignored += 1;
             continue;
         }
@@ -1041,6 +1096,7 @@ pub fn sync_with_rule(
             } else {
                 TrustSource::Outside
             };
+            let mode = took.get(&it.number).copied().flatten().unwrap_or(mode);
             let allowed = match mode {
                 // A proposal spends nothing: only the rollback cooldown stops it.
                 ImportAs::Proposed => crate::selfguard::check_filing_proposal(d, pid),
@@ -1069,6 +1125,11 @@ pub fn sync_with_rule(
                 }
                 continue;
             }
+            // A priority the owner gave with `intake take` is not undone by the listing.
+            let prio_now = d
+                .tracker
+                .owner_priority(pid, it.number)
+                .unwrap_or_else(|| it.priority.clone());
             let held: Vec<(u64, TaskId)> = resolved
                 .iter()
                 .filter_map(|b| match b {
@@ -1080,7 +1141,7 @@ pub fn sync_with_rule(
                 project: pid,
                 title: it.title.clone(),
                 body: it.body.clone(),
-                priority: priority(&it.priority),
+                priority: priority(&prio_now),
                 // Someone else's words stay untrusted, however they got in.
                 trust,
                 explored: false,
@@ -1101,7 +1162,7 @@ pub fn sync_with_rule(
                     task,
                     title: it.title.clone(),
                     body: it.body.clone(),
-                    priority: it.priority.clone(),
+                    priority: prio_now.clone(),
                     open: true,
                     mirrored: String::new(),
                     labelled: Some(carries(it, label)),

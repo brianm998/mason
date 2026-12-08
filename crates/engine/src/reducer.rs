@@ -167,6 +167,7 @@ fn name(k: &EventKind) -> &'static str {
         ReleaseOutcomeRecorded { .. } => "ReleaseOutcomeRecorded",
         ReleaseCancelled { .. } => "ReleaseCancelled",
         ReleaseVisibilityChanged { .. } => "ReleaseVisibilityChanged",
+        IntakeDecided { .. } => "IntakeDecided",
         ReleasePlanCreated { .. } => "ReleasePlanCreated",
         ReleasePlanMembersChanged { .. } => "ReleasePlanMembersChanged",
         ReleasePlanCardRaised { .. } => "ReleasePlanCardRaised",
@@ -264,6 +265,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ProjectRenamed { .. }
         | TaskFiled { .. }
         | OwnerActionFiled { .. }
+        | IntakeDecided { .. }
         | Tick => None,
         ReleaseBuildCreated { .. }
         | ReleaseStepStarted { .. }
@@ -1222,6 +1224,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             r.visibility = *visibility;
             r.observed = observed.clone();
         }
+        E::IntakeDecided { .. } => {}
         E::ReleasePlanCreated {
             plan,
             project,

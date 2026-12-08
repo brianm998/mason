@@ -628,6 +628,16 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
                 .s(observed);
             "release_visibility_changed"
         }
+        IntakeDecided {
+            project,
+            number,
+            decision,
+            by,
+            detail,
+        } => {
+            w.n(project.0).n(*number).s(decision).s(by).s(detail);
+            "intake_decided"
+        }
         ReleasePlanCreated {
             plan,
             project,
@@ -690,6 +700,13 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
         "project_registered" => ProjectRegistered {
             project: ProjectId(r.n()?),
             name: r.s()?,
+        },
+        "intake_decided" => IntakeDecided {
+            project: ProjectId(r.n()?),
+            number: r.n()?,
+            decision: r.s()?,
+            by: r.s()?,
+            detail: r.s()?,
         },
         "project_renamed" => ProjectRenamed {
             project: ProjectId(r.n()?),
@@ -1337,6 +1354,13 @@ mod tests {
                 build: 4,
                 visibility: ReleaseVisibility::Public,
                 observed: nasty.into(),
+            },
+            IntakeDecided {
+                project: ProjectId(1),
+                number: 12,
+                decision: "dismiss".into(),
+                by: nasty.into(),
+                detail: nasty.into(),
             },
             ReleasePlanCreated {
                 plan: PlanId(2),
