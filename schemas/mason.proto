@@ -143,10 +143,26 @@ message Command {
     // The unresolved debts (not paid, not waived): the answer's JSON is a `DebtList`.
     DebtListRequest list_debts = 29;
     Raw raw = 30;
+    // The release runner's owner commands (#1698). Owner only.
+    ReleaseCommand release = 31;
   }
   // Who is acting and, optionally, why (recorded with overrides).
   string actor = 40;
   string reason = 41;
+}
+
+// One owner command of the release runner. `action` is start, cancel, retry, watch,
+// clear-failed or last-attempt; later release commands add actions, not messages. `id` is a
+// build's record id or tag (cancel, retry, watch). A refusal's reason is the answer's error.
+message ReleaseCommand {
+  string action = 1;
+  string project = 2;
+  string train = 3;
+  string version = 4;
+  string id = 5;
+  bool allow_empty = 6;
+  bool dry_run = 7;
+  string ci_override = 8;
 }
 
 message TaskRef {

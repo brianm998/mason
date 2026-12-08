@@ -193,6 +193,12 @@ pub trait ReleaseProvider: Send + Sync {
     fn artifacts(&self, run: &RunRef) -> Result<Vec<Artifact>, ApiError>;
     /// What was observed, with evidence per destination. See [`classify`].
     fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError>;
+    /// A build of `r` with every store upload skipped, for `mason release start --dry-run`.
+    /// `None`: the provider has no safe way to run without releasing, and the normal build is
+    /// never run in its place. It makes no tag, no draft and no bump.
+    fn start_dry_run(&self, _r: &ReleaseRef) -> Result<Option<RunRef>, ApiError> {
+        Ok(None)
+    }
     /// Run the failed jobs again; the run to follow afterwards.
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError>;
     /// Stop the run. False when it was already over.

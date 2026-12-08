@@ -2096,6 +2096,9 @@ pub enum ReleaseCfg {
     Script {
         command: String,
         watch: String,
+        /// `dry_run_command`: what `mason release start --dry-run` runs, with every store
+        /// upload skipped. None: the train has no safe dry run.
+        dry_run_command: Option<String>,
         exit: mason_adapter_api::release_script::ExitTable,
     },
     /// Release workflows on GitHub Actions (task 1689).
@@ -2395,6 +2398,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             "script" => ReleaseCfg::Script {
                 command: need(t, "release", "command")?,
                 watch: need(t, "release", "watch")?,
+                dry_run_command: get(t, "dry_run_command").filter(|v| !v.trim().is_empty()),
                 exit: parse_exit_table(id, t)?,
             },
             o if plugin_name(o).is_some() => ReleaseCfg::Plugin {
@@ -3525,6 +3529,7 @@ mod tests {
             Some(ReleaseCfg::Script {
                 command: "./r.sh {version} {build}".into(),
                 watch: "./w.sh {tag}".into(),
+                dry_run_command: None,
                 exit: ExitTable(vec![
                     (0, S::Done),
                     (1, S::FailedBeforeUpload),

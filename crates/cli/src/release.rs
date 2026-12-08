@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json]";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json]";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -21,6 +21,10 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
         "secrets" => secrets(a, d, json_out),
         "version" => version(a, d, json_out),
         "downloads" => downloads(a, d, json_out),
+        "start" => start(a, d, json_out),
+        "cancel" | "retry" | "watch" => act(&sub, a, d, json_out),
+        "clear-failed" => clear_failed(a, d, json_out),
+        "last-attempt" => last_attempt(a, d, json_out),
         other => die(&format!("no release command {other:?}\n       {COMMANDS}")),
     }
 }
@@ -203,6 +207,196 @@ fn downloads(a: &mut Args, d: &Daemon, json_out: bool) {
             format_downloads(&r)
         }
     );
+}
+
+/// The body of `POST /releases/start`. Pure.
+pub fn start_request(
+    project: &str,
+    train: Option<&str>,
+    version: Option<&str>,
+    allow_empty: bool,
+    dry_run: bool,
+    ci_override: Option<&str>,
+) -> Value {
+    serde_json::json!({
+        "project": project, "train": train, "version": version,
+        "allow_empty": allow_empty, "dry_run": dry_run, "ci_override": ci_override,
+    })
+}
+
+fn start(a: &mut Args, d: &Daemon, json_out: bool) {
+    let train = a.opt("--train");
+    let version = a.opt("--version");
+    let ci = a.opt("--ci-override");
+    let allow_empty = a.flag("--allow-empty");
+    let dry_run = a.flag("--dry-run");
+    let project = a
+        .pos()
+        .unwrap_or_else(|| die("which project? mason release start <project>"));
+    finish(a);
+    let body = start_request(
+        &project,
+        train.as_deref(),
+        version.as_deref(),
+        allow_empty,
+        dry_run,
+        ci.as_deref(),
+    );
+    let r = or_die(d.call("POST", "/releases/start", Some(&body)));
+    if json_out {
+        println!("{r:#}");
+    } else {
+        print!("{}", format_start(&r));
+    }
+    if r["ok"] == Value::Bool(false) {
+        std::process::exit(1);
+    }
+}
+
+/// The answer to a start, or to a dry run. Pure.
+pub fn format_start(r: &Value) -> String {
+    if r["dry_run"] == Value::Bool(true) {
+        let mut o = format!(
+            "dry run: {} {} (build {})  tag {}\n",
+            s(&r["train"]),
+            s(&r["version"]),
+            n(&r["build"]),
+            s(&r["tag"])
+        );
+        for g in r["gates"].as_array().into_iter().flatten() {
+            if g["ok"] == Value::Bool(true) {
+                o.push_str(&format!("  ok       {}\n", s(&g["gate"])));
+            } else {
+                o.push_str(&format!(
+                    "  REFUSED  {}: {}\n",
+                    s(&g["gate"]),
+                    s(&g["reason"])
+                ));
+            }
+        }
+        for w in r["would_run"].as_array().into_iter().flatten() {
+            o.push_str(&format!("  would run: {}\n", s(w)));
+        }
+        for m in r["missing"].as_array().into_iter().flatten() {
+            o.push_str(&format!("  missing: {}\n", s(m)));
+        }
+        if let Some(run) = r["run"].as_str() {
+            o.push_str(&format!("  dry-run build: {run}\n"));
+        }
+        o.push_str(&format!("{}\n", s(&r["note"])));
+        return o;
+    }
+    format!(
+        "started {} {} (build {})  tag {}\n{}\n",
+        s(&r["train"]),
+        s(&r["version"]),
+        n(&r["build"]),
+        s(&r["tag"]),
+        s(&r["note"])
+    )
+}
+
+fn act(what: &str, a: &mut Args, d: &Daemon, json_out: bool) {
+    let id = a
+        .pos()
+        .unwrap_or_else(|| die(&format!("which build? mason release {what} <id | tag>")));
+    finish(a);
+    let r = or_die(d.call("POST", &format!("/releases/{}/{what}", enc(&id)), None));
+    if json_out {
+        println!("{r:#}");
+    } else {
+        print!("{}", format_act(what, &r));
+    }
+}
+
+/// The answer to a cancel, a retry or a watch. Pure.
+pub fn format_act(what: &str, r: &Value) -> String {
+    match what {
+        "cancel" => format!("build {}: {}\n", n(&r["build"]), s(&r["state"])),
+        "retry" => format!(
+            "retry ({}): {} (build {})  tag {}\n{}\n",
+            s(&r["mode"]),
+            s(&r["version"]),
+            n(&r["build"]),
+            s(&r["tag"]),
+            s(&r["note"])
+        ),
+        _ => {
+            let rec = format_record(&r["record"]);
+            if r["driving"] == Value::Bool(true) {
+                format!("{rec}now following the build\n")
+            } else {
+                rec
+            }
+        }
+    }
+}
+
+fn clear_failed(a: &mut Args, d: &Daemon, json_out: bool) {
+    let train = a.opt("--train");
+    let project = a
+        .pos()
+        .unwrap_or_else(|| die("which project? mason release clear-failed <project>"));
+    finish(a);
+    let body = serde_json::json!({"project": project, "train": train});
+    let r = or_die(d.call("POST", "/releases/clear-failed", Some(&body)));
+    if json_out {
+        println!("{r:#}");
+    } else {
+        println!(
+            "cleared build {} ({}): {}",
+            n(&r["build"]),
+            s(&r["tag"]),
+            s(&r["note"])
+        );
+    }
+}
+
+fn last_attempt(a: &mut Args, d: &Daemon, json_out: bool) {
+    let train = a.opt("--train");
+    let project = a
+        .pos()
+        .unwrap_or_else(|| die("which project? mason release last-attempt <project>"));
+    finish(a);
+    let mut path = format!("/releases/last-attempt?project={}", enc(&project));
+    if let Some(t) = &train {
+        path.push_str(&format!("&train={}", enc(t)));
+    }
+    let r = or_die(d.call("GET", &path, None));
+    if json_out {
+        println!("{r:#}");
+    } else {
+        print!("{}", format_attempts(&r));
+    }
+}
+
+/// The last refused or failed attempts. Pure.
+pub fn format_attempts(r: &Value) -> String {
+    let rows: Vec<Value> = match r["attempts"].as_array() {
+        Some(a) => a.clone(),
+        None => vec![r.clone()],
+    };
+    let mut o = String::new();
+    for x in &rows {
+        let a = &x["attempt"];
+        if a.is_null() {
+            o.push_str(&format!(
+                "{}: no refused or failed attempt\n",
+                s(&x["train"])
+            ));
+        } else {
+            o.push_str(&format!(
+                "{}: {} refused or failed: {}\n",
+                s(&x["train"]),
+                s(&a["kind"]),
+                s(&a["reason"])
+            ));
+        }
+    }
+    if o.is_empty() {
+        o.push_str("no refused or failed attempts\n");
+    }
+    o
 }
 
 fn n(v: &Value) -> u64 {
@@ -462,6 +656,43 @@ mod tests {
         assert!(!out.contains("* build 1"), "{out}");
         assert!(at("build 4") < at("build 3"));
         assert_eq!(format_list(&[]), "no releases\n");
+    }
+
+    #[test]
+    fn the_start_request_and_its_answers() {
+        let b = start_request("star", Some("ios"), None, true, false, None);
+        assert_eq!(b["project"], "star");
+        assert_eq!(b["version"], Value::Null);
+        assert_eq!(b["allow_empty"], true);
+        let out = format_start(&json!({"train": "ios", "version": "3.0.4", "build": 7,
+            "tag": "v3.0.4-7", "note": "runs on"}));
+        assert!(
+            out.starts_with("started ios 3.0.4 (build 7)  tag v3.0.4-7"),
+            "{out}"
+        );
+        let dry = format_start(&json!({"dry_run": true, "train": "ios", "version": "3.0.4",
+            "build": 7, "tag": "v3.0.4-7", "gates": [
+            {"gate": "version", "ok": true, "reason": ""},
+            {"gate": "gate", "ok": false, "reason": "CI not green on abc123"}],
+            "would_run": ["build"], "missing": ["workflow x"], "run": null,
+            "note": "plan only: this train has no safe dry run"}));
+        assert!(
+            dry.contains("REFUSED  gate: CI not green on abc123"),
+            "{dry}"
+        );
+        assert!(
+            dry.contains("missing: workflow x") && dry.contains("no safe dry run"),
+            "{dry}"
+        );
+        let none = format_attempts(&json!({"train": "ios", "attempt": null}));
+        assert!(none.contains("no refused or failed attempt"), "{none}");
+        let some = format_attempts(&json!({"train": "ios",
+            "attempt": {"kind": "start", "reason": "build in progress"}}));
+        assert!(some.contains("build in progress"), "{some}");
+        assert!(
+            format_act("cancel", &json!({"build": 3, "state": "cancelling"}))
+                .contains("build 3: cancelling")
+        );
     }
 
     fn canned() -> Value {
