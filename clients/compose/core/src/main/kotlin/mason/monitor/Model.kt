@@ -427,6 +427,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The owner session whose dialog is open (null: closed) and what the daemon last said of it (s364, s432). */
     var ownerSessionDialog by mutableStateOf<Long?>(null)
+
+    /** The project whose "set up releases?" confirmation is showing (#1692); null: none is. */
+    var releaseSetupAsk by mutableStateOf<String?>(null)
     var ownerSession by mutableStateOf<OwnerSessionTranscript?>(null)
     var ownerSessionError by mutableStateOf<String?>(null)
     /** The chat's composer (s1661), the picker's choices, the ended sessions and the task whose Chat button found its step running (it needs the owner's confirm). */

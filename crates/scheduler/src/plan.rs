@@ -851,12 +851,19 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     wait.thawed_compile = !r.needs.exclusive;
                 }
                 // A runner request that has set its units aside past the bound stops doing so (#1960).
-                let reserve_lapsed = matches!(fitted, Fit::Full(_))
-                    && is_runner_request(&r.needs)
-                    && !r.needs.flex
-                    && world
-                        .pool_reserve_max
-                        .is_some_and(|m| world.now.saturating_sub(r.since) >= m);
+                // It alternates (#2109): reserving for one bound, lapsed for the next, reserving
+                // again after that, so a stream of smaller requests cannot starve it.
+                let waited = world.now.saturating_sub(r.since);
+                let periods = match world.pool_reserve_max {
+                    Some(m) if m > 0 => Some(waited / m),
+                    _ => None,
+                };
+                let runner_wait =
+                    matches!(fitted, Fit::Full(_)) && is_runner_request(&r.needs) && !r.needs.flex;
+                let reserve_lapsed = runner_wait && periods.is_some_and(|p| p % 2 == 1);
+                if runner_wait && periods.is_some_and(|p| p >= 2 && p % 2 == 0) {
+                    wait.reserve_again_ms = Some(waited);
+                }
                 if reserve_lapsed {
                     wait.reserve_lapsed_ms = Some(world.now.saturating_sub(r.since));
                     lapsed.push((r.id, r.needs.amounts.clone()));
@@ -1018,6 +1025,7 @@ fn build_wait(
         thawed_ms: None,
         thawed_compile: false,
         reserve_lapsed_ms: None,
+        reserve_again_ms: None,
         passed_by: 0,
     }
 }

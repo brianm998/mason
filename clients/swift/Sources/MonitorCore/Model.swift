@@ -464,6 +464,8 @@ public final class MonitorModel {
     public var ownerSessionDialog: UInt64?
     public var ownerSession: OwnerSessionTranscript?
     public var ownerSessionError: String?
+    /// The project whose "set up releases?" confirmation is showing (#1692); nil: none is.
+    public var releaseSetupAsk: String?
     /// The chat's composer (s1661), the picker's choices, the ended sessions and the task whose
     /// Chat button found its step running (it needs the owner's confirm).
     public var chatComposer = ChatComposer()

@@ -29,6 +29,9 @@ pub struct OwnerSessionRow {
     pub access: String,
     /// The newest message id the current account's adapter session has been told of (task 1621).
     pub seen: u64,
+    /// The project a session belongs to when it is about a project and not a task (a
+    /// `release-setup` session, task 1692); `None` otherwise.
+    pub project: Option<u64>,
 }
 
 /// What a session's other accounts left behind when the owner switched away from them.
@@ -55,7 +58,7 @@ pub struct OwnerMessageRow {
 }
 
 const COLS: &str = "id, task, kind, account, adapter_session, opened_by, opened_ms, last_ms, \
-                    turns, state, ended_ms, model, effort, access, seen";
+                    turns, state, ended_ms, model, effort, access, seen, project";
 
 fn session_of(r: &Row) -> rusqlite::Result<OwnerSessionRow> {
     Ok(OwnerSessionRow {
@@ -74,6 +77,7 @@ fn session_of(r: &Row) -> rusqlite::Result<OwnerSessionRow> {
         effort: r.get(12)?,
         access: r.get(13)?,
         seen: r.get::<_, i64>(14)? as u64,
+        project: r.get::<_, Option<i64>>(15)?.map(|p| p as u64),
     })
 }
 
@@ -93,6 +97,26 @@ impl Store {
                 "INSERT INTO owner_sessions(task, kind, account, opened_by, opened_ms, last_ms, state) \
                  VALUES (?1,?2,?3,?4,?5,?5,'open')",
                 params![task.map(|t| t as i64), k, a, o, now_ms as i64],
+            )?;
+            Ok(c.last_insert_rowid() as u64)
+        })
+    }
+
+    /// A new open session about a project (no task). Returns its id.
+    pub fn add_owner_session_for_project(
+        &self,
+        project: u64,
+        kind: &str,
+        account: &str,
+        opened_by: &str,
+        now_ms: u64,
+    ) -> Result<u64, StoreError> {
+        let (k, a, o) = (kind.to_string(), account.to_string(), opened_by.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO owner_sessions(task, project, kind, account, opened_by, opened_ms, last_ms, state) \
+                 VALUES (NULL,?1,?2,?3,?4,?5,?5,'open')",
+                params![project as i64, k, a, o, now_ms as i64],
             )?;
             Ok(c.last_insert_rowid() as u64)
         })
