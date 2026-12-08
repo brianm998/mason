@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json] | notes show <id|tag> [--ids] [--json] | notes edit <id|tag> (--text TEXT | --file PATH) | notes regenerate <id|tag> [--force]";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json] | notes show <id|tag> [--ids] [--json] | notes edit <id|tag> (--text TEXT | --file PATH) | notes regenerate <id|tag> [--force] | setup start <project> | setup open <project>";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -28,6 +28,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
         "last-attempt" => last_attempt(a, d, json_out),
         "plan" => plan(a, d, json_out),
         "notes" => notes(a, d, json_out),
+        "setup" => setup(a, d, json_out),
         other => die(&format!("no release command {other:?}\n       {COMMANDS}")),
     }
 }
@@ -474,6 +475,40 @@ pub fn format_notes_act(r: &Value) -> String {
         o.push_str(&format!("  {w}\n"));
     }
     o
+}
+
+/// `mason release setup start|open <project>`: the release-setup chat of a project with no
+/// releases (task 1692). Both print the session; `open` also reopens an ended one.
+fn setup(a: &mut Args, d: &Daemon, json_out: bool) {
+    let sub = a
+        .pos()
+        .unwrap_or_else(|| die("which setup command? start or open"));
+    if sub != "start" && sub != "open" {
+        die(&format!("no setup command {sub:?}: start or open"));
+    }
+    let project = a.pos().unwrap_or_else(|| {
+        die(&format!(
+            "which project? mason release setup {sub} <project>"
+        ))
+    });
+    finish(a);
+    let body = serde_json::json!({"project": project});
+    let r = or_die(d.call("POST", &format!("/releases/setup/{sub}"), Some(&body)));
+    if json_out {
+        return println!("{r:#}");
+    }
+    let sess = &r["session"];
+    println!(
+        "release setup session #{} for {project} ({}){}",
+        n(&sess["id"]),
+        s(&sess["state"]),
+        if sess["created"].as_bool() == Some(true) {
+            ": started"
+        } else {
+            ""
+        }
+    );
+    println!("chat with it: mason session show {}", n(&sess["id"]));
 }
 
 fn clear_failed(a: &mut Args, d: &Daemon, json_out: bool) {

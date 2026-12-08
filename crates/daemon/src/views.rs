@@ -1028,6 +1028,12 @@ impl<'a> Ctx<'a> {
                             .get(&TaskId(t))
                             .map_or_else(|| format!("#{t}"), |x| format!("#{t} {}", x.title)),
                         None if s.kind == "review" => "Pipeline review".to_string(),
+                        None if s.kind == crate::release_setup::KIND => format!(
+                            "Release setup: {}",
+                            s.project
+                                .and_then(|p| self.w.projects.get(&ProjectId(p)))
+                                .map_or("?", |p| p.name.as_str())
+                        ),
                         None => "Pipeline health".to_string(),
                     },
                     working: s.state == "working",
@@ -2695,11 +2701,22 @@ impl<'a> Ctx<'a> {
                     disk_span_ms
                 },
             )),
-            ViewKind::Releases => Body::Releases(crate::releases::view::releases_view(
-                self.w,
-                project,
-                self.d.release_accounts().get(project),
-            )),
+            ViewKind::Releases => {
+                let v = crate::releases::view::releases_view(
+                    self.w,
+                    project,
+                    self.d.release_accounts().get(project),
+                );
+                // A project with no releases whose setup chat is open is being set up.
+                let setting_up = (v.trains.is_empty()
+                    && v.setup == mason_protocol::SetupState::SetupNone as i32)
+                    .then(|| crate::release_setup::open_progress(self.d, self.w, project))
+                    .flatten();
+                Body::Releases(match setting_up {
+                    Some((_, items)) => crate::releases::view::setting_up_view(project, &items),
+                    None => v,
+                })
+            }
             ViewKind::Release => {
                 let snap = self
                     .w
