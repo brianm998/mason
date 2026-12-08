@@ -5,7 +5,6 @@
 //! task, with a freeze showing both reasons.
 
 use crate::support;
-use mason_core::*;
 use mason_daemon::update::{Wait, WaitBatch};
 use support::lw::*;
 use support::*;
