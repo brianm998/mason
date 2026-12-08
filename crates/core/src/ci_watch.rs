@@ -122,6 +122,16 @@ fn names_job(text: &str, workflow: &str, job: &str) -> bool {
     }
 }
 
+/// Whether `text` names the reusable job `job` (`caller / reusable`, a name with ` / `) as
+/// called from any workflow: `<workflow>/<job>`. A plain job name never matches here.
+pub fn names_reusable_job(text: &str, job: &str) -> bool {
+    if !job.contains(" / ") {
+        return false;
+    }
+    let suffix = format!("/{job}");
+    text.match_indices(&suffix).any(|(i, _)| i > 0)
+}
+
 /// Prefix of a compiler-error signature: `error: <repo-relative path>: <message>`.
 pub const ERROR_SIG: &str = "error: ";
 
@@ -796,7 +806,9 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
             (t.cites(f.at.run)
                 && (names_job(&t.title, &f.workflow, &f.job)
                     || names_job(&t.body, &f.workflow, &f.job)))
-                || (f.why == Why::LongRed && js.covered == 0 && t.title.contains(&k))
+                || (f.why == Why::LongRed
+                    && js.covered == 0
+                    && (t.title.contains(&k) || names_reusable_job(&t.title, &f.job)))
         }) {
             js.ticket = Some(t.id);
             js.covered = js.covered.max(f.at.run);
@@ -879,7 +891,12 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                     .filter(|s| mentions(&t.title, s) || mentions(&t.body, s))
                     .cloned()
                     .collect();
-                (at <= f.at.at_ms && !sigs.is_empty()).then(|| Repeat {
+                // A red with no signatures repeats a landed task whose title names its key or
+                // the same reusable job.
+                let by_title = f.signatures.is_empty()
+                    && (t.title.contains(&key(&f.workflow, &f.job))
+                        || names_reusable_job(&t.title, &f.job));
+                (at <= f.at.at_ms && (!sigs.is_empty() || by_title)).then(|| Repeat {
                     task: t.id,
                     title: t.title.clone(),
                     landed_ms: at,
@@ -1158,7 +1175,10 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
 fn fixed_since(ctx: &Ctx, workflow: &str, job: &str, red_ms: u64) -> bool {
     ctx.recent.iter().any(|t| {
         ctx.landed.get(&t.id).is_some_and(|l| *l > red_ms)
-            && (names_job(&t.title, workflow, job) || names_job(&t.body, workflow, job))
+            && (names_job(&t.title, workflow, job)
+                || names_job(&t.body, workflow, job)
+                || names_reusable_job(&t.title, job)
+                || names_reusable_job(&t.body, job))
     })
 }
 
@@ -2170,6 +2190,83 @@ mod tests {
         assert_eq!(f[0].at.run, 3);
         filed(&mut s, &f[0], Some(6), 60 * H, "u");
         assert!(go_r(&mut s, &[], 90 * H, &recent, &landed).is_empty());
+    }
+
+    #[test]
+    fn names_reusable_job_needs_a_slash_name_and_a_workflow() {
+        let j = "OpenCV (windows) / OpenCV (Windows, MSVC 14.40)";
+        assert!(names_reusable_job(&format!("`CLI Build/{j}` red"), j));
+        assert!(!names_reusable_job(&format!("{j} red"), j));
+        assert!(!names_reusable_job("CI/a red", "a"));
+    }
+
+    /// A red of `B/<job>` at `sha`-time 2000 ms, filed once; returns the state after the first
+    /// green and the red run.
+    fn reusable_red(job: &str, red_at: u64) -> (State, RunRec) {
+        let mut s = State::default();
+        go(
+            &mut s,
+            &[run(1, "B", "success", &[(job, "success")])],
+            0,
+            &none(),
+            0,
+        );
+        let mut r = run(2, "B", "failure", &[(job, "failure")]);
+        r.created_ms = red_at;
+        go(&mut s, &[r.clone()], red_at + 1, &none(), 0);
+        (s, r)
+    }
+
+    fn landed_task(job: &str) -> ([RecentTask; 1], BTreeMap<u64, u64>) {
+        (
+            [RecentTask {
+                id: 7,
+                title: format!("A/{job} red on develop"),
+                body: String::new(),
+            }],
+            [(7, 10 * H)].into(),
+        )
+    }
+
+    #[test]
+    fn a_fix_for_the_same_reusable_job_from_another_workflow_holds_back_an_older_red() {
+        let job = "caller / reusable";
+        let (mut s, _) = reusable_red(job, 2 * H);
+        let (recent, landed) = landed_task(job);
+        assert!(go_r(&mut s, &[], 20 * H, &recent, &landed).is_empty());
+    }
+
+    #[test]
+    fn a_fix_for_a_plain_job_of_another_workflow_does_not_hold_back_the_red() {
+        let job = "reusable";
+        let (mut s, _) = reusable_red(job, 2 * H);
+        let (recent, landed) = landed_task(job);
+        assert_eq!(go_r(&mut s, &[], 20 * H, &recent, &landed).len(), 1);
+    }
+
+    #[test]
+    fn a_signature_less_red_after_a_landed_fix_names_it_as_a_repeat() {
+        let job = "caller / reusable";
+        let (mut s, _) = reusable_red(job, 12 * H);
+        let (recent, landed) = landed_task(job);
+        let f = go_r(&mut s, &[], 20 * H, &recent, &landed);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].repeats.len(), 1);
+        assert_eq!(f[0].repeats[0].task, 7);
+    }
+
+    #[test]
+    fn a_signature_less_red_after_its_own_keys_landed_ticket_is_a_repeat() {
+        let (mut s, _) = reusable_red("a", 12 * H);
+        let recent = [RecentTask {
+            id: 7,
+            title: "B/a red on develop".into(),
+            body: String::new(),
+        }];
+        let landed: BTreeMap<u64, u64> = [(7, 10 * H)].into();
+        let f = go_r(&mut s, &[], 20 * H, &recent, &landed);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].repeats[0].task, 7);
     }
 
     #[test]
