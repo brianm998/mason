@@ -146,14 +146,14 @@ fn a_second_lost_session_hands_off_without_a_third_start() {
 
 #[test]
 fn a_diagnosis_of_an_earlier_failure_does_not_hide_a_lost_session() {
-    let (_s, d, t, at) = failed();
+    let (s, d, t, at) = failed();
+    sessions_on(&s, &d);
     d.store
         .add_diagnosis(t.0, "ask", "{}", "pending", 2, at.saturating_sub(10))
         .unwrap();
     d.store
         .add_recovery(t.0, "step_failed", "session", "looks", at, 1)
         .unwrap();
-    // The waiting row of the first pass explains nothing about a lost session either.
     let facts = mason_daemon::health::gather(&d, now_ms_for_test());
     let f = facts.failed.iter().find(|f| f.task == t.0).unwrap();
     assert!(f.undiagnosed, "{f:?}");

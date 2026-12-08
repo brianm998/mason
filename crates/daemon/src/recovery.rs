@@ -988,10 +988,11 @@ pub fn view(d: &Daemon, t: &Task) -> Option<Value> {
 pub fn explained(d: &Daemon, task: u64, failed_at: u64) -> bool {
     let rows = d.store.recoveries(Some(task)).unwrap_or_default();
     let diagnoses = d.store.diagnoses(Some(task)).unwrap_or_default();
-    let lost = lost_session(&rows, &diagnoses, failed_at).is_some();
-    rows.iter().any(|r| {
-        r.failed_at == failed_at && !(lost && matches!(r.decision.as_str(), "session" | "lost"))
-    })
+    // A lost session leaves the failure unexplained until a new one has run.
+    if lost_session(&rows, &diagnoses, failed_at).is_some() {
+        return false;
+    }
+    rows.iter().any(|r| r.failed_at == failed_at)
 }
 
 /// Per-task stuck findings that have stood for a whole cooldown get a recovery session. The key
