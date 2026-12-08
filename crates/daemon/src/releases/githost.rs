@@ -311,6 +311,23 @@ impl Host for GitHost {
         Ok(commit)
     }
 
+    fn landed_since(&self, sha: &str) -> Result<Option<u64>, String> {
+        let head = self.local_sha()?;
+        if head == sha {
+            return Ok(Some(0));
+        }
+        let out = g(
+            self.dir(),
+            &["log", "--format=%s", &format!("{sha}..{head}")],
+        )?;
+        let own = |l: &str| l.starts_with("Release ") || l.starts_with("Revert release bump ");
+        Ok(Some(
+            out.lines()
+                .filter(|l| !l.trim().is_empty() && !own(l))
+                .count() as u64,
+        ))
+    }
+
     fn revert_bump(&self, commit: &str) -> Result<(), String> {
         let head = self.remote_head()?;
         let parent = format!("{commit}^");

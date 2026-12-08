@@ -40,6 +40,9 @@ pub struct ScriptRelease {
     pub command: String,
     /// Resumes an interrupted run; `{tag}` (and the others) are substituted.
     pub watch: String,
+    /// The command a dry run runs, with every store upload skipped (`[release]
+    /// dry_run_command`). None: the train has no safe dry run.
+    pub dry_run_command: Option<String>,
     pub table: ExitTable,
     /// `<data>/releases/<project>`.
     pub root: PathBuf,
@@ -65,6 +68,7 @@ impl ScriptRelease {
         ScriptRelease {
             command,
             watch,
+            dry_run_command: None,
             table,
             root: releases_dir.join(project),
             source: remote
@@ -397,6 +401,19 @@ impl ReleaseProvider for ScriptRelease {
         fs::create_dir_all(&dir).map_err(|e| io_err("create run dir", e))?;
         self.launch(&dir, r, &self.expand(&self.command, r))?;
         Ok(RunRef(r.tag.clone()))
+    }
+
+    fn start_dry_run(&self, r: &ReleaseRef) -> Result<Option<RunRef>, ApiError> {
+        let Some(cmd) = &self.dry_run_command else {
+            return Ok(None);
+        };
+        self.check(r)?;
+        let name = format!("dry-{}", r.tag);
+        let dir = self.run_dir(&name)?;
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| io_err("create run dir", e))?;
+        self.launch(&dir, r, &self.expand(cmd, r))?;
+        Ok(Some(RunRef(name)))
     }
 
     fn locate(&self, tag: &str, sha: &str) -> Result<Option<RunRef>, ApiError> {

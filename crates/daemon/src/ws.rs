@@ -838,6 +838,26 @@ fn call_for(c: &Command) -> Result<Call, String> {
             })),
             None,
         ),
+        Cmd::Release(r) => {
+            let (method, path, body) = crate::releases::commands::ws_call(
+                &r.action,
+                &crate::releases::commands::WsFields {
+                    project: r.project.clone(),
+                    train: r.train.clone(),
+                    version: r.version.clone(),
+                    id: r.id.clone(),
+                    allow_empty: r.allow_empty,
+                    dry_run: r.dry_run,
+                    ci_override: r.ci_override.clone(),
+                },
+            )?;
+            Call {
+                method,
+                path,
+                body,
+                needs: None,
+            }
+        }
         Cmd::Cancel(t) => post(
             format!("/tasks/{}/cancel", t.task),
             None,
@@ -1290,6 +1310,43 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn a_release_command_is_the_route_of_the_same_name() {
+        let c = cmd(
+            "r",
+            Cmd::Release(mason_protocol::ReleaseCommand {
+                action: "retry".into(),
+                id: "v1.0.0-3".into(),
+                ..Default::default()
+            }),
+        );
+        let call = call_for(&c).unwrap();
+        assert_eq!(
+            (call.method, call.path.as_str()),
+            ("POST", "/releases/v1.0.0-3/retry")
+        );
+        let c = cmd(
+            "r",
+            Cmd::Release(mason_protocol::ReleaseCommand {
+                action: "start".into(),
+                project: "star".into(),
+                dry_run: true,
+                ..Default::default()
+            }),
+        );
+        let call = call_for(&c).unwrap();
+        assert_eq!(call.path, "/releases/start");
+        assert_eq!(call.body.unwrap()["dry_run"], true);
+        let c = cmd(
+            "r",
+            Cmd::Release(mason_protocol::ReleaseCommand {
+                action: "publish".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(call_for(&c).is_err());
+    }
+
     fn approve(id: &str, task: u64) -> Command {
         cmd(
             id,
