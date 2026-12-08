@@ -21,7 +21,9 @@ pub const PROMPT_LINE: &str = "If you run a build or another long command throug
      run it in the foreground (give the Bash tool its longest timeout) and wait for it; tests go \
      through `run_check`. Do not end your turn on a background command. If a command has to run in \
      the background all the same, MASON frees your session while it waits and holds the command's \
-     exit until you have a session again.";
+     exit until you have a session again. Ask `--needs` for what the command really uses (one \
+     `compile` unit for one process). `--exclusive` is not available in a step. A run that holds \
+     the machine while tests wait is stopped after 30 minutes.";
 
 /// Queues for the agent's session slot; ends without one (`None`) once `wanted` says no.
 pub type Reacquire = Box<dyn Fn(&dyn Fn() -> bool) -> Option<Lease> + Send + Sync>;

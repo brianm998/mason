@@ -101,6 +101,10 @@ pub struct ResourceCfg {
     /// when they are not a person. Any other non-person request is bounded to all `compile`
     /// units instead.
     pub exclusive_origins: Vec<String>,
+    /// Seconds a task's `mason run` may hold `compile` or `test-suite` units while a test step,
+    /// a check or a landing waits for them before it is stopped (`[order] task_run_hold_max_s`,
+    /// 0: never).
+    pub task_run_hold_max_s: u64,
     /// Seconds a task that queued tasks are blocked on counts as started earlier
     /// (`[order] unblock_credit_s`, 0: off).
     pub unblock_credit_s: u64,
@@ -108,6 +112,16 @@ pub struct ResourceCfg {
 
 /// The default `order.unblock_credit_s`: half an hour.
 pub const DEFAULT_UNBLOCK_CREDIT_S: u64 = 1800;
+
+/// The origin `mason run` reports under `MASON_TASK`.
+pub const TASK_ORIGIN: &str = "task";
+
+/// The default `order.task_run_hold_max_s`: half an hour.
+pub const DEFAULT_TASK_RUN_HOLD_MAX_S: u64 = 1800;
+
+/// How long a test step, check or landing must have waited before a task's `mason run` that
+/// holds the units it wants is stopped.
+pub const TASK_RUN_WAITER_MIN_MS: u64 = 5 * 60 * 1000;
 
 /// The size of the `gha-debt` pool until a payment sets the project's `[remote_runs] debt_units`.
 pub const DEFAULT_DEBT_CAP_UNITS: u32 = 4;
@@ -230,6 +244,7 @@ impl Default for ResourceCfg {
             exclusive_max_wait_s: DEFAULT_EXCLUSIVE_MAX_WAIT_S,
             pool_reserve_max_s: DEFAULT_POOL_RESERVE_MAX_S,
             exclusive_origins: vec![],
+            task_run_hold_max_s: DEFAULT_TASK_RUN_HOLD_MAX_S,
             unblock_credit_s: DEFAULT_UNBLOCK_CREDIT_S,
         }
     }
@@ -250,6 +265,12 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
             if key == "order" && name == "exclusive_max_wait_s" {
                 c.exclusive_max_wait_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.exclusive_max_wait_s must be a whole number".to_string()
+                })? as u64;
+                continue;
+            }
+            if key == "order" && name == "task_run_hold_max_s" {
+                c.task_run_hold_max_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                    "resources.toml: order.task_run_hold_max_s must be a whole number".to_string()
                 })? as u64;
                 continue;
             }
@@ -442,6 +463,81 @@ pub struct TaskLease {
     pub ms: u64,
 }
 
+/// The resources a task's run may be stopped for holding while others wait (#1955).
+const STOPPABLE: [&str; 2] = [COMPILE, "test-suite"];
+
+/// A task's `mason run` that holds units, as [`overlong_runs`] looks at it.
+#[derive(Clone, Debug)]
+pub struct RunView {
+    pub id: u64,
+    pub label: String,
+    /// When it was granted (ms).
+    pub since: u64,
+    /// The stoppable resources it holds.
+    pub units: Vec<String>,
+}
+
+/// A waiting request that is not a task's `mason run`, as [`overlong_runs`] looks at it.
+#[derive(Clone, Debug)]
+pub struct WaiterView {
+    pub label: String,
+    /// When it began to wait (ms).
+    pub since: u64,
+    pub resources: Vec<String>,
+}
+
+/// Which of `runs` have held units for at least `max_ms` while a waiter that wants one of those
+/// units has waited at least `min_wait_ms`: the run's id and the labels of those waiters. Pure.
+pub fn overlong_runs(
+    runs: &[RunView],
+    waiters: &[WaiterView],
+    now_ms: u64,
+    max_ms: u64,
+    min_wait_ms: u64,
+) -> Vec<(u64, Vec<String>)> {
+    if max_ms == 0 {
+        return vec![];
+    }
+    runs.iter()
+        .filter(|r| now_ms.saturating_sub(r.since) >= max_ms)
+        .filter_map(|r| {
+            let who: Vec<String> = waiters
+                .iter()
+                .filter(|w| now_ms.saturating_sub(w.since) >= min_wait_ms)
+                .filter(|w| w.resources.iter().any(|x| r.units.contains(x)))
+                .map(|w| w.label.clone())
+                .collect();
+            (!who.is_empty()).then_some((r.id, who))
+        })
+        .collect()
+}
+
+/// A task run chosen for stopping ([`Broker::overlong_task_runs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunStop {
+    pub id: u64,
+    pub task: TaskId,
+    pub label: String,
+    /// The `mason run` client's pid.
+    pub pid: u32,
+    pub held_min: u64,
+    /// The labels of what was waiting.
+    pub waiting: Vec<String>,
+    /// What the run's client prints and exits non-zero with.
+    pub message: String,
+}
+
+/// A task's `mason run` that holds units now ([`Broker::held_task_runs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRun {
+    pub task: TaskId,
+    pub label: String,
+    pub units: BTreeMap<String, u32>,
+    pub held_ms: u64,
+    /// Labels of the requests waiting for those units.
+    pub waiting: Vec<String>,
+}
+
 /// A `mason run` request of a task that is queued or running ([`Broker::task_runs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRun {
@@ -622,6 +718,8 @@ struct State {
     ceiling_why: Option<String>,
     /// Self-update build leases: whether each is ahead of task work and exempt from the holds.
     update_leases: HashMap<u64, bool>,
+    /// What a task run that was stopped for holding the machine says, by lease (#1955).
+    stopped_runs: HashMap<u64, String>,
     /// When the last scheduling pass ran. A waiter skips its own pass while this is
     /// younger than the broker's tick (see `acquire`).
     last_pass: Option<Instant>,
@@ -1237,6 +1335,7 @@ impl Broker {
                 thermal_limited_ms: None,
                 ceiling_why: None,
                 update_leases: HashMap::new(),
+                stopped_runs: HashMap::new(),
                 last_pass: None,
                 pass_running: false,
                 passes: 0,
@@ -3576,22 +3675,24 @@ impl Broker {
             Some(c) => format!("{label} [{c}]"),
             None => label.to_string(),
         };
-        let id = self.open_lease(
-            &shown,
-            &uses,
-            None,
-            expected_ms,
-            converted.is_some(),
-            |st, now| {
-                if person {
-                    return Rank::new(true, 0, 0, now, st.rank_seq, false);
-                }
-                let (steps, priority, started) = standing.map_or((0, 0, now), |s| {
-                    (s.steps_remaining, s.priority, s.started_at)
-                });
-                Rank::new(false, steps, priority, started, st.rank_seq, false)
-            },
-        );
+        // A task's exclusive is dropped, not turned into a drain of `compile`.
+        let drains = converted.is_some() && origin != Some(TASK_ORIGIN);
+        let id = self.open_lease(&shown, &uses, None, expected_ms, drains, |st, now| {
+            if person {
+                return Rank::new(true, 0, 0, now, st.rank_seq, false);
+            }
+            let (steps, priority, started) = standing.map_or((0, 0, now), |s| {
+                (s.steps_remaining, s.priority, s.started_at)
+            });
+            let rank = Rank::new(false, steps, priority, started, st.rank_seq, false);
+            // A develop step's ad-hoc run ranks after test steps and landings that want the
+            // same units, whatever its task's age (#1955).
+            if standing.is_some() && origin == Some(TASK_ORIGIN) {
+                rank.debt()
+            } else {
+                rank
+            }
+        });
         Opened {
             id,
             rank: if person { "person" } else { "pipeline" },
@@ -3612,8 +3713,22 @@ impl Broker {
         {
             return (uses.clone(), None);
         }
-        let all = st.ledger.capacity(COMPILE).map_or(1, |c| c.units.max(1));
         let mut out = uses.clone();
+        if origin == TASK_ORIGIN {
+            // A task's step never takes the machine, nor all of `compile`: what it asked
+            // for in `--needs`, and at least one `compile` unit.
+            out.remove(EXCLUSIVE);
+            let n = out.entry(COMPILE.to_string()).or_insert(1);
+            *n = (*n).max(1);
+            let compile = out[COMPILE];
+            return (
+                out,
+                Some(format!(
+                    "exclusive is not available to a task's step; running with compile={compile}"
+                )),
+            );
+        }
+        let all = st.ledger.capacity(COMPILE).map_or(1, |c| c.units.max(1));
         out.remove(EXCLUSIVE);
         out.insert(COMPILE.to_string(), all);
         (
@@ -4104,6 +4219,137 @@ impl Broker {
             self.cv.notify_all();
         }
         out
+    }
+
+    /// Task `mason run` leases that have held `compile` or `test-suite` units for longer than
+    /// `[order] task_run_hold_max_s` while a test step, a check or a landing has waited for
+    /// those units for [`TASK_RUN_WAITER_MIN_MS`] (#1955). `now_ms` is the caller's clock. Only
+    /// leases linked to a task are looked at: a person's run, another pipeline's request and the
+    /// self-update build never are. Each is marked stopped, with the text its client prints.
+    pub fn overlong_task_runs(&self, now_ms: u64) -> Vec<RunStop> {
+        let mut st = lock(&self.st);
+        let max_ms = st.base.task_run_hold_max_s.saturating_mul(1000);
+        if max_ms == 0 {
+            return vec![];
+        }
+        let snap = st.ledger.snapshot();
+        let is_run = |id: u64| {
+            matches!(
+                st.meta.get(&id),
+                Some(Meta::External { pipeline: None, .. })
+            )
+        };
+        let runs: Vec<RunView> = snap
+            .holders
+            .iter()
+            .filter(|h| {
+                is_run(h.id)
+                    && st.lease_tasks.contains_key(&h.id)
+                    && !st.stopped_runs.contains_key(&h.id)
+            })
+            .map(|h| RunView {
+                id: h.id,
+                label: h.label.clone(),
+                since: h.since,
+                units: h
+                    .needs
+                    .amounts
+                    .iter()
+                    .filter(|(r, n)| **n > 0 && STOPPABLE.contains(&r.as_str()))
+                    .map(|(r, _)| r.clone())
+                    .collect(),
+            })
+            .collect();
+        let waiters: Vec<WaiterView> = snap
+            .waiting
+            .iter()
+            .filter(|w| !is_run(w.id) && !st.update_leases.contains_key(&w.id))
+            .map(|w| WaiterView {
+                label: w.label.clone(),
+                since: w.since,
+                resources: w.needs.amounts.keys().cloned().collect(),
+            })
+            .collect();
+        let mut out = vec![];
+        for (id, waiting) in overlong_runs(&runs, &waiters, now_ms, max_ms, TASK_RUN_WAITER_MIN_MS)
+        {
+            let Some(r) = runs.iter().find(|r| r.id == id) else {
+                continue;
+            };
+            let Some(task) = st.lease_tasks.get(&id).copied() else {
+                continue;
+            };
+            let pid = match st.meta.get(&id) {
+                Some(Meta::External { pid, .. }) => *pid,
+                _ => 0,
+            };
+            let mins = now_ms.saturating_sub(r.since) / 60_000;
+            let message = format!(
+                "stopped after {mins} min: test steps were waiting for this machine. Run a \
+                 smaller sample, or put the long run in a check."
+            );
+            st.stopped_runs.insert(id, message.clone());
+            out.push(RunStop {
+                id,
+                task,
+                label: r.label.clone(),
+                pid,
+                held_min: mins,
+                waiting,
+                message,
+            });
+        }
+        out
+    }
+
+    /// What a stopped run's client says, once; taken when it releases its lease.
+    pub fn take_stopped(&self, id: u64) -> Option<String> {
+        lock(&self.st).stopped_runs.remove(&id)
+    }
+
+    /// Task runs holding units, for `mason hosts` and `mason task show`: lease, task, label and
+    /// how long it has held them, and who waits on `compile` or `test-suite` meanwhile.
+    pub fn held_task_runs(&self, now_ms: u64) -> Vec<HeldRun> {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        let is_run = |id: u64| {
+            matches!(
+                st.meta.get(&id),
+                Some(Meta::External { pipeline: None, .. })
+            )
+        };
+        snap.holders
+            .iter()
+            .filter(|h| is_run(h.id))
+            .filter_map(|h| {
+                let task = st.lease_tasks.get(&h.id).copied()?;
+                let units: BTreeMap<String, u32> = h
+                    .needs
+                    .amounts
+                    .iter()
+                    .filter(|(r, n)| **n > 0 && STOPPABLE.contains(&r.as_str()))
+                    .map(|(r, n)| (r.clone(), *n))
+                    .collect();
+                if units.is_empty() {
+                    return None;
+                }
+                let waiting: Vec<String> = snap
+                    .waiting
+                    .iter()
+                    .filter(|w| {
+                        !is_run(w.id) && w.needs.amounts.keys().any(|r| units.contains_key(r))
+                    })
+                    .map(|w| w.label.clone())
+                    .collect();
+                Some(HeldRun {
+                    task,
+                    label: h.label.clone(),
+                    units,
+                    held_ms: now_ms.saturating_sub(h.since),
+                    waiting,
+                })
+            })
+            .collect()
     }
 
     /// Does lease `id` still hold what it was granted?
