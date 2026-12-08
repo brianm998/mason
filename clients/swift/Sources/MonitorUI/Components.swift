@@ -621,6 +621,23 @@ struct DecisionCardView: View {
     }
 
     private func optionLabel(_ i: Int, _ o: Mason_V1_CardOption) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            optionLine(i, o)
+            if let hint = OwnerStepsRules.hint(o) {
+                Text(hint).font(theme.small(.semibold))
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.text.opacity(0.6), lineWidth: 1))
+                    .accessibilityIdentifier("card:\(task):option:\(i + 1):open-instructions")
+                if let p = OwnerStepsRules.preview(o) {
+                    Text(p).font(theme.mono()).lineLimit(1).opacity(0.85)
+                        .accessibilityIdentifier("card:\(task):option:\(i + 1):preview")
+                }
+            }
+        }
+        .help(OwnerStepsRules.accessibility(o))
+    }
+
+    private func optionLine(_ i: Int, _ o: Mason_V1_CardOption) -> some View {
         HStack {
             Text("\(i + 1).")
             Text(o.label)

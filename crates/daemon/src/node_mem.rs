@@ -11,7 +11,10 @@
 //! inside the slot are stopped. The choice is a pure function over rows; listing the rows and
 //! stopping them is the part that touches the machine.
 
-use std::path::{Path, PathBuf};
+// The leftover-stopping half (process listing, signals) is Unix-only.
+#![cfg_attr(not(unix), allow(dead_code))]
+
+use std::path::PathBuf;
 use std::process::Command;
 
 /// A level above this is pressure (macOS: 1 normal, 2 warning, 4 critical).
@@ -198,6 +201,7 @@ pub fn parse_lsof(text: &str) -> Vec<Row> {
 }
 
 /// Linux: the rows from `/proc`, with the owner's numeric id as the user.
+#[cfg(unix)]
 fn list_proc() -> Vec<Row> {
     use std::os::unix::fs::MetadataExt;
     let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -217,6 +221,7 @@ fn list_proc() -> Vec<Row> {
         .collect()
 }
 
+#[cfg(unix)]
 fn list(user: &str) -> Vec<Row> {
     if cfg!(target_os = "linux") {
         return list_proc();
@@ -241,6 +246,7 @@ pub fn alive(pid: u32) -> bool {
     !state.is_empty() && !state.starts_with('Z')
 }
 
+#[cfg(unix)]
 fn signal(sig: nix::sys::signal::Signal, pids: &[u32]) {
     for p in pids {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(*p as i32), sig);
@@ -249,6 +255,7 @@ fn signal(sig: nix::sys::signal::Signal, pids: &[u32]) {
 
 /// Stop what a finished job left inside `roots`: SIGTERM, then SIGKILL for what is still there
 /// after a few seconds. Logs each process; returns how many were stopped.
+#[cfg(unix)]
 pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
     let user = command_text(
         "/usr/bin/id",
@@ -281,7 +288,7 @@ pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
             r.exe
                 .as_deref()
                 .or(r.cwd.as_deref())
-                .unwrap_or(Path::new("?"))
+                .unwrap_or(std::path::Path::new("?"))
                 .display()
         );
     }
@@ -298,6 +305,12 @@ pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
     let stubborn: Vec<u32> = pids.iter().copied().filter(|p| alive(*p)).collect();
     signal(nix::sys::signal::Signal::SIGKILL, &stubborn);
     pids.len() as u32
+}
+
+/// Leftover stopping is Unix-only (process listing and signals): nothing is stopped.
+#[cfg(not(unix))]
+pub fn stop_leftovers(_roots: &[PathBuf]) -> u32 {
+    0
 }
 
 #[cfg(test)]
