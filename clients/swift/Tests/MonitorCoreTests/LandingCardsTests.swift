@@ -68,6 +68,13 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(LandingCards.splitBranches(b).last?.tasks, [3, 4])
     }
 
+    func testPromotingBatchListsItsTasksAsPushing() {
+        var b = Mason_V1_BatchLine(); b.tasks = [1, 2, 3]; b.landed = [1]; b.phase = "promoting"; b.splitRound = 2
+        let branches = LandingCards.splitBranches(b)
+        XCTAssertEqual(branches.map(\.kind), ["landed", "pushing"])
+        XCTAssertEqual(branches.last?.label, "Pushing")
+    }
+
     func testUnsplitBatchHasNoBranches() {
         var b = Mason_V1_BatchLine(); b.tasks = [1, 2]
         XCTAssertTrue(LandingCards.splitBranches(b).isEmpty)

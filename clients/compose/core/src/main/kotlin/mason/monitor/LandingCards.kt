@@ -63,7 +63,8 @@ object LandingCards {
         return buildList {
             if (b.landed.isNotEmpty()) add(Segment("Landed", b.landed))
             if (b.parked.isNotEmpty()) add(Segment("Parked", b.parked))
-            if (rest.isNotEmpty()) add(Segment(if (b.split_round > 0) "Verifying (round ${b.split_round})" else "Verifying", rest))
+            if (rest.isNotEmpty() && b.phase == "promoting") add(Segment("Pushing", rest))
+            else if (rest.isNotEmpty()) add(Segment(if (b.split_round > 0) "Verifying (round ${b.split_round})" else "Verifying", rest))
         }
     }
 
