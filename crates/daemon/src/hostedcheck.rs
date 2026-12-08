@@ -1215,6 +1215,13 @@ fn node_check(
             stopped: note.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             phase: None,
         }),
+        // Cut off a second time with no test named: no result, never a failure (#2028).
+        Ok(rm::Outcome::Done(f)) if crate::node_exec::is_no_result(f.timed_out, &f.output) => {
+            Err(format!(
+                "{OUTAGE_PREFIX}{}",
+                crate::node_exec::no_result_answer(rs.limit.as_secs())
+            ))
+        }
         Ok(rm::Outcome::Done(f)) => {
             let full = crate::node_split::keep_passes(&spec.env, &kept, &f.output);
             let said = crate::node_split::out_of_time_note(
