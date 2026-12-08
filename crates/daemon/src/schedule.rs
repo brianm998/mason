@@ -53,6 +53,8 @@ pub struct Spec {
     pub deps: Option<DepsSpec>,
     /// The `command` kind's settings.
     pub cmd: Option<CommandSpec>,
+    /// The `release` kind's settings.
+    pub release: Option<ReleaseSpec>,
     /// `runs_here = true`: keep this schedule's shell command on this Mac although
     /// `[nodes] coordinator_only` is on (#2011).
     pub runs_here: bool,
@@ -65,6 +67,14 @@ pub struct DepsSpec {
     pub min_age_s: u64,
     /// The levels filed as queued; the others are filed as proposed.
     pub queue: Vec<Level>,
+}
+
+/// What a `kind = "release"` schedule says (#1699): when a train builds by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseSpec {
+    /// The train; the project's only one when unset.
+    pub train: Option<String>,
+    pub settings: mason_core::release_auto::Settings,
 }
 
 /// What a `kind = "command"` schedule says (#1403).
@@ -140,7 +150,7 @@ impl Default for CiSpec {
     }
 }
 
-pub const KINDS: [&str; 8] = [
+pub const KINDS: [&str; 9] = [
     "task",
     "base-health",
     "mutants",
@@ -149,7 +159,11 @@ pub const KINDS: [&str; 8] = [
     "suites",
     "command",
     "deps",
+    "release",
 ];
+
+/// The keys a `kind = "release"` schedule takes.
+const RELEASE_KEYS: [&str; 6] = ["kind", "train", "at", "when_drained", "settle", "min_gap"];
 
 /// The keys a `kind = "command"` schedule takes.
 const COMMAND_KEYS: [&str; 10] = [
@@ -204,6 +218,7 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             ci: None,
             deps: None,
             cmd: None,
+            release: None,
             runs_here: false,
         };
         let mut deps = DepsSpec {
@@ -217,6 +232,11 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
         let mut cmd = CommandSpec::default();
         let mut cmd_keys: Vec<&str> = vec![];
         let mut timeout_set = false;
+        let mut rel_keys: Vec<&str> = vec![];
+        let mut rel = ReleaseSpec {
+            train: None,
+            settings: Default::default(),
+        };
         for (k, v) in tbl.iter() {
             let s = || {
                 v.as_str()
@@ -439,6 +459,31 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                             .push(l.as_str().and_then(Level::parse).ok_or_else(bad)?);
                     }
                 }
+                "train" => {
+                    rel_keys.push(k);
+                    rel.train = Some(s()?).filter(|t| !t.trim().is_empty());
+                }
+                "when_drained" => {
+                    rel_keys.push(k);
+                    rel.settings.when_drained = v
+                        .as_bool()
+                        .ok_or_else(|| format!("{at} `when_drained` must be true or false"))?
+                }
+                "settle" | "min_gap" => {
+                    rel_keys.push(k);
+                    let ms = mason_core::introspect::parse_every(&s()?)
+                        .filter(|ms| *ms >= 60_000)
+                        .ok_or_else(|| {
+                            format!(
+                                "{at} `{k}` must be a duration of at least a minute, like \"10m\""
+                            )
+                        })?;
+                    if k == "settle" {
+                        rel.settings.settle_ms = ms;
+                    } else {
+                        rel.settings.min_gap_ms = ms;
+                    }
+                }
                 other => return Err(format!("{at} has an unknown key `{other}`")),
             }
         }
@@ -473,6 +518,19 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                 spec.every_ms = 24 * 3_600_000;
             }
             spec.cmd = Some(cmd);
+        } else if spec.kind == "release" {
+            if let Some(k) = seen.iter().find(|k| !RELEASE_KEYS.contains(k)) {
+                return Err(format!("{at} `{k}` is not a key of kind = \"release\""));
+            }
+            rel.settings.nightly_at = ci.at;
+            if rel.settings.nightly_at.is_none() && !rel.settings.when_drained {
+                return Err(format!(
+                    "{at} is a release schedule and needs `at = \"02:30\"` or `when_drained = true`"
+                ));
+            }
+            // A daily row: the once-a-night stamp lives in its last run.
+            spec.every_ms = 24 * 3_600_000;
+            spec.release = Some(rel);
         } else if let Some(k) = cmd_keys.first() {
             return Err(format!("{at} `{k}` belongs to `kind = \"command\"`"));
         } else if spec.kind == "suites" {
@@ -525,6 +583,9 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             spec.ci = Some(ci);
         } else if let Some(k) = ci_keys.first() {
             return Err(format!("{at} `{k}` belongs to `kind = \"ci\"`"));
+        }
+        if let (Some(k), false) = (rel_keys.first(), spec.kind == "release") {
+            return Err(format!("{at} `{k}` belongs to `kind = \"release\"`"));
         }
         if spec.every_ms == 0 {
             return Err(format!(
@@ -629,6 +690,8 @@ pub fn run_at(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, now: u64) -> S
         say
     } else if spec.kind == "deps" {
         crate::deps_schedule::run(d, project, spec, &mut row)
+    } else if spec.kind == "release" {
+        crate::release_schedule::run(d, project, spec, &mut row, now)
     } else {
         run_check(d, project, spec, &mut row)
     };
@@ -995,6 +1058,52 @@ every = "7d"
             "[schedule.x]\nkind = \"deps\"\nevery = \"daily\"\ncommand = \"x\"\nqueue = [\"major\"]\n",
             "[schedule.x]\nkind = \"deps\"\nevery = \"daily\"\ncommand = \"x\"\nqueue = \"patch\"\n",
             "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nmin_age = \"7d\"\n",
+        ] {
+            assert!(parse("p", &bad.parse().unwrap()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_release_schedule_reads_its_triggers_and_refuses_the_rest() {
+        assert_eq!(KINDS.len(), 9);
+        let doc: DocumentMut = r#"
+[schedule.night]
+kind = "release"
+at = "02:30"
+[schedule.drain]
+kind = "release"
+train = "ios"
+when_drained = true
+settle = "15m"
+min_gap = "3h"
+"#
+        .parse()
+        .unwrap();
+        let s = parse("p", &doc).unwrap();
+        let n = s.iter().find(|s| s.name == "night").unwrap();
+        let r = n.release.as_ref().unwrap();
+        assert_eq!(r.settings.nightly_at, Some(150));
+        assert!(!r.settings.when_drained && r.train.is_none());
+        assert_eq!(n.every_ms, 24 * 3_600_000);
+        let d = s.iter().find(|s| s.name == "drain").unwrap();
+        let r = d.release.as_ref().unwrap();
+        assert_eq!(r.train.as_deref(), Some("ios"));
+        assert_eq!(
+            (
+                r.settings.when_drained,
+                r.settings.settle_ms,
+                r.settings.min_gap_ms
+            ),
+            (true, 15 * 60_000, 3 * 3_600_000)
+        );
+        for bad in [
+            "[schedule.x]\nkind = \"release\"\n",
+            "[schedule.x]\nkind = \"release\"\nwhen_drained = false\n",
+            "[schedule.x]\nkind = \"release\"\nwhen_drained = true\nsettle = \"30s\"\n",
+            "[schedule.x]\nkind = \"release\"\nat = \"25:00\"\n",
+            "[schedule.x]\nkind = \"release\"\nat = \"01:00\"\nevery = \"1h\"\n",
+            "[schedule.x]\nkind = \"release\"\nat = \"01:00\"\npublish = true\n",
+            "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nwhen_drained = true\n",
         ] {
             assert!(parse("p", &bad.parse().unwrap()).is_err(), "{bad}");
         }
