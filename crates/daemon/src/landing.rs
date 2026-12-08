@@ -635,6 +635,26 @@ fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
     git::run(&p.path, &["show", &format!("{base}:.mason/landing.toml")]).map_err(|e| e.to_string())
 }
 
+/// Say once per distinct text (log) and while it holds (alert) that `landing.toml` has keys this
+/// daemon skipped. `mason landing` shows them too (`config.ignored`).
+fn note_ignored_keys(d: &Daemon, pid: ProjectId, project: &str, ignored: &[String]) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let key = "config-ignored-keys";
+    if ignored.is_empty() {
+        d.landing.clear(pid, key);
+        return;
+    }
+    let text = format!("{project}: .mason/landing.toml: {}", ignored.join("; "));
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&text) {
+            tracing::warn!("{text}");
+            seen.push(text.clone());
+        }
+    }
+    d.landing.raise(pid, key, "environment", &text);
+}
+
 /// `.mason/landing.toml` on the base branch; absent means the defaults.
 pub fn load_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, String> {
     read_config(d, pid).map_err(|e| e.to_string())
@@ -646,9 +666,12 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
         .project(pid)
         .ok_or_else(|| ConfigError::Refused("no such project".into()))?;
     let text = read_config_text(p).map_err(ConfigError::Unread)?;
-    let c = config::parse(&text).map_err(|e| {
+    // Lenient: the file comes from the base branch and may be newer than this daemon, so a key
+    // it does not know is skipped and reported, not a reason to stop landing.
+    let c = config::parse_lenient(&text).map_err(|e| {
         ConfigError::Refused(format!("{} (.mason/landing.toml): {}", p.id, e.join("; ")))
     })?;
+    note_ignored_keys(d, pid, &p.id, &c.ignored);
     let problems = config::service_problems(
         &c,
         p.remote.is_some(),
@@ -1771,6 +1794,11 @@ fn form_and_start(
     (left, next_wait)
 }
 
+/// Why a batch gave up on a base that kept moving under it.
+fn base_busy_note(max_fold: u32) -> String {
+    format!("the base moved more than {max_fold} times while landing")
+}
+
 /// How long the project is still held for the network, if it is: at the time to look, a fetch
 /// of the base is tried, and one that works ends the hold.
 fn network_held(d: &Arc<Daemon>, pid: ProjectId) -> Option<Duration> {
@@ -2638,6 +2666,9 @@ impl Runner {
         // Tasks that conflict only with batch-mates: they stay in landing and wait for
         // the next batch (decision 0162).
         let mut deferred: Vec<u64> = vec![];
+        // Set when the base kept moving under the batch: contention, not a fault of the change.
+        let mut base_busy: Option<String> = None;
+        let mut keep_now: Vec<u64> = vec![];
         // A parked task goes back to development at once, not when the batch ends: a
         // batch may wait hours for a review it needs.
         let mut delivered: HashSet<u64> = HashSet::new();
@@ -3752,10 +3783,8 @@ impl Runner {
                                 deferred.push(t.id);
                             }
                         }
-                        break Err(format!(
-                            "the base moved more than {} times while landing",
-                            self.cfg.max_fold
-                        ));
+                        base_busy = Some(base_busy_note(self.cfg.max_fold));
+                        break Err(base_busy_note(self.cfg.max_fold));
                     }
                     Ok(PrEnd::ChangesRequested) | Ok(PrEnd::Closed(_)) => {
                         let why = match end_reason(&end) {
@@ -3795,10 +3824,8 @@ impl Runner {
                             deferred.push(t.id);
                         }
                     }
-                    break Err(format!(
-                        "the base moved more than {} times while landing",
-                        self.cfg.max_fold
-                    ));
+                    base_busy = Some(base_busy_note(self.cfg.max_fold));
+                    break Err(base_busy_note(self.cfg.max_fold));
                 }
                 Ok(Ok(Finish::LocalBaseCheckedOut(path))) => {
                     break Err(format!(
@@ -3840,6 +3867,15 @@ impl Runner {
             .take();
         let mut outcome = outcome;
         let mut held = false;
+        // The base kept moving under the batch (other batches landed meanwhile): nothing is
+        // wrong with it. Its tasks are already queued again, so the batch ends as yielded, with
+        // the reason in its note, not as failed. A task that was marked Land now keeps the mark.
+        if let (true, Some(why)) = (outcome.is_err(), base_busy.take()) {
+            held = true;
+            keep_now = deferred.clone();
+            note = format!("{why}; its tasks are back in the queue");
+            outcome = Ok(());
+        }
         if let (true, Some((why, wait))) = (outcome.is_err(), offline) {
             held = true;
             for t in &active {
@@ -3927,7 +3963,10 @@ impl Runner {
         let was_ok = outcome.is_ok();
         let all_ids: Vec<u64> = ids.clone();
         // Land now is for this batch: a task it did not land goes back to the ordinary queue.
-        for id in all_ids.iter().filter(|i| !landed.contains(i)) {
+        for id in all_ids
+            .iter()
+            .filter(|i| !landed.contains(i) && !keep_now.contains(i))
+        {
             if d.store.landing_flag(*id).ok().flatten().as_deref()
                 == Some(crate::suites::LAND_NOW_RUNNING)
             {
@@ -5516,6 +5555,20 @@ impl Runner {
         needs: mason_scheduler::Needs,
         watch: bool,
     ) -> Result<Option<crate::sched::Lease>, String> {
+        self.hold_hopping(def, needs, watch, None)
+    }
+
+    /// [`Self::hold`] for a request for runner units that may move to a node's unit while it
+    /// waits (`hop`, see [`crate::gha_hop`]): the next node poll that finds room for the suite
+    /// re-opens it for that node, keeping its place in line. The lease then holds the node's
+    /// unit and no runner unit, and the run it covers goes to that node.
+    fn hold_hopping(
+        &self,
+        def: &mason_definition::Definition,
+        needs: mason_scheduler::Needs,
+        watch: bool,
+        hop: Option<crate::sched::HopTarget>,
+    ) -> Result<Option<crate::sched::Lease>, String> {
         if !needs.exclusive && needs.amounts.is_empty() {
             return Ok(None);
         }
@@ -5538,20 +5591,28 @@ impl Runner {
             Err(e) => return Err(e),
         };
         let alive = || owner.alive(d);
-        d.broker
-            .acquire(
+        let label = format!(
+            "batch #{}",
+            self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        match hop {
+            Some(hop) => d.broker.acquire_hopping(
                 owner.task,
-                &format!(
-                    "batch #{}",
-                    self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
-                ),
+                &label,
                 owner.rank,
                 needs,
                 &alive,
                 &mut |_| {},
-            )
-            .map(Some)
-            .map_err(|_| "every task of the batch left the landing step while it waited".into())
+                false,
+                None,
+                hop,
+            ),
+            None => d
+                .broker
+                .acquire(owner.task, &label, owner.rank, needs, &alive, &mut |_| {}),
+        }
+        .map(Some)
+        .map_err(|_| "every task of the batch left the landing step while it waited".into())
     }
 
     /// Hold what `spec` needs, ranked as the batch's first task, then run it: a check that goes
@@ -5574,7 +5635,19 @@ impl Runner {
             .filter(|_| !crate::hostedcheck::pending(d, spec));
         let (lease, grant) = match units {
             Some(u) => {
-                let lease = self.hold(def, hold_needs(Default::default(), u), true)?;
+                // Queued for GitHub runner units, a check of a suite (the build floor) is also
+                // looked at after every node poll: a node with room takes it at once instead of
+                // it waiting in GitHub's queue behind MASON's own cap.
+                let hop = spec
+                    .place
+                    .as_ref()
+                    .filter(|_| crate::hostedcheck::node_hop(d, spec).is_some())
+                    .map(|(_, s)| crate::sched::HopTarget {
+                        project: self.project().id.clone(),
+                        task: None,
+                        suite: Arc::new((**s).clone()),
+                    });
+                let lease = self.hold_hopping(def, hold_needs(Default::default(), u), true, hop)?;
                 (
                     None,
                     lease.map_or_else(crate::remote::Grant::attached, crate::remote::Grant::of),
@@ -6842,6 +6915,15 @@ impl Runner {
         }
     }
 
+    /// True when the red is on the lint tier alone: every failed suite is one of its suites
+    /// (#2039). Callers also require that no failing test and no mapped CI suite is involved.
+    fn lint_only_red(&self, failed: &[String]) -> bool {
+        let Some(tier) = self.cfg.tier("lint") else {
+            return false;
+        };
+        !failed.is_empty() && failed.iter().all(|f| tier.suites.contains(f))
+    }
+
     /// Where the lint pointed, for a parked task's reason, when every failed suite is in the
     /// lint tier; empty otherwise.
     fn lint_reason_places(&self, vr: &crate::suites::OverRun) -> String {
@@ -6971,7 +7053,12 @@ impl Runner {
         // Subsets that passed the same verification a batch of just them gets (#1396), with the
         // tree that was verified. Only a split of whole suites over a real subset qualifies: a
         // run of the failing tests alone, of mapped CI suites, or of the base is never enough.
-        let can_land_early = alone.is_none() && mapped.is_none() && early.is_some();
+        //
+        // A batch red only on the lint tier splits with lint alone (#2039): the cheap check names
+        // the culprit in minutes, but a lint-only green is not the verification a subset needs to
+        // land early, so that path stays off.
+        let lint_only = alone.is_none() && mapped.is_none() && self.lint_only_red(failed);
+        let can_land_early = alone.is_none() && mapped.is_none() && early.is_some() && !lint_only;
         let greens: Mutex<HashMap<Vec<u64>, Assembled>> = Default::default();
         let mark_green = |subset: &[u64], a: &Assembled| {
             if can_land_early && !subset.is_empty() {
@@ -7020,7 +7107,8 @@ impl Runner {
                     .collect::<Vec<_>>(),
             );
             let run_filter = format!(
-                "split|alone={:?}|mapped={:?}|failed={}|narrow={}",
+                "split{}|alone={:?}|mapped={:?}|failed={}|narrow={}",
+                if lint_only { "|lint-only" } else { "" },
                 alone,
                 mapped,
                 failed.join(","),
@@ -7052,6 +7140,11 @@ impl Runner {
                     a.values().map(Vec::len).sum::<usize>()
                 )
             });
+            let how = if lint_only {
+                "red on lint only: splitting with lint alone; ".to_string()
+            } else {
+                how
+            };
             self.say(&format!(
                 "batch #{batch_id} is red: {how}splitting it to find the task (run {tried}: {which})",
                 tried = *tried
@@ -7082,6 +7175,8 @@ impl Runner {
                     None if j.subset.is_empty() => {
                         self.verify(def, failed, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
                     }
+                    // Red on lint only (#2039): a subset needs only the lint tier to tell.
+                    None if lint_only => self.lint_checks(def, &j.wt, log_dir, &j.prefix),
                     None => {
                         let s = self.suites_for(def, batch, &j.a);
                         self.verify(def, &s, &j.wt, &j.a.base_tip, log_dir, &j.prefix)

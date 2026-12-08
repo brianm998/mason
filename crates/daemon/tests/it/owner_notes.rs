@@ -184,7 +184,7 @@ fn an_owner_note_is_kept_with_its_kind_and_by() {
     );
     s.write_project("scratch", "false", "auto_retry = false");
     s.push_files(&[(".mason/mason.toml", &def(gate.path()))], "project setup");
-    let d = s.start();
+    let d = s.start_with(|c| c.owner_names = vec!["owner".into()]);
     let t = file_task(&d, "Noted");
     wait_state(&d, t, State::Failed, 600);
     let (code, _) = post(&d, format!("/tasks/{}/notes", t.0), json!({"text": "  "}));

@@ -120,6 +120,11 @@ pub struct Assembled {
     pub unkept: Vec<Unkept>,
 }
 
+/// How many moves of the base that touch none of the batch's files are folded in before the
+/// batch gives up anyway: `max_fold * UNRELATED_FOLDS_PER_MAX + UNRELATED_FOLDS_EXTRA`.
+pub const UNRELATED_FOLDS_PER_MAX: u32 = 4;
+pub const UNRELATED_FOLDS_EXTRA: u32 = 4;
+
 #[derive(Debug)]
 pub enum Finish {
     /// The base now points at `commit` (or the batch was already in it).
@@ -397,6 +402,11 @@ impl Batch<'_> {
     /// promoted only when the base, fetched under the lock, is still the one the
     /// tree was last verified on; if it moved during the re-verification the loop
     /// folds and re-verifies again, up to `max_fold`. `Ok(Ok(..))` means landed.
+    ///
+    /// Only a move that touches a file the batch changes counts toward `max_fold`: other
+    /// batches landing elsewhere in the tree are progress, not contention. Every move
+    /// still folds and is re-verified, and the loop is bounded: more than
+    /// `UNRELATED_FOLDS_PER_MAX * max_fold + UNRELATED_FOLDS_EXTRA` moves of any kind give up.
     /// `point` marks the crash boundaries.
     pub fn finish_with<'l>(
         &self,
@@ -410,6 +420,14 @@ impl Batch<'_> {
         // The base tip the tree in the worktree has been verified on (or built on).
         let mut seen = a.base_tip.clone();
         let mut folds = 0;
+        // Moves that touched the batch's own files: the ones that can make it give up early.
+        let mut touching = 0;
+        let own: std::collections::HashSet<String> =
+            self.changed(&a.base_tip, &a.head).into_iter().collect();
+        let any_cap = self
+            .max_fold
+            .saturating_mul(UNRELATED_FOLDS_PER_MAX)
+            .saturating_add(UNRELATED_FOLDS_EXTRA);
         loop {
             // -- fold, under the lock
             let moved = {
@@ -423,11 +441,14 @@ impl Batch<'_> {
                     {
                         return Ok(Ok(Finish::Conflict(files)));
                     }
+                    let moved = self.changed(&seen, &tip);
                     folds += 1;
-                    if folds > self.max_fold {
+                    if moved.iter().any(|f| own.contains(f)) {
+                        touching += 1;
+                    }
+                    if touching > self.max_fold || folds > any_cap {
                         return Ok(Ok(Finish::BaseKeptMoving));
                     }
-                    let moved = self.changed(&seen, &tip);
                     seen = tip;
                     Some(moved)
                 } else {
@@ -469,9 +490,10 @@ impl Batch<'_> {
                     return Ok(Ok(Finish::Promoted { commit, folds }));
                 }
                 Err(PromoteError::Moved) => {
-                    // Someone else landed first: look again, fold, retry.
+                    // Someone else landed first: look again, fold, retry. The fold at the top of
+                    // the loop sees what moved and counts it if it touches the batch.
                     folds += 1;
-                    if folds > self.max_fold {
+                    if folds > any_cap {
                         return Ok(Ok(Finish::BaseKeptMoving));
                     }
                     let _ = self.fetch();
