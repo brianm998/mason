@@ -1745,6 +1745,7 @@ mod tests {
             approved: false,
             force_explore: false,
             refine: None,
+            split_into: vec![],
             started_at: None,
         };
         assert!(still_needs_you(Some(&t), 2_000), "failed, diagnosed after");

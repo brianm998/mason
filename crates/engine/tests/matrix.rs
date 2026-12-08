@@ -20,6 +20,18 @@ fn events(t: TaskId, other: TaskId, decision: DecisionId) -> Vec<(&'static str, 
                 mark: "refining".into(),
             },
         ),
+        (
+            "TaskSplit",
+            E::TaskSplit {
+                parent: t,
+                parts: vec![SplitPart {
+                    title: "p".into(),
+                    body: "b".into(),
+                    priority: Priority::Normal,
+                    after: vec![],
+                }],
+            },
+        ),
         ("Rejected", E::Rejected { task: t }),
         ("Deferred", E::Deferred { task: t }),
         ("Undeferred", E::Undeferred { task: t }),
@@ -198,6 +210,7 @@ fn expected(from: State, ev: &str) -> Option<State> {
     match ev {
         "Approved" if matches!(from, S::Proposed | S::Deferred) => Some(S::Queued),
         "ApprovedRefined" if matches!(from, S::Proposed | S::Deferred) => Some(S::Queued),
+        "TaskSplit" if matches!(from, S::Proposed | S::Deferred) => Some(S::Canceled),
         "RefineMarked" if matches!(from, S::Proposed | S::Deferred) => Some(from),
         "Rejected" if matches!(from, S::Proposed | S::Deferred) => Some(S::Canceled),
         "Deferred" if from == S::Proposed => Some(S::Deferred),
@@ -289,5 +302,5 @@ fn every_state_and_event_pair() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 12 * 31);
+    assert_eq!(checked, 12 * 32);
 }

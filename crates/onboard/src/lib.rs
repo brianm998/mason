@@ -801,6 +801,7 @@ mod tests {
             landing: s("direct"),
             alerts: s(""),
             land: s("no"),
+            shared_tracker: s("no"),
             ..Default::default()
         }
     }
