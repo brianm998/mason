@@ -845,7 +845,7 @@ pub fn spawn_other_workflows(d: &Arc<Daemon>) {
     let mut seen = AccountJobs::default();
     let mut every = OTHER_WORKFLOWS_EVERY_S;
     crate::bg::spawn_loop(d, "other-workflows", move |weak| {
-        std::thread::sleep(Duration::from_secs(every));
+        crate::bg::sleep(Duration::from_secs(every));
         let Some(d) = weak.upgrade() else {
             return false;
         };

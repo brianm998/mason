@@ -375,7 +375,7 @@ impl Daemon {
         let mut first = true;
         crate::bg::spawn_loop(self, "definition-watcher", move |weak| {
             if !std::mem::take(&mut first) {
-                std::thread::sleep(every);
+                crate::bg::sleep(every);
             }
             let Some(d) = weak.upgrade() else {
                 return false;
@@ -397,7 +397,7 @@ impl Daemon {
         });
         let every = self.cfg.attention_interval;
         crate::bg::spawn_loop(self, "attention", move |weak| {
-            std::thread::sleep(every);
+            crate::bg::sleep(every);
             let Some(d) = weak.upgrade() else {
                 return false;
             };

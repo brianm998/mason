@@ -444,7 +444,7 @@ pub fn tick(d: &Daemon, shed: &Shed, now: u64) {
 pub fn spawn(d: &Arc<Daemon>) {
     recover(d);
     crate::bg::spawn_loop(d, "heat-shed", move |weak| {
-        std::thread::sleep(EVERY);
+        crate::bg::sleep(EVERY);
         let Some(d) = weak.upgrade() else {
             return false;
         };

@@ -471,7 +471,7 @@ pub fn spawn(d: &Arc<Daemon>) {
     let mut readings = 0u64;
     crate::bg::spawn_loop(d, "cpu-by-task", move |weak| {
         if !std::mem::take(&mut first) {
-            std::thread::sleep(CPU_EVERY);
+            crate::bg::sleep(CPU_EVERY);
         }
         let Some(d) = weak.upgrade() else {
             return false;

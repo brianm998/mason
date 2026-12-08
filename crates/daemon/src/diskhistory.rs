@@ -260,7 +260,7 @@ pub fn spawn(d: &Arc<Daemon>, src: Arc<dyn DiskSource>) {
     let mut n = 0u64;
     crate::bg::spawn_loop(d, "disk-history", move |weak: &Weak<Daemon>| {
         if !std::mem::take(&mut first) {
-            std::thread::sleep(every);
+            crate::bg::sleep(every);
         }
         let Some(d) = weak.upgrade() else {
             return false;

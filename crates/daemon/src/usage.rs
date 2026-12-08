@@ -786,7 +786,7 @@ pub fn probe_once(d: &Daemon) {
 
 pub fn spawn_probe(d: &Arc<Daemon>) {
     crate::bg::spawn_loop(d, "usage-probe", move |weak| {
-        std::thread::sleep(PROBE_EVERY);
+        crate::bg::sleep(PROBE_EVERY);
         let Some(d) = weak.upgrade() else {
             return false;
         };

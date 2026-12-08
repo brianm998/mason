@@ -312,7 +312,7 @@ pub fn spawn(d: &Arc<Daemon>) {
         let tick = d.cfg.auto_retry_tick;
         pass(&d);
         drop(d);
-        std::thread::sleep(tick);
+        crate::bg::sleep(tick);
         true
     });
 }
