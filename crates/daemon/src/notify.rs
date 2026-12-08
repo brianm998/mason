@@ -93,6 +93,7 @@ pub(crate) fn sync_table(
     let mut now = now.to_vec();
     now.extend(crate::review::alert(d, at));
     let now = now.as_slice();
+    let commands = crate::attention::alert_commands(d);
     let held: Vec<(String, u64)> = d
         .notify
         .mem()
@@ -103,7 +104,10 @@ pub(crate) fn sync_table(
     let r = if refused(d) {
         Err(mason_store::StoreError::WriterGone)
     } else {
-        d.store.sync_alerts_since(now, at, &held)
+        d.store.sync_alerts_since(now, at, &held).and_then(|r| {
+            d.store.set_alert_commands(&commands)?;
+            Ok(r)
+        })
     };
     let mut m = d.notify.mem();
     match r {
@@ -134,6 +138,10 @@ pub(crate) fn sync_table(
                         cleared_at: None,
                         acked_at: prior.as_ref().and_then(|a| a.acked_at),
                         reminded_at: prior.as_ref().and_then(|a| a.reminded_at),
+                        command: commands
+                            .iter()
+                            .find(|(k, _)| k == key)
+                            .map_or_else(String::new, |(_, c)| c.clone()),
                     }
                 })
                 .collect();

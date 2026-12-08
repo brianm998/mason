@@ -55,6 +55,7 @@ mod phases;
 mod progress;
 mod prompts;
 mod provider_bench;
+mod provider_cmd;
 mod provider_test;
 mod release;
 mod remote;
@@ -217,6 +218,7 @@ mason: command-line client for the MASON pipeline
   mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10, the tasks in flight not counting those waiting to land; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
+  mason intake list [--project P] [--json]   open issues MASON did not take that you may want to look at, with why
   mason notice list [--project P] | act <project>/<name>   extension notices in the bar; act runs the notice's button (the owner's)
   mason node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]
                                       this Mac as a node, taking compile and test runs from a coordinator
@@ -227,6 +229,8 @@ mason: command-line client for the MASON pipeline
   mason lan status                    whether LAN access is on, its port and certificate fingerprint
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
+  mason provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME
+                                      the provider accounts in the owner's order; changes apply without a restart
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
@@ -729,7 +733,7 @@ fn main() {
     if cmd == "provider"
         && !matches!(
             a.rest.first().map(String::as_str),
-            Some("pause" | "resume" | "stats")
+            Some("pause" | "resume" | "stats" | "list" | "order" | "add" | "remove" | "adapters")
         )
     {
         exit(provider_test::run(
@@ -1327,6 +1331,39 @@ fn main() {
                 )),
             }
         }
+        "intake" => {
+            let sub = a
+                .pos()
+                .unwrap_or_else(|| die("intake what? list [--project P] [--json]"));
+            match sub.as_str() {
+                "list" => {
+                    let q = a
+                        .opt("--project")
+                        .map(|p| format!("?project={p}"))
+                        .unwrap_or_default();
+                    finish(&a);
+                    let r = or_die(d.call("GET", &format!("/intake{q}"), None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    let rows = r["candidates"].as_array().cloned().unwrap_or_default();
+                    if rows.is_empty() {
+                        println!("no intake candidates");
+                    }
+                    for c in rows {
+                        println!(
+                            "{} #{}  {}  (by {})\n    {}",
+                            c["project"].as_str().unwrap_or("?"),
+                            c["number"],
+                            c["title"].as_str().unwrap_or(""),
+                            c["author"].as_str().unwrap_or("?"),
+                            c["reason"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                other => die(&format!("intake {other}? use list")),
+            }
+        }
         "notice" => {
             let sub = a
                 .pos()
@@ -1871,6 +1908,19 @@ fn main() {
                 return println!("{r:#}");
             }
             print!("{}", provider_stats_text(&r));
+        }
+        "provider"
+            if matches!(
+                a.peek_pos(),
+                Some("list" | "order" | "add" | "remove" | "adapters")
+            ) =>
+        {
+            let rest = std::mem::take(&mut a.rest);
+            match provider_cmd::run(&d, rest, json_out) {
+                Ok(0) => {}
+                Ok(n) => exit(n),
+                Err(e) => die(&e),
+            }
         }
         "account" | "provider" => {
             let sub = a.pos().unwrap_or_else(|| {
@@ -2452,6 +2502,10 @@ fn main() {
                     },
                     x["key"].as_str().unwrap_or("")
                 );
+                // A command to run, on a line of its own so it copies whole.
+                if let Some(cmd) = x["command"].as_str().filter(|c| !c.is_empty()) {
+                    println!("{cmd}");
+                }
             }
         }
         "digest" => {

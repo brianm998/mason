@@ -929,6 +929,26 @@ async fn releases_version(
     }
 }
 
+/// `GET /releases/accounting?project=&train=`: the snapshot, never a computation (#1686).
+async fn releases_accounting(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    use crate::releases::version::Error;
+    let Some(project) = q.get("project") else {
+        return Err(fail(StatusCode::BAD_REQUEST, "project is required"));
+    };
+    match crate::releases::accounting::accounting_json(
+        &d,
+        project,
+        q.get("train").map(String::as_str),
+    ) {
+        Ok(v) => Ok(Json(v)),
+        Err(Error::Missing(m)) => Err(missing(m)),
+        Err(Error::Cannot(e)) => Err(fail(StatusCode::BAD_REQUEST, e)),
+    }
+}
+
 /// `?project=NAME&train=T&by=day|week|month&release=TAG&other=1&since=MS`: download totals and
 /// buckets from the snapshot rows (decision 1786).
 async fn releases_downloads(
@@ -1140,6 +1160,7 @@ async fn owner_note_add(
                             author: String::new(),
                             open: row.open,
                             is_pr: false,
+                            ..Default::default()
                         };
                         match adapter.mirror(&item, &text) {
                             Ok(()) => posted = json!(true),
@@ -3197,6 +3218,34 @@ async fn refresh_tracker(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) ->
     Ok(Json(v))
 }
 
+/// The intake candidates of every project (or `?project=`): open issues not taken that the
+/// owner may want to look at, with why.
+async fn intake(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, String>>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            let mut out = vec![];
+            for (pid, p) in &d2.projects() {
+                if q.get("project").is_some_and(|n| *n != p.id) {
+                    continue;
+                }
+                for c in d2.tracker.candidates(*pid) {
+                    out.push(json!({
+                        "project": p.id, "number": c.number, "title": c.title,
+                        "author": c.author, "labels": c.labels, "created_ms": c.created_ms,
+                        "updated_ms": c.updated_ms, "url": c.url, "reason": c.reason,
+                        "outsider": c.outsider,
+                    }));
+                }
+            }
+            json!({"candidates": out})
+        })
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
 /// Open issues the tracker has not imported (or whose task was canceled), with why.
 async fn pending_issues(
     Shared(d): Shared<Arc<Daemon>>,
@@ -4273,6 +4322,109 @@ async fn provider_pause(
     Ok(Json(json!({"ok": true})))
 }
 
+fn api_err(e: crate::provider_api::ApiError) -> (StatusCode, Json<Value>) {
+    fail(
+        StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+        e.message,
+    )
+}
+
+/// The Providers screen's list (task 1647).
+async fn providers_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || crate::provider_api::list(&d2))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+async fn providers_adapters() -> Res {
+    Ok(Json(crate::provider_api::adapters()))
+}
+
+/// Put the accounts in the owner's order: `{"order": ["a", "b"]}`.
+async fn providers_order(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let names: Vec<String> = b["order"]
+        .as_array()
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "`order` is a list of account names",
+            )
+        })?
+        .iter()
+        .map(|n| n.as_str().map(String::from))
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "`order` is a list of account names",
+            )
+        })?;
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::order(&d2, &who, &names))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+/// Add an account: `{"name": ..., "adapter": ..., "billing": ..., ...}`.
+async fn providers_add(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::add(&d2, &who, &b))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+async fn providers_remove(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Res {
+    let who = account_actor(&d, &Value::Null);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::remove(&d2, &who, &name))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+async fn providers_test_start(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(opts): Json<Value>,
+) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::start_test(&d2, &name, &opts))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+async fn providers_test_get(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Res {
+    Ok(Json(crate::provider_api::test_state(&d, &name)))
+}
+
 /// The daemon-wide LLM spend policy.
 async fn llm_policy_get(Shared(d): Shared<Arc<Daemon>>) -> Res {
     Ok(Json(json!({"policy": d.llm_policy().name()})))
@@ -4403,6 +4555,14 @@ async fn pauses_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     })))
 }
 
+/// One alert as `/alerts` serves it; `command` is empty unless the alert has one to copy.
+pub fn alert_json(a: &mason_store::AlertRow) -> Value {
+    json!({
+        "key": a.key, "kind": a.kind, "text": a.text, "since": a.since, "cleared_at": a.cleared_at,
+        "acked_at": a.acked_at, "reminded_at": a.reminded_at, "command": a.command,
+    })
+}
+
 async fn alerts_list(
     Shared(d): Shared<Arc<Daemon>>,
     Query(q): Query<HashMap<String, String>>,
@@ -4419,10 +4579,7 @@ async fn alerts_list(
         .map_err(pool_err)?
         .map_err(store_err)?;
     let unwritable = crate::notify::store_unwritable(&d);
-    let mut out = json!({"alerts": rows.iter().map(|a| json!({
-        "key": a.key, "kind": a.kind, "text": a.text, "since": a.since, "cleared_at": a.cleared_at,
-        "acked_at": a.acked_at, "reminded_at": a.reminded_at,
-    })).collect::<Vec<_>>()});
+    let mut out = json!({"alerts": rows.iter().map(alert_json).collect::<Vec<_>>()});
     if unwritable {
         out["store_writable"] = json!(false);
         out["note"] = json!(crate::notify::UNWRITABLE_NOTE);
@@ -5623,6 +5780,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/{id}/watch", post(releases_watch))
         .route("/releases/secrets", get(releases_secrets))
         .route("/releases/version", get(releases_version))
+        .route("/releases/accounting", get(releases_accounting))
         .route("/releases/downloads", get(releases_downloads))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
@@ -5722,6 +5880,14 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/account/hold", post(account_hold))
         .route("/account/release", post(account_release))
         .route("/llm/policy", get(llm_policy_get).post(llm_policy_set))
+        .route("/providers", get(providers_list).post(providers_add))
+        .route("/providers/adapters", get(providers_adapters))
+        .route("/providers/order", post(providers_order))
+        .route("/providers/{name}", axum::routing::delete(providers_remove))
+        .route(
+            "/providers/{name}/test",
+            get(providers_test_get).post(providers_test_start),
+        )
         .route("/providers/{name}/pause", post(provider_pause))
         .route("/providers/{name}/resume", post(provider_resume))
         .route("/projects/{name}/ssh-keys", get(ssh_keys_list))
@@ -5764,6 +5930,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/block", post(block_task))
         .route("/tasks/{id}/revive", post(revive_task))
         .route("/pending-issues", get(pending_issues))
+        .route("/intake", get(intake))
         .route("/proposals", get(proposals_list).post(proposal_file))
         .route("/proposals/poll", post(proposals_poll))
         .route("/proposals/held", get(proposals_held))

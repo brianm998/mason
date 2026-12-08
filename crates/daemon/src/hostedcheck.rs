@@ -1159,8 +1159,49 @@ fn node_check(
         tracing::info!(check = %id, node = %nid, "the check runs on a node: its GitHub runner units go back");
     }
     let ways = split.as_ref().map_or(1, |(jobs, _)| jobs.len() as u32);
-    let outcome = match &split {
-        Some((jobs, width)) => crate::node_split::execute_split(
+    // One limit for the whole split check (#2031), counted from here.
+    let budget = crate::node_split::Budget::new(spec.limit);
+    let github = split
+        .as_ref()
+        .and_then(|_| github_for_split(d, spec, &project));
+    let outcome = match (&split, github) {
+        (Some((jobs, width)), Some(runs_on)) => {
+            let plan = crate::node_split::plan(jobs.len() as u32, *width, true);
+            tracing::info!(check = %id, node = %nid, node_shards = ?plan.node, github_shards = ?plan.github, "a split check: the shards the node has no room for go to GitHub");
+            let feed = std::cell::RefCell::new(feed);
+            let rounds = std::sync::atomic::AtomicU32::new(0);
+            crate::node_split::run_planned(
+                &plan,
+                &format!("node {nid}"),
+                &|shards: &[u32]| {
+                    let mine: Vec<rm::RunSpec> = shards
+                        .iter()
+                        .map(|n| jobs[*n as usize - 1].clone())
+                        .collect();
+                    crate::node_split::execute_split(
+                        d,
+                        &nid,
+                        &mine,
+                        *width,
+                        &spec.cwd,
+                        &base_ref,
+                        &spec.log_dir,
+                        &budget,
+                        true,
+                        &stop,
+                        &mut |_, b| {
+                            let mut f = feed.borrow_mut();
+                            f(b)
+                        },
+                    )
+                },
+                &|shards: &[u32], halted: &(dyn Fn() -> bool + Sync)| {
+                    let round = rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    github_shards(d, spec, id, &runs_on, shards, &budget, halted, round)
+                },
+            )
+        }
+        (Some((jobs, width)), None) => crate::node_split::execute_split(
             d,
             &nid,
             jobs,
@@ -1168,10 +1209,13 @@ fn node_check(
             &spec.cwd,
             &base_ref,
             &spec.log_dir,
+            &budget,
+            false,
             &stop,
             &mut |_, b| feed(b),
-        ),
-        None => crate::node_exec::execute(
+        )
+        .map(|r| r.outcome),
+        (None, _) => crate::node_exec::execute(
             d,
             Some(&nid),
             &rs,
@@ -1244,6 +1288,131 @@ fn node_check(
             })
         }
     })
+}
+
+/// The runner label when a check split between a node and GitHub may send shards to GitHub
+/// (#2031): the project has a `[remote_runs]` and the suite may run there. `None`: the node takes
+/// every shard, as it did before.
+fn github_for_split(d: &Arc<Daemon>, spec: &CheckSpec, project: &str) -> Option<String> {
+    let (_, ps) = spec.place.as_ref()?;
+    if !ps.github {
+        return None;
+    }
+    let r = crate::remote::remote_cfg(d, project)?;
+    Some(ps.runs_on.clone().unwrap_or(r.runs_on))
+}
+
+/// Shards `shards` (1-based) of a check split `ps.shards` ways, on GitHub, run as the check's own
+/// shards of the same split a node would make (#2031). Waits for its runner units in the
+/// broker's line as any GitHub check does (the time it waited is added to the check's `budget`),
+/// and runs with what is left of the check's limit. `halted` ends the wait and the run.
+#[allow(clippy::too_many_arguments)]
+fn github_shards(
+    d: &Arc<Daemon>,
+    spec: &CheckSpec,
+    id: &str,
+    runs_on: &str,
+    shards: &[u32],
+    budget: &crate::node_split::Budget,
+    halted: &(dyn Fn() -> bool + Sync),
+    round: u32,
+) -> Result<crate::remote::Outcome, crate::remote::Fail> {
+    use crate::remote as rm;
+    let env = |why: &str| rm::Fail::Environmental(why.to_string());
+    let project = rm::project_of(d, &spec.cwd).ok_or_else(|| env("no project for the check"))?;
+    let (task, ps) = spec
+        .place
+        .as_ref()
+        .ok_or_else(|| env("the check has no suite to split"))?;
+    let sc = ps
+        .dev_shard_command
+        .as_deref()
+        .filter(|c| !c.contains('{'))
+        .or(ps.shard_command.as_deref())
+        .ok_or_else(|| env("the suite has no shard command"))?;
+    let stopped = || {
+        halted()
+            || cancel_requests()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(id)
+            || spec.stop.as_ref().is_some_and(|f| f().is_some())
+    };
+    // The runner units, at the check's place in the GitHub line.
+    let units = rm::units_for(runs_on, shards.len() as u32);
+    let owner = check_owner(id).map(|(t, _)| mason_core::TaskId(t));
+    let label = format!("{} (shards {shards:?} on GitHub)", spec.label);
+    let waited = std::time::Instant::now();
+    let lease = rm::fallback_lease_under(
+        d,
+        &project,
+        owner,
+        &units,
+        &label,
+        &rm::Grant::attached(),
+        &stopped,
+    )
+    .map_err(|e| {
+        if stopped() {
+            env("stopped while waiting for GitHub runner units")
+        } else {
+            env(&e)
+        }
+    })?;
+    budget.add_wait(waited.elapsed());
+    if stopped() {
+        return Ok(rm::Outcome::Stopped(rm::StopWhy::Skipped));
+    }
+    let grant = lease.map(rm::Grant::of).unwrap_or_default();
+    let place = Some((*task, &**ps));
+    let build = build_choice(place.map(|(_, s)| s), &spec.cmd);
+    let build = spec.build.as_deref().or(build);
+    let site = rm::site_for_run(
+        d,
+        &project,
+        &spec.cwd,
+        task.map(|t| t.0),
+        &spec.holds,
+        false,
+    )
+    .ok_or_else(|| env("no GitHub site for the project"))?;
+    let rs_id = format!("{id}-g{round}");
+    let mut rs = rm::with_site_env(
+        rm::with_build(check_run_spec(&project, &rs_id, spec, runs_on), build),
+        &site,
+    );
+    with_kept_passes(spec, &mut rs);
+    rs.shards = ps.shards;
+    rs.shards_wanted = ps.shards;
+    rs.shard_command = Some(sc.to_string());
+    rs.shard_lists = crate::suites::shard_lists(d, &project, ps, ps.shards);
+    rs.partial_lists = crate::suites::lists_partial(ps);
+    rs.only = shards.to_vec();
+    rs.limit = budget.remaining();
+    let _hold = rm::HoldGuard::new(
+        &d.cfg.hosts_dir(),
+        &rs,
+        &rs_id,
+        &rs_id,
+        shards.len() as u32,
+        &spec.log_dir,
+        if spec.global || task.is_none() {
+            "batch"
+        } else {
+            "check"
+        },
+        task.map_or(0, |t| t.0),
+    );
+    grant.note_hold(&rm::holds_dir(&d.cfg.hosts_dir()), &rs.id);
+    let stop = || stopped().then_some(rm::StopWhy::Skipped);
+    match rm::run_retrying(&site, &rs, &spec.log_dir, &stop, &|_| {}, &grant) {
+        Ok((Some(o), _)) => Ok(o),
+        Ok((None, _)) => Err(env("GitHub could not take the shards")),
+        Err(e) => Err(match rm::environmental(&e) {
+            Some(why) => env(why),
+            None => rm::Fail::Error(e),
+        }),
+    }
 }
 
 /// Put the passes kept of this check's tree into `rs`'s environment, when it is an agent's

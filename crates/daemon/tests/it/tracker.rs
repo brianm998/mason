@@ -78,6 +78,7 @@ fn item(n: u64, title: &str, author: &str, labels: &[&str]) -> Item {
         author: author.into(),
         open: true,
         is_pr: false,
+        ..Default::default()
     }
 }
 
@@ -92,6 +93,8 @@ fn cfg() -> TrackerCfg {
         webhook_secret: None,
         import_as: mason_daemon::config::ImportAs::Proposed,
         require_label: false,
+        ignore_labels: vec![],
+        ignore_authors: vec![],
     }
 }
 

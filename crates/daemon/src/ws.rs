@@ -1047,6 +1047,7 @@ fn call_for(c: &Command) -> Result<Call, String> {
             method: match r.method.to_uppercase().as_str() {
                 "GET" => "GET",
                 "POST" => "POST",
+                "DELETE" => "DELETE",
                 other => return Err(format!("method {other:?} is not part of the API")),
             },
             path: r.path.clone(),
