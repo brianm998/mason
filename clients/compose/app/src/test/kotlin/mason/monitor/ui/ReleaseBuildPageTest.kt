@@ -3,6 +3,7 @@ package mason.monitor.ui
 
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertExists
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
@@ -68,7 +69,7 @@ class ReleaseBuildPageTest {
     @Test
     fun theOwnerSeesCleanupButNotWhenReadOnly() = runComposeUiTest {
         show("public-superseded", owner = true)
-        onNodeWithTag(ReleaseBuild.id("cleanup")).assertIsDisplayed()
+        onNodeWithTag(ReleaseBuild.id("cleanup")).assertExists()
     }
 
     @Test

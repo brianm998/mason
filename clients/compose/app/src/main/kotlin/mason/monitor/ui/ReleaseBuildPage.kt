@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import mason.monitor.*
 import mason.v1.ReleaseView
 
@@ -87,7 +88,7 @@ private fun ColumnScope.Content(model: MonitorModel, v: ReleaseView, readOnly: B
     }
     Section("History") {
         ReleaseBuild.history(v).forEach { g ->
-            Row(Modifier.testTag(ReleaseBuild.id("history:${g.version}")), horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+            Row(Modifier.semantics(mergeDescendants = true) {}.testTag(ReleaseBuild.id("history:${g.version}")), horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 Text(g.version, style = theme.body())
                 g.builds.forEach { b -> Link(b.text) { if (b.id != v.id) model.go(Page.Release(b.id)) } }
             }
