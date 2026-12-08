@@ -8,11 +8,7 @@ use mason_daemon::config::NodeSettings;
 use mason_daemon::node_run::{JobState, StartReq};
 
 fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", pid])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    mason_daemon::node_mem::alive(pid.parse().unwrap())
 }
 
 #[test]

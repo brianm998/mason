@@ -191,12 +191,15 @@ fn list(user: &str) -> Vec<Row> {
         .unwrap_or_default()
 }
 
-fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
+/// Is `pid` running? A zombie (stopped, not yet collected by its parent) is not.
+pub fn alive(pid: u32) -> bool {
+    let state = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 fn signal(sig: &str, pids: &[u32]) {
