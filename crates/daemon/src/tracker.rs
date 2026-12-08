@@ -591,6 +591,10 @@ pub fn poll_once(
             );
     }
     mirror_out(d, pid, adapter);
+    // Replies to questions the owner posted (#1751), before the refine looks for stale briefs.
+    for n in crate::replies::poll(d, pid, adapter, crate::daemon::now_ms()) {
+        tracing::info!(issue = n, "the reporter replied");
+    }
     // Proposed tasks from the tracker that are due for a refine (#1749).
     crate::refine::tick(d, pid, cfg, crate::daemon::now_ms());
     d.tracker
