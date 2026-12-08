@@ -694,6 +694,157 @@ pub(crate) struct OnNode<'a> {
     pub scope: &'a str,
 }
 
+/// Where a base check runs (task 2013): where its red ran, else here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Spot {
+    /// This Mac, in a local `test-suite` slot under the heat hold.
+    Here,
+    /// A paired node, by its id.
+    Node(String),
+    /// GitHub Actions, as a remote run of the base commit.
+    GitHub,
+}
+
+/// Where a step's red ran, as kept next to its results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RedPlace {
+    Here,
+    Node(String),
+    GitHub,
+}
+
+fn github_red_path(task_dir: &std::path::Path, run: u64, step: &str) -> std::path::PathBuf {
+    let step: String = step
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    task_dir.join(format!("red-place-r{run}-{step}"))
+}
+
+/// Keep where the red of `step`'s run `run` ran when it was not on a node (a node's red is kept
+/// by `node_exec`): on GitHub, or here.
+pub(crate) fn note_red_place(task_dir: &std::path::Path, run: u64, step: &str, github: bool) {
+    let _ = std::fs::write(
+        github_red_path(task_dir, run, step),
+        if github { "github" } else { "here" },
+    );
+}
+
+/// Where the red of `step`'s run `run` ran: a node's note first, then the GitHub note, else here.
+pub(crate) fn red_place(task_dir: &std::path::Path, run: u64, step: &str) -> RedPlace {
+    if let Some(nid) = crate::node_exec::node_of_red(task_dir, run, step) {
+        return RedPlace::Node(nid);
+    }
+    match std::fs::read_to_string(github_red_path(task_dir, run, step)) {
+        Ok(s) if s.trim() == "github" => RedPlace::GitHub,
+        _ => RedPlace::Here,
+    }
+}
+
+/// Where a command-path base check runs. A red that ran on a node is checked on that node; one
+/// that ran on GitHub, on GitHub when it can be; a red that ran here stays here, unless the mode
+/// sends runs away (`remote_mode`: `favor-remote` or `remote`) and this Mac is held for heat
+/// (`heat_held`): then a node with room, else GitHub. `github` says GitHub can take the run.
+pub(crate) fn choose_spot(
+    red: &RedPlace,
+    remote_mode: bool,
+    heat_held: bool,
+    node_room: Option<String>,
+    github: bool,
+) -> Spot {
+    match red {
+        RedPlace::Node(nid) => Spot::Node(nid.clone()),
+        RedPlace::GitHub if github => Spot::GitHub,
+        RedPlace::GitHub => Spot::Here,
+        RedPlace::Here if remote_mode && heat_held => match node_room {
+            Some(nid) => Spot::Node(nid),
+            None if github => Spot::GitHub,
+            None => Spot::Here,
+        },
+        RedPlace::Here => Spot::Here,
+    }
+}
+
+/// The base run of `cmd` as a check of GitHub or a node: the one a test step sends out, with
+/// the checkout `wt` (at the base) in place of the change's.
+fn base_spec(
+    c: &Ctx,
+    wt: &std::path::Path,
+    build: Option<&str>,
+    cmd: &str,
+    id_prefix: String,
+) -> crate::hostedcheck::CheckSpec {
+    let (d, task, run) = (c.d.clone(), c.task, c.run);
+    crate::hostedcheck::CheckSpec {
+        id_prefix,
+        log_dir: c.task_dir(),
+        cmd: cmd.to_string(),
+        build: build.map(str::to_string),
+        cwd: wt.to_path_buf(),
+        env: step_env_pairs(c),
+        limit: c
+            .res
+            .budget
+            .as_ref()
+            .map_or(c.project.test_timeout, |a| a.value),
+        tree: crate::hostedcheck::tree_key(wt),
+        holds: c.step.uses.clone(),
+        label: format!("#{} {} (base check)", c.task.0, c.step.name),
+        // The task left testing (or the daemon stops): the remote run is ended with it.
+        stop: Some(Arc::new(move || {
+            let ended = d.world().is_ok_and(|w| w.open_run(task) != Some(run));
+            (ended || d.is_shutting_down())
+                .then(|| "the task left testing; its base check was ended".to_string())
+        })),
+        place: Some((Some(c.task), Box::new(crate::jobs::placed_suite(c)))),
+        global: false,
+    }
+}
+
+/// Where the base check of `cmd` runs for this step (task 2013).
+fn command_spot(c: &Ctx, build: Option<&str>, cmd: &str) -> Spot {
+    let red = red_place(&c.task_dir(), c.run.0, &c.step.name);
+    let probe = base_spec(c, &c.wt, build, cmd, String::new());
+    let github = crate::hostedcheck::pool_units(&c.d, &probe).is_some();
+    let remote_mode = matches!(
+        crate::place::task_choice(&c.d, Some(c.task.0))
+            .unwrap_or_else(|| crate::place::project_effective(&c.d, &c.project.id).0),
+        crate::place::Mode::Remote | crate::place::Mode::FavorRemote
+    );
+    let heat_held = remote_mode
+        && c.d
+            .broker
+            .load_reading(crate::daemon::now_ms())
+            .held
+            .is_some();
+    let room = || {
+        crate::nodes::best_room(&c.d, &c.project.id, Some(&crate::jobs::placed_suite(c)))
+            .map(|r| r.nid)
+    };
+    let node_room = (heat_held && matches!(red, RedPlace::Here))
+        .then(room)
+        .flatten();
+    choose_spot(&red, remote_mode, heat_held, node_room, github)
+}
+
+/// The words after a base check's command that say where it runs: " on marmot", " on GitHub".
+fn spot_words(c: &Ctx, spot: &Spot) -> String {
+    match spot {
+        Spot::Here => String::new(),
+        Spot::GitHub => " on GitHub".to_string(),
+        Spot::Node(nid) => {
+            let name =
+                c.d.nodes
+                    .snapshot()
+                    .0
+                    .into_iter()
+                    .find(|r| &r.nid == nid)
+                    .map_or_else(|| nid.clone(), |r| r.name);
+            format!(" on {name}")
+        }
+    }
+}
+
 /// How long a base check bound to a node waits for the node to take it.
 const NODE_ROOM_WAIT: Duration = Duration::from_secs(600);
 
@@ -752,12 +903,25 @@ pub(crate) fn run_at_base_why(
     suite: Option<&mason_testing::Suite>,
     node: Option<&OnNode>,
 ) -> Result<(Vec<String>, String, bool), NoBase> {
+    run_at_base_in(c, base, build, cmd, expect, suite, node, false)
+}
+
+/// [`run_at_base_why`], on GitHub when `github` (and no `node`): a remote run of the base commit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_at_base_in(
+    c: &Ctx,
+    base: &str,
+    build: Option<&str>,
+    cmd: &str,
+    expect: &[String],
+    suite: Option<&mason_testing::Suite>,
+    node: Option<&OnNode>,
+    github: bool,
+) -> Result<(Vec<String>, String, bool), NoBase> {
+    let away = node.is_some() || github;
     // On this Mac the run waits for a slot first, and is listed with the machine's runs.
-    let _slot = match node {
-        None => local_slot(c)?,
-        Some(_) => None,
-    };
-    let _listed = node.is_none().then(|| {
+    let _slot = if away { None } else { local_slot(c)? };
+    let _listed = (!away).then(|| {
         crate::running::start(
             &c.d.cfg.hosts_dir(),
             crate::running::Run {
@@ -784,7 +948,7 @@ pub(crate) fn run_at_base_why(
         )
         .map_err(|_| NoBase::Failed)?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(&c.def, &wt) {
+    if let Err(e) = crate::schedule_place::setup_checkout(&c.d, &c.def, &wt) {
         tracing::warn!(task = c.task.0, "base check at {base}: {e}");
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(repo, &wt);
@@ -868,6 +1032,7 @@ pub(crate) fn run_at_base_why(
         ),
         // A coordinator runs nothing itself: the base is checked on whichever node has room,
         // or not at all (no result excuses nothing).
+        None if github => on_github(c, &wt, build, cmd),
         None if crate::place::coordinator_only(&c.d) => on_node(
             c,
             &wt,
@@ -908,6 +1073,43 @@ pub(crate) fn run_at_base_why(
         git::remove_worktree(repo, &wt);
     }
     result
+}
+
+/// `cmd` in the checkout `wt` (at the base), run on GitHub as a remote run through the same
+/// place a test step goes to, holding runner units through the broker: its output and whether it
+/// passed, or why not. The task leaving testing ends the run (its `stop`).
+fn on_github(
+    c: &Ctx,
+    wt: &std::path::Path,
+    build: Option<&str>,
+    cmd: &str,
+) -> Result<(String, bool), NoBase> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let prefix = format!(
+        "t{}r{}-base-gh{}-{}-",
+        c.task.0,
+        c.run.0,
+        crate::daemon::now_ms(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let spec = base_spec(c, wt, build, cmd, prefix);
+    let grant = match c.lease.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(l) => crate::remote::Grant::borrowed(Some(l.giver()), l.units()),
+        None => crate::remote::Grant::attached(),
+    };
+    match crate::hostedcheck::run_with(&c.d, &spec, None, &grant) {
+        Ok(o) if o.stopped.is_some() => Err(NoBase::Gone),
+        Ok(o) if o.timed_out => Err(NoBase::OutOfTime),
+        Ok(o) => Ok((o.full, o.passed)),
+        Err(e) => {
+            tracing::warn!(task = c.task.0, "base check on GitHub: {e}");
+            if step_wanted(c) {
+                Err(NoBase::Failed)
+            } else {
+                Err(NoBase::Gone)
+            }
+        }
+    }
 }
 
 /// `cmd` in the checkout `wt`, run on the node `n` names: its output and whether it passed, or
@@ -1109,11 +1311,18 @@ pub fn excuse(
     });
     let run_key = run_key(&c.project.id, &base, &key);
     let mut tail = String::new();
+    // Where the red ran is where its base check runs (task 2013).
+    let spot = command_spot(c, build, base_cmd);
     let failing = {
         let lock = BASE_RUNS.lock_for(&run_key);
         let _g = lock.take(
             c,
-            &format!("{} at {}", command_label(base_cmd), short(&base)),
+            &format!(
+                "{} at {}{}",
+                command_label(base_cmd),
+                short(&base),
+                spot_words(c, &spot)
+            ),
         )?;
         cached_failures(&c.d.store, &base, &key, &mut || {
             if ran_out_of_time(&run_key) {
@@ -1124,7 +1333,21 @@ pub fn excuse(
                 ));
                 return None;
             }
-            match run_at_base_why(c, &base, build, base_cmd, &[], None, None) {
+            let scope = c.step.name.as_str();
+            let node = match &spot {
+                Spot::Node(nid) => Some(OnNode { nid, scope }),
+                _ => None,
+            };
+            match run_at_base_in(
+                c,
+                &base,
+                build,
+                base_cmd,
+                &[],
+                None,
+                node.as_ref(),
+                spot == Spot::GitHub,
+            ) {
                 Ok((names, t, _)) => {
                     tail = t;
                     Some(names)
@@ -1353,5 +1576,53 @@ mod tests {
         assert!(is_fix_title("a::b fails on 1234567890", "a::b"));
         assert!(!is_fix_title("a::b is slow", "a::b"));
         assert!(!is_fix_title("c fails on 1234567890", "a::b"));
+    }
+
+    #[test]
+    fn a_red_on_a_node_is_checked_on_that_node_and_one_on_github_on_github() {
+        let n = RedPlace::Node("n1".into());
+        assert_eq!(
+            choose_spot(&n, false, true, None, true),
+            Spot::Node("n1".into())
+        );
+        assert_eq!(
+            choose_spot(&RedPlace::GitHub, false, true, None, true),
+            Spot::GitHub
+        );
+        // GitHub cannot take it: here, in a slot under the heat hold as before.
+        assert_eq!(
+            choose_spot(&RedPlace::GitHub, false, false, None, false),
+            Spot::Here
+        );
+    }
+
+    #[test]
+    fn a_red_here_goes_away_only_when_the_mode_sends_runs_away_and_the_mac_is_held() {
+        let h = RedPlace::Here;
+        assert_eq!(
+            choose_spot(&h, false, true, Some("n1".into()), true),
+            Spot::Here
+        );
+        assert_eq!(
+            choose_spot(&h, true, false, Some("n1".into()), true),
+            Spot::Here
+        );
+        assert_eq!(
+            choose_spot(&h, true, true, Some("n1".into()), true),
+            Spot::Node("n1".into())
+        );
+        assert_eq!(choose_spot(&h, true, true, None, true), Spot::GitHub);
+        assert_eq!(choose_spot(&h, true, true, None, false), Spot::Here);
+    }
+
+    #[test]
+    fn where_a_red_ran_is_kept_beside_the_step_results() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(red_place(t.path(), 4, "test"), RedPlace::Here);
+        note_red_place(t.path(), 4, "test", true);
+        assert_eq!(red_place(t.path(), 4, "test"), RedPlace::GitHub);
+        assert_eq!(red_place(t.path(), 5, "test"), RedPlace::Here);
+        note_red_place(t.path(), 4, "test", false);
+        assert_eq!(red_place(t.path(), 4, "test"), RedPlace::Here);
     }
 }

@@ -1854,6 +1854,37 @@ message ProviderStatus {
   uint64 available_until_ms = 35;  // epoch ms the wait ends, when has_available_until
   string availability_reason = 36; // why not accepting; "" when accepting
   bool costs_extra_now = 37;       // work started now is billed beyond the plan
+  // Task 1646: what MASON measured on this account's steps over the last `days`. Unset when
+  // the daemon could not read the store.
+  ProviderMeasured measured = 38;
+}
+
+// Task 1646: figures measured on MASON's own work for one account, over a window. A has_*
+// flag false means there was nothing to average (never 0).
+message ProviderMeasured {
+  string account = 1;
+  uint32 days = 2;
+  string adapter = 3;
+  string tier = 4;       // as the owner gave it (providers.toml)
+  double speed_tps = 5;  // as the owner gave it; 0 when unknown
+  uint32 steps = 6;      // agent step attempts run
+  uint32 tasks = 7;      // tasks whose develop step ran on it
+  uint32 landed = 8;     // of those, landed
+  uint32 first_try = 9;  // of those, landed with no red outcome and one develop attempt
+  uint32 review_rejections = 10; // review-type steps that ended red, on its tasks
+  uint32 red_checks = 11;        // test steps that ended red after its develop, on its tasks
+  bool has_mean_duration = 12;
+  uint64 mean_duration_ms = 13;
+  bool has_tokens_per_step = 14;
+  uint64 tokens_per_step = 15;   // input + output
+  bool has_cost_per_landed = 16;
+  double cost_per_landed_usd = 17; // reported cost of its tasks' steps / landed tasks
+  repeated string models = 18;     // models the stream reported, most used first
+}
+
+message ProviderStats {
+  uint32 days = 1;
+  repeated ProviderMeasured providers = 2;
 }
 
 // One limit window. A window reported without a percentage has
@@ -1899,6 +1930,12 @@ message TokenLine {
   uint32 attempts = 12;
   string age = 13;        // of the newest attempt counted
   uint64 task = 14;       // top tasks only
+  // Task 1646: who ran a task's step (step_tokens only; "" elsewhere). The model is as the
+  // stream reported it; duration_ms is the sessions' running time summed over the attempts.
+  string account = 15;
+  string adapter_name = 16;  // not `adapter`: Wire's Kotlin classes have a member of that name
+  string model = 17;
+  uint64 duration_ms = 18;
 }
 
 message UsageTokens {

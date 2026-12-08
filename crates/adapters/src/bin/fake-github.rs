@@ -5,7 +5,8 @@
 //! `fake-github DIR PORT-FILE` serves `127.0.0.1` on a free port, writes the port
 //! to PORT-FILE, and answers from files in DIR, which a test edits between polls:
 //!
-//! - `issues.json`: the array `GET /repos/o/r/issues` returns, in GitHub's shape.
+//! - `issues.json`: the array `GET /repos/o/r/issues` returns, in GitHub's shape. It is filtered
+//!   by `state` and `since` and cut into pages by `per_page` and `page`, with a `Link` header.
 //!   The ETag is a hash of the file, so editing it changes the ETag.
 //! - `deps.json`: `{"102": [101]}`, the issues each issue is blocked by, answered
 //!   at `GET /repos/o/r/issues/N/dependencies/blocked_by`. Editing it does not
@@ -216,12 +217,47 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
                 };
                 return reply(&mut out, &status, &[], "{\"message\":\"recorded error\"}");
             }
-            let text = std::fs::read_to_string(&issues_path).unwrap_or_else(|_| "[]".into());
+            // `state` (open, closed or all), `since` (an item without `updated_at` always
+            // counts), `per_page` and `page`; a `Link: rel="next"` while more pages follow.
+            let query = target.split_once('?').map_or("", |(_, q)| q);
+            let arg = |k: &str| {
+                query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                    .map(String::from)
+            };
+            let state = arg("state").unwrap_or_else(|| "all".into());
+            let since = arg("since");
+            let per: usize = arg("per_page").and_then(|v| v.parse().ok()).unwrap_or(30);
+            let page: usize = arg("page").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+            let all = read_json(&issues_path, json!([]));
+            let picked: Vec<Value> = all
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| state == "all" || i["state"].as_str() == Some(state.as_str()))
+                .filter(|i| match (&since, i["updated_at"].as_str()) {
+                    (Some(s), Some(u)) => u >= s.as_str(),
+                    _ => true,
+                })
+                .collect();
+            let total = picked.len();
+            let slice: Vec<Value> = picked
+                .into_iter()
+                .skip((page - 1) * per)
+                .take(per)
+                .collect();
+            let text = Value::Array(slice).to_string();
             let etag = hash(&text);
-            if inm.as_deref() == Some(etag.as_str()) {
-                return reply(&mut out, "304 Not Modified", &[("ETag", etag)], "");
+            let mut headers = vec![("ETag", etag.clone())];
+            if page * per < total {
+                headers.push(("Link", "<http://fake/next>; rel=\"next\"".to_string()));
             }
-            reply(&mut out, "200 OK", &[("ETag", etag)], &text);
+            if inm.as_deref() == Some(etag.as_str()) {
+                return reply(&mut out, "304 Not Modified", &headers[..1], "");
+            }
+            reply(&mut out, "200 OK", &headers, &text);
         }
         ("GET", ["repos", owner, repo, "issues", n, "dependencies", "blocked_by"]) => {
             let deps = read_json(&dir.join("deps.json"), json!({}));

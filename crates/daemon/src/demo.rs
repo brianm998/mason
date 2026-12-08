@@ -623,6 +623,7 @@ pub fn seed_usage(d: &Daemon) {
             cache_create: None,
             cost_usd: cost,
             at: now - 25 * 60,
+            ..Default::default()
         });
     };
     let m = crate::sched::DEFAULT_ACCOUNT;

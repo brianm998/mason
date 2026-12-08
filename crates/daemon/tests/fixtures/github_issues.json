@@ -1,6 +1,15 @@
 [
  {
   "method": "GET",
+  "url": "state=closed",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": []
+  }
+ },
+ {
+  "method": "GET",
   "url": "/issues",
   "response": {
    "status": 200,

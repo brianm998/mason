@@ -14,3 +14,31 @@ fn abandon_batches_returns_the_ids_of_the_unfinished_ones() {
     assert!(s.abandon_batches("p", 11).unwrap().is_empty());
     assert_eq!(s.abandon_batches("q", 12).unwrap(), vec![other]);
 }
+
+#[test]
+fn a_resume_record_round_trips_and_is_pruned_once_its_batch_is_finished() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(d.path().join("mason.db")).unwrap();
+    let a = s.add_batch("p", "1,2", 1).unwrap();
+    let b = s.add_batch("p", "3", 2).unwrap();
+    assert!(
+        s.batch_resume(a).unwrap().is_none(),
+        "an older batch has none"
+    );
+    s.put_batch_resume(a, "p", "1:aa,2:bb", "base", 1, 5)
+        .unwrap();
+    s.put_batch_resume(b, "p", "3:cc", "base", 0, 5).unwrap();
+    let r = s.batch_resume(a).unwrap().unwrap();
+    assert_eq!(
+        (r.heads.as_str(), r.base.as_str(), r.slot),
+        ("1:aa,2:bb", "base", 1)
+    );
+    s.abandon_batch(b, "it could not be reopened: a head moved", 9)
+        .unwrap();
+    s.prune_batch_resume().unwrap();
+    assert!(s.batch_resume(a).unwrap().is_some());
+    assert!(s.batch_resume(b).unwrap().is_none());
+    let row = s.batch(b).unwrap().unwrap();
+    assert_eq!(row.phase, "abandoned");
+    assert!(row.note.contains("a head moved"));
+}
