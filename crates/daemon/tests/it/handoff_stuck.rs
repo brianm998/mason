@@ -53,6 +53,7 @@ fn fail(d: &Arc<Daemon>, t: TaskId) {
         task: t,
         reason: "r".into(),
         class: None,
+        cause: None,
     })
     .unwrap();
 }
