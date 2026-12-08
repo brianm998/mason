@@ -281,6 +281,16 @@ pub enum EventKind {
         name: String,
         location: String,
     },
+    /// An asset of the build's draft release, recorded by the `draft` step (task 1696).
+    ReleaseAssetRecorded {
+        project: ProjectId,
+        train: String,
+        build: u64,
+        name: String,
+        location: String,
+        size: u64,
+        sha256: String,
+    },
     ReleaseNotesDrafted {
         project: ProjectId,
         train: String,

@@ -798,7 +798,7 @@ impl Runner {
             }
         }
         if enter("draft")? {
-            // This step only confirms the draft is there; #1696 adds the asset checks.
+            // The draft is there, complete, and carries every asset the train expects.
             let seen = self.provider.visibility(&rel.tag);
             let present = matches!(seen, Ok(Visibility::Draft | Visibility::Published));
             if !present || !evidence.draft_complete {
@@ -816,6 +816,42 @@ impl Runner {
                         ended
                     },
                 });
+            }
+            let ended = if ended == Ended::Ready {
+                Ended::FailedAfterUpload
+            } else {
+                ended
+            };
+            let want = mason_releases::assets::expected(&job.train, &rel.version, r.build);
+            let assets = match self.provider.draft_assets(&rel.tag) {
+                Ok(a) => a,
+                // A provider that cannot list assets passes a train that expects none.
+                Err(e) if want.is_empty() && e.kind == ErrorKind::Invalid => vec![],
+                Err(e) => {
+                    let why = format!("the assets of the draft could not be listed: {e}");
+                    fail("draft", &why)?;
+                    return Err(Stop { reason: why, ended });
+                }
+            };
+            for a in &assets {
+                self.emit(EventKind::ReleaseAssetRecorded {
+                    project: r.project,
+                    train: r.train.clone(),
+                    build: r.build,
+                    name: a.name.clone(),
+                    location: a.url.clone(),
+                    size: a.size,
+                    sha256: a.sha256.clone().unwrap_or_default(),
+                })
+                .map_err(|e| unconfirmed(e.to_string()))?;
+            }
+            let have: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
+            let found =
+                mason_releases::assets::check(&want, &have, job.train.assets.require_signed);
+            if !found.ok() {
+                let why = found.reason();
+                fail("draft", &why)?;
+                return Err(Stop { reason: why, ended });
             }
             ok("draft")?;
         }

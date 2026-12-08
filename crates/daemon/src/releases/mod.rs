@@ -8,6 +8,7 @@ pub mod downloads;
 pub mod githost;
 pub mod runner;
 pub mod version;
+pub mod visibility;
 
 use mason_core::*;
 use mason_engine::World;
@@ -69,7 +70,7 @@ pub fn record_json(w: &World, r: &BuildRecord) -> Value {
             "step": x.step, "provider": x.provider, "run_id": x.run_id, "url": x.url,
         })).collect::<Vec<_>>(),
         "artifacts": r.artifacts.iter().map(|x| json!({
-            "name": x.name, "location": x.location,
+            "name": x.name, "location": x.location, "size": x.size, "sha256": x.sha256,
         })).collect::<Vec<_>>(),
         "notes": r.notes,
         "notes_edited": r.notes_edited,
