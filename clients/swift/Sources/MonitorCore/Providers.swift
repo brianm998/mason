@@ -152,6 +152,11 @@ public struct AdapterInfo: Equatable, Sendable {
     public var billing: [String]
     public var envFile: String
 
+    public init(name: String, install: String, login: String, loginNote: String, billing: [String], envFile: String) {
+        self.name = name; self.install = install; self.login = login; self.loginNote = loginNote
+        self.billing = billing; self.envFile = envFile
+    }
+
     public static func list(json: String) -> [AdapterInfo] {
         guard let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return [] }
         return (o["adapters"] as? [[String: Any]] ?? []).map {
