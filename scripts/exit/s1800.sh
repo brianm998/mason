@@ -38,8 +38,8 @@ wait_for() {  # DESCRIPTION, python expression over the alerts JSON `j`
     sleep 0.2
   done
 }
-where() {  # SUITE: where the coordinator would place a run of it
-  m config show --project scratch --json | jf "[p['where'] for p in j['places'] if p['suite'] == '$1'][0]"
+where() {  # SUITE: how the coordinator would place a run of it ("on node studio" when it has one)
+  m config show --project scratch --json | jf "[p['text'] for p in j['places'] if p['suite'] == '$1'][0]"
 }
 export MASON_NO_MDNS=1
 unset MASON_NODE
@@ -144,14 +144,14 @@ m alerts --json | jf "[a['text'] for a in j['alerts'] if a['kind'] == 'keychain-
   || fail "the alert text differs"
 
 echo "== 3. a signing run is not placed on the node; one that does not sign is"
-[ "$(where swift-sign)" != node ] || fail "a signing suite was placed on the node with its keychain locked"
-[ "$(where swift-plain)" = node ] || fail "an unsigned build was kept off the node"
+case "$(where swift-sign)" in "on node studio"*) false;; esac || fail "a signing suite was placed on the node with its keychain locked"
+case "$(where swift-plain)" in "on node studio"*) ;; *) false;; esac || fail "an unsigned build was kept off the node"
 
 echo "== 4. unlocked: the alert clears and the signing run may go to the node"
 signing false
 wait_for "the alert to clear" "not any(a['kind'] == 'keychain-locked' for a in j['alerts'])"
 end=$((SECONDS + 120))
-until [ "$(where swift-sign)" = node ]; do
+until case "$(where swift-sign)" in "on node studio"*) true;; *) false;; esac; do
   [ $SECONDS -lt $end ] || fail "the signing suite never went to the node again"
   sleep 0.2
 done
