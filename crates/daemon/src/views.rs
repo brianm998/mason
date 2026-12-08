@@ -3036,6 +3036,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         | EventKind::Approved { task }
         | EventKind::ApprovedRefined { task }
         | EventKind::RefineMarked { task, .. }
+        | EventKind::TaskSplit { parent: task, .. }
         | EventKind::Rejected { task }
         | EventKind::Admitted { task, .. }
         | EventKind::StepSucceeded { task, .. }
@@ -3071,6 +3072,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
             format!("owner action filed: {title} ({} items)", checklist.len())
         }
         EventKind::OwnerActionTicked { item, .. } => format!("owner ticked: {item}"),
+        EventKind::TaskSplit { parts, .. } => format!("split into {} tasks", parts.len()),
         EventKind::IntakeDecided {
             number,
             decision,
@@ -3665,6 +3667,7 @@ mod section_order_tests {
             approved: false,
             force_explore: false,
             refine: None,
+            split_into: vec![],
             started_at: None,
         }
     }
