@@ -24,7 +24,22 @@ public enum LandingCards {
     }
 
     /// Nothing landing, nothing queued, no debt: the project is only listed in Waiting.
-    public static func isIdle(_ c: Mason_V1_ProjectLanding) -> Bool { weight(c) == 0 }
+    /// A freeze keeps its own card: the owner has to see why landing stopped.
+    public static func isIdle(_ c: Mason_V1_ProjectLanding) -> Bool { weight(c) == 0 && c.freezes.isEmpty }
+
+    /// The lines under a freeze on a card: what the fix task is doing (or what lifts the freeze),
+    /// what is running on the base since, and the failing run. The daemon words them (#2050).
+    public static func freezeLines(_ f: Mason_V1_FreezeLine) -> [String] {
+        var out = [f.fixNote, f.lifting]
+        if !f.runURL.isEmpty { out.append("failing run: \(f.runURL)") }
+        return out.filter { !$0.isEmpty }
+    }
+
+    /// Approve is offered when the fix task waits for the owner (proposed or deferred).
+    public static func canApproveFix(_ f: Mason_V1_FreezeLine) -> Bool { f.fixNeedsApproval && f.fixTask > 0 }
+
+    /// Every reason landing is held for the project, as the daemon lists them.
+    public static func holdLines(_ c: Mason_V1_ProjectLanding) -> [String] { c.holds.filter { !$0.isEmpty } }
 
     /// The cards to draw, most content first (ties by name, so the order is stable), and the
     /// names of the idle projects (by name) for the Waiting card.

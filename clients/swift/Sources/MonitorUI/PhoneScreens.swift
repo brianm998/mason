@@ -20,7 +20,7 @@ struct PhoneDetailScreen: View {
             case .landingBatch(let id): LandingBatchPage(model: model, id: id)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
-            case .usage: UsagePage(model: model, compact: true)
+            case .usage: ProvidersPage(model: model, compact: true)
             case .health: HealthPage(model: model)
             case .settings: SettingsPage(model: model)
             case .section(let name): SectionPage(model: model, name: name, compact: true)

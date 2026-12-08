@@ -2,6 +2,7 @@
 package mason.monitor
 
 import mason.v1.BatchLine
+import mason.v1.FreezeLine
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
 
@@ -24,6 +25,16 @@ object LandingCards {
     /** A project with nothing going on goes to the Waiting card; a debt or a freeze keeps its own card. */
     fun isIdle(c: ProjectLanding) =
         liveBatches(c).isEmpty() && c.items.isEmpty() && c.planned.isEmpty() && c.debts.isEmpty() && c.freezes.isEmpty()
+
+    /** The lines under a freeze: the fix task's state (or what lifts it), what runs on the base since, the failing run. */
+    fun freezeLines(f: FreezeLine): List<String> =
+        listOf(f.fix_note, f.lifting, if (f.run_url.isEmpty()) "" else "failing run: ${f.run_url}").filter { it.isNotEmpty() }
+
+    /** Approve is offered when the fix task waits for the owner (proposed or deferred). */
+    fun canApproveFix(f: FreezeLine) = f.fix_needs_approval && f.fix_task > 0
+
+    /** Every reason landing is held for the project, as the daemon lists them. */
+    fun holdLines(c: ProjectLanding): List<String> = c.holds.filter { it.isNotEmpty() }
 
     /** Most content first: live batches, then tasks, then debts; equal cards by project name. */
     fun ordered(cards: List<ProjectLanding>): List<ProjectLanding> =

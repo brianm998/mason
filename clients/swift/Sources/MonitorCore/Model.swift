@@ -119,6 +119,10 @@ public final class MonitorModel {
     public var connected = false
     /// The Add Project wizard while it is open (desktop only; see `canAddProject`).
     public var addProject: AddProjectWizard?
+    /// The Providers screen's + dialog while it is open, and the daemon's spend policy.
+    public var addProvider: AddProviderForm?
+    public var providerPolicy = ""
+    public var providerNotice: String?
     /// The connection is down and being retried: the daemon is restarting or has
     /// not answered. Shown as "reconnecting", never as a hard error.
     public var reconnecting = false
@@ -1348,6 +1352,87 @@ public final class MonitorModel {
         }
     }
 
+    // MARK: Providers screen (the daemon's /providers endpoints)
+
+    /// Ask for the policy and the last test results (the cards themselves come from the usage view).
+    public func refreshProviders() { raw("GET", "/providers", id: "prov-list") }
+
+    public func pauseProvider(_ name: String) {
+        guard canAct else { return }
+        raw("POST", "/providers/\(name)/pause", json: "{}", id: "prov-pause")
+    }
+    public func resumeProvider(_ name: String) {
+        guard canAct else { return }
+        raw("POST", "/providers/\(name)/resume", json: "{}", id: "prov-resume")
+    }
+    /// Save the new order, the names top to bottom.
+    public func orderProviders(_ names: [String]) {
+        guard canAct, let d = try? JSONSerialization.data(withJSONObject: ["order": names]) else { return }
+        raw("POST", "/providers/order", json: String(data: d, encoding: .utf8) ?? "{}", id: "prov-order")
+    }
+    public func setProviderPolicy(_ p: String) {
+        guard canAct else { return }
+        raw("POST", "/llm/policy", json: "{\"policy\":\"\(p)\"}", id: "prov-policy")
+    }
+    /// End a task's wait at a provider limit and start it on another account.
+    public func moveToAnotherProvider(task: UInt64) {
+        guard canAct else { return }
+        raw("POST", "/tasks/\(task)/move", json: "{}", id: "prov-move:\(task)")
+    }
+    public func openAddProvider() {
+        guard canAct else { return }
+        addProvider = AddProviderForm()
+        raw("GET", "/providers/adapters", id: "prov-adapters")
+    }
+    public func closeAddProvider() { addProvider = nil; refreshProviders() }
+    /// Add the account as filled in; with `thenTest` run its smoke test as soon as it is there.
+    public func submitAddProvider(thenTest: Bool) {
+        guard var f = addProvider, f.canSubmit else { return }
+        f.refusal = nil
+        if f.added {
+            if thenTest { testProvider(f.name) }
+            return
+        }
+        f.busy = true
+        addProvider = f
+        raw("POST", "/providers", json: f.body(), id: thenTest ? "prov-add-test" : "prov-add")
+    }
+    public func testProvider(_ name: String) {
+        addProvider?.busy = true
+        raw("POST", "/providers/\(name)/test", json: "{}", id: "prov-test-start")
+    }
+    public func pollProviderTest() {
+        guard let f = addProvider, f.added else { return }
+        raw("GET", "/providers/\(f.name.trimmingCharacters(in: .whitespaces))/test", id: "prov-test")
+    }
+
+    func handleProviders(_ r: Mason_V1_CommandResult) {
+        switch r.id {
+        case "prov-list":
+            if r.ok, let o = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any] {
+                providerPolicy = o["policy"] as? String ?? providerPolicy
+            }
+        case "prov-adapters":
+            if r.ok { addProvider?.adapters = AdapterInfo.list(json: r.json) } else { addProvider?.refusal = r.error }
+        case "prov-add", "prov-add-test":
+            addProvider?.busy = false
+            if r.ok {
+                addProvider?.added = true
+                if r.id == "prov-add-test", let n = addProvider?.name { testProvider(n) }
+                else { closeAddProvider() }
+            } else { addProvider?.refusal = r.error }
+        case "prov-test-start":
+            addProvider?.busy = false
+            if r.ok { pollProviderTest() } else { addProvider?.refusal = r.error }
+        case "prov-test":
+            if r.ok { addProvider?.test = ProviderTestResult(json: r.json) }
+        case "prov-policy":
+            if r.ok { refreshProviders() } else { providerNotice = r.error }
+        default:
+            if !r.ok { providerNotice = r.error }
+        }
+    }
+
     /// The owner's "approve protected file changes" for one task (#1714).
     public func setProtectedApproval(_ task: UInt64, on: Bool) {
         raw("POST", "/tasks/\(task)/approve-protected", json: "{\"on\":\(on)}")
@@ -1662,6 +1747,7 @@ public final class MonitorModel {
     func handle(result r: Mason_V1_CommandResult) {
         handleLanding(result: r)
         if r.id.hasPrefix("onb-") { handleOnboarding(r) }
+        if r.id.hasPrefix("prov-") { handleProviders(r) }
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }
         if r.id.hasPrefix("session:"), let task = UInt64(r.id.dropFirst("session:".count)) {
             switch OpenSession.decide(ok: r.ok, json: r.json, error: r.error) {

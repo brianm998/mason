@@ -6,6 +6,7 @@
 
 pub mod accounting;
 pub mod alerts;
+pub mod commands;
 pub mod downloads;
 pub mod fix;
 pub mod githost;

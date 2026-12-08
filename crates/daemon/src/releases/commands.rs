@@ -1,0 +1,815 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The owner's commands on the release runner (task 1698, decision 1823): start (and its dry
+//! run), cancel, retry, watch, clear-failed, and the read of the last refused or failed attempt.
+//! The HTTP routes in `http.rs` and the protocol arm in `ws.rs` both end here; each route has
+//! checked that the caller is the owner before it calls in.
+//!
+//! A refusal is a [`Refusal`]: a status and a reason the monitor shows under the button. The
+//! reasons are the gates' own words (`mason_releases::release_run`) or the sentences below.
+//!
+//! Nothing here decides what a gate refuses, which retry is allowed or what cleanup does: that is
+//! `runner.rs` and the pure functions it calls. This file finds the project, its train and its
+//! provider, builds a [`Runner`], and turns its answers into replies.
+
+use super::githost::{GitHost, Judge};
+use super::runner::{Drive, Job, Ledger, Locks, RunError, Runner};
+use super::version::{config_in, Repo};
+use crate::Daemon;
+use mason_adapter_api::release_provider::{DeleteBy, ReleaseProvider, ReleaseRef};
+use mason_adapter_api::service::ErrorKind;
+use mason_core::*;
+use mason_engine::World;
+use mason_releases::release_run::{gate, releasable, version_gate, Ci, GateFacts, Retry};
+use mason_releases::tags::fill_tag;
+use mason_releases::Train;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Why a command did not do what was asked. `status` is the HTTP code it travels as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub status: u16,
+    pub reason: String,
+    /// More fields for the reply (the build a refused start spent a number on).
+    pub extra: Value,
+}
+
+impl Refusal {
+    pub fn new(status: u16, reason: impl Into<String>) -> Refusal {
+        Refusal {
+            status,
+            reason: reason.into(),
+            extra: Value::Null,
+        }
+    }
+    fn conflict(reason: impl Into<String>) -> Refusal {
+        Refusal::new(409, reason)
+    }
+    /// The JSON body of the refusal's reply.
+    pub fn body(&self) -> Value {
+        let mut v = json!({"error": self.reason, "refused": true});
+        if let (Some(o), Some(x)) = (v.as_object_mut(), self.extra.as_object()) {
+            for (k, val) in x {
+                o.insert(k.clone(), val.clone());
+            }
+        }
+        v
+    }
+}
+
+pub type Out = Result<Value, Refusal>;
+
+/// Providers and judgements a test puts in place of the project's own.
+#[derive(Clone)]
+pub struct Kit {
+    pub provider: Arc<dyn ReleaseProvider>,
+    pub judge: Arc<dyn Judge>,
+    pub poll: Duration,
+}
+
+/// What the daemon keeps for these commands: the locks every runner shares, the last attempt
+/// of each train, and (for tests) the kit.
+#[derive(Default)]
+pub struct Service {
+    pub locks: Arc<Locks>,
+    /// By (project, train). In memory only: a restart forgets it, the records do not.
+    last: Mutex<BTreeMap<(u64, String), Value>>,
+    kit: Mutex<Option<Kit>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Service {
+    pub fn set_kit(&self, kit: Option<Kit>) {
+        *lock(&self.kit) = kit;
+    }
+
+    fn forget(&self, key: &(u64, String)) {
+        lock(&self.last).remove(key);
+    }
+
+    /// Keep a refused or failed attempt until the next attempt on the train replaces it.
+    fn note(&self, key: &(u64, String), kind: &str, reason: &str, build: Option<u64>) {
+        lock(&self.last).insert(
+            key.clone(),
+            json!({
+                "kind": kind,
+                "reason": reason,
+                "build": build,
+                "at": crate::daemon::now_ms(),
+            }),
+        );
+    }
+
+    /// Note a refusal and make it the reply.
+    fn refused(
+        &self,
+        key: &(u64, String),
+        kind: &str,
+        reason: String,
+        build: Option<u64>,
+    ) -> Refusal {
+        self.note(key, kind, &reason, build);
+        Refusal::conflict(reason)
+    }
+}
+
+/// MASON's own judgements for a project's runner.
+pub struct DaemonJudge {
+    pub d: Arc<Daemon>,
+    pub pid: ProjectId,
+}
+
+impl Judge for DaemonJudge {
+    fn base_red(&self) -> Result<bool, String> {
+        let w = self.d.world().map_err(|e| e.to_string())?;
+        let reds = self.d.store.base_reds().map_err(|e| e.to_string())?;
+        Ok(reds.iter().any(|b| {
+            w.tasks
+                .get(&TaskId(b.task))
+                .is_some_and(|t| t.project == self.pid)
+        }))
+    }
+
+    /// The CI state of a sha is not read here yet: it is `Unknown`, which the gate refuses
+    /// unless the owner gives a reason (`--ci-override`).
+    fn ci(&self, _sha: &str) -> Result<Ci, String> {
+        Ok(Ci::Unknown)
+    }
+
+    fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {
+        let names: Vec<String> = train.secrets.iter().map(|s| s.name.clone()).collect();
+        Ok(crate::owneraction::gate(&self.d, self.pid, &names)
+            .err()
+            .map(|m| format!("missing secret {} (task #{})", m.name, m.task)))
+    }
+}
+
+/// Everything a command needs about one train of one project.
+struct Ctx {
+    pid: ProjectId,
+    train: Train,
+    runner: Runner,
+}
+
+fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refusal> {
+    let p = d
+        .project(pid)
+        .ok_or_else(|| Refusal::new(404, "no such project"))?;
+    let repo = Repo::from(p);
+    let cfg = config_in(&repo).map_err(Refusal::conflict)?;
+    let t = match train {
+        Some(n) => cfg
+            .train(n)
+            .ok_or_else(|| Refusal::new(404, format!("no train {n:?}")))?,
+        None if cfg.trains.len() == 1 => &cfg.trains[0],
+        None => {
+            return Err(Refusal::new(
+                400,
+                format!(
+                    "the project has {} trains; name one ({})",
+                    cfg.trains.len(),
+                    cfg.trains
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ))
+        }
+    };
+    let kit = lock(&d.release_cmds.kit).clone();
+    let (provider, judge, poll): (Arc<dyn ReleaseProvider>, Arc<dyn Judge>, Duration) = match kit {
+        Some(k) => (k.provider, k.judge, k.poll),
+        None => (
+            crate::services::release(p, &d.cfg.data_dir)
+                .map_err(Refusal::conflict)?
+                .ok_or_else(|| Refusal::conflict("the project has no `[release]` provider"))?,
+            Arc::new(DaemonJudge { d: d.clone(), pid }),
+            Duration::from_secs(5),
+        ),
+    };
+    let host = GitHost {
+        project: pid,
+        repo,
+        judge,
+        annotated: t.annotated,
+        now_ms: crate::daemon::now_ms,
+    };
+    Ok(Ctx {
+        pid,
+        train: t.clone(),
+        runner: Runner {
+            ledger: Arc::new(d.clone()),
+            host: Arc::new(host),
+            provider,
+            locks: d.release_cmds.locks.clone(),
+            poll,
+            wait: Duration::from_secs(6 * 3600),
+            hook: Arc::new(|_| {}),
+        },
+    })
+}
+
+fn project_of(d: &Daemon, name: &str) -> Result<ProjectId, Refusal> {
+    d.project_id_by_name(name)
+        .ok_or_else(|| Refusal::new(404, format!("no project {name:?}")))
+}
+
+fn world(d: &Daemon) -> Result<Arc<World>, Refusal> {
+    d.world().map_err(|e| Refusal::new(500, e.to_string()))
+}
+
+/// A build by its record id (`7`) or its tag.
+fn find(w: &World, id: &str) -> Result<BuildRecord, Refusal> {
+    let hit = match id.trim().parse::<u64>() {
+        Ok(n) => w.releases.get(&ReleaseId(n)),
+        Err(_) => w.releases.values().find(|r| r.tag == id.trim()),
+    };
+    hit.cloned()
+        .ok_or_else(|| Refusal::new(404, format!("no build {id}")))
+}
+
+fn in_progress(w: &World, pid: ProjectId, train: &str) -> Option<u64> {
+    w.releases
+        .values()
+        .find(|r| r.project == pid && r.train == train && !r.finished())
+        .map(|r| r.build)
+}
+
+fn run_err(e: RunError) -> Refusal {
+    match e {
+        RunError::Busy(_) => Refusal::conflict("build in progress"),
+        RunError::NoSuchBuild(b) => Refusal::new(404, format!("no build {b}")),
+        RunError::Refused(m) => Refusal::conflict(m),
+        RunError::Infrastructure(m) => Refusal::new(500, m),
+    }
+}
+
+/// What `start` asks for.
+#[derive(Debug, Default, Clone)]
+pub struct StartReq {
+    pub project: String,
+    pub train: Option<String>,
+    pub version: Option<String>,
+    pub allow_empty: bool,
+    pub dry_run: bool,
+    /// The owner's reason for building on a sha whose CI is not green.
+    pub ci_override: Option<String>,
+}
+
+impl StartReq {
+    pub fn from_json(v: &Value) -> StartReq {
+        let text = |k: &str| {
+            v[k].as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        StartReq {
+            project: text("project").unwrap_or_default(),
+            train: text("train"),
+            version: text("version"),
+            allow_empty: v["allow_empty"].as_bool().unwrap_or(false),
+            dry_run: v["dry_run"].as_bool().unwrap_or(false),
+            ci_override: text("ci_override"),
+        }
+    }
+}
+
+/// Start a build of a train, or (with `dry_run`) report what a start would do.
+pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
+    let pid = project_of(d, &req.project)?;
+    let c = ctx(d, pid, req.train.as_deref())?;
+    let svc = &d.release_cmds;
+    let key = (pid.0, c.train.name.clone());
+    svc.forget(&key);
+    let job = Job {
+        project: pid,
+        train: c.train.clone(),
+        trigger: "owner".into(),
+        version: req.version.clone(),
+        ci_override: req.ci_override.clone(),
+    };
+    let w = world(d)?;
+    let plan = c.runner.host.plan(&c.train, &w).map_err(|e| {
+        svc.refused(
+            &key,
+            "start",
+            format!("cannot read the release facts: {e}"),
+            None,
+        )
+    })?;
+    if req.dry_run {
+        return Ok(dry_run(&c, &job, &plan, &w));
+    }
+    let refuse = |why: String| svc.refused(&key, "start", why, None);
+    if let Some(b) = in_progress(&w, pid, &c.train.name) {
+        return Err(refuse(format!("build in progress: build {b}")));
+    }
+    version_gate(&plan, req.version.as_deref()).map_err(|g| refuse(g.reason))?;
+    if !req.allow_empty {
+        let newest = w
+            .releases
+            .values()
+            .filter(|r| {
+                r.project == pid
+                    && r.train == c.train.name
+                    && r.outcome != Some(ReleaseOutcome::FailedBeforeUpload)
+            })
+            .max_by_key(|r| r.build);
+        if let Some(n) = newest {
+            if let Ok(Some(0)) = c.runner.host.landed_since(&n.base_sha) {
+                return Err(refuse(format!(
+                    "nothing has landed since build {}; start with --allow-empty",
+                    n.build
+                )));
+            }
+        }
+    }
+    begin(d, &c, job, "start")
+}
+
+/// Record a build, run what comes before the build step here (so a gate's refusal is the
+/// reply), and run the rest on a thread.
+fn begin(d: &Arc<Daemon>, c: &Ctx, job: Job, kind: &'static str) -> Out {
+    let svc = &d.release_cmds;
+    let key = (c.pid.0, c.train.name.clone());
+    let b = match c.runner.begin(&job) {
+        Ok(b) => b,
+        Err(RunError::Busy(_)) => {
+            return Err(svc.refused(&key, kind, "build in progress".into(), None))
+        }
+        Err(e) => return Err(svc.refused(&key, kind, e.to_string(), None)),
+    };
+    let (build, version, tag) = (b.build, b.version.clone(), b.tag.clone());
+    match b.drive {
+        // A gate refused: the build ended failed-before-upload and spent its number.
+        Drive::Ended(f) => {
+            let why = if f.errors.is_empty() {
+                format!("the build ended {}", f.outcome.name())
+            } else {
+                f.errors.join("; ")
+            };
+            let mut r = svc.refused(&key, kind, why, Some(build));
+            r.extra = json!({
+                "build": build, "version": version, "tag": tag, "outcome": f.outcome.name(),
+            });
+            Err(r)
+        }
+        Drive::Paused => {
+            let runner = c.runner.clone();
+            let d2 = d.clone();
+            let guard = b.guard;
+            let (project, train) = (c.pid, c.train.name.clone());
+            let spawned = std::thread::Builder::new()
+                .name("release-build".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    let res = runner.run_begun(&job, build);
+                    note_end(&d2, &(project.0, train), kind, build, res);
+                });
+            if let Err(e) = spawned {
+                return Err(svc.refused(
+                    &key,
+                    kind,
+                    format!("cannot run the build: {e}"),
+                    Some(build),
+                ));
+            }
+            Ok(json!({
+                "ok": true, "project": project_name(d, c.pid), "train": c.train.name,
+                "build": build, "version": version, "tag": tag, "step": "build",
+                "note": "the build runs on; watch it with `mason release watch`",
+            }))
+        }
+    }
+}
+
+fn project_name(d: &Daemon, pid: ProjectId) -> String {
+    d.project(pid).map(|p| p.id.clone()).unwrap_or_default()
+}
+
+/// A build thread's end: a build that did not become ready is the train's last attempt.
+fn note_end(
+    d: &Daemon,
+    key: &(u64, String),
+    kind: &str,
+    build: u64,
+    res: Result<super::runner::Finished, RunError>,
+) {
+    match res {
+        Ok(f) if f.outcome == ReleaseOutcome::Ready => {}
+        Ok(f) => {
+            let why = if f.errors.is_empty() {
+                format!("the build ended {}", f.outcome.name())
+            } else {
+                f.errors.join("; ")
+            };
+            d.release_cmds.note(key, kind, &why, Some(build));
+        }
+        Err(e) => d.release_cmds.note(key, kind, &e.to_string(), Some(build)),
+    }
+}
+
+/// `start --dry-run`: the gates and the provider's plan, and a build with no uploads where the
+/// train has a safe one. Records nothing, spends no build number, creates no tag, draft or bump.
+fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value {
+    let host = &c.runner.host;
+    let mut gates: Vec<Value> = vec![];
+    let mut add = |name: &str, res: Result<(), String>| {
+        gates.push(match res {
+            Ok(()) => json!({"gate": name, "ok": true, "reason": ""}),
+            Err(e) => json!({"gate": name, "ok": false, "reason": e}),
+        });
+    };
+    let verdict = version_gate(plan, job.version.as_deref());
+    add(
+        "version",
+        verdict.as_ref().map(|_| ()).map_err(|g| g.reason.clone()),
+    );
+    let secret = host.secret_missing(&c.train);
+    add(
+        "releasable",
+        secret.and_then(|s| {
+            releasable(
+                &mason_releases::release_run::destination_kinds(&c.train),
+                s.as_deref(),
+            )
+            .map_err(|g| g.reason)
+        }),
+    );
+    let local = host.local_sha();
+    let facts = (|| -> Result<GateFacts, String> {
+        let local_sha = local.clone()?;
+        Ok(GateFacts {
+            base_red: host.base_red()?,
+            remote_sha: host.remote_sha()?,
+            ci: host.ci(&local_sha)?,
+            local_sha,
+            running: in_progress(w, job.project, &c.train.name),
+            ci_override: job.ci_override.clone(),
+        })
+    })();
+    add(
+        "gate",
+        facts.and_then(|f| gate(&f).map(|_| ()).map_err(|g| g.reason)),
+    );
+    let build = plan
+        .next_build
+        .max(w.next_build_number(job.project, &c.train.name));
+    let (version, tag) = match &verdict {
+        Ok(v) => (v.version.clone(), v.tag.clone()),
+        Err(_) => {
+            let v = job
+                .version
+                .clone()
+                .or_else(|| plan.default_version.clone())
+                .unwrap_or_default();
+            let t = fill_tag(&plan.tag_pattern, &plan.train, &v, Some(build));
+            (v, t)
+        }
+    };
+    let sha = local.unwrap_or_default();
+    let rel = ReleaseRef {
+        version: version.clone(),
+        build,
+        sha,
+        tag: tag.clone(),
+    };
+    let (mut would_run, mut missing) = (vec![], vec![]);
+    match c.runner.provider.plan(&rel) {
+        Ok(p) => {
+            would_run = p.would_run;
+            missing = p.missing;
+        }
+        Err(e) => missing.push(format!("the provider's plan failed: {e}")),
+    }
+    let gates_ok = gates.iter().all(|g| g["ok"] == json!(true));
+    let mut run = Value::Null;
+    let note;
+    if !gates_ok || !missing.is_empty() {
+        note = "plan only: a gate refuses or something is missing, so no build was run".into();
+    } else {
+        match c.runner.provider.start_dry_run(&rel) {
+            Ok(Some(r)) => {
+                run = json!(r.0);
+                note = "a build with every store upload skipped was started".into();
+            }
+            Ok(None) => note = "plan only: this train has no safe dry run".into(),
+            Err(e) => note = format!("plan only: the dry-run build could not be started: {e}"),
+        }
+    }
+    json!({
+        "ok": gates_ok && missing.is_empty(),
+        "dry_run": true,
+        "train": c.train.name,
+        "version": version,
+        "build": build,
+        "tag": tag,
+        "gates": gates,
+        "would_run": would_run,
+        "missing": missing,
+        "run": run,
+        "note": note,
+    })
+}
+
+/// Stop a build.
+pub fn cancel(d: &Arc<Daemon>, id: &str) -> Out {
+    let w = world(d)?;
+    let r = find(&w, id)?;
+    let c = ctx(d, r.project, Some(&r.train))?;
+    let job = job_of(&c, &r, "cancel");
+    let ended = c.runner.cancel(&job, r.build).map_err(run_err)?;
+    Ok(json!({
+        "ok": true, "id": r.id.0, "build": r.build, "tag": r.tag,
+        "state": if ended { "cancelled" } else { "cancelling" },
+    }))
+}
+
+fn job_of(c: &Ctx, r: &BuildRecord, trigger: &str) -> Job {
+    Job {
+        project: r.project,
+        train: c.train.clone(),
+        trigger: trigger.into(),
+        version: None,
+        ci_override: None,
+    }
+}
+
+/// Run a failed build again: its failed jobs into the kept tag and draft, or a new build of the
+/// same version with the next build number.
+pub fn retry(d: &Arc<Daemon>, id: &str) -> Out {
+    let w = world(d)?;
+    let r = find(&w, id)?;
+    let c = ctx(d, r.project, Some(&r.train))?;
+    let key = (r.project.0, r.train.clone());
+    d.release_cmds.forget(&key);
+    let job = job_of(&c, &r, "retry");
+    let guard = c.runner.lock(&job).map_err(|_| {
+        d.release_cmds
+            .refused(&key, "retry", "build in progress".into(), Some(r.build))
+    })?;
+    let (decision, _) = c.runner.retry_plan(&job, r.build).map_err(|e| {
+        let why = e.to_string();
+        d.release_cmds.note(&key, "retry", &why, Some(r.build));
+        run_err(e)
+    })?;
+    match decision {
+        Retry::Refused(why) => Err(d.release_cmds.refused(&key, "retry", why, Some(r.build))),
+        Retry::RerunSameTag => {
+            let runner = c.runner.clone();
+            let d2 = d.clone();
+            let build = r.build;
+            let spawned = std::thread::Builder::new()
+                .name("release-retry".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    let res = runner.retry_locked(&job, build);
+                    note_end(
+                        &d2,
+                        &(job.project.0, job.train.name.clone()),
+                        "retry",
+                        build,
+                        res,
+                    );
+                });
+            if let Err(e) = spawned {
+                return Err(Refusal::new(500, format!("cannot run the retry: {e}")));
+            }
+            Ok(json!({
+                "ok": true, "mode": "rerun", "id": r.id.0, "build": r.build,
+                "version": r.version, "tag": r.tag,
+                "note": "the failed jobs run again into the kept tag and draft",
+            }))
+        }
+        Retry::NewBuild { version, .. } => {
+            drop(guard);
+            let job = Job {
+                version: Some(version),
+                ..job
+            };
+            let mut out = begin(d, &c, job, "retry")?;
+            out["mode"] = json!("new-build");
+            Ok(out)
+        }
+    }
+}
+
+/// Follow a build: an unfinished one is driven on from its record; a finished one is shown.
+pub fn watch(d: &Arc<Daemon>, id: &str) -> Out {
+    let w = world(d)?;
+    let r = find(&w, id)?;
+    if r.finished() {
+        return Ok(json!({"ok": true, "driving": false, "record": super::record_json(&w, &r)}));
+    }
+    let c = ctx(d, r.project, Some(&r.train))?;
+    let job = job_of(&c, &r, "watch");
+    let driving = match c.runner.lock(&job) {
+        // A thread already follows it.
+        Err(_) => false,
+        Ok(guard) => {
+            let runner = c.runner.clone();
+            let d2 = d.clone();
+            let build = r.build;
+            let key = (r.project.0, r.train.clone());
+            let spawned = std::thread::Builder::new()
+                .name("release-watch".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    let res = runner.run_begun(&job, build);
+                    note_end(&d2, &key, "watch", build, res);
+                });
+            spawned.is_ok()
+        }
+    };
+    Ok(json!({"ok": true, "driving": driving, "record": super::record_json(&w, &r)}))
+}
+
+/// Delete the draft a `failed-after-upload` build kept (never its tag). Its jobs can no longer
+/// be run again afterwards, so a retry starts a new build.
+pub fn clear_failed(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out {
+    let pid = project_of(d, project)?;
+    let c = ctx(d, pid, train)?;
+    let key = (pid.0, c.train.name.clone());
+    let w = world(d)?;
+    let job = Job {
+        project: pid,
+        train: c.train.clone(),
+        trigger: "clear-failed".into(),
+        version: None,
+        ci_override: None,
+    };
+    let _guard = c
+        .runner
+        .lock(&job)
+        .map_err(|_| Refusal::conflict("build in progress"))?;
+    let target = w
+        .releases
+        .values()
+        .filter(|r| {
+            r.project == pid
+                && r.train == c.train.name
+                && r.outcome == Some(ReleaseOutcome::FailedAfterUpload)
+                && r.visibility != ReleaseVisibility::Discarded
+        })
+        .max_by_key(|r| r.build)
+        .ok_or_else(|| Refusal::conflict("no failed-after-upload build keeps a draft to clear"))?;
+    match c.runner.provider.delete_draft(&target.tag, DeleteBy::Owner) {
+        Ok(()) => {}
+        // Gone already: the record catches up.
+        Err(e) if e.kind == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Refusal::conflict(format!(
+                "the draft of {} was not deleted: {e}",
+                target.tag
+            )))
+        }
+    }
+    c.runner
+        .ledger
+        .emit(EventKind::ReleaseVisibilityChanged {
+            project: pid,
+            train: c.train.name.clone(),
+            build: target.build,
+            visibility: ReleaseVisibility::Discarded,
+            observed: "the owner cleared the failed build; its draft is deleted, its tag stays"
+                .into(),
+        })
+        .map_err(|e| Refusal::new(500, e))?;
+    d.release_cmds.forget(&key);
+    Ok(json!({
+        "ok": true, "build": target.build, "tag": target.tag,
+        "note": "the draft is deleted and the tag stays; a retry starts a new build",
+    }))
+}
+
+/// The last refused or failed attempt of one train (`attempt`, or null), or of every train of
+/// the project that has one (`attempts`).
+pub fn last_attempt(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out {
+    let pid = project_of(d, project)?;
+    let last = lock(&d.release_cmds.last);
+    Ok(match train {
+        Some(t) => json!({"train": t, "attempt": last.get(&(pid.0, t.to_string())).cloned()}),
+        None => json!({
+            "attempts": last
+                .iter()
+                .filter(|((p, _), _)| *p == pid.0)
+                .map(|((_, t), v)| json!({"train": t, "attempt": v}))
+                .collect::<Vec<_>>(),
+        }),
+    })
+}
+
+/// The protocol's `ReleaseCommand` as the HTTP call it stands for: method, path and body.
+pub fn ws_call(
+    action: &str,
+    f: &WsFields,
+) -> Result<(&'static str, String, Option<Value>), String> {
+    let need_id = || {
+        if f.id.trim().is_empty() {
+            Err(format!("`{action}` needs the build's id or tag"))
+        } else {
+            Ok(f.id.trim().to_string())
+        }
+    };
+    Ok(match action {
+        "start" => (
+            "POST",
+            "/releases/start".into(),
+            Some(json!({
+                "project": f.project, "train": f.train, "version": f.version,
+                "allow_empty": f.allow_empty, "dry_run": f.dry_run,
+                "ci_override": f.ci_override,
+            })),
+        ),
+        "cancel" | "retry" | "watch" => (
+            "POST",
+            format!("/releases/{}/{action}", enc(&need_id()?)),
+            None,
+        ),
+        "clear-failed" => (
+            "POST",
+            "/releases/clear-failed".into(),
+            Some(json!({"project": f.project, "train": f.train})),
+        ),
+        "last-attempt" => (
+            "GET",
+            format!(
+                "/releases/last-attempt?project={}&train={}",
+                enc(&f.project),
+                enc(&f.train)
+            ),
+            None,
+        ),
+        other => return Err(format!("no release command {other:?}")),
+    })
+}
+
+/// The fields of a protocol release command, for [`ws_call`].
+#[derive(Default)]
+pub struct WsFields {
+    pub project: String,
+    pub train: String,
+    pub version: String,
+    pub id: String,
+    pub allow_empty: bool,
+    pub dry_run: bool,
+    pub ci_override: String,
+}
+
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_protocol_command_is_the_http_call() {
+        let f = WsFields {
+            project: "star".into(),
+            id: "v1.0.0-2".into(),
+            ..Default::default()
+        };
+        let (m, p, b) = ws_call("cancel", &f).unwrap();
+        assert_eq!(
+            (m, p.as_str(), b),
+            ("POST", "/releases/v1.0.0-2/cancel", None)
+        );
+        let (m, p, b) = ws_call("start", &f).unwrap();
+        assert_eq!((m, p.as_str()), ("POST", "/releases/start"));
+        assert_eq!(b.unwrap()["project"], "star");
+        assert!(ws_call("retry", &WsFields::default()).is_err());
+        assert!(ws_call("publish", &f).is_err());
+    }
+
+    #[test]
+    fn a_refusal_body_carries_the_reason_and_what_it_cost() {
+        let mut r = Refusal::conflict("CI not green on abc123");
+        r.extra = json!({"build": 4});
+        let b = r.body();
+        assert_eq!(b["error"], "CI not green on abc123");
+        assert_eq!(b["build"], 4);
+    }
+
+    #[test]
+    fn the_start_request_reads_blank_as_absent() {
+        let r = StartReq::from_json(&json!({"project": "p", "version": " ", "train": "t"}));
+        assert_eq!((r.version, r.train.as_deref()), (None, Some("t")));
+    }
+}
