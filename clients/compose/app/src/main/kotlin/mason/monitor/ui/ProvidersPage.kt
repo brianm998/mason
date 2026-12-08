@@ -53,7 +53,7 @@ private fun ProvidersHeader(model: MonitorModel) {
             Text("Policy: ${model.providerPolicy}", style = theme.body(), modifier = Modifier.testTag("providers:policy"))
             if (model.canAct) {
                 Pill("Switch to ${ProviderCards.otherPolicy(model.providerPolicy)}", modifier = Modifier.testTag("providers:policy-switch")) {
-                    model.setProviderPolicy(ProviderCards.otherPolicy(model.providerPolicy))
+                    model.switchProviderPolicy(ProviderCards.otherPolicy(model.providerPolicy))
                 }
             }
         }

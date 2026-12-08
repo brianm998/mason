@@ -1203,7 +1203,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (canAct) raw("POST", "/providers/order", id = "prov-order", json = org.json.JSONObject().put("order", org.json.JSONArray(names)).toString())
     }
 
-    fun setProviderPolicy(p: String) {
+    fun switchProviderPolicy(p: String) {
         if (canAct) raw("POST", "/llm/policy", id = "prov-policy", json = org.json.JSONObject().put("policy", p).toString())
     }
 
