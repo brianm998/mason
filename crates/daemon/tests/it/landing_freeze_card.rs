@@ -80,7 +80,14 @@ fn a_base_ci_freeze_with_a_proposed_fix_during_a_drain_shows_every_reason() {
     assert!(!v.note.contains("post-land suites"), "{}", v.note);
     let card = &v.cards[0];
     let f = &card.freezes[0];
-    assert_eq!(f.fix_task_state, "proposed");
+    assert_eq!(
+        f.fix_task_state,
+        "proposed",
+        "fix {} freeze {:?} task {:?}",
+        fix.0,
+        f,
+        world.tasks.get(&fix).map(|t| t.state)
+    );
     assert!(f.fix_needs_approval);
     assert_eq!(
         f.fix_note,
