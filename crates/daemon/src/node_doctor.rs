@@ -341,6 +341,31 @@ pub fn evaluate(i: &Inputs, at_ms: u64) -> Report {
         // projects that use them, and the coordinator already sends those only to a node that has
         // them, so they are reported and do not stop the node.
         let blocks = tool == "cargo";
+        if tool == "rust-targets" {
+            // What a build for the coordinator needs of this node (#1953): the coordinator's
+            // architecture as a target. Reported, never blocking: a node without it is only not
+            // chosen for builds.
+            let have: Vec<&str> = r
+                .as_deref()
+                .map(|o| o.split_whitespace().collect())
+                .unwrap_or_default();
+            let want = match crate::node_runtime::host_arch() {
+                "arm64" => "x86_64-apple-darwin",
+                _ => "aarch64-apple-darwin",
+            };
+            let ok = have.contains(&want);
+            add(
+                tool,
+                ok,
+                false,
+                if ok {
+                    format!("rust targets: {}; it can build MASON for a coordinator of the other architecture", have.join(" "))
+                } else {
+                    format!("no rustup target {want}: this node is not chosen to build MASON for a coordinator of the other architecture (`rustup target add {want}` as this user)")
+                },
+            );
+            continue;
+        }
         match r {
             Ok(out) => add(
                 tool,
@@ -949,6 +974,10 @@ pub fn gather_in(
             tool("/usr/bin/xcode-select", &["-p"]),
         ),
         ("java".to_string(), tool("java", &["-version"])),
+        (
+            "rust-targets".to_string(),
+            tool("rustup", &["target", "list", "--installed"]),
+        ),
     ];
     Inputs {
         signature: if allow_unsigned {

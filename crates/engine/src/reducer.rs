@@ -40,11 +40,78 @@ pub enum ReduceError {
     },
     /// The build already has an outcome; no more steps, runs or artifacts.
     ReleaseFinished(&'static str),
+    /// An owner-action task needs at least one checklist item.
+    EmptyChecklist,
+    /// The checklist has no item of that name.
+    UnknownChecklistItem(String),
     /// A step started twice, or ended without having started, or ended twice.
     StepOrder {
         step: String,
         event: &'static str,
     },
+}
+
+/// Create a queued or proposed task and its id (shared by `TaskFiled` and `OwnerActionFiled`).
+#[allow(clippy::too_many_arguments)]
+fn file_task(
+    w: &mut World,
+    fx: &mut Vec<Effect>,
+    project: ProjectId,
+    title: &str,
+    body: &str,
+    priority: Priority,
+    trust: TrustSource,
+    explored: bool,
+    proposed: bool,
+    blockers: &[TaskId],
+    not_before: Option<Timestamp>,
+) -> Result<TaskId, ReduceError> {
+    if !w.projects.contains_key(&project) {
+        return Err(ReduceError::UnknownProject(project));
+    }
+    for b in blockers {
+        get(w, *b)?;
+    }
+    let id = TaskId(w.next_task);
+    w.next_task += 1;
+    let task = Task {
+        id,
+        project,
+        title: title.to_string(),
+        body: body.to_string(),
+        priority,
+        trust,
+        enqueued_at: w.now,
+        state_entered_at: w.now,
+        state: if proposed {
+            State::Proposed
+        } else {
+            State::Queued
+        },
+        activity: Activity::Idle, // recomputed by refresh
+        landed: None,
+        explored,
+        blockers: blockers.iter().copied().collect(),
+        not_before,
+        paused: false,
+        failures: 0,
+        attempts: BTreeMap::new(),
+        decision: None,
+        cancel_keeps_branch: true,
+        failure: None,
+        failure_class: None,
+        def: String::new(),
+        step: String::new(),
+        step_attempts: BTreeMap::new(),
+        route: None,
+        explore_returns: 0,
+        approved: false,
+        force_explore: false,
+        started_at: None,
+    };
+    w.tasks.insert(id, task);
+    fx.push(Effect::TaskCreated { task: id });
+    Ok(id)
 }
 
 fn name(k: &EventKind) -> &'static str {
@@ -53,6 +120,8 @@ fn name(k: &EventKind) -> &'static str {
         ProjectRegistered { .. } => "ProjectRegistered",
         ProjectRenamed { .. } => "ProjectRenamed",
         TaskFiled { .. } => "TaskFiled",
+        OwnerActionFiled { .. } => "OwnerActionFiled",
+        OwnerActionTicked { .. } => "OwnerActionTicked",
         Approved { .. } => "Approved",
         Rejected { .. } => "Rejected",
         Deferred { .. } => "Deferred",
@@ -126,7 +195,9 @@ pub fn reduce_in_place(
     }
     let mut touched = Touched::default();
     let subject = match &event.kind {
-        EventKind::TaskFiled { .. } => Some(TaskId(w.next_task)),
+        EventKind::TaskFiled { .. } | EventKind::OwnerActionFiled { .. } => {
+            Some(TaskId(w.next_task))
+        }
         k => task_of(k),
     };
     match &event.kind {
@@ -177,7 +248,11 @@ pub fn reduce_in_place(
 fn task_of(k: &EventKind) -> Option<TaskId> {
     use EventKind::*;
     match k {
-        ProjectRegistered { .. } | ProjectRenamed { .. } | TaskFiled { .. } | Tick => None,
+        ProjectRegistered { .. }
+        | ProjectRenamed { .. }
+        | TaskFiled { .. }
+        | OwnerActionFiled { .. }
+        | Tick => None,
         ReleaseBuildCreated { .. }
         | ReleaseStepStarted { .. }
         | ReleaseStepDone { .. }
@@ -190,7 +265,8 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ReleaseOutcomeRecorded { .. }
         | ReleaseCancelled { .. }
         | ReleaseVisibilityChanged { .. } => None,
-        Approved { task }
+        OwnerActionTicked { task, .. }
+        | Approved { task }
         | Rejected { task }
         | Deferred { task }
         | Undeferred { task }
@@ -412,47 +488,54 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             blockers,
             not_before,
         } => {
-            if !w.projects.contains_key(project) {
-                return Err(ReduceError::UnknownProject(*project));
+            file_task(
+                w,
+                fx,
+                *project,
+                title,
+                body,
+                *priority,
+                *trust,
+                *explored,
+                *proposed,
+                blockers,
+                *not_before,
+            )?;
+        }
+        E::OwnerActionFiled {
+            project,
+            title,
+            checklist,
+            blockers,
+        } => {
+            if checklist.is_empty() {
+                return Err(ReduceError::EmptyChecklist);
             }
-            for b in blockers {
-                get(w, *b)?;
+            let id = file_task(
+                w,
+                fx,
+                *project,
+                title,
+                "",
+                Priority::Normal,
+                TrustSource::Owner,
+                true,
+                false,
+                blockers,
+                None,
+            )?;
+            w.owner_actions.insert(id, checklist.clone());
+        }
+        E::OwnerActionTicked { task, item } => {
+            get(w, *task)?;
+            let known = w
+                .owner_actions
+                .get(task)
+                .is_some_and(|c| c.iter().any(|i| i.name == *item));
+            if !known {
+                return Err(ReduceError::UnknownChecklistItem(item.clone()));
             }
-            let id = TaskId(w.next_task);
-            w.next_task += 1;
-            let task = Task {
-                id,
-                project: *project,
-                title: title.clone(),
-                body: body.clone(),
-                priority: *priority,
-                trust: *trust,
-                enqueued_at: w.now,
-                state_entered_at: w.now,
-                state: if *proposed { S::Proposed } else { S::Queued },
-                activity: Activity::Idle, // recomputed by refresh
-                landed: None,
-                explored: *explored,
-                blockers: blockers.iter().copied().collect(),
-                not_before: *not_before,
-                paused: false,
-                failures: 0,
-                attempts: BTreeMap::new(),
-                decision: None,
-                cancel_keeps_branch: true,
-                failure: None,
-                failure_class: None,
-                def: String::new(),
-                step: String::new(),
-                step_attempts: BTreeMap::new(),
-                route: None,
-                explore_returns: 0,
-                approved: false,
-                force_explore: false,
-                started_at: None,
-            };
-            w.tasks.insert(id, task);
-            fx.push(Effect::TaskCreated { task: id });
+            w.owner_ticks.entry(*task).or_default().insert(item.clone());
         }
         E::Approved { task } => {
             let from = get(w, *task)?.state;

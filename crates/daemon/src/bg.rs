@@ -56,6 +56,8 @@ pub(crate) fn github_caller(loop_name: &str) -> &'static str {
         "introspect" => "schedule",
         // Cancels runs nobody collects (`hostedcheck::stop_unwanted`).
         "compile-watch" => "remote-hold",
+        // Lists secret names for owner-action tasks (`owneraction::spawn`).
+        "owner-actions" => "owner-actions",
         _ => "other",
     }
 }

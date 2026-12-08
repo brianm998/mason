@@ -407,6 +407,29 @@ pub fn start(
                 let tip = update::resolve(&cfg.channel, &rt.mirror())?;
                 let sha = update::latest_of(kind, &rt.mirror(), &tip)?;
                 check_direction(&rt.mirror(), &own_version, &sha)?;
+                // A node builds it when the slot would be waited for (#1953): its binary and
+                // bundles are put beside the running one as a local build's are. A node that
+                // fails leaves the build here, as it was.
+                if let Some((node, built)) =
+                    crate::node_build::monitor_on_node(&d, &cfg, &rt, &sha, &|| {
+                        crate::node_build::lease_would_wait(&d.broker, "monitor build probe", true)
+                    })
+                {
+                    let p = Progress {
+                        step: "installing".into(),
+                        last_line: format!("Installing the monitor built on {node}"),
+                        ..Default::default()
+                    };
+                    update::set_monitor(&d, kind.name, building("installing", &p, &log));
+                    let r = install(&built, &target.binary);
+                    let _ = std::fs::remove_dir_all(&built);
+                    match r {
+                        Ok(()) => return Ok(()),
+                        Err(e) => tracing::warn!(
+                            "installing the monitor built on {node}: {e}; building here"
+                        ),
+                    }
+                }
                 // Like any build, wait for a compile slot behind the pipeline.
                 let waiting = Progress {
                     step: "waiting".into(),
