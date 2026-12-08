@@ -622,6 +622,55 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(project.0).n(*number).s(decision).s(by).s(detail);
             "intake_decided"
         }
+        ReleasePlanCreated {
+            plan,
+            project,
+            train,
+            members,
+            version,
+            action,
+            ci_override,
+        } => {
+            w.n(plan.0)
+                .n(project.0)
+                .s(train)
+                .ids(members)
+                .s(version.as_deref().unwrap_or(""))
+                .word(action.name())
+                .s(ci_override.as_deref().unwrap_or(""));
+            "release_plan_created"
+        }
+        ReleasePlanMembersChanged {
+            plan,
+            added,
+            dropped,
+        } => {
+            w.n(plan.0).ids(added).ids(dropped);
+            "release_plan_members_changed"
+        }
+        ReleasePlanCardRaised { plan, card } => {
+            w.n(plan.0)
+                .word(card.kind.name())
+                .opt_n(card.task.map(|t| t.0))
+                .s(&card.question);
+            "release_plan_card_raised"
+        }
+        ReleasePlanCardAnswered { plan, answer } => {
+            w.n(plan.0).word(answer);
+            "release_plan_card_answered"
+        }
+        ReleasePlanStarting { plan } => {
+            w.n(plan.0);
+            "release_plan_starting"
+        }
+        ReleasePlanBuildStarted { plan, build } => {
+            w.n(plan.0).n(*build);
+            "release_plan_build_started"
+        }
+        ReleasePlanCancelled { plan, reason } => {
+            w.n(plan.0).s(reason);
+            "release_plan_cancelled"
+        }
         Tick => "tick",
     };
     (kind, w.out())
@@ -928,6 +977,48 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
                 observed: r.s()?,
             }
         }
+        "release_plan_created" => {
+            let opt = |s: String| Some(s).filter(|s| !s.is_empty());
+            ReleasePlanCreated {
+                plan: PlanId(r.n()?),
+                project: ProjectId(r.n()?),
+                train: r.s()?,
+                members: r.ids()?,
+                version: opt(r.s()?),
+                action: PlanAction::from_name(r.raw()?)
+                    .ok_or_else(|| CodecError("bad plan action".into()))?,
+                ci_override: opt(r.s()?),
+            }
+        }
+        "release_plan_members_changed" => ReleasePlanMembersChanged {
+            plan: PlanId(r.n()?),
+            added: r.ids()?,
+            dropped: r.ids()?,
+        },
+        "release_plan_card_raised" => ReleasePlanCardRaised {
+            plan: PlanId(r.n()?),
+            card: PlanCard {
+                kind: CardKind::from_name(r.raw()?)
+                    .ok_or_else(|| CodecError("bad card kind".into()))?,
+                task: r.opt_n()?.map(TaskId),
+                question: r.s()?,
+            },
+        },
+        "release_plan_card_answered" => ReleasePlanCardAnswered {
+            plan: PlanId(r.n()?),
+            answer: r.raw()?.to_string(),
+        },
+        "release_plan_starting" => ReleasePlanStarting {
+            plan: PlanId(r.n()?),
+        },
+        "release_plan_build_started" => ReleasePlanBuildStarted {
+            plan: PlanId(r.n()?),
+            build: r.n()?,
+        },
+        "release_plan_cancelled" => ReleasePlanCancelled {
+            plan: PlanId(r.n()?),
+            reason: r.s()?,
+        },
         "tick" => {
             // The only event with no fields; its payload is empty.
             return if payload.is_empty() {
@@ -1234,6 +1325,50 @@ mod tests {
                 by: nasty.into(),
                 detail: nasty.into(),
             },
+            ReleasePlanCreated {
+                plan: PlanId(2),
+                project: ProjectId(1),
+                train: "app".into(),
+                members: vec![TaskId(3), TaskId(4)],
+                version: Some("1.2.3".into()),
+                action: PlanAction::Ask,
+                ci_override: Some(nasty.into()),
+            },
+            ReleasePlanCreated {
+                plan: PlanId(3),
+                project: ProjectId(1),
+                train: "app".into(),
+                members: vec![],
+                version: None,
+                action: PlanAction::Start,
+                ci_override: None,
+            },
+            ReleasePlanMembersChanged {
+                plan: PlanId(2),
+                added: vec![TaskId(5)],
+                dropped: vec![],
+            },
+            ReleasePlanCardRaised {
+                plan: PlanId(2),
+                card: PlanCard {
+                    kind: CardKind::Member,
+                    task: Some(TaskId(4)),
+                    question: nasty.into(),
+                },
+            },
+            ReleasePlanCardAnswered {
+                plan: PlanId(2),
+                answer: "drop".into(),
+            },
+            ReleasePlanStarting { plan: PlanId(2) },
+            ReleasePlanBuildStarted {
+                plan: PlanId(2),
+                build: 7,
+            },
+            ReleasePlanCancelled {
+                plan: PlanId(2),
+                reason: nasty.into(),
+            },
             Tick,
         ]
     }
@@ -1244,7 +1379,7 @@ mod tests {
         let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 47, "one sample per EventKind variant");
+        assert_eq!(kinds.len(), 54, "one sample per EventKind variant");
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");

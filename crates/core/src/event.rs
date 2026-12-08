@@ -324,6 +324,46 @@ pub enum EventKind {
         by: String,
         detail: String,
     },
+    /// The owner made a release plan: the tasks a build waits for (task 1700, decision 1848).
+    ReleasePlanCreated {
+        plan: PlanId,
+        project: ProjectId,
+        train: String,
+        members: Vec<TaskId>,
+        version: Option<String>,
+        action: PlanAction,
+        ci_override: Option<String>,
+    },
+    /// Members added to and dropped from an open plan.
+    ReleasePlanMembersChanged {
+        plan: PlanId,
+        added: Vec<TaskId>,
+        dropped: Vec<TaskId>,
+    },
+    /// The plan has a question for the owner.
+    ReleasePlanCardRaised {
+        plan: PlanId,
+        card: PlanCard,
+    },
+    /// The owner's answer: `drop`, `wait`, `build`.
+    ReleasePlanCardAnswered {
+        plan: PlanId,
+        answer: String,
+    },
+    /// The plan is about to start its build; written before the start so two looks cannot
+    /// start two builds.
+    ReleasePlanStarting {
+        plan: PlanId,
+    },
+    /// The build the plan started.
+    ReleasePlanBuildStarted {
+        plan: PlanId,
+        build: u64,
+    },
+    ReleasePlanCancelled {
+        plan: PlanId,
+        reason: String,
+    },
     /// Time passing, so not-before times can elapse.
     Tick,
 }

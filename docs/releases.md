@@ -119,7 +119,9 @@ A train must meet these items. The setup session's gap analysis walks this list.
 - **C2** Version and build source: where the current version and build number are read from and written to.
 - **C3** Version and build rule: how the next version is chosen; the build number only goes up.
 - **C4** Change scope: which changes belong to a build (landed and incoming, since the last build).
-- **C5** Start: how a build is started (trigger, schedule or webhook).
+- **C5** Start: how a build is started (trigger, schedule or webhook). Besides the owner's start, a
+  project's `[schedule.x] kind = "release"` (`at = "02:30"`, `when_drained = true`, `settle`,
+  `min_gap`, `train`) starts private builds with the trigger `nightly` or `drained`; see decision 1847.
 - **C6** Progress: how MASON follows the run, step by step.
 - **C7** Outcome: how the run's result is read back and mapped to one of the five outcomes.
 - **C8** Resume: how an interrupted or unconfirmed run is picked up again by watching the tag.
@@ -258,3 +260,7 @@ ready, or the build is discarded. `[train.fix]` (`enabled`, default false; `atte
 at most 5) turns on a loop for `gate-refused` and `build-red`: one fix task per red build with the
 failing log, and after it lands one new build of the same version with the next build number.
 See decision 1825.
+
+## Release plans
+
+A plan (#1700, decision 1848) makes a build wait for chosen tasks: `mason release plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON]`. With `--start` (the default is `--ask`) the last member's landing starts the build through the same start as `mason release start`, with the same gates; with `--ask` it raises an "all landed: build now?" card. `plan add|drop|show|cancel` change and read it; `plan answer <plan> drop|wait|build` answers a card. A member that is cancelled, fails or is deferred raises one card. One open plan per train. A start the gates refuse becomes a card, not a build.

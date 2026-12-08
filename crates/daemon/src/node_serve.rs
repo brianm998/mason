@@ -371,6 +371,10 @@ pub struct Readings {
     /// Free units of the `compile` slot, from the node's own broker. `None`: not known.
     pub compile_free: Option<u32>,
     pub disk_free_gb: Option<u64>,
+    /// Memory pressure level (macOS 1 normal, 2 warning, 4 critical). `None`: not known.
+    pub mem_pressure: Option<u32>,
+    /// Swap in use, MB. `None`: not known.
+    pub swap_used_mb: Option<u64>,
     /// The path the data-folder reading is of, for the message ("" when not known).
     pub disk_path: String,
     /// The other volumes jobs write to, one per volume, each with a reading or without one.
@@ -457,6 +461,25 @@ pub fn why_not(r: &Readings, s: &NodeSettings) -> Option<String> {
             s.max_other_cpu_pct
         ));
     }
+    if let Some(l) = r
+        .mem_pressure
+        .filter(|l| *l > crate::node_mem::NORMAL_PRESSURE)
+    {
+        return Some(format!(
+            "memory pressure is {} (level {l}; new jobs wait for normal)",
+            if l >= 4 { "critical" } else { "high" }
+        ));
+    }
+    if let Some(mb) = r
+        .swap_used_mb
+        .filter(|mb| s.max_swap_used_gb > 0 && *mb > s.max_swap_used_gb * 1024)
+    {
+        return Some(format!(
+            "{:.1} GB of swap in use (limit {} GB)",
+            mb as f64 / 1024.0,
+            s.max_swap_used_gb
+        ));
+    }
     if r.jobs_running >= s.max_jobs {
         return Some(format!("all {} job slots are in use", s.max_jobs));
     }
@@ -493,6 +516,22 @@ pub fn why_not(r: &Readings, s: &NodeSettings) -> Option<String> {
 /// Other work's share of the CPU: the whole machine's use less what this node's own jobs use.
 pub fn other_cpu(total_pct: Option<u32>, jobs_pct: u32) -> Option<u32> {
     total_pct.map(|t| t.saturating_sub(jobs_pct))
+}
+
+/// The memory readings, taken at most every 5 s (a test's override is read each time).
+fn memory_now() -> crate::node_mem::Memory {
+    static CACHE: Mutex<Option<(std::time::Instant, crate::node_mem::Memory)>> = Mutex::new(None);
+    let overridden = std::env::var_os("MASON_TEST_SWAP_USED_MB").is_some()
+        || std::env::var_os("MASON_TEST_MEM_PRESSURE").is_some();
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, m)) = *g {
+        if !overridden && at.elapsed() < Duration::from_secs(5) {
+            return m;
+        }
+    }
+    let m = crate::node_mem::read();
+    *g = Some((std::time::Instant::now(), m));
+    m
 }
 
 fn pressure_now() -> Option<u32> {
@@ -717,6 +756,7 @@ struct Gathered {
     disk_free_gb: Option<u64>,
     other_disks: Vec<VolumeFree>,
     switch: Switch,
+    memory: crate::node_mem::Memory,
 }
 
 /// A daemon whose CPU is injected is a test's: it never reads the machine's real heat, disk or
@@ -826,6 +866,7 @@ fn gather(d: &Daemon, s: &NodeSettings, jobs_running: u32) -> Gathered {
     // the jobs' process trees.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
     let other = other_cpu(cpu_pct, d.node.jobs.cpu_pct(cores));
+    let memory = memory_now();
     Gathered {
         readings: Readings {
             switch_on: switch.on,
@@ -834,6 +875,8 @@ fn gather(d: &Daemon, s: &NodeSettings, jobs_running: u32) -> Gathered {
             other_cpu_pct: other,
             compile_free: slot("compile").map(|(f, _)| f),
             disk_free_gb,
+            mem_pressure: memory.pressure,
+            swap_used_mb: memory.swap_used_mb,
             disk_path,
             other_disks: other_disks.clone(),
             held: held_now(d, jobs_running),
@@ -847,6 +890,7 @@ fn gather(d: &Daemon, s: &NodeSettings, jobs_running: u32) -> Gathered {
         disk_free_gb,
         other_disks,
         switch,
+        memory,
     }
 }
 
@@ -907,6 +951,12 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
         "build_dirs": d.node.jobs.build_dirs(),
         "jobs": {"running": jobs_running, "max": s.max_jobs},
         "disk_free_gb": g.disk_free_gb,
+        "memory": {
+            "pressure": g.memory.pressure,
+            "swap_used_mb": g.memory.swap_used_mb,
+            "max_swap_used_gb": s.max_swap_used_gb,
+        },
+        "leftovers_stopped": d.node.jobs.leftovers_stopped(),
         "disks": g.other_disks.iter().map(|v| json!({
             "path": v.path, "free_gb": v.free_gb,
             "needs_gb": if v.strict { s.min_disk_free_gb } else { s.min_other_disk_free_gb },
@@ -1891,7 +1941,35 @@ mod tests {
             disk_path: String::new(),
             other_disks: vec![],
             held: None,
+            ..Readings::default()
         }
+    }
+
+    #[test]
+    fn memory_readings_refuse_and_unknown_ones_never_do() {
+        let s = NodeSettings::default(); // 4 GB of swap
+        let with = |p: Option<u32>, mb: Option<u64>| Readings {
+            mem_pressure: p,
+            swap_used_mb: mb,
+            ..ok()
+        };
+        assert_eq!(why_not(&with(Some(1), Some(4096)), &s), None);
+        assert_eq!(why_not(&with(None, None), &s), None);
+        let w = why_not(&with(Some(2), None), &s).unwrap();
+        assert!(w.contains("memory pressure"), "{w}");
+        assert!(why_not(&with(Some(4), None), &s)
+            .unwrap()
+            .contains("critical"));
+        let w = why_not(&with(Some(1), Some(7782)), &s).unwrap();
+        assert!(
+            w.contains("7.6 GB of swap") && w.contains("limit 4 GB"),
+            "{w}"
+        );
+        let off = NodeSettings {
+            max_swap_used_gb: 0,
+            ..s
+        };
+        assert_eq!(why_not(&with(Some(1), Some(99_999)), &off), None);
     }
 
     #[test]

@@ -723,6 +723,12 @@ struct LandingPage: View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text("Landing").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
             if let l = model.landing {
+                if let d = LandingCards.drainLine(l) {
+                    Text(d).font(theme.body()).foregroundStyle(theme.attention)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, theme.spacingLarge)
+                        .accessibilityIdentifier("landing:drain")
+                }
                 if !l.note.isEmpty {
                     Text(l.note).font(theme.body()).foregroundStyle(l.frozen ? theme.attention : theme.muted)
                         .padding(.horizontal, theme.spacingLarge)
@@ -823,6 +829,11 @@ struct ProjectLandingCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(card.project).font(theme.title())
+            if let h = LandingCards.drainHold(card) {
+                Text(h).font(theme.body()).foregroundStyle(theme.attention)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("landing-drain:\(card.project)")
+            }
             ForEach(card.freezes, id: \.project) { f in
                 VStack(alignment: .leading, spacing: theme.spacingSmall) {
                     LinkedText(model: model, text: "Frozen: \(f.reason)", color: theme.attention)

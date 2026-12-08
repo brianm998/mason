@@ -1541,6 +1541,7 @@ fn row_json(row: &mason_store::NodeRow, v: &View, cfg: &NodesCfg, goal: Option<&
         "cpu_pct": s["cpu_pct"], "other_cpu_pct": s["other_cpu_pct"],
         "thermal": s["thermal"], "slots": s["slots"], "jobs": s["jobs"],
         "disk_free_gb": s["disk_free_gb"], "disks": s["disks"],
+        "memory": s["memory"], "leftovers_stopped": s["leftovers_stopped"],
         "disks_unreadable": s["disks_unreadable"], "toolchains": s["toolchains"],
         "needs": s["needs"],
         "settings": cfg.settings_for(&row.name).to_json(),

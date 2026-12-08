@@ -10,8 +10,10 @@ pub mod commands;
 pub mod downloads;
 pub mod fix;
 pub mod githost;
+pub mod plans;
 pub mod runner;
 pub mod version;
+pub mod view;
 
 use mason_core::*;
 use mason_engine::World;

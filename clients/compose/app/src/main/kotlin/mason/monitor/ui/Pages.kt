@@ -48,7 +48,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Home -> HomePage(model)
             is Page.Task -> TaskDetailPage(model, p.id)
             Page.Landing -> LandingPage(model)
-            Page.Usage -> UsagePage(model)
+            Page.Usage -> ProvidersPage(model)
             Page.Pipeline -> EditorPage(model)
             Page.Health -> HealthPage(model)
             Page.Settings -> SettingsPage(model)
@@ -572,6 +572,7 @@ fun LandingPage(model: MonitorModel) {
     Scrolling(model) {
         Text("Landing", style = theme.title())
         model.landing?.let { l ->
+            LandingCards.drainLine(l)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain")) }
             if (l.note.isNotEmpty()) Text(l.note, style = theme.body(color = if (l.frozen) theme.attention else theme.muted))
             l.modes.forEach { Text(it, style = theme.body(color = theme.muted)) }
             // One line per project: tracker off, polling with counts, or stopped with why.
@@ -660,17 +661,6 @@ fun batchCiFailed(ci: mason.v1.BatchCi): Boolean = ci.workflows.any { it.failed 
 /** The run's address, only if it is http or https. */
 fun batchCiUrl(ci: mason.v1.BatchCi): String? =
     ci.url.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-
-@Composable
-fun UsagePage(model: MonitorModel) {
-    val theme = LocalTheme.current
-    Scrolling(model) {
-        Text("LLM usage", style = theme.title())
-        model.usage?.providers?.forEach { UsageAccount(it) }
-        model.usage?.note?.let { Text(it, style = theme.body(color = theme.muted)) }
-        SessionStepper(model)
-    }
-}
 
 /** The text of a window's percentage, worded as the conformance runner words it. */
 fun windowPercentText(w: mason.v1.UsageWindow): String = when {

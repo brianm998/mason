@@ -182,6 +182,8 @@ pub struct Runtime {
     pub(crate) quiet: Mutex<BTreeMap<String, mason_core::full_test::QuietTimer>>,
     /// How the next run of a schedule was triggered, and whether it is forced.
     pub(crate) triggers: Mutex<BTreeMap<String, (String, bool)>>,
+    /// The one-line outlook of each release schedule, by row name (task 1699).
+    pub(crate) outlooks: Mutex<BTreeMap<String, String>>,
     /// The full test a batch last asked each schedule for, by row name (s1471). In memory: after
     /// a restart the record of full tests still keeps a tested tip from a second run.
     pub(crate) asked: Mutex<BTreeMap<String, crate::ci_schedule::Asked>>,
@@ -256,6 +258,8 @@ pub fn tick(d: &Arc<Daemon>) {
                 crate::ci_schedule::is_due(&row, &spec, now)
             } else if spec.kind == "command" {
                 crate::command_schedule::due(&row, &spec, now)
+            } else if spec.kind == "release" {
+                crate::release_schedule::due(d, p, &spec, &row, now)
             } else {
                 due(Some(row.last_run), now, row.every_ms)
             };
@@ -315,7 +319,7 @@ fn spawn_job(d: &Arc<Daemon>, name: String, job: Job) {
     }
 }
 
-fn set_trigger(d: &Daemon, name: &str, trigger: &str) {
+pub(crate) fn set_trigger(d: &Daemon, name: &str, trigger: &str) {
     d.intro
         .triggers
         .lock()
@@ -1909,6 +1913,7 @@ pub fn health(d: &Daemon) -> Value {
                 "follow": crate::ci_schedule::follow_view(r),
                 "full": crate::ci_schedule::full_view_of_row(d, r),
                 "command": crate::command_schedule::view(d, r),
+                "release_outlook": crate::release_schedule::outlook_of(d, r),
             })
         })
         .collect();
