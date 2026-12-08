@@ -115,6 +115,8 @@ mod tests {
         assert_eq!(marker_path("note: X-RESULTS /a"), None);
     }
 
+    // Symlinks use std::os::unix, so this test is Unix-only.
+    #[cfg(unix)]
     #[test]
     fn files_under_the_slot_are_copied_and_others_are_not() {
         let t = tempfile::tempdir().unwrap();
