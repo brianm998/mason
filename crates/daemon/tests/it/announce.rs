@@ -101,15 +101,18 @@ fn created(d: &Arc<Daemon>, build: u64) -> ProjectId {
     pid
 }
 
-fn outcome(d: &Arc<Daemon>, pid: ProjectId, build: u64, o: ReleaseOutcome) {
-    d.emit(EventKind::ReleaseOutcomeRecorded {
+fn outcome_event(pid: ProjectId, build: u64, o: ReleaseOutcome) -> EventKind {
+    EventKind::ReleaseOutcomeRecorded {
         project: pid,
         train: "app".into(),
         build,
         outcome: o,
         errors: vec![],
-    })
-    .unwrap();
+    }
+}
+
+fn outcome(d: &Arc<Daemon>, pid: ProjectId, build: u64, o: ReleaseOutcome) {
+    d.emit(outcome_event(pid, build, o)).unwrap();
 }
 
 fn visibility(d: &Arc<Daemon>, pid: ProjectId, build: u64, v: ReleaseVisibility) {
@@ -183,13 +186,14 @@ fn a_ready_tag_posts_once_across_a_replay() {
     wait_for("the dedupe file", || {
         announce::announced(&d.cfg.data_dir).contains("ready:scratch:v1.2.0-1")
     });
-    outcome(&d, pid, 1, ReleaseOutcome::Ready);
+    // The ledger refuses a second outcome, so the replay is the hook seen again.
+    announce::after_emit(&d, &outcome_event(pid, 1, ReleaseOutcome::Ready));
     settled(&d);
     assert_eq!(count(&got), 1, "the same tag is not announced twice");
     // A restart keeps the dedupe file.
     drop(d);
     let d2 = s.start();
-    outcome(&d2, pid, 1, ReleaseOutcome::Ready);
+    announce::after_emit(&d2, &outcome_event(pid, 1, ReleaseOutcome::Ready));
     settled(&d2);
     assert_eq!(count(&got), 1, "nor after a restart");
 }
