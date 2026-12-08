@@ -2951,12 +2951,10 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         },
                         "batch_tests": match crate::landing::load_config(&d2, *pid)
                             .ok()
-                            .and_then(|c| crate::landing::batch_gate(&d2, p, &c))
+                            .map(|c| c.narrows())
                         {
-                            None => json!("whole suite"),
-                            Some(mason_core::full_test::Gate::Narrow) => json!("narrowed to the batch's tests; the scheduled full test is the backstop"),
-                            Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the red tests of the last full test: {}", mason_core::full_test::backing_text(&red))),
-                            Some(mason_core::full_test::Gate::Whole(why) | mason_core::full_test::Gate::WholeUntilNewer(why)) => json!(format!("whole suite: {why}")),
+                            Some(true) => json!("narrowed to the batch's tests by changed files and measured coverage; the scheduled full test is the backstop"),
+                            _ => json!("whole suite"),
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
                         "running_batches": d2.landing().running_batches(*pid),

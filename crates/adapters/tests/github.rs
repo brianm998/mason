@@ -1596,3 +1596,159 @@ fn trigger_dispatches_when_no_run_exists_or_the_one_there_was_cancelled() {
     assert_eq!(posts(&g).len(), 1);
     assert!(g.http.unused().is_empty());
 }
+
+// ---- a half of a split red batch is judged by the red jobs alone --------------------------------
+
+fn focus_script(
+    run_status: &str,
+    jobs: serde_json::Value,
+    extra: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut v = vec![
+        json!({"method": "GET", "url": "/actions/runs?head_sha=sha1", "response": ok(json!({
+            "workflow_runs": [{"id": 5, "name": "pr-gate", "status": run_status,
+                "conclusion": null, "head_branch": "mason/ci/t-1"}]}))}),
+        json!({"method": "GET", "url": "/actions/runs/5/jobs?filter=latest&per_page=100",
+            "response": ok(json!({ "jobs": jobs }))}),
+    ];
+    v.extend(extra);
+    serde_json::Value::Array(v)
+}
+
+fn focus(g: &Gh) -> FocusVerdict {
+    g.gh.focus_verdict("sha1", "mason/ci/t-1", &["star tests".to_string()])
+        .unwrap()
+}
+
+#[test]
+fn a_focused_run_is_green_once_the_red_job_passed_whatever_else_is_running_or_red() {
+    use serde_json::json;
+    let g = judged_gh(
+        focus_script(
+            "in_progress",
+            json!([
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "failure"},
+                {"id": 2, "name": "star tests", "status": "completed", "conclusion": "success"},
+                {"id": 3, "name": "gui", "status": "in_progress", "conclusion": null}]),
+            vec![],
+        ),
+        false,
+    );
+    assert_eq!(focus(&g), FocusVerdict::Green);
+    // Nothing is cancelled and no log is read: the caller cancels the run it has an answer for.
+    assert!(g.http.requests().iter().all(|r| !r.url.contains("/cancel")));
+    assert!(g.http.requests().iter().all(|r| !r.url.contains("/logs")));
+    assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
+}
+
+#[test]
+fn a_focused_run_waits_while_the_red_job_runs() {
+    use serde_json::json;
+    let g = judged_gh(
+        focus_script(
+            "in_progress",
+            json!([
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "star tests", "status": "in_progress", "conclusion": null}]),
+            vec![],
+        ),
+        false,
+    );
+    let FocusVerdict::Pending(detail) = focus(&g) else {
+        panic!("not pending");
+    };
+    assert_eq!(detail[0].jobs.total, 2);
+}
+
+#[test]
+fn a_focused_run_is_red_when_the_red_job_fails_for_the_changes_reason() {
+    use serde_json::json;
+    let g = judged_gh(
+        focus_script(
+            "in_progress",
+            json!([
+                {"id": 2, "name": "star tests", "status": "completed", "conclusion": "failure",
+                 "steps": [{"name": "t", "conclusion": "failure"}]}]),
+            vec![json!({"method": "GET", "url": "/actions/jobs/2/logs",
+                "response": ok(json!("FAILED test_paint: but was: <[painter.testpaint]>"))})],
+        ),
+        false,
+    );
+    let FocusVerdict::Red(jobs) = focus(&g) else {
+        panic!("not red");
+    };
+    assert_eq!(jobs[0].job, "star tests");
+    assert_eq!(jobs[0].infra, None);
+}
+
+#[test]
+fn a_cancelled_skipped_or_missing_red_job_is_not_verified_and_never_a_red() {
+    use serde_json::json;
+    // Judging logs is off: a cancelled job is infrastructure all the same.
+    for (conclusion, why) in [
+        ("cancelled", "never got a runner"),
+        ("timed_out", "timed out"),
+        ("startup_failure", "failed to start"),
+        ("skipped", "skipped"),
+    ] {
+        let g = judged_gh(
+            focus_script(
+                "in_progress",
+                json!([{"id": 2, "name": "star tests", "status": "completed", "conclusion": conclusion}]),
+                vec![],
+            ),
+            false,
+        );
+        let FocusVerdict::NotVerified(jobs) = focus(&g) else {
+            panic!("{conclusion}: not 'not verified'");
+        };
+        assert_eq!(jobs[0].infra.as_deref(), Some(why), "{conclusion}");
+    }
+    // The run is over and the job was never listed: it never ran.
+    let g = judged_gh(
+        focus_script(
+            "completed",
+            json!([{"id": 1, "name": "lint", "status": "completed", "conclusion": "success"}]),
+            vec![],
+        ),
+        false,
+    );
+    let FocusVerdict::NotVerified(jobs) = focus(&g) else {
+        panic!("not 'not verified'");
+    };
+    assert_eq!(jobs[0].infra.as_deref(), Some("never ran"));
+}
+
+#[test]
+fn a_run_that_failed_to_start_is_infrastructure_though_it_lists_no_job() {
+    use serde_json::json;
+    let g = judged_gh(
+        json!([
+            {"method": "GET", "url": "/actions/runs?head_sha=sha1", "response": ok(json!({
+                "workflow_runs": [{"id": 5, "name": "pr-gate", "status": "completed",
+                    "conclusion": "startup_failure"}]}))},
+            {"method": "GET", "url": "/actions/runs/5/jobs", "response": ok(json!({"jobs": []}))}]),
+        false,
+    );
+    let jobs = jobs_of(g.gh.status("sha1").unwrap());
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].infra.as_deref(), Some("failed to start"));
+}
+
+#[test]
+fn a_cancelled_job_is_infrastructure_even_when_logs_are_not_judged() {
+    let g = judged_gh(red_script(&[(11, "macOS", "cancelled")], vec![]), false);
+    let jobs = jobs_of(g.gh.status("sha1").unwrap());
+    assert!(jobs[0].infra.is_some());
+    // A failure is still the change's unless its log is judged.
+    let g = judged_gh(
+        red_script(
+            &[(11, "Linux", "failure")],
+            vec![(11, ok(serde_json::json!("Runner lost communication")))],
+        ),
+        false,
+    );
+    let jobs = jobs_of(g.gh.status("sha1").unwrap());
+    assert_eq!(jobs[0].infra, None);
+}
