@@ -573,6 +573,7 @@ swift = "done"
 compose = "todo"
 ios = "done"
 android = "todo"
+platform_reason = "The Compose monitor's Intake page is not on develop yet (s2144); compose becomes done when it lands"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.task-release]
