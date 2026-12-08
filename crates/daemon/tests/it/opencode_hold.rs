@@ -2,7 +2,8 @@
 
 //! A project on the opencode adapter, driven by `fake-opencode`: a 429 with a `retry-after`
 //! becomes an account hold that carries the reset, the task waits without failing, and it
-//! lands once the account is released (task 1637). No network, no real CLI.
+//! lands once the account is released (task 1637). The release waits for the session to
+//! record its wait, so it cannot clear the hold between the session's two writes of it. No network, no real CLI.
 
 #![cfg(unix)]
 
@@ -48,7 +49,9 @@ fn a_429_from_opencode_is_an_account_hold_with_its_reset_and_the_task_still_land
             .unwrap_or_default()
             .into_iter()
             .find(|h| h.kind == "limit");
-        let seen = hold.is_some();
+        // The session writes the hold twice (usage snapshot, then session end); the wait is
+        // recorded after both, so release only once it is there.
+        let seen = hold.is_some() && d.provider_waits.get(t.0).is_some();
         if seen {
             *found.borrow_mut() = hold;
         }
