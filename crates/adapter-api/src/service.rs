@@ -412,8 +412,13 @@ pub enum Listing {
 pub trait TrackerAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn capabilities(&self) -> TrackerCaps;
-    /// Open and recently closed items, conditionally on `etag`.
+    /// Every open item, and the items closed since the last listing, conditionally on `etag`.
     fn list(&self, etag: Option<&str>) -> Result<Listing, ApiError>;
+    /// The page cap, when the last `list` stopped at it with open items unread. The caller
+    /// raises an attention item that names it.
+    fn page_cap_hit(&self) -> Option<usize> {
+        None
+    }
     /// Mirror a state change out (best effort: the caller ignores failure).
     fn mirror(&self, item: &Item, note: &str) -> Result<(), ApiError>;
     fn close(&self, item: &Item, note: &str) -> Result<(), ApiError>;
