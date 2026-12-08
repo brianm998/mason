@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
+import MasonProtocol
 import MonitorCore
 import SwiftUI
 import XCTest

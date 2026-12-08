@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import MasonProtocol
 
 /// One answer to "can this account take a session": the daemon's `availability` word.
 public enum ProviderAvailability: String, Equatable, Sendable {
