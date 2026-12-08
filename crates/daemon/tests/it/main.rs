@@ -206,6 +206,7 @@ mod suite_budget;
 mod suite_builds;
 mod suite_github;
 mod suites_schedule;
+mod skip_keeps_cheap;
 mod sweep;
 mod takeover_drain;
 mod targets;

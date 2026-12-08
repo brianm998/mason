@@ -202,6 +202,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = {}
 
 # The landing `lint` tier's shell guards, in the test step too (2026-11-22): a batch whose lint went
@@ -242,6 +243,7 @@ pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
 min_tests = 1
 level = "unit"
+keep_on_skip = true
 uses = { compile = 1 }
 
 # Run by the landing `lint` tier (.mason/landing.toml) over every batch, not by the test step: six
