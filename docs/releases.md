@@ -237,6 +237,20 @@ and `mason release downloads <project> [--train T] [--by ...] [--release TAG] [-
 turn the download snapshots into totals per release and asset, a "before tracking began" figure,
 and UTC buckets by platform. History starts at the first snapshot; see decision 1786.
 
+## Announcements
+
+Optional, per train, in the project's registration file (not the repository):
+
+```
+[announce.<train>]
+webhook = "env:RELEASE_HOOK"   # or "file:/path"; a literal URL is refused
+ready = true                   # post when the build is ready for testers (default false)
+public = true                  # post when the build is recorded as public (default false)
+format = "text"                # "text" (Slack, Teams) or "discord"
+```
+
+One post per tag and kind (`announced.json` in the data directory). See decision 1826.
+
 ## Failures and the release-fix loop
 
 A build that ends red has a class: `gate-refused`, `build-red`, `signing`, `upload`,
