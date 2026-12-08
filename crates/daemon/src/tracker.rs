@@ -56,6 +56,13 @@ pub struct Hub {
     records: Mutex<HashMap<ProjectId, PollRecord>>,
     /// Open issues that are not (or not rightly) tasks, with why, as of the last pass.
     pending: Mutex<HashMap<ProjectId, Vec<Waiting>>>,
+    /// Open issues MASON did not take that the owner may want to look at, as of the last pass.
+    candidates: Mutex<HashMap<ProjectId, Vec<Candidate>>>,
+    /// Candidates alerted since this daemon started, so the alert stands while they are
+    /// candidates. Whether one was ever alerted is the store's `intake_alerts`.
+    intake_new: Mutex<HashMap<ProjectId, BTreeSet<u64>>>,
+    /// Each tracker token's own account, as the adapter last said it.
+    own_logins: Mutex<HashMap<ProjectId, String>>,
     /// Priorities the owner set with `mason task priority` that the tracker has
     /// not been told yet (project, issue number, priority). Until it is told, a
     /// listing that still carries the old label does not take the task's
@@ -108,6 +115,22 @@ pub struct PollRecord {
     pub error: Option<String>,
 }
 
+/// An open issue that MASON did not take and the owner may want to (intake).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub url: String,
+    /// Why it was not admitted.
+    pub reason: String,
+    /// Filed by someone other than the owner.
+    pub outsider: bool,
+}
+
 /// An issue the tracker could not import (or whose task is gone), and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
@@ -131,7 +154,17 @@ pub struct Summary {
     pub imported: usize,
     pub updated: usize,
     pub closed: usize,
+    /// Everything not taken and not waiting: the sum of `candidates`, `filtered`, `dismissed`
+    /// and `gone`, plus the issues that wait on a blocker.
     pub ignored: usize,
+    /// Open issues listed for the owner (intake candidates).
+    pub candidates: usize,
+    /// Open issues an `ignore_*` rule, a bot or the token's own account kept off the list.
+    pub filtered: usize,
+    /// Issues the owner dismissed from intake.
+    pub dismissed: usize,
+    /// Closed issues that were never imported.
+    pub gone: usize,
     /// Imported issues that did not change since the last look.
     pub unchanged: usize,
     /// Issues a limit (or the cooldown) kept from being imported.
@@ -205,6 +238,10 @@ impl Hub {
             updated: 0,
             closed: 0,
             ignored: last.ignored,
+            candidates: last.candidates,
+            filtered: last.filtered,
+            dismissed: last.dismissed,
+            gone: last.gone,
             unchanged: last.unchanged + last.imported + last.updated + last.adopted,
             refused: last.refused,
             adopted: 0,
@@ -264,6 +301,16 @@ impl Hub {
             .unwrap_or_default()
     }
 
+    /// The intake candidates as of the last pass, by number.
+    pub fn candidates(&self, p: ProjectId) -> Vec<Candidate> {
+        self.candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn stopped(&self, p: ProjectId) -> Option<String> {
         self.pollers
             .lock()
@@ -299,6 +346,9 @@ pub fn state_json(d: &Daemon, pid: ProjectId) -> serde_json::Value {
         "error": rec.as_ref().and_then(|r| r.error.clone()),
         "imported": rec.as_ref().map(|r| r.summary.imported),
         "ignored": rec.as_ref().map(|r| r.summary.ignored),
+        "candidates": rec.as_ref().map(|r| r.summary.candidates),
+        "filtered": rec.as_ref().map(|r| r.summary.filtered),
+        "dismissed": rec.as_ref().map(|r| r.summary.dismissed),
         "unchanged": rec.as_ref().map(|r| r.summary.unchanged),
         "waiting_slot": rec.as_ref().map(|r| r.summary.refused),
     })
@@ -480,6 +530,13 @@ pub fn poll_once(
             }
             m
         });
+        if let Some(l) = adapter.own_login() {
+            d.tracker
+                .own_logins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid, l);
+        }
         summary = sync_with_rule(
             d,
             pid,
@@ -520,11 +577,7 @@ fn carries(it: &Item, label: &str) -> bool {
 /// The one rule for whether MASON takes an issue: the owner's issue or a labelled one,
 /// or with `require_label` only a labelled one, whoever filed it.
 fn admitted(owner: bool, labeled: bool, require_label: bool) -> bool {
-    if require_label {
-        labeled
-    } else {
-        owner || labeled
-    }
+    mason_core::intake::admitted(owner, labeled, require_label)
 }
 
 fn by_owner(d: &Daemon, it: &Item) -> bool {
@@ -601,6 +654,138 @@ fn find_cycle(edges: &BTreeMap<u64, Vec<u64>>) -> Option<Vec<u64>> {
         }
     }
     None
+}
+
+/// The intake pass: every open issue that is not a task and is not admitted is a candidate
+/// (listed, with why) or filtered (counted). One alert for each new outsider candidate,
+/// ever: what was alerted is in the store, so a restart does not announce them again.
+fn intake_pass(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    label: &str,
+    require_label: bool,
+    items: &[Item],
+    rows: &HashMap<u64, TrackerItemRow>,
+    sum: &mut Summary,
+) {
+    use mason_core::intake::{classify, Class, Facts, Rules};
+    let Some(p) = d.project(pid) else { return };
+    let (ign_labels, ign_authors): (&[String], &[String]) = p
+        .services
+        .tracker
+        .as_ref()
+        .map_or((&[], &[]), |t| (&t.ignore_labels, &t.ignore_authors));
+    let own = d
+        .tracker
+        .own_logins
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pid)
+        .cloned();
+    let rules = Rules {
+        label,
+        require_label,
+        ignore_labels: ign_labels,
+        ignore_authors: ign_authors,
+        own_login: own.as_deref(),
+    };
+    let mut found: Vec<Candidate> = vec![];
+    for it in items.iter().filter(|i| !i.is_pr && i.open) {
+        if rows.contains_key(&it.number) {
+            continue;
+        }
+        let owner = by_owner(d, it);
+        let facts = Facts {
+            author: &it.author,
+            labels: &it.labels,
+            by_owner: owner,
+        };
+        match classify(&facts, &rules) {
+            Class::Admitted => {}
+            Class::Filtered(_) => sum.filtered += 1,
+            Class::Candidate(reason) => found.push(Candidate {
+                number: it.number,
+                title: it.title.clone(),
+                author: it.author.clone(),
+                labels: it.labels.clone(),
+                created_ms: it.created_ms,
+                updated_ms: it.updated_ms,
+                url: if it.url.is_empty() {
+                    issue_url(d, pid, it.number)
+                } else {
+                    it.url.clone()
+                },
+                reason,
+                outsider: !owner,
+            }),
+        }
+    }
+    found.sort_by_key(|c| c.number);
+    sum.candidates = found.len();
+
+    // One alert per outsider candidate that was never alerted, ever.
+    let alerted = d.store.intake_alerted(&p.id).unwrap_or_default();
+    let fresh: Vec<&Candidate> = found
+        .iter()
+        .filter(|c| c.outsider && !alerted.contains(&c.number))
+        .collect();
+    let now = crate::daemon::now_ms();
+    let mut live = d
+        .tracker
+        .intake_new
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let standing = live.entry(pid).or_default();
+    let mut newly: BTreeSet<u64> = BTreeSet::new();
+    for c in &fresh {
+        if d.store.put_intake_alert(&p.id, c.number, now).is_ok() {
+            newly.insert(c.number);
+        }
+    }
+    // The alert says the latest new ones; it stands until they are no longer candidates.
+    if !newly.is_empty() {
+        *standing = newly;
+    }
+    standing.retain(|n| found.iter().any(|c| c.number == *n));
+    let text = {
+        let shown: Vec<&Candidate> = found
+            .iter()
+            .filter(|c| standing.contains(&c.number))
+            .collect();
+        match shown.as_slice() {
+            [] => None,
+            [c] => Some(format!(
+                "{}: new issue #{} from {}: {}",
+                p.id, c.number, c.author, c.title
+            )),
+            many => Some(format!(
+                "{}: {} new issues from outside ({}); see `mason intake list`",
+                p.id,
+                many.len(),
+                ids(&many.iter().map(|c| c.number).collect::<Vec<_>>())
+            )),
+        }
+    };
+    drop(live);
+    match text {
+        Some(t) => d.landing().raise(pid, "intake-new", "notice", &t),
+        None => d.landing().clear(pid, "intake-new"),
+    }
+    d.tracker
+        .candidates
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pid, found);
+}
+
+/// The issue's page on github.com, when the tracker is GitHub's own; empty otherwise.
+fn issue_url(d: &Daemon, pid: ProjectId, n: u64) -> String {
+    d.project(pid)
+        .and_then(|p| p.services.tracker.as_ref())
+        .filter(|t| t.api.trim_end_matches('/') == "https://api.github.com")
+        .map_or_else(String::new, |t| {
+            format!("https://github.com/{}/issues/{n}", t.repo)
+        })
 }
 
 /// Apply a listing: import, edit, close, and carry dependencies. (The rules in
@@ -819,21 +1004,27 @@ pub fn sync_with_rule(
 
     // New issues, in dependency order: repeat until a pass imports nothing.
     let mut waiting: Vec<&Item> = vec![];
-    let mut candidates: Vec<&Item> = vec![];
+    let mut importable: Vec<&Item> = vec![];
     for it in items.iter().filter(|i| !i.is_pr) {
         if rows.contains_key(&it.number) {
             continue;
         }
-        if !it.open || !admitted(by_owner(d, it), carries(it, label), require_label) {
+        if !it.open {
+            sum.ignored += 1;
+            sum.gone += 1;
+            continue;
+        }
+        if !admitted(by_owner(d, it), carries(it, label), require_label) {
             sum.ignored += 1;
             continue;
         }
-        candidates.push(it);
+        importable.push(it);
     }
+    intake_pass(d, pid, label, require_label, items, &rows, &mut sum);
     loop {
         let mut progress = false;
         waiting.clear();
-        for it in &candidates {
+        for it in &importable {
             if rows.contains_key(&it.number) {
                 continue;
             }
@@ -1241,6 +1432,7 @@ pub fn mirror_out(d: &Arc<Daemon>, pid: ProjectId, adapter: &dyn TrackerAdapter)
             author: String::new(),
             open: row.open,
             is_pr: false,
+            ..Default::default()
         };
         let r = if close && row.open {
             adapter.close(&item, &note)

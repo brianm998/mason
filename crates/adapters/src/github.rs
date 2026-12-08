@@ -72,6 +72,8 @@ pub struct GitHub {
     pub infra: Option<Vec<String>>,
     /// The repository's workflows, by id and by file path, read once and again on a miss.
     names: Arc<std::sync::Mutex<WorkflowNames>>,
+    /// The token's own account, kept once it has been read.
+    login: Arc<std::sync::OnceLock<String>>,
     /// The open pages of the last listing (ETag and items), for a page that answers 304.
     pages: Arc<std::sync::Mutex<KeptPages>>,
     /// Set to the cap when the last listing stopped at it.
@@ -187,6 +189,7 @@ impl GitHub {
             workflow: None,
             infra: None,
             names: Default::default(),
+            login: Default::default(),
             pages: Default::default(),
             cap_hit: Default::default(),
             last_read: Default::default(),
@@ -351,6 +354,21 @@ impl GitHub {
             url: url.filter(|u| !u.is_empty()).map(String::from),
         }
     }
+}
+
+/// Is this run one of the configured workflow `w` (a file name such as `ci.yml`, or an id)?
+fn is_workflow(run: &Value, w: &str) -> bool {
+    if run["workflow_id"]
+        .as_u64()
+        .is_some_and(|id| id.to_string() == w)
+    {
+        return true;
+    }
+    // `path` on a run can carry `@ref` for a reusable workflow: keep the file part.
+    run["path"].as_str().is_some_and(|p| {
+        let file = p.split('@').next().unwrap_or(p);
+        file == w || file.rsplit('/').next() == Some(w)
+    })
 }
 
 /// May MASON cancel this run? Only one on a `mason/ci/**` or `mason/run/**` ref that is not a
@@ -682,6 +700,18 @@ impl TrackerAdapter for GitHub {
         }
     }
 
+    fn own_login(&self) -> Option<String> {
+        if let Some(l) = self.login.get() {
+            return Some(l.clone());
+        }
+        let v = self
+            .json(Request::get(&format!("{}/user", self.api)))
+            .ok()?;
+        let l = v["login"].as_str()?.to_string();
+        let _ = self.login.set(l.clone());
+        Some(l)
+    }
+
     fn blocked_by(&self, number: u64) -> Result<Vec<Blocker>, ApiError> {
         let v = self.json(Request::get(&self.url(&format!(
             "/issues/{number}/dependencies/blocked_by?per_page=100"
@@ -914,6 +944,9 @@ fn item_of(v: &Value) -> Item {
         author: v["user"]["login"].as_str().unwrap_or_default().to_string(),
         open: v["state"] == "open",
         is_pr: v.get("pull_request").is_some(),
+        created_ms: iso_ms(v["created_at"].as_str().unwrap_or_default()),
+        updated_ms: iso_ms(v["updated_at"].as_str().unwrap_or_default()),
+        url: v["html_url"].as_str().unwrap_or_default().to_string(),
     }
 }
 
@@ -1150,8 +1183,46 @@ impl BuildSystemAdapter for GitHub {
     /// A push to `mason/ci/**` starts the workflow by itself; with a workflow
     /// configured it is also dispatched on the ref. Either way the run is
     /// found by its commit, so the id is the commit.
+    ///
+    /// A run of that workflow already on exactly this branch for exactly this commit (still
+    /// going, or finished with a verdict) is adopted: nothing is dispatched and nothing is
+    /// cancelled, so a daemon that restarts mid-landing goes on waiting for the run it had
+    /// instead of starting a 30-minute CI over. Unfinished runs on the branch for another
+    /// commit are stale and are cancelled first, as before.
     fn trigger(&self, git_ref: &str, sha: &str) -> Result<String, ApiError> {
         if let Some(w) = &self.workflow {
+            let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+            if branch.starts_with("mason/ci/") && !sha.is_empty() {
+                let v = self.json(Request::get(
+                    &self.url(&format!("/actions/runs?branch={branch}&per_page=100")),
+                ))?;
+                let mut adopt = false;
+                for r in v["workflow_runs"].as_array().into_iter().flatten() {
+                    if r["head_branch"].as_str() != Some(branch) || !is_workflow(r, w) {
+                        continue;
+                    }
+                    if r["head_sha"].as_str() == Some(sha) {
+                        // A run cancelled earlier is no verdict to wait on.
+                        adopt |= r["status"] != "completed"
+                            || !matches!(
+                                r["conclusion"].as_str(),
+                                Some("cancelled" | "stale" | "startup_failure")
+                            );
+                    } else if r["status"] != "completed" && may_cancel(r) {
+                        if let Some(id) = r["id"].as_u64() {
+                            // Best effort: a stale run that stays costs minutes, not a verdict.
+                            let _ = self.cancel_own_run(&ActionRun {
+                                id,
+                                branch: branch.to_string(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                if adopt {
+                    return Ok(sha.to_string());
+                }
+            }
             self.send(Request::post(
                 &self.url(&format!("/actions/workflows/{w}/dispatches")),
                 &Self::body(json!({"ref": git_ref})),

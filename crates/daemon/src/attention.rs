@@ -1535,6 +1535,11 @@ fn span_text(ms: u64) -> String {
     }
 }
 
+/// The command to copy for each alert that has one, by key.
+pub fn alert_commands(d: &Daemon) -> Vec<(String, String)> {
+    crate::nodes::alert_commands(d)
+}
+
 /// Raise new alerts and clear the ones whose condition is gone.
 pub fn sync_alerts(d: &Daemon) -> (Vec<String>, Vec<String>) {
     // One at a time: two callers (the watcher and a request for the list) that each work out what
