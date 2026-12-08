@@ -1122,6 +1122,7 @@ mod tests {
                 waiting: pool_wait.then(|| ("a GitHub runner".into(), 30 * MIN)),
                 holders: None,
                 pool_wait,
+                pool_only_wait: false,
                 capacity_wait_ms: capacity_min * MIN,
                 held: false,
                 queued_to_land: false,
