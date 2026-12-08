@@ -1480,6 +1480,8 @@ struct SectionPage: View {
                             Text("Nothing is compiling.").font(theme.body()).foregroundStyle(theme.muted)
                         }
                     }
+                case "intake":
+                    IntakePage(model: model, compact: compact)
                 default:
                     StageRows(model: model, name: name, compact: compact)
                 }

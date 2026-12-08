@@ -1056,6 +1056,59 @@ pub fn view(d: &Daemon, t: &Task) -> Value {
     })
 }
 
+/// What the Intake page shows about a task imported from issue `number` of project `pid`
+/// (#1752). `None` unless the task is proposed or deferred.
+pub fn row(d: &Daemon, t: &Task, pid: &str, number: u64) -> Option<mason_protocol::IntakeRefine> {
+    if !matches!(t.state, State::Proposed | State::Deferred) {
+        return None;
+    }
+    let dir = d.task_dir(t.id);
+    let b = current(&dir);
+    let verdict = b.as_ref().and_then(|b| b["verdict"].as_str()).unwrap_or("");
+    let brief = b.as_ref().map_or(Value::Null, |b| b["brief"].clone());
+    let max = d
+        .projects()
+        .values()
+        .find(|p| p.id == pid)
+        .and_then(|p| p.services.tracker.as_ref().map(|c| c.refine_max))
+        .unwrap_or(0);
+    let used = d.store.intake_refine(pid, number).map_or(0, |(n, _)| n);
+    let part = |p: &Value| mason_protocol::IntakeSplitPart {
+        title: p["title"].as_str().unwrap_or("").to_string(),
+        body: p["body"].as_str().unwrap_or("").to_string(),
+        priority: p["priority"].as_str().unwrap_or("").to_string(),
+        exit_test: p["exit_test"].as_str().unwrap_or("").to_string(),
+        after: p["after"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_u64().map(|a| a as u32))
+            .collect(),
+    };
+    let parts = if verdict == "split" {
+        split_parts(&dir).map(|(p, _)| p).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    Some(mason_protocol::IntakeRefine {
+        marker: t.refine.map(RefineMark::name).unwrap_or("").to_string(),
+        verdict: verdict.to_string(),
+        summary: if b.is_some() {
+            summary_line(verdict, &brief)
+        } else {
+            String::new()
+        },
+        why: brief["why"].as_str().unwrap_or("").trim().to_string(),
+        questions_for_owner: list_of(&brief, "questions_for_owner"),
+        questions_for_reporter: list_of(&brief, "questions_for_reporter"),
+        stale: stale(&dir),
+        retries_left: max.saturating_sub(used),
+        parts: parts.iter().map(part).collect(),
+        earlier_briefs: history(&dir).len().saturating_sub(usize::from(b.is_some())) as u32,
+        brief_ms: b.as_ref().and_then(|b| b["at_ms"].as_u64()).unwrap_or(0),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
