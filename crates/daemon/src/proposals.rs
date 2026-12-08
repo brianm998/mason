@@ -304,6 +304,35 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
             ));
         }
     }
+    // An agent's filing is also compared with every live task of the target, and those landed or
+    // closed in the last 7 days, whoever filed them: a task the owner added with `mason task add`
+    // has no proposal row (task 2077).
+    if f.from_task.is_some() && !all {
+        let mut tasks: Vec<&Task> = w
+            .tasks
+            .values()
+            .filter(|t| t.project == tid && Some(t.id) != f.from_task)
+            .collect();
+        tasks.sort_by_key(|t| t.id.0);
+        for t in tasks {
+            let live = !matches!(t.state, State::Landed | State::Canceled | State::Failed);
+            let recently_over = matches!(t.state, State::Landed | State::Canceled)
+                && now.saturating_sub(t.state_entered_at.0) < REJECTED_MEMORY_MS;
+            if (live || recently_over) && similar(&title, &f.body, &t.title, &t.body) {
+                return Err(if live {
+                    format!(
+                        "{DUPLICATE_OF}{}: {:?}; add to that task instead of filing again",
+                        t.id.0, t.title
+                    )
+                } else {
+                    format!(
+                        "{DUPLICATE_OF}{}: {:?}, which already landed or was closed in the last 7 days; do not file it again",
+                        t.id.0, t.title
+                    )
+                });
+            }
+        }
+    }
     // Duplicates: against what is still open in the target, and what the owner just turned down.
     // (With the wide search, also the proposals' own titles, which an edit may have changed.)
     for row in d.store.proposals_in(&tproj.id).map_err(|e| e.to_string())? {

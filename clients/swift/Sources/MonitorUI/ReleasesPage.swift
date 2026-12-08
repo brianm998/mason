@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import MasonProtocol
+import MonitorCore
+import SwiftUI
+
+/// The Releases page (#1691): one card per train of the selected project, laid out like the
+/// Landing page. `readOnly` is the phone's view: no Release now and no gear.
+struct ReleasesPage: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    var readOnly = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text("Releases").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
+            if model.project.isEmpty {
+                Text("Pick a project to see its releases").font(theme.body()).foregroundStyle(theme.muted)
+                    .padding(.horizontal, theme.spacingLarge).accessibilityIdentifier("releases:pick")
+            } else if let r = model.releases {
+                if !r.problem.isEmpty {
+                    Text(r.problem).font(theme.body()).foregroundStyle(theme.attention)
+                        .padding(.horizontal, theme.spacingLarge)
+                }
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: theme.spacingLarge) {
+                        ForEach(Releases.trains(r), id: \.name) { t in
+                            ScrollView {
+                                ReleasesCard(model: model, project: r.project, train: t, readOnly: readOnly)
+                                    .padding(theme.spacing).frame(maxWidth: .infinity, alignment: .topLeading)
+                            }
+                            .frame(width: CGFloat(LandingCards.initialWidth))
+                            .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
+                            .accessibilityIdentifier(Releases.cardId(r.project))
+                        }
+                    }
+                    .padding(theme.spacingLarge)
+                }
+            }
+        }
+    }
+}
+
+/// One train: counts, last public build, drafts, next build, triggers, Release now and the gear.
+struct ReleasesCard: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let project: String
+    let train: Mason_V1_TrainReleases
+    let readOnly: Bool
+    @State private var open: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            HStack {
+                Text(project).font(theme.title())
+                if train.name != project && !train.name.isEmpty { Text(train.name).font(theme.body()).foregroundStyle(theme.muted) }
+                Spacer(minLength: 0)
+                if !readOnly { gear }
+            }
+            if train.setup != .setupConfigured {
+                Text(Releases.gear(train.setup).label).font(theme.body()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("releases:setup:\(project)")
+            } else {
+                if let b = Releases.buildingLine(train) {
+                    Text(b).font(theme.body(.semibold)).accessibilityIdentifier("releases:building:\(project)")
+                }
+                if !train.problem.isEmpty {
+                    Text(train.problem).font(theme.body()).foregroundStyle(theme.attention)
+                }
+                counts
+                Text(Releases.publicText(train)).font(theme.body())
+                    .accessibilityIdentifier("releases:public:\(project)")
+                drafts
+                if !Releases.nextText(train).isEmpty {
+                    Text(Releases.nextText(train)).font(theme.body()).accessibilityIdentifier("releases:next:\(project)")
+                }
+                if !train.triggers.isEmpty {
+                    Text("Triggers: " + train.triggers.joined(separator: ", ")).font(theme.small()).foregroundStyle(theme.muted)
+                        .accessibilityIdentifier("releases:triggers:\(project)")
+                }
+                if !train.outlook.isEmpty { Text(train.outlook).font(theme.small()).foregroundStyle(theme.muted) }
+                if !readOnly { releaseNow }
+            }
+        }
+    }
+
+    private var gear: some View {
+        let g = Releases.gear(train.setup)
+        return Button { model.openReleaseSetup(train.setup) } label: { Image(systemName: "gearshape") }
+            .buttonStyle(.plain).disabled(!g.enabled)
+            .accessibilityLabel(g.label)
+            .accessibilityIdentifier(Releases.gearId(project))
+    }
+
+    private var releaseNow: some View {
+        let r = Releases.releaseNow(train)
+        return VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            // #1701 adds the dialog this opens.
+            Button("Release now") {}.disabled(!r.enabled)
+                .accessibilityIdentifier("releases-now:\(project)")
+            if !r.enabled && !r.reason.isEmpty {
+                Text(r.reason).font(theme.small()).foregroundStyle(theme.muted)
+            }
+        }
+    }
+
+    @ViewBuilder private var drafts: some View {
+        if train.drafts.count > 0 {
+            Text("\(Releases.draftsText(train) ?? ""), newest \(train.drafts.newestVersion) (b\(train.drafts.newestBuild)): publish on GitHub")
+                .font(theme.body()).accessibilityIdentifier("releases:drafts:\(project)")
+        } else {
+            Text("No drafts").font(theme.small()).foregroundStyle(theme.muted)
+        }
+    }
+
+    @ViewBuilder private var counts: some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            ForEach(Releases.countKinds(train.counts), id: \.kind) { k in
+                Button { open = open == k.kind ? nil : k.kind } label: {
+                    Text("\(k.n) \(k.title)").font(theme.body())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(Releases.countsId(k.kind, project))
+                if open == k.kind {
+                    Text("The list is not in the view yet.").font(theme.small()).foregroundStyle(theme.muted)
+                        .padding(.leading, theme.spacingLarge)
+                }
+            }
+            Button { open = open == "not-counted" ? nil : "not-counted" } label: {
+                Text("\(train.superseded) not counted").font(theme.small()).foregroundStyle(theme.muted)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(Releases.countsId("not-counted", project))
+            if open == "not-counted" {
+                Text("The list is not in the view yet.").font(theme.small()).foregroundStyle(theme.muted)
+                    .padding(.leading, theme.spacingLarge)
+            }
+        }
+    }
+}

@@ -167,6 +167,8 @@ fn name(k: &EventKind) -> &'static str {
         ReleaseAssetRecorded { .. } => "ReleaseAssetRecorded",
         ReleaseNotesDrafted { .. } => "ReleaseNotesDrafted",
         ReleaseNotesEdited { .. } => "ReleaseNotesEdited",
+        ReleaseNotesRecorded { .. } => "ReleaseNotesRecorded",
+        ReleaseNotesStale { .. } => "ReleaseNotesStale",
         ReleaseOutcomeRecorded { .. } => "ReleaseOutcomeRecorded",
         ReleaseCancelled { .. } => "ReleaseCancelled",
         ReleaseVisibilityChanged { .. } => "ReleaseVisibilityChanged",
@@ -280,6 +282,8 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ReleaseAssetRecorded { .. }
         | ReleaseNotesDrafted { .. }
         | ReleaseNotesEdited { .. }
+        | ReleaseNotesRecorded { .. }
+        | ReleaseNotesStale { .. }
         | ReleaseOutcomeRecorded { .. }
         | ReleaseCancelled { .. }
         | ReleaseVisibilityChanged { .. }
@@ -383,6 +387,18 @@ fn release_key(k: &EventKind) -> Option<(ProjectId, &str, u64)> {
             ..
         }
         | ReleaseNotesEdited {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseNotesRecorded {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseNotesStale {
             project,
             train,
             build,
@@ -1073,6 +1089,11 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                     artifacts: vec![],
                     notes: String::new(),
                     notes_edited: false,
+                    notes_lines: vec![],
+                    since_build: vec![],
+                    notes_source: String::new(),
+                    notes_baseline: String::new(),
+                    stale_for: None,
                     outcome: None,
                     errors: vec![],
                     cancel_reason: String::new(),
@@ -1216,6 +1237,29 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let r = w.releases.get_mut(&id).expect("found");
             r.notes = text.clone();
             r.notes_edited = matches!(k, E::ReleaseNotesEdited { .. });
+        }
+        E::ReleaseNotesRecorded {
+            body,
+            lines,
+            since_build,
+            source,
+            baseline,
+            ..
+        } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            r.notes = body.clone();
+            r.notes_edited = false;
+            r.notes_lines = lines.clone();
+            r.since_build = since_build.clone();
+            r.notes_source = source.clone();
+            r.notes_baseline = baseline.clone();
+            r.stale_for = None;
+        }
+        E::ReleaseNotesStale { public_build, .. } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            r.stale_for = Some(*public_build);
         }
         E::ReleaseOutcomeRecorded {
             outcome, errors, ..

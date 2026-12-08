@@ -204,7 +204,9 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     // A recovery row that says why it waited (or what it decided) is an agent's
                     // answer: not "undiagnosed".
                     undiagnosed: wants
-                        && !diagnoses.iter().any(|r| r.task == t.id.0)
+                        && !diagnoses
+                            .iter()
+                            .any(|r| r.task == t.id.0 && r.failed_at == t.state_entered_at.0)
                         && !crate::recovery::explained(d, t.id.0, t.state_entered_at.0),
                 });
             }
@@ -593,6 +595,7 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         })
         .map(|f| f.key.clone())
         .collect();
+    crate::recovery::restart_lost(d);
     crate::recovery::on_findings(d, &stuck, now, limits.cooldown_ms);
     // A failed task that has no diagnosis and no recovery row for longer than a cooldown is a bug
     // of the recovery entry point, not of the task.
@@ -781,6 +784,8 @@ pub fn on_start(d: &Arc<Daemon>) {
             end_session(d, s.id);
         }
     }
+    // A recovery session the last daemon took with it starts again (task 2069).
+    crate::recovery::restart_lost(d);
     let every = d.cfg.health.interval_m;
     if every == 0 {
         return;
@@ -1202,8 +1207,10 @@ pub fn live_proposals_prompt(d: &Arc<Daemon>) -> String {
     }
     let mut s = String::from(
         "\n# Live proposals (already filed, not landed or canceled)\nDo not propose these again: \
-         cite the number in your summary. A filing for a finding one of them was filed for is \
-         refused unless the entry has a `differs` field saying why it is a different problem.\n",
+         cite the number in your summary. The rule is per family (the finding key without its \
+         task or host number): a filing for a finding in the same family as one of them is \
+         refused unless the entry has a `differs` field saying why it is a different problem. \
+         Add evidence to the live one (cite it in the summary) instead of filing a second.\n",
     );
     for (task, title, state, keys) in live.iter().rev().take(LIVE_LISTED) {
         let found = if keys.is_empty() {
@@ -1212,7 +1219,7 @@ pub fn live_proposals_prompt(d: &Arc<Daemon>) -> String {
             format!(
                 " for {}",
                 keys.iter()
-                    .map(|k| format!("`{k}`"))
+                    .map(|k| format!("`{k}` (family `{}`)", mason_core::health::family(k)))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -1253,25 +1260,44 @@ fn file(d: &Arc<Daemon>, sid: u64, pid: ProjectId, key: &str, x: &Value) -> Stri
     let differs = x["differs"].as_str().unwrap_or("").trim();
     if differs.is_empty() {
         let rows = d.store.health_since(&[], 0).unwrap_or_default();
-        let mine = session_keys(&rows, sid);
-        if !mine.is_empty() {
-            if let Some((task, t, _, _)) = live_proposals(d)
-                .into_iter()
-                .find(|l| l.3.iter().any(|k| mine.contains(k)))
-            {
-                return format!(
-                    "proposal {title:?} not filed: #{task} {t:?} is live for the same finding; \
-                     cite it, or resubmit with `differs` saying why this is a different problem"
-                );
-            }
+        let mut mine = session_keys(&rows, sid);
+        if !key.is_empty() {
+            mine.push(key.to_string());
+        }
+        let fams: Vec<&str> = mine.iter().map(|k| mason_core::health::family(k)).collect();
+        if let Some((task, t, fam)) = live_proposals(d).into_iter().find_map(|l| {
+            let f =
+                l.3.iter()
+                    .map(|k| mason_core::health::family(k))
+                    .find(|f| fams.contains(f))
+                    .map(str::to_string)?;
+            Some((l.0, l.1, f))
+        }) {
+            return format!(
+                "proposal {title:?} not filed: #{task} {t:?} is live for the same family \
+                 `{fam}`; cite it, or resubmit with `differs` saying why this is a different problem"
+            );
         }
     }
+    let differs_note = if differs.is_empty() {
+        String::new()
+    } else {
+        let other = live_proposals(d)
+            .into_iter()
+            .find(|l| {
+                l.3.iter()
+                    .any(|k| mason_core::health::family(k) == mason_core::health::family(key))
+            })
+            .map(|l| format!("#{}", l.0))
+            .unwrap_or_else(|| "the live proposal".to_string());
+        format!("\n\nDiffers from {other}: {differs}")
+    };
     let f = crate::proposals::Filing {
         from_task: None,
         project: pid,
         title: title.clone(),
         body: format!(
-            "{}\n\n_Filed by the health session #{sid} for finding `{key}`._",
+            "{}{differs_note}\n\n_Filed by the health session #{sid} for finding `{key}`._",
             x["body"].as_str().unwrap_or("")
         ),
         evidence: x["evidence"].as_str().unwrap_or("").to_string(),

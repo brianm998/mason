@@ -286,10 +286,10 @@ fn owner_steps_schema() -> Value {
     json!({"type": "array", "maxItems": crate::card::STEPS_MAX, "description": OWNER_STEPS_DESCRIPTION,
         "items": {"type": "object", "properties": {
             "host": {"type": "string", "description": "`coordinator`, `any`, or a registered node's name such as marmot"},
-            "dir": {"type": "string", "description": "Directory to run it in (optional)"},
+            "dir": {"type": "string", "description": "Directory to run it in; required when host is a node"},
             "run": {"type": "string", "maxLength": crate::card::STEP_RUN_MAX, "description": "The command text, shown verbatim; at most 2000 characters"},
             "why": {"type": "string", "maxLength": crate::card::STEP_TEXT_MAX, "description": "Why this step is needed"},
-            "expect": {"type": "string", "maxLength": crate::card::STEP_TEXT_MAX, "description": "What the owner should see when it worked (optional)"}},
+            "expect": {"type": "string", "maxLength": crate::card::STEP_TEXT_MAX, "description": "What the owner should see when it worked and what to paste back if it differs; required when host is a node"}},
             "required": ["host", "run", "why"]}})
 }
 
@@ -297,7 +297,13 @@ fn owner_steps_schema() -> Value {
 const OWNER_STEPS_DESCRIPTION: &str =
     "Up to 8 steps the owner must do on a machine to carry this option out. Use this whenever an \
      option needs the owner to run anything, and never put commands in the label: the label stays \
-     a one-line summary. MASON never runs these; the owner does, and may adjust them in a chat.";
+     a one-line summary. MASON never runs these; the owner does, and may adjust them in a chat. \
+     Write each step for a fresh login shell on that machine: clone or fetch, `cd`, then the \
+     project's own setup (such as the prefix of the suite's command in .mason/mason.toml). A step \
+     on a registered node must give `dir` and `expect` (what success looks like, and what to paste \
+     back if it differs). Never filter output with `grep` so errors are hidden; prefer the suite's \
+     own `command` with a filter added. A branch a step names must be on the remote (MASON pushes \
+     the task's branch, or refuses the card). Prefer run_check with a suite when one can do it.";
 
 /// Name, description and JSON Schema for a tool, as shown to the agent.
 pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
@@ -615,6 +621,8 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "description": "Optional. Run only tests whose names match these filters (at most 20), on a suite that can. A scoped green covers only those tests; the test step runs what your change affects."},
                 "packages": {"type": "array", "items": {"type": "string"},
                     "description": "Optional. Run only these packages (at most 20), on a suite that can."},
+                "suite": {"type": "string",
+                    "description": "Optional. A diagnostic run of one suite of the project's test step, whatever its level, on the machine that suite runs on (a node, GitHub), on your worktree with uncommitted edits. Needs `tests` (1 to 20 filters). It returns the suite's output, never counts as a green for the test step or landing, and is for a failure that needs a suite you cannot otherwise reach: ask the owner only for what no suite can do (hardware, accounts, physical access)."},
                 "changed": {"type": "boolean",
                     "description": "Optional. Run only the packages your changes touch and what depends on them, on a suite that can."},
                 "full": {"type": "boolean",
@@ -1707,6 +1715,23 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             for key in ["tests", "packages"] {
                 scope_list(a, key, &mut p);
             }
+            match a.get("suite") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => {
+                    if let Some(why) = scope_name_problem(s) {
+                        p.push(format!("suite: {why}"));
+                    }
+                    let n = a.get("tests").and_then(Value::as_array).map_or(0, Vec::len);
+                    if n == 0 {
+                        p.push(
+                            "suite: a diagnostic run needs `tests`, 1 to 20 filters; it is not a \
+                             way to run a suite whole"
+                                .into(),
+                        );
+                    }
+                }
+                Some(_) => p.push("suite: must be a suite's name".into()),
+            }
             if a.get("changed").is_some_and(|c| !c.is_boolean()) {
                 p.push("changed: must be true or false".into());
             }
@@ -1821,6 +1846,9 @@ pub struct CheckScope {
     /// Merge the base into the worktree before this check, even if it changed nothing the branch
     /// changed (#1282). Not a narrowing.
     pub merge_base: bool,
+    /// A diagnostic run of this one suite of the test step with `tests` as its filters, whatever
+    /// the suite's level. Never a green for the test step, landing or a debt.
+    pub suite: Option<String>,
     /// Why `full` was asked for (logged with the check; never required).
     pub why: Option<String>,
     /// The call's id, made by `mason-mcp` and sent again unchanged when it replays the call
@@ -1849,6 +1877,11 @@ impl CheckScope {
                 .get("merge_base")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            suite: a
+                .get("suite")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             why: a
                 .get("why")
                 .and_then(Value::as_str)
@@ -1965,6 +1998,9 @@ pub type AskRewriter = Box<dyn Fn(&Value, &[String]) -> Option<Value> + Send + S
 /// The names of the registered nodes, read each time an `owner_steps` host is checked.
 pub type HostLister = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// See [`ContractHandle::set_steps_hook`].
+pub type StepsHook = Arc<dyn Fn(&[crate::card::OwnerStep]) -> Vec<String> + Send + Sync>;
+
 /// The `owner_steps` a call carries, each list with the name it is reported under.
 fn steps_of(tool: &str, a: &Value) -> Vec<(String, Vec<crate::card::OwnerStep>)> {
     let read = |v: Option<&Value>, at: String| {
@@ -1992,6 +2028,7 @@ fn steps_of(tool: &str, a: &Value) -> Vec<(String, Vec<crate::card::OwnerStep>)>
 struct Inner {
     ask_rewriter: Mutex<Option<AskRewriter>>,
     host_lister: Mutex<Option<HostLister>>,
+    steps_hook: Mutex<Option<StepsHook>>,
     on_accept: Mutex<Option<OnAccept>>,
     on_progress: Mutex<Option<OnProgress>>,
     on_edit: Mutex<Option<OnEdit>>,
@@ -2037,6 +2074,7 @@ impl ContractHandle {
         ContractHandle(Arc::new(Inner {
             ask_rewriter: Mutex::new(None),
             host_lister: Mutex::new(None),
+            steps_hook: Mutex::new(None),
             on_accept: Mutex::new(None),
             on_progress: Mutex::new(None),
             on_edit: Mutex::new(None),
@@ -2093,10 +2131,30 @@ impl ContractHandle {
             return vec![];
         };
         let nodes = list();
-        steps_of(tool, args)
-            .iter()
-            .flat_map(|(at, steps)| crate::card::unknown_hosts(steps, &nodes, at))
-            .collect()
+        let hook = self
+            .0
+            .steps_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut out = vec![];
+        for (at, steps) in steps_of(tool, args) {
+            let mut bad = crate::card::unknown_hosts(&steps, &nodes, &at);
+            bad.extend(crate::card::node_step_gaps(&steps, &nodes, &at));
+            if bad.is_empty() {
+                if let Some(h) = &hook {
+                    bad.extend(h(&steps));
+                }
+            }
+            out.extend(bad);
+        }
+        out
+    }
+
+    /// A check run on each accepted-looking `owner_steps` list (after hosts, `dir` and `expect`
+    /// pass): it may act (push the task branch) and returns the problems it finds.
+    pub fn set_steps_hook(&self, f: StepsHook) {
+        *self.0.steps_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     /// Run `f` for each accepted terminal submission, before replying to the agent.
@@ -3617,9 +3675,29 @@ mod tests {
                 changed: true,
                 full: false,
                 merge_base: false,
+                suite: None,
                 why: None,
                 call: None
             }
+        );
+        // A diagnostic run names a suite and needs filters.
+        let r = c.call("run_check", &json!({"name": "tests", "suite": "t1"}));
+        assert!(!r.ok && r.text.contains("needs `tests`"), "{}", r.text);
+        let r = c.call(
+            "run_check",
+            &json!({"name": "tests", "suite": "t1", "tests": ["X"]}),
+        );
+        assert!(r.ok, "{}", r.text);
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap().suite.as_deref(),
+            Some("t1")
+        );
+        assert!(
+            !c.call(
+                "run_check",
+                &json!({"name": "tests", "suite": "a;b", "tests": ["X"]})
+            )
+            .ok
         );
         for bad in [
             "a;b", "a$(b)", "a`b`", "a\nb", "a b", "a'b", "a|b", "a&b", "a>b", "-x", "", "a\"b",
@@ -3647,8 +3725,8 @@ mod tests {
             !c.call("run_check", &json!({"name": "tests", "changed": "yes"}))
                 .ok
         );
-        // Only the accepted call got through.
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        // Only the accepted calls got through: the plain one and the diagnostic one.
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -3750,7 +3828,24 @@ mod tests {
 
     fn steps_args() -> Value {
         json!({"option": 1, "why": "label differs", "steps": [
-            {"host": "marmot", "run": "ls", "why": "look"}]})
+            {"host": "marmot", "dir": "/tmp", "run": "ls", "why": "look", "expect": "a listing"}]})
+    }
+
+    #[test]
+    fn a_node_step_needs_dir_and_expect_but_a_coordinator_step_does_not() {
+        let c = ContractHandle::new(StepKind::Steps, Box::new(NoChecks));
+        c.set_on_state(Arc::new(|_, _| Ok("stored".into())));
+        c.set_host_lister(Arc::new(|| vec!["marmot".to_string()]));
+        let mut a = steps_args();
+        a["steps"] = json!([{"host": "marmot", "run": "ls", "why": "look"}]);
+        let r = c.call("revise_steps", &a);
+        assert!(
+            !r.ok && r.text.contains(".dir: required") && r.text.contains(".expect: required"),
+            "{}",
+            r.text
+        );
+        a["steps"] = json!([{"host": "coordinator", "run": "ls", "why": "look"}]);
+        assert!(c.call("revise_steps", &a).ok);
     }
 
     #[test]

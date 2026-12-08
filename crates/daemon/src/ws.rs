@@ -861,6 +861,8 @@ fn call_for(c: &Command) -> Result<Call, String> {
                     plan: r.plan.clone(),
                     answer: r.answer.clone(),
                     plan_action: r.plan_action.clone(),
+                    text: r.answer.clone(),
+                    force: r.plan_action == "force",
                 },
             )?;
             Call {

@@ -17,6 +17,7 @@ pub mod config;
 pub mod downloads;
 pub mod failure;
 pub mod history;
+pub mod notes;
 pub mod pattern;
 pub mod release_run;
 pub mod secrets;

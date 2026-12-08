@@ -375,6 +375,16 @@ fn card_ask(task: u64, a: &Value) -> String {
 /// The decision card of a submission with options: `Card::to_json`, each option carrying its
 /// action arguments under `action`. `None` for an older single-verdict submission.
 pub fn build_card(id: u64, task: u64, a: &Value) -> Option<Value> {
+    build_card_with(id, task, a, &[])
+}
+
+/// [`build_card`], marking a `file_task` option that duplicates one of the `open` tasks.
+pub fn build_card_with(
+    id: u64,
+    task: u64,
+    a: &Value,
+    open: &[(u64, String, String, String)],
+) -> Option<Value> {
     use mason_adapter_api::card::{
         truncate, CardOption, Origin, EVIDENCE_LINES, EVIDENCE_LINE_MAX,
     };
@@ -385,7 +395,11 @@ pub fn build_card(id: u64, task: u64, a: &Value) -> Option<Value> {
         options: opts
             .iter()
             .map(|o| CardOption {
-                label: truncate(o["label"].as_str().unwrap_or("").trim(), OPTION_MAX),
+                label: format!(
+                    "{}{}",
+                    truncate(o["label"].as_str().unwrap_or("").trim(), OPTION_MAX),
+                    dup_mark(o, open)
+                ),
                 recommended: o["recommended"].as_bool() == Some(true),
                 owner_steps: o["owner_steps"]
                     .as_array()
@@ -422,6 +436,22 @@ pub const NO_VERDICT: &str = "the session ended without a verdict";
 /// The words of a pending diagnosis, as the alert and `mason task diagnosis` show them. A
 /// submission with options reads as the card; an older one as its single verdict.
 pub fn card_text(task: u64, id: u64, verdict: &str, a: &Value) -> String {
+    card_text_with(task, id, verdict, a, &[])
+}
+
+/// What a `file_task` option says when it duplicates an open task.
+fn dup_mark(o: &Value, open: &[(u64, String, String, String)]) -> String {
+    likely_duplicate(o, open).map_or(String::new(), |n| format!(" (likely a duplicate of #{n})"))
+}
+
+/// [`card_text`], marking a `file_task` option that duplicates one of the `open` tasks.
+pub fn card_text_with(
+    task: u64,
+    id: u64,
+    verdict: &str,
+    a: &Value,
+    open: &[(u64, String, String, String)],
+) -> String {
     let s = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
     if let Some(opts) = a["options"].as_array() {
         let list: Vec<String> = opts
@@ -429,9 +459,10 @@ pub fn card_text(task: u64, id: u64, verdict: &str, a: &Value) -> String {
             .enumerate()
             .map(|(i, o)| {
                 format!(
-                    "{}. {}{}",
+                    "{}. {}{}{}",
                     i + 1,
                     o["label"].as_str().unwrap_or("").trim(),
+                    dup_mark(o, open),
                     if o["recommended"].as_bool() == Some(true) {
                         " (recommended)"
                     } else {
@@ -595,6 +626,7 @@ pub fn prompt(
     logs: &str,
     diffstat: &str,
     steps: &[String],
+    related: &[(u64, String)],
 ) -> String {
     format!(
         "Task #{number} failed and no one is watching. You are the diagnosis: \
@@ -617,14 +649,29 @@ pub fn prompt(
          and have no option you would recommend, give `handoff` with a `brief` instead of \
          `options`. Say in the summary why the recommended option beats the others. Set \
          `no_code_change` only if the code is right and running it again is expected to pass; \
-         MASON then retries by itself. {causes} Put the decisive lines that back the cause in `evidence_lines`, and copy the lines your diagnosis rests on, exactly, into `quote` \
+         MASON then retries by itself. If settling the cause needs a suite run on another machine \
+         and you have `run_check`, call it with `suite` and `tests` (a diagnostic run of that one \
+         suite with filters, answered with its output) before you put a question to the owner; \
+         ask the owner only for what no suite can do (hardware, accounts, physical access). {causes} Put the decisive lines that back the cause in `evidence_lines`, and copy the lines your diagnosis rests on, exactly, into `quote` \
          (1 to 10 lines from the failure, the test logs or the code you blame; a quote that is not found is refused).\n\n\
          # The task\n{title}\n\n{body}\n\n\
          # The plan\n{plan}\n\n\
          # Why it failed\n{reason}\n\n\
          # What each round was told\n{history}\n\n{tried}\
          # The end of the last test logs\n{logs}\n\n\
-         # git diff --stat against the base\n{diffstat}\n",
+         # git diff --stat against the base\n{diffstat}\n\n\
+         # Open or recently landed tasks that may cover this (wait on one instead of filing a duplicate)\n{related}\n\n\
+         If one of them covers the cause, the fix-later action is `wait_for` on it (or a `retry` \
+         whose note names it), not `file_task`.\n",
+        related = if related.is_empty() {
+            "(none)".to_string()
+        } else {
+            related
+                .iter()
+                .map(|(n, t)| format!("- #{n}: {t}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
         steps = steps.join(", "),
         causes = CAUSE_ASK,
         plan = plan.map_or("(none)".to_string(), |p| p.to_string()),
@@ -808,6 +855,7 @@ fn diagnose(
         &log_tails(&dir, 3, 40),
         &diffstat,
         &steps,
+        &related_tasks(d, task, &reason, &log_tails(&dir, 3, 40)),
     );
     let text = match (&opts.stall, &stalled_in) {
         (Some(key), Some(how)) => format!(
@@ -1114,13 +1162,14 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         "pending"
     };
     let card_args = a.clone();
+    let open = open_tasks(d);
     let Ok(id) = d.store.add_diagnosis_with_card(
         task,
         &verdict,
         &a.to_string(),
         status,
         (now, failed_at),
-        move |id| build_card(id, task, &card_args).map(|c| c.to_string()),
+        move |id| build_card_with(id, task, &card_args, &open).map(|c| c.to_string()),
     ) else {
         return;
     };
@@ -1140,6 +1189,110 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         }
     }
     d.poke();
+}
+
+/// The task number a `duplicate of #N` refusal names.
+fn duplicate_in(why: &str) -> Option<u64> {
+    let i = why.find(crate::proposals::DUPLICATE_OF)?;
+    why[i + crate::proposals::DUPLICATE_OF.len()..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Names of jobs, suites and tests in the failure: tokens with `-`, `_` or `::` in them.
+fn needles(texts: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for t in texts {
+        for w in
+            t.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '/')))
+        {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            if w.chars().count() >= 5
+                && w.chars().count() <= 60
+                && w.contains(['-', '_', ':'])
+                && !w.contains('/')
+                && !out.iter().any(|o| o == w)
+            {
+                out.push(w.to_string());
+            }
+        }
+    }
+    out.truncate(40);
+    out
+}
+
+/// Open tasks, and ones landed in the last 14 days, of the task's project and the pipeline's,
+/// that name the same job or test as the failure: what the prompt lists (task 2077).
+fn related_tasks(d: &Arc<Daemon>, task: TaskId, reason: &str, logs: &str) -> Vec<(u64, String)> {
+    let Ok(w) = d.world() else { return vec![] };
+    let Some(me) = w.tasks.get(&task) else {
+        return vec![];
+    };
+    let own = crate::proposals::self_project(d).map(|(id, _)| id);
+    let now = now_ms();
+    let flat: Vec<(u64, String, String)> = w
+        .tasks
+        .values()
+        .filter(|t| match t.state {
+            State::Canceled | State::Failed => false,
+            State::Landed => t.state_entered_at.0 >= now.saturating_sub(14 * 86_400_000),
+            _ => true,
+        })
+        .filter(|t| t.project == me.project || Some(t.project) == own)
+        .map(|t| {
+            let title = format!("{} [{}]", t.title, mason_store::state_name(t.state));
+            (t.id.0, title, t.body.clone())
+        })
+        .collect();
+    let mut flat = flat;
+    flat.sort_by_key(|(n, _, _)| std::cmp::Reverse(*n));
+    let mut found = crate::diagcause::related(&flat, &needles(&[reason, logs]), &[task.0]);
+    found.truncate(10);
+    found
+}
+
+/// Open tasks as `(number, project name, title, body)`, for marking duplicates on a card.
+pub fn open_tasks(d: &Daemon) -> Vec<(u64, String, String, String)> {
+    let Ok(w) = d.world() else { return vec![] };
+    w.tasks
+        .values()
+        .filter(|t| !matches!(t.state, State::Landed | State::Canceled | State::Failed))
+        .map(|t| {
+            (
+                t.id.0,
+                d.project(t.project).map_or(String::new(), |p| p.id.clone()),
+                t.title.clone(),
+                t.body.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The open task a `file_task` action of an option duplicates, by the `similar` rule.
+fn likely_duplicate(o: &Value, open: &[(u64, String, String, String)]) -> Option<u64> {
+    let act = option_action(o);
+    let one = |x: &Value| -> Option<u64> {
+        if x["action"] != "file_task" {
+            return None;
+        }
+        let (title, body) = (
+            x["title"].as_str().unwrap_or(""),
+            x["body"].as_str().unwrap_or(""),
+        );
+        let proj = x["project"].as_str().unwrap_or("");
+        open.iter()
+            .find(|(_, p, t, b)| {
+                (proj.is_empty() || p == proj) && mason_core::proposal::similar(title, body, t, b)
+            })
+            .map(|o| o.0)
+    };
+    if act["action"] == "compound" {
+        act["actions"].as_array()?.iter().find_map(one)
+    } else {
+        one(&act)
+    }
 }
 
 /// Do what a diagnosis says. `auto`: the daemon does it by itself.
@@ -1243,7 +1396,22 @@ pub fn apply_args(
                 .unwrap_or(""),
             !auto,
         ),
-        "file_task" => crate::diagcause::file_task(d, task, a),
+        "file_task" => match crate::diagcause::file_task(d, task, a) {
+            // The ticket exists already: wait on it instead, and let the rest of the option run.
+            Err(why) => match duplicate_in(&why).filter(|_| a["keep_refusal"] != true) {
+                Some(n) => {
+                    let mut wait = json!({"task": n});
+                    wait["diagnosis"] = a["diagnosis"].clone();
+                    let out = crate::diagcause::wait_for(d, task, &wait)
+                        .map_err(|e| format!("{why}; and waiting on #{n} failed: {e}"))?;
+                    Ok(format!(
+                        "#{n} already covers it; waiting on it instead of filing ({out})"
+                    ))
+                }
+                None => Err(why),
+            },
+            ok => ok,
+        },
         "apply_patch" => crate::second_stage::apply_patch(d, task, a),
         "land_now" => crate::diagcause::land_now(d, task, a),
         "wait_for" => crate::diagcause::wait_for(d, task, a),
@@ -1943,6 +2111,57 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_lists_related_tasks_or_says_none() {
+        let go = |rel: &[(u64, String)]| {
+            prompt(
+                1,
+                "t",
+                "b",
+                None,
+                "r",
+                "",
+                None,
+                "",
+                "",
+                &["develop".into()],
+                rel,
+            )
+        };
+        assert!(go(&[]).contains("(none)\n\nIf one of them covers the cause"));
+        let p = go(&[(2070, "Run test-gui on macos-26 [testing]".into())]);
+        assert!(
+            p.contains("- #2070: Run test-gui on macos-26 [testing]"),
+            "{p}"
+        );
+        assert!(p.contains("`wait_for` on it"), "{p}");
+    }
+
+    #[test]
+    fn needles_are_the_job_and_test_names_of_the_failure() {
+        let n = needles(&["test-gui failed: the job (build_gui) crashed", "actool x"]);
+        assert!(n.contains(&"test-gui".to_string()), "{n:?}");
+        assert!(n.contains(&"build_gui".to_string()), "{n:?}");
+        assert!(!n.contains(&"crashed".to_string()), "{n:?}");
+        let tasks = vec![(
+            5u64,
+            "T".to_string(),
+            "the test-gui job and actool".to_string(),
+        )];
+        let r = crate::diagcause::related(&tasks, &needles(&["test-gui is red"]), &[]);
+        assert_eq!(r.len(), 1);
+        assert!(crate::diagcause::related(&tasks, &needles(&["test-gui is red"]), &[5]).is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_refusal_names_its_task() {
+        assert_eq!(
+            duplicate_in("the ticket was refused: duplicate of #2070: \"x\""),
+            Some(2070)
+        );
+        assert_eq!(duplicate_in("something else"), None);
+    }
+
+    #[test]
     fn the_prompt_carries_everything_the_agent_is_given() {
         let p = prompt(
             12,
@@ -1955,8 +2174,11 @@ mod tests {
             "--- t.log\nFAILED",
             " src/a.rs | 2 +-",
             &["explore".into(), "develop".into()],
+            &[(7, "Fix test-gui [testing]".to_string())],
         );
         for want in [
+            "Open or recently landed tasks that may cover this",
+            "- #7: Fix test-gui [testing]",
             "Task #12",
             "the body",
             "\"summary\":\"plan\"",

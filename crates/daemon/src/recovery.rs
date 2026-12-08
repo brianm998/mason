@@ -93,10 +93,110 @@ pub fn on_step_failed(d: &Arc<Daemon>, task: TaskId, prior: State) {
     on_stuck(d, task, Cause::StepFailed(prior));
 }
 
+/// Whether a recovery row ends the session an earlier `session` row of the same failure started.
+fn ends_session(decision: &str) -> bool {
+    !matches!(
+        decision,
+        "waiting" | "session" | "lost" | "already" | "attached"
+    )
+}
+
+/// Whether the `session` row at index `i` of `rows` (all of one task) has ended: a diagnosis row
+/// for the failure, or a later recovery row of the failure that is a result.
+fn session_ended(
+    rows: &[mason_store::RecoveryRow],
+    diagnoses: &[mason_store::DiagnosisRow],
+    i: usize,
+) -> bool {
+    let failed_at = rows[i].failed_at;
+    (failed_at != 0 && diagnoses.iter().any(|r| r.failed_at == failed_at))
+        || rows[i + 1..]
+            .iter()
+            .any(|r| r.failed_at == failed_at && ends_session(&r.decision))
+}
+
 /// Whether a row already records a decision for this failure and cause that is more than a wait.
-fn settled(rows: &[mason_store::RecoveryRow], failed_at: u64, key: &str) -> bool {
-    rows.iter()
-        .any(|r| r.failed_at == failed_at && r.cause == key && r.decision != "waiting")
+/// A `session` row counts only once its session has ended, or while one is running here; a
+/// session that died with the daemon is a lost one, not a decision (task 2069).
+fn settled(
+    rows: &[mason_store::RecoveryRow],
+    diagnoses: &[mason_store::DiagnosisRow],
+    running: bool,
+    failed_at: u64,
+    key: &str,
+) -> bool {
+    rows.iter().enumerate().any(|(i, r)| {
+        r.failed_at == failed_at
+            && r.cause == key
+            && match r.decision.as_str() {
+                "waiting" | "lost" => false,
+                "session" => running || session_ended(rows, diagnoses, i),
+                _ => true,
+            }
+    })
+}
+
+/// The cause key of a failure's session that was lost to a restart: its last `session` row has
+/// no result, and no session runs in this daemon.
+fn lost_session(
+    rows: &[mason_store::RecoveryRow],
+    diagnoses: &[mason_store::DiagnosisRow],
+    failed_at: u64,
+) -> Option<String> {
+    let i = rows
+        .iter()
+        .rposition(|r| r.failed_at == failed_at && r.decision == "session")?;
+    (!session_ended(rows, diagnoses, i)).then(|| rows[i].cause.clone())
+}
+
+/// After a start (and with each health pass): a failed task whose recovery session died with the
+/// daemon gets it again, once; a second loss hands off.
+pub fn restart_lost(d: &Arc<Daemon>) {
+    let failed: Vec<(TaskId, u64, State)> = match d.world() {
+        Ok(w) => w
+            .tasks
+            .values()
+            .filter(|t| t.state == State::Failed)
+            .map(|t| (t.id, t.state_entered_at.0, t.state))
+            .collect(),
+        Err(_) => return,
+    };
+    for (task, failed_at, _) in failed {
+        if crate::diagnose::running(d, task.0).is_some() {
+            continue;
+        }
+        let rows = d.store.recoveries(Some(task.0)).unwrap_or_default();
+        let diagnoses = d.store.diagnoses(Some(task.0)).unwrap_or_default();
+        let Some(key) = lost_session(&rows, &diagnoses, failed_at) else {
+            continue;
+        };
+        let lost = rows
+            .iter()
+            .filter(|r| r.failed_at == failed_at && r.decision == "lost")
+            .count();
+        if lost >= 1 {
+            handoff(
+                d,
+                task,
+                "the recovery session was lost to a restart twice for this failure",
+                None,
+            );
+            continue;
+        }
+        let _ = d.store.add_recovery(
+            task.0,
+            &key,
+            "lost",
+            "the recovery session ended with the daemon (restart or takeover); starting it again",
+            failed_at,
+            now_ms(),
+        );
+        let cause = match key.as_str() {
+            "gave_up" => Cause::GaveUp,
+            _ => Cause::StepFailed(State::Testing),
+        };
+        on_stuck(d, task, cause);
+    }
 }
 
 /// One recovery row per decision; a wait is not logged again while it is the last word.
@@ -142,7 +242,9 @@ pub fn on_stuck(d: &Arc<Daemon>, task: TaskId, cause: Cause) -> Decision {
         crate::diagcause::on_step_failed(d, task, StepRunId(latest), *prior);
     }
     let rows = d.store.recoveries(Some(task.0)).unwrap_or_default();
-    if settled(&rows, failed_at, &key) {
+    let diagnoses = d.store.diagnoses(Some(task.0)).unwrap_or_default();
+    let running = crate::diagnose::running(d, task.0).is_some();
+    if settled(&rows, &diagnoses, running, failed_at, &key) {
         return Decision::Already;
     }
     let decision = decide(d, task, &cause, failed_at, latest, diagnose_on);
@@ -846,6 +948,7 @@ pub fn view(d: &Daemon, t: &Task) -> Option<Value> {
     let pending = crate::diagnose::pending_for(d, t);
     let state = match r.decision.as_str() {
         "session" if pending.is_some() => "card",
+        "lost" => "lost",
         "session" | "second" => "running",
         "repaired" => "repaired",
         "card" => "card",
@@ -864,17 +967,32 @@ pub fn view(d: &Daemon, t: &Task) -> Option<Value> {
         "handoff" => Some(r.why.clone()),
         _ => None,
     };
-    Some(json!({"state": state, "why": r.why, "at": r.at_ms,
+    // A session that died with the daemon and was started again says so.
+    let lost_then = mine.iter().any(|m| m.decision == "lost");
+    let why = if lost_then && state != "lost" {
+        format!(
+            "recovery session lost to a restart; started again. {}",
+            r.why
+        )
+    } else if state == "lost" {
+        "recovery session lost to a restart; started again".to_string()
+    } else {
+        r.why.clone()
+    };
+    Some(json!({"state": state, "why": why, "at": r.at_ms,
                 "ran": ran, "owner_decision": owner_decision}))
 }
 
-/// Whether a recovery row says why a task has no diagnosis yet (a decision to wait counts).
+/// Whether a recovery row says why a task has no diagnosis yet (a decision to wait counts). A
+/// `session` row whose session was lost to a restart explains nothing.
 pub fn explained(d: &Daemon, task: u64, failed_at: u64) -> bool {
-    d.store
-        .recoveries(Some(task))
-        .unwrap_or_default()
-        .iter()
-        .any(|r| r.failed_at == failed_at)
+    let rows = d.store.recoveries(Some(task)).unwrap_or_default();
+    let diagnoses = d.store.diagnoses(Some(task)).unwrap_or_default();
+    // A lost session leaves the failure unexplained until a new one has run.
+    if lost_session(&rows, &diagnoses, failed_at).is_some() {
+        return false;
+    }
+    rows.iter().any(|r| r.failed_at == failed_at)
 }
 
 /// Per-task stuck findings that have stood for a whole cooldown get a recovery session. The key
@@ -973,6 +1091,36 @@ pub fn step_failed_emitters(sources: &[(&str, &str)]) -> std::collections::BTree
 mod tests {
     use super::*;
 
+    fn rrow(id: u64, decision: &str, failed_at: u64) -> mason_store::RecoveryRow {
+        mason_store::RecoveryRow {
+            id,
+            task: 1,
+            at_ms: id,
+            cause: "step_failed".into(),
+            decision: decision.into(),
+            why: String::new(),
+            failed_at,
+        }
+    }
+
+    #[test]
+    fn a_bare_session_row_is_not_final_until_its_session_has_ended() {
+        let rows = vec![rrow(1, "session", 5)];
+        assert!(!settled(&rows, &[], false, 5, "step_failed"));
+        assert!(settled(&rows, &[], true, 5, "step_failed"), "running here");
+        assert!(lost_session(&rows, &[], 5).is_some());
+        let rows = vec![rrow(1, "session", 5), rrow(2, "handoff", 5)];
+        assert!(settled(&rows, &[], false, 5, "step_failed"));
+        assert!(lost_session(&rows, &[], 5).is_none());
+        // A lost row is not a result.
+        let rows = vec![rrow(1, "session", 5), rrow(2, "lost", 5)];
+        assert!(!settled(&rows, &[], false, 5, "step_failed"));
+        assert!(lost_session(&rows, &[], 5).is_some());
+        // Another failure's rows do not end it.
+        let rows = vec![rrow(1, "session", 5), rrow(2, "handoff", 4)];
+        assert!(!settled(&rows, &[], false, 5, "step_failed"));
+    }
+
     #[test]
     fn the_default_repair_goes_on_from_the_step_after_develop() {
         let steps: Vec<String> = ["explore", "develop", "testing", "review"]
@@ -1011,9 +1159,9 @@ mod tests {
             why: String::new(),
             failed_at: 5,
         };
-        assert!(!settled(&[row("waiting")], 5, "step_failed"));
-        assert!(settled(&[row("session")], 5, "step_failed"));
-        assert!(!settled(&[row("session")], 6, "step_failed"));
-        assert!(!settled(&[row("session")], 5, "gave_up"));
+        assert!(!settled(&[row("waiting")], &[], false, 5, "step_failed"));
+        assert!(settled(&[row("handoff")], &[], false, 5, "step_failed"));
+        assert!(!settled(&[row("handoff")], &[], false, 6, "step_failed"));
+        assert!(!settled(&[row("handoff")], &[], false, 5, "gave_up"));
     }
 }

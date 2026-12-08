@@ -42,6 +42,8 @@ fun SidebarScreen(model: MonitorModel, push: (Page) -> Unit) {
             PhoneBlock.Landing -> item(key = "landing") { NavRow("Landing") { push(Page.Landing) } }
             PhoneBlock.Usage -> item(key = "usage") { NavRow("Usage") { push(Page.Usage) } }
         }
+        // Not in `PhoneLayout.sidebarOrder`, which the conformance items hold equal to the Swift core's.
+        item(key = "releases") { NavRow("Releases") { push(Page.Releases) } }
     }
 }
 
@@ -99,6 +101,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Home -> HomePage(model, onOpen)
             is Page.Task -> TaskPage(model, page.id)
             Page.Landing -> LandingPage(model)
+            Page.Releases -> ReleasesPage(model)
             Page.Usage -> UsagePage(model)
             Page.Settings -> settings()
             is Page.Section -> SectionPage(model, page.name, onOpen)
@@ -221,6 +224,28 @@ private fun LandingPage(model: MonitorModel) {
     if (l.debts.isNotEmpty()) {
         Heading("Debts")
         for (d in l.debts) Text("#${d.task}  ${d.scope}  ${d.status}: ${d.reason}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+/** The read-only Releases page (#1691): no Release now and no gear on a phone. */
+@Composable
+private fun ReleasesPage(model: MonitorModel) {
+    val r = model.releases
+    if (model.project.isEmpty()) { Text("Pick a project to see its releases", Modifier.padding(16.dp)); return }
+    if (r == null) { Text("Loading…", Modifier.padding(16.dp)); return }
+    if (r.problem.isNotEmpty()) Text(r.problem, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+    for (t in Releases.trains(r)) {
+        Heading(Releases.label(r.project, t, Releases.trains(r).size))
+        if (t.setup != SetupState.SETUP_CONFIGURED) {
+            Text(Releases.gear(t.setup).label, Modifier.padding(horizontal = 16.dp))
+            continue
+        }
+        Releases.buildingLine(t)?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
+        Text(Releases.publicText(t), Modifier.padding(horizontal = 16.dp))
+        t.counts?.let { c -> for (k in Releases.countKinds(c)) Text("${k.n} ${k.title}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodyMedium) }
+        Releases.draftsText(t)?.let { Text("$it: publish on GitHub", Modifier.padding(horizontal = 16.dp)) }
+        Releases.nextText(t).takeIf { it.isNotEmpty() }?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
+        if (t.triggers.isNotEmpty()) Text("Triggers: ${t.triggers.joinToString(", ")}", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
     }
 }
 

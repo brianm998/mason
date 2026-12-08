@@ -1109,6 +1109,36 @@ async fn releases_retry(
     release_cmd(d, move |d| crate::releases::commands::retry(d, &id)).await
 }
 
+/// `POST /releases/{id}/notes-edit` `{text}`: the owner's own words for a build's notes.
+async fn releases_notes_edit(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "edit release notes")?;
+    release_cmd(d, move |d| {
+        crate::releases::commands::notes_edit(d, &id, b["text"].as_str().unwrap_or_default())
+    })
+    .await
+}
+
+/// `POST /releases/{id}/notes-regenerate` `{force?}`: the notes written again; an edited body
+/// is refused unless `force`.
+async fn releases_notes_regenerate(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "regenerate release notes")?;
+    let force = body.is_some_and(|Json(b)| b["force"].as_bool().unwrap_or(false));
+    release_cmd(d, move |d| {
+        crate::releases::commands::notes_regenerate(d, &id, force)
+    })
+    .await
+}
+
 async fn releases_watch(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
@@ -6051,6 +6081,11 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/{id}/cancel", post(releases_cancel))
         .route("/releases/{id}/retry", post(releases_retry))
         .route("/releases/{id}/watch", post(releases_watch))
+        .route("/releases/{id}/notes-edit", post(releases_notes_edit))
+        .route(
+            "/releases/{id}/notes-regenerate",
+            post(releases_notes_regenerate),
+        )
         .route("/releases/secrets", get(releases_secrets))
         .route("/releases/version", get(releases_version))
         .route("/releases/accounting", get(releases_accounting))

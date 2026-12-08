@@ -863,12 +863,11 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.releases-page]
-description = "The Releases page: per train the setup state, last public release, drafts, next build, counts, phase and Release now (ViewKind RELEASES; the daemon computes it, the client only draws it)"
-swift = "todo"
-compose = "todo"
-ios = "todo"
-android = "todo"
-android_reason = "Drawn by #1691 and #1701 first; the Android phone app follows (release series, #1682)"
+description = "The Releases page (#1691): one card per release train of the selected project, laid out like the Landing page: the counts (landed since public, since last build, in flight, waiting on you, each opening its list), the last public release, the drafts with publish-on-GitHub wording, the next build, the triggers, Release now (on only when the daemon says so, else its reason) and a gear that opens the Pipeline editor on a configured project and is off, reading Not set up or Setting up, otherwise; phones show the read-only view"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
 
 [feature.release-page]
 description = "The Release page for one build: steps with elapsed and typical times, CI runs, log tail, artifacts, errors with the next safe action, notes and the train's history (ViewKind RELEASE)"
@@ -879,12 +878,12 @@ android = "todo"
 android_reason = "Drawn by #1691 and #1702 first; the Android phone app follows (release series, #1682)"
 
 [feature.releases-sidebar-page]
-description = "A Releases entry in the sidebar's pages list, opening the Releases page"
-swift = "todo"
-compose = "todo"
+description = "The sidebar's Releases block (#1691): one row per train of the selected project with a status dot, the last public build, the drafts and the counts, or the building line while a build runs; a click selects the project and opens the Releases page; with no project selected it says Pick a project to see its releases"
+platform_reason = "The phone apps (ios, android) have a plain Releases row on their sidebar screen, not the block's status line and dot"
+swift = "done"
+compose = "done"
 ios = "todo"
 android = "todo"
-android_reason = "Drawn by #1691 and #1701 first; the Android phone app follows (release series, #1682)"
 
 [feature.providers-page]
 description = "The Providers screen: a card per LLM account (adapter and model, price category, tier and speed given and measured, availability, costing-extra badge, usage windows, sessions), pause or resume, drag to reorder priority, the spend policy with a switch, a + dialog to add an account (adapter, install and login, billing, keys, Test, Save), and a Move to another provider button on a task waiting at a limit"

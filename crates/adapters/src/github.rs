@@ -2339,6 +2339,14 @@ impl GitHub {
             .map(|_| ())
     }
 
+    /// Change a release (`PATCH /releases/{id}`). The caller has checked it is a draft.
+    pub fn update_release(&self, id: u64, body: Value) -> Result<(), ApiError> {
+        self.send(
+            Request::post(&self.url(&format!("/releases/{id}")), &Self::body(body)).method("PATCH"),
+        )
+        .map(|_| ())
+    }
+
     /// A release asset's bytes to `dest`, at most `max`. `false`: it is larger.
     pub fn download_release_asset(&self, id: u64, dest: &Path, max: u64) -> Result<bool, ApiError> {
         self.capped_as(
