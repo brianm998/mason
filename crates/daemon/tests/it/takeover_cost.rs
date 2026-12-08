@@ -11,7 +11,7 @@ use crate::support;
 use mason_daemon::takeover_cost::{exec_at, record_at, served_at, BatchNote, Pending};
 use mason_store::Store;
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use support::*;
 
 #[test]
@@ -46,14 +46,18 @@ fn a_takeover_with_a_held_check_a_replay_and_an_abandoned_batch_is_listed_once_e
         )));
     }
     let mut m = s.masond(&[], &[]);
-    let started = Instant::now();
-    while !s.mason(&["status", "--json"]).status.success() {
-        assert!(started.elapsed() < Duration::from_secs(120), "no daemon");
+    let mut up = false;
+    for _ in 0..2400 {
+        if s.mason(&["status", "--json"]).status.success() {
+            up = true;
+            break;
+        }
         if let Some(st) = m.child.try_wait().unwrap() {
             panic!("the daemon exited: {st}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(up, "the daemon never answered");
     let history = s.mason_ok(&["update", "--history"]);
     let lines: Vec<&str> = history.lines().collect();
     assert_eq!(lines.len(), 1, "{history}");
