@@ -29,3 +29,7 @@ command = "python3 horizon_corpus/nightly.py --proposed"
 if_changed = ["horizon_corpus/**", "src/detect/**"]
 timeout = "3h"
 needs = ["compile"]
+
+# `runs_here = true` (#2011): with `[nodes] coordinator_only` a command schedule runs on a node.
+# Set this only for a light command that needs something only the coordinator has (a Keychain
+# token). The daemon logs it and `mason health` shows it.

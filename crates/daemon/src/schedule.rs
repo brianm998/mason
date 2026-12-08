@@ -53,6 +53,9 @@ pub struct Spec {
     pub deps: Option<DepsSpec>,
     /// The `command` kind's settings.
     pub cmd: Option<CommandSpec>,
+    /// `runs_here = true`: keep this schedule's shell command on this Mac although
+    /// `[nodes] coordinator_only` is on (#2011).
+    pub runs_here: bool,
 }
 
 /// What a `kind = "deps"` schedule says (s1419).
@@ -109,6 +112,10 @@ pub struct CiSpec {
     /// The most macOS runners the dispatched full run uses at once, sent as `max_macos_runners`
     /// (#1655). `None`: half of the account's `gha-macos` ceiling, at least 1.
     pub max_macos_runners: Option<u32>,
+    /// The least time between two full tests a landing batch asks this schedule for
+    /// (`request_gap`, milliseconds; default [`crate::ci_schedule::REQUEST_GAP_MS`]). A started
+    /// run, a cancelled one and the schedule's own timed run all count.
+    pub request_gap_ms: u64,
 }
 
 impl Default for CiSpec {
@@ -128,6 +135,7 @@ impl Default for CiSpec {
             max_tickets: 6,
             max_runners: 6,
             max_macos_runners: None,
+            request_gap_ms: crate::ci_schedule::REQUEST_GAP_MS,
         }
     }
 }
@@ -144,7 +152,7 @@ pub const KINDS: [&str; 8] = [
 ];
 
 /// The keys a `kind = "command"` schedule takes.
-const COMMAND_KEYS: [&str; 9] = [
+const COMMAND_KEYS: [&str; 10] = [
     "kind",
     "every",
     "command",
@@ -154,6 +162,7 @@ const COMMAND_KEYS: [&str; 9] = [
     "timeout",
     "needs",
     "env",
+    "runs_here",
 ];
 
 /// A duration like `30m`, `1h`, `90s`, `2d` of at least a second.
@@ -195,6 +204,7 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             ci: None,
             deps: None,
             cmd: None,
+            runs_here: false,
         };
         let mut deps = DepsSpec {
             min_age_s: 7 * 86_400,
@@ -231,6 +241,11 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         "{at} `every` must be hourly, daily, weekly or a number with s, m, h or d"
                     )
                     })?
+                }
+                "runs_here" => {
+                    spec.runs_here = v
+                        .as_bool()
+                        .ok_or_else(|| format!("{at} `runs_here` must be true or false"))?
                 }
                 "title" => spec.title = s()?,
                 "body" => spec.body = s()?,
@@ -381,6 +396,14 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         .ok_or_else(|| format!("{at} `max_tickets` must be a whole number"))?
                         as usize;
                 }
+                "request_gap" => {
+                    ci_keys.push(k);
+                    ci.request_gap_ms = mason_core::introspect::parse_every(&s()?)
+                        .filter(|ms| *ms >= 60_000)
+                        .ok_or_else(|| {
+                            format!("{at} `request_gap` must be a duration of at least a minute, like \"6h\"")
+                        })?;
+                }
                 "max_runners" => {
                     ci_keys.push(k);
                     ci.max_runners = v
@@ -419,6 +442,13 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                 other => return Err(format!("{at} has an unknown key `{other}`")),
             }
         }
+        if spec.runs_here
+            && !["command", "deps", "mutants", "base-health", "live"].contains(&spec.kind.as_str())
+        {
+            return Err(format!(
+                "{at} `runs_here` is for schedules that run a shell command (command, deps, mutants, base-health, live)"
+            ));
+        }
         if spec.kind == "command" {
             if let Some(k) = seen.iter().find(|k| !COMMAND_KEYS.contains(k)) {
                 return Err(format!("{at} `{k}` is not a key of kind = \"command\""));
@@ -449,7 +479,7 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             // Runs MASON's own suites: no workflow and no CI host, so only the timing keys.
             if let Some(k) = ci_keys
                 .iter()
-                .find(|k| !["at", "when_quiet", "suites"].contains(k))
+                .find(|k| !["at", "when_quiet", "suites", "request_gap"].contains(k))
             {
                 return Err(format!("{at} `{k}` belongs to `kind = \"ci\"`"));
             }
@@ -729,7 +759,33 @@ fn run_check(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, row: &mut Sched
         Ok(wt) => wt,
         Err(e) => return e,
     };
-    let ran = run_in(&wt, &cmd, spec.timeout);
+    let ran = match crate::schedule_place::decide(d, &project.id, spec) {
+        crate::schedule_place::Where::Node => {
+            let alive = || !d.is_shutting_down();
+            match crate::schedule_place::run_on_node(
+                d,
+                project,
+                &spec.name,
+                &wt,
+                &cmd,
+                &[],
+                spec.timeout,
+                spec.results_file.as_deref(),
+                &alive,
+            ) {
+                crate::schedule_place::NodeRun::Waiting => {
+                    mason_landing::git::remove_worktree(&project.path, &wt);
+                    return crate::schedule_place::WAITING.into();
+                }
+                crate::schedule_place::NodeRun::Done { code, output } => Ok((code == 0, output)),
+                crate::schedule_place::NodeRun::TimedOut => {
+                    Err(format!("timed out after {}s", spec.timeout.as_secs()))
+                }
+                crate::schedule_place::NodeRun::Failed(e) => Err(e),
+            }
+        }
+        _ => run_in(&wt, &cmd, spec.timeout),
+    };
     let results = spec
         .results_file
         .as_ref()
@@ -814,7 +870,7 @@ pub(crate) fn checkout_base(
         return Err(format!("could not check out {}: {e}", project.base_ref()));
     }
     if let Some(pid) = d.project_id_by_name(&project.id) {
-        if let Err(e) = crate::jobs::setup_checkout(&d.current_def(pid), &wt) {
+        if let Err(e) = crate::schedule_place::setup_checkout(d, &d.current_def(pid), &wt) {
             mason_landing::git::remove_worktree(&project.path, &wt);
             return Err(e);
         }
@@ -1014,6 +1070,28 @@ env = { CORPUS = "/mnt/nas" }
             "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nmax_runners = 0\n"
                 .parse()
                 .unwrap();
+        assert!(parse("p", &bad).is_err());
+    }
+
+    #[test]
+    fn request_gap_defaults_to_six_hours_and_is_read() {
+        let doc: DocumentMut = "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\n[schedule.b]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nrequest_gap = \"2h\"\n"
+            .parse()
+            .unwrap();
+        let s = parse("p", &doc).unwrap();
+        let get = |n: &str| {
+            s.iter()
+                .find(|x| x.name == n)
+                .unwrap()
+                .ci
+                .clone()
+                .unwrap()
+                .request_gap_ms
+        };
+        assert_eq!((get("a"), get("b")), (6 * 3_600_000, 2 * 3_600_000));
+        let bad: DocumentMut = "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nrequest_gap = \"1s\"\n"
+            .parse()
+            .unwrap();
         assert!(parse("p", &bad).is_err());
     }
 
