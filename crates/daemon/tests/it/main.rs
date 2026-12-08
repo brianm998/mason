@@ -174,6 +174,7 @@ mod release_notes;
 mod release_plans;
 mod release_provider;
 mod release_runner;
+mod release_settings;
 mod release_version;
 mod releases;
 mod releases_view;
