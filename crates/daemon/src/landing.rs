@@ -6876,6 +6876,15 @@ impl Runner {
         }
     }
 
+    /// True when the red is on the lint tier alone: every failed suite is one of its suites
+    /// (#2039). Callers also require that no failing test and no mapped CI suite is involved.
+    fn lint_only_red(&self, failed: &[String]) -> bool {
+        let Some(tier) = self.cfg.tier("lint") else {
+            return false;
+        };
+        !failed.is_empty() && failed.iter().all(|f| tier.suites.contains(f))
+    }
+
     /// Where the lint pointed, for a parked task's reason, when every failed suite is in the
     /// lint tier; empty otherwise.
     fn lint_reason_places(&self, vr: &crate::suites::OverRun) -> String {
@@ -7005,7 +7014,12 @@ impl Runner {
         // Subsets that passed the same verification a batch of just them gets (#1396), with the
         // tree that was verified. Only a split of whole suites over a real subset qualifies: a
         // run of the failing tests alone, of mapped CI suites, or of the base is never enough.
-        let can_land_early = alone.is_none() && mapped.is_none() && early.is_some();
+        //
+        // A batch red only on the lint tier splits with lint alone (#2039): the cheap check names
+        // the culprit in minutes, but a lint-only green is not the verification a subset needs to
+        // land early, so that path stays off.
+        let lint_only = alone.is_none() && mapped.is_none() && self.lint_only_red(failed);
+        let can_land_early = alone.is_none() && mapped.is_none() && early.is_some() && !lint_only;
         let greens: Mutex<HashMap<Vec<u64>, Assembled>> = Default::default();
         let mark_green = |subset: &[u64], a: &Assembled| {
             if can_land_early && !subset.is_empty() {
@@ -7054,7 +7068,8 @@ impl Runner {
                     .collect::<Vec<_>>(),
             );
             let run_filter = format!(
-                "split|alone={:?}|mapped={:?}|failed={}|narrow={}",
+                "split{}|alone={:?}|mapped={:?}|failed={}|narrow={}",
+                if lint_only { "|lint-only" } else { "" },
                 alone,
                 mapped,
                 failed.join(","),
@@ -7086,6 +7101,11 @@ impl Runner {
                     a.values().map(Vec::len).sum::<usize>()
                 )
             });
+            let how = if lint_only {
+                "red on lint only: splitting with lint alone; ".to_string()
+            } else {
+                how
+            };
             self.say(&format!(
                 "batch #{batch_id} is red: {how}splitting it to find the task (run {tried}: {which})",
                 tried = *tried
@@ -7116,6 +7136,8 @@ impl Runner {
                     None if j.subset.is_empty() => {
                         self.verify(def, failed, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
                     }
+                    // Red on lint only (#2039): a subset needs only the lint tier to tell.
+                    None if lint_only => self.lint_checks(def, &j.wt, log_dir, &j.prefix),
                     None => {
                         let s = self.suites_for(def, batch, &j.a);
                         self.verify(def, &s, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
