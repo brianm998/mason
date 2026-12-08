@@ -480,6 +480,8 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         }
     }
     ActionButtons(model, r, hasApprovalView = d.approval != null, failedPage = failedPage)
+    AddToReleasePlanButton(model, r.id)
+    ReleasePlanPickerUi(model)
     if (loading) Text("Loading details…", style = theme.body(color = theme.muted), modifier = Modifier.testTag("detail:loading"))
     if (r.blockers.isNotEmpty()) {
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("waiting-for")) {
