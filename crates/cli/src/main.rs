@@ -8,6 +8,7 @@
 //! mason task list [--state S] [--json]
 //! mason task show <id> [--json] [--watch] [--edits [--run N]]
 //! mason task cancel <id> [--delete-branch]
+//! mason task move <id> [--to <account>]
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
@@ -88,6 +89,7 @@ mason: command-line client for the MASON pipeline
   mason task show <id> [--json] [--watch]   with --watch, follow the live step progress
   mason task show <id> --edits [--run N]    the agent's file edits as compact diffs, and per file how often and whether undone
   mason task cancel <id> [--delete-branch]
+  mason task move <id> [--to <account>]   restart a session waiting at a provider limit elsewhere
   mason task retry <id> [--from STEP] [--restart] [--message TEXT]
                                       the message is shown once in the next round's prompt
   mason task diagnose <id>            ask for a diagnosis of a failed task (owner only)
@@ -3949,6 +3951,16 @@ fn main() {
                         );
                     }
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
+                    if let Some(w) = t["waiting_for_provider"]["text"].as_str() {
+                        println!("  provider  {w}");
+                        match t["waiting_for_provider"]["move_to"].as_str() {
+                            Some(to) => println!(
+                                "            `mason task move {}` restarts it now on {to} (or `--to <account>`)",
+                                t["id"]
+                            ),
+                            None => println!("            no other account is accepting, so it cannot be moved now"),
+                        }
+                    }
                     for l in t["agent_wait"]["detail"].as_array().into_iter().flatten() {
                         println!("  waiting   {}", l.as_str().unwrap_or(""));
                     }
@@ -4348,6 +4360,17 @@ fn main() {
                         } else {
                             " (its branch is kept)"
                         }
+                    );
+                }
+                "move" => {
+                    let id = task_id(&mut a);
+                    let to = a.opt("--to");
+                    finish(&a);
+                    let body = to.as_ref().map_or(json!({}), |t| json!({"to": t}));
+                    let r = or_die(d.call("POST", &format!("/tasks/{id}/move"), Some(&body)));
+                    println!(
+                        "Task #{id}: the wait is over; its step starts again on {} in the same worktree, with a note of what the earlier session did",
+                        r["to"].as_str().unwrap_or("another account")
                     );
                 }
                 "retry" => {
