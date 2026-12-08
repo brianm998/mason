@@ -68,6 +68,13 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(LandingCards.splitBranches(b).last?.tasks, [3, 4])
     }
 
+    func testPromotingBatchListsItsTasksAsPushing() {
+        var b = Mason_V1_BatchLine(); b.tasks = [1, 2, 3]; b.landed = [1]; b.phase = "promoting"; b.splitRound = 2
+        let branches = LandingCards.splitBranches(b)
+        XCTAssertEqual(branches.map(\.kind), ["landed", "pushing"])
+        XCTAssertEqual(branches.last?.label, "Pushing")
+    }
+
     func testUnsplitBatchHasNoBranches() {
         var b = Mason_V1_BatchLine(); b.tasks = [1, 2]
         XCTAssertTrue(LandingCards.splitBranches(b).isEmpty)
@@ -108,5 +115,26 @@ final class LandingCardsTests: XCTestCase {
         for p in [Page.landingBatch(5), .landingHistory("star"), .landingDebts("disk_free")] {
             XCTAssertEqual(Page.from(url: p.url), p)
         }
+    }
+
+    func testAFreezeCardShowsTheFixTaskLineTheRunAndEveryHold() {
+        var f = Mason_V1_FreezeLine()
+        f.project = "star"; f.fixTask = 2045; f.fixNeedsApproval = true
+        f.fixNote = "fix task #2045 is waiting for your approval"
+        f.lifting = "lifting: CI running on abc1234"
+        f.runURL = "https://example.test/runs/1"
+        XCTAssertEqual(LandingCards.freezeLines(f), [
+            "fix task #2045 is waiting for your approval",
+            "lifting: CI running on abc1234",
+            "failing run: https://example.test/runs/1",
+        ])
+        XCTAssertTrue(LandingCards.canApproveFix(f))
+        f.fixNeedsApproval = false
+        XCTAssertFalse(LandingCards.canApproveFix(f))
+        var c = Mason_V1_ProjectLanding()
+        c.project = "star"; c.freezes = [f]
+        c.holds = ["frozen: static red", "held for the takeover (no time)"]
+        XCTAssertEqual(LandingCards.holdLines(c).count, 2)
+        XCTAssertFalse(LandingCards.isIdle(c), "a freeze keeps its card")
     }
 }

@@ -35,6 +35,85 @@ pub struct Live {
     pub waiting: Option<String>,
     /// The latest thing seen, for the stuck reason.
     pub last_seen: String,
+    /// What a promoting batch is doing about the moving base; `None` in other phases.
+    pub promote: Option<Promote>,
+}
+
+/// Where a promoting batch is: merging the base in, re-checking after it moved, or pushing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Promote {
+    /// "merging", "re-checking" or "pushing".
+    pub step: String,
+    /// The fold round the batch is in: 0 before the base has moved.
+    pub fold: u32,
+    /// Newest first: short SHA and subject of the commits the batch is chasing.
+    pub commits: Vec<String>,
+    /// How many commits moved in all (`commits` is capped).
+    pub moved: u32,
+    /// Moves that touched a file of the batch, and moves that touched none.
+    pub counted: u32,
+    pub uncounted: u32,
+    /// When this was last written (ms).
+    pub at_ms: u64,
+}
+
+/// The latest [`Promote`] of each batch that is promoting. Kept short.
+static PROMOTE: std::sync::Mutex<Vec<(u64, Promote)>> = std::sync::Mutex::new(Vec::new());
+
+/// Write batch `batch`'s promote state.
+pub fn set_promote(batch: u64, p: Promote) {
+    let mut w = PROMOTE.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|(b, _)| *b != batch);
+    w.push((batch, p));
+    let over = w.len().saturating_sub(64);
+    w.drain(..over);
+}
+
+/// Batch `batch`'s promote state, if landing wrote one.
+pub fn promote_of(batch: u64) -> Option<Promote> {
+    PROMOTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(b, _)| *b == batch)
+        .map(|(_, p)| p.clone())
+}
+
+/// Forget batch `batch`'s promote state.
+pub fn clear_promote(batch: u64) {
+    PROMOTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(b, _)| *b != batch);
+}
+
+impl Promote {
+    /// The sub-step in words: "develop moved (3 commits, 2 touch the batch): abc1234 subject …".
+    pub fn words(&self) -> String {
+        match self.step.as_str() {
+            "pushing" => "pushing".into(),
+            "re-checking" | "merging" if self.fold > 0 => {
+                let n = self.moved.max(self.commits.len() as u32);
+                let mut s = format!(
+                    "develop moved ({n} commit{}; fold {}: {} counted, {} not)",
+                    if n == 1 { "" } else { "s" },
+                    self.fold,
+                    self.counted,
+                    self.uncounted
+                );
+                if !self.commits.is_empty() {
+                    s.push_str(&format!(": {}", self.commits.join(", ")));
+                }
+                if self.step == "re-checking" {
+                    s.push_str("; re-checking");
+                } else {
+                    s.push_str("; merging");
+                }
+                s
+            }
+            _ => "merging onto develop".into(),
+        }
+    }
 }
 
 /// What [`assemble`] reads.
@@ -293,6 +372,7 @@ pub fn assemble(i: &Inputs) -> Live {
         limit_ms: usual.unwrap_or(0).max(QUIET_LIMIT_MS),
         waiting,
         last_seen,
+        promote: None,
     }
 }
 
@@ -333,7 +413,8 @@ pub fn collect(
             .flatten()
             .map(|n| n as u64)
     };
-    assemble(&Inputs {
+    let promote = promote_of(batch);
+    let mut live = assemble(&Inputs {
         entered_ms,
         records: &records,
         runs: &mine,
@@ -341,7 +422,13 @@ pub fn collect(
         node_waits: &node_waits,
         slot_wait,
         expected: &expected,
-    })
+    });
+    if let Some(p) = promote {
+        // Each move of the base restarts the quiet clock: the batch is working on it.
+        live.last_progress_ms = live.last_progress_ms.max(p.at_ms);
+        live.promote = Some(p);
+    }
+    live
 }
 
 /// An answered poll of a GitHub run, written on one member's record: what the run is doing, and
@@ -511,5 +598,45 @@ mod tests {
             "cargo-workspace on marmot, 640 of ~1,100 tests"
         );
         assert_eq!(live.waiting, None, "a suite runs: no slot wait to report");
+    }
+
+    #[test]
+    fn promote_state_is_kept_per_batch_and_worded() {
+        set_promote(
+            990_001,
+            Promote {
+                step: "re-checking".into(),
+                fold: 2,
+                commits: vec!["abc1234 One".into(), "def5678 Two".into()],
+                moved: 2,
+                counted: 1,
+                uncounted: 1,
+                at_ms: 5,
+            },
+        );
+        let p = promote_of(990_001).expect("kept");
+        let w = p.words();
+        assert!(
+            w.starts_with("develop moved (2 commits; fold 2: 1 counted, 1 not)"),
+            "{w}"
+        );
+        assert!(
+            w.contains("abc1234 One") && w.ends_with("re-checking"),
+            "{w}"
+        );
+        assert_eq!(promote_of(990_002), None);
+        clear_promote(990_001);
+        assert_eq!(promote_of(990_001), None);
+        let start = Promote {
+            step: "merging".into(),
+            ..Default::default()
+        };
+        assert_eq!(start.words(), "merging onto develop");
+        let push = Promote {
+            step: "pushing".into(),
+            fold: 1,
+            ..Default::default()
+        };
+        assert_eq!(push.words(), "pushing");
     }
 }

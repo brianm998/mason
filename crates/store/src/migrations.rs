@@ -1208,6 +1208,19 @@ const STEPS: &[&str] = &[
      );",
     // A command the owner should run, shown beside an alert and copied whole (s1800).
     "ALTER TABLE alerts ADD COLUMN command TEXT NOT NULL DEFAULT '';",
+    // How long a run of a suite took on each host (a node's name, or `github`), and how long it
+    // waited for a runner there; `hit` is a run cut off at its limit. Placement compares hosts
+    // by these (#2029). Additive.
+    "CREATE TABLE placement_times (
+         project TEXT NOT NULL,
+         suite   TEXT NOT NULL,
+         host    TEXT NOT NULL,
+         ms      INTEGER NOT NULL,
+         wait_ms INTEGER NOT NULL,
+         hit     INTEGER NOT NULL,
+         at_ms   INTEGER NOT NULL
+     );
+     CREATE INDEX placement_times_key ON placement_times(project, suite, host, at_ms);",
     // What the owner decided about an open issue that is not a task (R2): `take-*` lets it in
     // when the tracker cannot be labelled, `dismiss` hides it until the tracker shows a newer edit.
     "CREATE TABLE intake_decisions (

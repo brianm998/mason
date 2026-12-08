@@ -952,17 +952,7 @@ impl<'a> Ctx<'a> {
                 banners.push(Banner {
                     kind: "landing_frozen".into(),
                     text: format!("Landing is frozen for {}", f.project),
-                    detail: if f.source == "ci" {
-                        format!(
-                            "Landing is frozen for {}: only the fix task lands until that job is green on the base branch ({})",
-                            f.project, f.reason
-                        )
-                    } else {
-                        format!(
-                            "Landing is frozen for {}: only the fix task lands until the post-land suites are green ({})",
-                            f.project, f.reason
-                        )
-                    },
+                    detail: freeze_text(&f.project, &f.source, &f.reason),
                     ..Default::default()
                 });
             }
@@ -1847,12 +1837,7 @@ impl<'a> Ctx<'a> {
             .unwrap_or_default()
             .iter()
             .filter(|f| in_scope(&f.project))
-            .map(|f| FreezeLine {
-                project: f.project.clone(),
-                reason: f.reason.clone(),
-                fix_task: f.fix_task.unwrap_or(0),
-                since_ms: f.since,
-            })
+            .map(|f| self.freeze_line(f))
             .collect();
         let mut modes = vec![];
         let mut cards: Vec<ProjectLanding> = vec![];
@@ -1925,8 +1910,14 @@ impl<'a> Ctx<'a> {
                 .collect(),
             frozen: !freezes.is_empty(),
             note: if !freezes.is_empty() {
-                "Landing is frozen: only the fix task lands until the post-land suites are green."
-                    .into()
+                let scope: Vec<String> = self
+                    .d
+                    .projects()
+                    .iter()
+                    .filter(|(_, p)| in_scope(&p.id))
+                    .map(|(_, p)| p.id.clone())
+                    .collect();
+                freeze_note(&freezes, &scope)
             } else if running_total > 0 {
                 format!("{running_total} batch(es) landing now.")
             } else {
@@ -2222,6 +2213,7 @@ impl<'a> Ctx<'a> {
                 .collect();
             let groups = crate::landing::planned_groups(self.d, pid);
             let first = self.first_group_starts(pid, &c.project, &c.freezes, &groups);
+            c.holds = self.hold_reasons(pid, &c.project, &c.freezes, !groups.is_empty());
             c.planned = groups
                 .iter()
                 .enumerate()
@@ -2231,6 +2223,77 @@ impl<'a> Ctx<'a> {
                 .collect();
         }
         cards
+    }
+
+    /// One freeze with its fix task's state and, for a base-CI freeze, the failing run and what
+    /// ran since.
+    fn freeze_line(&self, f: &mason_store::FreezeRow) -> FreezeLine {
+        let fix = f.fix_task.unwrap_or(0);
+        let state = (fix > 0)
+            .then(|| self.w.tasks.get(&TaskId(fix)))
+            .flatten()
+            .map(|t| t.state);
+        let needs = matches!(state, Some(State::Proposed | State::Deferred));
+        let ci = f.source == "ci";
+        let (run_url, lifting) = if ci {
+            let (url, red_sha, latest) = crate::ci_watch::freeze_evidence(self.d, &f.project);
+            (url, lifting_text(&red_sha, latest.as_ref()))
+        } else {
+            (String::new(), String::new())
+        };
+        FreezeLine {
+            project: f.project.clone(),
+            reason: f.reason.clone(),
+            fix_task: fix,
+            since_ms: f.since,
+            fix_task_state: state.map(state_name).unwrap_or_default().to_string(),
+            source: f.source.clone(),
+            text: freeze_text(&f.project, &f.source, &f.reason),
+            fix_note: fix_note(fix, state, ci),
+            fix_needs_approval: needs,
+            run_url,
+            lifting,
+        }
+    }
+
+    /// Every reason landing is held for the project: freeze, takeover drain, pause, batch cap.
+    fn hold_reasons(
+        &self,
+        pid: ProjectId,
+        project: &str,
+        freezes: &[FreezeLine],
+        queued: bool,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = freezes
+            .iter()
+            .map(|f| format!("frozen: {}", f.reason))
+            .collect();
+        if self.d.landing().draining() {
+            let why = crate::drainfill::hold_reason(
+                self.d.landing().drain_work_window(),
+                crate::drainfill::typical_batch(self.d, project),
+            );
+            out.push(format!("held for the takeover ({why})"));
+        }
+        if let Some(p) = crate::attention::paused(self.d, project, crate::attention::What::Landing)
+        {
+            out.push(format!("paused ({} pause by {})", p.mode, p.owner));
+        }
+        let running = self
+            .d
+            .store
+            .batches(Some(project), 50)
+            .unwrap_or_default()
+            .iter()
+            .filter(|b| b.finished_at.is_none())
+            .count();
+        let cap = crate::landing::load_config(self.d, pid)
+            .map(|c| c.parallel.max(1))
+            .unwrap_or(1);
+        if queued && running >= cap {
+            out.push(format!("batch cap reached ({running} of {cap} running)"));
+        }
+        out
     }
 
     /// When the first planned group is expected to start.
@@ -2997,7 +3060,7 @@ struct BatchInfo {
 /// stuck, and whose length depends on what is run (whole suite, narrowed or cached), so a
 /// usual time would not match.
 fn has_run_to_watch(phase: &str) -> bool {
-    matches!(phase, "verifying" | "red")
+    matches!(phase, "verifying" | "red" | "promoting")
 }
 
 /// When the batch entered the phase it is in.
@@ -3084,11 +3147,16 @@ struct BatchState {
 /// With no history, a batch is stuck after this long in one phase.
 const STUCK_NO_HISTORY_MS: u64 = 30 * 60_000;
 
+/// No phase is called stuck before this long, whatever its usual stay (a promote takes seconds).
+const STUCK_FLOOR_MS: u64 = 10 * 60_000;
+
 /// When a batch with no run to watch counts as stuck in its phase: three times the usual time
 /// there, or 30 minutes without history. A batch running suites is judged by its runs' own
 /// progress instead ([`crate::batch_progress`]).
 fn stuck_after(typical_ms: Option<u64>) -> u64 {
-    typical_ms.map_or(STUCK_NO_HISTORY_MS, |t| t.saturating_mul(3))
+    typical_ms.map_or(STUCK_NO_HISTORY_MS, |t| {
+        t.saturating_mul(3).max(STUCK_FLOOR_MS)
+    })
 }
 
 /// The durations of every finished batch's stay in `phase`, from the recorded entries: a stay
@@ -3136,7 +3204,7 @@ fn member_standing(phase: &str, task: u64, landed: &[u64], parked: &[u64]) -> St
             "merged" => "integrating",
             "verifying" => "verifying",
             "red" => "verifying, red batch",
-            "promoting" => "landing",
+            "promoting" => "pushing",
             "landed" => "landed",
             _ => "forming",
         }
@@ -3240,6 +3308,15 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     } else {
         ("ok", String::new())
     };
+    // A promoting batch says which step it is in and what it chases.
+    let text = match f
+        .run
+        .and_then(|r| r.promote.as_ref())
+        .filter(|_| f.phase == "promoting")
+    {
+        Some(p) => format!("{text}: {}", p.words()),
+        None => text,
+    };
     let phase_words = text.clone();
     let text = match f.run {
         Some(run) if !run.suites.is_empty() => {
@@ -3273,7 +3350,7 @@ fn batch_phase(phase: &str) -> (u32, &'static str) {
     match phase {
         "merged" => (1, "integrating"),
         "verifying" | "red" => (2, "running suites"),
-        "promoting" => (3, "landing"),
+        "promoting" => (3, "pushing"),
         "landed" => (LANDING_PHASES, "landed"),
         _ => (0, "forming"),
     }
@@ -3779,13 +3856,64 @@ mod batch_state_tests {
 
     #[test]
     fn a_batch_verifying_past_stuck_after_is_stuck() {
-        let limit = stuck_after(Some(60_000));
-        assert_eq!(limit, 180_000);
-        let s = batch_state(&facts("verifying", "", 1, limit + 1, Some(60_000)));
+        // A phase with a long usual stay: three times it.
+        let limit = stuck_after(Some(300_000));
+        assert_eq!(limit, 900_000);
+        let s = batch_state(&facts("merged", "", 1, limit + 1, Some(300_000)));
         assert_eq!(s.severity, "stuck");
-        let s = batch_state(&facts("verifying", "", 1, limit - 1, Some(60_000)));
+        let s = batch_state(&facts("merged", "", 1, limit - 1, Some(300_000)));
         assert_eq!(s.severity, "ok");
         assert_eq!(stuck_after(None), 30 * 60_000);
+    }
+
+    #[test]
+    fn stuck_after_never_yields_under_the_floor() {
+        for t in [0, 1, 5_000, 60_000, STUCK_FLOOR_MS / 3] {
+            assert!(stuck_after(Some(t)) >= STUCK_FLOOR_MS, "{t}");
+        }
+        let s = batch_state(&facts("merged", "", 1, STUCK_FLOOR_MS + 1, Some(3_000)));
+        assert!(s.reason.contains("limit 10 min"), "{}", s.reason);
+        assert!(!s.reason.contains("limit 0 min"));
+    }
+
+    #[test]
+    fn a_promoting_batch_names_its_fold_and_is_not_stuck_while_a_fold_run_waits() {
+        let now = ENTERED + 35 * MIN;
+        let mut run = run_on(Host::GitHub("o/r".into()));
+        run.id = "b1010-r2-fold-lint-lint1".into();
+        run.name = "lint".into();
+        let mut l = live(run, &records(ENTERED, 0), &[]);
+        l.last_progress_ms = now - MIN;
+        l.promote = Some(crate::batch_progress::Promote {
+            step: "re-checking".into(),
+            fold: 3,
+            commits: vec!["abc1234 Fix a thing".into()],
+            moved: 3,
+            counted: 1,
+            uncounted: 2,
+            at_ms: now - MIN,
+        });
+        let s = batch_state(&BatchFacts {
+            run: Some(&l),
+            now,
+            ..facts("promoting", "", 2, 35 * MIN, None)
+        });
+        assert_ne!(s.severity, "stuck", "{}", s.reason);
+        assert!(
+            s.text.starts_with("pushing: develop moved (3 commits"),
+            "{}",
+            s.text
+        );
+        assert!(s.text.contains("abc1234 Fix a thing"), "{}", s.text);
+        assert!(s.text.contains("lint"), "{}", s.text);
+        assert!(!s.text.contains("landing"));
+        assert!(!s.reason.contains("limit 0"));
+    }
+
+    #[test]
+    fn a_promoting_batch_lists_its_tasks_as_pushing() {
+        assert_eq!(member_standing("promoting", 1, &[], &[]), "pushing");
+        assert_eq!(batch_phase("promoting").1, "pushing");
     }
 
     #[test]
@@ -4275,5 +4403,139 @@ mod landing_card_tests {
             (2, "window", 40)
         );
         assert_eq!(b.ends_text, "window ends in 40 s");
+    }
+}
+
+/// The freeze in words; the banner and the Landing page say it the same way.
+fn freeze_text(project: &str, source: &str, reason: &str) -> String {
+    if source == "ci" {
+        format!(
+            "Landing is frozen for {project}: only the fix task lands until that job is green on the base branch ({reason})"
+        )
+    } else {
+        format!(
+            "Landing is frozen for {project}: only the fix task lands until the post-land suites are green ({reason})"
+        )
+    }
+}
+
+/// The page note: which projects are frozen, each with its own reason; the others are named.
+fn freeze_note(freezes: &[FreezeLine], scope: &[String]) -> String {
+    let mut note = freezes
+        .iter()
+        .map(|f| f.text.clone())
+        .collect::<Vec<_>>()
+        .join(". ");
+    let others: Vec<&str> = scope
+        .iter()
+        .filter(|p| !freezes.iter().any(|f| &f.project == *p))
+        .map(String::as_str)
+        .collect();
+    if !others.is_empty() {
+        note.push_str(&format!(". Not frozen: {}.", others.join(", ")));
+    }
+    note
+}
+
+/// What the fix task is doing for a freeze, or what lifts it when there is none.
+fn fix_note(fix: u64, state: Option<State>, ci: bool) -> String {
+    if fix == 0 {
+        return if ci {
+            "no fix task; the freeze lifts when the red job is green on the base branch".into()
+        } else {
+            "no fix task; the freeze lifts when the post-land suites are green".into()
+        };
+    }
+    match state {
+        Some(State::Proposed) => format!("fix task #{fix} is waiting for your approval"),
+        Some(State::Deferred) => {
+            format!("fix task #{fix} is deferred; approve it or the freeze will not lift")
+        }
+        Some(State::Failed) => format!("fix task #{fix} failed; the freeze needs a new fix"),
+        Some(State::Canceled) => {
+            format!("fix task #{fix} was canceled; the freeze needs a new fix")
+        }
+        Some(State::Landed) => format!("fix task #{fix} has landed; waiting for green"),
+        Some(s) => format!("fix task #{fix} is {}", state_name(s)),
+        None => format!("fix task #{fix} was not found"),
+    }
+}
+
+/// For a base-CI freeze: what the newest run since the failing one is doing.
+fn lifting_text(red_sha: &str, latest: Option<&crate::ci_watch::LatestRun>) -> String {
+    let Some(l) = latest else {
+        return String::new();
+    };
+    if l.sha.is_empty() || (!red_sha.is_empty() && l.sha == red_sha) {
+        return String::new();
+    }
+    let sha = &l.sha[..l.sha.len().min(7)];
+    match l.conclusion.as_deref() {
+        None => format!("lifting: CI running on {sha}"),
+        Some(c) => format!("latest CI run on the base branch: {sha} finished {c}"),
+    }
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    use super::*;
+
+    fn line(project: &str, reason: &str, source: &str) -> FreezeLine {
+        FreezeLine {
+            project: project.into(),
+            reason: reason.into(),
+            text: freeze_text(project, source, reason),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn one_of_two_projects_frozen_names_that_project_and_its_reason() {
+        let f = [line("star", "static red on main", "ci")];
+        let note = freeze_note(&f, &["mason".into(), "star".into()]);
+        assert!(
+            note.contains("frozen for star") && note.contains("static red on main"),
+            "{note}"
+        );
+        assert!(note.contains("green on the base branch"), "{note}");
+        assert!(note.contains("Not frozen: mason"), "{note}");
+        assert!(!note.contains("post-land"), "{note}");
+    }
+
+    #[test]
+    fn each_freeze_keeps_its_own_reason() {
+        let f = [line("a", "r1", "ci"), line("b", "r2", "post-land")];
+        let note = freeze_note(&f, &["a".into(), "b".into()]);
+        assert!(note.contains("(r1)") && note.contains("(r2)"), "{note}");
+        assert!(!note.contains("Not frozen"), "{note}");
+    }
+
+    #[test]
+    fn a_proposed_fix_task_waits_for_approval() {
+        assert_eq!(
+            fix_note(7, Some(State::Proposed), true),
+            "fix task #7 is waiting for your approval"
+        );
+        assert!(fix_note(7, Some(State::Deferred), true).contains("deferred"));
+        assert!(fix_note(7, Some(State::Failed), true).contains("failed"));
+        assert!(fix_note(7, Some(State::Canceled), false).contains("canceled"));
+        assert!(fix_note(0, None, true).contains("green on the base branch"));
+        assert!(fix_note(0, None, false).contains("post-land suites"));
+    }
+
+    #[test]
+    fn a_newer_run_shows_as_lifting() {
+        let run = |c: Option<&str>| crate::ci_watch::LatestRun {
+            sha: "bbbbbbbbbb".into(),
+            conclusion: c.map(String::from),
+            ..Default::default()
+        };
+        assert_eq!(
+            lifting_text("aaaa", Some(&run(None))),
+            "lifting: CI running on bbbbbbb"
+        );
+        assert!(lifting_text("aaaa", Some(&run(Some("success")))).contains("finished success"));
+        assert_eq!(lifting_text("bbbbbbbbbb", Some(&run(None))), "");
+        assert_eq!(lifting_text("aaaa", None), "");
     }
 }

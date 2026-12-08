@@ -40,6 +40,8 @@ const DEFS_FIRST_PASS_WAIT: Duration = Duration::from_secs(30);
 
 pub struct Daemon {
     pub cfg: DaemonConfig,
+    /// The release runner's owner commands: shared locks, the last attempt per train.
+    pub release_cmds: crate::releases::commands::Service,
     pub store: Store,
     /// Millisecond time of the last store write refused for want of disk; 0 if none since.
     store_full: AtomicU64,
@@ -404,6 +406,7 @@ impl Daemon {
             demo,
             demo_pos: Mutex::new(0),
             landing: Default::default(),
+            release_cmds: Default::default(),
             tracker: Default::default(),
             drafts: Default::default(),
             probes: Default::default(),
@@ -495,6 +498,7 @@ impl Daemon {
             crate::suites::spawn_debts(&d);
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
+            crate::releases::alerts::spawn(&d);
             crate::covmap::spawn(&d);
             crate::exitcov_job::spawn(&d);
             crate::introspect::spawn(&d);
