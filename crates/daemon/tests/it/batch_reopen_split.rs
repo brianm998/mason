@@ -165,7 +165,7 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         !batches
             .iter()
             .any(|b| b.note.contains("could not be reopened")
-                || b.note.contains("only a batch verifying")),
+                || b.note.contains("only a batch verifying or red")),
         "a batch was abandoned: {:?}",
         note_of()
     );

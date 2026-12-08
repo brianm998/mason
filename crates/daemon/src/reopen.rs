@@ -76,9 +76,9 @@ pub fn format_heads(v: &[(u64, String)]) -> String {
 
 /// Can this unfinished batch of a dead daemon be reopened? `Err` says why not.
 pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result<Offer, String> {
-    if b.phase != "verifying" {
+    if b.phase != "verifying" && b.phase != "red" {
         return Err(format!(
-            "it was {}; only a batch verifying is reopened",
+            "it was {}; only a batch verifying or red is reopened",
             b.phase
         ));
     }
@@ -229,6 +229,7 @@ mod tests {
         let o = classify(&row("verifying", 1), Some(&r), 5).unwrap();
         assert_eq!(o.tasks.len(), 2);
         assert_eq!(o.slot, 1);
+        assert!(classify(&row("red", 2), Some(&r), 5).is_ok());
         assert!(classify(&row("promoting", 1), Some(&r), 5)
             .unwrap_err()
             .contains("promoting"));
