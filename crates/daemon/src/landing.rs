@@ -1363,8 +1363,9 @@ fn coordinate(weak: &Weak<Daemon>, pid: ProjectId, first: &mut bool, last: &mut 
         // repeated here for a project registered since.
         if let Some(p) = d.project(pid) {
             abandon_project_left_behind(&d, p.id.as_str());
-            // A batch in its first verification is offered for reopening; the others are
-            // abandoned and their step hosts stopped (#2033).
+            // A batch that was in its first verification is offered for reopening when its tasks
+            // rejoin the queue (#2033); the others are abandoned, their results thrown away and
+            // their step hosts stopped, which would otherwise run on for ever holding test worlds.
             crate::reopen::on_start(&d, pid, &p.id);
             let _ = d
                 .store
