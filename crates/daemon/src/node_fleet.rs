@@ -263,6 +263,26 @@ pub trait FleetIo: Send + Sync {
 
     /// `PUT /node/runtime` to node `nid`.
     fn send(&self, d: &Arc<Daemon>, nid: &str, package: &[u8]) -> Result<(), String>;
+
+    /// A paired node that can build for `need` now, as `(nid, name)` (#1953). Nothing by default.
+    fn pick_builder(
+        &self,
+        _d: &Arc<Daemon>,
+        _need: &crate::node_build::Need,
+    ) -> Option<(String, String)> {
+        None
+    }
+
+    /// Run `job` on node `nid` and bring back its result files. Unsigned: the caller checks and
+    /// signs them.
+    fn node_build(
+        &self,
+        _d: &Arc<Daemon>,
+        _nid: &str,
+        _job: &crate::node_build::BuildJob,
+    ) -> Result<Vec<crate::node_build::BuiltFile>, String> {
+        Err("this machine builds nowhere else".into())
+    }
 }
 
 /// The real thing: `cross_build` under a compile lease, one build at a time, and the node's
@@ -286,6 +306,28 @@ impl FleetIo for RealIo {
         if crate::node_runtime::arch_matches_host(arch) {
             return crate::node_runtime::package_of(ucfg, &rt, sha, arch);
         }
+        // A finished build asks for no lease, and one finished while the request waits (by hand,
+        // or on a node) ends the wait: `cross_build` finds it and builds nothing.
+        let ready = crate::node_runtime::triple_for(arch)
+            .map(|t| rt.root.join("node").join(t).join(sha).join("READY"));
+        let done = || ready.as_ref().is_some_and(|p| p.is_file());
+        if done() {
+            return crate::node_runtime::package_of(ucfg, &rt, sha, arch);
+        }
+        if crate::node_build::build_runtime_on_node(
+            d,
+            ucfg,
+            &rt,
+            sha,
+            &crate::node_build::Product::NodeRuntime {
+                arch: arch.to_string(),
+            },
+            &|| crate::node_build::lease_would_wait(&d.broker, "node runtime build probe", owner),
+        )
+        .is_some()
+        {
+            return crate::node_runtime::package_of(ucfg, &rt, sha, arch);
+        }
         let started = Instant::now();
         crate::update::with_compile_lease(
             &d.broker,
@@ -294,8 +336,27 @@ impl FleetIo for RealIo {
             Duration::from_secs(ucfg.update_wait_max_s),
             &|| started.elapsed(),
             &|| {},
+            &done,
             || crate::node_runtime::package_of(ucfg, &rt, sha, arch),
         )
+        .unwrap_or_else(|| crate::node_runtime::package_of(ucfg, &rt, sha, arch))
+    }
+
+    fn pick_builder(
+        &self,
+        d: &Arc<Daemon>,
+        need: &crate::node_build::Need,
+    ) -> Option<(String, String)> {
+        crate::node_build::pick(&crate::node_build::answering(d), need)
+    }
+
+    fn node_build(
+        &self,
+        d: &Arc<Daemon>,
+        nid: &str,
+        job: &crate::node_build::BuildJob,
+    ) -> Result<Vec<crate::node_build::BuiltFile>, String> {
+        crate::node_build::run_on_node(d, nid, job)
     }
 
     fn send(&self, d: &Arc<Daemon>, nid: &str, package: &[u8]) -> Result<(), String> {

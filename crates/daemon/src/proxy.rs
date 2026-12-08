@@ -12,8 +12,47 @@
 //! answer is to wait, with every reason.
 
 use crate::config::Provider;
-use crate::providers::{Account, Tier};
+use crate::providers::{Account, Billing, Overage, Tier};
 use std::collections::BTreeMap;
+
+/// What the owner values (task 1642): `spending` never starts a session that costs extra money
+/// and waits for a free provider instead; `speed` uses every account when work is waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Policy {
+    #[default]
+    Spending,
+    Speed,
+}
+
+impl Policy {
+    pub fn name(self) -> &'static str {
+        match self {
+            Policy::Spending => "spending",
+            Policy::Speed => "speed",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Policy> {
+        [Policy::Spending, Policy::Speed]
+            .into_iter()
+            .find(|p| p.name() == s)
+    }
+}
+
+/// Does the account's next session cost extra money? An `api` account always does; a
+/// subscription past its plan limit does when `overage = "allow"`; a credits account past its
+/// amount does when the owner declared `purchased = true`. `past_limit` is whether the plan
+/// limit (or the prepaid amount) is already reached.
+pub fn costs_extra(a: &Account, past_limit: bool) -> bool {
+    match a.billing {
+        Billing::Api => true,
+        Billing::Subscription => past_limit && a.overage == Overage::Allow,
+        Billing::Credits => past_limit && a.purchased,
+        Billing::Free => false,
+    }
+}
+
+const SPENDING_SKIP: &str = "spending policy: the next session costs extra";
+const FREE_AT: &str = " | free at ";
 
 /// What the daemon knows of one account right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,6 +63,10 @@ pub struct AccountState {
     pub paused: Option<String>,
     /// Sessions free to promise.
     pub free: u32,
+    /// The account's next session costs extra money ([`costs_extra`]).
+    pub extra: bool,
+    /// When a held or paused account is free again, as text.
+    pub free_at: Option<String>,
 }
 
 /// What a step asks for.
@@ -42,6 +85,8 @@ pub struct Request {
     pub pin: Option<String>,
     /// The project's `accounts`; empty means every account.
     pub allowed: Vec<String>,
+    /// The spend policy that applies to the task's project.
+    pub policy: Policy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +152,22 @@ pub fn wait_sentence(skipped: &[(String, String)]) -> String {
             !w.starts_with("the project is pinned") && !w.starts_with("not in the project")
         })
         .collect();
+    if relevant.iter().any(|(_, w)| w.starts_with(SPENDING_SKIP)) {
+        let next = relevant.iter().find(|(_, w)| {
+            ["held:", "paused:", "full:"]
+                .iter()
+                .any(|p| w.starts_with(p))
+        });
+        return match next {
+            Some((name, w)) => match w.rsplit_once(FREE_AT) {
+                Some((_, at)) => {
+                    format!("waiting: spending policy, next free account {name} at {at}")
+                }
+                None => format!("waiting: spending policy, next free account {name}"),
+            },
+            None => "waiting: spending policy, no free account".into(),
+        };
+    }
     if let [(_, why)] = relevant.as_slice() {
         if let Some(p) = why.strip_prefix("paused: ") {
             return p.to_string();
@@ -195,16 +256,26 @@ pub fn select(
             continue;
         }
         let st = states.get(&a.name).cloned().unwrap_or_default();
+        let at = st
+            .free_at
+            .as_ref()
+            .map_or(String::new(), |t| format!("{FREE_AT}{t}"));
         if let Some(h) = st.held {
-            skip(format!("held: {h}"));
+            skip(format!("held: {h}{at}"));
             continue;
         }
         if let Some(p) = st.paused {
-            skip(format!("paused: {p}"));
+            skip(format!("paused: {p}{at}"));
             continue;
         }
         if st.free == 0 {
             skip("full: no free session".into());
+            continue;
+        }
+        // A project pinned to this account is the owner's own choice of it, not the proxy's:
+        // the policy only decides among accounts the proxy may pick.
+        if st.extra && req.policy == Policy::Spending && req.pin.as_deref() != Some(&a.name) {
+            skip(SPENDING_SKIP.into());
             continue;
         }
         return Choice::Use {
@@ -251,6 +322,7 @@ mod tests {
             adapter: Provider::Claude,
             pin: None,
             allowed: vec![],
+            policy: Policy::Spending,
         }
     }
 
@@ -401,6 +473,83 @@ mod tests {
         r.pin = Some("second".into());
         held(&mut s, "late");
         assert_eq!(held_fallback(&three(), &s, &r).as_deref(), Some("second"));
+    }
+
+    fn mixed() -> Vec<Account> {
+        let mut free_acct = Account::plain("sub", Provider::Claude, Billing::Subscription);
+        free_acct.priority = Some(1);
+        let mut api = Account::plain("api", Provider::Claude, Billing::Api);
+        api.priority = Some(2);
+        vec![free_acct, api]
+    }
+
+    #[test]
+    fn costs_extra_cases() {
+        let mut sub = Account::plain("s", Provider::Claude, Billing::Subscription);
+        assert!(!costs_extra(&sub, false) && !costs_extra(&sub, true));
+        sub.overage = Overage::Allow;
+        assert!(!costs_extra(&sub, false) && costs_extra(&sub, true));
+        let mut cr = Account::plain("c", Provider::Claude, Billing::Credits);
+        assert!(!costs_extra(&cr, false) && !costs_extra(&cr, true));
+        cr.purchased = true;
+        assert!(!costs_extra(&cr, false) && costs_extra(&cr, true));
+        assert!(costs_extra(
+            &Account::plain("a", Provider::Claude, Billing::Api),
+            false
+        ));
+        assert!(!costs_extra(
+            &Account::plain("f", Provider::Claude, Billing::Free),
+            true
+        ));
+    }
+
+    #[test]
+    fn spending_skips_an_account_that_costs_extra_and_speed_uses_it() {
+        let accts = mixed();
+        let mut s = free(&["sub", "api"]);
+        s.get_mut("api").unwrap().extra = true;
+        s.get_mut("sub").unwrap().held = Some("limit until 14:00".into());
+        s.get_mut("sub").unwrap().free_at = Some("14:00".into());
+        let mut r = req();
+        let c = select(&accts, &s, &r);
+        assert_eq!(c.account(), None);
+        assert_eq!(
+            wait_sentence(c.skipped()),
+            "waiting: spending policy, next free account sub at 14:00"
+        );
+        r.policy = Policy::Speed;
+        assert_eq!(select(&accts, &s, &r).account(), Some("api"));
+        // Speed still prefers the cheaper account when it is free.
+        s.get_mut("sub").unwrap().held = None;
+        assert_eq!(select(&accts, &s, &r).account(), Some("sub"));
+    }
+
+    #[test]
+    fn spending_with_nothing_else_says_no_free_account() {
+        let mut s = free(&["api"]);
+        s.get_mut("api").unwrap().extra = true;
+        let c = select(&mixed()[1..], &s, &req());
+        assert_eq!(
+            wait_sentence(c.skipped()),
+            "waiting: spending policy, no free account"
+        );
+    }
+
+    #[test]
+    fn a_project_pinned_to_an_api_account_uses_it_under_spending() {
+        let mut s = free(&["sub", "api"]);
+        s.get_mut("api").unwrap().extra = true;
+        let mut r = req();
+        r.pin = Some("api".into());
+        assert_eq!(select(&mixed(), &s, &r).account(), Some("api"));
+    }
+
+    #[test]
+    fn policy_names_round_trip() {
+        assert_eq!(Policy::parse("speed"), Some(Policy::Speed));
+        assert_eq!(Policy::parse("spending"), Some(Policy::Spending));
+        assert_eq!(Policy::parse("fast"), None);
+        assert_eq!(Policy::default(), Policy::Spending);
     }
 
     #[test]

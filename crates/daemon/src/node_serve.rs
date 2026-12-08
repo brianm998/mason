@@ -669,7 +669,12 @@ pub fn toolchains() -> Value {
     let java = probe("/usr/libexec/java_home", &["-V"])
         .map(|t| parse_java_home(&t))
         .unwrap_or_default();
-    let mut v = json!({"rust": rust, "xcode": xcode, "java": java});
+    // The targets `rustup` has added: a cross build for the coordinator's architecture needs its
+    // own (#1953).
+    let rust_targets: Vec<String> = probe("rustup", &["target", "list", "--installed"])
+        .map(|t| t.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    let mut v = json!({"rust": rust, "xcode": xcode, "java": java, "rust_targets": rust_targets});
     // Only where it was asked: a node that does not say leaves `xcodebuild test` runs to the
     // coordinator's old rule (it has Xcode, so it may).
     if let Some(ok) = crate::node_doctor::testmanagerd_reachable() {

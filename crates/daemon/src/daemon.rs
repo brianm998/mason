@@ -83,6 +83,8 @@ pub struct Daemon {
     /// The account the provider proxy chose for each task (`None`: not chosen, the project's
     /// account stands); the store's task override `account` is the record (task 1641).
     pub(crate) task_accts: Mutex<std::collections::HashMap<TaskId, Option<String>>>,
+    /// The daemon-wide spend policy of the provider proxy (task 1642).
+    pub(crate) llm_policy: Mutex<crate::proxy::Policy>,
     /// Agents coming back from a check wait here to be let in a few at a time (#1526).
     pub(crate) resume_gate: Mutex<crate::pacing::ResumeGate>,
     /// The checks and test-step suites running now, which a takeover waits for (#1329).
@@ -361,6 +363,7 @@ impl Daemon {
             parked: Mutex::default(),
             parked_at: Mutex::default(),
             task_accts: Mutex::default(),
+            llm_policy: Mutex::new(crate::llmpolicy::initial(&cfg)),
             resume_gate: Mutex::default(),
             live: Default::default(),
             repo_locks: Mutex::default(),
@@ -479,6 +482,7 @@ impl Daemon {
             crate::tracker::spawn(&d);
             crate::ci_watch::spawn(&d);
             crate::crash_intake::spawn(&d);
+            crate::owneraction::spawn(&d);
             crate::autoretry::spawn(&d);
             crate::closer::spawn(&d);
             crate::suites::spawn_debts(&d);
@@ -1358,6 +1362,7 @@ impl Daemon {
             adapter: agent.provider,
             pin: agent.account,
             allowed: agent.accounts,
+            policy: self.llm_policy_for(t.project),
         }
     }
 
@@ -1367,7 +1372,7 @@ impl Daemon {
         &self,
         t: &Task,
         free: &std::collections::HashMap<&str, u32>,
-        holds: &std::collections::HashMap<String, String>,
+        holds: &std::collections::HashMap<String, (String, Option<u64>)>,
         now_s: u64,
         pace: &mut std::collections::HashMap<String, (Option<String>, Option<String>)>,
         w: &mason_engine::World,
@@ -1387,12 +1392,21 @@ impl Daemon {
                     })
                     .clone();
                 let paused = if exempt { c } else { p.or(c) };
+                let hold = holds.get(&a.name);
+                let free_at = hold
+                    .and_then(|h| h.1)
+                    .map(|ms| crate::holds::when(ms / 1000));
+                // The store is read only for the account kinds whose cost depends on use.
+                let extra = crate::proxy::costs_extra(a, false)
+                    || (crate::proxy::costs_extra(a, true) && self.account_past_limit(a));
                 (
                     a.name.clone(),
                     crate::proxy::AccountState {
-                        held: holds.get(&a.name).cloned(),
+                        held: hold.map(|h| h.0.clone()),
                         paused,
                         free: free.get(a.name.as_str()).copied().unwrap_or(0),
+                        extra,
+                        free_at,
                     },
                 )
             })
@@ -1400,14 +1414,14 @@ impl Daemon {
     }
 
     /// The accounts that hold: name -> why (any hold kind).
-    fn proxy_holds(&self) -> std::collections::HashMap<String, String> {
+    fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>)> {
         self.store
             .account_holds()
             .unwrap_or_default()
             .into_iter()
             .map(|h| {
                 let why = crate::holds::describe_with(&h, now_ms(), self.probes.owner(&h.account));
-                (h.account, why)
+                (h.account, (why, h.until_ms))
             })
             .collect()
     }

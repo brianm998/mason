@@ -97,6 +97,9 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "skipped_exploring": t.route.is_some_and(Route::skipped_exploring),
         "explore_returns": t.explore_returns,
     });
+    if let Some(items) = w.owner_actions.get(&t.id) {
+        v["owner_action"] = crate::owneraction::view(w, t.id, items);
+    }
     if t.state == State::Failed {
         v["retry_to"] = json!(retry_default(&task_def(d, t), t));
         if let Some((done, next)) = crate::autoretry::status(d, t) {
@@ -504,7 +507,12 @@ pub fn check_after(d: &Arc<Daemon>, ids: &[TaskId]) -> Result<(), String> {
     Ok(())
 }
 
-async fn add_task(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+async fn add_task(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
     let d2 = d.clone();
     let v = d
         .pool
@@ -523,6 +531,19 @@ async fn add_task(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
                     ),
                 ));
             };
+            // An owner-action task is the owner's alone: an agent or outside text is refused.
+            if !b["owner_action"].is_null() {
+                owner_only(&d2, &who, "file an owner-action task")?;
+                let items = crate::owneraction::parse_checklist(&b["owner_action"])
+                    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+                let after = parse_after(&b["after"])
+                    .and_then(|ids| check_after(&d2, &ids).map(|()| ids))
+                    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+                let title = b["title"].as_str().unwrap_or_default();
+                let task = crate::owneraction::file(&d2, pid, title, items, after)
+                    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+                return Ok(json!({"task": task.0}));
+            }
             // Filed from the owner's own CLI.
             let (task, seq) = file_request(&d2, pid, &b, TrustSource::Owner)?;
             Ok(json!({"task": task, "seq": seq}))
@@ -1050,6 +1071,47 @@ async fn owner_notes_clear(
     }
     let n = crate::ownernotes::clear(&d.task_dir(TaskId(id)));
     Ok(Json(json!({"ok": true, "cleared": n})))
+}
+
+/// The owner ticks an owner-action item by hand (`{"item": NAME}`).
+async fn owner_action_tick(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "tick an owner-action item")?;
+    let item = b["item"].as_str().unwrap_or_default().to_string();
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::owneraction::tick(&d2, TaskId(id), &item))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// `?project=NAME`: which secrets of each train exist (names only).
+async fn releases_secrets(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").cloned().unwrap_or_default();
+    let Some(pid) = d.project_id_by_name(&project) else {
+        return Err(fail(
+            StatusCode::NOT_FOUND,
+            format!("no project {project:?}"),
+        ));
+    };
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::owneraction::survey(&d2, pid))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    Ok(Json(v))
 }
 
 async fn cancel(
@@ -2223,7 +2285,7 @@ async fn onboarding_apply(
         let task = json!({"project": a.id, "title": mason_onboard::PROOF_TITLE,
             "body": mason_onboard::PROOF_BODY, "priority": "normal", "proposed": false,
             "explored": true, "after": []});
-        match add_task(Shared(d.clone()), Json(task)).await {
+        match add_task(Shared(d.clone()), headers.clone(), Json(task)).await {
             Ok(Json(v)) => out["proof_task"] = v["task"].clone(),
             Err((_, Json(e))) => out["proof_error"] = e["error"].clone(),
         }
@@ -2738,6 +2800,8 @@ async fn update_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     "advice": a.advice, "headline": a.headline, "why": a.why, "next_cycle": a.next_cycle,
                 })),
                 "phase": s.phase, "target": s.target, "error": s.error, "log": s.log,
+                // Where the build ran and how long it took (#1953).
+                "build_where": s.build_where, "build_secs": s.build_secs,
                 // Where each paired node's update stands (`node_fleet`).
                 "nodes": crate::node_fleet::states_json(&d2),
             })
@@ -4088,6 +4152,32 @@ async fn provider_pause(
     Ok(Json(json!({"ok": true})))
 }
 
+/// The daemon-wide LLM spend policy.
+async fn llm_policy_get(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    Ok(Json(json!({"policy": d.llm_policy().name()})))
+}
+
+/// Change it (`mason llm policy speed|spending`); recorded as an owner intervention.
+async fn llm_policy_set(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let policy = b["policy"]
+        .as_str()
+        .and_then(crate::proxy::Policy::parse)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "policy is speed or spending".to_string(),
+            )
+        })?;
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::llmpolicy::set(&d2, &who, policy))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"policy": policy.name()})))
+}
+
 /// Resume a paused provider now.
 async fn provider_resume(
     Shared(d): Shared<Arc<Daemon>>,
@@ -5366,12 +5456,14 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         )
         .route("/releases", get(releases_list))
         .route("/releases/last", get(releases_last))
+        .route("/releases/secrets", get(releases_secrets))
         .route("/releases/version", get(releases_version))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))
         .route("/tasks/{id}/cancel", post(cancel))
         .route("/tasks/{id}/move", post(move_task))
+        .route("/tasks/{id}/tick", post(owner_action_tick))
         .route("/tasks/{id}/edits", get(task_edits))
         .route("/tasks/{id}/owner-notes", get(owner_notes))
         .route("/tasks/{id}/notes", post(owner_note_add))
@@ -5463,6 +5555,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/{kind}", post(land_override))
         .route("/account/hold", post(account_hold))
         .route("/account/release", post(account_release))
+        .route("/llm/policy", get(llm_policy_get).post(llm_policy_set))
         .route("/providers/{name}/pause", post(provider_pause))
         .route("/providers/{name}/resume", post(provider_resume))
         .route("/projects/{name}/ssh-keys", get(ssh_keys_list))

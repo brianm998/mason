@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Owner-action tasks: queued, waiting on the owner, never admitted.
+mod common;
+use common::*;
+use mason_core::owner_action::*;
+use mason_core::*;
+use mason_engine::ReduceError;
+use EventKind as E;
+
+fn item(name: &str) -> ActionItem {
+    ActionItem {
+        name: name.into(),
+        scope: ActionScope::Repo,
+        how: "add it".into(),
+        encode: String::new(),
+        verify: String::new(),
+    }
+}
+
+fn file(s: &mut Sim, blockers: Vec<TaskId>) -> TaskId {
+    let fx = s.ok(E::OwnerActionFiled {
+        project: ProjectId(1),
+        title: "secrets".into(),
+        checklist: vec![item("A"), item("B")],
+        blockers,
+    });
+    match fx[0] {
+        Effect::TaskCreated { task } => task,
+        ref e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn it_waits_on_the_owner_and_cannot_be_admitted() {
+    let mut s = Sim::new();
+    let t = file(&mut s, vec![]);
+    assert_eq!(s.state(t), State::Queued);
+    assert_eq!(
+        s.activity(t),
+        Activity::Waiting(WaitReason::On(OWNER_ACTION_WAIT.into()))
+    );
+    assert!(matches!(
+        s.try_ev(E::Admitted {
+            task: t,
+            entry: None
+        }),
+        Err(ReduceError::NotClaimable(_))
+    ));
+    assert_eq!(s.w.owner_actions[&t].len(), 2);
+}
+
+#[test]
+fn a_blocked_one_is_held_and_ticks_are_recorded() {
+    let mut s = Sim::new();
+    let b = s.file(false, false);
+    let t = file(&mut s, vec![b]);
+    assert!(matches!(s.activity(t), Activity::Held(_)));
+    s.ok(E::OwnerActionTicked {
+        task: t,
+        item: "A".into(),
+    });
+    assert!(s.w.owner_ticks[&t].contains("A"));
+    assert!(matches!(
+        s.try_ev(E::OwnerActionTicked {
+            task: t,
+            item: "Z".into()
+        }),
+        Err(ReduceError::UnknownChecklistItem(_))
+    ));
+}
+
+#[test]
+fn it_closes_with_closed_no_change_and_needs_a_checklist() {
+    let mut s = Sim::new();
+    let t = file(&mut s, vec![]);
+    s.ok(E::ClosedNoChange {
+        task: t,
+        reason: "all present".into(),
+    });
+    assert_eq!(s.state(t), State::Landed);
+    assert_eq!(s.w.tasks[&t].landed, Some(LandedOutcome::ClosedNoChange));
+    assert!(matches!(
+        s.try_ev(E::OwnerActionFiled {
+            project: ProjectId(1),
+            title: "x".into(),
+            checklist: vec![],
+            blockers: vec![]
+        }),
+        Err(ReduceError::EmptyChecklist)
+    ));
+}
