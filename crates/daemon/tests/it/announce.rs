@@ -123,6 +123,13 @@ fn visibility(d: &Arc<Daemon>, pid: ProjectId, build: u64, v: ReleaseVisibility)
     .unwrap();
 }
 
+/// Every post that was started has ended.
+fn settled(d: &Arc<Daemon>) {
+    wait_for("the posts to end", || {
+        announce::in_flight(&d.cfg.data_dir) == 0
+    });
+}
+
 fn count(got: &Received) -> usize {
     got.lock().unwrap().len()
 }
@@ -162,7 +169,7 @@ fn a_ready_build_posts_once_and_a_failed_one_posts_nothing() {
         created(&d, n);
         outcome(&d, pid, n, o);
     }
-    std::thread::sleep(Duration::from_millis(300));
+    settled(&d);
     assert_eq!(count(&got), 1, "failed builds post nothing");
 }
 
@@ -177,13 +184,13 @@ fn a_ready_tag_posts_once_across_a_replay() {
         announce::announced(&d.cfg.data_dir).contains("ready:scratch:v1.2.0-1")
     });
     outcome(&d, pid, 1, ReleaseOutcome::Ready);
-    std::thread::sleep(Duration::from_millis(300));
+    settled(&d);
     assert_eq!(count(&got), 1, "the same tag is not announced twice");
     // A restart keeps the dedupe file.
     drop(d);
     let d2 = s.start();
     outcome(&d2, pid, 1, ReleaseOutcome::Ready);
-    std::thread::sleep(Duration::from_millis(300));
+    settled(&d2);
     assert_eq!(count(&got), 1, "nor after a restart");
 }
 
@@ -202,7 +209,7 @@ fn public_posts_once_per_build_and_other_visibilities_post_nothing() {
     }
     // "ready" is off on this train.
     outcome(&d, pid, 1, ReleaseOutcome::Ready);
-    std::thread::sleep(Duration::from_millis(300));
+    settled(&d);
     assert_eq!(count(&got), 0);
     visibility(&d, pid, 1, ReleaseVisibility::Public);
     wait_for("the public post", || count(&got) == 1);
@@ -240,7 +247,7 @@ fn nothing_is_posted_with_the_switches_off_or_no_table() {
         errors: vec![],
     })
     .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    settled(&d);
     assert_eq!(count(&got), 0);
 }
 
@@ -270,7 +277,7 @@ fn exit_two_builds_one_failing_publish_the_good_one_counts_two_posts() {
     wait_for("the ready post", || count(&got) == 1);
     visibility(&d, pid, 1, ReleaseVisibility::Public);
     wait_for("the public post", || count(&got) == 2);
-    std::thread::sleep(Duration::from_millis(300));
+    settled(&d);
     let all = got.lock().unwrap().clone();
     assert_eq!(all.len(), 2, "{all:?}");
     assert_eq!(

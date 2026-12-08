@@ -47,6 +47,15 @@ pub fn trigger_of(k: &EventKind) -> Option<Trigger> {
     }
 }
 
+/// Posts of this data directory that are still being made.
+pub fn in_flight(dir: &Path) -> usize {
+    LOCK.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(d, _)| d == dir)
+        .count()
+}
+
 /// The keys already posted.
 pub fn announced(dir: &Path) -> BTreeSet<String> {
     std::fs::read_to_string(dir.join(FILE))
