@@ -911,9 +911,9 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 
 [feature.release-downloads-card]
 description = "The download counts on a train's Releases card: total, last 7 and 30 days and a 30-day sparkline (TrainReleases.downloads)"
-swift = "todo"
-compose = "todo"
-ios = "todo"
+swift = "done"
+compose = "done"
+ios = "done"
 android = "todo"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
 

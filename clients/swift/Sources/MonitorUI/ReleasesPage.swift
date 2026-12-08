@@ -74,6 +74,7 @@ struct ReleasesCard: View {
                 counts
                 Text(Releases.publicText(train)).font(theme.body())
                     .accessibilityIdentifier("releases:public:\(project)")
+                downloads
                 drafts
                 if !Releases.nextText(train).isEmpty {
                     Text(Releases.nextText(train)).font(theme.body()).accessibilityIdentifier("releases:next:\(project)")
@@ -84,6 +85,29 @@ struct ReleasesCard: View {
                 }
                 if !train.outlook.isEmpty { Text(train.outlook).font(theme.small()).foregroundStyle(theme.muted) }
                 if !readOnly { releaseNow }
+            }
+        }
+    }
+
+    /// The downloads line (D5): text, "tracking since" while the history is short, and a 30-day
+    /// sparkline (not on the phone). The click opens the Downloads page once D6 exists.
+    @ViewBuilder private var downloads: some View {
+        if let text = ReleaseDownloads.line(train) {
+            let d = train.downloads
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                Button { } label: { Text(text).font(theme.body()) }
+                    .buttonStyle(.plain).disabled(!ReleaseDownloads.downloadsOpenEnabled)
+                    .help(ReleaseDownloads.asOfText(d))
+                    .accessibilityIdentifier(ReleaseDownloads.lineId(project))
+                if let t = ReleaseDownloads.trackingLine(d) {
+                    Text(t).font(theme.small()).foregroundStyle(theme.muted)
+                        .accessibilityIdentifier(ReleaseDownloads.trackingId(project))
+                }
+                if !readOnly && d.total > 0 {
+                    DownloadsSparkline(values: d.daily30)
+                        .help(ReleaseDownloads.asOfText(d))
+                        .accessibilityIdentifier(ReleaseDownloads.sparkId(project))
+                }
             }
         }
     }
@@ -145,5 +169,24 @@ struct ReleasesCard: View {
                     .padding(.leading, theme.spacingLarge)
             }
         }
+    }
+}
+
+/// A small line of the last 30 days' downloads, drawn with a Canvas like the CPU chart.
+struct DownloadsSparkline: View {
+    @Environment(\.theme) var theme
+    let values: [UInt32]
+
+    var body: some View {
+        Canvas { ctx, size in
+            let pts = GraphLayout.sparkline(values, width: size.width, height: size.height - 2)
+            guard let first = pts.first else { return }
+            var path = Path()
+            path.move(to: CGPoint(x: first.x, y: first.y + 1))
+            for p in pts.dropFirst() { path.addLine(to: CGPoint(x: p.x, y: p.y + 1)) }
+            ctx.stroke(path, with: .color(theme.accent), lineWidth: 1.5)
+        }
+        .frame(height: theme.cell * 2)
+        .accessibilityElement(children: .ignore)
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -18,6 +19,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -90,6 +93,20 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
         )
         if (open == "not-counted") NotInView()
         Text(Releases.publicText(t), style = theme.body(), modifier = Modifier.testTag("releases:public:$project"))
+        ReleaseDownloads.line(t)?.let { text ->
+            val d = t.downloads!!
+            val asOf = ReleaseDownloads.asOfText(d)
+            // No TooltipArea here: the as-of time rides on the line's accessibility description instead.
+            TextButton(
+                onClick = {}, enabled = ReleaseDownloads.DOWNLOADS_OPEN_ENABLED,
+                modifier = Modifier.testTag(ReleaseDownloads.lineId(project)).semantics { contentDescription = "$text, $asOf" },
+            ) { Text(text, style = theme.body()) }
+            Text(asOf, style = theme.small(color = theme.muted), modifier = Modifier.testTag("releases:downloads-asof:$project"))
+            ReleaseDownloads.trackingLine(d)?.let {
+                Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag(ReleaseDownloads.trackingId(project)))
+            }
+            if (!readOnly && d.total > 0) DownloadsSparkline(d.daily_30, Modifier.testTag(ReleaseDownloads.sparkId(project)))
+        }
         val drafts = t.drafts
         if (drafts != null && drafts.count > 0) {
             Text(
@@ -111,6 +128,22 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             if (!r.enabled && r.reason.isNotEmpty()) Text(r.reason, style = theme.small(color = theme.muted))
             else ReleaseDialog.disabledReason(model.canAct)?.let { Text(it, style = theme.small(color = theme.muted)) }
         }
+    }
+}
+
+/** A small line of the last 30 days' downloads, drawn on a Canvas like the CPU graph. */
+@Composable
+internal fun DownloadsSparkline(values: List<Int>, modifier: Modifier = Modifier) {
+    val theme = LocalTheme.current
+    val color = theme.accent
+    Canvas(modifier.fillMaxWidth().height(theme.cell * 2)) {
+        val pts = GraphLayout.sparkline(values, size.width.toDouble(), size.height.toDouble() - 2.0)
+        if (pts.isEmpty()) return@Canvas
+        val path = Path()
+        pts.forEachIndexed { i, p ->
+            if (i == 0) path.moveTo(p.x.toFloat(), p.y.toFloat() + 1f) else path.lineTo(p.x.toFloat(), p.y.toFloat() + 1f)
+        }
+        drawPath(path, color, style = Stroke(width = 1.5f))
     }
 }
 

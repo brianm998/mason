@@ -269,6 +269,14 @@ carries the same report as the route. `TrainReleases.downloads` (total, last 7 a
 30-day sparkline) and `ReleaseView.downloads` (per-asset counts, day, week and month totals) are
 unset for a project with no GitHub repo. Decision 1858.
 
+### Downloads on the card (D5)
+
+Each train's card shows "442 downloads · 23 last 7 days · 61 last 30 days" and a 30-day sparkline of
+`daily_30` (not on the phone). A zero total reads "no downloads yet"; unset downloads draw nothing.
+"tracking since <date>" shows while the data's own `as_of_ms` minus `tracking_since_ms` is under 30
+days, and "as of <time> UTC" is the tooltip. The click that opens the Downloads page is disabled
+until D6. Decision 1905.
+
 ## Announcements
 
 Optional, per train, in the project's registration file (not the repository):
