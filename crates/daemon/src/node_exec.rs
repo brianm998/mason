@@ -1324,6 +1324,25 @@ pub fn follow(
             return Err(Fail::Environmental(why));
         }
     }
+    // How long it took on this node, for placement by run time and for the limit streak (#2029).
+    if !bound {
+        let key = crate::nodes::refusal_key(&spec.suite, &spec.command);
+        let limit_ms = spec.limit.as_millis() as u64;
+        crate::placetimes::record(
+            d,
+            &spec.project,
+            key,
+            &rec.nid,
+            &name,
+            if finished.timed_out {
+                limit_ms
+            } else {
+                (build_s + run_s) * 1000
+            },
+            0,
+            finished.timed_out,
+        );
+    }
     // A job cut off at its limit that named no failing test and left none running says nothing
     // of the code (#2028): it is made again once somewhere else, and never charged to the task.
     let cut_off = !bound && is_no_result(finished.timed_out, &finished.output);

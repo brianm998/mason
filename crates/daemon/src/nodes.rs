@@ -302,6 +302,8 @@ const REFUSED_MS: u64 = 30 * 60_000;
 struct Refusal {
     until_ms: u64,
     runs: Vec<String>,
+    /// Why, when it is not a missing tool: the suite reached its limit on this node (#2029).
+    why: Option<String>,
 }
 
 /// What a refusal is kept under: the suite's name, or the command of a run with no suite.
@@ -358,7 +360,35 @@ impl Nodes {
             r.runs.remove(0);
         }
         r.until_ms = now_ms + REFUSED_MS;
+        r.why = None;
         true
+    }
+
+    /// Runs of `key` of `project` kept reaching their limit on node `nid`: keep the suite off
+    /// the node until `until_ms`, for `why`. After it one run tries again.
+    pub fn refuse_limit(&self, nid: &str, project: &str, key: &str, why: &str, until_ms: u64) {
+        let mut g = self.lock();
+        let r = g
+            .refused
+            .entry((nid.to_string(), project.to_string(), key.to_string()))
+            .or_default();
+        r.until_ms = until_ms;
+        r.why = Some(why.to_string());
+    }
+
+    /// Why node `nid` is kept off `key` of `project` for limit hits, while it is.
+    pub fn limit_refusal(
+        &self,
+        nid: &str,
+        project: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        self.lock()
+            .refused
+            .get(&(nid.to_string(), project.to_string(), key.to_string()))
+            .filter(|r| now_ms < r.until_ms)
+            .and_then(|r| r.why.clone())
     }
 
     /// Is node `nid` held back from runs of `key` of `project` now?
@@ -911,6 +941,16 @@ pub async fn show(
 }
 
 /// The broker resource a node's units are leased from.
+/// The name of node `nid` (the id when it is not paired).
+pub fn name_of(d: &Daemon, nid: &str) -> String {
+    d.nodes
+        .snapshot()
+        .0
+        .into_iter()
+        .find(|r| r.nid == nid)
+        .map_or_else(|| nid.to_string(), |r| r.name)
+}
+
 pub fn resource(nid: &str) -> String {
     format!("node:{nid}")
 }
@@ -1079,6 +1119,13 @@ pub fn runs_xcode_tests(command: &str) -> bool {
     })
 }
 
+/// Has `project` a `[remote_runs]`, so that a run could wait for GitHub?
+pub fn github_possible(d: &Daemon, project: &str) -> bool {
+    d.project_id_by_name(project)
+        .and_then(|p| d.project(p))
+        .is_some_and(|p| p.services.remote.is_some())
+}
+
 /// The node with the most room for a run of `project`, if any: where a run that waited too long
 /// for GitHub goes instead.
 pub fn best_room(
@@ -1086,8 +1133,20 @@ pub fn best_room(
     project: &str,
     suite: Option<&mason_testing::Suite>,
 ) -> Option<crate::place::NodeRoom> {
-    let (rooms, _) = rooms_for(d, project, suite);
-    crate::place::best_node(&rooms).cloned()
+    let r = rooms_with_notes(d, project, suite);
+    // `prefer = "github"`: a run waiting for GitHub does not move to a node, where it has a
+    // GitHub to wait for (a project without `[remote_runs]` has none).
+    if crate::placetimes::holds_for_github(
+        if r.prefer_github {
+            crate::config::Prefer::Github
+        } else {
+            crate::config::Prefer::Nodes
+        },
+        github_possible(d, project),
+    ) {
+        return None;
+    }
+    crate::place::best_node(&r.rooms).cloned()
 }
 
 /// What needs saying about the nodes, as `(key, kind, text)` the way the alert table takes it
@@ -1209,22 +1268,65 @@ pub fn alert_commands(d: &Daemon) -> Vec<(String, String)> {
 }
 
 /// The nodes that could take a run of `project` (of `suite`, when it is known) now, and whether
-/// `[nodes] prefer = "github"`. Empty unless `[nodes] enabled` and the project may use nodes.
+/// `prefer = "github"` (of the project's `[remote_runs]`, else `[nodes]`). Empty unless `[nodes]
+/// enabled` and the project may use nodes.
 pub fn rooms_for(
     d: &Daemon,
     project: &str,
     suite: Option<&mason_testing::Suite>,
 ) -> (Vec<crate::place::NodeRoom>, bool) {
+    let r = rooms_with_notes(d, project, suite);
+    (r.rooms, r.prefer_github)
+}
+
+/// What [`rooms_with_notes`] found.
+pub struct Rooms {
+    pub rooms: Vec<crate::place::NodeRoom>,
+    /// `prefer = "github"`, from the project's `[remote_runs]` or else `[nodes]`.
+    pub prefer_github: bool,
+    /// Why a node that is up and has room was left out for its run times or for limit hits
+    /// (#2029), to say where placement is shown.
+    pub notes: Vec<String>,
+}
+
+/// [`rooms_for`] with the reasons nodes were left out. A node is left out when it is not usable,
+/// does not cover the suite, is refused it, reached the suite's limit twice in a row, or its run
+/// times for the suite are clearly worse than GitHub's (`[nodes] slower_max`). The run-time rule
+/// applies only to a suite that may also run on GitHub, and only with history for both hosts.
+pub fn rooms_with_notes(d: &Daemon, project: &str, suite: Option<&mason_testing::Suite>) -> Rooms {
     let cfg = d.nodes.cfg(&d.cfg.config_dir);
-    let prefer_github = cfg.prefer == crate::config::Prefer::Github;
+    let remote = d
+        .project_id_by_name(project)
+        .and_then(|p| d.project(p))
+        .and_then(|p| p.services.remote.clone());
+    let prefer_github =
+        crate::placetimes::effective_prefer(remote.as_ref().and_then(|r| r.prefer), cfg.prefer)
+            == crate::config::Prefer::Github;
+    let mut notes = Vec::new();
     if !cfg.enabled || !cfg.allows(project) {
-        return (vec![], prefer_github);
+        return Rooms {
+            rooms: vec![],
+            prefer_github,
+            notes,
+        };
     }
     let (rows, views) = {
         let g = d.nodes.lock();
         (g.paired.clone(), g.views.clone())
     };
-    let rooms = rows
+    let key = suite.map(|x| refusal_key(&x.name, &x.command).to_string());
+    // GitHub's history is read once, and only when a node is in play and GitHub could take it.
+    let compare = cfg.slower_max_pct > 0 && remote.is_some() && suite.is_some_and(|x| x.github);
+    let github_runs = match key.as_deref() {
+        Some(k) if compare => Some(crate::placetimes::samples(
+            d,
+            project,
+            k,
+            crate::placetimes::GITHUB,
+        )),
+        _ => None,
+    };
+    let rooms: Vec<crate::place::NodeRoom> = rows
         .iter()
         .filter_map(|r| {
             let v = views.get(&r.nid)?;
@@ -1236,18 +1338,23 @@ pub fn rooms_for(
             if !covers(s, suite) {
                 return None;
             }
-            if suite.is_some_and(|x| {
-                let key = refusal_key(&x.name, &x.command);
-                d.nodes.refused(&r.nid, project, key, now_ms())
-            }) {
-                return None;
+            if let Some(k) = key.as_deref() {
+                if d.nodes.refused(&r.nid, project, k, now_ms()) {
+                    if let Some(why) = d.nodes.limit_refusal(&r.nid, project, k, now_ms()) {
+                        notes.push(why);
+                    }
+                    return None;
+                }
             }
             let name = resource(&r.nid);
             let free = match d.broker.limit(&name) {
                 Some(l) => l.saturating_sub(d.broker.used(&name)),
                 None => 0,
             };
-            (free > 0).then(|| crate::place::NodeRoom {
+            if free == 0 {
+                return None;
+            }
+            Some(crate::place::NodeRoom {
                 nid: r.nid.clone(),
                 name: r.name.clone(),
                 free,
@@ -1256,7 +1363,25 @@ pub fn rooms_for(
             })
         })
         .collect();
-    (rooms, prefer_github)
+    let rooms = match (key.as_deref(), github_runs.as_ref()) {
+        (Some(k), Some(gh)) => {
+            let (kept, said) = crate::placetimes::without_slow(
+                rooms,
+                k,
+                gh,
+                &|nid| crate::placetimes::samples(d, project, k, nid),
+                cfg.slower_max_pct,
+            );
+            notes.extend(said);
+            kept
+        }
+        _ => rooms,
+    };
+    Rooms {
+        rooms,
+        prefer_github,
+        notes,
+    }
 }
 
 /// Every paired node as a [`crate::nodewait::Cand`] for a run of `suite_name` / `command`, with
