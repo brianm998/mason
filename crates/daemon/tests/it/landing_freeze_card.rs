@@ -14,6 +14,8 @@ use support::*;
 fn a_base_ci_freeze_with_a_proposed_fix_during_a_drain_shows_every_reason() {
     let s = Scratch::new("true", happy_script());
     let d = s.start();
+    // Task ids start at 0 here and the protocol reads 0 as "no task": use a later one.
+    file_task(&d, "first");
     let fix = file_task_as(
         &d,
         "Fix the base",
