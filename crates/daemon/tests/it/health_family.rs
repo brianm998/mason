@@ -107,7 +107,10 @@ fn a_session_for_another_instance_of_the_same_family_needs_differs() {
         &d,
         sid3,
         pid,
-        &json!({"summary": "p", "proposed": [entry("stuck:host:5", "A host that is only busy is not stuck")]}),
+        &json!({"summary": "p", "proposed": [json!({"finding": "stuck:host:5",
+            "title": "A host that is only busy is not stuck",
+            "body": "A command host that streams output slowly is judged silent by the watcher.",
+            "evidence": "README:1 shows the scratch repository the finding was seen in."})]}),
         later(),
     );
     assert_eq!(d.store.proposals_in(&id).unwrap().len(), n + 2);
