@@ -35,6 +35,7 @@ pub mod closer;
 pub mod cmdreuse;
 pub mod command_schedule;
 pub mod config;
+pub mod conflictagent;
 pub mod contentscan;
 pub mod context;
 pub mod covmap;

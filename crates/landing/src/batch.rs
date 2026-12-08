@@ -55,6 +55,8 @@ pub struct Batch<'a> {
     pub json_union: &'a [String],
     /// Files the known resolvers merge (#1674).
     pub known: &'a crate::resolve::Resolvers,
+    /// The built-in resolver session, tried when no `resolver` command is set (task 2099).
+    pub agent: Option<&'a dyn crate::agent::ConflictAgent>,
     pub max_fold: u32,
     /// Waits between tries of a develop push the remote rejects transiently (#1247).
     pub push_backoff: &'a [std::time::Duration],
@@ -249,7 +251,7 @@ impl Batch<'_> {
                         let _ = git::run(wt, &["merge", "--abort"]);
                         return Err(e);
                     }
-                    if self.resolve(t.id, &files) {
+                    if self.resolve(t, &base_tip, &files) {
                         // Whatever the resolver did, the base's landed lines must still be there.
                         let mb = git::run(wt, &["merge-base", &t.head, &base_tip])?;
                         let lines =
@@ -309,7 +311,8 @@ impl Batch<'_> {
 
     /// Run the resolver on a conflicted merge. True if it left the merge
     /// complete: no conflict markers left unmerged, committed.
-    fn resolve(&self, task: u64, files: &str) -> bool {
+    fn resolve(&self, t: &BatchTask, base_tip: &str, files: &str) -> bool {
+        let task = t.id;
         let mut files = files.to_string();
         if !self.json_union.is_empty() {
             let left = crate::jsonunion::resolve_files(self.int_wt, self.json_union, &files);
@@ -331,7 +334,19 @@ impl Batch<'_> {
             files = left.join("\n");
         }
         let Some(cmd) = self.resolver else {
-            return false;
+            return match self.agent {
+                Some(agent) => crate::agent::run_gated(
+                    agent,
+                    task,
+                    self.int_wt,
+                    &files,
+                    &t.head,
+                    base_tip,
+                    &t.removes,
+                )
+                .unwrap_or(false),
+                None => false,
+            };
         };
         let files = files.as_str();
         let ran = crate::proc::output(
