@@ -149,6 +149,7 @@ mod red_base;
 mod red_develop;
 mod registration;
 mod release_accounting;
+mod release_auto;
 mod release_commands;
 mod release_config;
 mod release_downloads_route;
