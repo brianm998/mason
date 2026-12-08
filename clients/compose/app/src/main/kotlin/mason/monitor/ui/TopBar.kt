@@ -80,7 +80,7 @@ fun TopBar(model: MonitorModel) {
     }
     if (voices) SpeechSettingsDialog(model) { voices = false }
     if (adding) AddTaskDialog(model) { adding = false }
-    if (improving) ImproveDialog(model) { improving = false }
+    if (improving) ImprovePopup(model) { improving = false }
 }
 
 /** The bar's row in one form: tiles in one row or two, the mascot at [mascot], text truncating only when [squeeze]. */
@@ -561,9 +561,81 @@ internal fun AddTaskDialog(model: MonitorModel, onClose: () -> Unit) {
     )
 }
 
+/**
+ * The wand's popup (#2083): Review (default) starts a review of the pipeline in the chat; Quick
+ * idea is the one-line box. Nothing is sent until Start.
+ */
+@Composable
+internal fun ImprovePopup(model: MonitorModel, onClose: () -> Unit) {
+    var review by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) { if (model.reviewPopup == null) model.beginReview() }
+    DisposableEffect(Unit) { onDispose { model.cancelReview() } }
+    // Start opened the chat: the popup is done.
+    val open = model.reviewPopup != null
+    var was by remember { mutableStateOf(false) }
+    LaunchedEffect(open) { if (open) was = true else if (was && model.ownerSessionDialog != null) onClose() }
+    if (review) {
+        ReviewTab(model, onClose) { review = false }
+    } else {
+        ImproveDialog(model, onClose) { review = true }
+    }
+}
+
+/** The Review tab: the draft prompt in a large field, the choice, Cancel and Start. */
+@Composable
+internal fun ReviewTab(model: MonitorModel, onClose: () -> Unit, onQuick: () -> Unit) {
+    val theme = LocalTheme.current
+    val p = model.reviewPopup ?: ReviewPopup()
+    val c = model.chatChoices
+    AlertDialog(
+        onDismissRequest = { model.cancelReview(); onClose() },
+        title = {
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                Text("Review", style = theme.title(), modifier = Modifier.testTag("improve:tab:review"))
+                TextButton(onClick = onQuick, modifier = Modifier.testTag("improve:tab:quick")) { Text("Quick idea") }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                Text(
+                    "Starts a chat in which the agent reviews MASON and proposes tickets. Nothing is sent until you press Start.",
+                    style = theme.small(),
+                )
+                if (p.openSession != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("A review chat is already open.", style = theme.body())
+                        TextButton(onClick = { model.openReviewChat(); onClose() }, modifier = Modifier.testTag("review:open")) { Text("Open it") }
+                    }
+                }
+                OutlinedTextField(
+                    p.prompt, { v -> model.changeReview { it.copy(prompt = v) } },
+                    minLines = 12, maxLines = 16, modifier = Modifier.fillMaxWidth().testTag("review:prompt"),
+                )
+                if (c != null && c.accounts.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                        Text(p.choiceLine(c), style = theme.small(color = theme.muted), modifier = Modifier.testTag("review:choice"))
+                        ChoiceMenu(
+                            c, p.account, p.model, p.effort, null, true,
+                            onAccount = { a -> model.changeReview { it.choose(a, c) } },
+                            onModel = { m -> model.changeReview { it.copy(model = m) } },
+                            onEffort = { e -> model.changeReview { it.copy(effort = e) } },
+                            tag = "review:picker",
+                        )
+                    }
+                }
+                p.error?.let { Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("review:error")) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = p.canStart, onClick = { model.startReview() }, modifier = Modifier.testTag("review:start")) { Text("Start") }
+        },
+        dismissButton = { TextButton(onClick = { model.cancelReview(); onClose() }, modifier = Modifier.testTag("review:cancel")) { Text("Cancel") } },
+    )
+}
+
 /** "Improve the pipeline": type what MASON should change about itself. */
 @Composable
-private fun ImproveDialog(model: MonitorModel, onClose: () -> Unit) {
+private fun ImproveDialog(model: MonitorModel, onClose: () -> Unit, onReview: (() -> Unit)? = null) {
     val theme = LocalTheme.current
     var text by remember { mutableStateOf("") }
     AlertDialog(
@@ -586,7 +658,12 @@ private fun ImproveDialog(model: MonitorModel, onClose: () -> Unit) {
                 modifier = Modifier.testTag("improve:send"),
             ) { Text("Improve") }
         },
-        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
+        dismissButton = {
+            Row {
+                onReview?.let { TextButton(onClick = it, modifier = Modifier.testTag("improve:tab:review")) { Text("Review") } }
+                TextButton(onClick = onClose) { Text("Cancel") }
+            }
+        },
     )
 }
 
