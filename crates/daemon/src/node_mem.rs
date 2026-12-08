@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What a node knows of its memory, and what it clears away when a job ends (task 2030).
+//!
+//! Memory: macOS `kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical) and
+//! `vm.swapusage`; Linux `MemAvailable` and `SwapFree` from `/proc/meminfo`. A reading that
+//! cannot be taken is `None` and never blocks a job.
+//!
+//! Leftovers: a test that starts a daemon which detaches outlives its job. When a job ends and
+//! no other job holds its slot, the processes of this user whose program or working directory is
+//! inside the slot are stopped. The choice is a pure function over rows; listing the rows and
+//! stopping them is the part that touches the machine.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A level above this is pressure (macOS: 1 normal, 2 warning, 4 critical).
+pub const NORMAL_PRESSURE: u32 = 1;
+
+/// The node's memory as read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    pub pressure: Option<u32>,
+    pub swap_used_mb: Option<u64>,
+}
+
+/// `vm.swapusage` text ("total = 8192.00M  used = 7782.25M  free = 409.75M  (encrypted)"): the
+/// used swap in MB.
+pub fn parse_swapusage(text: &str) -> Option<u64> {
+    let rest = text.split("used =").nth(1)?.split_whitespace().next()?;
+    let (num, unit) = rest.split_at(rest.len().checked_sub(1)?);
+    let n: f64 = num.parse().ok()?;
+    let mb = match unit {
+        "K" => n / 1024.0,
+        "M" => n,
+        "G" => n * 1024.0,
+        "T" => n * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    (mb.is_finite() && mb >= 0.0).then_some(mb as u64)
+}
+
+/// `/proc/meminfo` text: `(pressure, swap_used_mb)`. Pressure is 2 when less than 5 % of the
+/// memory is available, else 1.
+pub fn parse_meminfo(text: &str) -> (Option<u32>, Option<u64>) {
+    let kb = |key: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let pressure = match (kb("MemAvailable"), kb("MemTotal")) {
+        (Some(a), Some(t)) if t > 0 => Some(if a * 20 < t { 2 } else { 1 }),
+        _ => None,
+    };
+    let swap = match (kb("SwapTotal"), kb("SwapFree")) {
+        (Some(t), Some(f)) => Some(t.saturating_sub(f) / 1024),
+        _ => None,
+    };
+    (pressure, swap)
+}
+
+fn command_text(prog: &str, args: &[&str]) -> Option<String> {
+    let o = Command::new(prog).args(args).output().ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Read the machine. `MASON_TEST_MEM_PRESSURE` and `MASON_TEST_SWAP_USED_MB` replace a reading
+/// (a test's way to give a node memory trouble).
+pub fn read() -> Memory {
+    let (mut pressure, mut swap_used_mb) = if cfg!(target_os = "macos") {
+        (
+            command_text(
+                "/usr/sbin/sysctl",
+                &["-n", "kern.memorystatus_vm_pressure_level"],
+            )
+            .and_then(|t| t.trim().parse().ok()),
+            command_text("/usr/sbin/sysctl", &["-n", "vm.swapusage"])
+                .and_then(|t| parse_swapusage(&t)),
+        )
+    } else {
+        std::fs::read_to_string("/proc/meminfo")
+            .map(|t| parse_meminfo(&t))
+            .unwrap_or((None, None))
+    };
+    let over = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse().ok());
+    if let Some(v) = over("MASON_TEST_MEM_PRESSURE") {
+        pressure = Some(v as u32);
+    }
+    if let Some(v) = over("MASON_TEST_SWAP_USED_MB") {
+        swap_used_mb = Some(v);
+    }
+    Memory {
+        pressure,
+        swap_used_mb,
+    }
+}
+
+/// One process, as listed: its user, the program it runs and its working directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub pid: u32,
+    pub user: String,
+    pub exe: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
+}
+
+/// The processes to stop: of `user`, not `me`, with the program or working directory inside one
+/// of `roots` (the slot, and its build directory when that is elsewhere).
+pub fn choose_leftovers(rows: &[Row], user: &str, me: u32, roots: &[PathBuf]) -> Vec<u32> {
+    let inside = |p: &Option<PathBuf>| {
+        p.as_deref()
+            .is_some_and(|p| roots.iter().any(|r| p.starts_with(r)))
+    };
+    rows.iter()
+        .filter(|r| r.pid != me && r.user == user && (inside(&r.exe) || inside(&r.cwd)))
+        .map(|r| r.pid)
+        .collect()
+}
+
+/// Rows from `lsof -F pLfn` output: `p` starts a process, `L` is its user, `f` names the file
+/// descriptor (`cwd`, `txt`) that the following `n` line gives the path of. The first `txt` is
+/// the program.
+pub fn parse_lsof(text: &str) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut fd = String::new();
+    for l in text.lines() {
+        let (k, v) = l.split_at(l.chars().next().map_or(0, char::len_utf8));
+        match k {
+            "p" => {
+                if let Ok(pid) = v.parse() {
+                    rows.push(Row {
+                        pid,
+                        user: String::new(),
+                        exe: None,
+                        cwd: None,
+                    });
+                }
+            }
+            "L" => {
+                if let Some(r) = rows.last_mut() {
+                    r.user = v.to_string();
+                }
+            }
+            "f" => fd = v.to_string(),
+            "n" => {
+                if let Some(r) = rows.last_mut() {
+                    match fd.as_str() {
+                        "cwd" => r.cwd = Some(PathBuf::from(v)),
+                        "txt" if r.exe.is_none() => r.exe = Some(PathBuf::from(v)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+fn list(user: &str) -> Vec<Row> {
+    command_text("lsof", &["-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"])
+        .map(|t| parse_lsof(&t))
+        .unwrap_or_default()
+}
+
+fn alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn signal(sig: &str, pids: &[u32]) {
+    let _ = Command::new("kill")
+        .arg(sig)
+        .args(pids.iter().map(u32::to_string))
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Stop what a finished job left inside `roots`: SIGTERM, then SIGKILL for what is still there
+/// after a few seconds. Logs each process; returns how many were stopped.
+pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
+    let user = command_text("id", &["-un"])
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default();
+    if user.is_empty() {
+        return 0;
+    }
+    // lsof reports real paths.
+    let roots: Vec<PathBuf> = roots
+        .iter()
+        .filter(|r| r.exists())
+        .map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+        .collect();
+    if roots.is_empty() {
+        return 0;
+    }
+    let rows = list(&user);
+    let pids = choose_leftovers(&rows, &user, std::process::id(), &roots);
+    for r in rows.iter().filter(|r| pids.contains(&r.pid)) {
+        eprintln!(
+            "node: stopping pid {} left behind by a finished job ({})",
+            r.pid,
+            r.exe
+                .as_deref()
+                .or(r.cwd.as_deref())
+                .unwrap_or(Path::new("?"))
+                .display()
+        );
+    }
+    if pids.is_empty() {
+        return 0;
+    }
+    signal("-TERM", &pids);
+    for _ in 0..30 {
+        if !pids.iter().any(|p| alive(*p)) {
+            return pids.len() as u32;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let stubborn: Vec<u32> = pids.iter().copied().filter(|p| alive(*p)).collect();
+    signal("-KILL", &stubborn);
+    pids.len() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swapusage_text_gives_the_used_megabytes() {
+        let t = "total = 8192.00M  used = 7782.25M  free = 409.75M  (encrypted)";
+        assert_eq!(parse_swapusage(t), Some(7782));
+        assert_eq!(
+            parse_swapusage("total = 2.00G  used = 1.50G  free = 0.5G"),
+            Some(1536)
+        );
+        assert_eq!(
+            parse_swapusage("total = 0.00M  used = 0.00M  free = 0.00M"),
+            Some(0)
+        );
+        assert_eq!(parse_swapusage("nonsense"), None);
+        assert_eq!(parse_swapusage("used = x"), None);
+    }
+
+    #[test]
+    fn meminfo_text_gives_pressure_and_swap() {
+        let t = "MemTotal: 1000000 kB\nMemAvailable: 400000 kB\nSwapTotal: 4194304 kB\nSwapFree: 2097152 kB\n";
+        assert_eq!(parse_meminfo(t), (Some(1), Some(2048)));
+        let low = "MemTotal: 1000000 kB\nMemAvailable: 10000 kB\n";
+        assert_eq!(parse_meminfo(low), (Some(2), None));
+        assert_eq!(parse_meminfo(""), (None, None));
+    }
+
+    fn row(pid: u32, user: &str, exe: &str, cwd: &str) -> Row {
+        Row {
+            pid,
+            user: user.into(),
+            exe: Some(exe.into()),
+            cwd: Some(cwd.into()),
+        }
+    }
+
+    #[test]
+    fn leftovers_are_the_users_processes_inside_the_slot_but_never_the_node() {
+        let roots = vec![PathBuf::from("/n/work/c/p/p-slot-1")];
+        let rows = vec![
+            row(10, "me", "/usr/bin/sleep", "/n/work/c/p/p-slot-1/t/x"),
+            row(11, "me", "/n/work/c/p/p-slot-1/target/debug/d", "/"),
+            row(12, "me", "/usr/bin/sleep", "/n/work/c/p/p-slot-2"),
+            row(13, "other", "/usr/bin/sleep", "/n/work/c/p/p-slot-1"),
+            row(14, "me", "/usr/bin/masond", "/n/work/c/p/p-slot-1"),
+            row(15, "me", "/usr/bin/sleep", "/n/work/c/p/p-slot-10"),
+        ];
+        assert_eq!(choose_leftovers(&rows, "me", 14, &roots), vec![10, 11]);
+    }
+
+    #[test]
+    fn lsof_output_becomes_rows() {
+        let t = "p42\nLme\nfcwd\nn/a/b\nftxt\nn/bin/x\nftxt\nn/lib/y.dylib\np43\nLroot\nfcwd\nn/\n";
+        let rows = parse_lsof(t);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], row(42, "me", "/bin/x", "/a/b"));
+        assert_eq!(rows[1].exe, None);
+    }
+}

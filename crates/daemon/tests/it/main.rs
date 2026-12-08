@@ -96,6 +96,7 @@ mod local_model;
 mod log_plain;
 mod nested_run;
 mod net_outage;
+mod node_leftovers;
 mod node_model;
 mod notify;
 mod onboarding;
