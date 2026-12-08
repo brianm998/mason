@@ -61,14 +61,13 @@ fn an_old_red_full_test_with_an_unticketed_job_does_not_reduce_narrowing() {
         100 * 3_600_000,
     );
     assert_narrowed(&what_ran(&w, &log));
-    let notes: Vec<String> = w
-        .d
-        .store
-        .batches(Some("scratch"), 10)
-        .unwrap()
-        .into_iter()
-        .map(|b| b.note)
-        .collect();
+    let notes: Vec<String> =
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.note)
+            .collect();
     assert!(
         notes
             .iter()
@@ -91,6 +90,11 @@ fn a_project_with_no_full_test_on_record_still_narrows() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ran");
     let w = narrowing_world(&log);
-    assert!(w.d.store.full_tests("scratch", "nightly").unwrap().is_empty());
+    assert!(w
+        .d
+        .store
+        .full_tests("scratch", "nightly")
+        .unwrap()
+        .is_empty());
     assert_narrowed(&what_ran(&w, &log));
 }
