@@ -26,6 +26,7 @@ mod batch_jobs;
 mod batch_remote_hold;
 mod batch_reopen;
 mod blockers;
+mod branch_manifest;
 mod bug_alerts;
 mod cancel_no_relaunch;
 mod cargo_only_reuse;
@@ -102,6 +103,7 @@ mod live_tokens;
 mod llm_policy;
 mod local_model;
 mod log_plain;
+mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
 mod node_model;
@@ -121,6 +123,7 @@ mod panics;
 mod pause_banners;
 mod pause_record;
 mod placement_monitors;
+mod placement_times;
 mod plugin_adapters;
 mod plugins;
 mod pool_reserve;
@@ -146,7 +149,11 @@ mod registration;
 mod release_accounting;
 mod release_config;
 mod release_downloads_route;
+<<<<<<< HEAD
 mod release_draft;
+=======
+mod release_fix;
+>>>>>>> origin/develop
 mod release_provider;
 mod release_runner;
 mod release_version;

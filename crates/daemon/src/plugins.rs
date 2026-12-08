@@ -274,6 +274,37 @@ pub fn scan_commit(repo: &Path, commit: &str) -> Scan {
     scan
 }
 
+/// The extension folders a `git diff --name-only` listing changes, by folder name.
+pub fn changed_extensions(names: &str) -> Vec<String> {
+    let mut out: Vec<String> = names
+        .lines()
+        .filter_map(|f| f.trim().strip_prefix(&format!("{DIR}/")))
+        .filter_map(|r| r.split_once('/').map(|(d, _)| d.to_string()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What this daemon would refuse among the extensions a branch changes: each line names the
+/// manifest and the refusal. The branch is only parsed, never run. A folder the branch deleted
+/// is not checked.
+pub fn branch_refusals(repo: &Path, commit: &str, names: &str) -> Vec<String> {
+    let changed = changed_extensions(names);
+    if changed.is_empty() {
+        return vec![];
+    }
+    let scan = scan_commit(repo, commit);
+    changed
+        .iter()
+        .filter_map(|n| {
+            let e = scan.extensions.iter().find(|e| &e.dir == n)?;
+            e.refused()
+                .map(|why| format!("{DIR}/{n}/manifest.toml is refused by this MASON: {why}"))
+        })
+        .collect()
+}
+
 // ---- trust ---------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]

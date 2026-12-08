@@ -495,7 +495,11 @@ impl Daemon {
             crate::suites::spawn_debts(&d);
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
+<<<<<<< HEAD
             crate::releases::visibility::spawn(&d);
+=======
+            crate::releases::alerts::spawn(&d);
+>>>>>>> origin/develop
             crate::covmap::spawn(&d);
             crate::exitcov_job::spawn(&d);
             crate::introspect::spawn(&d);

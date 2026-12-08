@@ -108,7 +108,7 @@ public enum LandingCards {
     public struct SplitBranch: Equatable {
         public let label: String
         public let tasks: [UInt64]
-        /// "landed", "parked" or "verifying".
+        /// "landed", "parked", "verifying" or "pushing".
         public let kind: String
     }
 
@@ -121,7 +121,10 @@ public enum LandingCards {
         var out: [SplitBranch] = []
         if !b.landed.isEmpty { out.append(SplitBranch(label: "Landed", tasks: b.landed, kind: "landed")) }
         if !b.parked.isEmpty { out.append(SplitBranch(label: "Parked", tasks: b.parked, kind: "parked")) }
-        if !rest.isEmpty {
+        if !rest.isEmpty && b.phase == "promoting" {
+            // Past verifying: the rest are being pushed, not verified again.
+            out.append(SplitBranch(label: "Pushing", tasks: rest, kind: "pushing"))
+        } else if !rest.isEmpty {
             out.append(SplitBranch(label: b.splitRound > 0 ? "Still verifying (round \(b.splitRound))" : "Still verifying",
                                    tasks: rest, kind: "verifying"))
         }

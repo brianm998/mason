@@ -14,6 +14,7 @@ pub mod accounting;
 pub mod assets;
 pub mod config;
 pub mod downloads;
+pub mod failure;
 pub mod history;
 pub mod pattern;
 pub mod release_run;
@@ -25,8 +26,8 @@ pub mod write;
 
 pub use config::{
     parse, validate, Assets, BranchModel, Build, BuildSource, Config, Destination, ExitMeaning,
-    FileRule, Github, NotesStyle, PlayTrack, Problem, Provider, Scheme, Scope, Script, Secret,
-    SecretScope, Train, VersionConfig, Workflow,
+    FileRule, FixConfig, Github, NotesStyle, PlayTrack, Problem, Provider, Scheme, Scope, Script,
+    Secret, SecretScope, Train, VersionConfig, Workflow,
 };
 pub use downloads::{classify_tag, platform_of, Platform, PlatformRule, ReleaseClass};
 pub use history::{plan, Entry, Facts, Plan, Record, Refusal, Rule, Verdict};
