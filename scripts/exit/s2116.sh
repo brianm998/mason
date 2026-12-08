@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2116 exit test: a takeover with a held check, a replayed check and an abandoned batch is
 # listed by `mason update --history` and `--show`, each counted once, and the cost record's
 # unit tests (fake clock) pass.
