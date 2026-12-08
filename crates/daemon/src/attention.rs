@@ -312,10 +312,15 @@ fn answer_inner(
     let picked = card
         .pick(answer)
         .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)));
-    if actor == Actor::Triage && card.key == crate::reviewcap::KEY {
+    // At the review round cap triage may pick one more round and nothing else: landing and
+    // cancelling are the owner's call (task 2096).
+    if actor == Actor::Triage
+        && card.key == crate::reviewcap::KEY
+        && picked != Some(crate::reviewcap::ROUND_OPTION)
+    {
         return Err((
             403,
-            "triage may not answer this: what happens at the review round cap is the owner's call"
+            "triage may not answer this: at the review round cap it may only pick one more round; landing or cancelling is the owner's call"
                 .into(),
         ));
     }
@@ -440,7 +445,9 @@ fn triage_may_answer(
     picked: Option<usize>,
 ) -> Result<(), Refusal> {
     let refuse = |why: String| Err((403, format!("triage may not answer this: {why}")));
-    if let Some(why) = crate::triageguard::question_refusal(card, diagnosis.is_none()) {
+    // The review-cap card has "land it now" among its options; only the one it may pick is read.
+    let capped = card.key == crate::reviewcap::KEY;
+    if let Some(why) = crate::triageguard::question_refusal(card, diagnosis.is_none() && !capped) {
         return refuse(why);
     }
     if let Some(row) = diagnosis {
