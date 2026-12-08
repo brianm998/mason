@@ -38,7 +38,7 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         measured = p.hasMeasured ? Self.measuredText(p.measured) : ""
         let a = ProviderAvailability(rawValue: p.availability) ?? .unknown
         availability = a
-        availabilityText = Self.availabilityText(a, p, timeZone: timeZone)
+        availabilityText = Self.describe(a, p, timeZone: timeZone)
         costsExtra = p.costsExtraNow
         sessions = "\(p.sessionsUsed) of \(p.sessionsLimit) sessions"
         paused = a == .paused
@@ -55,7 +55,7 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         }
     }
 
-    static func availabilityText(_ a: ProviderAvailability, _ p: Mason_V1_ProviderStatus, timeZone: TimeZone) -> String {
+    static func describe(_ a: ProviderAvailability, _ p: Mason_V1_ProviderStatus, timeZone: TimeZone) -> String {
         let why = p.availabilityReason.isEmpty ? "" : " (\(p.availabilityReason))"
         switch a {
         case .accepting: return "can take a session now"
@@ -75,11 +75,17 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         }
     }
 
+    static func count(_ n: UInt64) -> String {
+        if n < 1000 { return String(n) }
+        if n < 1_000_000 { return String(format: "%.1fk", Double(n) / 1e3) }
+        return String(format: "%.1fM", Double(n) / 1e6)
+    }
+
     static func measuredText(_ m: Mason_V1_ProviderMeasured) -> String {
         if m.steps == 0 { return "nothing measured yet (\(m.days) days)" }
         var parts: [String] = []
         if m.hasMeanDuration_p { parts.append("mean \(Format.duration(ms: m.meanDurationMs)) per step") }
-        if m.hasTokensPerStep_p { parts.append("\(countText(m.tokensPerStep)) tokens per step") }
+        if m.hasTokensPerStep_p { parts.append("\(Self.count(m.tokensPerStep)) tokens per step") }
         parts.append("\(m.landed) of \(m.tasks) tasks landed")
         return parts.joined(separator: ", ") + " (\(m.days) days)"
     }
@@ -107,7 +113,7 @@ public enum ProviderCards {
             case (nil, _?): return false
             case (nil, nil): return a.offset < b.offset
             }
-        }.map(\.element)
+        }.map { $0.element }
     }
 
     /// The names after dragging the card at `from` to the place `to` (an index in the list after the move).
