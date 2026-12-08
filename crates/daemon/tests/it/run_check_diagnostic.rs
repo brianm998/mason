@@ -97,7 +97,7 @@ fn a_diagnostic_run_of_a_suite_above_development_runs_it_filtered_and_returns_it
         DEF,
         &[json!({"name": "tests", "suite": "slow", "tests": ["X"]})],
     );
-    assert!(logs.contains("RAN-SLOW-FILTERED 'X'"), "{logs}");
+    assert!(logs.contains("RAN-SLOW-FILTERED X"), "{logs}");
     assert!(logs.contains("DIAG-PRINT-LINE"), "{logs}");
     assert!(logs.contains("Diagnostic run"), "{logs}");
     assert!(!logs.contains("RAN-FAST-DEV"), "{logs}");
