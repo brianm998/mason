@@ -49,6 +49,12 @@ class InstructionsTest {
         assertEquals("needs you on marmot", OwnerStepsRules.marker(card(steps = listOf(step("marmot", "x"))).options[0]))
         assertEquals("needs you on any machine", OwnerStepsRules.marker(card(steps = listOf(step("any", "x"))).options[0]))
         assertNull(OwnerStepsRules.marker(c.options[1]))
+        assertEquals("Open instructions: 3 steps on marmot and the coordinator ›", OwnerStepsRules.hint(c.options[0]))
+        assertEquals("Open instructions: 1 step on marmot ›", OwnerStepsRules.hint(card(steps = listOf(step("marmot", "x"))).options[0]))
+        assertNull(OwnerStepsRules.hint(c.options[1]))
+        assertNull(OwnerStepsRules.preview(c.options[1]))
+        assertEquals("echo hi", OwnerStepsRules.preview(card(steps = listOf(step("marmot", "echo hi"))).options[0]))
+        assertEquals("a".repeat(9) + "…", OwnerStepsRules.preview(card(steps = listOf(step("marmot", "a".repeat(100)))).options[0], max = 10))
     }
 
     @Test
