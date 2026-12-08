@@ -14,7 +14,14 @@ use support::*;
 fn a_base_ci_freeze_with_a_proposed_fix_during_a_drain_shows_every_reason() {
     let s = Scratch::new("true", happy_script());
     let d = s.start();
-    let fix = file_task_as(&d, "Fix the base", "fix it", true, TrustSource::Agent, true);
+    let fix = file_task_as(
+        &d,
+        "Fix the base",
+        "fix it",
+        true,
+        TrustSource::OwnerAgent,
+        true,
+    );
     let mut watch = WatchState::default();
     let mut ws = WorkflowState {
         last_run: 1,
