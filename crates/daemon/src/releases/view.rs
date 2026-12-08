@@ -165,6 +165,45 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
     }
 }
 
+/// One line for the card: each step of a release setup and where it stands.
+pub fn setup_line(items: &[(&str, String)]) -> String {
+    items
+        .iter()
+        .map(|(n, st)| {
+            let mark = match st.as_str() {
+                "done" => "done",
+                "doing" => "doing",
+                _ => "pending",
+            };
+            format!("{n}: {mark}")
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The Releases view of a project whose release setup is under way (task 1692): setup
+/// `SETTING_UP` with one stand-in train whose `plan` counts the finished steps and whose
+/// `outlook` names each step and its state. The Open chat button needs nothing more.
+pub fn setting_up_view(project: &str, items: &[(&str, String)]) -> pb::ReleasesView {
+    let done = items.iter().filter(|(_, s)| s == "done").count() as u32;
+    pb::ReleasesView {
+        project: project.into(),
+        setup: pb::SetupState::SetupSettingUp as i32,
+        trains: vec![pb::TrainReleases {
+            name: project.into(),
+            setup: pb::SetupState::SetupSettingUp as i32,
+            outlook: setup_line(items),
+            plan: Some(pb::PlanProgress {
+                done,
+                total: items.len() as u32,
+                label: "setup".into(),
+            }),
+            ..Default::default()
+        }],
+        problem: String::new(),
+    }
+}
+
 /// The last lines of the log at `path`, from a bounded read at its end.
 fn log_tail(path: &str) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};

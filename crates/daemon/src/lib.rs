@@ -145,6 +145,7 @@ pub mod redwatch;
 pub mod release;
 pub mod release_downloads;
 pub mod release_schedule;
+pub mod release_setup;
 pub mod releases;
 pub mod remote;
 pub mod remote_runs;

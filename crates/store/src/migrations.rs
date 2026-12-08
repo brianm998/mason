@@ -1239,6 +1239,9 @@ const STEPS: &[&str] = &[
      ALTER TABLE releases ADD COLUMN notes_source TEXT NOT NULL DEFAULT '';
      ALTER TABLE releases ADD COLUMN notes_baseline TEXT NOT NULL DEFAULT '';
      ALTER TABLE releases ADD COLUMN stale_for INTEGER;",
+    // The project a session is about when it has no task: the release-setup chat (task 1692).
+    // Additive; NULL for every earlier session.
+    "ALTER TABLE owner_sessions ADD COLUMN project INTEGER;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

@@ -68,6 +68,9 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
                 now,
             );
             let _ = d.store.set_owner_session_state(s.id, "ended", now);
+            if s.kind == crate::release_setup::KIND {
+                crate::release_setup::remove_checkout(d, s.id);
+            }
             ended.push(s.id);
         }
     }
@@ -293,6 +296,9 @@ pub const REPLAY_MAX_CHARS: usize = 60_000;
 
 /// The project a session works in (`None` when its task or the health project is gone).
 fn project_of(d: &Daemon, s: &OwnerSessionRow) -> Option<crate::config::ProjectCfg> {
+    if let Some(p) = s.project {
+        return d.project(ProjectId(p)).cloned();
+    }
     match s.task {
         Some(task) => {
             let w = d.world().ok()?;
@@ -430,6 +436,9 @@ pub fn settings(
     if access == "write" && s.kind == crate::health::KIND {
         return Err("a health session is read-only".into());
     }
+    if access == "write" && s.kind == crate::release_setup::KIND {
+        return Err("a release setup session is read-only: it files tasks instead".into());
+    }
     // A steps chat advises only, by its own kind: access does not apply to it.
     if access == "read_only" && s.kind != crate::ownersteps::KIND {
         if let Some(why) = no_read_only(provider, &account) {
@@ -536,6 +545,16 @@ pub fn reopen(d: &Arc<Daemon>, id: u64, who: &str) -> Result<OwnerSessionRow, St
                 s.seen,
             )
             .map_err(|e| e.to_string())?;
+    } else if s.kind == crate::release_setup::KIND {
+        if let Some(o) = s
+            .project
+            .and_then(|p| crate::release_setup::open_of(d, ProjectId(p)))
+        {
+            return Err(format!(
+                "release setup session #{} is already open for this project",
+                o.id
+            ));
+        }
     } else if let Some(task) = s.task {
         if let Some(o) = open_of(d, TaskId(task)) {
             return Err(format!("task #{task} already has session #{} open", o.id));
@@ -1174,6 +1193,15 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
             )
         }),
+        None if s.kind == crate::release_setup::KIND => crate::release_setup::project_of(d, &s)
+            .map(|p| {
+                let wt = crate::release_setup::checkout(d, id, &p);
+                (
+                    p,
+                    wt,
+                    Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
+                )
+            }),
         None => None,
     };
     let Some((project, wt, before)) = found else {
@@ -1190,8 +1218,17 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let provider_name = crate::adapter_registry::desc(provider).name;
     // A steps chat: the agent advises, and its one tool stores revised steps.
     let steps_chat = s.kind == crate::ownersteps::KIND;
+    let setup_chat = s.kind == crate::release_setup::KIND;
     let mut owned_text = text.to_string();
-    let contract = if steps_chat {
+    let contract = if setup_chat {
+        if s.adapter_session.is_empty() && s.turns == 0 {
+            owned_text = format!(
+                "{}\n\n# The owner writes\n{text}",
+                crate::release_setup::seed(&project)
+            );
+        }
+        crate::release_setup::contract(d, id, s.turns)
+    } else if steps_chat {
         if s.adapter_session.is_empty() {
             if let Some(seed) = crate::ownersteps::seed_for_session(d, id) {
                 owned_text = format!("{seed}\n\n# The owner writes\n{text}");
@@ -1228,6 +1265,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let mut spec = SessionSpec::new(
         if steps_chat {
             StepKind::Steps
+        } else if setup_chat {
+            StepKind::ReleaseSetup
         } else {
             StepKind::Chat
         },
@@ -1346,6 +1385,30 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         push(d, id, at, vec![r], true);
     }
     if let Some(c) = &contract {
+        // A decision card the agent asked stays in the chat for the owner to answer there.
+        if setup_chat {
+            if let Some(card) = c.state().asked {
+                let text = crate::release_setup::card_text(&card);
+                let meta = json!({"what": "card", "card": card});
+                let at = now_ms();
+                if let Ok(mid) = d.store.add_owner_message_kind(
+                    id,
+                    "agent",
+                    "notice",
+                    &text,
+                    &meta.to_string(),
+                    at,
+                ) {
+                    push(
+                        d,
+                        id,
+                        mid.saturating_sub(1),
+                        vec![row(mid, "agent", "notice", &text, &meta, at)],
+                        true,
+                    );
+                }
+            }
+        }
         c.shutdown();
     }
     handle.session_id().or(sid)
@@ -1397,6 +1460,7 @@ pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
         .set_owner_session_state(id, "ended", now_ms())
         .map_err(|e| e.to_string())?;
     crate::health::remove_checkout(d, id);
+    crate::release_setup::remove_checkout(d, id);
     if let Some(c) = d
         .owner_turns
         .lock()
@@ -1467,6 +1531,7 @@ pub fn session_json(s: &OwnerSessionRow) -> Value {
     json!({
         "id": s.id,
         "task": s.task,
+        "project": s.project,
         "kind": s.kind,
         "account": s.account,
         "model": s.model,

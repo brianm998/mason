@@ -53,24 +53,64 @@ final class ReleasesTests: XCTestCase {
 
     func testGearPerSetupState() throws {
         XCTAssertTrue(Releases.gear(.setupConfigured).enabled)
-        XCTAssertEqual(Releases.gear(.setupNone).label, "Not set up")
-        XCTAssertFalse(Releases.gear(.setupNone).enabled)
+        XCTAssertEqual(Releases.gear(.setupNone).label, "Set up releases")
+        XCTAssertTrue(Releases.gear(.setupNone).enabled)
+        XCTAssertEqual(Releases.statusText(.setupNone), "Not set up")
+        XCTAssertEqual(Releases.statusText(.setupSettingUp), "Setting up")
         XCTAssertEqual(Releases.gear(.setupSettingUp).label, "Setting up")
         XCTAssertFalse(Releases.gear(.setupSettingUp).enabled)
         let u = try Self.view("unconfigured")
         let t = Releases.trains(u)
         XCTAssertEqual(t.count, 1)
-        XCTAssertEqual(Releases.gear(t[0].setup).label, "Not set up")
+        XCTAssertEqual(Releases.statusText(t[0].setup), "Not set up")
         XCTAssertEqual(Releases.sidebarLine(project: u.project, train: t[0]), "app · not set up")
         XCTAssertEqual(Releases.statusDot(t[0]), .unconfigured)
     }
 
     func testGearOpensThePipelineEditorOnlyWhenConfigured() {
         let m = MonitorModel()
-        XCTAssertFalse(m.openReleaseSetup(.setupNone))
+        XCTAssertFalse(m.openReleaseSetup(.setupSettingUp))
         XCTAssertEqual(m.page, .home)
         XCTAssertTrue(m.openReleaseSetup(.setupConfigured))
         XCTAssertEqual(m.page, .pipeline)
+    }
+
+    /// #1692: on a project with no releases the gear asks first; Yes sends one start, No sends nothing.
+    func testTheGearOnAnUnconfiguredProjectAsksAndYesStartsTheSetup() {
+        let m = MonitorModel()
+        var sent: [Mason_V1_Command] = []
+        m.sender = { sent.append($0) }
+        XCTAssertFalse(m.openReleaseSetup(.setupNone), "no project is picked")
+        m.project = "app"
+        XCTAssertTrue(m.openReleaseSetup(.setupNone))
+        XCTAssertEqual(m.releaseSetupAsk, "app")
+        XCTAssertEqual(m.page, .home)
+        XCTAssertEqual(Releases.confirmSetupText("app"),
+                       "This will start an LLM session to help set up releases for app. Continue?")
+        m.confirmReleaseSetup(false)
+        XCTAssertNil(m.releaseSetupAsk)
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertTrue(m.openReleaseSetup(.setupNone))
+        m.confirmReleaseSetup(true)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent[0].release.action, "setup-start")
+        XCTAssertEqual(sent[0].release.project, "app")
+        m.confirmReleaseSetup(true)
+        XCTAssertEqual(sent.count, 1, "the confirmation is spent")
+    }
+
+    func testTheSettingUpCardShowsItsProgressAndTheChatSession() {
+        var t = Mason_V1_TrainReleases()
+        t.setup = .setupSettingUp
+        t.outlook = "inventory: done · decisions: doing · plan: pending"
+        XCTAssertEqual(Releases.setupProgress(t).map { "\($0.step)=\($0.state)" },
+                       ["inventory=done", "decisions=doing", "plan=pending"])
+        t.setup = .setupNone
+        XCTAssertTrue(Releases.setupProgress(t).isEmpty)
+        var s = Mason_V1_ActiveSession()
+        s.id = 9; s.kind = "release-setup"; s.label = "Release setup: app"
+        XCTAssertEqual(Releases.setupSession([s], project: "app"), 9)
+        XCTAssertNil(Releases.setupSession([s], project: "other"))
     }
 
     func testCountsAndPublishedLine() throws {
