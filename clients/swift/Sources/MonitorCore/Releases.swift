@@ -81,15 +81,44 @@ public enum Releases {
         }
     }
 
-    /// The gear: enabled only on a configured project. #1703 and #1692 fill what it opens for the
-    /// other states; until then those are disabled.
+    /// The gear: on a configured project it opens the Pipeline editor, on one with no releases it
+    /// asks whether to start the setup chat (#1692). While a setup is under way the card's Open chat
+    /// button is the way in, so the gear is off. #1703 fills the configured state's settings.
     public static func gear(_ setup: Mason_V1_SetupState) -> (enabled: Bool, label: String) {
         switch setup {
         case .setupConfigured: return (true, "Release settings")
         case .setupSettingUp: return (false, "Setting up")
-        default: return (false, "Not set up")
+        default: return (true, "Set up releases")
         }
     }
+
+    /// The status line of a card that is not configured.
+    public static func statusText(_ setup: Mason_V1_SetupState) -> String {
+        setup == .setupSettingUp ? "Setting up" : "Not set up"
+    }
+
+    /// What the confirmation asks (#1692).
+    public static func confirmSetupText(_ project: String) -> String {
+        "This will start an LLM session to help set up releases for \(project). Continue?"
+    }
+
+    /// The setup steps of a card being set up, each with its state (`pending`, `doing` or `done`),
+    /// from the line the daemon puts in `outlook`: "inventory: done · decisions: doing · ...".
+    public static func setupProgress(_ t: Mason_V1_TrainReleases) -> [(step: String, state: String)] {
+        guard t.setup == .setupSettingUp else { return [] }
+        return t.outlook.components(separatedBy: " · ").compactMap { part in
+            let kv = part.components(separatedBy: ": ")
+            return kv.count == 2 ? (kv[0], kv[1]) : nil
+        }
+    }
+
+    /// The open release-setup session of `project`, from the header's active sessions.
+    public static func setupSession(_ sessions: [Mason_V1_ActiveSession], project: String) -> UInt64? {
+        sessions.first { $0.kind == "release-setup" && $0.label == "Release setup: \(project)" }?.id
+    }
+
+    public static func setupOpenId(_ project: String) -> String { "releases-setup-open:\(project)" }
+    public static func setupProgressId(_ project: String) -> String { "releases-setup-progress:\(project)" }
 
     /// Release now: on only when the daemon says so, else its reason.
     public static func releaseNow(_ t: Mason_V1_TrainReleases) -> (enabled: Bool, reason: String) {
@@ -115,15 +144,38 @@ public enum Releases {
 }
 
 extension MonitorModel {
-    /// The one hook behind every gear. A configured project opens the release settings sheet
-    /// (triggers, and a link to the editor's Release tab); #1692 replaces this for the other
-    /// states. Returns whether anything opened.
+    /// The one hook behind every gear. A configured project opens the release settings sheet; one with no
+    /// releases asks first (`releaseSetupAsk`; #1692). Returns
+    /// whether anything opened.
     @discardableResult
     public func openReleaseSetup(_ setup: Mason_V1_SetupState) -> Bool {
         guard Releases.gear(setup).enabled else { return false }
-        releaseTriggerDiff = nil
-        releaseTriggerNotice = nil
-        releaseSettingsOpen = true
+        if setup == .setupConfigured {
+            releaseTriggerDiff = nil
+            releaseTriggerNotice = nil
+            releaseSettingsOpen = true
+        } else {
+            guard !project.isEmpty else { return false }
+            releaseSetupAsk = project
+        }
+        return true
+    }
+
+    /// The answer to the confirmation: Yes starts the setup session, No does nothing.
+    public func confirmReleaseSetup(_ yes: Bool) {
+        guard let p = releaseSetupAsk else { return }
+        releaseSetupAsk = nil
+        guard yes else { return }
+        var c = Mason_V1_Command()
+        c.release = .with { $0.action = "setup-start"; $0.project = p }
+        send(c)
+    }
+
+    /// The card's Open chat button: the project's setup session, when the header lists one.
+    @discardableResult
+    public func openReleaseSetupChat(project p: String) -> Bool {
+        guard let id = Releases.setupSession(header?.activeSessions ?? [], project: p) else { return false }
+        openOwnerSession(id)
         return true
     }
 
