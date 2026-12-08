@@ -387,7 +387,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             // The GitHub quota is used up until its reset: nothing is asked, and nothing is
             // logged for it (the alert says it once).
             drop(d);
-            std::thread::sleep(Duration::from_secs(w.min(60)));
+            crate::bg::sleep(Duration::from_secs(w.min(60)));
             return true;
         }
         let mut every = 20;
@@ -443,7 +443,7 @@ pub fn spawn(d: &Arc<Daemon>) {
         }
         drop(d);
         // The CI history is the first to slow down when the quota runs short.
-        std::thread::sleep(Duration::from_secs(github_budget::paced(
+        crate::bg::sleep(Duration::from_secs(github_budget::paced(
             every,
             github_budget::Priority::Background,
         )));

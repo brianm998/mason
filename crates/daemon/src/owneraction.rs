@@ -386,7 +386,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             recheck_project(&d, *pid);
         }
         drop(d);
-        std::thread::sleep(Duration::from_secs(1));
+        crate::bg::sleep(Duration::from_secs(1));
         true
     });
 }

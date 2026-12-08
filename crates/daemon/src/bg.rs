@@ -62,6 +62,35 @@ pub(crate) fn github_caller(loop_name: &str) -> &'static str {
     }
 }
 
+thread_local! {
+    /// The daemon the loop on this thread belongs to (see [`sleep`]).
+    static OWNER: std::cell::RefCell<Option<Weak<Daemon>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How often a sleeping loop looks whether its daemon is gone.
+const SLICE: Duration = Duration::from_millis(250);
+
+/// Sleep `dur` on a loop thread started by [`spawn_loop`], but wake early once its daemon is
+/// gone. A loop that slept its whole interval before looking (update-check, covmap, debts and
+/// the usage probe wait minutes to hours) kept its thread long after the daemon was dropped.
+/// In the test binaries, which start a daemon per test inside one process, those threads piled
+/// up to the per-process limit and `thread::spawn` failed with EAGAIN on macOS. On a thread
+/// that is not a loop this is a plain sleep.
+pub fn sleep(dur: Duration) {
+    let end = std::time::Instant::now() + dur;
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let gone = OWNER.with(|o| o.borrow().as_ref().is_some_and(|w| w.strong_count() == 0));
+        if gone {
+            return;
+        }
+        std::thread::sleep(left.min(SLICE));
+    }
+}
+
 pub fn spawn_loop<F>(d: &Arc<Daemon>, name: impl Into<String>, mut pass: F)
 where
     F: FnMut(&Weak<Daemon>) -> bool + Send + 'static,
@@ -71,6 +100,7 @@ where
     let n = name.clone();
     let caller = github_caller(&n);
     let _ = std::thread::Builder::new().name(name).spawn(move || loop {
+        OWNER.with(|o| *o.borrow_mut() = Some(weak.clone()));
         // What the GitHub requests of this thread are counted under.
         let _caller = mason_adapter_api::github_budget::as_caller(caller);
         let r = catch_unwind(AssertUnwindSafe(|| {
@@ -80,6 +110,8 @@ where
             pass(&weak)
         }));
         match r {
+            // A loop whose daemon is gone ends now, not after its next pass.
+            Ok(true) if weak.strong_count() == 0 => break,
             Ok(true) => {}
             Ok(false) => break,
             Err(p) => {

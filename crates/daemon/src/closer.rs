@@ -140,7 +140,7 @@ pub fn spawn(d: &Arc<Daemon>) {
         let tick = d.cfg.close_tick;
         expire(&d);
         drop(d);
-        std::thread::sleep(tick);
+        crate::bg::sleep(tick);
         true
     });
 }

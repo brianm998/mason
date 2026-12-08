@@ -193,7 +193,7 @@ pub fn spawn(d: &Arc<Daemon>) {
     }
     let mut state = State::default();
     crate::bg::spawn_loop(d, "release-downloads", move |weak| {
-        std::thread::sleep(Duration::from_secs(30));
+        crate::bg::sleep(Duration::from_secs(30));
         let Some(d) = weak.upgrade() else {
             return false;
         };

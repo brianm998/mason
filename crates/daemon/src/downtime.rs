@@ -122,7 +122,7 @@ pub fn on_start(d: &Arc<Daemon>) {
 /// Write the beat every [`ALIVE_EVERY`].
 pub fn spawn(d: &Arc<Daemon>) {
     crate::bg::spawn_loop(d, "alive", |weak| {
-        std::thread::sleep(ALIVE_EVERY);
+        crate::bg::sleep(ALIVE_EVERY);
         let Some(d) = weak.upgrade() else {
             return false;
         };
