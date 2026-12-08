@@ -88,6 +88,9 @@ pub struct UpdateCfg {
     pub update_wait_max_s: u64,
     /// How long a takeover waits for running landing batches, in seconds; then it goes anyway.
     pub takeover_wait_s: u64,
+    /// When a build is handed to a paired node instead of waiting for a `compile` slot here
+    /// (`build_on_nodes`: `when-held` (default), `always`, `never`; #1953).
+    pub build_on_nodes: crate::node_build::BuildOnNodes,
     /// The code-signing identity installed binaries are signed with (macOS): a certificate's
     /// SHA-1 or its name, e.g. "Developer ID Application: Name (TEAMID)". None signs ad hoc.
     /// A real identity gives the binaries a stable designated requirement (team + identifier),
@@ -166,6 +169,10 @@ impl UpdateCfg {
                 .get("takeover_wait_s")
                 .and_then(|v| v.as_integer())
                 .map_or(DEFAULT_TAKEOVER_WAIT_S, |n| n.max(0) as u64),
+            build_on_nodes: match s("build_on_nodes") {
+                Some(v) => crate::node_build::BuildOnNodes::parse(&v)?,
+                None => crate::node_build::BuildOnNodes::default(),
+            },
             sign_identity: s("sign_identity").filter(|v| !v.trim().is_empty()),
             app_dir: s("app_dir").filter(|v| !v.trim().is_empty()),
             release_api: s("release_api").unwrap_or_else(|| crate::release::DEFAULT_API.into()),
@@ -658,9 +665,13 @@ pub fn build(cfg: &UpdateCfg, rt: &Runtimes, sha: &str) -> Result<(), String> {
 
 /// [`build`] under a `compile` lease. An update the owner started goes ahead of all task work
 /// and past the heat hold (s868); an automatic one is ranked below all task work (s473) until
-/// it has waited `update_wait_max_s`. A build that is already complete asks for nothing.
+/// it has waited `update_wait_max_s`. A build that is already complete asks for nothing, and one
+/// that is finished while the request waits (made by hand, or on a node) is noticed on the next
+/// poll: the request is closed and nothing is built (#1953). When the lease would wait, or heat
+/// holds it, a paired node may build it instead (`build_on_nodes`); a node that fails leaves the
+/// local build as it was.
 pub fn build_leased(
-    d: &Daemon,
+    d: &Arc<Daemon>,
     cfg: &UpdateCfg,
     rt: &Runtimes,
     sha: &str,
@@ -669,8 +680,25 @@ pub fn build_leased(
     if rt.is_ready(sha) {
         return Ok(());
     }
+    let begun = Instant::now();
+    if crate::node_build::build_runtime_on_node(
+        d,
+        cfg,
+        rt,
+        sha,
+        &crate::node_build::Product::Coordinator,
+        &|| crate::node_build::lease_would_wait(&d.broker, "self-update build probe", owner),
+    )
+    .is_some()
+    {
+        return Ok(());
+    }
+    if rt.is_ready(sha) {
+        return Ok(());
+    }
+    crate::node_build::set_where(d, Some("this machine".into()), None);
     let started = Instant::now();
-    with_compile_lease(
+    let r = with_compile_lease(
         &d.broker,
         "self-update build",
         owner,
@@ -681,8 +709,35 @@ pub fn build_leased(
                 s.log.push(crate::sched::OWNER_UPDATE_NOTE.to_string());
             }
         },
+        &|| rt.is_ready(sha),
         || build(cfg, rt, sha),
-    )
+    );
+    match r {
+        None => {
+            let line = format!(
+                "found a finished build of {}; not building",
+                &sha[..sha.len().min(10)]
+            );
+            tracing::info!("{line}");
+            if let Ok(mut s) = d.update_status.lock() {
+                s.log.push(line);
+                s.build_where = Some("found".into());
+                s.build_secs = None;
+            }
+            d.poke();
+            Ok(())
+        }
+        Some(r) => {
+            if r.is_ok() {
+                crate::node_build::set_where(
+                    d,
+                    Some("this machine".into()),
+                    Some(begun.elapsed().as_secs()),
+                );
+            }
+            r
+        }
+    }
 }
 
 /// Does the update's `compile` request go ahead of task work and past the heat hold? The
@@ -694,6 +749,9 @@ pub fn update_promoted(owner: bool, waited: Duration, wait_max: Duration) -> boo
 /// Wait for a `compile` slot, run `f`, give the slot back. The request starts at the rank
 /// [`update_promoted`] gives it and is reopened ahead of task work once an automatic one has
 /// waited long enough. `elapsed` is the clock; `on_promoted` is told when the rank rises.
+/// `done` is asked before the request and on every poll: when it turns true the request is closed
+/// and `None` comes back without `f` having run.
+#[allow(clippy::too_many_arguments)]
 pub fn with_compile_lease<T>(
     broker: &crate::sched::Broker,
     label: &str,
@@ -701,14 +759,24 @@ pub fn with_compile_lease<T>(
     wait_max: Duration,
     elapsed: &dyn Fn() -> Duration,
     on_promoted: &dyn Fn(),
+    done: &dyn Fn() -> bool,
     f: impl FnOnce() -> T,
-) -> T {
+) -> Option<T> {
+    // Whatever `f` would make is there already: ask for nothing.
+    if done() {
+        return None;
+    }
     let mut promoted = update_promoted(owner, elapsed(), wait_max);
     let mut lease = broker.lease_open_update(label, promoted);
     if promoted {
         on_promoted();
     }
     loop {
+        // Checked on every poll: a build finished while this waits is not made again.
+        if done() {
+            broker.lease_close(lease);
+            return None;
+        }
         match broker.lease_poll(lease) {
             crate::sched::LeaseState::Granted { .. } => break,
             // Closed under us (a daemon shutting down): build anyway rather than hang.
@@ -725,9 +793,13 @@ pub fn with_compile_lease<T>(
             }
         }
     }
+    if done() {
+        broker.lease_close(lease);
+        return None;
+    }
     let r = f();
     broker.lease_close(lease);
-    r
+    Some(r)
 }
 
 /// What decides whether an automatic self-update goes now (s473).
@@ -989,6 +1061,11 @@ pub struct Status {
     pub log: Vec<String>,
     /// While `waiting for landing`: the batches being waited for.
     pub wait: Option<Wait>,
+    /// Where the build ran: `building on marmot` while it does, then the machine's name
+    /// (`this machine`, or `found` for a build that was already there).
+    pub build_where: Option<String>,
+    /// How long the build took, once it has.
+    pub build_secs: Option<u64>,
 }
 
 /// What a takeover is waiting for.
@@ -3087,8 +3164,10 @@ mod tests {
             Duration::from_secs(1800),
             &|| Duration::ZERO,
             &|| {},
+            &|| false,
             || b.compile_holders(),
-        );
+        )
+        .unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].label.contains("self-update build"), "{seen:?}");
         assert!(
@@ -3096,6 +3175,52 @@ mod tests {
             "it ranks as pipeline work, not a person's"
         );
         assert!(b.compile_holders().is_empty(), "the slot is given back");
+    }
+
+    #[test]
+    fn a_build_that_turns_up_while_the_request_waits_ends_the_wait_without_running_f() {
+        let dir = tempfile::tempdir().unwrap();
+        // Capacity 1, held by a task for the whole test.
+        let b = crate::sched::broker_with_waiting(dir.path(), 1);
+        assert_eq!(b.compile_holders().len(), 1);
+        let polls = std::cell::Cell::new(0);
+        let ran = std::cell::Cell::new(false);
+        let r = with_compile_lease(
+            &b,
+            "self-update build",
+            true,
+            Duration::from_secs(1800),
+            &|| Duration::ZERO,
+            &|| {},
+            // True from the third look on: it turned up while the request waited.
+            &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 3
+            },
+            || ran.set(true),
+        );
+        assert!(r.is_none());
+        assert!(!ran.get(), "f never ran");
+        assert!(polls.get() >= 3, "it was looked at on each poll");
+        // The request is closed: the other holder alone has the slot, and nothing waits behind it.
+        let holders = b.compile_holders();
+        assert_eq!(holders.len(), 1, "{holders:?}");
+        assert!(
+            !holders[0].label.contains("self-update build"),
+            "{holders:?}"
+        );
+        // Done at the start: nothing is asked for at all.
+        let r = with_compile_lease(
+            &b,
+            "self-update build",
+            true,
+            Duration::from_secs(1800),
+            &|| Duration::ZERO,
+            &|| {},
+            &|| true,
+            || ran.set(true),
+        );
+        assert!(r.is_none() && !ran.get());
     }
 
     #[test]

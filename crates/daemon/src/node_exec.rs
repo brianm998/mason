@@ -529,17 +529,17 @@ pub fn sync_base(
 }
 
 /// What the node answered to a start: it has the job, no room, or lacks the commit.
-enum Started {
+pub(crate) enum Started {
     Yes,
     NoRoom(String),
     Lacks,
 }
 
-struct Candidate {
-    nid: String,
-    name: String,
-    client: NodeClient,
-    lease_s: u64,
+pub(crate) struct Candidate {
+    pub(crate) nid: String,
+    pub(crate) name: String,
+    pub(crate) client: NodeClient,
+    pub(crate) lease_s: u64,
 }
 
 fn candidates(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec) -> Vec<Candidate> {
@@ -585,7 +585,7 @@ fn answered(r: Result<Response, ClientError>) -> Result<Response, String> {
 
 /// Send the node what it lacks of the snapshot, as a bundle of the commits it has none of.
 #[allow(clippy::too_many_arguments)]
-fn send_snapshot(
+pub(crate) fn send_snapshot(
     c: &Candidate,
     cwd: &Path,
     project: &str,
@@ -650,7 +650,7 @@ fn send_snapshot(
     ))
 }
 
-fn start_job(c: &Candidate, body: &Value) -> Result<Started, String> {
+pub(crate) fn start_job(c: &Candidate, body: &Value) -> Result<Started, String> {
     let r = answered(block_on(c.client.request("POST", "/node/jobs", Some(body))))?;
     match r.status {
         200 | 201 => Ok(Started::Yes),

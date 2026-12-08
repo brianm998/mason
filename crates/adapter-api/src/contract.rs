@@ -370,7 +370,8 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "finding": {"type": "string", "description": "The finding's key; it is the dedupe key"},
                     "title": {"type": "string", "description": "Up to 120 characters"},
                     "body": {"type": "string"},
-                    "evidence": {"type": "string"}}, "required": ["finding", "title", "body", "evidence"]}},
+                    "evidence": {"type": "string"},
+                    "differs": {"type": "string", "description": "Only when a live proposal is already filed for this finding: why this one is a different problem"}}, "required": ["finding", "title", "body", "evidence"]}},
                 "needs_owner": {"type": "object", "properties": {
                     "question": {"type": "string"},
                     "recommendation": {"type": "string"},

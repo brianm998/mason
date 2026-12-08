@@ -716,7 +716,12 @@ fn a_branch_that_no_longer_merges_asks_the_same_question() {
 
 #[test]
 fn a_blocking_filing_the_weekly_cap_refuses_is_proposed_and_a_normal_one_is_held() {
-    let p = setup("per_week = 1\n", "", false);
+    // The first filing must be queued to count against per_week; the default is proposed.
+    let p = setup(
+        "per_week = 1\n",
+        "[proposals]\nagent_normal = \"queued\"\n",
+        false,
+    );
     let d = &p.w.d;
     let ev = format!("{MASON_FILE}:1 the base is red for everyone");
     // The one self-task of the week.

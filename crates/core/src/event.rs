@@ -52,6 +52,19 @@ pub enum EventKind {
         blockers: Vec<TaskId>,
         not_before: Option<Timestamp>,
     },
+    /// File an owner-action task: a checklist only the owner can do. It starts queued and
+    /// no agent is ever given it. The reducer allocates its id like `TaskFiled`.
+    OwnerActionFiled {
+        project: ProjectId,
+        title: String,
+        checklist: Vec<crate::owner_action::ActionItem>,
+        blockers: Vec<TaskId>,
+    },
+    /// The owner ticked one checklist item by hand (an item the token could not verify).
+    OwnerActionTicked {
+        task: TaskId,
+        item: String,
+    },
     Approved {
         task: TaskId,
     },
