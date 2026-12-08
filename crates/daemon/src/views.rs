@@ -1054,6 +1054,30 @@ impl<'a> Ctx<'a> {
                         })
                 })
                 .collect(),
+            candidates: self
+                .d
+                .projects()
+                .iter()
+                .filter(|(_, p)| project.is_empty() || p.id == project)
+                .flat_map(|(pid, p)| {
+                    self.d
+                        .tracker
+                        .candidates(*pid)
+                        .into_iter()
+                        .map(move |c| IntakeCandidate {
+                            project: p.id.clone(),
+                            number: c.number,
+                            title: c.title,
+                            author: c.author,
+                            labels: c.labels,
+                            created_ms: c.created_ms,
+                            updated_ms: c.updated_ms,
+                            url: c.url,
+                            reason: c.reason,
+                            outsider: c.outsider,
+                        })
+                })
+                .collect(),
             status: if attention == 0 {
                 "All quiet".into()
             } else {

@@ -1076,6 +1076,7 @@ async fn owner_note_add(
                             author: String::new(),
                             open: row.open,
                             is_pr: false,
+                            ..Default::default()
                         };
                         match adapter.mirror(&item, &text) {
                             Ok(()) => posted = json!(true),
@@ -3130,6 +3131,34 @@ async fn refresh_tracker(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) ->
         })
         .await
         .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
+/// The intake candidates of every project (or `?project=`): open issues not taken that the
+/// owner may want to look at, with why.
+async fn intake(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, String>>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            let mut out = vec![];
+            for (pid, p) in &d2.projects() {
+                if q.get("project").is_some_and(|n| *n != p.id) {
+                    continue;
+                }
+                for c in d2.tracker.candidates(*pid) {
+                    out.push(json!({
+                        "project": p.id, "number": c.number, "title": c.title,
+                        "author": c.author, "labels": c.labels, "created_ms": c.created_ms,
+                        "updated_ms": c.updated_ms, "url": c.url, "reason": c.reason,
+                        "outsider": c.outsider,
+                    }));
+                }
+            }
+            json!({"candidates": out})
+        })
+        .await
+        .map_err(pool_err)?;
     Ok(Json(v))
 }
 
@@ -5806,6 +5835,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/block", post(block_task))
         .route("/tasks/{id}/revive", post(revive_task))
         .route("/pending-issues", get(pending_issues))
+        .route("/intake", get(intake))
         .route("/proposals", get(proposals_list).post(proposal_file))
         .route("/proposals/poll", post(proposals_poll))
         .route("/proposals/held", get(proposals_held))

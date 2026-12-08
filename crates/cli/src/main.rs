@@ -218,6 +218,7 @@ mason: command-line client for the MASON pipeline
   mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10, the tasks in flight not counting those waiting to land; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
+  mason intake list [--project P] [--json]   open issues MASON did not take that you may want to look at, with why
   mason notice list [--project P] | act <project>/<name>   extension notices in the bar; act runs the notice's button (the owner's)
   mason node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]
                                       this Mac as a node, taking compile and test runs from a coordinator
@@ -1328,6 +1329,39 @@ fn main() {
                 other => die(&format!(
                     "editor {other}? use show, op, undo, redo, discard, simulate or apply"
                 )),
+            }
+        }
+        "intake" => {
+            let sub = a
+                .pos()
+                .unwrap_or_else(|| die("intake what? list [--project P] [--json]"));
+            match sub.as_str() {
+                "list" => {
+                    let q = a
+                        .opt("--project")
+                        .map(|p| format!("?project={p}"))
+                        .unwrap_or_default();
+                    finish(&a);
+                    let r = or_die(d.call("GET", &format!("/intake{q}"), None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    let rows = r["candidates"].as_array().cloned().unwrap_or_default();
+                    if rows.is_empty() {
+                        println!("no intake candidates");
+                    }
+                    for c in rows {
+                        println!(
+                            "{} #{}  {}  (by {})\n    {}",
+                            c["project"].as_str().unwrap_or("?"),
+                            c["number"],
+                            c["title"].as_str().unwrap_or(""),
+                            c["author"].as_str().unwrap_or("?"),
+                            c["reason"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                other => die(&format!("intake {other}? use list")),
             }
         }
         "notice" => {
