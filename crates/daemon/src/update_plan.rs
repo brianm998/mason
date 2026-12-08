@@ -1614,9 +1614,8 @@ mod tests {
         let i = gap_input(Priority::Urgent, check_without_call(), 180);
         assert!(matches!(decide(&c, &i), Verdict::Go(_)));
         let i = gap_input(Priority::Urgent, check_without_call(), 60);
-        assert_eq!(
-            matches!(decide(&c, &i), Verdict::Wait { latest_ms, .. } if latest_ms == 100_000_000 + 60 * 60_000),
-            true
+        assert!(
+            matches!(decide(&c, &i), Verdict::Wait { latest_ms, .. } if latest_ms == 100_000_000 + 60 * 60_000)
         );
         let i = gap_input(Priority::Urgent, Cost::default(), 60);
         assert!(matches!(decide(&c, &i), Verdict::Go(_)));
