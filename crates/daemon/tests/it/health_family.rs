@@ -101,15 +101,15 @@ fn a_session_for_another_instance_of_the_same_family_needs_differs() {
         "{body}"
     );
 
-    // Another family is not affected.
-    let sid3 = second_session(&d, "stuck:host:5");
+    // Another family (not one the first session saw) is not affected.
+    let sid3 = second_session(&d, "slow:disk:5");
     health::apply(
         &d,
         sid3,
         pid,
-        &json!({"summary": "p", "proposed": [json!({"finding": "stuck:host:5",
-            "title": "A host that is only busy is not stuck",
-            "body": "A command host that streams output slowly is judged silent by the watcher.",
+        &json!({"summary": "p", "proposed": [json!({"finding": "slow:disk:5",
+            "title": "A disk that is only busy is not slow",
+            "body": "A disk that is busy with one large copy is reported slow by the watcher.",
             "evidence": "README:1 shows the scratch repository the finding was seen in."})]}),
         later(),
     );
