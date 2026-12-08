@@ -226,6 +226,17 @@ struct State {
     /// Projects whose batch was admitted during the drain because it is expected to end before
     /// the drain would; it runs to its end and the takeover waits for it.
     admitted: HashSet<ProjectId>,
+    /// While draining: batches go on forming and running, because a takeover reopens a batch in
+    /// its first verification instead of abandoning it ([`crate::reopen`]).
+    survive: bool,
+    /// Batches of a dead daemon that may be reopened, per project, until their tasks rejoin
+    /// the queue (or cannot).
+    offers: HashMap<ProjectId, Vec<crate::reopen::Offer>>,
+    /// Offers whose batch is being started again, by sorted task ids.
+    reopened: HashMap<Vec<u64>, crate::reopen::Offer>,
+    /// Reopened batches whose first verification may reuse a green result of the same batch
+    /// over the same tree.
+    green_reuse: HashSet<u64>,
     /// Per project, the tasks the queue is collecting for: still moving toward landing while a
     /// batch waits out its window. Empty when nothing waits on anyone.
     collecting: HashMap<ProjectId, Vec<u64>>,
@@ -400,10 +411,49 @@ impl Landing {
         {
             let mut g = self.lock();
             g.draining = on;
+            g.survive = false;
             g.drain_work = None;
             g.admitted.clear();
         }
         self.wake();
+    }
+
+    /// While draining: let batches form and run on, as the takeover reopens them.
+    pub fn set_batches_survive(&self, on: bool) {
+        self.lock().survive = on;
+        self.wake();
+    }
+
+    pub(crate) fn set_offers(&self, p: ProjectId, v: Vec<crate::reopen::Offer>) {
+        self.lock().offers.insert(p, v);
+    }
+
+    pub(crate) fn offers(&self, p: ProjectId) -> Vec<crate::reopen::Offer> {
+        self.lock().offers.get(&p).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn remove_offer(&self, p: ProjectId, batch: u64) {
+        if let Some(v) = self.lock().offers.get_mut(&p) {
+            v.retain(|o| o.batch != batch);
+        }
+    }
+
+    pub(crate) fn set_reopened(&self, o: crate::reopen::Offer) {
+        let mut k: Vec<u64> = o.tasks.iter().map(|t| t.0).collect();
+        k.sort_unstable();
+        self.lock().reopened.insert(k, o);
+    }
+
+    fn reopened_slot(&self, ids: &[u64]) -> Option<usize> {
+        let mut k = ids.to_vec();
+        k.sort_unstable();
+        self.lock().reopened.get(&k).map(|o| o.slot)
+    }
+
+    fn take_reopened(&self, ids: &[u64]) -> Option<crate::reopen::Offer> {
+        let mut k = ids.to_vec();
+        k.sort_unstable();
+        self.lock().reopened.remove(&k)
     }
 
     /// The window new checks, suites and batches must fit while the drain waits. Wakes landing
@@ -442,6 +492,10 @@ impl Landing {
         if !g.draining {
             return true;
         }
+        if g.survive {
+            g.admitted.insert(p);
+            return true;
+        }
         if g.running.get(&p).is_some_and(|v| !v.is_empty()) {
             return false;
         }
@@ -458,7 +512,7 @@ impl Landing {
     /// batch between boundaries)? Not for a batch admitted by [`Landing::drain_admits`].
     pub fn holds_batch_work(&self, p: ProjectId) -> bool {
         let g = self.lock();
-        g.draining && !g.admitted.contains(&p)
+        g.draining && !g.survive && !g.admitted.contains(&p)
     }
 
     #[cfg(test)]
@@ -1289,11 +1343,10 @@ fn coordinate(weak: &Weak<Daemon>, pid: ProjectId, first: &mut bool, last: &mut 
                     );
                 }
             }
-            // The abandoned batches' results are thrown away: stop their step hosts, which
-            // would otherwise run on for ever holding test worlds.
-            for id in d.store.abandon_batches(&p.id, now_ms()).unwrap_or_default() {
-                d.stop_hosts(&format!("b{id}-"));
-            }
+            // A batch that was in its first verification is offered for reopening when its tasks
+            // rejoin the queue (#2033); the others are abandoned, their results thrown away and
+            // their step hosts stopped, which would otherwise run on for ever holding test worlds.
+            crate::reopen::on_start(&d, pid, &p.id);
             let _ = d
                 .store
                 .prune_batch_runs(now_ms().saturating_sub(2 * 24 * 3600 * 1000));
@@ -1383,11 +1436,21 @@ fn sweep_integration(d: &Arc<Daemon>, pid: ProjectId) {
     let lock = d.repo_lock(pid);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
     let prefix = format!("mason/int/{}/", p.id);
+    // The tree of a batch that may be reopened (#2033) stays as it is.
+    let keep: Vec<String> = d
+        .landing
+        .offers(pid)
+        .iter()
+        .map(|o| format!("{prefix}b{}", o.batch))
+        .collect();
     let Ok(wts) = git::worktrees(&p.path) else {
         return;
     };
     for (path, branch) in wts {
-        if branch.as_deref().is_some_and(|b| b.starts_with(&prefix)) {
+        if branch
+            .as_deref()
+            .is_some_and(|b| b.starts_with(&prefix) && !keep.iter().any(|k| k == b))
+        {
             let _ = git::run(&path, &["checkout", "--detach", "--quiet"]);
         }
     }
@@ -1400,7 +1463,10 @@ fn sweep_integration(d: &Arc<Daemon>, pid: ProjectId) {
         ],
     )
     .unwrap_or_default();
-    for b in list.lines().filter(|b| !b.is_empty()) {
+    for b in list
+        .lines()
+        .filter(|b| !b.is_empty() && !keep.iter().any(|k| k == b))
+    {
         let _ = git::run(&p.path, &["branch", "-D", b]);
     }
 }
@@ -1603,6 +1669,13 @@ fn form_and_start(
         let running = g.running.get(&pid).is_some_and(|v| !v.is_empty());
         g.note_idle(pid, !waiting.is_empty(), running, elapsed);
     }
+    let queued: Vec<(u64, String)> = waiting.iter().map(|w| (w.task.0, w.head.clone())).collect();
+    for o in d.landing.offers(pid) {
+        if let crate::reopen::Decision::Drop(why) = crate::reopen::decide(&o, &queued, now_ms()) {
+            crate::reopen::give_up(d, &o, &why);
+            d.landing.remove_offer(pid, o.batch);
+        }
+    }
     if waiting.is_empty() {
         return (0, None);
     }
@@ -1664,6 +1737,46 @@ fn form_and_start(
             return (0, None);
         }
     };
+    // Batches of the dead daemon that can be reopened start again as they were, before anything
+    // new is formed: their tasks may not go into another batch meanwhile.
+    let mut hold_for_offer = false;
+    for o in d.landing.offers(pid) {
+        match crate::reopen::decide(&o, &queued, now_ms()) {
+            crate::reopen::Decision::Wait => hold_for_offer = true,
+            crate::reopen::Decision::Drop(why) => {
+                crate::reopen::give_up(d, &o, &why);
+                d.landing.remove_offer(pid, o.batch);
+            }
+            crate::reopen::Decision::Reopen => {
+                let members: Vec<Wait> = o
+                    .tasks
+                    .iter()
+                    .filter_map(|(t, _)| waiting.iter().find(|w| w.task.0 == *t).cloned())
+                    .collect();
+                for w in &members {
+                    take(d, pid, w.task);
+                }
+                d.landing.remove_offer(pid, o.batch);
+                d.landing.set_reopened(o);
+                start(d, pid, members, cfg.clone(), "batch", None);
+            }
+        }
+    }
+    if hold_for_offer {
+        d.landing.lock().idle_ms.remove(&pid);
+        let left = d.landing.lock().waiting.get(&pid).map_or(0, Vec::len);
+        return (left, Some(Duration::from_secs(1)));
+    }
+    let waiting: Vec<Wait> = d
+        .landing
+        .lock()
+        .waiting
+        .get(&pid)
+        .cloned()
+        .unwrap_or_default();
+    if waiting.is_empty() {
+        return (0, None);
+    }
     let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
     let freeze = d
         .store
@@ -1877,9 +1990,13 @@ fn start(
         .fold(Footprint::default(), |a, w| a.union(&w.footprint));
     let link = Arc::new(Link::default());
     link.set_ahead(ahead);
+    // A reopened batch goes back to the worktree it was verified in.
+    let want = d
+        .landing
+        .reopened_slot(&members.iter().map(|w| w.task.0).collect::<Vec<_>>());
     let slot = {
         let mut g = d.landing.lock();
-        if g.draining && !g.admitted.contains(&pid) {
+        if g.draining && !g.survive && !g.admitted.contains(&pid) {
             // A drain began after the look at the queue: put the tasks back, start nothing.
             let q = g.waiting.entry(pid).or_default();
             for w in members {
@@ -1890,7 +2007,11 @@ fn start(
             return;
         }
         let r = g.running.entry(pid).or_default();
-        let slot = (0..).find(|s| r.iter().all(|x| x.slot != *s)).unwrap_or(0);
+        let free = |s: usize| r.iter().all(|x| x.slot != s);
+        let slot = want
+            .filter(|s| free(*s))
+            .or_else(|| (0..).find(|s| free(*s)))
+            .unwrap_or(0);
         r.push(Running {
             slot,
             footprint: fp,
@@ -2584,7 +2705,15 @@ impl Runner {
         let p = self.project().clone();
         let ids: Vec<u64> = tasks.iter().map(|t| t.0 .0).collect();
         let listed = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-        let Ok(batch_id) = d.store.add_batch(&p.id, &listed, now_ms()) else {
+        let mut reopen = d.landing.take_reopened(&ids);
+        let added = match &reopen {
+            Some(o) => d
+                .store
+                .append_batch_note(o.batch, "reopened after a restart")
+                .map(|()| o.batch),
+            None => d.store.add_batch(&p.id, &listed, now_ms()),
+        };
+        let Ok(batch_id) = added else {
             for (t, _) in &tasks {
                 deliver(
                     d,
@@ -2744,9 +2873,40 @@ impl Runner {
             self.link.set_tip(Tip::Assembling);
             self.set_stack(None);
             let stack = self.stack_target();
-            let asm = {
-                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                batch.assemble_on(stack.as_ref().map(|s| s.sha.as_str()), &active, &point)
+            // A reopened batch finds the tree it verified where it left it; a different one, or
+            // none, means what is running is not for this tree: it starts over in a new round.
+            let mut resumed = false;
+            let asm = match reopen.take() {
+                Some(o) if rounds == 1 && stack.is_none() => {
+                    let there = git::rev_parse(&int_wt, "HEAD").ok().as_deref() == Some(&o.head)
+                        && git::rev_parse(&p.path, &int_branch).ok().as_deref() == Some(&o.head)
+                        && active.len() == o.tasks.len();
+                    if there {
+                        resumed = true;
+                        d.landing.lock().green_reuse.insert(batch_id);
+                        Ok(Assembled {
+                            base_tip: o.base.clone(),
+                            head: o.head.clone(),
+                            merged: active.iter().map(|t| t.id).collect(),
+                            ..Default::default()
+                        })
+                    } else {
+                        d.stop_hosts(&format!("b{batch_id}-r1"));
+                        let _ = d.store.append_batch_note(
+                            batch_id,
+                            "its verified tree was not where it was left; verifying again",
+                        );
+                        rounds += 1;
+                        limit += 1;
+                        let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
+                        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        batch.assemble_on(None, &active, &point)
+                    }
+                }
+                _ => {
+                    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    batch.assemble_on(stack.as_ref().map(|s| s.sha.as_str()), &active, &point)
+                }
             };
             let asm = match asm {
                 Ok(a) => a,
@@ -2784,8 +2944,10 @@ impl Runner {
             // The integration worktree is MASON's own checkout: it gets the definition's
             // worktree setup (s312) after every assembly, as a task's worktree did. A setup
             // that fails is logged, not fatal: landing went without it before.
-            if let Err(e) = crate::jobs::setup_checkout(&def, &int_wt) {
-                tracing::warn!(batch = batch_id, "{e}");
+            if !resumed {
+                if let Err(e) = crate::jobs::setup_checkout(&def, &int_wt) {
+                    tracing::warn!(batch = batch_id, "{e}");
+                }
             }
             for t in &asm.already {
                 landed.push(*t);
@@ -2897,6 +3059,24 @@ impl Runner {
                 &asm.head,
                 false,
             );
+            // What a restarted daemon needs to reopen this batch (#2033): kept only for a batch
+            // that is not stacked on another and is in its first verification.
+            if !force && stack.is_none() && rounds == 1 {
+                let heads = crate::reopen::format_heads(
+                    &active
+                        .iter()
+                        .map(|t| (t.id, t.head.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                let _ = d.store.put_batch_resume(
+                    batch_id,
+                    &p.id,
+                    &heads,
+                    &asm.base_tip,
+                    self.slot as u64,
+                    now_ms(),
+                );
+            }
             self.real_ci_red
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             self.floor_red
@@ -5880,10 +6060,14 @@ impl Runner {
         key: &str,
         filter: &str,
     ) -> crate::suites::OverRun {
-        if let Some(r) = self.cached_run(base, key, filter, false) {
+        // A batch reopened after a restart may reuse its own green first verification over the
+        // same tree (#2033); nothing else reuses a green here.
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let again = self.d.landing.lock().green_reuse.remove(&batch);
+        if let Some(r) = self.cached_run(base, key, filter, again) {
             self.say(&format!(
-                "batch #{}: reusing the red result of an earlier run over the same tree",
-                self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
+                "batch #{batch}: reusing the {} result of an earlier run over the same tree",
+                if r.green { "green" } else { "red" }
             ));
             return r;
         }
