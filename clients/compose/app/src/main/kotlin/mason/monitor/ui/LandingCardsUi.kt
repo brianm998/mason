@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,7 +59,19 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
         ) {
             Text(c.project, style = theme.title())
             if (c.mode.isNotEmpty()) Text(c.mode, style = theme.small(color = theme.muted))
-            c.freezes.forEach { Text("Frozen: ${it.reason}", style = theme.body(color = theme.attention)) }
+            c.freezes.forEach { f ->
+                Text("Frozen: ${f.reason}", style = theme.body(color = theme.attention))
+                LandingCards.freezeLines(f).forEach { LinkedText(model, it, theme.small(color = theme.muted)) }
+                if (f.fix_task > 0) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                        if (LandingCards.canApproveFix(f)) {
+                            TextButton(onClick = { model.approve(f.fix_task) }, modifier = Modifier.testTag("landing:fix-approve:${f.project}")) { Text("Approve") }
+                        }
+                        TextButton(onClick = { model.go(Page.Task(f.fix_task)) }, modifier = Modifier.testTag("landing:fix-open:${f.project}")) { Text("Open") }
+                    }
+                }
+            }
+            LandingCards.holdLines(c).forEach { Text("Held: $it", style = theme.small(color = theme.attention)) }
             val items = c.items
             val cur = LandingCards.current(c)
             if (cur != null) {

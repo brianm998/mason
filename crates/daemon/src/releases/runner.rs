@@ -70,6 +70,11 @@ pub trait Host: Send + Sync {
         tag: &str,
         base_sha: &str,
     ) -> Result<String, String>;
+    /// How many commits landed on the base since `sha`, leaving out MASON's own release
+    /// commits. `None`: not known (taken as "something landed").
+    fn landed_since(&self, _sha: &str) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
     /// Undo `bump`'s commit with a new commit.
     fn revert_bump(&self, commit: &str) -> Result<(), String>;
     /// Tag `sha` and push the tag. A tag that exists at another sha is an error: tags do not move.
@@ -82,6 +87,13 @@ pub trait Host: Send + Sync {
 #[derive(Default)]
 pub struct Locks {
     held: Mutex<HashSet<String>>,
+    /// Builds the owner asked to cancel (`build_key`), seen by the run that follows them.
+    cancelled: Mutex<HashSet<String>>,
+}
+
+/// The key of one build in the flag sets of [`Locks`].
+pub fn build_key(project: ProjectId, train: &str, build: u64) -> String {
+    format!("{}:{train}:{build}", project.0)
 }
 
 pub struct LockGuard {
@@ -100,6 +112,19 @@ impl Drop for LockGuard {
 }
 
 impl Locks {
+    fn set(m: &Mutex<HashSet<String>>) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn ask_cancel(&self, key: &str) {
+        Self::set(&self.cancelled).insert(key.to_string());
+    }
+    pub fn cancel_asked(&self, key: &str) -> bool {
+        Self::set(&self.cancelled).contains(key)
+    }
+    pub fn forget_cancel(&self, key: &str) {
+        Self::set(&self.cancelled).remove(key);
+    }
+
     pub fn try_lock(self: &Arc<Self>, key: &str) -> Option<LockGuard> {
         let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if !h.insert(key.to_string()) {
@@ -160,6 +185,24 @@ pub struct Finished {
     pub errors: Vec<String>,
 }
 
+/// Where a run that may stop before the build step ended up.
+pub enum Drive {
+    /// The run reached an end.
+    Ended(Finished),
+    /// Everything before the `build` step is done; the build has not been started.
+    Paused,
+}
+
+/// A build begun by [`Runner::begin`]: its number is recorded and the steps before `build`
+/// ran. `guard` is the build's lock, to be held by whoever runs the rest.
+pub struct Begun {
+    pub build: u64,
+    pub version: String,
+    pub tag: String,
+    pub drive: Drive,
+    pub guard: LockGuard,
+}
+
 /// Why a step stopped the run, and how the run ended because of it.
 struct Stop {
     reason: String,
@@ -173,6 +216,7 @@ fn before(reason: impl Into<String>) -> Stop {
     }
 }
 
+#[derive(Clone)]
 pub struct Runner {
     pub ledger: Arc<dyn Ledger>,
     pub host: Arc<dyn Host>,
@@ -260,7 +304,7 @@ impl Runner {
         self.ledger.emit(k).map_err(infra)
     }
 
-    fn lock(&self, job: &Job) -> Result<LockGuard, RunError> {
+    pub fn lock(&self, job: &Job) -> Result<LockGuard, RunError> {
         let key = lock_key(
             job.project.0,
             self.host.bump_branch(&job.train).as_deref(),
@@ -276,6 +320,79 @@ impl Runner {
     }
 
     fn start_locked(&self, job: &Job) -> Result<Finished, RunError> {
+        let (_, _, _, d) = self.begin_locked(job, false)?;
+        match d {
+            Drive::Ended(f) => Ok(f),
+            Drive::Paused => unreachable!("not asked to pause"),
+        }
+    }
+
+    /// Take the lock, record the build and run the steps before `build` (the version, the
+    /// bump and the tag), then stop. The rest is [`Runner::run_begun`], which can be on
+    /// another thread: the caller learns here whether a gate refused.
+    pub fn begin(&self, job: &Job) -> Result<Begun, RunError> {
+        let guard = self.lock(job)?;
+        let (build, version, tag, drive) = self.begin_locked(job, true)?;
+        Ok(Begun {
+            build,
+            version,
+            tag,
+            drive,
+            guard,
+        })
+    }
+
+    /// Run a begun build to its end (or to the point a restart would resume from).
+    pub fn run_begun(&self, job: &Job, build: u64) -> Result<Finished, RunError> {
+        self.drive(job, build, None)
+    }
+
+    /// The decision a retry of `build` would take, without taking it.
+    pub fn retry_plan(&self, job: &Job, build: u64) -> Result<(Retry, BuildRecord), RunError> {
+        let r = self.record(job, build)?;
+        let Some(ended) = ended_of_record(&r) else {
+            return Err(RunError::Refused(format!(
+                "build {build} has not ended; it cannot be retried"
+            )));
+        };
+        let w = self.world()?;
+        let plan = self.host.plan(&job.train, &w).map_err(infra)?;
+        let next = plan
+            .next_build
+            .max(w.next_build_number(job.project, &job.train.name));
+        // A cleared build's draft is gone, so its failed jobs have nowhere to upload to.
+        let can = run_of(&r, "build").is_some() && r.visibility != ReleaseVisibility::Discarded;
+        Ok((retry(ended, can, &r.version, next), r))
+    }
+
+    /// Ask the build to stop. A build nobody is running is driven here, so its provider run is
+    /// stopped and its outcome recorded; one a thread is running sees the flag and stops.
+    /// Returns `true` when this call ended the build.
+    pub fn cancel(&self, job: &Job, build: u64) -> Result<bool, RunError> {
+        let r = self.record(job, build)?;
+        if r.finished() {
+            return Err(RunError::Refused(format!(
+                "build {build} has already ended ({}); there is nothing to cancel",
+                r.outcome.map_or("no outcome", |o| o.name())
+            )));
+        }
+        let key = build_key(job.project, &job.train.name, build);
+        self.locks.ask_cancel(&key);
+        match self.lock(job) {
+            // Nobody is driving it: do it here.
+            Ok(_g) => {
+                self.drive(job, build, None)?;
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn begin_locked(
+        &self,
+        job: &Job,
+        pause: bool,
+    ) -> Result<(u64, String, String, Drive), RunError> {
         let w = self.world()?;
         let plan = self.host.plan(&job.train, &w).map_err(infra)?;
         // The version is decided before the number is recorded, so the record can name it. A
@@ -302,7 +419,7 @@ impl Runner {
             train: job.train.name.clone(),
             build,
             version: version.clone(),
-            tag,
+            tag: tag.clone(),
             base_sha,
             trigger: job.trigger.clone(),
             previous_build: plan.newest.as_ref().and_then(|e| e.build),
@@ -311,7 +428,8 @@ impl Runner {
             incoming: 0,
             log_path: String::new(),
         })?;
-        self.drive(job, build, verdict.err())
+        let d = self.drive_to(job, build, verdict.err(), pause)?;
+        Ok((build, version, tag, d))
     }
 
     /// Continue the builds of `project` that have no outcome, after a restart: from the
@@ -353,22 +471,19 @@ impl Runner {
     /// with the next build number.
     pub fn retry(&self, job: &Job, build: u64) -> Result<Finished, RunError> {
         let _g = self.lock(job)?;
-        let r = self.record(job, build)?;
-        let Some(ended) = ended_of_record(&r) else {
-            return Err(RunError::Refused(format!(
-                "build {build} has not ended; it cannot be retried"
-            )));
-        };
-        let w = self.world()?;
-        let plan = self.host.plan(&job.train, &w).map_err(infra)?;
-        let next = plan
-            .next_build
-            .max(w.next_build_number(job.project, &job.train.name));
+        self.retry_locked(job, build)
+    }
+
+    /// [`Runner::retry`] for a caller that holds the lock already.
+    pub fn retry_locked(&self, job: &Job, build: u64) -> Result<Finished, RunError> {
+        let (decision, r) = self.retry_plan(job, build)?;
         let run = run_of(&r, "build").map(|x| RunRef(x.run_id.clone()));
-        match retry(ended, run.is_some(), &r.version, next) {
+        match decision {
             Retry::Refused(why) => Err(RunError::Refused(why)),
             Retry::RerunSameTag => {
                 let run = run.expect("a rerun needs a run");
+                self.locks
+                    .forget_cancel(&build_key(job.project, &job.train.name, build));
                 match self.provider.rerun_failed(&run) {
                     Ok(new) => {
                         self.attach(&r, "build", &new)?;
@@ -492,14 +607,30 @@ impl Runner {
         build: u64,
         version_refusal: Option<GateRefusal>,
     ) -> Result<Finished, RunError> {
+        match self.drive_to(job, build, version_refusal, false)? {
+            Drive::Ended(f) => Ok(f),
+            Drive::Paused => unreachable!("not asked to pause"),
+        }
+    }
+
+    /// [`Runner::drive`], stopping before the `build` step when `pause` is set.
+    fn drive_to(
+        &self,
+        job: &Job,
+        build: u64,
+        version_refusal: Option<GateRefusal>,
+        pause: bool,
+    ) -> Result<Drive, RunError> {
         loop {
             let r = self.record(job, build)?;
             if r.finished() {
-                return Ok(finished(&r));
+                return Ok(Drive::Ended(finished(&r)));
             }
             let at = match resume_from(&steps_of(&r)) {
                 Resume::Complete => {
-                    return self.finish(job, build, Ended::Ready, vec![]);
+                    return self
+                        .finish(job, build, Ended::Ready, vec![])
+                        .map(Drive::Ended);
                 }
                 Resume::Failed(step) => {
                     let reason = r
@@ -509,10 +640,15 @@ impl Runner {
                         .map(|s| s.reason.clone())
                         .unwrap_or_default();
                     let ended = self.ended_after(&r, step);
-                    return self.finish(job, build, ended, vec![reason]);
+                    return self
+                        .finish(job, build, ended, vec![reason])
+                        .map(Drive::Ended);
                 }
                 Resume::At(step) => step,
             };
+            if pause && at == "build" {
+                return Ok(Drive::Paused);
+            }
             if at == "bump" && job.train.branch_model == BranchModel::TagOnly {
                 self.step_event(&r, "bump", |project, train, build, step| {
                     EventKind::ReleaseStepSkipped {
@@ -565,7 +701,9 @@ impl Runner {
                     if let (Some(step), false) = (step, marked) {
                         self.fail(job, build, step, &stop.reason)?;
                     }
-                    return self.finish(job, build, stop.ended, vec![stop.reason]);
+                    return self
+                        .finish(job, build, stop.ended, vec![stop.reason])
+                        .map(Drive::Ended);
                 }
             }
         }
@@ -737,8 +875,14 @@ impl Runner {
             }
         };
         let started = Instant::now();
+        let key = build_key(r.project, &r.train, r.build);
+        let mut cancel_sent = false;
         let evidence = loop {
             (self.hook)("polling");
+            if !cancel_sent && self.locks.cancel_asked(&key) {
+                cancel_sent = true;
+                let _ = self.provider.cancel(&run);
+            }
             match self.provider.outcome(&run) {
                 Ok(e) if e.run != RunEnd::Running => break e,
                 Ok(_) => {}

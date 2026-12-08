@@ -1841,7 +1841,7 @@ final class MonitorCoreTests: XCTestCase {
         XCTAssertGreaterThan(es.count, 4)
         if case .header = es.first! {} else { XCTFail("sections come first") }
         let links = es.compactMap { e -> String? in if case .pageLink(let t, _) = e { return t } else { return nil } }
-        XCTAssertEqual(links, ["Landing", "LLM usage", "Pipeline", "Health", "Settings"])
+        XCTAssertEqual(links, ["Landing", "Providers", "Pipeline", "Health", "Settings"])
         XCTAssertEqual(es.suffix(5).count, 5)
     }
 

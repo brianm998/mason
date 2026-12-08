@@ -978,6 +978,90 @@ async fn releases_downloads(
     }
 }
 
+/// Run an owner command of the release runner on the pool and turn its answer into a reply: a
+/// refusal is the status it names with the reason in `error`.
+async fn release_cmd<F>(d: Arc<Daemon>, f: F) -> Res
+where
+    F: FnOnce(&Arc<Daemon>) -> crate::releases::commands::Out + Send + 'static,
+{
+    let d2 = d.clone();
+    let out = d.pool.run(move || f(&d2)).await.map_err(pool_err)?;
+    match out {
+        Ok(v) => Ok(Json(v)),
+        Err(r) => Err((code(r.status), Json(r.body()))),
+    }
+}
+
+/// `POST /releases/start` `{project, train?, version?, allow_empty?, dry_run?, ci_override?}`.
+async fn releases_start(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "start a release build")?;
+    let req = crate::releases::commands::StartReq::from_json(&b);
+    release_cmd(d, move |d| crate::releases::commands::start(d, &req)).await
+}
+
+/// `POST /releases/clear-failed` `{project, train?}`.
+async fn releases_clear_failed(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "clear a failed release build")?;
+    let project = b["project"].as_str().unwrap_or_default().to_string();
+    let train = b["train"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(String::from);
+    release_cmd(d, move |d| {
+        crate::releases::commands::clear_failed(d, &project, train.as_deref())
+    })
+    .await
+}
+
+/// `POST /releases/{id}/cancel`, `/retry` and `/watch`; `id` is the record's id or the tag.
+async fn releases_cancel(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "cancel a release build")?;
+    release_cmd(d, move |d| crate::releases::commands::cancel(d, &id)).await
+}
+
+async fn releases_retry(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "retry a release build")?;
+    release_cmd(d, move |d| crate::releases::commands::retry(d, &id)).await
+}
+
+async fn releases_watch(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "watch a release build")?;
+    release_cmd(d, move |d| crate::releases::commands::watch(d, &id)).await
+}
+
+/// `?project=NAME&train=T`: the last refused or failed attempt of a train.
+async fn releases_last_attempt(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").cloned().unwrap_or_default();
+    let train = q.get("train").filter(|t| !t.is_empty()).cloned();
+    release_cmd(d, move |d| {
+        crate::releases::commands::last_attempt(d, &project, train.as_deref())
+    })
+    .await
+}
+
 /// The owner's cleanup of superseded drafts (task 1696). The body is `{project, train?,
 /// confirm?}`. Without `"confirm": true` it only lists what it would delete; nothing calls it
 /// on a timer. The same route is reachable as a protocol `raw` command.
@@ -5718,6 +5802,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         )
         .route("/releases", get(releases_list))
         .route("/releases/last", get(releases_last))
+        .route("/releases/last-attempt", get(releases_last_attempt))
+        .route("/releases/start", post(releases_start))
+        .route("/releases/clear-failed", post(releases_clear_failed))
+        .route("/releases/{id}/cancel", post(releases_cancel))
+        .route("/releases/{id}/retry", post(releases_retry))
+        .route("/releases/{id}/watch", post(releases_watch))
         .route("/releases/secrets", get(releases_secrets))
         .route("/releases/version", get(releases_version))
         .route("/releases/accounting", get(releases_accounting))

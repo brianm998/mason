@@ -534,6 +534,37 @@ impl ReleaseProvider for GitHubRelease {
         Ok(run.to_ref())
     }
 
+    fn start_dry_run(&self, r: &ReleaseRef) -> Result<Option<RunRef>, ApiError> {
+        let i = &self.train.inputs;
+        // Only a dispatched workflow with a `dry_run` input can skip the uploads; a tag-fired
+        // one cannot, and a dry run makes no tag.
+        let (true, Some(dry)) = (self.train.dispatch, i.dry_run.as_ref()) else {
+            return Ok(None);
+        };
+        let mut inputs = vec![(dry.clone(), "true".to_string())];
+        for (name, v) in [
+            (&i.version, r.version.clone()),
+            (&i.build, r.build.to_string()),
+            (&i.git_ref, r.sha.clone()),
+        ] {
+            if let Some(n) = name {
+                inputs.push((n.clone(), v));
+            }
+        }
+        // No tag exists, so the run is on the base sha.
+        for w in &self.train.workflows {
+            self.gh.dispatch_workflow(&w.file, &r.sha, &inputs)?;
+        }
+        Ok(Some(
+            Run {
+                tag: r.tag.clone(),
+                sha: r.sha.clone(),
+                since_ms: now_ms(),
+            }
+            .to_ref(),
+        ))
+    }
+
     fn locate(&self, tag: &str, sha: &str) -> Result<Option<RunRef>, ApiError> {
         let run = Run {
             tag: tag.into(),
