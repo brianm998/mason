@@ -462,6 +462,7 @@ mod tests {
                     task: t,
                     reason: "no".into(),
                     class: Some(FailClass::Code),
+                    cause: None,
                 },
             ),
             (

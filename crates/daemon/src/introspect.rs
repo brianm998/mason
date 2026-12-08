@@ -2277,6 +2277,7 @@ mod tests {
                     task: TaskId(0),
                     reason: "the step host was lost 3 times".into(),
                     class: Some(FailClass::Outside),
+                    cause: None,
                 },
             ),
             ev(

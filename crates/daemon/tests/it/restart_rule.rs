@@ -151,6 +151,7 @@ fn a_task_waiting_for_capacity_is_not_restarted_by_health_and_a_failed_one_is_re
         task: t,
         reason: "r".into(),
         class: None,
+        cause: None,
     })
     .unwrap();
     // The health action `retry` takes a failed task as before.
@@ -190,6 +191,7 @@ fn every_automated_ask_retries_a_failed_task() {
             task: t,
             reason: "r".into(),
             class: None,
+            cause: None,
         })
         .unwrap();
         let ask = mason_daemon::http::RetryAsk {

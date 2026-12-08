@@ -116,6 +116,7 @@ fn retry_from_land(w: &W, t: TaskId, auto: bool) {
                 task: t,
                 reason: "stopped".into(),
                 class: None,
+                cause: None,
             })
             .unwrap();
         }
