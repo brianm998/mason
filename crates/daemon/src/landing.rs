@@ -3316,7 +3316,7 @@ impl Runner {
                             let held = crate::ci_watch::base_red_jobs(&gh, &base, &jobs);
                             if !held.is_empty() {
                                 break 'outer Err(format!(
-                                    "{} red on {base} too: nobody is blamed and the batch is held under the freeze, not bisected",
+                                    "{} red on {base} too: nobody is blamed and the batch is held, not bisected",
                                     held.join(", ")
                                 ));
                             }
@@ -6731,7 +6731,13 @@ impl Runner {
                 if judges(&cfg) {
                     notes.extend(self.judge_notes(&jobs));
                 }
-                notes.extend(self.red_notes(&jobs));
+                let (more, excused) = self.red_notes(&jobs, true);
+                notes.extend(more);
+                if excused {
+                    // Red on the base the same way: not the batch's, and the base's red does
+                    // not stop landing. The notes say what was excused.
+                    return Ok((true, notes, vec![]));
+                }
                 (false, notes, failed)
             }
             CiState::Pending => unreachable!("pending is waited out"),
@@ -6771,7 +6777,14 @@ impl Runner {
     /// whose failing tests all fail on the base too, with the same text, blames nobody and
     /// the batch waits ("red on <base> too"); with different text it waits and the owner
     /// is alerted; a test or job that is green on the base is still the batch's.
-    fn red_notes(&self, jobs: &[mason_adapter_api::service::JobFailure]) -> Vec<String> {
+    /// `excuse`: a red that is the base's own (every failing test fails there with the same
+    /// text) is excused, not held: the second value is true and the batch counts as green for
+    /// those jobs. A pull-request run has already been abandoned, so it still waits.
+    fn red_notes(
+        &self,
+        jobs: &[mason_adapter_api::service::JobFailure],
+        excuse: bool,
+    ) -> (Vec<String>, bool) {
         *self.ci_red_pages.lock().unwrap_or_else(|e| e.into_inner()) = jobs
             .iter()
             .filter_map(|j| {
@@ -6799,13 +6812,19 @@ impl Runner {
         let base = self.project().base.clone();
         let verdict = match crate::ci_watch::source(self.project(), "the landing CI comparison") {
             Ok((gh, _)) if !jobs.is_empty() => crate::ci_watch::assess(&gh, &base, jobs),
-            _ => return notes,
+            _ => return (notes, false),
         };
         use mason_core::red_base::Verdict;
         match verdict {
             Verdict::Blame => self.d.landing.clear(self.pid, "redbase"),
             Verdict::RedOnBase(names) => {
                 self.d.landing.clear(self.pid, "redbase");
+                if excuse {
+                    notes.push(format!(
+                        "{names} red on {base} too (the same tests fail there): excused, not the batch's; landing goes on"
+                    ));
+                    return (notes, true);
+                }
                 let why = format!(
                     "{names} red on {base} too (the same tests fail there): nobody is blamed, the batch waits"
                 );
@@ -6827,7 +6846,7 @@ impl Runner {
                 self.fail_service(why);
             }
         }
-        notes
+        (notes, false)
     }
 
     /// The pull-request modes: push a branch, open a PR from it, wait for its checks.
@@ -6943,7 +6962,7 @@ impl Runner {
             if self.project().services.ci.as_ref().is_some_and(judges) {
                 notes.extend(self.judge_notes(&st.jobs));
             }
-            notes.extend(self.red_notes(&st.jobs));
+            notes.extend(self.red_notes(&st.jobs, false).0);
             notes.extend(replaced);
             if cancelled > 0 {
                 notes.push(format!("CI on {name}: {}", runs_cancelled(cancelled)));
