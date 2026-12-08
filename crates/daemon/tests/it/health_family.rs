@@ -113,5 +113,12 @@ fn a_session_for_another_instance_of_the_same_family_needs_differs() {
             "evidence": "README:1 shows the scratch repository the finding was seen in."})]}),
         later(),
     );
-    assert_eq!(d.store.proposals_in(&id).unwrap().len(), n + 2);
+    let said3: String = d
+        .store
+        .owner_messages(sid3, 0)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.text)
+        .collect();
+    assert_eq!(d.store.proposals_in(&id).unwrap().len(), n + 2, "{said3}");
 }
