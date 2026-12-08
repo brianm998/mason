@@ -1752,3 +1752,137 @@ fn a_cancelled_job_is_infrastructure_even_when_logs_are_not_judged() {
     let jobs = jobs_of(g.gh.status("sha1").unwrap());
     assert_eq!(jobs[0].infra, None);
 }
+
+// ---- creating a repository ---------------------------------------------------------------
+
+const TOKEN: &str = "ghp_recorded_test_token";
+
+fn account(script: &str) -> (GitHub, Arc<Recorded>, tempfile::TempDir) {
+    let d = tempfile::tempdir().unwrap();
+    let tok = d.path().join("token");
+    std::fs::write(&tok, format!("{TOKEN}\n")).unwrap();
+    let http = Arc::new(Recorded::from_json(script).unwrap());
+    let gh = GitHub::for_account(http.clone(), "https://api.github.com", TokenRef::File(tok));
+    (gh, http, d)
+}
+
+fn user(login: &str) -> String {
+    format!(
+        r#"{{"method":"GET","url":"/user","response":{{"status":200,"headers":{{"X-OAuth-Scopes":"repo, read:org"}},"body":{{"login":"{login}"}}}}}}"#
+    )
+}
+
+fn new_repo(owner: Option<&str>) -> NewRepo {
+    NewRepo {
+        owner: owner.map(String::from),
+        name: "widget".into(),
+        private: true,
+        description: "d".into(),
+    }
+}
+
+const CREATED: &str = r#"{"clone_url":"https://github.com/me/widget.git","ssh_url":"git@github.com:me/widget.git","html_url":"https://github.com/me/widget","default_branch":"main"}"#;
+
+#[test]
+fn create_repo_returns_the_urls_under_the_tokens_own_account() {
+    let (g, http, _d) = account(&format!(
+        "[{},{{\"method\":\"POST\",\"url\":\"/user/repos\",\"response\":{{\"status\":201,\"body\":{CREATED}}}}}]",
+        user("me")
+    ));
+    let c = g.create_repo(&new_repo(None)).unwrap();
+    assert_eq!(c.clone_url, "https://github.com/me/widget.git");
+    assert_eq!(c.ssh_url, "git@github.com:me/widget.git");
+    assert_eq!(c.web_url, "https://github.com/me/widget");
+    assert_eq!(c.default_branch, "main");
+    let sent = http.requests();
+    let body = sent[1].body.clone().unwrap();
+    assert!(body.contains("\"auto_init\":false"), "{body}");
+    assert!(http.unused().is_empty());
+}
+
+#[test]
+fn create_repo_uses_the_org_path_when_the_owner_differs() {
+    let (g, http, _d) = account(&format!(
+        "[{},{{\"method\":\"POST\",\"url\":\"/orgs/acme/repos\",\"response\":{{\"status\":201,\"body\":{CREATED}}}}}]",
+        user("me")
+    ));
+    g.create_repo(&new_repo(Some("acme"))).unwrap();
+    assert!(http.unused().is_empty());
+    // The owner naming oneself is the user path.
+    let (g, http, _d) = account(&format!(
+        "[{},{{\"method\":\"POST\",\"url\":\"/user/repos\",\"response\":{{\"status\":201,\"body\":{CREATED}}}}}]",
+        user("me")
+    ));
+    g.create_repo(&new_repo(Some("me"))).unwrap();
+    assert!(http.unused().is_empty());
+}
+
+#[test]
+fn create_repo_says_what_to_do_when_the_name_exists() {
+    let (g, _h, _d) = account(&format!(
+        "[{},{{\"method\":\"POST\",\"url\":\"/user/repos\",\"response\":{{\"status\":422,\"body\":{{\"message\":\"Repository creation failed.\",\"errors\":[{{\"message\":\"name already exists on this account\"}}]}}}}}}]",
+        user("me")
+    ));
+    let e = g.create_repo(&new_repo(None)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert!(
+        e.detail.contains("me/widget already exists on GitHub"),
+        "{e}"
+    );
+    assert!(e.detail.contains("Add Project"), "{e}");
+}
+
+#[test]
+fn create_repo_classifies_auth_and_rate_limits_and_never_leaks_the_token() {
+    let (g, _h, _d) = account(
+        r#"[{"method":"GET","url":"/user","response":{"status":401,"body":{"message":"Bad credentials"}}}]"#,
+    );
+    let e = g.create_repo(&new_repo(None)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Auth);
+    assert!(!e.detail.contains(TOKEN));
+    let (g, _h, _d) = account(&format!(
+        "[{},{{\"method\":\"POST\",\"url\":\"/user/repos\",\"response\":{{\"status\":403,\"headers\":{{\"Retry-After\":\"30\"}},\"body\":{{\"message\":\"secondary rate limit\"}}}}}}]",
+        user("me")
+    ));
+    let e = g.create_repo(&new_repo(None)).unwrap_err();
+    assert_eq!(
+        e.kind,
+        ErrorKind::RateLimited {
+            retry_after_s: Some(30)
+        }
+    );
+    assert!(!e.detail.contains(TOKEN));
+}
+
+#[test]
+fn create_repo_whoami_reads_scopes_when_the_header_is_there() {
+    let (g, _h, _d) = account(&format!("[{}]", user("me")));
+    let a = g.whoami().unwrap();
+    assert_eq!(a.login, "me");
+    assert_eq!(
+        a.scopes,
+        Some(vec!["repo".to_string(), "read:org".to_string()])
+    );
+    let (g, _h, _d) = account(
+        r#"[{"method":"GET","url":"/user","response":{"status":200,"body":{"login":"me"}}}]"#,
+    );
+    assert_eq!(g.whoami().unwrap().scopes, None);
+}
+
+#[test]
+fn create_repo_on_the_fake_host_makes_a_bare_repository() {
+    let d = tempfile::tempdir().unwrap();
+    let h = FakeHost {
+        dir: d.path().join("state"),
+        remote: d.path().join("remote.git"),
+        checks_cmd: None,
+        require_approval: false,
+        merge_queue: false,
+    };
+    let c = h.create_repo(&new_repo(None)).unwrap();
+    assert!(Path::new(&c.clone_url).join("HEAD").exists());
+    assert_eq!(
+        h.create_repo(&new_repo(None)).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+}

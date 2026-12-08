@@ -197,6 +197,12 @@ impl GitHub {
         }
     }
 
+    /// A host for the account the token belongs to, with no repository yet: what creating one
+    /// needs (`create_repo`, `whoami`). Everything else on it refuses, as a repository is missing.
+    pub fn for_account(http: Arc<dyn Http>, api: &str, token: TokenRef) -> GitHub {
+        GitHub::new(http, api, "", token)
+    }
+
     /// `runs` of `sha` without those on a disowned branch.
     fn owned(&self, sha: &str, mut runs: Vec<Value>) -> Vec<Value> {
         let gone = self.disowned.lock().unwrap_or_else(|e| e.into_inner());
@@ -429,7 +435,70 @@ impl GitHostAdapter for GitHub {
             labels: true,
             checks: true,
             merge_queue: true,
+            create_repo: true,
         }
+    }
+
+    fn whoami(&self) -> Result<Account, ApiError> {
+        let resp = self.send(Request::get(&format!("{}/user", self.api)))?;
+        let v: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| ApiError::new(ErrorKind::Unavailable, format!("not JSON: {e}")))?;
+        let login = v["login"]
+            .as_str()
+            .filter(|l| !l.is_empty())
+            .ok_or_else(|| ApiError::new(ErrorKind::Unavailable, "GitHub named no account"))?
+            .to_string();
+        let scopes = resp.header("x-oauth-scopes").map(|h| {
+            h.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        Ok(Account { login, scopes })
+    }
+
+    fn create_repo(&self, req: &NewRepo) -> Result<CreatedRepo, ApiError> {
+        let me = self.whoami()?.login;
+        let owner = req
+            .owner
+            .as_deref()
+            .filter(|o| !o.is_empty())
+            .unwrap_or(&me);
+        let path = if owner.eq_ignore_ascii_case(&me) {
+            format!("{}/user/repos", self.api)
+        } else {
+            format!("{}/orgs/{owner}/repos", self.api)
+        };
+        let resp = self.send_raw(Request::post(
+            &path,
+            &Self::body(json!({
+                "name": req.name,
+                "private": req.private,
+                "description": req.description,
+                "auto_init": false,
+            })),
+        ))?;
+        if resp.status == 422 && resp.body.to_ascii_lowercase().contains("already exists") {
+            return Err(ApiError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "{owner}/{} already exists on GitHub; choose another name or add it with Add Project",
+                    req.name
+                ),
+            ));
+        }
+        if let Some(e) = classify(resp.status, &resp.headers, &resp.body) {
+            return Err(e);
+        }
+        let v: Value = serde_json::from_str(&resp.body)
+            .map_err(|e| ApiError::new(ErrorKind::Unavailable, format!("not JSON: {e}")))?;
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        Ok(CreatedRepo {
+            clone_url: s("clone_url"),
+            ssh_url: s("ssh_url"),
+            web_url: s("html_url"),
+            default_branch: v["default_branch"].as_str().unwrap_or("main").to_string(),
+        })
     }
 
     fn open_pr(&self, base: &str, head: &str, title: &str, body: &str) -> Result<PrRef, ApiError> {

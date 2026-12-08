@@ -565,6 +565,34 @@ pub fn approved_types(p: &ProjectCfg) -> Vec<PluginType> {
         .collect()
 }
 
+/// The names after `prefix` (`adapter:host:`) of the approved extensions on the project's base
+/// commit that provide one. Nothing runs.
+pub fn approved_names(p: &ProjectCfg, prefix: &str) -> Vec<String> {
+    if p.config_dir.as_os_str().is_empty() {
+        return vec![];
+    }
+    let Ok(sha) = git::rev_parse(&p.path, &p.base_ref()) else {
+        return vec![];
+    };
+    let trusted = approvals(&p.config_dir, &p.id);
+    let mut out: Vec<String> = vec![];
+    for e in scan_commit(&p.path, &sha).extensions.iter() {
+        if !trusted.iter().any(|a| a.name == e.dir && a.hash == e.hash) {
+            continue;
+        }
+        if let Ok(m) = &e.manifest {
+            for x in &m.extras {
+                if let Some(n) = x.strip_prefix(prefix) {
+                    if !out.iter().any(|o| o == n) {
+                        out.push(n.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// An approved extension on the project's base commit that provides `what`
 /// (`adapter:tracker:acme`, `parser:junit`, `environment:vm`), ready to start: its
 /// approved bytes are written out and its manifest read. `Err` says why not, and

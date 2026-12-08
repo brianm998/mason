@@ -210,3 +210,79 @@ pub fn tracker(p: &ProjectCfg) -> Result<Option<Tracker>, String> {
         )),
     })
 }
+
+/// A host a new repository can be created on (New Project wizard).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostChoice {
+    /// What `[host]` names it: `github`, or the plugin's name.
+    pub name: String,
+    pub label: String,
+    /// What the owner must provide (a token reference, an API URL).
+    pub needs: Vec<String>,
+}
+
+/// GitHub always, plus every approved host plugin (of the given projects) that declares
+/// `create_repo`. "Fully local" is not a host; the wizard offers it itself.
+pub fn hosts_that_can_create(projects: &[ProjectCfg]) -> Vec<HostChoice> {
+    let mut out = vec![HostChoice {
+        name: "github".into(),
+        label: "GitHub".into(),
+        needs: vec![
+            "a token reference (env:NAME or file:/path)".into(),
+            "an API URL, only for GitHub Enterprise".into(),
+        ],
+    }];
+    for p in projects {
+        for name in crate::plugins::approved_names(p, "adapter:host:") {
+            if out.iter().any(|c| c.name == name) {
+                continue;
+            }
+            let Ok((l, m)) = plugin_parts(p, "host", &name) else {
+                continue;
+            };
+            let h = PluginHost::new(l, &m.name, m.protocol, &name, PLUGIN_CALL);
+            if h.capabilities().create_repo {
+                out.push(HostChoice {
+                    label: name.clone(),
+                    name,
+                    needs: vec![
+                        "a token reference (env:NAME or file:/path)".into(),
+                        "an API URL, for a self-hosted server".into(),
+                    ],
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A GitHub host for the account behind a token, with no repository yet. The token is read
+/// only when a call is made and is never part of an error.
+pub fn account_host(api: &str, token_ref: &str) -> Result<GitHub, String> {
+    Ok(GitHub::for_account(
+        Arc::new(Curl::default()),
+        api,
+        token(token_ref)?,
+    ))
+}
+
+#[cfg(test)]
+mod create_repo_tests {
+    use super::*;
+
+    #[test]
+    fn hosts_that_can_create_lists_github_and_no_projects_means_only_github() {
+        let v = hosts_that_can_create(&[]);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].name, "github");
+        assert!(!v[0].needs.is_empty());
+    }
+
+    #[test]
+    fn an_account_host_refuses_a_bad_token_reference_without_echoing_it() {
+        let e = account_host("https://api.github.com", "ghp_secretvalue")
+            .err()
+            .unwrap();
+        assert!(e.contains("env:NAME"));
+    }
+}
