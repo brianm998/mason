@@ -1184,6 +1184,60 @@ fn freeze_alerts(d: &Daemon, w: &mason_engine::World) -> Vec<(String, String, St
         .collect()
 }
 
+/// Whether recovery is acting on the failed task `t` and nothing is yet for the owner: its latest
+/// recovery row of this failure is `waiting` (an automatic retry), or `session` / `attached` with
+/// a diagnosis running or held now, and no card or hand-off exists (task 2103).
+fn recovery_in_progress(d: &Daemon, t: &Task) -> bool {
+    let rows = d.store.recoveries(Some(t.id.0)).unwrap_or_default();
+    let mine: Vec<_> = rows
+        .iter()
+        .filter(|r| r.failed_at == t.state_entered_at.0)
+        .collect();
+    let Some(last) = mine.last() else {
+        return false;
+    };
+    if mine.iter().any(|r| r.decision == "handoff") || crate::diagnose::pending_for(d, t).is_some()
+    {
+        return false;
+    }
+    match last.decision.as_str() {
+        "waiting" => last.why.contains("auto-retry"),
+        "session" | "attached" => {
+            crate::diagnose::running(d, t.id.0).is_some() || crate::diagcause::held(d, t.id.0)
+        }
+        _ => false,
+    }
+}
+
+/// The words that link a failed task's alert to the decision card it holds, if any.
+fn card_link(d: &Daemon, t: &Task) -> String {
+    match crate::diagnose::pending_for(d, t) {
+        Some(r) => format!(
+            ". Decision card: diagnosis #{}; answer it on the task page or with `mason task answer {} <option>`",
+            r.id, t.id.0
+        ),
+        None => String::new(),
+    }
+}
+
+/// The kind of a task's circling alert: informational while a fresh-eyes repeat session runs or
+/// has run for the red, `needs_you` when it handed the task to the owner or none ran (task 2103).
+fn circling_kind(d: &Daemon, t: &Task, tests: &[String]) -> String {
+    let handed_off = d
+        .store
+        .recoveries(Some(t.id.0))
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.failed_at == t.state_entered_at.0 && r.decision == "handoff");
+    let repeat = crate::diagnose::running(d, t.id.0).is_some()
+        || crate::repeatred::ran_for(d, t.id, tests).is_some();
+    if repeat && !handed_off {
+        "notice".into()
+    } else {
+        "needs_you".into()
+    }
+}
+
 /// The conditions that are true right now, as `(key, kind, text)`. An alert
 /// exists exactly as long as its condition does.
 pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
@@ -1212,13 +1266,17 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             State::Failed if crate::autoretry::pending(d, t) => {}
             // During a network outage the one outage entry names it (#1185).
             State::Failed if in_outage.contains(&t.id.0) => {}
+            // Recovery is already acting on it (a diagnosis runs, or an automatic step waits):
+            // the alert comes when there is a card or a hand-off for the owner (task 2103).
+            State::Failed if recovery_in_progress(d, t) => {}
             State::Failed => out.push((
                 format!("failed:{}", t.id.0),
                 "failed".into(),
                 format!(
-                    "Task #{} failed: {}",
+                    "Task #{} failed: {}{}",
                     t.id.0,
-                    t.failure.as_deref().unwrap_or("no reason recorded")
+                    t.failure.as_deref().unwrap_or("no reason recorded"),
+                    card_link(d, t)
                 ),
             )),
             _ => {}
@@ -1236,7 +1294,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             if let Some(c) = crate::circling::of_task(d, t.id) {
                 out.push((
                     format!("circling:{}", t.id.0),
-                    "needs_you".into(),
+                    circling_kind(d, t, &c.tests),
                     crate::circling::text(d, t.id, &c, crate::daemon::now_ms()),
                 ));
             }

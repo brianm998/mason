@@ -159,6 +159,7 @@ mod provider_stats;
 mod proxy;
 mod pty;
 mod push_auth;
+mod quiet_alerts;
 mod recovered_socket;
 mod recovery;
 mod recovery_lost;
