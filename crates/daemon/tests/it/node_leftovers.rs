@@ -30,10 +30,11 @@ fn a_finished_jobs_detached_process_is_stopped_and_counted() {
         ],
     );
     // A signed copy of a small binary, started from the slot in a session of its own, so that the
-    // step host's stopping of the job's process group does not reach it.
-    let command = "cp /bin/sleep ./leftover && { codesign -s - ./leftover 2>/dev/null || true; } \
-                   && { perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' ./leftover 600 >/dev/null 2>leftover.err </dev/null & echo $! > leftover.pid; }; \
-                   sleep 1; ps -o pid,ppid,stat,args -p \"$(cat leftover.pid)\"; command -v perl";
+    // step host's stopping of the job's process group does not reach it. It runs with `sleep` as
+    // its argv[0]: a multi-call coreutils (Ubuntu's) picks the program from that name.
+    let command = "cp /bin/sleep ./leftover && { codesign -f -s - ./leftover 2>/dev/null || true; } \
+                   && { perl -MPOSIX -e 'POSIX::setsid(); exec { $ARGV[0] } \"sleep\", @ARGV[1..$#ARGV]' ./leftover 600 \
+                   >/dev/null 2>leftover.err </dev/null & echo $! > leftover.pid; }";
     let req = StartReq {
         id: "left-1".into(),
         project: "scratch".into(),

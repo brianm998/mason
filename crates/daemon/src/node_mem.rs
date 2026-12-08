@@ -223,7 +223,7 @@ fn list(user: &str) -> Vec<Row> {
     }
     command_text(
         "/usr/sbin/lsof",
-        &["-b", "-w", "-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"],
+        &["-w", "-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"],
     )
     .map(|t| parse_lsof(&t))
     .unwrap_or_default()
