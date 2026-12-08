@@ -111,6 +111,22 @@ pub fn decide(f: Facts) -> Action {
     }
 }
 
+/// The `retry` of a `compound` whose actions are only `file_task` (any number) and one `retry`
+/// (task 2008): filing a proposed ticket is safe, so the option is decided as that retry. `None`
+/// for anything else (explore, cancel, land_now, repair, two retries, no retry).
+pub fn file_and_retry(args: &Value) -> Option<&Value> {
+    let acts = args["actions"].as_array()?;
+    let mut retry = None;
+    for x in acts {
+        match x["action"].as_str() {
+            Some("file_task") => {}
+            Some("retry") if retry.is_none() => retry = Some(x),
+            _ => return None,
+        }
+    }
+    retry
+}
+
 /// Whether one more session may run for a task that has had `so_far`.
 pub fn may_run(so_far: usize) -> bool {
     so_far < MAX_PER_TASK
@@ -842,7 +858,7 @@ fn diagnose(
     });
     let contract =
         ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
-    crate::ownersteps::attach_hosts(&contract, d);
+    crate::statetools::attach(&contract, d);
     let key = format!("t{}r{}diag{}", task.0, run.0, so_far);
     let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
     if let Err(e) = contract.serve(&sock) {
@@ -1058,6 +1074,21 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         return;
     }
     let signature = crate::health::signature(t.failure.as_deref().unwrap_or(""));
+    // A compound of `file_task` and one `retry` is decided as that retry (task 2008); the whole
+    // option is still what is carried out.
+    let (decide_verdict, no_code_change) = match (verdict.as_str(), file_and_retry(&rec_args)) {
+        ("compound", Some(r)) => (
+            "retry",
+            r["no_code_change"]
+                .as_bool()
+                .or_else(|| rec_args["no_code_change"].as_bool())
+                .unwrap_or(false),
+        ),
+        _ => (
+            verdict.as_str(),
+            rec_args["no_code_change"].as_bool().unwrap_or(false),
+        ),
+    };
     let recent = d
         .store
         .diagnoses(Some(task.0))
@@ -1067,8 +1098,8 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     let action = decide(Facts {
         is_self: d.project(t.project).is_some_and(|p| p.self_cfg.is_some()),
         class: t.failure_class.unwrap_or(FailClass::Code),
-        verdict: &verdict,
-        no_code_change: rec_args["no_code_change"].as_bool().unwrap_or(false),
+        verdict: decide_verdict,
+        no_code_change,
         applied_recently: recent,
         auto_retry_pending: crate::autoretry::pending(d, t),
         card_only: crate::recovery::card_only(d, task.0, failed_at),
@@ -1416,6 +1447,20 @@ fn pending_notice(r: &DiagnosisRow) -> String {
 /// How long an alert says what a diagnosis applied by itself.
 const APPLIED_ALERT_MS: u64 = 3_600_000;
 
+/// For a compound option applied by itself, what it filed and retried.
+fn did_text(r: &DiagnosisRow) -> String {
+    let a: Value = serde_json::from_str(&r.args).unwrap_or(json!({}));
+    match file_and_retry(&a) {
+        Some(_) => {
+            let filed = a["actions"].as_array().map_or(0, |l| {
+                l.iter().filter(|x| x["action"] == "file_task").count()
+            });
+            format!(". Done: filed {filed} ticket(s) as proposed and retried the task")
+        }
+        None => String::new(),
+    }
+}
+
 /// One alert for each diagnosis the daemon applied by itself in the last hour, naming what it did.
 fn applied_alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let now = now_ms();
@@ -1430,7 +1475,7 @@ fn applied_alerts(d: &Daemon) -> Vec<(String, String, String)> {
             (
                 format!("diagnosis-applied:{}", r.id),
                 "environment".to_string(),
-                format!("Applied by itself: {}", row_text(&r)),
+                format!("Applied by itself: {}{}", row_text(&r), did_text(&r)),
             )
         })
         .collect()
@@ -1682,6 +1727,43 @@ mod tests {
                 assert_eq!(decide(f), Action::Card, "{v}");
             }
         }
+    }
+
+    #[test]
+    fn a_compound_of_file_task_and_retry_is_decided_as_the_retry() {
+        let file = json!({"action": "file_task"});
+        let retry = json!({"action": "retry", "no_code_change": true});
+        let args = |acts: Value| json!({"action": "compound", "actions": acts});
+        assert!(file_and_retry(&args(json!([file, retry]))).is_some());
+        assert!(file_and_retry(&args(json!([retry]))).is_some());
+        for other in ["explore", "land_now", "cancel", "repair"] {
+            let o = json!({"action": other});
+            assert!(
+                file_and_retry(&args(json!([file, retry, o]))).is_none(),
+                "{other}"
+            );
+        }
+        assert!(file_and_retry(&args(json!([file, json!({"action": "explore"})]))).is_none());
+        assert!(file_and_retry(&args(json!([file]))).is_none());
+        assert!(file_and_retry(&args(json!([retry, retry]))).is_none());
+        // decide sees "retry" for the first and "compound" for the rest.
+        assert_eq!(
+            decide(facts(false, FailClass::Outside, "retry")),
+            Action::Apply
+        );
+        let mut f = facts(false, FailClass::Code, "retry");
+        f.no_code_change = true;
+        assert_eq!(decide(f), Action::Apply);
+        f.applied_recently = true;
+        assert_eq!(decide(f), Action::Card, "once a day");
+        assert_eq!(
+            decide(facts(false, FailClass::Code, "compound")),
+            Action::Card
+        );
+        assert_eq!(
+            decide(facts(false, FailClass::Outside, "compound")),
+            Action::Card
+        );
     }
 
     fn row(failed_at: u64) -> DiagnosisRow {

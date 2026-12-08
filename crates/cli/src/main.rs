@@ -8,6 +8,7 @@
 //! mason task list [--state S] [--json]
 //! mason task show <id> [--json] [--watch] [--edits [--run N]]
 //! mason task cancel <id> [--delete-branch]
+//! mason task move <id> [--to <account>]
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
@@ -54,6 +55,7 @@ mod phases;
 mod progress;
 mod prompts;
 mod provider_bench;
+mod provider_cmd;
 mod provider_test;
 mod release;
 mod remote;
@@ -88,6 +90,7 @@ mason: command-line client for the MASON pipeline
   mason task show <id> [--json] [--watch]   with --watch, follow the live step progress
   mason task show <id> --edits [--run N]    the agent's file edits as compact diffs, and per file how often and whether undone
   mason task cancel <id> [--delete-branch]
+  mason task move <id> [--to <account>]   restart a session waiting at a provider limit elsewhere
   mason task retry <id> [--from STEP] [--restart] [--message TEXT]
                                       the message is shown once in the next round's prompt
   mason task diagnose <id>            ask for a diagnosis of a failed task (owner only)
@@ -225,6 +228,8 @@ mason: command-line client for the MASON pipeline
   mason lan status                    whether LAN access is on, its port and certificate fingerprint
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
+  mason provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME
+                                      the provider accounts in the owner's order; changes apply without a restart
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
@@ -727,7 +732,7 @@ fn main() {
     if cmd == "provider"
         && !matches!(
             a.rest.first().map(String::as_str),
-            Some("pause" | "resume" | "stats")
+            Some("pause" | "resume" | "stats" | "list" | "order" | "add" | "remove" | "adapters")
         )
     {
         exit(provider_test::run(
@@ -1869,6 +1874,19 @@ fn main() {
                 return println!("{r:#}");
             }
             print!("{}", provider_stats_text(&r));
+        }
+        "provider"
+            if matches!(
+                a.peek_pos(),
+                Some("list" | "order" | "add" | "remove" | "adapters")
+            ) =>
+        {
+            let rest = std::mem::take(&mut a.rest);
+            match provider_cmd::run(&d, rest, json_out) {
+                Ok(0) => {}
+                Ok(n) => exit(n),
+                Err(e) => die(&e),
+            }
         }
         "account" | "provider" => {
             let sub = a.pos().unwrap_or_else(|| {
@@ -3326,6 +3344,9 @@ fn main() {
                     p["running_batches"],
                     p["queue_idle_ms"].as_u64().unwrap_or(0) / 1000
                 );
+                for w in c["ignored"].as_array().into_iter().flatten() {
+                    println!("  warning: {}", w.as_str().unwrap_or("?"));
+                }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]
                     .as_array()
@@ -3946,6 +3967,16 @@ fn main() {
                         );
                     }
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
+                    if let Some(w) = t["waiting_for_provider"]["text"].as_str() {
+                        println!("  provider  {w}");
+                        match t["waiting_for_provider"]["move_to"].as_str() {
+                            Some(to) => println!(
+                                "            `mason task move {}` restarts it now on {to} (or `--to <account>`)",
+                                t["id"]
+                            ),
+                            None => println!("            no other account is accepting, so it cannot be moved now"),
+                        }
+                    }
                     for l in t["agent_wait"]["detail"].as_array().into_iter().flatten() {
                         println!("  waiting   {}", l.as_str().unwrap_or(""));
                     }
@@ -4345,6 +4376,17 @@ fn main() {
                         } else {
                             " (its branch is kept)"
                         }
+                    );
+                }
+                "move" => {
+                    let id = task_id(&mut a);
+                    let to = a.opt("--to");
+                    finish(&a);
+                    let body = to.as_ref().map_or(json!({}), |t| json!({"to": t}));
+                    let r = or_die(d.call("POST", &format!("/tasks/{id}/move"), Some(&body)));
+                    println!(
+                        "Task #{id}: the wait is over; its step starts again on {} in the same worktree, with a note of what the earlier session did",
+                        r["to"].as_str().unwrap_or("another account")
                     );
                 }
                 "retry" => {

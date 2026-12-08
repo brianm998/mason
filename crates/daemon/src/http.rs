@@ -203,6 +203,12 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .map(|r| crate::running::run_json(r, now))
             .collect::<Vec<_>>());
         v["run_on"] = crate::place::effective_line(d, t.id.0);
+        // A session waiting at a provider limit, and where a move would go (task 1645).
+        if let Some(w) = d.provider_waits.get(t.id.0) {
+            let mut j = w.json(crate::daemon::now_ms());
+            j["move_to"] = crate::moves::offered(d, t.id.0).map_or(Value::Null, |a| json!(a));
+            v["waiting_for_provider"] = j;
+        }
         // What its agent waits for (#1524): the lines the home page's agent list is made from.
         if let Some(a) = crate::views::Ctx::new(d, w).agent_wait_of(t) {
             v["agent_wait"] = json!({
@@ -923,6 +929,26 @@ async fn releases_version(
     }
 }
 
+/// `GET /releases/accounting?project=&train=`: the snapshot, never a computation (#1686).
+async fn releases_accounting(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    use crate::releases::version::Error;
+    let Some(project) = q.get("project") else {
+        return Err(fail(StatusCode::BAD_REQUEST, "project is required"));
+    };
+    match crate::releases::accounting::accounting_json(
+        &d,
+        project,
+        q.get("train").map(String::as_str),
+    ) {
+        Ok(v) => Ok(Json(v)),
+        Err(Error::Missing(m)) => Err(missing(m)),
+        Err(Error::Cannot(e)) => Err(fail(StatusCode::BAD_REQUEST, e)),
+    }
+}
+
 /// `?project=NAME&train=T&by=day|week|month&release=TAG&other=1&since=MS`: download totals and
 /// buckets from the snapshot rows (decision 1786).
 async fn releases_downloads(
@@ -1162,6 +1188,24 @@ async fn cancel(
         .await
         .map_err(pool_err)??;
     Ok(Json(json!({"ok": true})))
+}
+
+/// `POST /tasks/{id}/move` (task 1645): end the wait at a provider limit and start the step
+/// again on another account. Body: `{"to": "<account>"}`, or none for the proxy's pick.
+async fn move_task(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let to = body.and_then(|b| b["to"].as_str().map(String::from));
+    let d2 = d.clone();
+    let account = d
+        .pool
+        .run(move || crate::moves::request(&d2, id, to.as_deref()))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| (StatusCode::CONFLICT, Json(json!({"error": e}))))?;
+    Ok(Json(json!({"ok": true, "to": account})))
 }
 
 /// The definition a task runs under.
@@ -2619,6 +2663,7 @@ fn override_kind(path: &str) -> Option<(&'static str, Option<u64>)> {
         ["tasks", id, what] => {
             let kind = match *what {
                 "cancel" => "cancel",
+                "move" => "move",
                 "retry" => "retry",
                 "approve" => "approve",
                 "reject" => "reject",
@@ -2719,6 +2764,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                                 "max_size": c.max_size,
                                 "parallel": c.parallel,
                                 "speculate": c.speculate,
+                                "ignored": c.ignored,
                             }),
                             Err(e) => json!({"error": e}),
                         },
@@ -4163,6 +4209,109 @@ async fn provider_pause(
     Ok(Json(json!({"ok": true})))
 }
 
+fn api_err(e: crate::provider_api::ApiError) -> (StatusCode, Json<Value>) {
+    fail(
+        StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+        e.message,
+    )
+}
+
+/// The Providers screen's list (task 1647).
+async fn providers_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || crate::provider_api::list(&d2))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+async fn providers_adapters() -> Res {
+    Ok(Json(crate::provider_api::adapters()))
+}
+
+/// Put the accounts in the owner's order: `{"order": ["a", "b"]}`.
+async fn providers_order(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let names: Vec<String> = b["order"]
+        .as_array()
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "`order` is a list of account names",
+            )
+        })?
+        .iter()
+        .map(|n| n.as_str().map(String::from))
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "`order` is a list of account names",
+            )
+        })?;
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::order(&d2, &who, &names))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+/// Add an account: `{"name": ..., "adapter": ..., "billing": ..., ...}`.
+async fn providers_add(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::add(&d2, &who, &b))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+async fn providers_remove(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Res {
+    let who = account_actor(&d, &Value::Null);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::remove(&d2, &who, &name))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+async fn providers_test_start(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(opts): Json<Value>,
+) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::start_test(&d2, &name, &opts))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+async fn providers_test_get(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Res {
+    Ok(Json(crate::provider_api::test_state(&d, &name)))
+}
+
 /// The daemon-wide LLM spend policy.
 async fn llm_policy_get(Shared(d): Shared<Arc<Daemon>>) -> Res {
     Ok(Json(json!({"policy": d.llm_policy().name()})))
@@ -5137,7 +5286,7 @@ async fn lease_release(
 ) -> Res {
     let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let d2 = d.clone();
-    let (had, resume) = d
+    let (had, resume, stopped) = d
         .pool
         .run(move || {
             // A command that ran to the end on its own says how long it took (s400).
@@ -5152,15 +5301,18 @@ async fn lease_release(
                 );
             }
             let task = d2.broker.lease_task(id);
+            let stopped = d2.broker.take_stopped(id);
             let had = d2.broker.lease_close(id);
             // An agent that gave its session back for the command takes one before the
             // command returns to it (decision 1485).
             let resume = task.filter(|t| d2.resume_after_run(*t)).map(|t| t.0);
-            (had, resume)
+            (had, resume, stopped)
         })
         .await
         .map_err(pool_err)?;
-    Ok(Json(json!({"released": had, "resume_task": resume})))
+    Ok(Json(
+        json!({"released": had, "resume_task": resume, "stopped": stopped}),
+    ))
 }
 
 /// Does the agent of this task hold its session again? A `mason run` waits for it (1485).
@@ -5504,11 +5656,13 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/last", get(releases_last))
         .route("/releases/secrets", get(releases_secrets))
         .route("/releases/version", get(releases_version))
+        .route("/releases/accounting", get(releases_accounting))
         .route("/releases/downloads", get(releases_downloads))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))
         .route("/tasks/{id}/cancel", post(cancel))
+        .route("/tasks/{id}/move", post(move_task))
         .route("/tasks/{id}/tick", post(owner_action_tick))
         .route("/tasks/{id}/edits", get(task_edits))
         .route("/tasks/{id}/owner-notes", get(owner_notes))
@@ -5602,6 +5756,14 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/account/hold", post(account_hold))
         .route("/account/release", post(account_release))
         .route("/llm/policy", get(llm_policy_get).post(llm_policy_set))
+        .route("/providers", get(providers_list).post(providers_add))
+        .route("/providers/adapters", get(providers_adapters))
+        .route("/providers/order", post(providers_order))
+        .route("/providers/{name}", axum::routing::delete(providers_remove))
+        .route(
+            "/providers/{name}/test",
+            get(providers_test_get).post(providers_test_start),
+        )
         .route("/providers/{name}/pause", post(provider_pause))
         .route("/providers/{name}/resume", post(provider_resume))
         .route("/projects/{name}/ssh-keys", get(ssh_keys_list))

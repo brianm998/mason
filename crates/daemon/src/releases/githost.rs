@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The runner's [`Host`] over a git checkout (task 1695): the base's shas, the version and
+//! build files, the bump commit, the tag and its removal. MASON's own judgements (is the base
+//! red, is CI green, is a secret there) come in through [`Judge`].
+//!
+//! The bump commit is built with git plumbing on the base commit the gate saw and lands only
+//! as a fast-forward of the base: a push the remote refuses, or a local base that moved, is a
+//! refusal and never an overwrite, so a landing batch that got there first wins and the build
+//! fails before upload. That is a compare-and-swap beside the landing queue, not a task in it:
+//! routing the bump through `landing.rs` (protected) waits for the owner (decision 1791).
+
+use super::runner::Host;
+use super::version::{gather, Repo};
+use mason_core::ProjectId;
+use mason_engine::World;
+use mason_landing::git;
+use mason_releases::release_run::Ci;
+use mason_releases::write::apply;
+use mason_releases::{plan, BranchModel, BuildSource, FileRule, Plan, Train};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+
+/// MASON's own judgements the runner needs.
+pub trait Judge: Send + Sync {
+    fn base_red(&self) -> Result<bool, String>;
+    fn ci(&self, sha: &str) -> Result<Ci, String>;
+    /// The first secret the train lists that is missing, as text (`secrets::gate`).
+    fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
+}
+
+pub struct GitHost {
+    pub project: ProjectId,
+    pub repo: Repo,
+    pub judge: Arc<dyn Judge>,
+    /// Tags are annotated (`annotated` in the train).
+    pub annotated: bool,
+    /// The clock the date version reads, in ms.
+    pub now_ms: fn() -> u64,
+}
+
+fn g(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git::run(dir, args).map_err(|e| e.to_string())
+}
+
+impl GitHost {
+    fn dir(&self) -> &Path {
+        &self.repo.path
+    }
+
+    fn base(&self) -> &str {
+        &self.repo.base
+    }
+
+    /// Fetch the remote's base into a ref of MASON's own and return its sha; the local base
+    /// when there is no remote.
+    fn remote_head(&self) -> Result<String, String> {
+        let Some(r) = &self.repo.remote else {
+            return self.local_sha();
+        };
+        g(
+            self.dir(),
+            &[
+                "fetch",
+                "--quiet",
+                r,
+                &format!("+refs/heads/{0}:refs/mason/release-base", self.base()),
+            ],
+        )?;
+        g(
+            self.dir(),
+            &["rev-parse", "--verify", "refs/mason/release-base"],
+        )
+        .map(|s| s.trim().to_string())
+    }
+
+    fn show_at(&self, rev: &str, path: &str) -> Option<String> {
+        g(self.dir(), &["show", &format!("{rev}:{path}")]).ok()
+    }
+
+    /// A commit on `parent` with `changes` (path to text) written over its tree.
+    fn commit_files(
+        &self,
+        parent: &str,
+        changes: &BTreeMap<String, String>,
+        msg: &str,
+    ) -> Result<String, String> {
+        let idx = std::env::temp_dir().join(format!(
+            "mason-release-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let plumb = |args: &[&str], input: Option<&str>| -> Result<String, String> {
+            let mut c = git::command();
+            c.current_dir(self.dir())
+                .args(["-c", "user.name=MASON", "-c", "user.email=mason@localhost"])
+                .args(args)
+                .env("GIT_INDEX_FILE", &idx)
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = c.spawn().map_err(|e| format!("git: {e}"))?;
+            if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|e| format!("git: {e}"))?;
+            }
+            let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {}: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let res = (|| {
+            plumb(&["read-tree", parent], None)?;
+            for (path, text) in changes {
+                let blob = plumb(&["hash-object", "-w", "--stdin"], Some(text))?;
+                plumb(
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("100644,{blob},{path}"),
+                    ],
+                    None,
+                )?;
+            }
+            let tree = plumb(&["write-tree"], None)?;
+            plumb(&["commit-tree", &tree, "-p", parent, "-m", msg], None)
+        })();
+        let _ = std::fs::remove_file(&idx);
+        res
+    }
+
+    /// Land `commit` (a child of `old`) as the new base: the remote first, as a fast-forward
+    /// only, then the local base.
+    fn land(&self, commit: &str, old: &str) -> Result<(), String> {
+        if let Some(r) = &self.repo.remote {
+            g(
+                self.dir(),
+                &[
+                    "push",
+                    "--quiet",
+                    r,
+                    &format!("{commit}:refs/heads/{}", self.base()),
+                ],
+            )
+            .map_err(|e| format!("the remote refused the commit (the base moved): {e}"))?;
+        }
+        let head = g(self.dir(), &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+        if head.trim() == format!("refs/heads/{}", self.base()) {
+            g(self.dir(), &["merge", "--ff-only", "--quiet", commit])
+        } else {
+            g(
+                self.dir(),
+                &[
+                    "update-ref",
+                    &format!("refs/heads/{}", self.base()),
+                    commit,
+                    old,
+                ],
+            )
+        }
+        .map(|_| ())
+        .map_err(|e| format!("the local base did not take the commit: {e}"))
+    }
+
+    fn rules(train: &Train) -> (Vec<FileRule>, Vec<FileRule>) {
+        let build = match &train.build.source {
+            BuildSource::Files(r) => r.clone(),
+            _ => vec![],
+        };
+        (train.version.files.clone(), build)
+    }
+
+    /// The commit among `old..head` that is this build's bump.
+    fn find_bump(&self, old: &str, head: &str, tag: &str) -> Option<String> {
+        let out = g(
+            self.dir(),
+            &[
+                "log",
+                "--format=%H",
+                &format!("--grep=^Release {}$", tag.replace('.', "\\.")),
+                &format!("{old}..{head}"),
+            ],
+        )
+        .ok()?;
+        out.lines().next().map(|s| s.trim().to_string())
+    }
+}
+
+impl Host for GitHost {
+    fn base_red(&self) -> Result<bool, String> {
+        self.judge.base_red()
+    }
+
+    fn local_sha(&self) -> Result<String, String> {
+        g(
+            self.dir(),
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", self.base()),
+            ],
+        )
+        .map(|s| s.trim().to_string())
+    }
+
+    fn remote_sha(&self) -> Result<Option<String>, String> {
+        let Some(r) = &self.repo.remote else {
+            return self.local_sha().map(Some);
+        };
+        let out = g(
+            self.dir(),
+            &["ls-remote", r, &format!("refs/heads/{}", self.base())],
+        )?;
+        Ok(out
+            .split_whitespace()
+            .next()
+            .map(String::from)
+            .filter(|s| !s.is_empty()))
+    }
+
+    fn ci(&self, sha: &str) -> Result<Ci, String> {
+        self.judge.ci(sha)
+    }
+
+    fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {
+        self.judge.secret_missing(train)
+    }
+
+    fn plan(&self, train: &Train, world: &World) -> Result<Plan, String> {
+        let facts = gather(world, self.project, &self.repo, train, (self.now_ms)())?;
+        Ok(plan(train, &facts))
+    }
+
+    fn bump_branch(&self, train: &Train) -> Option<String> {
+        match train.branch_model {
+            BranchModel::TagOnly => None,
+            BranchModel::BumpCommit => Some(self.repo.base.clone()),
+            BranchModel::ReleaseBranch => Some(format!("release/{}", train.name)),
+        }
+    }
+
+    fn bump(
+        &self,
+        train: &Train,
+        version: &str,
+        build: u64,
+        tag: &str,
+        base_sha: &str,
+    ) -> Result<String, String> {
+        if train.branch_model == BranchModel::ReleaseBranch {
+            return Err("release-branch trains are not bumped by the runner yet".into());
+        }
+        let head = self.remote_head()?;
+        if head != base_sha {
+            // A re-run after a crash finds its own bump already landed.
+            return self.find_bump(base_sha, &head, tag).ok_or_else(|| {
+                format!(
+                    "the base moved from {} to {} since the gate: a landing got there first",
+                    &base_sha[..base_sha.len().min(10)],
+                    &head[..head.len().min(10)]
+                )
+            });
+        }
+        let (vrules, brules) = Self::rules(train);
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
+        for r in vrules.iter().chain(&brules) {
+            let t = self
+                .show_at(base_sha, &r.path)
+                .ok_or_else(|| format!("{} is not on the base", r.path))?;
+            files.insert(r.path.clone(), t);
+            // A Cargo.toml's lockfile is written with it.
+            if r.path == "Cargo.toml" || r.path.ends_with("/Cargo.toml") {
+                let lock = format!("{}.lock", r.path.trim_end_matches(".toml"));
+                if let Some(t) = self.show_at(base_sha, &lock) {
+                    files.insert(lock, t);
+                }
+            }
+        }
+        let mut changed = apply(&files, &vrules, version)?;
+        for (k, v) in &changed {
+            files.insert(k.clone(), v.clone());
+        }
+        let more = apply(&files, &brules, &build.to_string())?;
+        changed.extend(more);
+        // What did not change is not committed.
+        changed.retain(|k, v| self.show_at(base_sha, k).as_deref() != Some(v.as_str()));
+        if changed.is_empty() {
+            return Err("the version and build files already hold these values".into());
+        }
+        let msg = format!(
+            "Release {tag}\n\nVersion {version}, build {build}. By MASON's release runner."
+        );
+        let commit = self.commit_files(base_sha, &changed, &msg)?;
+        self.land(&commit, base_sha)?;
+        Ok(commit)
+    }
+
+    fn revert_bump(&self, commit: &str) -> Result<(), String> {
+        let head = self.remote_head()?;
+        let parent = format!("{commit}^");
+        let list = g(
+            self.dir(),
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                &parent,
+                commit,
+            ],
+        )?;
+        let mut undo: BTreeMap<String, String> = BTreeMap::new();
+        for path in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let cur = self.show_at(&head, path);
+            let bumped = self.show_at(commit, path);
+            let old = self
+                .show_at(&parent, path)
+                .ok_or_else(|| format!("{path} was not there before the bump"))?;
+            if cur.as_deref() == Some(old.as_str()) {
+                continue;
+            }
+            if cur != bumped {
+                return Err(format!(
+                    "{path} changed after the bump; it is not reverted over those changes"
+                ));
+            }
+            undo.insert(path.to_string(), old);
+        }
+        if undo.is_empty() {
+            return Ok(());
+        }
+        let msg = format!("Revert release bump {commit}\n\nThe build failed before upload.");
+        let local = self.local_sha()?;
+        let c = self.commit_files(&head, &undo, &msg)?;
+        // The local base is the old one only when it matches the remote's.
+        self.land(&c, if local == head { &head } else { &local })
+    }
+
+    fn push_tag(&self, tag: &str, sha: &str) -> Result<(), String> {
+        let have = g(
+            self.dir(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/tags/{tag}^{{commit}}"),
+            ],
+        );
+        match have {
+            Ok(h) if h.trim() == sha => {}
+            Ok(h) => {
+                return Err(format!(
+                    "the tag {tag} exists at {}: a tag is never moved",
+                    h.trim()
+                ))
+            }
+            Err(_) if self.annotated => {
+                g(self.dir(), &["tag", "-a", tag, sha, "-m", tag])?;
+            }
+            Err(_) => {
+                g(self.dir(), &["tag", tag, sha])?;
+            }
+        }
+        if let Some(r) = &self.repo.remote {
+            g(
+                self.dir(),
+                &["push", "--quiet", r, &format!("refs/tags/{tag}")],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn delete_tag(&self, tag: &str) -> Result<(), String> {
+        if let Some(r) = &self.repo.remote {
+            let there = g(
+                self.dir(),
+                &["ls-remote", "--tags", r, &format!("refs/tags/{tag}")],
+            )?;
+            if !there.trim().is_empty() {
+                g(
+                    self.dir(),
+                    &["push", "--quiet", r, &format!(":refs/tags/{tag}")],
+                )?;
+            }
+        }
+        let _ = g(self.dir(), &["tag", "-d", tag]);
+        Ok(())
+    }
+}

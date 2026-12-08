@@ -54,10 +54,56 @@ pub fn read_only_contract(
     kind: mason_adapter_api::contract::StepKind,
     d: &Arc<Daemon>,
 ) -> mason_adapter_api::contract::ContractHandle {
+    read_only_contract_with(kind, None, d)
+}
+
+/// [`read_only_contract`] with a validator run on the terminal submission (task 1985).
+pub fn read_only_contract_with(
+    kind: mason_adapter_api::contract::StepKind,
+    validator: Option<mason_adapter_api::contract::Validator>,
+    d: &Arc<Daemon>,
+) -> mason_adapter_api::contract::ContractHandle {
     use mason_adapter_api::contract::{ContractHandle, NoChecks};
-    let contract = ContractHandle::new(kind, Box::new(NoChecks));
+    let contract = ContractHandle::with_validator(kind, Box::new(NoChecks), validator);
     attach(&contract, d);
     contract
+}
+
+/// The health session's validator: the evidence of every proposal is checked while the session
+/// can still add a file:line, not after it has ended (task 1985).
+pub fn health_evidence_validator() -> mason_adapter_api::contract::Validator {
+    Box::new(health_evidence_problems)
+}
+
+fn health_evidence_problems(tool: &str, args: &Value) -> Result<(), Vec<String>> {
+    if tool != "submit_health" {
+        return Ok(());
+    }
+    let mut problems = Vec::new();
+    let mut check = |path: String, v: &Value| {
+        if let Some(e) = v.get("evidence").and_then(Value::as_str) {
+            if let Err(why) = mason_core::proposal::evidence_ok(e) {
+                problems.push(format!("{path}.evidence: {why}"));
+            }
+        }
+    };
+    if let Some(t) = args
+        .get("false_alarm")
+        .and_then(|f| f.get("threshold_proposal"))
+        .filter(|t| t.is_object())
+    {
+        check("false_alarm.threshold_proposal".into(), t);
+    }
+    if let Some(list) = args.get("proposed").and_then(Value::as_array) {
+        for (i, p) in list.iter().enumerate() {
+            check(format!("proposed[{i}]"), p);
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
 }
 
 pub fn task_state(d: &Daemon, id: u64) -> Result<String, String> {
@@ -240,4 +286,82 @@ pub fn node_state(d: &Daemon, name: Option<&str>) -> Result<String, String> {
         });
     }
     Ok(fence("STATE OF NODES", &s))
+}
+
+#[cfg(test)]
+mod hook_tests {
+    /// Every session builder that makes a contract offering the state tools must attach the
+    /// hook (task 1987): a source that builds a `StepKind::Diagnose` contract also calls
+    /// `statetools::attach` or `read_only_contract`.
+    #[test]
+    fn diagnosis_builders_attach_the_state_hook() {
+        for (name, src) in [
+            ("diagnose.rs", include_str!("diagnose.rs")),
+            ("diagcause.rs", include_str!("diagcause.rs")),
+            ("repeatred.rs", include_str!("repeatred.rs")),
+        ] {
+            assert!(
+                src.contains("ContractHandle::with_validator(StepKind::Diagnose"),
+                "{name}: builder moved, update this test"
+            );
+            assert!(
+                src.contains("crate::statetools::attach(&contract, d)"),
+                "{name}: diagnosis contract has no state-tool hook"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod health_evidence_tests {
+    use super::*;
+    use mason_adapter_api::contract::{ContractHandle, NoChecks, StepKind};
+    use serde_json::json;
+
+    fn contract() -> ContractHandle {
+        ContractHandle::with_validator(
+            StepKind::Health,
+            Box::new(NoChecks),
+            Some(health_evidence_validator()),
+        )
+    }
+
+    #[test]
+    fn health_proposal_evidence_without_a_file_is_refused_and_a_locator_is_accepted() {
+        let c = contract();
+        let bad = json!({"summary": "s", "proposed": [{"finding": "k", "title": "t", "body": "b",
+            "evidence": "the runs are never polled, see the task state"}]});
+        let r = c.call("submit_health", &bad);
+        assert!(
+            !r.ok && r.text.contains("proposed[0].evidence"),
+            "{}",
+            r.text
+        );
+        let good = json!({"summary": "s", "proposed": [{"finding": "k", "title": "t", "body": "b",
+            "evidence": "crates/daemon/src/remote_runs.rs:258"}]});
+        let r = c.call("submit_health", &good);
+        assert!(r.ok, "{}", r.text);
+    }
+
+    #[test]
+    fn threshold_proposal_evidence_is_checked_too() {
+        let c = contract();
+        let mk = |e: &str| {
+            json!({"summary": "s", "false_alarm": {"why": "w", "threshold_proposal":
+                {"title": "t", "body": "b", "evidence": e}}})
+        };
+        let r = c.call(
+            "submit_health",
+            &mk("the runs are never polled, see the task state"),
+        );
+        assert!(
+            !r.ok && r.text.contains("false_alarm.threshold_proposal.evidence"),
+            "{}",
+            r.text
+        );
+        assert!(
+            c.call("submit_health", &mk("crates/daemon/src/remote_runs.rs:258"))
+                .ok
+        );
+    }
 }

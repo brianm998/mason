@@ -54,7 +54,9 @@ pub struct Daemon {
     /// behind per reload are the price of not threading a guard through every reader.
     pub(crate) registry: std::sync::RwLock<BTreeMap<ProjectId, &'static ProjectCfg>>,
     /// The LLM provider accounts, in providers.toml order.
-    pub accounts: Vec<crate::providers::Account>,
+    pub accounts: crate::providers::Accounts,
+    /// The last `mason provider test` per account, started over the API (task 1647).
+    pub provider_tests: Mutex<std::collections::HashMap<String, crate::provider_api::TestRun>>,
     /// Blocking work for the async layer (the store, git).
     pub pool: Pool,
     /// View computation and event reads for the screens, apart from `pool` so
@@ -65,6 +67,8 @@ pub struct Daemon {
     pub started_ms: u64,
     jobs: Mutex<HashMap<StepRunId, TaskId>>,
     emit_lock: Mutex<()>,
+    /// Release accounting snapshots (#1686), recomputed off the emit path.
+    release_accounts: crate::releases::accounting::Accounts,
     admitting: AtomicBool,
     admit_again: AtomicBool,
     /// When each queued task was first held back for a shared file (s398); the hold's clock.
@@ -167,6 +171,8 @@ pub struct Daemon {
     pub(crate) drafts: crate::editor::Drafts,
     /// The one probe session per held account (see `holds`).
     pub probes: crate::holds::Probes,
+    /// Sessions waiting at a provider limit, and a request to move them (task 1645).
+    pub provider_waits: crate::moves::Waits,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
     pub(crate) intro: crate::introspect::Runtime,
@@ -352,6 +358,7 @@ impl Daemon {
             started_ms: now_ms(),
             jobs: Mutex::default(),
             emit_lock: Mutex::default(),
+            release_accounts: Default::default(),
             admitting: AtomicBool::new(false),
             admit_again: AtomicBool::new(false),
             file_held: Mutex::default(),
@@ -389,7 +396,8 @@ impl Daemon {
             ws_slow_closed: AtomicU64::new(0),
             defs: crate::defs::Defs::default(),
             broker,
-            accounts,
+            accounts: crate::providers::Accounts::new(accounts),
+            provider_tests: Default::default(),
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
@@ -399,6 +407,7 @@ impl Daemon {
             tracker: Default::default(),
             drafts: Default::default(),
             probes: Default::default(),
+            provider_waits: Default::default(),
             cap_held_since: Default::default(),
             intro: Default::default(),
             notify: Default::default(),
@@ -455,6 +464,7 @@ impl Daemon {
                 crate::shed::spawn(&d);
             }
             d.recover();
+            crate::landing::abandon_left_behind(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
             d.spawn_compile_watch();
@@ -613,6 +623,10 @@ impl Daemon {
     /// The landing queues (for the views, and for tests).
     pub fn landing(&self) -> &crate::landing::Landing {
         &self.landing
+    }
+
+    pub fn release_accounts(&self) -> &crate::releases::accounting::Accounts {
+        &self.release_accounts
     }
 
     pub fn world(&self) -> Result<std::sync::Arc<mason_engine::World>, StoreError> {
@@ -924,6 +938,7 @@ impl Daemon {
             let _ = self.store.release_numbers(task.0);
         }
         let _ = self.bus.send(appended.seq);
+        crate::releases::accounting::on_event(self, &kind_for_release);
         self.handle_effects(&appended.effects);
         self.admit();
         self.recover_failed(failing);
@@ -1317,7 +1332,7 @@ impl Daemon {
     }
 
     /// Record the proxy's choice for a task.
-    fn record_account(&self, task: TaskId, account: &str) {
+    pub(crate) fn record_account(&self, task: TaskId, account: &str) {
         if self.chosen_account(task).as_deref() == Some(account) {
             return;
         }
@@ -1439,6 +1454,31 @@ impl Daemon {
             w,
         );
         crate::proxy::select(&self.accounts, &st, &self.proxy_request(t))
+    }
+
+    /// Where a task whose session waits at a provider limit on `from` could go instead (task
+    /// 1645): `to` if named, else the account the proxy picks. `Err` says why not.
+    pub fn move_target(
+        &self,
+        w: &mason_engine::World,
+        t: &Task,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<String, String> {
+        let free: std::collections::HashMap<&str, u32> = self
+            .accounts
+            .iter()
+            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
+            .collect();
+        let st = self.proxy_states(
+            t,
+            &free,
+            &self.proxy_holds(),
+            crate::usage::now_secs(),
+            &mut Default::default(),
+            w,
+        );
+        crate::moves::pick(&self.accounts, &st, &self.proxy_request(t), from, to)
     }
 
     /// The proxy's answer for each queued task that waits for a session: where it would go, or
@@ -1805,6 +1845,7 @@ impl Daemon {
             if read_at.is_none_or(|t| t.elapsed() >= crate::hung::EVERY) {
                 read_at = Some(std::time::Instant::now());
                 crate::hung::check(&d, &mut tracker, now_ms());
+                crate::jobs::stop_overlong_runs(&d, now_ms());
                 crate::hostedcheck::stop_unwanted(&d);
                 crate::node_exec::keep_alive(&d);
                 crate::remote::reap_adopted(&d);

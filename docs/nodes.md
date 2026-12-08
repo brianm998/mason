@@ -609,7 +609,8 @@ status says "waiting for a node or GitHub: this Mac only coordinates ([nodes] co
 Waiting is never a red verdict. It holds whatever a project's `[remote_runs]` `mode`/`fallback`
 says, a task's `run_on` pin (`local`, `favor-*`), a project with no `[remote_runs]` (then it is
 nodes only), a node giving a job back, and GitHub not picking a run up within `pickup_timeout`.
-A suite with `remote = false` means "not GitHub" here: it goes to a node the project may use.
+A suite with `remote = false` means "not GitHub" here: it goes to a node the project may use. The run's placement text and the task view's placement line say
+so ("`remote = false` overridden: [nodes] coordinator_only, ran on node <name>").
 A suite that is `exclusive` or leases a device has no node that fits it and waits with that reason.
 
 Recurring shell commands leave the Mac too (#2011): a `kind = "command"` schedule, and the

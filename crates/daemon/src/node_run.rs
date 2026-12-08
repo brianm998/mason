@@ -130,6 +130,11 @@ pub struct Job {
     pub run_s: u64,
     /// Why it was cancelled or failed.
     pub why: String,
+    /// The key the job's slot was chosen by (a task's cache path, or the kind of a landing,
+    /// base or debt check); empty when it had none.
+    pub slot_key: String,
+    /// Did the job get the slot its key used last?
+    pub slot_hit: bool,
 }
 
 impl Job {
@@ -145,7 +150,7 @@ impl Job {
             "prepared": self.prepared, "started_ms": self.started_ms, "ended_ms": self.ended_ms,
             "last_poll_ms": self.last_poll_ms, "code": self.code, "signal": self.signal,
             "timed_out": self.timed_out, "build_s": self.build_s, "run_s": self.run_s,
-            "why": self.why,
+            "why": self.why, "slot_key": self.slot_key, "slot_hit": self.slot_hit,
         })
     }
 
@@ -182,6 +187,8 @@ impl Job {
             build_s: n("build_s"),
             run_s: n("run_s"),
             why: s("why").unwrap_or_default(),
+            slot_key: s("slot_key").unwrap_or_default(),
+            slot_hit: v["slot_hit"].as_bool().unwrap_or(false),
         })
     }
 
@@ -192,6 +199,7 @@ impl Job {
             "started_ms": self.started_ms, "ended_ms": self.ended_ms,
             "code": self.code, "signal": self.signal, "timed_out": self.timed_out,
             "why": self.why, "slot": self.slot,
+            "slot_key": self.slot_key, "slot_hit": self.slot_hit,
             // `set <name>@<sha>`, `failed: <why>` or `not sent`; empty until it is known.
             "base": self.base_state,
         })
@@ -383,7 +391,7 @@ impl Jobs {
             root: data_dir.join("node"),
             live: Mutex::new(BTreeMap::new()),
             busy: Mutex::new(BTreeSet::new()),
-            task_slots: Mutex::new(BTreeMap::new()),
+            task_slots: Mutex::new(load_slot_map(&data_dir.join("node"))),
             needs: Default::default(),
             leftovers: Default::default(),
         }
@@ -671,18 +679,17 @@ impl Jobs {
         ) {
             return Err(StartError::Missing(req.sha));
         }
-        let slot = self
-            .take_slot(
-                coord,
-                &req.project,
-                settings.max_jobs,
-                // The coordinator's per-task directory names the task: the same task's next job
-                // goes back to the slot its last one built in.
-                req.env
-                    .iter()
-                    .find(|(k, _)| k == "MASON_TASK_CACHE")
-                    .map(|(_, v)| v.as_str()),
-            )
+        // The coordinator's per-task directory names the task: the same task's next job goes back
+        // to the slot its last one built in. A landing, base or debt check has no task: its kind
+        // (from its id) is the key.
+        let slot_key = req
+            .env
+            .iter()
+            .find(|(k, _)| k == "MASON_TASK_CACHE")
+            .map(|(_, v)| v.clone())
+            .or_else(|| kind_key(&req.id));
+        let (slot, slot_hit) = self
+            .take_slot(coord, &req.project, settings.max_jobs, slot_key.as_deref())
             .ok_or_else(|| {
                 StartError::Busy(format!("all {} job slots are in use", settings.max_jobs))
             })?;
@@ -703,6 +710,8 @@ impl Jobs {
             state: JobState::Running,
             phase: "setup".into(),
             slot,
+            slot_key: slot_key.unwrap_or_default(),
+            slot_hit,
             prepared: false,
             started_ms: now,
             ended_ms: 0,
@@ -730,8 +739,16 @@ impl Jobs {
         Ok(h)
     }
 
-    /// The least recently used slot of `project` that is free, up to `max` slots.
-    fn take_slot(&self, coord: &str, project: &str, max: u32, prefer: Option<&str>) -> Option<u32> {
+    /// The slot for a job: the one `prefer` (its key) used last when that is free, else the
+    /// least recently used free slot of `project`, up to `max` slots. The flag says the key's
+    /// own slot was given.
+    fn take_slot(
+        &self,
+        coord: &str,
+        project: &str,
+        max: u32,
+        prefer: Option<&str>,
+    ) -> Option<(u32, bool)> {
         let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         let taken: BTreeSet<u32> = busy
             .iter()
@@ -743,25 +760,27 @@ impl Jobs {
                 .and_then(|m| m.modified())
                 .ok()
         };
-        // The slot that built this task's last check, when it is free: its `target` is warm.
-        let k = prefer
-            .and_then(|key| {
-                self.task_slots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&(coord.to_string(), project.to_string(), key.to_string()))
-                    .copied()
-            })
-            .filter(|k| (1..=max).contains(k) && !taken.contains(k))
-            .or_else(|| pick_slot(&taken, max, used_at))?;
-        busy.insert((coord.to_string(), project.to_string(), k));
-        if let Some(key) = prefer {
+        // The slot that built this key's last job, when it is free: its `target` is warm.
+        let last = prefer.and_then(|key| {
             self.task_slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert((coord.to_string(), project.to_string(), key.to_string()), k);
+                .get(&(coord.to_string(), project.to_string(), key.to_string()))
+                .copied()
+        });
+        let (k, hit) = match last.filter(|k| (1..=max).contains(k) && !taken.contains(k)) {
+            Some(k) => (k, true),
+            None => (pick_slot(&taken, max, used_at)?, false),
+        };
+        busy.insert((coord.to_string(), project.to_string(), k));
+        if let Some(key) = prefer {
+            let mut m = self.task_slots.lock().unwrap_or_else(|e| e.into_inner());
+            let at = (coord.to_string(), project.to_string(), key.to_string());
+            if m.insert(at, k) != Some(k) {
+                save_slot_map(&self.root, &m);
+            }
         }
-        Some(k)
+        Some((k, hit))
     }
 
     /// Is `job` the only job of its project (of its coordinator) holding a slot just now?
@@ -901,6 +920,10 @@ impl Jobs {
                 "started_ms": j.started_ms, "ended_ms": j.ended_ms,
             },
             "results": files,
+            "marked": std::fs::read(dir.join("marked.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .unwrap_or_else(|| json!([])),
         }))
     }
 
@@ -1062,6 +1085,99 @@ pub fn tree_cpu(ps: &str, roots: &[u32]) -> f32 {
 /// Has a job's lease run out: nobody has asked after it for `lease_s` seconds?
 pub fn lease_expired(last_poll_ms: u64, lease_s: u64, now: u64) -> bool {
     now.saturating_sub(last_poll_ms) > lease_s.saturating_mul(1000)
+}
+
+/// The key of a job that has no task: its kind, read from its id (`b12-r3-lint-x` is
+/// `landing-lint-x`; the batch and round numbers change from one batch to the next, the tier does
+/// not). A base check (`t5r2-base`) is `base`. Other ids have no key. Pure.
+pub fn kind_key(id: &str) -> Option<String> {
+    let is_num = |t: &str, c: char| {
+        t.strip_prefix(c)
+            .is_some_and(|r| !r.is_empty() && r.chars().all(|x| x.is_ascii_digit()))
+    };
+    let mut parts = id.split('-');
+    let first = parts.next()?;
+    if is_num(first, 'b') {
+        // Round markers (`r3`, `r3x`, `r3xn`) and bisect counters (`bis2`) are dropped.
+        let rest: Vec<&str> = parts
+            .filter(|t| {
+                let round = t.strip_prefix('r').is_some_and(|r| {
+                    r.starts_with(|c: char| c.is_ascii_digit())
+                        && r.trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                            .chars()
+                            .all(|c| c.is_ascii_digit())
+                });
+                let bis = t
+                    .strip_prefix("bis")
+                    .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()));
+                !round && !bis && !t.is_empty()
+            })
+            .collect();
+        return Some(if rest.is_empty() {
+            "landing".to_string()
+        } else {
+            format!("landing-{}", rest.join("-"))
+        });
+    }
+    let task_run = first.strip_prefix('t').is_some_and(|r| {
+        r.split_once('r').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && a.chars().all(|c| c.is_ascii_digit())
+                && b.chars().all(|c| c.is_ascii_digit())
+        })
+    });
+    if task_run && parts.next() == Some("base") {
+        return Some("base".to_string());
+    }
+    None
+}
+
+/// The file of the slot map, in the node's data folder.
+fn slot_map_file(root: &Path) -> PathBuf {
+    root.join("task_slots.json")
+}
+
+/// The slot map as text. Pure.
+pub fn slot_map_text(m: &BTreeMap<(String, String, String), u32>) -> String {
+    let rows: Vec<Value> = m.iter().map(|((c, p, k), s)| json!([c, p, k, s])).collect();
+    Value::Array(rows).to_string()
+}
+
+/// The slot map from its text, keeping only entries whose slot `exists`. A damaged text is an
+/// empty map. Pure.
+pub fn slot_map_parse(
+    text: &str,
+    exists: &dyn Fn(&str, &str, u32) -> bool,
+) -> BTreeMap<(String, String, String), u32> {
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(text) else {
+        return BTreeMap::new();
+    };
+    rows.iter()
+        .filter_map(|r| {
+            let (c, p, k) = (r[0].as_str()?, r[1].as_str()?, r[2].as_str()?);
+            let s = u32::try_from(r[3].as_u64()?).ok()?;
+            exists(c, p, s).then(|| ((c.to_string(), p.to_string(), k.to_string()), s))
+        })
+        .collect()
+}
+
+fn load_slot_map(root: &Path) -> BTreeMap<(String, String, String), u32> {
+    let text = std::fs::read_to_string(slot_map_file(root)).unwrap_or_default();
+    slot_map_parse(&text, &|c, p, s| {
+        root.join("work")
+            .join(c)
+            .join(p)
+            .join(format!("{p}-slot-{s}"))
+            .is_dir()
+    })
+}
+
+fn save_slot_map(root: &Path, m: &BTreeMap<(String, String, String), u32>) {
+    let f = slot_map_file(root);
+    let tmp = f.with_extension("json.tmp");
+    if std::fs::create_dir_all(root).is_ok() && std::fs::write(&tmp, slot_map_text(m)).is_ok() {
+        let _ = std::fs::rename(&tmp, &f);
+    }
 }
 
 /// The slot to use: of slots `1..=max` the ones not in `taken`, the one used longest ago (a slot
@@ -1763,8 +1879,26 @@ fn drive(jobs: &Arc<Jobs>, d: &Arc<Daemon>, h: &Arc<Handle>) {
                 .status();
         }
     }
-    // The whole output in one file, the build's then the command's.
+    // Files the output names with a `<NAME>-RESULTS <path>` line, for a parser plugin that
+    // reads them on the coordinator.
     let jdir = jobs.job_dir(&job.coord, &job.id);
+    if !cancelled {
+        let mut text = String::new();
+        for f in ["build.log", "run.log"] {
+            text.push_str(&String::from_utf8_lossy(
+                &std::fs::read(jdir.join(f)).unwrap_or_default(),
+            ));
+        }
+        let got = crate::node_marked::collect(&text, &slot, &jdir.join("results"));
+        if !got.is_empty() {
+            let v: Vec<Value> = got
+                .iter()
+                .map(|(from, path)| json!({"from": from, "path": path}))
+                .collect();
+            let _ = std::fs::write(jdir.join("marked.json"), Value::Array(v).to_string());
+        }
+    }
+    // The whole output in one file, the build's then the command's.
     let mut all = std::fs::read(jdir.join("prepare.log")).unwrap_or_default();
     all.extend(std::fs::read(jdir.join("build.log")).unwrap_or_default());
     all.extend(std::fs::read(jdir.join("run.log")).unwrap_or_default());
@@ -2075,6 +2209,8 @@ mod tests {
             build_s: 3,
             run_s: 4,
             why: String::new(),
+            slot_key: String::new(),
+            slot_hit: false,
         };
         let back = Job::from_json(&j.to_json()).unwrap();
         assert_eq!(back.to_json(), j.to_json());
@@ -2106,6 +2242,86 @@ mod tests {
             "ties go to the lowest number"
         );
         assert_eq!(pick_slot(&none, 0, times), None);
+    }
+
+    #[test]
+    fn a_job_with_a_key_gets_the_slot_that_key_used_last_else_the_oldest_free_one() {
+        let t = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new(t.path());
+        // Slots 1 and 2 are made, 1 older than 2 (3 not made yet, so oldest of all).
+        for k in [1, 2] {
+            std::fs::create_dir_all(jobs.slot_dir("c", "p", k)).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let free = |k: u32| {
+            jobs.busy
+                .lock()
+                .unwrap()
+                .remove(&("c".to_string(), "p".to_string(), k))
+        };
+        let (a, hit) = jobs.take_slot("c", "p", 3, Some("landing-lint")).unwrap();
+        assert!(!hit, "no earlier slot of this key");
+        free(a);
+        // A job of another key takes the oldest free slot, which may be the same one.
+        let (b, hit) = jobs.take_slot("c", "p", 3, Some("landing-batch")).unwrap();
+        assert!(!hit);
+        // The lint key returns to its slot while that is free...
+        free(b);
+        let (c, hit) = jobs.take_slot("c", "p", 3, Some("landing-lint")).unwrap();
+        assert_eq!((c, hit), (a, true));
+        // ...and takes another when it is busy.
+        let (d, hit) = jobs.take_slot("c", "p", 3, Some("landing-lint")).unwrap();
+        assert_ne!(d, a);
+        assert!(!hit);
+        // A job with no key gets the plain rule and is not a hit.
+        free(c);
+        free(d);
+        let (_, hit) = jobs.take_slot("c", "p", 3, None).unwrap();
+        assert!(!hit);
+    }
+
+    #[test]
+    fn the_slot_map_round_trips_through_its_file_and_drops_slots_that_are_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new(t.path());
+        for k in [1, 2] {
+            std::fs::create_dir_all(jobs.slot_dir("c", "p", k)).unwrap();
+        }
+        let mut m = BTreeMap::new();
+        m.insert(("c".to_string(), "p".to_string(), "k1".to_string()), 1);
+        m.insert(("c".to_string(), "p".to_string(), "k2".to_string()), 2);
+        save_slot_map(&jobs.root, &m);
+        assert_eq!(load_slot_map(&jobs.root), m);
+        // Slot 2's folder is gone: its entry is dropped.
+        std::fs::remove_dir_all(jobs.slot_dir("c", "p", 2)).unwrap();
+        let back = load_slot_map(&jobs.root);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back.values().copied().collect::<Vec<_>>(), vec![1]);
+        // A damaged or missing file is an empty map.
+        std::fs::write(slot_map_file(&jobs.root), "{not json").unwrap();
+        assert!(load_slot_map(&jobs.root).is_empty());
+        std::fs::remove_file(slot_map_file(&jobs.root)).unwrap();
+        assert!(load_slot_map(&jobs.root).is_empty());
+        assert!(slot_map_parse("[[1,2]]", &|_, _, _| true).is_empty());
+    }
+
+    #[test]
+    fn a_jobs_kind_key_leaves_out_the_batch_and_the_round() {
+        assert_eq!(
+            kind_key("b12-r3-lint-clippy").as_deref(),
+            Some("landing-lint-clippy")
+        );
+        assert_eq!(
+            kind_key("b99-r1-lint-clippy"),
+            kind_key("b12-r3-lint-clippy")
+        );
+        assert_eq!(
+            kind_key("b12-r2-bis4-fold").as_deref(),
+            Some("landing-fold")
+        );
+        assert_eq!(kind_key("t5r2-base").as_deref(), Some("base"));
+        assert_eq!(kind_key("t5r2-check-unit"), None);
+        assert_eq!(kind_key("run-kept"), None);
     }
 
     #[test]
@@ -2163,6 +2379,8 @@ mod tests {
             build_s: 0,
             run_s: 0,
             why: String::new(),
+            slot_key: String::new(),
+            slot_hit: false,
         };
         let base = |k: &str| match k {
             "HOME" => Some("/Users/masonnode".to_string()),

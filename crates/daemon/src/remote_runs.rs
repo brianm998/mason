@@ -304,6 +304,15 @@ pub fn pool_waiting(scope: &Path, task: u64) -> bool {
         .any(|e| e.scope == scope && e.task == task && e.waiting)
 }
 
+/// `task` has a request waiting for a pool unit and no open run that was granted one.
+pub fn pool_only_waiting(scope: &Path, task: u64) -> bool {
+    let scope = scope.display().to_string();
+    let reg = reg();
+    let mut mine = reg.iter().filter(|e| e.scope == scope && e.task == task);
+    let waiting = mine.clone().any(|e| e.waiting);
+    waiting && !mine.any(|e| e.finished_ms.is_none() && !e.waiting)
+}
+
 /// The run of `task` under `scope` that is open on a node or GitHub (not a request still waiting
 /// for a runner), as words.
 pub fn running_of(scope: &Path, task: u64) -> Option<String> {
