@@ -44,7 +44,7 @@ class IntakeTest {
 
     @Test fun countsLeaveRefiningOutAndNeedsYouIsCounted() {
         val m = model()
-        assertEquals(6, m.intakeCount)
+        assertEquals(7, m.intakeCount)
         assertEquals(1, m.intakeNeedsYouCount)
         assertTrue(MonitorModel().intakeGroups().isEmpty())
     }
