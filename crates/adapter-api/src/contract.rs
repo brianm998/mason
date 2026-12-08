@@ -565,6 +565,8 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "description": "Optional. Run only tests whose names match these filters (at most 20), on a suite that can. A scoped green covers only those tests; the test step runs what your change affects."},
                 "packages": {"type": "array", "items": {"type": "string"},
                     "description": "Optional. Run only these packages (at most 20), on a suite that can."},
+                "suite": {"type": "string",
+                    "description": "Optional. A diagnostic run of one suite of the project's test step, whatever its level, on the machine that suite runs on (a node, GitHub), on your worktree with uncommitted edits. Needs `tests` (1 to 20 filters). It returns the suite's output, never counts as a green for the test step or landing, and is for a failure that needs a suite you cannot otherwise reach: ask the owner only for what no suite can do (hardware, accounts, physical access)."},
                 "changed": {"type": "boolean",
                     "description": "Optional. Run only the packages your changes touch and what depends on them, on a suite that can."},
                 "full": {"type": "boolean",
@@ -1520,6 +1522,23 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             for key in ["tests", "packages"] {
                 scope_list(a, key, &mut p);
             }
+            match a.get("suite") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => {
+                    if let Some(why) = scope_name_problem(s) {
+                        p.push(format!("suite: {why}"));
+                    }
+                    let n = a.get("tests").and_then(Value::as_array).map_or(0, Vec::len);
+                    if n == 0 {
+                        p.push(
+                            "suite: a diagnostic run needs `tests`, 1 to 20 filters; it is not a \
+                             way to run a suite whole"
+                                .into(),
+                        );
+                    }
+                }
+                Some(_) => p.push("suite: must be a suite's name".into()),
+            }
             if a.get("changed").is_some_and(|c| !c.is_boolean()) {
                 p.push("changed: must be true or false".into());
             }
@@ -1634,6 +1653,9 @@ pub struct CheckScope {
     /// Merge the base into the worktree before this check, even if it changed nothing the branch
     /// changed (#1282). Not a narrowing.
     pub merge_base: bool,
+    /// A diagnostic run of this one suite of the test step with `tests` as its filters, whatever
+    /// the suite's level. Never a green for the test step, landing or a debt.
+    pub suite: Option<String>,
     /// Why `full` was asked for (logged with the check; never required).
     pub why: Option<String>,
     /// The call's id, made by `mason-mcp` and sent again unchanged when it replays the call
@@ -1662,6 +1684,11 @@ impl CheckScope {
                 .get("merge_base")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            suite: a
+                .get("suite")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             why: a
                 .get("why")
                 .and_then(Value::as_str)
@@ -3393,9 +3420,29 @@ mod tests {
                 changed: true,
                 full: false,
                 merge_base: false,
+                suite: None,
                 why: None,
                 call: None
             }
+        );
+        // A diagnostic run names a suite and needs filters.
+        let r = c.call("run_check", &json!({"name": "tests", "suite": "t1"}));
+        assert!(!r.ok && r.text.contains("needs `tests`"), "{}", r.text);
+        let r = c.call(
+            "run_check",
+            &json!({"name": "tests", "suite": "t1", "tests": ["X"]}),
+        );
+        assert!(r.ok, "{}", r.text);
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap().suite.as_deref(),
+            Some("t1")
+        );
+        assert!(
+            !c.call(
+                "run_check",
+                &json!({"name": "tests", "suite": "a;b", "tests": ["X"]})
+            )
+            .ok
         );
         for bad in [
             "a;b", "a$(b)", "a`b`", "a\nb", "a b", "a'b", "a|b", "a&b", "a>b", "-x", "", "a\"b",
