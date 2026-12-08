@@ -476,7 +476,7 @@ async fn list_tasks(
 }
 
 /// The `after` field of a filing: a list of task ids.
-fn parse_after(v: &Value) -> Result<Vec<TaskId>, String> {
+pub(crate) fn parse_after(v: &Value) -> Result<Vec<TaskId>, String> {
     let Some(list) = v.as_array() else {
         return if v.is_null() {
             Ok(vec![])
@@ -1005,6 +1005,43 @@ async fn releases_start(
     owner_only(&d, &who_of(&headers), "start a release build")?;
     let req = crate::releases::commands::StartReq::from_json(&b);
     release_cmd(d, move |d| crate::releases::commands::start(d, &req)).await
+}
+
+/// `POST /releases/setup/start` `{project}`: the open release-setup session of the project, or a
+/// new one (task 1692). Only the owner may start a session that files tasks.
+async fn release_setup_start(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "start a release setup session")?;
+    let project = b["project"].as_str().unwrap_or_default().to_string();
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::release_setup::start(&d2, &project, &who))
+        .await
+        .map_err(pool_err)?;
+    r.map(Json).map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /releases/setup/open` `{project}`: the same conversation again, reopening an ended one.
+async fn release_setup_open(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "open a release setup session")?;
+    let project = b["project"].as_str().unwrap_or_default().to_string();
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::release_setup::open(&d2, &project, &who))
+        .await
+        .map_err(pool_err)?;
+    r.map(Json).map_err(|(c, e)| fail(code(c), e))
 }
 
 /// `POST /releases/plans` `{project, train?, tasks, version?, action?, ci_override?}`.
@@ -6227,6 +6264,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/last", get(releases_last))
         .route("/releases/last-attempt", get(releases_last_attempt))
         .route("/releases/start", post(releases_start))
+        .route("/releases/setup/start", post(release_setup_start))
+        .route("/releases/setup/open", post(release_setup_open))
         .route("/releases/plans", get(plans_list).post(plans_create))
         .route("/releases/plans/{id}", get(plans_show))
         .route("/releases/plans/{id}/add", post(plans_add))
