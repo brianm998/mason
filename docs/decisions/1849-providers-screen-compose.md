@@ -14,4 +14,4 @@ The Compose monitor's usage page becomes the Providers screen, with the same beh
 
 ## Not verified
 
-No Gradle build or test was run in this session.
+The UI was not run against a daemon; Gradle ran only through run_check.
