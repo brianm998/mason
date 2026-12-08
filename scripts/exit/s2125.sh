@@ -9,7 +9,7 @@ while read -r pkg file name; do
   if [ "$n" != 1 ]; then echo "FAILED: $pkg $file $name listed $n times" >&2; fail=1; fi
 done < <(
   { grep -E '^t mason-' scripts/exit/s153.sh | awk '{print $2, $3, $4}'
-    awk '/^for n in/{f=1; sub(/^for n in/,"")} f{for(i=1;i<=NF;i++) if($i ~ /^[a-z_]+$/ && $i!="do") print "mason-adapters github", $i} /; do/{f=0}' scripts/exit/s153.sh
+    awk '/^for n in/{f=1; sub(/^for n in/,"")} f{end=($0 ~ /; do/); gsub(/[;\\]/," "); for(i=1;i<=NF;i++) if($i ~ /^[a-z_]+$/ && $i!="do") print "mason-adapters github", $i} end{f=0}' scripts/exit/s153.sh
   })
 [ "$fail" = 0 ] || exit 1
 echo "s2125 OK"
