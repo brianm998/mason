@@ -81,7 +81,12 @@ fn a_reviewer_that_asks_fails_its_step_and_leaves_no_open_run() {
     let t = file_task(&d, "Reviewer asks");
     wait_state(&d, t, State::Failed, 600);
     let w = d.world().unwrap();
-    assert!(w.open_runs.get(&t).is_none(), "a run is still open");
+    assert!(
+        w.step_runs
+            .values()
+            .all(|r| r.task != t || r.outcome.is_some()),
+        "a run is still open"
+    );
     let why = w.tasks[&t].failure.clone().unwrap_or_default();
     assert!(why.contains("cannot ask"), "{why}");
 }
@@ -179,7 +184,7 @@ fn a_blocker_deferred_or_waiting_for_a_day_is_reported_dead() {
     })
     .unwrap();
     d.emit(EventKind::Deferred { task: b }).unwrap();
-    let mut w = d.world().unwrap();
+    let mut w = (*d.world().unwrap()).clone();
     assert!(blockers::dead_blockers(&w, &w.tasks[&t]).is_empty());
     w.now = Timestamp(w.now.0 + blockers::STUCK_BLOCKER_MS + 1);
     assert_eq!(
