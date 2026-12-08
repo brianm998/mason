@@ -775,9 +775,9 @@ fn exit_red_after_upload() {
 }
 
 /// The child of `exit_kill_mid_build`: it runs a build whose provider never ends, and says
-/// when it is polling. It never returns on its own; the parent kills it.
+/// when it is polling. It never returns on its own; the parent kills it. Run by itself, with
+/// no `MASON_RELEASE_CHILD`, it does nothing.
 #[test]
-#[ignore]
 fn child_build() {
     let Ok(dir) = std::env::var("MASON_RELEASE_CHILD") else {
         return;
@@ -808,7 +808,6 @@ fn exit_kill_mid_build() {
         .args([
             "--exact",
             "release_runner::child_build",
-            "--ignored",
             "--nocapture",
             "--test-threads=1",
         ])
