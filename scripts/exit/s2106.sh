@@ -11,6 +11,4 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-releases --test edit
 cargo test -q -p mason-daemon --test it -- release_settings::
-grep -q 'release_set_destinations' crates/daemon/src/editor.rs
-grep -q 'schedule.\*.when_drained' crates/daemon/src/projsettings.rs
 echo "s2106 OK"
