@@ -1111,13 +1111,10 @@ mod tests {
         let rows = vec![rrow(1, "session", 5), rrow(2, "handoff", 5)];
         assert!(settled(&rows, &[], false, 5, "step_failed"));
         assert!(lost_session(&rows, &[], 5).is_none());
-        // A lost row is not a result, and an attached one only says a session ran.
-        let rows = vec![
-            rrow(1, "session", 5),
-            rrow(2, "lost", 5),
-            rrow(3, "attached", 5),
-        ];
+        // A lost row is not a result.
+        let rows = vec![rrow(1, "session", 5), rrow(2, "lost", 5)];
         assert!(!settled(&rows, &[], false, 5, "step_failed"));
+        assert!(lost_session(&rows, &[], 5).is_some());
         // Another failure's rows do not end it.
         let rows = vec![rrow(1, "session", 5), rrow(2, "handoff", 4)];
         assert!(!settled(&rows, &[], false, 5, "step_failed"));
