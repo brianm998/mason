@@ -241,6 +241,15 @@ fn exit_a_version_below_the_public_one_is_refused_with_its_reason() {
         })
         .unwrap();
     t.w.d
+        .emit(EventKind::ReleaseOutcomeRecorded {
+            project: pid,
+            train: "scratch".into(),
+            build: 9,
+            outcome: ReleaseOutcome::Ready,
+            errors: vec![],
+        })
+        .unwrap();
+    t.w.d
         .emit(EventKind::ReleaseVisibilityChanged {
             project: pid,
             train: "scratch".into(),
