@@ -598,6 +598,11 @@ those changes cannot affect how your task is built, tested or reviewed (for exam
 add is not run, and `run_check` knows only the base's checks). Changes to `.mason/` need a task of \
 their own. Keep them only if this task is about them.";
 
+/// Added when the branch changes an extension folder.
+pub const EXTENSION_HASH_NOTE: &str = "Note: an extension you change gets a new content hash, and \
+it runs only after the owner runs `mason extension approve` for it once it has landed. The test \
+step parses your manifest with the running MASON and is red if it refuses it.";
+
 /// Does any path in a `git diff --name-only` listing lie under `.mason/`?
 pub fn touches_pipeline_definition(names: &str) -> bool {
     names.lines().any(|f| f.trim().starts_with(".mason/"))
@@ -836,6 +841,26 @@ fn execute(c: &Ctx, step: State) {
         match acquire(c) {
             Ok(l) => *c.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l),
             Err(_) => return, // the task was cancelled or retried while it waited
+        }
+    }
+    // A branch's extension manifest is read only from the base once it lands, so the running
+    // daemon would meet it for the first time then. Parse it now (never run it) (#1988).
+    if c.step.kind == StepType::Test && c.project.self_cfg.is_none() {
+        let changed = git::run(
+            &c.wt,
+            &[
+                "diff",
+                "--name-only",
+                &format!("{}...HEAD", c.project.base_ref()),
+            ],
+        )
+        .unwrap_or_default();
+        let bad = crate::plugins::branch_refusals(&c.wt, "HEAD", &changed);
+        if !bad.is_empty() {
+            return c.fail(format!(
+                "{}; fix the manifest, and note that the extension's new hash needs `mason extension approve` after landing",
+                bad.join("; ")
+            ));
         }
     }
     match c.step.kind {
@@ -6340,7 +6365,12 @@ fn agent_job(c: &Ctx) {
         )
         .unwrap_or_default();
         if touches_pipeline_definition(&changed) {
-            format!("{prompt}\n\n{PIPELINE_DEFINITION_NOTE}")
+            let ext = if crate::plugins::changed_extensions(&changed).is_empty() {
+                String::new()
+            } else {
+                format!("\n\n{EXTENSION_HASH_NOTE}")
+            };
+            format!("{prompt}\n\n{PIPELINE_DEFINITION_NOTE}{ext}")
         } else {
             prompt
         }
