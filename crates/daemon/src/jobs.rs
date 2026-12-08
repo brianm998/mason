@@ -748,6 +748,10 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
 
 pub fn run(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
     run_inner(d, task, step, run);
+    d.recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&run);
     d.provider_waits.forget(task.0);
     // A task that was the account's probe is not any longer once its job is over.
     crate::holds::task_done(d, task.0);
@@ -811,9 +815,88 @@ fn wait_for_agent(c: &Ctx) -> Result<(), ()> {
     Ok(())
 }
 
+/// Was this step run resumed by `Daemon::recover` and not yet through its first reattach?
+fn recovering(c: &Ctx) -> bool {
+    c.d.recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&c.run)
+}
+
+/// How long ago `Daemon::recover` resumed this run.
+fn since_recovered(c: &Ctx) -> Option<Duration> {
+    c.d.recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&c.run)
+        .map(|t| t.elapsed())
+}
+
+/// What a recovered agent step waits for when it has no live session to go back to: the
+/// pause, an owner's reply and its LLM session, as a new step does. Ends the recovery.
+fn waits_after_recovery(c: &Ctx) -> Result<(), ()> {
+    c.d.recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&c.run);
+    wait_while_paused(c)?;
+    wait_while_owner_replies(c)?;
+    get_lease(c)
+}
+
+/// The session slot of a recovered agent whose live session was found again. It queues like a
+/// parked agent coming back (counted by `llm_free` as waiting for its session, so no new
+/// admission takes its place), but gives the wait up when a `run_check` begins: the agent was
+/// parked on that check and stays parked (no lease) until it answers. A pause or an owner reply
+/// does not hold it: a running session is not cut off at the step boundary.
+fn lease_after_recovery(c: &Ctx) -> Result<(), ()> {
+    if c.d.take_over_own_wait(c.task) {
+        c.d.set_parked(c.task, false);
+    }
+    loop {
+        wait_open(c)?;
+        if !still_open(c) {
+            c.release_lease();
+            return Err(());
+        }
+        if c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Ok(());
+        }
+        let began = || {
+            c.d.live
+                .has_begun(crate::livework::Kind::Check, c.task.0, c.run.0)
+        };
+        let account = Some(c.project.account.as_str());
+        let needs = crate::sched::needs_of(&c.step.uses, account);
+        match acquire_needs_while(c, needs, &|| !began()) {
+            Ok(l) => *c.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l),
+            Err(_) if began() && still_open(c) => {
+                c.d.set_parked(c.task, true);
+                c.d.admit();
+                return Ok(());
+            }
+            Err(_) => return Err(()),
+        }
+        if matches!(
+            crate::holds::gate(&c.d, &c.project.account, c.task.0),
+            crate::holds::Gate::Wait(_)
+        ) {
+            c.release_lease();
+            continue;
+        }
+        return Ok(());
+    }
+}
+
 /// Run the step `c` describes, from waiting out a pause to its verdict.
 fn execute(c: &Ctx, step: State) {
     c.d.crash.point(&format!("job_started:{step:?}"));
+    // A recovered agent step goes straight to its session: the contract socket is served and the
+    // live session reattached before the pause, the owner's reply and the LLM session are waited
+    // for (#2086). `run_session` does those waits itself, in the case that finds no session.
+    if c.step.kind == StepType::Agent && !c.alt && recovering(c) {
+        return agent_job(c);
+    }
     // A pause stops work at the step boundary: nothing new starts until it
     // lifts or runs out. (A running step finishes.)
     if let Err(()) = wait_while_paused(c) {
@@ -6601,6 +6684,10 @@ fn agent_job(c: &Ctx) {
         && conflicts.is_none()
         && forked::wanted(c, &dir)
     {
+        // Two attempts start new sessions: the waits a recovered step skipped come first.
+        if recovering(c) && waits_after_recovery(c).is_err() {
+            return;
+        }
         if let Some(alt) = forked::open(c) {
             return forked::run(c, alt, &input);
         }
@@ -6920,6 +7007,16 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         }
         return None;
     }
+    if !c.alt {
+        if let Some(down) = since_recovered(c) {
+            tracing::info!(
+                task = c.task.0,
+                run = c.run.0,
+                socket_down_ms = down.as_millis() as u64,
+                "recovered agent: contract socket served again"
+            );
+        }
+    }
 
     let adapter = adapter(c);
     let mut spec = SessionSpec::new(kind, prompt, &c.wt);
@@ -7192,8 +7289,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     spec.contract = Some(contract.clone());
 
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let recovered = !c.alt
+        && c.d
+            .recovered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&c.run)
+            .is_some();
     let first = match adapter.reattach(&key, spec.clone()) {
         Ok(Some(h)) => {
+            if recovered && lease_after_recovery(c).is_err() {
+                contract.shutdown();
+                return None;
+            }
             // The session found again keeps the model and effort it was launched
             // with, whatever the provider file says now; one reattach row is
             // written only when this run has no record at all.
@@ -7208,6 +7316,13 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             runner.adopt(h, spec.clone(), &contract)
         }
         _ => {
+            // No live session to go back to: a launch, after the waits a new step has.
+            if recovered {
+                if waits_after_recovery(c).is_err() {
+                    contract.shutdown();
+                    return None;
+                }
+            }
             // Looked at now, not when the task was claimed (s1287).
             if crate::agentbin::check(&c.d, c.project_id) {
                 keep_note();
