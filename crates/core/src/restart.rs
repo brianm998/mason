@@ -89,6 +89,7 @@ mod tests {
             state,
             batch: None,
             queued_to_land: false,
+            queue_held: false,
             waiting: None,
             live: None,
         }
