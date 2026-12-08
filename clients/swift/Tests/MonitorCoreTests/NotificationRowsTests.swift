@@ -225,10 +225,14 @@ final class NotificationLevelTests: XCTestCase {
     /// row have details, and Copy puts exactly that text on a pasteboard.
     func testACommandReachesTheRowAndCopiesWhole() {
         let cmd = "sudo -u masonnode -H security unlock-keychain /Users/masonnode/Library/Keychains/mason-signing.keychain-db"
-        var b = banner("keychain-locked", "node marmot restarted and its signing keychain is locked")
+        var b = banner("keychain-locked", "action", "node marmot restarted and its signing keychain is locked")
         b.command = cmd
-        let plain = banner("node", "node x went away")
-        let m = model([b, plain])
+        let plain = banner("node", "action", "node x went away")
+        let m = MonitorModel(preferences: MemoryPreferences())
+        m.connected = true
+        var h = HeaderView()
+        h.banners = [b, plain]
+        m.header = h
         let rows = m.notificationRows()
         XCTAssertEqual(rows.first { $0.daemonKind == "keychain-locked" }?.command, cmd)
         XCTAssertTrue(rows.first { $0.daemonKind == "keychain-locked" }?.hasDetails ?? false)

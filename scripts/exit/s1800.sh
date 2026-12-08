@@ -118,6 +118,7 @@ m node add --host "127.0.0.1:$(echo "$code" | jf "j['port']")" --fp "$(echo "$co
   --code "$(echo "$code" | jf "j['code']")" --name studio >/dev/null || fail "pairing"
 mn node accept on >/dev/null || fail "accept on"
 m node use on >/dev/null || fail "node use on"
+m remote on >/dev/null
 
 echo "== 1. locked: the node says so, with the command on a line of its own"
 out=$(mn node status)
