@@ -58,31 +58,54 @@ struct ChatHeaderView: View {
     }
 
     private func picker(_ c: ChatChoices) -> some View {
-        let enabled = ChatControls.canChangeSettings(session)
+        ChoiceMenu(
+            choices: c, account: session.account, model: session.model, effort: session.effort, access: session.access,
+            enabled: ChatControls.canChangeSettings(session),
+            onAccount: { model.changeSessionSettings(account: $0) }, onModel: { model.changeSessionSettings(model: $0) },
+            onEffort: { model.changeSessionSettings(effort: $0) }, onAccess: { model.changeSessionSettings(access: $0) })
+    }
+}
+
+/// The account, model, effort and (when `access` is given) access menu: the chat header's picker,
+/// and the Review popup's (#2082). Effort is left out where the account's adapter takes none.
+struct ChoiceMenu: View {
+    let choices: ChatChoices
+    let account: String
+    let model: String
+    let effort: String
+    var access: String?
+    var enabled = true
+    let onAccount: (String) -> Void
+    let onModel: (String) -> Void
+    let onEffort: (String) -> Void
+    var onAccess: (String) -> Void = { _ in }
+
+    var body: some View {
+        let c = choices
         return Menu("Change") {
             Section("Account") {
                 ForEach(c.accounts) { a in
-                    check(a.label, on: a.name == session.account) { model.changeSessionSettings(account: a.name) }
+                    check(a.label, on: a.name == account) { onAccount(a.name) }
                 }
             }
             Section("Model") {
-                ForEach(c.models(for: session.account), id: \.self) { m in
-                    check(ChatChoices.modelLabel(m, defaultModel: c.account(session.account)?.defaultModel ?? ""), on: m == session.model) {
-                        model.changeSessionSettings(model: m)
-                    }
+                ForEach(c.models(for: account), id: \.self) { m in
+                    check(ChatChoices.modelLabel(m, defaultModel: c.account(account)?.defaultModel ?? ""), on: m == model) { onModel(m) }
                 }
             }
-            if c.effortLevels(for: session.account).count > 1 {
+            if c.effortLevels(for: account).count > 1 {
                 Section("Effort") {
-                    ForEach(c.effortLevels(for: session.account), id: \.self) { e in
-                        check(e.isEmpty ? "default effort" : e, on: e == session.effort) { model.changeSessionSettings(effort: e) }
+                    ForEach(c.effortLevels(for: account), id: \.self) { e in
+                        check(e.isEmpty ? "default effort" : e, on: e == effort) { onEffort(e) }
                     }
                 }
             }
-            Section("Access") {
-                ForEach(c.accessOptions(for: session.account), id: \.value) { o in
-                    check(o.label, on: o.value == session.access) { model.changeSessionSettings(access: o.value) }
-                        .disabled(!o.enabled)
+            if let access {
+                Section("Access") {
+                    ForEach(c.accessOptions(for: account), id: \.value) { o in
+                        check(o.label, on: o.value == access) { onAccess(o.value) }
+                            .disabled(!o.enabled)
+                    }
                 }
             }
         }

@@ -2159,6 +2159,15 @@ fn batch_line(d: &Daemon, b: &mason_store::BatchRow) -> String {
     format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
 }
 
+/// Pure: does this check's or suite's run outlive a restart (#2090)? A run out on GitHub or a
+/// node is found again and adopted (remote.rs reconcile, #1244, #1253, #1957); a local run sits in
+/// a step host that keeps running across the `exec`. Anything else (a place this does not know)
+/// has no adoption path and is waited for.
+pub fn run_survives(i: &crate::livework::Item) -> bool {
+    // `here`, `GitHub`, `remote` or a node's resource name; only a run with no place is unknown.
+    !i.place.is_empty()
+}
+
 /// The checks and suites a takeover begun at `since_ms` waits for: those that had begun by
 /// then. Work admitted during the wait because it was expected to end inside it does not
 /// extend it, so new checks cannot keep a takeover waiting.
@@ -2167,7 +2176,7 @@ fn blocking_check_lines(d: &Daemon, since_ms: u64) -> Vec<String> {
     d.live
         .running()
         .iter()
-        .filter(|i| i.since_ms <= since_ms)
+        .filter(|i| i.since_ms <= since_ms && !run_survives(i))
         .map(|i| i.line(now))
         .collect()
 }
@@ -2322,6 +2331,7 @@ pub fn drain_cap(d: &Daemon) -> Duration {
 pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
     d.landing.set_draining(true);
     d.landing.set_batches_survive(true);
+    d.landing.set_work_survives(true);
     d.update_now.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + cap;
     let deadline_label = clock_after(cap);

@@ -15,6 +15,7 @@ pub mod direct;
 pub mod edit;
 pub mod git;
 pub mod jsonunion;
+pub mod judge;
 pub mod plan;
 pub mod proc;
 pub mod promote;

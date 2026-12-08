@@ -106,6 +106,7 @@ fn events(t: TaskId, other: TaskId, decision: DecisionId) -> Vec<(&'static str, 
                 task: t,
                 reason: "r".into(),
                 class: None,
+                cause: None,
             },
         ),
         (

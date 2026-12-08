@@ -857,6 +857,7 @@ mod tests {
             cancel_keeps_branch: true,
             failure: None,
             failure_class: None,
+            failure_cause: None,
             def: String::new(),
             step: String::new(),
             step_attempts: Default::default(),

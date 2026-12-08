@@ -141,6 +141,7 @@ impl Sim {
                     task: t,
                     reason: "boom".into(),
                     class: None,
+                    cause: None,
                 });
             }
             _ => unreachable!(),

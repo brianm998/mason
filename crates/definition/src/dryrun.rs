@@ -179,6 +179,7 @@ pub fn walk(
                         task,
                         reason: reason.clone(),
                         class: None,
+                        cause: None,
                     },
                 )?;
                 trace.end = End::Failed(reason);
