@@ -1692,6 +1692,11 @@ message LandingView {
   // One card per project in scope (#1568), each with its own batches, tasks, freezes, mode and
   // debts. The flat fields above stay for older clients.
   repeated ProjectLanding cards = 12;
+  // While a masond update drain holds landing: the page line (target runtime, since when, what
+  // it waits for, when it takes over regardless). Empty when no drain runs.
+  string drain = 13;
+  // When the drain began, ms since the epoch (0: unknown).
+  uint64 drain_since_ms = 14;
 }
 
 // One project's landing state.
@@ -1714,6 +1719,9 @@ message ProjectLanding {
   uint32 max_size = 10;
   uint64 window_s = 11;
   uint32 parallel = 12;
+  // "not forming: held for the masond update (since 18:48)" while the drain holds this
+  // project's batches, whatever else holds it; empty otherwise.
+  string drain_hold = 13;
 }
 
 // A group of queued tasks that would form one batch (#1568). Built by the same rules as the

@@ -533,6 +533,12 @@ impl Landing {
         self.lock().draining
     }
 
+    /// While draining: batches go on forming and running (the takeover reopens them).
+    pub fn batches_survive(&self) -> bool {
+        let g = self.lock();
+        g.draining && g.survive
+    }
+
     /// The project's batches are held back for the network.
     pub fn offline(&self, p: ProjectId) -> bool {
         self.lock().offline.contains_key(&p)

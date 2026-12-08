@@ -2,6 +2,7 @@
 package mason.monitor
 
 import mason.v1.BatchLine
+import mason.v1.LandingView
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
 
@@ -36,6 +37,13 @@ object LandingCards {
 
     /** The projects of the Waiting card, by name. */
     fun waiting(cards: List<ProjectLanding>): List<String> = cards.filter(::isIdle).map { it.project }.sorted()
+
+    // ---- masond update drain (#2048) ----
+    /** The card header's "not forming: held for the masond update (since 18:48)", or null when no drain holds the project. Shown whatever else holds it. */
+    fun drainHold(c: ProjectLanding): String? = c.drain_hold.ifEmpty { null }
+
+    /** The page line about a drain holding landing, or null when none runs. */
+    fun drainLine(v: LandingView): String? = v.drain.ifEmpty { null }
 
     // ---- width ----
     const val MIN_WIDTH = 280.0

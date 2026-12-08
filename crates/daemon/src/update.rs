@@ -2210,6 +2210,59 @@ pub fn running_check_lines(d: &Daemon) -> Vec<String> {
     d.live.running().iter().map(|i| i.line(now)).collect()
 }
 
+/// What the landing page says of a masond update drain (#2048): the page line, and when the
+/// drain began (ms since the epoch, 0: unknown). `None` when no drain runs. Written from what
+/// the drain holds now (`survive`, the work window) and what it waits for, not from an
+/// assumption that everything stops.
+pub fn drain_page_line(d: &Daemon) -> Option<(String, u64)> {
+    if !d.landing.draining() {
+        return None;
+    }
+    let (target, wait) = {
+        let s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+        (s.target.clone(), s.wait.clone())
+    };
+    let since_ms = wait.as_ref().map_or(0, |w| w.since_ms);
+    let (checks, batches, deadline) = match &wait {
+        Some(w) => (
+            w.checks.clone(),
+            w.batches
+                .iter()
+                .map(|b| format!("{} #{} ({})", b.project, b.id, b.phase))
+                .collect::<Vec<_>>(),
+            w.deadline.clone(),
+        ),
+        None => (
+            running_check_lines(d),
+            running_batch_lines(d),
+            String::new(),
+        ),
+    };
+    let mut l = String::from("masond update");
+    if let Some(t) = target.as_deref().filter(|t| !t.is_empty()) {
+        l.push_str(&format!(" to {}", &t[..t.len().min(8)]));
+    }
+    l.push_str(" is draining");
+    if since_ms > 0 {
+        l.push_str(&format!(" since {}", clock_at(since_ms)));
+    }
+    l.push_str(": ");
+    l.push_str(if d.landing.batches_survive() {
+        "batches go on forming and running; a new check or suite starts only if it ends before the wait does"
+    } else {
+        "no new batch forms in a project unless one is expected to end before the wait does"
+    });
+    if !checks.is_empty() || !batches.is_empty() {
+        l.push_str("; ");
+        l.push_str(&wait_text(&checks, &batches));
+    }
+    if !deadline.is_empty() {
+        l.push_str(&format!("; it takes over at {deadline} regardless"));
+    }
+    l.push('.');
+    Some((l, since_ms))
+}
+
 /// `waiting for 2 checks and 1 batch: <lines>` (#1329); a part with none is left out.
 pub fn wait_text(checks: &[String], batches: &[String]) -> String {
     let plural =

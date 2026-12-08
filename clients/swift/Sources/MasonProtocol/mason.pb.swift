@@ -4547,6 +4547,13 @@ public nonisolated struct Mason_V1_LandingView: Sendable {
   /// debts. The flat fields above stay for older clients.
   public var cards: [Mason_V1_ProjectLanding] = []
 
+  /// While a masond update drain holds landing: the page line (target runtime, since when, what
+  /// it waits for, when it takes over regardless). Empty when no drain runs.
+  public var drain: String = String()
+
+  /// When the drain began, ms since the epoch (0: unknown).
+  public var drainSinceMs: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -4587,6 +4594,10 @@ public nonisolated struct Mason_V1_ProjectLanding: Sendable {
   public var windowS: UInt64 = 0
 
   public var parallel: UInt32 = 0
+
+  /// "not forming: held for the masond update (since 18:48)" while the drain holds this
+  /// project's batches, whatever else holds it; empty otherwise.
+  public var drainHold: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -13490,7 +13501,7 @@ nonisolated extension Mason_V1_FreezeLine: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".LandingView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}debts\0\u{1}frozen\0\u{1}note\0\u{1}queue\0\u{1}modes\0\u{1}batches\0\u{1}freezes\0\u{3}queue_idle_ms\0\u{1}trackers\0\u{1}project\0\u{1}items\0\u{1}cards\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}debts\0\u{1}frozen\0\u{1}note\0\u{1}queue\0\u{1}modes\0\u{1}batches\0\u{1}freezes\0\u{3}queue_idle_ms\0\u{1}trackers\0\u{1}project\0\u{1}items\0\u{1}cards\0\u{1}drain\0\u{3}drain_since_ms\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -13510,6 +13521,8 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
       case 10: try { try decoder.decodeSingularStringField(value: &self.project) }()
       case 11: try { try decoder.decodeRepeatedMessageField(value: &self.items) }()
       case 12: try { try decoder.decodeRepeatedMessageField(value: &self.cards) }()
+      case 13: try { try decoder.decodeSingularStringField(value: &self.drain) }()
+      case 14: try { try decoder.decodeSingularUInt64Field(value: &self.drainSinceMs) }()
       default: break
       }
     }
@@ -13552,6 +13565,12 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
     if !self.cards.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.cards, fieldNumber: 12)
     }
+    if !self.drain.isEmpty {
+      try visitor.visitSingularStringField(value: self.drain, fieldNumber: 13)
+    }
+    if self.drainSinceMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.drainSinceMs, fieldNumber: 14)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -13568,6 +13587,8 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.project != rhs.project {return false}
     if lhs.items != rhs.items {return false}
     if lhs.cards != rhs.cards {return false}
+    if lhs.drain != rhs.drain {return false}
+    if lhs.drainSinceMs != rhs.drainSinceMs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -13575,7 +13596,7 @@ nonisolated extension Mason_V1_LandingView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}mode\0\u{1}tracker\0\u{1}batches\0\u{1}items\0\u{1}freezes\0\u{1}debts\0\u{1}planned\0\u{3}queue_idle_ms\0\u{3}max_size\0\u{3}window_s\0\u{1}parallel\0\u{3}drain_hold\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -13595,6 +13616,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
       case 10: try { try decoder.decodeSingularUInt32Field(value: &self.maxSize) }()
       case 11: try { try decoder.decodeSingularUInt64Field(value: &self.windowS) }()
       case 12: try { try decoder.decodeSingularUInt32Field(value: &self.parallel) }()
+      case 13: try { try decoder.decodeSingularStringField(value: &self.drainHold) }()
       default: break
       }
     }
@@ -13637,6 +13659,9 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     if self.parallel != 0 {
       try visitor.visitSingularUInt32Field(value: self.parallel, fieldNumber: 12)
     }
+    if !self.drainHold.isEmpty {
+      try visitor.visitSingularStringField(value: self.drainHold, fieldNumber: 13)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -13653,6 +13678,7 @@ nonisolated extension Mason_V1_ProjectLanding: SwiftProtobuf.Message, SwiftProto
     if lhs.maxSize != rhs.maxSize {return false}
     if lhs.windowS != rhs.windowS {return false}
     if lhs.parallel != rhs.parallel {return false}
+    if lhs.drainHold != rhs.drainHold {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
