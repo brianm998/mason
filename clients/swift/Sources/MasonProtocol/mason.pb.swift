@@ -832,6 +832,14 @@ public nonisolated struct Mason_V1_ReleaseCommand: Sendable {
 
   public var ciOverride: String = String()
 
+  public var tasks: [UInt64] = []
+
+  public var plan: String = String()
+
+  public var answer: String = String()
+
+  public var planAction: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -7218,7 +7226,7 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
 
 nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReleaseCommand"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}action\0\u{1}project\0\u{1}train\0\u{1}version\0\u{1}id\0\u{3}allow_empty\0\u{3}dry_run\0\u{3}ci_override\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}action\0\u{1}project\0\u{1}train\0\u{1}version\0\u{1}id\0\u{3}allow_empty\0\u{3}dry_run\0\u{3}ci_override\0\u{1}tasks\0\u{1}plan\0\u{1}answer\0\u{3}plan_action\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -7234,6 +7242,10 @@ nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProto
       case 6: try { try decoder.decodeSingularBoolField(value: &self.allowEmpty) }()
       case 7: try { try decoder.decodeSingularBoolField(value: &self.dryRun) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.ciOverride) }()
+      case 9: try { try decoder.decodeRepeatedUInt64Field(value: &self.tasks) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.plan) }()
+      case 11: try { try decoder.decodeSingularStringField(value: &self.answer) }()
+      case 12: try { try decoder.decodeSingularStringField(value: &self.planAction) }()
       default: break
       }
     }
@@ -7264,6 +7276,18 @@ nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProto
     if !self.ciOverride.isEmpty {
       try visitor.visitSingularStringField(value: self.ciOverride, fieldNumber: 8)
     }
+    if !self.tasks.isEmpty {
+      try visitor.visitPackedUInt64Field(value: self.tasks, fieldNumber: 9)
+    }
+    if !self.plan.isEmpty {
+      try visitor.visitSingularStringField(value: self.plan, fieldNumber: 10)
+    }
+    if !self.answer.isEmpty {
+      try visitor.visitSingularStringField(value: self.answer, fieldNumber: 11)
+    }
+    if !self.planAction.isEmpty {
+      try visitor.visitSingularStringField(value: self.planAction, fieldNumber: 12)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -7276,6 +7300,10 @@ nonisolated extension Mason_V1_ReleaseCommand: SwiftProtobuf.Message, SwiftProto
     if lhs.allowEmpty != rhs.allowEmpty {return false}
     if lhs.dryRun != rhs.dryRun {return false}
     if lhs.ciOverride != rhs.ciOverride {return false}
+    if lhs.tasks != rhs.tasks {return false}
+    if lhs.plan != rhs.plan {return false}
+    if lhs.answer != rhs.answer {return false}
+    if lhs.planAction != rhs.planAction {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
