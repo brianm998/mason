@@ -616,6 +616,9 @@ pub struct PlanState {
     pub none_target: Option<(String, String)>,
     /// A target whose build failed, and when: not tried again for an hour.
     pub failed: Option<(String, u64)>,
+    /// A target whose update failed because a host or the network was away: the target, how
+    /// many tries failed, when to try again (ms), and why (#2012).
+    pub retry: Option<Retry>,
     /// What the last look found in the range running..target, whether or not `[auto]` is on.
     pub range: Option<RangeFacts>,
     /// The built, proven target that waits for the drain to end, and when the drain gives up
@@ -626,6 +629,63 @@ pub struct PlanState {
 }
 
 const RETRY_AFTER_FAILURE_MS: u64 = 3_600_000;
+
+/// An update waiting to be tried again after an environmental failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retry {
+    pub target: String,
+    pub tries: u32,
+    pub at_ms: u64,
+    pub why: String,
+}
+
+/// Pure: how long to wait after the `tries`-th environmental failure of one target:
+/// 2, 5, 10, 20 minutes, then hourly.
+pub fn backoff_ms(tries: u32) -> u64 {
+    const STEPS_MIN: [u64; 4] = [2, 5, 10, 20];
+    match tries {
+        0 => 0,
+        n => STEPS_MIN
+            .get(n as usize - 1)
+            .map_or(RETRY_AFTER_FAILURE_MS, |m| m * 60_000),
+    }
+}
+
+/// Pure: is `target` not to be filed now, because it failed lately (an hour) or an
+/// environmental failure's backoff has not run out?
+pub fn held_back(
+    failed: Option<&(String, u64)>,
+    retry: Option<&Retry>,
+    target: &str,
+    now: u64,
+) -> bool {
+    failed.is_some_and(|(t, at)| t == target && now.saturating_sub(*at) < RETRY_AFTER_FAILURE_MS)
+        || retry.is_some_and(|r| r.target == target && now < r.at_ms)
+}
+
+/// Pure: record how an update failed.
+pub fn note_failure(p: &mut PlanState, target: &str, err: &str, now: u64) {
+    if update::is_try_later(err) {
+        let tries = p
+            .retry
+            .as_ref()
+            .filter(|r| r.target == target)
+            .map_or(0, |r| r.tries)
+            + 1;
+        let why = err.lines().next().unwrap_or("").to_string();
+        p.retry = Some(Retry {
+            target: target.to_string(),
+            tries,
+            at_ms: now + backoff_ms(tries),
+            why,
+        });
+        p.failed = None;
+    } else {
+        p.failed = Some((target.to_string(), now));
+        p.retry = None;
+    }
+    p.running = None;
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1028,10 +1088,7 @@ pub fn found_newer(d: &Arc<Daemon>, cfg: &UpdateCfg, target: &str) {
     if p.running.as_deref() == Some(target) {
         return;
     }
-    if p.failed
-        .as_ref()
-        .is_some_and(|(t, at)| t == target && now_ms().saturating_sub(*at) < RETRY_AFTER_FAILURE_MS)
-    {
+    if held_back(p.failed.as_ref(), p.retry.as_ref(), target, now_ms()) {
         return;
     }
     if priority == Priority::None {
@@ -1171,9 +1228,7 @@ fn run_planned(d: &Arc<Daemon>, cur: Pending) {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!("auto-update to {} did not go: {e}", cur.target);
-            let mut p = lock(&d.update_plan);
-            p.failed = Some((cur.target.clone(), now_ms()));
-            p.running = None;
+            note_failure(&mut lock(&d.update_plan), &cur.target, &e, now_ms());
             return;
         }
     };
@@ -1220,6 +1275,14 @@ pub fn drain_line(cur: &str, deadline_ms: u64, next: Option<&str>) -> String {
 pub fn status_lines(d: &Daemon, now: u64) -> Vec<String> {
     let p = lock(&d.update_plan);
     let mut out = vec![];
+    if let Some(r) = &p.retry {
+        out.push(format!(
+            "auto-update to {}: {}, trying again at {}",
+            &r.target[..r.target.len().min(8)],
+            r.why,
+            update::clock_at(r.at_ms)
+        ));
+    }
     if let Some((cur, at)) = &p.draining {
         out.push(drain_line(
             cur,
@@ -1272,6 +1335,59 @@ pub fn cost_line(d: &Daemon) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environmental_failure_retries_on_backoff_real_failure_waits_an_hour() {
+        let mut p = PlanState::default();
+        let t0 = 1_000_000u64;
+        note_failure(&mut p, "aaa", "try again later: marmot unreachable", t0);
+        let r = p.retry.clone().unwrap();
+        assert_eq!(r.at_ms, t0 + 120_000);
+        assert!(held_back(
+            p.failed.as_ref(),
+            p.retry.as_ref(),
+            "aaa",
+            t0 + 119_999
+        ));
+        assert!(!held_back(
+            p.failed.as_ref(),
+            p.retry.as_ref(),
+            "aaa",
+            t0 + 120_000
+        ));
+        // A newer target is not held back.
+        assert!(!held_back(p.failed.as_ref(), p.retry.as_ref(), "bbb", t0));
+        // Backoff grows, then is hourly.
+        note_failure(&mut p, "aaa", "try again later: x", t0);
+        assert_eq!(p.retry.as_ref().unwrap().at_ms, t0 + 300_000);
+        for _ in 0..5 {
+            note_failure(&mut p, "aaa", "try again later: x", t0);
+        }
+        assert_eq!(p.retry.as_ref().unwrap().at_ms, t0 + 3_600_000);
+        // A real failure waits the hour.
+        note_failure(&mut p, "aaa", "self-test failed", t0);
+        assert!(p.retry.is_none());
+        assert!(held_back(
+            p.failed.as_ref(),
+            p.retry.as_ref(),
+            "aaa",
+            t0 + 3_599_999
+        ));
+        assert!(!held_back(
+            p.failed.as_ref(),
+            p.retry.as_ref(),
+            "aaa",
+            t0 + 3_600_000
+        ));
+        assert!(!held_back(p.failed.as_ref(), p.retry.as_ref(), "bbb", t0));
+    }
+
+    #[test]
+    fn retry_shows_in_status_lines_shape() {
+        assert_eq!(backoff_ms(0), 0);
+        assert_eq!(backoff_ms(4), 1_200_000);
+        assert_eq!(backoff_ms(5), 3_600_000);
+    }
 
     #[test]
     fn drain_line_names_the_target_deadline_and_follower() {
