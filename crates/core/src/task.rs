@@ -193,10 +193,48 @@ pub struct Task {
     pub approved: bool,
     /// "Explore anyway" was asked before the task started.
     pub force_explore: bool,
+    /// What the refine pass is doing with a proposed task from the tracker (#1749).
+    pub refine: Option<RefineMark>,
     /// When the task was first admitted (#1273). Every queue orders work of one priority by it,
     /// earliest first. Send-backs, retries, takeovers and moves between states keep it; a
     /// canceled task that is revived gets a new one. `None` until the first admission.
     pub started_at: Option<Timestamp>,
+}
+
+/// The refine pass's activity marker on a proposed task. Not a state: the task stays `Proposed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefineMark {
+    /// A refine session is waiting for a slot or running.
+    Refining,
+    /// The brief says the issue cannot be acted on yet.
+    NeedsOwner,
+    /// The brief says one task will do.
+    Refined,
+    /// The brief says the issue is clear but is several tasks.
+    SplitProposed,
+}
+
+impl RefineMark {
+    pub fn name(self) -> &'static str {
+        match self {
+            RefineMark::Refining => "refining",
+            RefineMark::NeedsOwner => "needs_owner",
+            RefineMark::Refined => "refined",
+            RefineMark::SplitProposed => "split_proposed",
+        }
+    }
+
+    /// The marker named `s`; the empty name (or any other) is none.
+    pub fn from_name(s: &str) -> Option<RefineMark> {
+        [
+            RefineMark::Refining,
+            RefineMark::NeedsOwner,
+            RefineMark::Refined,
+            RefineMark::SplitProposed,
+        ]
+        .into_iter()
+        .find(|m| m.name() == s)
+    }
 }
 
 impl Task {

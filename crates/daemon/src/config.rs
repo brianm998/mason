@@ -2317,6 +2317,43 @@ pub struct TrackerCfg {
     pub ignore_labels: Vec<String>,
     /// Authors whose unadmitted issues are filtered the same way. Default empty.
     pub ignore_authors: Vec<String>,
+    /// `auto` (default) or `off`: whether a task that enters `Proposed` from the tracker is
+    /// refined by a read-only session (#1749).
+    pub refine: RefineMode,
+    /// The most automatic refine runs per issue, the first included. Default 3.
+    pub refine_max: u32,
+    /// Seconds after the last change (issue edit, owner note, reporter reply) before a
+    /// re-refine. Default 300.
+    pub refine_quiet_s: u64,
+}
+
+/// `[tracker] refine`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefineMode {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl Default for TrackerCfg {
+    fn default() -> TrackerCfg {
+        TrackerCfg {
+            plugin: None,
+            api: String::new(),
+            repo: String::new(),
+            token: String::new(),
+            label: "mason".into(),
+            interval_s: 60,
+            webhook_secret: None,
+            import_as: ImportAs::default(),
+            require_label: false,
+            ignore_labels: vec![],
+            ignore_authors: vec![],
+            refine: RefineMode::Auto,
+            refine_max: 3,
+            refine_quiet_s: 300,
+        }
+    }
 }
 
 /// The extension named by `kind = "plugin:<name>"`, if that is what `kind` says.
@@ -2787,6 +2824,32 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
         };
         let ignore_labels = list("ignore_labels")?;
         let ignore_authors = list("ignore_authors")?;
+        let refine = match get(t, "refine").as_deref() {
+            None | Some("auto") => RefineMode::Auto,
+            Some("off") => RefineMode::Off,
+            Some(o) => {
+                return Err(format!(
+                    "{id}: `[tracker] refine` is `auto` or `off`, not {o:?}"
+                ))
+            }
+        };
+        if t.get("refine").is_some_and(|v| v.as_str().is_none()) {
+            return Err(format!("{id}: `[tracker] refine` is `auto` or `off`"));
+        }
+        let count = |key: &str, default: u64, max: u64| -> Result<u64, String> {
+            match t.get(key) {
+                None => Ok(default),
+                Some(v) => v
+                    .as_integer()
+                    .filter(|n| (0..=max as i64).contains(n))
+                    .map(|n| n as u64)
+                    .ok_or_else(|| {
+                        format!("{id}: `[tracker] {key}` is a whole number from 0 to {max}")
+                    }),
+            }
+        };
+        let refine_max = count("refine_max", 3, 100)? as u32;
+        let refine_quiet_s = count("refine_quiet_s", 300, 86_400)?;
         let (api, repo, token) = if tracker_plugin.is_some() {
             (String::new(), String::new(), String::new())
         } else {
@@ -2804,6 +2867,9 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             require_label,
             ignore_labels,
             ignore_authors,
+            refine,
+            refine_max,
+            refine_quiet_s,
         });
     }
     if let Some(v) = table("services").and_then(|s| s.get("crash")) {

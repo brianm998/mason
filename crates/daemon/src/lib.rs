@@ -142,6 +142,7 @@ pub mod proxy;
 pub mod reboot;
 pub mod recovery;
 pub mod redwatch;
+pub mod refine;
 pub mod release;
 pub mod release_downloads;
 pub mod release_schedule;

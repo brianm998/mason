@@ -869,6 +869,22 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.release-now-dialog]
+description = "The Release now dialog (#1701), opened from the Releases page: what will ship (the landed lists since the last build and the last public release), a Version field the daemon fills in and checks as you type with its own refusal in red, the read-only build number, the in-flight tasks that will miss the build and the count waiting on a person, an empty-build confirmation, a Dry run button that shows the report, and the one sentence saying a private build is made and making it public stays on GitHub; a viewer sees the controls disabled"
+platform_reason = "The phone apps (ios, android) stay read-only: they draw the Releases page without Release now"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+
+[feature.release-plan-picker]
+description = "The release-plan picker (#1701), opened from the Releases page (Build when these land…) and from a task page (Add to release plan): tick tasks, choose whether the build starts by itself or asks you when they have all landed, with the plan's progress and what happens on completion; a viewer sees it disabled"
+platform_reason = "The phone apps (ios, android) stay read-only: they have no task actions for plans"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+
 [feature.release-page]
 description = "The Release page for one build: steps with elapsed and typical times, CI runs, log tail, artifacts, errors with the next safe action, notes and the train's history (ViewKind RELEASE)"
 swift = "todo"

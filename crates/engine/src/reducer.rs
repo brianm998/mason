@@ -111,6 +111,7 @@ fn file_task(
         explore_returns: 0,
         approved: false,
         force_explore: false,
+        refine: None,
         started_at: None,
     };
     w.tasks.insert(id, task);
@@ -127,6 +128,8 @@ fn name(k: &EventKind) -> &'static str {
         OwnerActionFiled { .. } => "OwnerActionFiled",
         OwnerActionTicked { .. } => "OwnerActionTicked",
         Approved { .. } => "Approved",
+        ApprovedRefined { .. } => "ApprovedRefined",
+        RefineMarked { .. } => "RefineMarked",
         Rejected { .. } => "Rejected",
         Deferred { .. } => "Deferred",
         Undeferred { .. } => "Undeferred",
@@ -308,6 +311,8 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | Retried { task, .. }
         | Repinned { task, .. }
         | ExploreAnyway { task, .. }
+        | ApprovedRefined { task }
+        | RefineMarked { task, .. }
         | Canceled { task, .. }
         | ClosedNoChange { task, .. }
         | Paused { task }
@@ -600,6 +605,24 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let t = w.tasks.get_mut(task).expect("exists");
             t.state = S::Queued;
             t.approved = true;
+        }
+        E::ApprovedRefined { task } => {
+            let from = get(w, *task)?.state;
+            if !matches!(from, S::Proposed | S::Deferred) {
+                return Err(illegal(from, k));
+            }
+            let t = w.tasks.get_mut(task).expect("exists");
+            t.state = S::Queued;
+            t.approved = true;
+            t.explored = true;
+            t.refine = None;
+        }
+        E::RefineMarked { task, mark } => {
+            let from = get(w, *task)?.state;
+            if !matches!(from, S::Proposed | S::Deferred) {
+                return Err(illegal(from, k));
+            }
+            w.tasks.get_mut(task).expect("exists").refine = RefineMark::from_name(mark);
         }
         E::Rejected { task } => {
             let from = get(w, *task)?.state;

@@ -497,6 +497,7 @@ struct TaskDetailPage: View {
                     .font(theme.body()).foregroundStyle(theme.muted).padding(theme.spacingLarge)
             }
         }
+        .releasePlanSheet(model)
     }
 
     static func placeholder(_ r: TaskRow) -> TaskDetailView {
@@ -590,6 +591,7 @@ struct TaskDetailPage: View {
                     .accessibilityIdentifier("detail:diagnosing")
             }
             ActionButtons(model: model, row: r, hasApprovalView: d.hasApproval, failedPage: failedPage)
+            if !compact { AddToReleasePlanButton(model: model, task: r.id) }
             if loading {
                 Text("Loading details…").font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("detail:loading")

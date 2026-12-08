@@ -12,6 +12,14 @@ fn events(t: TaskId, other: TaskId, decision: DecisionId) -> Vec<(&'static str, 
     use EventKind as E;
     vec![
         ("Approved", E::Approved { task: t }),
+        ("ApprovedRefined", E::ApprovedRefined { task: t }),
+        (
+            "RefineMarked",
+            E::RefineMarked {
+                task: t,
+                mark: "refining".into(),
+            },
+        ),
         ("Rejected", E::Rejected { task: t }),
         ("Deferred", E::Deferred { task: t }),
         ("Undeferred", E::Undeferred { task: t }),
@@ -189,6 +197,8 @@ fn expected(from: State, ev: &str) -> Option<State> {
     let live = step || matches!(from, S::Queued | S::NeedsAttention);
     match ev {
         "Approved" if matches!(from, S::Proposed | S::Deferred) => Some(S::Queued),
+        "ApprovedRefined" if matches!(from, S::Proposed | S::Deferred) => Some(S::Queued),
+        "RefineMarked" if matches!(from, S::Proposed | S::Deferred) => Some(from),
         "Rejected" if matches!(from, S::Proposed | S::Deferred) => Some(S::Canceled),
         "Deferred" if from == S::Proposed => Some(S::Deferred),
         "Undeferred" if from == S::Deferred => Some(S::Proposed),
@@ -279,5 +289,5 @@ fn every_state_and_event_pair() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 12 * 29);
+    assert_eq!(checked, 12 * 31);
 }
