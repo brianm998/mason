@@ -52,6 +52,19 @@ public enum LandingCards {
         return (busy, waiting)
     }
 
+    // MARK: masond update drain (#2048)
+
+    /// The card header's "not forming: held for the masond update (since 18:48)", or nil when
+    /// no drain holds the project's batches. Shown whatever else holds it (a freeze too).
+    public static func drainHold(_ c: Mason_V1_ProjectLanding) -> String? {
+        c.drainHold.isEmpty ? nil : c.drainHold
+    }
+
+    /// The page line about a drain holding landing, or nil when none runs.
+    public static func drainLine(_ v: Mason_V1_LandingView) -> String? {
+        v.drain.isEmpty ? nil : v.drain
+    }
+
     // MARK: width
 
     /// Initial width: slightly wider than the left panel.

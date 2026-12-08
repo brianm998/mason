@@ -59,6 +59,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
         ) {
             Text(c.project, style = theme.title())
             if (c.mode.isNotEmpty()) Text(c.mode, style = theme.small(color = theme.muted))
+            LandingCards.drainHold(c)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain:${c.project}")) }
             c.freezes.forEach { f ->
                 Text("Frozen: ${f.reason}", style = theme.body(color = theme.attention))
                 LandingCards.freezeLines(f).forEach { LinkedText(model, it, theme.small(color = theme.muted)) }
