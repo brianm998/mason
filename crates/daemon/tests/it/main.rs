@@ -156,6 +156,7 @@ mod release_provider;
 mod release_runner;
 mod release_version;
 mod releases;
+mod releases_view;
 mod remote_runs;
 mod rename;
 mod repin;

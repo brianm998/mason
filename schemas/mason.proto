@@ -61,6 +61,10 @@ enum ViewKind {
   CPU_HISTORY = 8;
   // The free disk space per volume over `Subscribe.disk_span_ms`; asked for only while the graph shows.
   DISK_HISTORY = 9;
+  // The release trains of a project (#1690); `Subscribe.project` picks it.
+  RELEASES = 10;
+  // One build of a train; `Subscribe.release` picks it.
+  RELEASE = 11;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -85,6 +89,8 @@ message Subscribe {
   repeated string projects = 8;
   // The owner chat session to push `SessionUpdate`s for (0: none). Additive (task 1620).
   uint64 session = 9;
+  // The release build for RELEASE (0: none). Additive (#1690).
+  uint64 release = 10;
 }
 
 message Ping {
@@ -479,6 +485,8 @@ message View {
     EditorView editor = 7;
     CpuHistory cpu_history = 8;
     DiskHistory disk_history = 9;
+    ReleasesView releases = 10;
+    ReleaseView release = 11;
   }
 }
 
@@ -2107,4 +2115,152 @@ message EditorView {
   string selected = 23;
   // This is MASON's own repository: its `.mason/` is protected.
   bool protected = 24;
+}
+
+// ---- releases (#1690) ------------------------------------------------------
+
+enum SetupState {
+  SETUP_UNSPECIFIED = 0;
+  // The project has no release.toml.
+  SETUP_NONE = 1;
+  // A setup is under way.
+  SETUP_SETTING_UP = 2;
+  SETUP_CONFIGURED = 3;
+}
+
+// A build named by version and build number.
+message ReleaseRef {
+  string version = 1;
+  uint64 build = 2;
+  string tag = 3;
+  // When it was created (ms since the epoch); 0 when unknown.
+  uint64 at_ms = 4;
+  uint64 id = 5;
+}
+
+message DraftsSummary {
+  uint32 count = 1;
+  string newest_version = 2;
+  uint64 newest_build = 3;
+}
+
+// The verdict on the default version, for the Release dialog.
+message VersionCheck {
+  bool ok = 1;
+  string rule = 2;
+  string message = 3;
+}
+
+message NextBuild {
+  string default_version = 1;
+  uint64 build = 2;
+  VersionCheck check = 3;
+}
+
+message ReleaseCounts {
+  uint32 since_public = 1;
+  uint32 since_build = 2;
+  uint32 in_flight = 3;
+  uint32 waiting = 4;
+}
+
+message ReleaseNow {
+  bool enabled = 1;
+  string reason = 2;
+}
+
+message PlanProgress {
+  uint32 done = 1;
+  uint32 total = 2;
+  string label = 3;
+}
+
+message TrainReleases {
+  string name = 1;
+  SetupState setup = 2;
+  ReleaseRef last_public = 3;
+  DraftsSummary drafts = 4;
+  uint32 superseded = 5;
+  NextBuild next = 6;
+  ReleaseCounts counts = 7;
+  // `idle`, `running` or `failed`.
+  string phase = 8;
+  // One line of outlook; empty until #1699.
+  string outlook = 9;
+  repeated string triggers = 10;
+  PlanProgress plan = 11;
+  ReleaseNow release_now = 12;
+  // Why the numbers are missing, when they are.
+  string problem = 13;
+}
+
+message ReleasesView {
+  string project = 1;
+  SetupState setup = 2;
+  repeated TrainReleases trains = 3;
+  string problem = 4;
+}
+
+message ReleaseStepView {
+  string name = 1;
+  // `started`, `done`, `failed` or `skipped`.
+  string state = 2;
+  uint64 started_ms = 3;
+  uint64 elapsed_ms = 4;
+  // The typical time of this step over earlier builds (0: no history).
+  uint64 typical_ms = 5;
+  string reason = 6;
+}
+
+message ReleaseRunView {
+  string step = 1;
+  string provider = 2;
+  string run_id = 3;
+  string url = 4;
+}
+
+message ReleaseArtifactView {
+  string name = 1;
+  string location = 2;
+}
+
+message ReleaseErrors {
+  repeated string messages = 1;
+  // The next safe action, in words.
+  string next_action = 2;
+}
+
+message ReleaseHistoryRow {
+  string version = 1;
+  repeated ReleaseRef builds = 2;
+  // The build of this version that is public (0: none).
+  uint64 public_build = 3;
+}
+
+message ReleaseView {
+  string project = 1;
+  string train = 2;
+  uint64 id = 3;
+  string version = 4;
+  uint64 build = 5;
+  string tag = 6;
+  // `draft`, `public`, `superseded`, `discarded` or `failed`.
+  string visibility = 7;
+  // The outcome's name; empty while the build runs.
+  string outcome = 8;
+  repeated ReleaseStepView steps = 9;
+  repeated ReleaseRunView runs = 10;
+  repeated ReleaseArtifactView artifacts = 11;
+  repeated string log_tail = 12;
+  ReleaseErrors errors = 13;
+  string notes = 14;
+  bool notes_edited = 15;
+  string draft_url = 16;
+  uint32 landed = 17;
+  uint32 incoming = 18;
+  string base_sha = 19;
+  repeated ReleaseHistoryRow history = 20;
+  uint64 created_ms = 21;
+  // False when no build has this id.
+  bool found = 22;
 }

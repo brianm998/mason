@@ -862,6 +862,30 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.releases-page]
+description = "The Releases page: per train the setup state, last public release, drafts, next build, counts, phase and Release now (ViewKind RELEASES; the daemon computes it, the client only draws it)"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by #1691 and #1701 first; the Android phone app follows (release series, #1682)"
+
+[feature.release-page]
+description = "The Release page for one build: steps with elapsed and typical times, CI runs, log tail, artifacts, errors with the next safe action, notes and the train's history (ViewKind RELEASE)"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by #1691 and #1702 first; the Android phone app follows (release series, #1682)"
+
+[feature.releases-sidebar-page]
+description = "A Releases entry in the sidebar's pages list, opening the Releases page"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by #1691 and #1701 first; the Android phone app follows (release series, #1682)"
+
 [feature.providers-page]
 description = "The Providers screen: a card per LLM account (adapter and model, price category, tier and speed given and measured, availability, costing-extra badge, usage windows, sessions), pause or resume, drag to reorder priority, the spend policy with a switch, a + dialog to add an account (adapter, install and login, billing, keys, Test, Save), and a Move to another provider button on a task waiting at a limit"
 swift = "done"
