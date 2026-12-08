@@ -4993,6 +4993,17 @@ fn narrow_units_for_step(
     Some(StepNarrow::Run(Box::new(s), note, None))
 }
 
+/// A run that ended red as vacuous: no test executed.
+fn narrow_vacuous(r: &SuiteRun) -> bool {
+    matches!(
+        r,
+        SuiteRun::Product {
+            red: Some((RedKind::Vacuous, _)),
+            ..
+        }
+    )
+}
+
 /// Why nothing runs for a suite whose pick is empty and which has no smoke units.
 fn whole_later_why(
     n: &mason_testing::Narrow,
@@ -5889,6 +5900,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         // Only the tests this change needs, when the suite says how (s386). The landing batch
         // runs it whole.
         let red_names = reds.get(&name);
+        let whole_suite = suite.clone();
         let (suite, groups) = match narrow_step(c, &suite, since.as_ref(), red_names, fail_first) {
             StepNarrow::Run(narrowed, note, groups) => {
                 // Said in the closing note too: a narrowed green is not the whole suite's.
@@ -6249,7 +6261,36 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 red_first = phased.red_first;
                 details.extend(phased.notes.iter().cloned());
                 notes.extend(phased.notes);
-                phased.ran
+                let mut ran = phased.ran;
+                // A narrowed run that executed no tests (the pick was a base class, say) says
+                // nothing about the change: run the suite whole once instead of going red.
+                if suite.narrowed
+                    && groups.is_none()
+                    && follow_up.is_none()
+                    && whole_suite.narrow.is_some()
+                    && !whole_suite.narrowed
+                    && narrow_vacuous(&ran)
+                {
+                    let note = format!(
+                        "{name}: the narrowed filters matched no tests (`{}`); ran {name} whole",
+                        suite.command
+                    );
+                    details.push(note.clone());
+                    notes.push(note);
+                    let mut again = who.clone();
+                    again.id_prefix.push('w');
+                    ran = run_suite(
+                        &again,
+                        &c.project.path,
+                        &lock,
+                        &c.def,
+                        &whole_suite,
+                        &c.wt,
+                        &tree,
+                        &mut on_wait,
+                    );
+                }
+                ran
             }
         };
         let red = matches!(ran, SuiteRun::Product { .. });

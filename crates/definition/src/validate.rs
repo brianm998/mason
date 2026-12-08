@@ -130,6 +130,7 @@ pub fn warnings(def: &Definition, caps: &Capabilities) -> Vec<Problem> {
     review_after_test(def, &mut w);
     dead_empty_impact_entries(def, &mut w);
     pytest_names(def, &mut w);
+    never_without_smoke(def, &mut w);
     w
 }
 
@@ -163,6 +164,20 @@ fn review_after_test(def: &Definition, w: &mut Vec<Problem>) {
             w.push(Problem::new(
                 format!("step.{}", r.name),
                 "a review red re-runs the test step; put review before test",
+            ));
+        }
+    }
+}
+
+/// A `whole_later` suite with `narrow_never` but no `narrow_smoke`: a `narrow_never` hit runs
+/// the suite whole in the test step, since there are no smoke units to run beside the pick.
+fn never_without_smoke(def: &Definition, w: &mut Vec<Problem>) {
+    for s in &def.testing.suites {
+        let Some(n) = &s.narrow else { continue };
+        if s.whole_later.is_some() && !n.never.is_empty() && n.smoke.is_empty() {
+            w.push(Problem::new(
+                format!("suite.{}.narrow_smoke", s.name),
+                "the suite has `whole_later` and `narrow_never` but no `narrow_smoke`: a changed `narrow_never` path runs it whole in the test step (narrowing is not trusted there); list smoke units to run only those and the pick instead",
             ));
         }
     }
