@@ -2989,7 +2989,7 @@ struct BatchInfo {
 /// stuck, and whose length depends on what is run (whole suite, narrowed or cached), so a
 /// usual time would not match.
 fn has_run_to_watch(phase: &str) -> bool {
-    matches!(phase, "verifying" | "red")
+    matches!(phase, "verifying" | "red" | "promoting")
 }
 
 /// When the batch entered the phase it is in.
@@ -3076,11 +3076,16 @@ struct BatchState {
 /// With no history, a batch is stuck after this long in one phase.
 const STUCK_NO_HISTORY_MS: u64 = 30 * 60_000;
 
+/// No phase is called stuck before this long, whatever its usual stay (a promote takes seconds).
+const STUCK_FLOOR_MS: u64 = 10 * 60_000;
+
 /// When a batch with no run to watch counts as stuck in its phase: three times the usual time
 /// there, or 30 minutes without history. A batch running suites is judged by its runs' own
 /// progress instead ([`crate::batch_progress`]).
 fn stuck_after(typical_ms: Option<u64>) -> u64 {
-    typical_ms.map_or(STUCK_NO_HISTORY_MS, |t| t.saturating_mul(3))
+    typical_ms.map_or(STUCK_NO_HISTORY_MS, |t| {
+        t.saturating_mul(3).max(STUCK_FLOOR_MS)
+    })
 }
 
 /// The durations of every finished batch's stay in `phase`, from the recorded entries: a stay
@@ -3128,7 +3133,7 @@ fn member_standing(phase: &str, task: u64, landed: &[u64], parked: &[u64]) -> St
             "merged" => "integrating",
             "verifying" => "verifying",
             "red" => "verifying, red batch",
-            "promoting" => "landing",
+            "promoting" => "pushing",
             "landed" => "landed",
             _ => "forming",
         }
@@ -3232,6 +3237,15 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     } else {
         ("ok", String::new())
     };
+    // A promoting batch says which step it is in and what it chases.
+    let text = match f
+        .run
+        .and_then(|r| r.promote.as_ref())
+        .filter(|_| f.phase == "promoting")
+    {
+        Some(p) => format!("{text}: {}", p.words()),
+        None => text,
+    };
     let phase_words = text.clone();
     let text = match f.run {
         Some(run) if !run.suites.is_empty() => {
@@ -3265,7 +3279,7 @@ fn batch_phase(phase: &str) -> (u32, &'static str) {
     match phase {
         "merged" => (1, "integrating"),
         "verifying" | "red" => (2, "running suites"),
-        "promoting" => (3, "landing"),
+        "promoting" => (3, "pushing"),
         "landed" => (LANDING_PHASES, "landed"),
         _ => (0, "forming"),
     }
@@ -3771,13 +3785,64 @@ mod batch_state_tests {
 
     #[test]
     fn a_batch_verifying_past_stuck_after_is_stuck() {
-        let limit = stuck_after(Some(60_000));
-        assert_eq!(limit, 180_000);
-        let s = batch_state(&facts("verifying", "", 1, limit + 1, Some(60_000)));
+        // A phase with a long usual stay: three times it.
+        let limit = stuck_after(Some(300_000));
+        assert_eq!(limit, 900_000);
+        let s = batch_state(&facts("merged", "", 1, limit + 1, Some(300_000)));
         assert_eq!(s.severity, "stuck");
-        let s = batch_state(&facts("verifying", "", 1, limit - 1, Some(60_000)));
+        let s = batch_state(&facts("merged", "", 1, limit - 1, Some(300_000)));
         assert_eq!(s.severity, "ok");
         assert_eq!(stuck_after(None), 30 * 60_000);
+    }
+
+    #[test]
+    fn stuck_after_never_yields_under_the_floor() {
+        for t in [0, 1, 5_000, 60_000, STUCK_FLOOR_MS / 3] {
+            assert!(stuck_after(Some(t)) >= STUCK_FLOOR_MS, "{t}");
+        }
+        let s = batch_state(&facts("merged", "", 1, STUCK_FLOOR_MS + 1, Some(3_000)));
+        assert!(s.reason.contains("limit 10 min"), "{}", s.reason);
+        assert!(!s.reason.contains("limit 0 min"));
+    }
+
+    #[test]
+    fn a_promoting_batch_names_its_fold_and_is_not_stuck_while_a_fold_run_waits() {
+        let now = ENTERED + 35 * MIN;
+        let mut run = run_on(Host::GitHub("o/r".into()));
+        run.id = "b1010-r2-fold-lint-lint1".into();
+        run.name = "lint".into();
+        let mut l = live(run, &records(ENTERED, 0), &[]);
+        l.last_progress_ms = now - MIN;
+        l.promote = Some(crate::batch_progress::Promote {
+            step: "re-checking".into(),
+            fold: 3,
+            commits: vec!["abc1234 Fix a thing".into()],
+            moved: 3,
+            counted: 1,
+            uncounted: 2,
+            at_ms: now - MIN,
+        });
+        let s = batch_state(&BatchFacts {
+            run: Some(&l),
+            now,
+            ..facts("promoting", "", 2, 35 * MIN, None)
+        });
+        assert_ne!(s.severity, "stuck", "{}", s.reason);
+        assert!(
+            s.text.starts_with("pushing: develop moved (3 commits"),
+            "{}",
+            s.text
+        );
+        assert!(s.text.contains("abc1234 Fix a thing"), "{}", s.text);
+        assert!(s.text.contains("lint"), "{}", s.text);
+        assert!(!s.text.contains("landing"));
+        assert!(!s.reason.contains("limit 0"));
+    }
+
+    #[test]
+    fn a_promoting_batch_lists_its_tasks_as_pushing() {
+        assert_eq!(member_standing("promoting", 1, &[], &[]), "pushing");
+        assert_eq!(batch_phase("promoting").1, "pushing");
     }
 
     #[test]
