@@ -1206,7 +1206,15 @@ fn deliver(d: &Daemon, task: TaskId, v: Verdict) {
 /// batch unfinished for the whole pause (#2014).
 pub fn abandon_left_behind(d: &Arc<Daemon>) {
     for p in d.projects().into_values() {
-        for b in d.store.batches(Some(p.id.as_str()), 50).unwrap_or_default() {
+        abandon_project_left_behind(d, p.id.as_str());
+    }
+}
+
+/// One project's share of [`abandon_left_behind`]. The coordinator's first pass repeats it:
+/// nothing but a coordinator starts a batch, so only a dead daemon's rows are unfinished then.
+fn abandon_project_left_behind(d: &Arc<Daemon>, pid: &str) {
+    {
+        for b in d.store.batches(Some(pid), 50).unwrap_or_default() {
             if b.finished_at.is_none() {
                 let tasks: Vec<u64> = b
                     .tasks
@@ -1224,7 +1232,7 @@ pub fn abandon_left_behind(d: &Arc<Daemon>) {
         }
         // The abandoned batches' results are thrown away: stop their step hosts, which would
         // otherwise run on for ever holding test worlds.
-        for id in d.store.abandon_batches(&p.id, now_ms()).unwrap_or_default() {
+        for id in d.store.abandon_batches(pid, now_ms()).unwrap_or_default() {
             d.stop_hosts(&format!("b{id}-"));
         }
     }
@@ -1250,8 +1258,10 @@ fn coordinate(weak: &Weak<Daemon>, pid: ProjectId, first: &mut bool, last: &mut 
         return false;
     };
     if std::mem::take(first) {
-        // Batches from a daemon that died were abandoned at start (`abandon_left_behind`).
-        if d.project(pid).is_some() {
+        // Batches from a daemon that died were abandoned at start (`abandon_left_behind`);
+        // repeated here for a project registered since.
+        if let Some(p) = d.project(pid) {
+            abandon_project_left_behind(&d, p.id.as_str());
             let _ = d
                 .store
                 .prune_batch_runs(now_ms().saturating_sub(2 * 24 * 3600 * 1000));
