@@ -309,6 +309,13 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
                 "skills": crate::skills::invoked(&d.task_dir(t.id), r.id.0),
             }))
             .collect::<Vec<_>>());
+        // Who ran each step: account, adapter, model as reported, tokens, cost, time (task 1646).
+        v["step_providers"] = serde_json::to_value(crate::usage::step_tokens(
+            d,
+            t.id.0,
+            crate::daemon::now_ms() / 1000,
+        ))
+        .unwrap_or(Value::Null);
         // What each run said it tried and gave up (task 1128), newest first.
         v["tried"] = json!(crate::tried::rounds(&d.task_dir(t.id))
             .iter()
@@ -2692,7 +2699,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         {
                             None => json!("whole suite"),
                             Some(mason_core::full_test::Gate::Narrow) => json!("narrowed to the batch's tests; the scheduled full test is the backstop"),
-                            Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the ticketed reds of the last full test: {}", mason_core::full_test::backing_text(&red))),
+                            Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the red tests of the last full test: {}", mason_core::full_test::backing_text(&red))),
                             Some(mason_core::full_test::Gate::Whole(why) | mason_core::full_test::Gate::WholeUntilNewer(why)) => json!(format!("whole suite: {why}")),
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
@@ -4200,6 +4207,41 @@ async fn usage_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
     Ok(Json(v))
 }
 
+/// What MASON measured on each account's steps over `?days=` (default 14), as proto3 JSON.
+async fn provider_stats(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let days = match q.get("days") {
+        None => crate::provider_stats::DEFAULT_DAYS,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "days must be a positive number",
+                ))
+            }
+        },
+    };
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            let s = crate::provider_stats::view(&d2, now_ms() / 1000, days).ok_or_else(|| {
+                fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the store cannot be read",
+                )
+            })?;
+            serde_json::to_value(&s)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
 async fn pauses_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
     let (rows, lift) = d
@@ -5538,6 +5580,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/resume", post(pause_clear))
         .route("/pauses", get(pauses_list))
         .route("/usage", get(usage_status))
+        .route("/provider/stats", get(provider_stats))
         .route("/alerts", get(alerts_list))
         .route("/alerts/ack", post(alert_ack_body))
         .route("/alerts/{key}/ack", post(alert_ack))
