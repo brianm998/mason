@@ -12,6 +12,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 grep -q '^Summary: ' docs/stages/s1801.md
-grep -q 'MASON creates the draft' docs/releases.md
+grep -q 'MASON creates it; workflows only upload' docs/releases.md
 cargo test -q -p mason-daemon --test it release_runner::exit_ -- --test-threads 1
 echo "OK s1801"
