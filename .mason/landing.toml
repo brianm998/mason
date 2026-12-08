@@ -22,8 +22,10 @@ parallel = 1
 # another full CI run, and the queue never drained. Batches now keep their narrowed selection past a
 # red or old full test (plus the red tests when jobs are on record) and never request a full test:
 # the nightly one (01:00) is the backstop.
-narrow_past_red   = true
-request_full_test = false
+# Commented out until a daemon at 53d15a71b or later is live: older daemons refuse unknown keys and
+# stop mason landing (2026-12-07, owner approved).
+# narrow_past_red   = true
+# request_full_test = false
 
 # What proves a change before it reaches `develop`: the whole workspace suite over the batch's
 # union (the impact map still picks the swift/compose suites for their paths only, and picks
