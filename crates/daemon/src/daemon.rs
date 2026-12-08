@@ -467,6 +467,12 @@ impl Daemon {
                 crate::shed::spawn(&d);
             }
             d.recover();
+            // Recovered steps have been started; a takeover that led here is over (#2087).
+            let _ = std::fs::remove_file(
+                d.cfg
+                    .data_dir
+                    .join(mason_adapter_api::contract::TAKEOVER_MARKER),
+            );
             crate::landing::abandon_left_behind(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();

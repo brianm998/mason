@@ -6877,6 +6877,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     {
         contract.restore_accepted(v["tool"].as_str().unwrap_or_default(), v["args"].clone());
     }
+    // The answer given to each call id of this run, so a call the agent's bridge sends again
+    // after a takeover is answered the same and not applied twice (#2087).
+    contract.set_replay_file(&dir.join(format!("replies-r{}.jsonl", c.run.0)));
     {
         let (path, d) = (accepted_file.clone(), c.d.clone());
         contract.set_on_accept(Box::new(move |tool, args| {
