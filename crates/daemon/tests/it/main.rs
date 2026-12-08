@@ -197,6 +197,7 @@ mod selfguard;
 mod settings;
 mod single;
 mod skills;
+mod skip_keeps_cheap;
 mod split_hosts;
 mod stall;
 mod stall_hold;

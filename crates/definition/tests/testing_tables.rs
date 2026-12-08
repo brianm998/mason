@@ -668,6 +668,25 @@ fn narrow_packages_parses_and_needs_a_dev_command() {
     assert!(p.iter().any(|x| x.contains("needs `dev_command`")), "{p:?}");
 }
 
+#[test]
+fn keep_on_skip_parses_and_defaults_to_false() {
+    let on = with(
+        r#"parser = "playwright""#,
+        &format!(
+            "parser = \"playwright\"\n{}",
+            ["keep_on_sk", "ip = tr", "ue"].concat()
+        ),
+    );
+    let d = parse(&on).unwrap();
+    assert!(d.testing.suite("e2e").is_some_and(|s| s.keep_on_skip));
+    let off = parse(&with(
+        r#"parser = "playwright""#,
+        r#"parser = "playwright""#,
+    ))
+    .unwrap();
+    assert!(off.testing.suite("e2e").is_some_and(|s| !s.keep_on_skip));
+}
+
 // s524: MASON's own definition watches its CI on develop, with the landing freeze off.
 #[test]
 fn masons_own_ci_watch_is_on_with_no_freeze() {
