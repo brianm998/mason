@@ -132,6 +132,7 @@ pub mod prompts;
 pub mod prompts_eval;
 pub mod proposals;
 pub mod protect;
+pub mod provider_api;
 pub mod provider_stats;
 pub mod providers;
 pub mod proxy;

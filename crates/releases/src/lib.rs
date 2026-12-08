@@ -10,7 +10,11 @@
 //! There is no publish option anywhere in the file. Destinations are private only, and
 //! `parse` refuses anything that would make a build public.
 
+<<<<<<< HEAD
 pub mod announce;
+=======
+pub mod accounting;
+>>>>>>> origin/develop
 pub mod config;
 pub mod downloads;
 pub mod history;

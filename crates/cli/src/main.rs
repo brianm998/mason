@@ -55,6 +55,7 @@ mod phases;
 mod progress;
 mod prompts;
 mod provider_bench;
+mod provider_cmd;
 mod provider_test;
 mod release;
 mod remote;
@@ -227,6 +228,8 @@ mason: command-line client for the MASON pipeline
   mason lan status                    whether LAN access is on, its port and certificate fingerprint
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
+  mason provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME
+                                      the provider accounts in the owner's order; changes apply without a restart
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
@@ -729,7 +732,7 @@ fn main() {
     if cmd == "provider"
         && !matches!(
             a.rest.first().map(String::as_str),
-            Some("pause" | "resume" | "stats")
+            Some("pause" | "resume" | "stats" | "list" | "order" | "add" | "remove" | "adapters")
         )
     {
         exit(provider_test::run(
@@ -1871,6 +1874,19 @@ fn main() {
                 return println!("{r:#}");
             }
             print!("{}", provider_stats_text(&r));
+        }
+        "provider"
+            if matches!(
+                a.peek_pos(),
+                Some("list" | "order" | "add" | "remove" | "adapters")
+            ) =>
+        {
+            let rest = std::mem::take(&mut a.rest);
+            match provider_cmd::run(&d, rest, json_out) {
+                Ok(0) => {}
+                Ok(n) => exit(n),
+                Err(e) => die(&e),
+            }
         }
         "account" | "provider" => {
             let sub = a.pos().unwrap_or_else(|| {
