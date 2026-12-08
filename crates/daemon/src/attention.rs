@@ -1763,6 +1763,7 @@ mod tests {
             explore_returns: 0,
             approved: false,
             force_explore: false,
+            refine: None,
             started_at: None,
         }
     }

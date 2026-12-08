@@ -28,6 +28,7 @@ class ReleasesPageTest {
         @Suppress("UNCHECKED_CAST")
         val one = Codec.body(parts.getValue("releases") as Map<String, Any?>)
         val m = MonitorModel()
+        m.isOwner = true
         m.project = "app"
         m.releases = Codec.message(one, View::class.java)!!.releases!!
         return m

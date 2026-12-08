@@ -26,13 +26,31 @@ pub const NOTE_STEP: &str = "note";
 
 /// Append a note with its kind (`owner`, later `refine` and `reporter`) and who wrote it.
 pub fn append_as(dir: &Path, at_ms: u64, step: &str, note: &str, kind: &str, by: &str) {
+    append_with(dir, at_ms, step, note, kind, by, Value::Null);
+}
+
+/// [`append_as`] with `extra` (an object) merged into the line: a refine note's verdict.
+pub fn append_with(
+    dir: &Path,
+    at_ms: u64,
+    step: &str,
+    note: &str,
+    kind: &str,
+    by: &str,
+    extra: Value,
+) {
     let note = note.trim();
     if note.is_empty() {
         return;
     }
     let _ = std::fs::create_dir_all(dir);
-    let line =
-        json!({"at_ms": at_ms, "step": step, "note": note, "kind": kind, "by": by}).to_string();
+    let mut v = json!({"at_ms": at_ms, "step": step, "note": note, "kind": kind, "by": by});
+    if let Some(m) = extra.as_object() {
+        for (k, x) in m {
+            v[k] = x.clone();
+        }
+    }
+    let line = v.to_string();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -65,10 +83,11 @@ pub fn block(dir: &Path) -> Option<String> {
 }
 
 pub fn render(notes: &[Value]) -> Option<String> {
-    // A reporter's words are outside text: they are never in the owner section.
+    // A reporter's words are outside text, and a refine's brief is a model's: neither is in the
+    // owner section.
     let notes: Vec<&Value> = notes
         .iter()
-        .filter(|n| n["kind"].as_str() != Some("reporter"))
+        .filter(|n| !matches!(n["kind"].as_str(), Some("reporter" | "refine")))
         .collect();
     if notes.is_empty() {
         return None;

@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Refine (#1749): a read-only, light-tier session that reads a proposed task from the tracker,
+//! every note on it, the open tasks and issues, and the code, and says what the task needs
+//! (`submit_brief`): `needs_owner` (nobody can act on it yet), `ready` (one task will do) or
+//! `split` (clear, but several tasks). It never changes the task's state: the brief is a note of
+//! kind `refine` plus `brief.json` in the task's folder, and an activity marker on the task
+//! (`refining`, `needs_owner`, `refined`, `split_proposed`). A failed session has no effect but a
+//! count; two in a row end in `needs_owner`, so a broken refine never leaves an issue stuck.
+//!
+//! A brief is trusted only after the owner approves it: approving a `ready` task writes the
+//! brief as `plan.json` (the explore step's own shape) and the task skips exploring.
+//!
+//! When it runs on its own: once for every proposed task that came from the tracker, again
+//! `refine_quiet_s` after the last edit, owner note or reporter reply, at most `refine_max`
+//! times in all (the count is in the store, so a restart never resets it). The deadline is
+//! checked on the tracker poll with the clock the poll passes in.
+
+use crate::config::{RefineMode, TrackerCfg};
+use crate::daemon::{now_ms, Daemon};
+use mason_adapter_api::contract::{ContractHandle, NoChecks};
+use mason_adapter_api::{SessionSpec, StepKind};
+use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+use mason_core::*;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The current brief: `{at_ms, basis_ms, run, verdict, brief, approved}`.
+pub const BRIEF_FILE: &str = "brief.json";
+/// Every brief, oldest first, one JSON object per line.
+const HISTORY_FILE: &str = "briefs.jsonl";
+/// When the issue's title or body was last edited in the tracker, in ms.
+const EDIT_FILE: &str = "refine-edit";
+/// Sessions that failed in a row since the last brief.
+const FAILS_FILE: &str = "refine-fails";
+
+/// Refines in flight at once; the rest wait for the next tick.
+const MAX_IN_FLIGHT: usize = 2;
+
+static IN_FLIGHT: Mutex<Option<HashSet<(String, u64)>>> = Mutex::new(None);
+
+fn flight_key(d: &Daemon, task: u64) -> (String, u64) {
+    (d.cfg.data_dir.to_string_lossy().into_owned(), task)
+}
+
+fn in_flight(d: &Daemon, task: u64) -> bool {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&flight_key(d, task)))
+}
+
+/// Take the place for `task`; false when it is taken or too many run.
+fn enter(d: &Daemon, task: u64) -> bool {
+    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(HashSet::new);
+    let mine = d.cfg.data_dir.to_string_lossy().into_owned();
+    if set.iter().filter(|(p, _)| *p == mine).count() >= MAX_IN_FLIGHT {
+        return false;
+    }
+    set.insert(flight_key(d, task))
+}
+
+fn leave(d: &Daemon, task: u64) {
+    if let Some(s) = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        s.remove(&flight_key(d, task));
+    }
+}
+
+// ---- the stored brief -----------------------------------------------------------------------
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn write_json(path: &Path, v: &Value) -> bool {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, path).is_ok()
+}
+
+/// The current brief of the task whose folder is `dir`.
+pub fn current(dir: &Path) -> Option<Value> {
+    read_json(&dir.join(BRIEF_FILE))
+}
+
+/// Every brief the task has had, oldest first.
+pub fn history(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join(HISTORY_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// The issue's title or body was edited in the tracker at `at_ms`.
+pub fn note_edit(d: &Daemon, task: TaskId, at_ms: u64) {
+    let dir = d.task_dir(task);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(EDIT_FILE), at_ms.to_string());
+}
+
+/// When the inputs of a brief last changed: the issue's last edit, or the last owner note or
+/// reporter reply. A brief made after it is current.
+pub fn stamp(dir: &Path) -> u64 {
+    let edit = std::fs::read_to_string(dir.join(EDIT_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let note = crate::ownernotes::list(dir)
+        .iter()
+        .filter(|n| matches!(n["kind"].as_str(), None | Some("owner" | "reporter")))
+        .filter_map(|n| n["at_ms"].as_u64())
+        .max()
+        .unwrap_or(0);
+    edit.max(note)
+}
+
+/// Whether the current brief was made before the inputs last changed.
+pub fn stale(dir: &Path) -> bool {
+    current(dir).is_some_and(|b| stamp(dir) > b["basis_ms"].as_u64().unwrap_or(0))
+}
+
+fn fails(dir: &Path) -> u32 {
+    std::fs::read_to_string(dir.join(FAILS_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn set_fails(dir: &Path, n: u32) {
+    if n == 0 {
+        let _ = std::fs::remove_file(dir.join(FAILS_FILE));
+    } else {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join(FAILS_FILE), n.to_string());
+    }
+}
+
+fn list_of(v: &Value, key: &str) -> Vec<String> {
+    v[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The one line a brief is listed by.
+pub fn summary_line(verdict: &str, brief: &Value) -> String {
+    let first = |k: &str| {
+        brief[k]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match verdict {
+        "needs_owner" => first("why"),
+        "split" => format!(
+            "{} ({} parts)",
+            first("summary"),
+            brief["parts"].as_array().map_or(0, Vec::len)
+        ),
+        _ => first("summary"),
+    }
+}
+
+/// A brief as the text of its note.
+pub fn note_text(verdict: &str, brief: &Value) -> String {
+    let s = |k: &str| brief[k].as_str().unwrap_or("").trim().to_string();
+    let bullets = |k: &str| {
+        list_of(brief, k)
+            .iter()
+            .map(|q| format!("- {q}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match verdict {
+        "needs_owner" => {
+            let mut t = format!("Refine: needs you. {}", s("why"));
+            if let Some(n) = brief["duplicate_of"].as_u64() {
+                t.push_str(&format!("\nLikely a duplicate of #{n}."));
+            }
+            if !list_of(brief, "questions_for_owner").is_empty() {
+                t.push_str(&format!("\nQuestions for the owner:\n{}", bullets("questions_for_owner")));
+            }
+            if !list_of(brief, "questions_for_reporter").is_empty() {
+                t.push_str(&format!(
+                    "\nQuestions for the reporter:\n{}",
+                    bullets("questions_for_reporter")
+                ));
+            }
+            t
+        }
+        "split" => {
+            let parts: Vec<String> = brief["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, p)| {
+                    format!(
+                        "{}. {} (exit test: {})",
+                        i + 1,
+                        p["title"].as_str().unwrap_or("").trim(),
+                        p["exit_test"].as_str().unwrap_or("").trim()
+                    )
+                })
+                .collect();
+            format!(
+                "Refine: split into {} parts. {}\n{}",
+                parts.len(),
+                s("why_split"),
+                parts.join("\n")
+            )
+        }
+        _ => format!(
+            "Refine: ready. {}\nProblem: {}\nCause: {}\nChange: {}\nTouches: {}\nExit test: {}\nSize: {}, risk: {}, priority: {}",
+            s("summary"),
+            s("problem"),
+            s("cause"),
+            s("change"),
+            list_of(brief, "touches").join(", "),
+            s("exit_test"),
+            s("size"),
+            s("risk"),
+            s("priority"),
+        ),
+    }
+}
+
+/// The plan a `ready` brief becomes, in the explore step's own submission shape
+/// (`submit_plan`): `summary`, `files`, `approach`, `acceptance_criteria`.
+pub fn plan_of(brief: &Value) -> Value {
+    let s = |k: &str| brief[k].as_str().unwrap_or("").trim().to_string();
+    let exit = s("exit_test");
+    json!({
+        "summary": format!("{}\n\nProblem: {}", s("summary"), s("problem")).trim().to_string(),
+        "files": list_of(brief, "touches"),
+        "approach": format!("1. Cause: {}\n2. Change: {}", s("cause"), s("change")),
+        "acceptance_criteria": [{
+            "criterion": format!("The change the brief describes is done: {}", s("summary")),
+            "check": exit,
+        }],
+    })
+}
+
+// ---- approving ------------------------------------------------------------------------------
+
+/// What approving a proposed task should do about its brief.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Approval {
+    /// Approve as usual: explore runs.
+    Plain,
+    /// The current brief says `ready`: approve with explore skipped; the plan is written.
+    Refined,
+    /// The brief is out of date; it must be refined again first.
+    Stale,
+}
+
+/// Decide how an approval without `--explore` goes.
+pub fn approval(dir: &Path) -> Approval {
+    let Some(b) = current(dir) else {
+        return Approval::Plain;
+    };
+    if b["verdict"].as_str() != Some("ready") {
+        return Approval::Plain;
+    }
+    if stale(dir) {
+        Approval::Stale
+    } else {
+        Approval::Refined
+    }
+}
+
+/// Write the current `ready` brief as the task's plan and mark it approved. The plan is
+/// written before the approval event, so no step ever sees the task without it.
+pub fn write_plan(dir: &Path) -> Result<(), String> {
+    let mut b = current(dir).ok_or("the task has no brief")?;
+    let plan = plan_of(&b["brief"]);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if !write_json(&dir.join("plan.json"), &plan) {
+        return Err("plan.json could not be written".into());
+    }
+    b["approved"] = json!(true);
+    if !write_json(&dir.join(BRIEF_FILE), &b) {
+        return Err("the brief could not be marked approved".into());
+    }
+    Ok(())
+}
+
+// ---- when to run ----------------------------------------------------------------------------
+
+/// The tasks of project `pid` whose refine is due at `now_ms`, for `cfg`.
+pub fn due(d: &Arc<Daemon>, pid: ProjectId, cfg: &TrackerCfg, now_ms: u64) -> Vec<u64> {
+    if cfg.refine == RefineMode::Off {
+        return vec![];
+    }
+    let Some(p) = d.project(pid) else {
+        return vec![];
+    };
+    let Ok(w) = d.world() else { return vec![] };
+    let mut out = vec![];
+    for row in d.store.tracker_items(&p.id).unwrap_or_default() {
+        let Some(t) = w.tasks.get(&TaskId(row.task)) else {
+            continue;
+        };
+        if t.project != pid || t.state != State::Proposed || !row.open {
+            continue;
+        }
+        if in_flight(d, row.task) {
+            continue;
+        }
+        let dir = d.task_dir(t.id);
+        let (auto_runs, _) = d.store.intake_refine(&p.id, row.number).unwrap_or((0, 0));
+        let st = stamp(&dir);
+        match current(&dir) {
+            None => {
+                if auto_runs >= cfg.refine_max {
+                    cap_reached(d, t.id, pid, &p.id, row.number, st, now_ms);
+                } else {
+                    out.push(row.task);
+                }
+            }
+            Some(b) => {
+                let basis = b["basis_ms"].as_u64().unwrap_or(0);
+                // Changed since the brief, and quiet for refine_quiet_s since the last change.
+                if st > basis && now_ms >= st.saturating_add(cfg.refine_quiet_s * 1000) {
+                    if auto_runs >= cfg.refine_max {
+                        cap_reached(d, t.id, pid, &p.id, row.number, st, now_ms);
+                    } else {
+                        out.push(row.task);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The cap on automatic runs is used up: the task says so, once, and waits for a manual refine.
+fn cap_reached(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    pid: ProjectId,
+    project: &str,
+    number: u64,
+    basis: u64,
+    now_ms: u64,
+) {
+    let dir = d.task_dir(task);
+    if current(&dir).is_some_and(|b| b["capped"].as_bool() == Some(true)) {
+        return;
+    }
+    let brief = json!({
+        "verdict": "needs_owner",
+        "why": "automatic refines used up; run `mason task refine` to refine it again",
+        "questions_for_owner": ["Decide on this issue yourself, or refine it again by hand."],
+    });
+    store_brief(
+        d,
+        task,
+        pid,
+        project,
+        number,
+        now_ms,
+        basis,
+        "needs_owner",
+        brief,
+        json!({"capped": true}),
+    );
+}
+
+/// Look at the project's proposed tasks and start a refine for each one that is due. Called on
+/// every tracker poll, with the poll's clock.
+pub fn tick(d: &Arc<Daemon>, pid: ProjectId, cfg: &TrackerCfg, now_ms: u64) -> Vec<u64> {
+    let tasks = due(d, pid, cfg, now_ms);
+    let mut started = vec![];
+    for t in tasks {
+        if !enter(d, t) {
+            continue;
+        }
+        started.push(t);
+        let d2 = d.clone();
+        std::thread::spawn(move || {
+            let _ = run_inner(&d2, TaskId(t), true, now_ms, None);
+            leave(&d2, t);
+        });
+    }
+    started
+}
+
+/// Refine `task` now and wait for the result (the owner asked: `mason task refine`). Manual
+/// runs are not counted against the cap. Returns the verdict.
+pub fn run_manual(d: &Arc<Daemon>, task: TaskId, note: Option<&str>) -> Result<String, String> {
+    if !enter(d, task.0) {
+        return Err(format!("task #{} is being refined already", task.0));
+    }
+    let r = run_inner(d, task, false, now_ms(), note);
+    leave(d, task.0);
+    r
+}
+
+/// Start a manual refine in the background; false when one is running.
+pub fn spawn_manual(d: &Arc<Daemon>, task: TaskId, note: Option<String>) -> bool {
+    if !enter(d, task.0) {
+        return false;
+    }
+    let d2 = d.clone();
+    std::thread::spawn(move || {
+        let _ = run_inner(&d2, task, false, now_ms(), note.as_deref());
+        leave(&d2, task.0);
+    });
+    true
+}
+
+/// Run one refine whose place is already taken ([`enter`]). Tests use it through [`run_manual`]
+/// and [`run_auto`].
+pub fn run_auto(d: &Arc<Daemon>, task: TaskId, now_ms: u64) -> Result<String, String> {
+    if !enter(d, task.0) {
+        return Err(format!("task #{} is being refined already", task.0));
+    }
+    let r = run_inner(d, task, true, now_ms, None);
+    leave(d, task.0);
+    r
+}
+
+// ---- the run --------------------------------------------------------------------------------
+
+fn mark(d: &Arc<Daemon>, task: TaskId, m: Option<RefineMark>) {
+    let _ = d.emit(EventKind::RefineMarked {
+        task,
+        mark: m.map_or(String::new(), |m| m.name().to_string()),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_brief(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    pid: ProjectId,
+    project: &str,
+    number: u64,
+    now_ms: u64,
+    basis: u64,
+    verdict: &str,
+    brief: Value,
+    extra: Value,
+) {
+    let dir = d.task_dir(task);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut entry = json!({
+        "at_ms": now_ms, "basis_ms": basis, "verdict": verdict,
+        "brief": brief, "approved": false,
+    });
+    if let Some(m) = extra.as_object() {
+        for (k, v) in m {
+            entry[k] = v.clone();
+        }
+    }
+    write_json(&dir.join(BRIEF_FILE), &entry);
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(HISTORY_FILE))
+        {
+            let _ = writeln!(f, "{entry}");
+        }
+    }
+    crate::ownernotes::append_with(
+        &dir,
+        now_ms,
+        "refine",
+        &note_text(verdict, &brief),
+        "refine",
+        "refine",
+        json!({"verdict": verdict}),
+    );
+    let (m, key) = match verdict {
+        "needs_owner" => (RefineMark::NeedsOwner, format!("refine-{}", task.0)),
+        "split" => (RefineMark::SplitProposed, format!("refine-{}", task.0)),
+        _ => (RefineMark::Refined, format!("refine-{}", task.0)),
+    };
+    mark(d, task, Some(m));
+    if verdict == "needs_owner" {
+        d.landing().raise(
+            pid,
+            &key,
+            "tracker",
+            &format!("needs you: {project} #{number}, refine could not act on it"),
+        );
+    } else {
+        d.landing().clear(pid, &key);
+    }
+    d.poke();
+}
+
+fn run_inner(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    auto: bool,
+    now_ms: u64,
+    owner_note: Option<&str>,
+) -> Result<String, String> {
+    let w = d.world().map_err(|e| e.to_string())?;
+    let t = w
+        .tasks
+        .get(&task)
+        .cloned()
+        .ok_or_else(|| format!("no task #{}", task.0))?;
+    if !matches!(t.state, State::Proposed | State::Deferred) {
+        return Err(format!(
+            "task #{} is {:?}; only a proposed or deferred task is refined",
+            task.0, t.state
+        ));
+    }
+    let p = d.project(t.project).ok_or("no such project")?;
+    let dir = d.task_dir(task);
+    let row = d
+        .store
+        .tracker_items(&p.id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.task == task.0);
+    let number = row.as_ref().map_or(0, |r| r.number);
+    if let Some(n) = owner_note.map(str::trim).filter(|n| !n.is_empty()) {
+        // The owner's words become a note; they are not part of the stored basis.
+        crate::ownernotes::append_as(
+            &dir,
+            now_ms,
+            crate::ownernotes::NOTE_STEP,
+            n,
+            "owner",
+            "owner",
+        );
+    }
+    if row.is_some() {
+        let _ = d.store.note_intake_refine(&p.id, number, auto, now_ms);
+    }
+    let basis = stamp(&dir);
+    mark(d, task, Some(RefineMark::Refining));
+    d.poke();
+    let result = session(d, &t, p, &dir, owner_note);
+    match result {
+        Ok(answer) => {
+            let verdict = answer["verdict"]
+                .as_str()
+                .unwrap_or("needs_owner")
+                .to_string();
+            set_fails(&dir, 0);
+            store_brief(
+                d,
+                task,
+                t.project,
+                &p.id,
+                number,
+                now_ms,
+                basis,
+                &verdict,
+                answer,
+                json!({}),
+            );
+            Ok(verdict)
+        }
+        Err(e) if e == "no slot" => {
+            // Nothing ran; the marker goes back to what the current brief says.
+            let back = current(&dir).and_then(|b| match b["verdict"].as_str() {
+                Some("needs_owner") => Some(RefineMark::NeedsOwner),
+                Some("split") => Some(RefineMark::SplitProposed),
+                Some("ready") => Some(RefineMark::Refined),
+                _ => None,
+            });
+            mark(d, task, back);
+            Err(e)
+        }
+        Err(e) => {
+            let n = fails(&dir) + 1;
+            set_fails(&dir, n);
+            tracing::warn!(task = task.0, "refine failed ({n} in a row): {e}");
+            if n >= 2 || !auto {
+                set_fails(&dir, 0);
+                let brief = json!({
+                    "verdict": "needs_owner",
+                    "why": format!("refine failed: {e}"),
+                    "questions_for_owner": ["Look at this issue yourself, or run `mason task refine` again."],
+                });
+                store_brief(
+                    d,
+                    task,
+                    t.project,
+                    &p.id,
+                    number,
+                    now_ms,
+                    basis,
+                    "needs_owner",
+                    brief,
+                    json!({"failed": true}),
+                );
+                Err(format!("refine failed: {e}"))
+            } else {
+                // Cleared, so the next tick tries once more.
+                mark(d, task, None);
+                Err(format!("refine failed: {e}"))
+            }
+        }
+    }
+}
+
+/// The notes of the task, one line each, with who wrote them.
+fn notes_lines(dir: &Path) -> Vec<String> {
+    crate::ownernotes::list(dir)
+        .iter()
+        .map(|n| {
+            let kind = n["kind"].as_str().unwrap_or("owner");
+            let who = match kind {
+                "reporter" => "reporter (outside text)",
+                "refine" => "an earlier refine (a model's brief, not the owner's)",
+                _ => "owner",
+            };
+            let text = n["note"].as_str().unwrap_or("");
+            let text: String = text.chars().take(2000).collect();
+            format!("- [{who}] {}", text.replace('\n', "\n  "))
+        })
+        .collect()
+}
+
+fn session(
+    d: &Arc<Daemon>,
+    t: &Task,
+    p: &crate::config::ProjectCfg,
+    dir: &Path,
+    owner_note: Option<&str>,
+) -> Result<Value, String> {
+    let w = d.world().map_err(|e| e.to_string())?;
+    let rows = d.store.tracker_items(&p.id).unwrap_or_default();
+    let open_tasks: Vec<(u64, String)> = w
+        .tasks
+        .values()
+        .filter(|x| x.project == t.project && x.id != t.id && !x.state.is_terminal())
+        .filter(|x| !matches!(x.state, State::Failed))
+        .map(|x| (x.id.0, x.title.clone()))
+        .collect();
+    let open_issues: Vec<(u64, String)> = d
+        .tracker
+        .seen_items(t.project)
+        .into_iter()
+        .filter(|i| !i.is_pr && i.open)
+        .map(|i| (i.number, i.title))
+        .collect();
+    let _ = rows;
+    let notes = notes_lines(dir);
+    let prompt = crate::prompts::refine_prompt(
+        p,
+        &crate::prompts::RefineInput {
+            task: t.id.0,
+            title: &t.title,
+            body: &t.body,
+            notes: &notes,
+            open_tasks: &open_tasks,
+            open_issues: &open_issues,
+            owner_note,
+        },
+    );
+    let wt = make_checkout(d, t.id, p);
+    let out = run_session(d, t, p, &wt, &prompt);
+    remove_checkout(d, t.id, p, &wt);
+    out
+}
+
+fn checkout_dir(d: &Daemon, task: TaskId) -> std::path::PathBuf {
+    d.cfg.data_dir.join("refine").join(format!("t{}", task.0))
+}
+
+/// A scratch worktree of the base branch; the project's own directory when one cannot be made
+/// (the session reads only).
+fn make_checkout(d: &Daemon, task: TaskId, p: &crate::config::ProjectCfg) -> std::path::PathBuf {
+    let dir = checkout_dir(d, task);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&dir));
+    let ok = mason_landing::git::ok(
+        &p.path,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &dir.to_string_lossy(),
+            &p.base_ref(),
+        ],
+    );
+    if ok {
+        dir
+    } else {
+        p.path.clone()
+    }
+}
+
+fn remove_checkout(d: &Daemon, task: TaskId, p: &crate::config::ProjectCfg, wt: &Path) {
+    if wt == p.path {
+        return;
+    }
+    let dir = checkout_dir(d, task);
+    let _ = mason_landing::git::run(
+        &p.path,
+        &["worktree", "remove", "--force", &dir.to_string_lossy()],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn run_session(
+    d: &Arc<Daemon>,
+    t: &Task,
+    p: &crate::config::ProjectCfg,
+    wt: &Path,
+    prompt: &str,
+) -> Result<Value, String> {
+    let agent = p.agent();
+    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &p.overlay_text);
+    let mapped = eff.mapping.entry(
+        mason_definition::tiers::Tier::Light,
+        mason_definition::tiers::Level::default(),
+    );
+    let contract = ContractHandle::new(StepKind::Refine, Box::new(NoChecks));
+    let key = format!("refine{}x{}", t.id.0, now_ms());
+    contract
+        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .map_err(|e| format!("the contract socket could not be made: {e}"))?;
+    let mut spec = SessionSpec::new(StepKind::Refine, prompt, wt);
+    spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());
+    spec.effort = mapped.effort;
+    spec.env = p.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.tool_timeout = Duration::from_secs(120);
+    spec.deadline = Some(Duration::from_secs(900));
+    spec.run_key = Some(key);
+    // The lowest rank among LLM work, behind every pipeline step: a debt's band. It counts
+    // against the same `llm:*` limit as an agent step.
+    let needs = crate::sched::needs_of(&BTreeMap::new(), Some(&p.account));
+    let rank = mason_scheduler::Rank::new(false, 0, 3, now_ms(), t.id.0, false).debt();
+    let slot = match d.broker.acquire(
+        t.id,
+        &format!("#{} refine", t.id.0),
+        rank,
+        needs,
+        &|| true,
+        &mut |_why| {},
+    ) {
+        Ok(s) => s,
+        Err(_) => {
+            contract.shutdown();
+            return Err("no slot".into());
+        }
+    };
+    let adapter = crate::jobs::adapter_for(d, p, wt);
+    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let report = runner.run(spec, &contract);
+    drop(slot);
+    contract.shutdown();
+    if let Some(u) = &report.usage {
+        crate::usage::record_snapshot(d, &p.account, u);
+    }
+    if let Some(said) = crate::agentbin::could_not_start(&report.end) {
+        crate::agentbin::launch_failed(d, t.project, said);
+    }
+    match report.end {
+        StepEnd::Accepted { submission, .. } => Ok(submission),
+        StepEnd::Failed(why) => Err(format!("the session failed: {why:?}")),
+        _ => Err("the session ended without a brief".into()),
+    }
+}
+
+/// The marker, the current brief's verdict and when it was made, for a task's view.
+pub fn view(d: &Daemon, t: &Task) -> Value {
+    let dir = d.task_dir(t.id);
+    let b = current(&dir);
+    json!({
+        "marker": t.refine.map(RefineMark::name),
+        "verdict": b.as_ref().and_then(|b| b["verdict"].as_str()),
+        "summary": b.as_ref().map(|b| summary_line(b["verdict"].as_str().unwrap_or(""), &b["brief"])),
+        "brief": b.as_ref().map(|b| b["brief"].clone()),
+        "at_ms": b.as_ref().and_then(|b| b["at_ms"].as_u64()),
+        "stale": stale(&dir),
+        "approved": b.as_ref().and_then(|b| b["approved"].as_bool()).unwrap_or(false),
+        "history": history(&dir).len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> Value {
+        json!({"summary": "s", "problem": "p", "cause": "a.rs:1", "change": "c",
+            "touches": ["a.rs", "b.rs"], "exit_test": "cargo test x"})
+    }
+
+    #[test]
+    fn a_ready_brief_becomes_a_plan_in_the_explore_shape() {
+        let plan = plan_of(&ready());
+        assert!(mason_adapter_api::contract::validate("submit_plan", &plan).is_ok());
+        assert_eq!(plan["files"], json!(["a.rs", "b.rs"]));
+        assert_eq!(plan["acceptance_criteria"][0]["check"], "cargo test x");
+    }
+
+    #[test]
+    fn staleness_follows_the_last_change_after_the_brief() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(approval(d.path()), Approval::Plain);
+        std::fs::write(d.path().join(EDIT_FILE), "100").unwrap();
+        write_json(
+            &d.path().join(BRIEF_FILE),
+            &json!({"verdict": "ready", "basis_ms": 100, "brief": ready()}),
+        );
+        assert_eq!(approval(d.path()), Approval::Refined);
+        crate::ownernotes::append_as(d.path(), 200, "note", "look at b.rs", "owner", "me");
+        assert_eq!(approval(d.path()), Approval::Stale);
+        // A refine's own note and a failed count are not changes.
+        std::fs::write(d.path().join(EDIT_FILE), "50").unwrap();
+        crate::ownernotes::clear(d.path());
+        crate::ownernotes::append_as(d.path(), 900, "refine", "brief", "refine", "refine");
+        assert_eq!(approval(d.path()), Approval::Refined);
+        write_plan(d.path()).unwrap();
+        assert!(d.path().join("plan.json").exists());
+        assert!(current(d.path()).unwrap()["approved"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn a_split_and_a_needs_owner_brief_approve_plainly() {
+        let d = tempfile::tempdir().unwrap();
+        for v in ["split", "needs_owner"] {
+            write_json(
+                &d.path().join(BRIEF_FILE),
+                &json!({"verdict": v, "basis_ms": 0, "brief": {}}),
+            );
+            assert_eq!(approval(d.path()), Approval::Plain);
+        }
+    }
+}

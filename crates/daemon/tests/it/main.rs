@@ -156,6 +156,7 @@ mod recovery;
 mod recovery_lost;
 mod red_base;
 mod red_develop;
+mod refine;
 mod registration;
 mod release_accounting;
 mod release_auto;

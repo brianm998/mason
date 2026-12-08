@@ -18,7 +18,7 @@ fn home() -> PathBuf {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: masond [--data-dir D] [--config-dir C] [--max-concurrent N] [--sweep-ms N] [--port P] [--host-bin B] [--mcp-bin B] [--debug]");
+    eprintln!("usage: masond [--data-dir D] [--config-dir C] [--max-concurrent N] [--sweep-ms N] [--port P] [--host-bin B] [--mcp-bin B] [--network-backoff-ms A,B,C] [--debug]");
     std::process::exit(2);
 }
 
@@ -154,6 +154,13 @@ fn main() {
             }
             "--hold-retry-s" => {
                 cfg.hold_retry = Duration::from_secs(val().parse().unwrap_or_else(|_| usage()))
+            }
+            "--network-backoff-ms" => {
+                cfg.network_backoff = val()
+                    .split(',')
+                    .map(|s| s.trim().parse().map(Duration::from_millis))
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap_or_else(|_| usage())
             }
             "--reload-ms" | "--reload-interval-ms" => {
                 cfg.reload_interval =
