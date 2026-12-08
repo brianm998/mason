@@ -865,6 +865,7 @@ mod tests {
             approved: false,
             force_explore: false,
             refine: None,
+            split_into: vec![],
             started_at: None,
         };
         if started {

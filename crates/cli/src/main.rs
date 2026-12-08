@@ -101,6 +101,13 @@ mason: command-line client for the MASON pipeline
                                       advance (holds = owner), or stop doing so
   mason task waive-weakening <id>           owner only: accept the branch's weakening findings for
                                       its current diff (a later commit needs a new waiver)
+  mason task split <id> [--edit | --file F]   show the parts of a refine brief's split; --edit opens
+                                      them as one JSON file in $EDITOR (change a title, body, priority
+                                      or `after`, or set drop to true on a part) and keeps the edit;
+                                      --file F keeps a file made that way
+  mason task approve <id> --split     owner only: approve the split brief: one queued task per part
+                                      (explored, with the part as its plan), the task itself ends
+                                      canceled as an umbrella
   mason task approve <id> [--priority P] [--explore]   let a proposed or deferred task start (queued
                                       at P: urgent, high, normal or low), or an approval step go on.
                                       A task whose refined brief says `ready` skips exploring and
@@ -4742,6 +4749,7 @@ fn main() {
                     let id = task_id(&mut a);
                     let priority = a.opt("--priority");
                     let explore = a.flag("--explore");
+                    let split = a.flag("--split");
                     finish(&a);
                     // A change to MASON's own rules is approved by the owner's identity: this
                     // user's, unless `--as` said otherwise.
@@ -4753,11 +4761,99 @@ fn main() {
                     if explore {
                         body["explore"] = json!(true);
                     }
-                    let body = (priority.is_some() || explore).then_some(body);
-                    or_die(d.call("POST", &format!("/tasks/{id}/approve"), body.as_ref()));
-                    match priority {
-                        Some(p) => println!("Approved task #{id} at priority {p}"),
-                        None => println!("Approved task #{id}"),
+                    if split {
+                        body["split"] = json!(true);
+                    }
+                    let body = (priority.is_some() || explore || split).then_some(body);
+                    let r = or_die(d.call("POST", &format!("/tasks/{id}/approve"), body.as_ref()));
+                    if split {
+                        let kids: Vec<String> = r["split_into"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|k| k.as_u64().map(|k| format!("#{k}")))
+                            .collect();
+                        println!("Task #{id} split into {}", kids.join(", "));
+                    } else {
+                        match priority {
+                            Some(p) => println!("Approved task #{id} at priority {p}"),
+                            None => println!("Approved task #{id}"),
+                        }
+                    }
+                }
+                "split" => {
+                    let id = task_id(&mut a);
+                    let edit = a.flag("--edit");
+                    let file = a.opt("--file");
+                    finish(&a);
+                    act_as_owner();
+                    let r = or_die(d.call("GET", &format!("/tasks/{id}/split"), None));
+                    let parts = r["parts"].clone();
+                    let edited = if let Some(f) = file {
+                        let text = std::fs::read_to_string(&f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")));
+                        Some(text)
+                    } else if edit {
+                        let path = std::env::temp_dir().join(format!("mason-split-{id}.json"));
+                        let shown = serde_json::to_string_pretty(&json!({"parts": parts}))
+                            .unwrap_or_default();
+                        std::fs::write(&path, shown).unwrap_or_else(|e| {
+                            die(&format!("cannot write {}: {e}", path.display()))
+                        });
+                        let editor = std::env::var("VISUAL")
+                            .or_else(|_| std::env::var("EDITOR"))
+                            .unwrap_or_else(|_| "vi".into());
+                        let ok = std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(format!("{editor} \"$0\""))
+                            .arg(&path)
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        if !ok {
+                            die("the editor did not finish; nothing was kept");
+                        }
+                        let text = std::fs::read_to_string(&path).unwrap_or_default();
+                        let _ = std::fs::remove_file(&path);
+                        Some(text)
+                    } else {
+                        None
+                    };
+                    match edited {
+                        None => {
+                            let v = if r["edited"].as_bool() == Some(true) {
+                                " (edited)"
+                            } else {
+                                ""
+                            };
+                            println!(
+                                "Task #{id}: split into {} parts{v}",
+                                parts.as_array().map_or(0, Vec::len)
+                            );
+                            for (i, p) in parts.as_array().into_iter().flatten().enumerate() {
+                                println!(
+                                    "  {}. {}  after {}  priority {}",
+                                    i + 1,
+                                    p["title"].as_str().unwrap_or(""),
+                                    p["after"],
+                                    p["priority"].as_str().unwrap_or("(the task's)")
+                                );
+                            }
+                        }
+                        Some(text) => {
+                            let v: serde_json::Value = serde_json::from_str(&text)
+                                .unwrap_or_else(|e| die(&format!("the file is not JSON: {e}")));
+                            let parts = if v.is_array() { v } else { v["parts"].clone() };
+                            let r = or_die(d.call(
+                                "POST",
+                                &format!("/tasks/{id}/split"),
+                                Some(&json!({"parts": parts})),
+                            ));
+                            println!(
+                                "Task #{id}: {} parts kept; `mason task approve {id} --split` files them",
+                                r["parts"].as_array().map_or(0, Vec::len)
+                            );
+                        }
                     }
                 }
                 "refine" => {

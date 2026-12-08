@@ -1229,6 +1229,50 @@ async fn owner_notes(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res
     ))
 }
 
+/// The parts of a task's split brief, as the owner left them (`mason task split <id>`).
+async fn split_parts_get(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let dir = d.task_dir(TaskId(id));
+    crate::refine::split_parts(&dir)
+        .map(|(parts, edited)| Json(json!({"parts": parts, "edited": edited})))
+        .map_err(|e| fail(StatusCode::CONFLICT, e))
+}
+
+/// Keep the owner's edited parts of a split brief; parts marked `drop` go (`--edit`).
+async fn split_parts_put(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "edit a split")?;
+    let parts = b["parts"].as_array().cloned().unwrap_or_default();
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let t = w
+                .tasks
+                .get(&TaskId(id))
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no task #{id}")))?;
+            if !matches!(t.state, State::Proposed | State::Deferred) {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "task #{id} is {:?}; only a proposed or deferred task is split",
+                        t.state
+                    ),
+                ));
+            }
+            crate::refine::save_split_edit(&d2.task_dir(TaskId(id)), &parts)
+                .map(|kept| json!({"ok": true, "parts": kept}))
+                .map_err(|e| fail(StatusCode::BAD_REQUEST, e))
+        })
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+}
+
 /// The owner runs refine by hand on a proposed or deferred task, and again (#1749). It runs
 /// in the background; manual runs are not counted against `refine_max`.
 async fn refine_task(
@@ -1842,9 +1886,21 @@ async fn approve(
         .as_ref()
         .and_then(|b| b["explore"].as_bool())
         .unwrap_or(false);
+    // `--split`: approve the split a refine brief proposes (#1750).
+    let split = body
+        .as_ref()
+        .and_then(|b| b["split"].as_bool())
+        .unwrap_or(false);
     let d2 = d.clone();
-    d.pool
+    let kids = d
+        .pool
         .run(move || {
+            if split {
+                owner_only(&d2, &who, "approve a split")?;
+                return crate::refine::approve_split(&d2, TaskId(id))
+                    .map(|k| Some(k.into_iter().map(|t| t.0).collect::<Vec<_>>()))
+                    .map_err(|e| fail(StatusCode::CONFLICT, e));
+            }
             if let (Some(shown), Ok(Some(h))) = (&shown, d2.store.hold(id)) {
                 if h.approved_by.is_none() && &h.diff_hash != shown {
                     return Err(fail(
@@ -1855,7 +1911,7 @@ async fn approve(
             }
             // A self-change held for the owner is approved by the owner's identity alone.
             match crate::selfguard::approve(&d2, TaskId(id), &who) {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(None),
                 Ok(false) => {}
                 Err((code, msg)) => {
                     return Err(fail(
@@ -1905,7 +1961,7 @@ async fn approve(
                     apply_priority(&d2, id, *prio, *level, name)?;
                 }
                 crate::proposals::note_decision(&d2, id, true, "");
-                Ok(())
+                Ok(None)
             } else {
                 crate::jobs::conclude_approval(
                     &d2,
@@ -1913,12 +1969,13 @@ async fn approve(
                     mason_definition::graph::Outcome::Green,
                     "",
                 )
+                .map(|_| None)
                 .map_err(|e| fail(StatusCode::CONFLICT, e))
             }
         })
         .await
         .map_err(pool_err)??;
-    Ok(Json(json!({"ok": true})))
+    Ok(Json(json!({"ok": true, "split_into": kids})))
 }
 
 /// `defer` (Proposed to Deferred) and `undefer` (back): the owner puts a proposal aside, or
@@ -6130,6 +6187,10 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/owner-notes", get(owner_notes))
         .route("/tasks/{id}/notes", post(owner_note_add))
         .route("/tasks/{id}/refine", post(refine_task))
+        .route(
+            "/tasks/{id}/split",
+            get(split_parts_get).post(split_parts_put),
+        )
         .route("/tasks/{id}/owner-notes/clear", post(owner_notes_clear))
         .route("/tasks/{id}/retry", post(retry))
         .route("/tasks/{id}/diagnose", post(diagnose_now))

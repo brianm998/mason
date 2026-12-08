@@ -2547,8 +2547,16 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
     }
     args.extend(["--runtime-sha".into(), sha.into()]);
     let exe = crate::stable_app::executable(staged.as_ref(), &rt, sha);
+    // Agents' bridges wait for the controller for as long as this file exists (#2087); the
+    // new daemon removes it once it serves.
+    let marker = d
+        .cfg
+        .data_dir
+        .join(mason_adapter_api::contract::TAKEOVER_MARKER);
+    let _ = std::fs::write(&marker, now_ms().to_string());
     let err = mason_platform::process::replace_process(Command::new(exe).args(&args));
     // Still here: the exec failed. Put things back.
+    let _ = std::fs::remove_file(&marker);
     if let Some(s) = &staged {
         s.revert();
     }
