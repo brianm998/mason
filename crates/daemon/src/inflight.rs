@@ -16,16 +16,18 @@ pub fn counts(t: &Task) -> bool {
     t.state.is_step() || t.state == State::NeedsAttention
 }
 
-/// What takes a slot under `max_in_flight`: the same set minus a task waiting to land. It needs
-/// no agent and adds no checks of its own (its batch runs one at a time). A task sent back to
-/// develop counts again, so the count may then exceed the cap until tasks finish (#1715).
+/// What takes a slot under `max_in_flight`: the same set minus a task waiting to land and a task
+/// waiting for the owner. Neither needs an agent or adds checks (a landing task's batch runs one
+/// at a time; an unanswered question runs nothing), so an unanswered question no longer stops a
+/// project admitting work (#2098). Both still count in views. A task sent back to develop counts
+/// again, so the count may then exceed the cap until tasks finish (#1715).
 pub fn takes_slot(t: &Task) -> bool {
     state_takes_slot(t.state)
 }
 
 /// `takes_slot` by state alone.
 pub fn state_takes_slot(s: State) -> bool {
-    (s.is_step() || s == State::NeedsAttention) && s != State::Landing
+    s.is_step() && s != State::Landing
 }
 
 /// `counts` by state alone.
@@ -231,11 +233,12 @@ mod tests {
             State::Developing,
             State::Testing,
             State::Review,
-            State::NeedsAttention,
         ] {
             assert!(state_takes_slot(s) && state_counts(s), "{s:?}");
         }
-        assert!(!state_takes_slot(State::Landing) && state_counts(State::Landing));
+        for s in [State::Landing, State::NeedsAttention] {
+            assert!(!state_takes_slot(s) && state_counts(s), "{s:?}");
+        }
         for s in [State::Queued, State::Landed, State::Failed, State::Canceled] {
             assert!(!state_takes_slot(s), "{s:?}");
         }

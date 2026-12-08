@@ -548,6 +548,17 @@ pub fn expire_waiting(d: &Arc<Daemon>, now: u64) {
     }
 }
 
+/// Whether the task a finding key names (`...:<task>`) has an open diagnosis or cause card.
+pub fn has_open_card(d: &Daemon, key: &str) -> bool {
+    let Some(n) = key.rsplit(':').next().and_then(|n| n.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Ok(w) = d.world() else { return false };
+    w.tasks
+        .get(&TaskId(n))
+        .is_some_and(|t| crate::diagnose::pending_card(d, t).is_some())
+}
+
 /// One check at `now`. Callable directly: tests drive it with a time of their own.
 pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
     let (_facts, findings) = report(d, now);
@@ -582,6 +593,17 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
             crate::health_repeat::unanswered_keys(d, &findings, now)
                 .into_iter()
                 .map(|k| (k, now)),
+        )
+        .collect();
+    // A finding about a task that already has an open diagnosis or cause card is that card's
+    // to settle: the session is not asked to raise it again (task 2098).
+    let handled: Vec<(String, u64)> = handled
+        .into_iter()
+        .chain(
+            findings
+                .iter()
+                .filter(|f| has_open_card(d, &f.key))
+                .map(|f| (f.key.clone(), now)),
         )
         .collect();
     // A task that is stuck on its own gets its own agent once its finding has stood a whole
@@ -941,7 +963,11 @@ pub fn remove_checkout(d: &Daemon, sid: u64) {
 
 /// The read-only checkout: a detached worktree at the project's base. The project's own
 /// directory when the worktree cannot be made (a read of the same files).
-fn make_checkout(d: &Daemon, sid: u64, p: &crate::config::ProjectCfg) -> std::path::PathBuf {
+pub(crate) fn make_checkout(
+    d: &Daemon,
+    sid: u64,
+    p: &crate::config::ProjectCfg,
+) -> std::path::PathBuf {
     let dir = checkout_dir(d, sid);
     let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&dir));
     let ok = mason_landing::git::ok(

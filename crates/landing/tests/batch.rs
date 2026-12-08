@@ -76,6 +76,7 @@ impl Fx {
             resolver,
             json_union: &[],
             known: &NO_KNOWN,
+            agent: None,
             max_fold: 3,
             push_backoff: &[],
         }

@@ -931,9 +931,13 @@ pub fn held(d: &Daemon, task: u64) -> bool {
     {
         return true;
     }
-    pending_causes(d)
-        .into_iter()
-        .any(|(r, a)| tasks_of(&r).contains(&task) && crate::diagnose::recommended(&a).0 != "retry")
+    // A card nobody answered stops holding retries after its TTL (task 2098).
+    let ttl = d.cfg.health.cause_hold_ttl_h;
+    pending_causes(d).into_iter().any(|(r, a)| {
+        tasks_of(&r).contains(&task)
+            && crate::diagnose::recommended(&a).0 != "retry"
+            && crate::owner_wait::cause_holds(r.at_ms, now, ttl)
+    })
 }
 
 // ---- starting -------------------------------------------------------------------------------
@@ -1534,6 +1538,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         return;
     };
     let failed_at = t.state_entered_at.0;
+    let signature = crate::health::signature(t.failure.as_deref().unwrap_or(""));
     let recent = d
         .store
         .diagnoses(Some(primary.0))
@@ -1554,8 +1559,13 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         // A cause speaks for several tasks: a repair of one branch is for the task's own session.
         repaired_before: true,
         red_base_safe: plan == crate::diagnose::RedBase::Whole,
+        signature_retried: crate::diagnose::retried_signature(
+            &d.store.diagnoses(Some(primary.0)).unwrap_or_default(),
+            &signature,
+        ),
     });
     drop(w);
+    a["signature"] = json!(signature);
     let status = if action == crate::diagnose::Action::Apply {
         "applied"
     } else {
@@ -1572,6 +1582,10 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
     ) else {
         return;
     };
+    // A cause card left for the owner is read by triage first (task 2096).
+    if action != crate::diagnose::Action::Apply {
+        crate::triage::on_failure_card(d, primary);
+    }
     if let Some(safe) = split_safe {
         let row = d
             .store

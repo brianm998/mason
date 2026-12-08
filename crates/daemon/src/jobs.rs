@@ -1708,6 +1708,12 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
         );
     }
     let conflicts = wait_out_environment(c, "preparing the worktree", || prepare_locked(c))?;
+    // A conflict the known resolvers left goes to the short resolver session before it costs a
+    // develop round (task 2099); the gate throws its result away unless it is clean.
+    let conflicts = match conflicts {
+        Some(files) => try_agent_catch_up(c, files)?,
+        None => None,
+    };
     // A merge that conflicted leaves the setup due: the agent resolves it first.
     if conflicts.is_none() {
         crate::worktrees::run_due_setup(c)?;
@@ -1720,6 +1726,31 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
 fn prepare_xcode_cache(c: &Ctx) {
     let env = crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt);
     crate::xcodecache::prepare(&c.d, &env);
+}
+
+/// The conflict `files` of the base fold, after the resolver session had a go (task 2099):
+/// `None` when it merged them, the same files when it did not or the project does not use it.
+fn try_agent_catch_up(c: &Ctx, files: String) -> Result<Option<String>, String> {
+    let Ok(l) = crate::landing::load_config(&c.d, c.project_id) else {
+        return Ok(Some(files));
+    };
+    let Some(agent) = crate::conflictagent::for_project(&c.d, c.project_id, l.agent_resolver)
+    else {
+        return Ok(Some(files));
+    };
+    let base = c.project.base_ref();
+    match git::catch_up_agent(&c.wt, &base, &l.json_union, &l.resolve, &agent, c.task.0) {
+        Ok(CatchUp::Conflict(f)) => Ok(Some(f.trim().to_string())),
+        Ok(_) => {
+            write_prepared(c);
+            Ok(None)
+        }
+        Err(e) => {
+            tracing::warn!(task = c.task.0, "conflict resolver: {e}");
+            let _ = git::run(&c.wt, &["merge", "--abort"]);
+            Ok(Some(files))
+        }
+    }
 }
 
 fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
@@ -6373,7 +6404,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Health => "health",
         StepKind::Triage => "triage",
         StepKind::Critique => "critique",
-        StepKind::Steps => "chat",
+        StepKind::Steps | StepKind::PipelineReview => "chat",
         StepKind::Refine => "refine",
     };
     // Only while the feedback it was written with is still there.
@@ -6475,7 +6506,8 @@ fn agent_job(c: &Ctx) {
             | StepKind::Triage
             | StepKind::Critique
             | StepKind::Refine
-            | StepKind::Steps => String::new(),
+            | StepKind::Steps
+            | StepKind::PipelineReview => String::new(),
         }
     };
 

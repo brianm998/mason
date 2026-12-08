@@ -2823,6 +2823,8 @@ impl Runner {
         };
         let int_wt = self.int_wt();
         let int_branch = format!("mason/int/{}/b{batch_id}", p.id);
+        let resolver_agent =
+            crate::conflictagent::for_project(d, self.pid, self.cfg.agent_resolver);
         let batch = Batch {
             repo: &p.path,
             int_wt: &int_wt,
@@ -2832,6 +2834,9 @@ impl Runner {
             resolver: self.cfg.resolver.as_deref(),
             json_union: &self.cfg.json_union,
             known: &self.cfg.resolve,
+            agent: resolver_agent
+                .as_ref()
+                .map(|a| a as &dyn mason_landing::agent::ConflictAgent),
             max_fold: self.cfg.max_fold,
             push_backoff: &d.cfg.network_backoff,
         };
@@ -2887,7 +2892,11 @@ impl Runner {
         // batch may wait hours for a review it needs.
         let mut delivered: HashSet<u64> = HashSet::new();
         let mut landed: Vec<u64> = vec![];
-        let mut rounds = 0usize;
+        // A batch reopened in a later round starts that round again, so its hosts and node
+        // jobs (named by round) are found (#2089).
+        let mut rounds = reopen
+            .as_ref()
+            .map_or(0, |o| o.round.saturating_sub(1) as usize);
         let mut limit = self.cfg.max_fold as usize + ids.len() + 3;
         // Whether this batch has gone red on the real base: the speculative window hears it once.
         let mut went_red = false;
@@ -2962,7 +2971,7 @@ impl Runner {
             // none, means what is running is not for this tree: it starts over in a new round.
             let mut resumed = false;
             let asm = match reopen.take() {
-                Some(o) if rounds == 1 && stack.is_none() => {
+                Some(o) if rounds == o.round.max(1) as usize && stack.is_none() => {
                     let there = git::rev_parse(&int_wt, "HEAD").ok().as_deref() == Some(&o.head)
                         && git::rev_parse(&p.path, &int_branch).ok().as_deref() == Some(&o.head)
                         && active.len() == o.tasks.len();
@@ -2976,7 +2985,7 @@ impl Runner {
                             ..Default::default()
                         })
                     } else {
-                        d.stop_hosts(&format!("b{batch_id}-r1"));
+                        d.stop_hosts(&format!("b{batch_id}-r{}", o.round.max(1)));
                         let _ = d.store.append_batch_note(
                             batch_id,
                             "its verified tree was not where it was left; verifying again",
@@ -3144,9 +3153,9 @@ impl Runner {
                 &asm.head,
                 false,
             );
-            // What a restarted daemon needs to reopen this batch (#2033): kept only for a batch
-            // that is not stacked on another and is in its first verification.
-            if !force && stack.is_none() && rounds == 1 {
+            // What a restarted daemon needs to reopen this batch (#2033, #2089): kept, for every
+            // round, only for a batch that is not stacked on another.
+            if !force && stack.is_none() {
                 let heads = crate::reopen::format_heads(
                     &active
                         .iter()
@@ -7596,6 +7605,10 @@ impl Runner {
                 failed.join(","),
                 self.narrow_tag()
             );
+            // Every subset the search considers counts, a reused one too: a restarted daemon
+            // replays the search over the kept verdicts and must name the run still out (its
+            // step host, its node job) the way the dead one did (#2089).
+            *tried += 1;
             if let Some(r) = self.cached_run(&a.base_tip, &run_key, &run_filter, true) {
                 self.say(&format!(
                     "batch #{batch_id} is red: reusing an earlier run of {} task(s)",
@@ -7606,7 +7619,6 @@ impl Runner {
                 }
                 return Prep::Done(!r.green, (!r.green).then(|| r.notes.clone()));
             }
-            *tried += 1;
             let which = if subset.is_empty() {
                 "the base alone".to_string()
             } else {
@@ -7770,6 +7782,8 @@ impl Runner {
                 self.d
                     .store
                     .add_batch_split(batch_id, rounds as u64, subset, red, &why, now_ms());
+            // The verdict is kept (here and in `batch_runs`): a restart from now on replays it.
+            self.point("batch_split_verdict");
         };
         let mut red = |subset: &[u64]| -> bool {
             let mut t = tried.get();

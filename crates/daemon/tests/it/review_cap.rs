@@ -195,13 +195,16 @@ fn a_blocking_finding_at_the_cap_waits_on_a_card_only_the_owner_answers() {
 
     let stranger = attention::answer(&d, t, "1", &hash, "a stranger").unwrap_err();
     assert_eq!(stranger.0, 403, "{stranger:?}");
-    for choice in ["1", "2", "3"] {
+    // Triage may recommend one more round (2) and nothing else (task 2096).
+    for choice in ["1", "3", "Other: land it"] {
         let triage = attention::answer_as_triage(&d, t, choice, &hash).unwrap_err();
         assert_eq!(triage.0, 403, "{triage:?}");
     }
     assert_eq!(state_of(&d, t), State::NeedsAttention);
     assert!(proposals(&d, t).is_empty());
     assert_eq!(view(&d, t)["findings"][0]["decision"], "pending");
+    let more = attention::answer_as_triage(&d, t, "2", &hash).expect("one more round");
+    assert!(more.contains(reviewcap::ROUND), "{more}");
 }
 
 #[test]
