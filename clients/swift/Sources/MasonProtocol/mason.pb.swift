@@ -2491,6 +2491,13 @@ public nonisolated struct Mason_V1_HeaderView: @unchecked Sendable {
     set {_uniqueStorage()._projectPlacements = newValue}
   }
 
+  /// Open issues MASON did not take that the owner may want to look at: the intake candidates
+  /// of every project (or the filtered one), oldest number first (R1). Additive.
+  public var candidates: [Mason_V1_IntakeCandidate] {
+    get {_storage._candidates}
+    set {_uniqueStorage()._candidates = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2633,6 +2640,40 @@ public nonisolated struct Mason_V1_PendingIssue: Sendable {
   public var reason: String = String()
 
   public var url: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// An open issue that is not a task and was not admitted (intake).
+public nonisolated struct Mason_V1_IntakeCandidate: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var project: String = String()
+
+  public var number: UInt64 = 0
+
+  public var title: String = String()
+
+  public var author: String = String()
+
+  public var labels: [String] = []
+
+  /// Milliseconds since the epoch; 0 when the tracker does not say.
+  public var createdMs: UInt64 = 0
+
+  public var updatedMs: UInt64 = 0
+
+  public var url: String = String()
+
+  /// Why it was not admitted.
+  public var reason: String = String()
+
+  /// Filed by someone other than the owner.
+  public var outsider: Bool = false
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -9640,7 +9681,7 @@ nonisolated extension Mason_V1_Banner: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".HeaderView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}attention\0\u{1}counts\0\u{1}banners\0\u{1}projects\0\u{1}status\0\u{3}self_project\0\u{3}pending_issues\0\u{1}update\0\u{1}project\0\u{3}open_owner_sessions\0\u{3}active_sessions\0\u{3}project_placements\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}attention\0\u{1}counts\0\u{1}banners\0\u{1}projects\0\u{1}status\0\u{3}self_project\0\u{3}pending_issues\0\u{1}update\0\u{1}project\0\u{3}open_owner_sessions\0\u{3}active_sessions\0\u{3}project_placements\0\u{1}candidates\0")
 
   fileprivate class _StorageClass {
     var _attention: UInt32 = 0
@@ -9655,6 +9696,7 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
     var _openOwnerSessions: UInt32 = 0
     var _activeSessions: [Mason_V1_ActiveSession] = []
     var _projectPlacements: [Mason_V1_ProjectPlacement] = []
+    var _candidates: [Mason_V1_IntakeCandidate] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -9677,6 +9719,7 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
       _openOwnerSessions = source._openOwnerSessions
       _activeSessions = source._activeSessions
       _projectPlacements = source._projectPlacements
+      _candidates = source._candidates
     }
   }
 
@@ -9707,6 +9750,7 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
         case 10: try { try decoder.decodeSingularUInt32Field(value: &_storage._openOwnerSessions) }()
         case 11: try { try decoder.decodeRepeatedMessageField(value: &_storage._activeSessions) }()
         case 12: try { try decoder.decodeRepeatedMessageField(value: &_storage._projectPlacements) }()
+        case 13: try { try decoder.decodeRepeatedMessageField(value: &_storage._candidates) }()
         default: break
         }
       }
@@ -9755,6 +9799,9 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
       if !_storage._projectPlacements.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._projectPlacements, fieldNumber: 12)
       }
+      if !_storage._candidates.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._candidates, fieldNumber: 13)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -9776,6 +9823,7 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
         if _storage._openOwnerSessions != rhs_storage._openOwnerSessions {return false}
         if _storage._activeSessions != rhs_storage._activeSessions {return false}
         if _storage._projectPlacements != rhs_storage._projectPlacements {return false}
+        if _storage._candidates != rhs_storage._candidates {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -10045,6 +10093,81 @@ nonisolated extension Mason_V1_PendingIssue: SwiftProtobuf.Message, SwiftProtobu
     if lhs.title != rhs.title {return false}
     if lhs.reason != rhs.reason {return false}
     if lhs.url != rhs.url {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_IntakeCandidate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".IntakeCandidate"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}number\0\u{1}title\0\u{1}author\0\u{1}labels\0\u{3}created_ms\0\u{3}updated_ms\0\u{1}url\0\u{1}reason\0\u{1}outsider\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.number) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.title) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.author) }()
+      case 5: try { try decoder.decodeRepeatedStringField(value: &self.labels) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self.createdMs) }()
+      case 7: try { try decoder.decodeSingularUInt64Field(value: &self.updatedMs) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self.url) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.reason) }()
+      case 10: try { try decoder.decodeSingularBoolField(value: &self.outsider) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 1)
+    }
+    if self.number != 0 {
+      try visitor.visitSingularUInt64Field(value: self.number, fieldNumber: 2)
+    }
+    if !self.title.isEmpty {
+      try visitor.visitSingularStringField(value: self.title, fieldNumber: 3)
+    }
+    if !self.author.isEmpty {
+      try visitor.visitSingularStringField(value: self.author, fieldNumber: 4)
+    }
+    if !self.labels.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.labels, fieldNumber: 5)
+    }
+    if self.createdMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.createdMs, fieldNumber: 6)
+    }
+    if self.updatedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.updatedMs, fieldNumber: 7)
+    }
+    if !self.url.isEmpty {
+      try visitor.visitSingularStringField(value: self.url, fieldNumber: 8)
+    }
+    if !self.reason.isEmpty {
+      try visitor.visitSingularStringField(value: self.reason, fieldNumber: 9)
+    }
+    if self.outsider != false {
+      try visitor.visitSingularBoolField(value: self.outsider, fieldNumber: 10)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_IntakeCandidate, rhs: Mason_V1_IntakeCandidate) -> Bool {
+    if lhs.project != rhs.project {return false}
+    if lhs.number != rhs.number {return false}
+    if lhs.title != rhs.title {return false}
+    if lhs.author != rhs.author {return false}
+    if lhs.labels != rhs.labels {return false}
+    if lhs.createdMs != rhs.createdMs {return false}
+    if lhs.updatedMs != rhs.updatedMs {return false}
+    if lhs.url != rhs.url {return false}
+    if lhs.reason != rhs.reason {return false}
+    if lhs.outsider != rhs.outsider {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

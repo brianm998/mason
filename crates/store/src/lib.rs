@@ -4199,6 +4199,36 @@ impl Store {
         })
     }
 
+    /// The issue numbers of `project` whose intake alert was already raised (kept for good).
+    pub fn intake_alerted(
+        &self,
+        project: &str,
+    ) -> Result<std::collections::BTreeSet<u64>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare("SELECT number FROM intake_alerts WHERE project = ?1")?;
+            let rows = st.query_map(params![p], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+            rows.collect::<Result<_, _>>()
+        })
+    }
+
+    /// Record that the intake alert for `number` was raised. A second call changes nothing.
+    pub fn put_intake_alert(
+        &self,
+        project: &str,
+        number: u64,
+        at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR IGNORE INTO intake_alerts(project, number, alerted_at_ms) VALUES (?1,?2,?3)",
+                params![p, number as i64, at_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
     pub fn put_tracker_item(&self, row: &TrackerItemRow) -> Result<(), StoreError> {
         let r = row.clone();
         self.write(move |c| {

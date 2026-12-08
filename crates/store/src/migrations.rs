@@ -1188,6 +1188,14 @@ const STEPS: &[&str] = &[
     // `usage_runs` already keeps. Empty / 0: not recorded (rows from before). Additive.
     "ALTER TABLE usage_runs ADD COLUMN adapter TEXT NOT NULL DEFAULT '';
      ALTER TABLE usage_runs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;",
+    // Intake candidates already announced (R1): one row per issue, kept for good, so a
+    // restart does not announce them again.
+    "CREATE TABLE intake_alerts (
+        project TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        alerted_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (project, number)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

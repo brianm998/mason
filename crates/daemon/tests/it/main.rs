@@ -75,6 +75,7 @@ mod hostarchive;
 mod hosted_check;
 mod idle;
 mod inflight_cap;
+mod intake;
 mod introspection_policy;
 mod known_red_output;
 mod landing;
