@@ -243,13 +243,15 @@ fn golden(name: &str) -> Value {
 
 #[test]
 fn goldens_match_and_round_trip() {
+    let mut wrong = vec![];
     for (name, got) in cases() {
-        assert_eq!(
-            got,
-            golden(name),
-            "the {name} views differ from schemas/golden/downloads/{name}.json; got:\n{}",
-            serde_json::to_string_pretty(&got).unwrap()
-        );
+        if got != golden(name) {
+            wrong.push(format!(
+                "the {name} views differ from schemas/golden/downloads/{name}.json; got:\n{}",
+                serde_json::to_string_pretty(&got).unwrap()
+            ));
+            continue;
+        }
         let vals: Vec<&Value> = if name == "build-assets" {
             got.as_object().unwrap().values().collect()
         } else {
@@ -272,6 +274,7 @@ fn goldens_match_and_round_trip() {
             );
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 fn u(v: &Value) -> u64 {

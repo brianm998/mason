@@ -1,1 +1,47 @@
-{}
+{
+  "downloads": {
+    "project": "scratch",
+    "by": "week",
+    "asOfMs": "1796054400000",
+    "trackingSince": "2026-11-30",
+    "releases": [
+      {
+        "id": "10",
+        "repo": "o/r",
+        "tag": "v1.0.0-1",
+        "class": "train",
+        "train": "scratch",
+        "version": "1.0.0",
+        "build": "1",
+        "published": "2026-11-10",
+        "total": "13",
+        "beforeTracking": "10",
+        "sinceTracking": "3",
+        "last7d": "3",
+        "last30d": "3",
+        "assets": [
+          {
+            "id": "1",
+            "name": "app.pkg",
+            "platform": "macos",
+            "total": "13",
+            "beforeTracking": "10",
+            "sinceTracking": "3"
+          }
+        ]
+      }
+    ],
+    "buckets": [
+      {
+        "start": "2026-11-30",
+        "macos": "3",
+        "total": "3"
+      }
+    ],
+    "platforms": {
+      "macos": "13"
+    },
+    "beforeTracking": "10",
+    "hasRepo": true
+  }
+}
