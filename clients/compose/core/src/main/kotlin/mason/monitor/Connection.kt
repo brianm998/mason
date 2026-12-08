@@ -149,10 +149,12 @@ class MonitorConnection(
     private fun subscriptionMessage(): ClientMessage {
         val views = mutableListOf(ViewKind.HEADER, ViewKind.SIDEBAR, ViewKind.HOME, ViewKind.USAGE)
         var task = 0L
+        var release = 0L
         when (val p = model.page) {
             is Page.Task -> { views += ViewKind.TASK_DETAIL; task = p.id }
             Page.Landing -> views += ViewKind.LANDING
             Page.Releases -> views += ViewKind.RELEASES
+            is Page.Release -> { views += ViewKind.RELEASE; release = p.id }
             Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY }
             Page.Pipeline -> views += ViewKind.EDITOR
             Page.Health -> {
@@ -162,7 +164,7 @@ class MonitorConnection(
             Page.Settings -> model.loadSettings()
             else -> {}
         }
-        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, task = task, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L))
+        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L))
     }
 
     private fun send(c: Command) {

@@ -68,6 +68,7 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
                 now,
             );
             let _ = d.store.set_owner_session_state(s.id, "ended", now);
+            crate::health::remove_checkout(d, s.id);
             ended.push(s.id);
         }
     }
@@ -303,6 +304,11 @@ fn project_of(d: &Daemon, s: &OwnerSessionRow) -> Option<crate::config::ProjectC
     }
 }
 
+/// Kinds whose chat is read-only by its own step kind (an adapter's read-only mode does not apply).
+fn advises_only(kind: &str) -> bool {
+    kind == crate::ownersteps::KIND || kind == crate::reviewchat::KIND
+}
+
 /// The provider of a session's account; the project's own when the account is not registered.
 fn provider_of(
     d: &Daemon,
@@ -352,6 +358,8 @@ pub fn choices(d: &Daemon) -> Value {
                 "read_only": caps.read_only_mode,
                 "model_on_resume": caps.model_on_resume,
                 "resume": caps.resume,
+                "review_chat": caps.mcp,
+                "review_chat_refused": crate::reviewchat::cannot_run(d, &a.name),
             })
         })
         .collect();
@@ -427,11 +435,11 @@ pub fn settings(
             .to_string(),
         None => s.access.clone(),
     };
-    if access == "write" && s.kind == crate::health::KIND {
-        return Err("a health session is read-only".into());
+    if access == "write" && (s.kind == crate::health::KIND || s.kind == crate::reviewchat::KIND) {
+        return Err(format!("a {} session is read-only", s.kind));
     }
     // A steps chat advises only, by its own kind: access does not apply to it.
-    if access == "read_only" && s.kind != crate::ownersteps::KIND {
+    if access == "read_only" && !advises_only(&s.kind) {
         if let Some(why) = no_read_only(provider, &account) {
             return Err(why);
         }
@@ -536,6 +544,10 @@ pub fn reopen(d: &Arc<Daemon>, id: u64, who: &str) -> Result<OwnerSessionRow, St
                 s.seen,
             )
             .map_err(|e| e.to_string())?;
+    } else if s.kind == crate::reviewchat::KIND {
+        if let Some(o) = crate::reviewchat::open_session(d) {
+            return Err(format!("review session #{} is already open", o.id));
+        }
     } else if let Some(task) = s.task {
         if let Some(o) = open_of(d, TaskId(task)) {
             return Err(format!("task #{task} already has session #{} open", o.id));
@@ -699,7 +711,7 @@ pub fn post(d: &Arc<Daemon>, id: u64, text: &str, who: &str) -> Result<(), Strin
         "working" => return Err("the agent is still replying".into()),
         _ => {}
     }
-    if s.access != "write" && s.kind != crate::ownersteps::KIND {
+    if s.access != "write" && !advises_only(&s.kind) {
         if let Some(project) = project_of(d, &s) {
             if let Some(why) = no_read_only(provider_of(d, &s.account, &project), &s.account) {
                 return Err(why);
@@ -1165,15 +1177,17 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             Some((p, wt, before))
         }),
         // A health session works in its own checkout of MASON's project (s432).
-        None if s.kind == crate::health::KIND => crate::proposals::self_project(d).map(|(_, p)| {
-            let dir = crate::health::checkout_dir(d, id);
-            let wt = if dir.exists() { dir } else { p.path.clone() };
-            (
-                p.clone(),
-                wt,
-                Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
-            )
-        }),
+        None if s.kind == crate::health::KIND || s.kind == crate::reviewchat::KIND => {
+            crate::proposals::self_project(d).map(|(_, p)| {
+                let dir = crate::health::checkout_dir(d, id);
+                let wt = if dir.exists() { dir } else { p.path.clone() };
+                (
+                    p.clone(),
+                    wt,
+                    Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
+                )
+            })
+        }
         None => None,
     };
     let Some((project, wt, before)) = found else {
@@ -1190,6 +1204,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let provider_name = crate::adapter_registry::desc(provider).name;
     // A steps chat: the agent advises, and its one tool stores revised steps.
     let steps_chat = s.kind == crate::ownersteps::KIND;
+    let review_chat = s.kind == crate::reviewchat::KIND;
     let mut owned_text = text.to_string();
     let contract = if steps_chat {
         if s.adapter_session.is_empty() {
@@ -1198,6 +1213,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             }
         }
         steps_contract(d, id, s.turns)
+    } else if review_chat {
+        review_contract(d, id, s.turns)
     } else {
         None
     };
@@ -1224,10 +1241,19 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             owned_text = catch_up_prompt(&transcript, &owned_text);
         }
     }
+    // A review chat's fresh adapter session is given the pipeline data after the conversation.
+    if review_chat && before.is_none() {
+        owned_text = format!(
+            "{owned_text}\n\n{}",
+            crate::reviewchat::data_block(d, now_ms())
+        );
+    }
     let text = owned_text.as_str();
     let mut spec = SessionSpec::new(
         if steps_chat {
             StepKind::Steps
+        } else if review_chat {
+            StepKind::PipelineReview
         } else {
             StepKind::Chat
         },
@@ -1238,7 +1264,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         .filter(|m| !m.is_empty())
         .or_else(|| acct.and_then(|a| a.model.clone()));
     spec.effort = Some(s.effort.clone()).filter(|e| !e.is_empty());
-    if !steps_chat {
+    if !steps_chat && !review_chat {
         spec.access = Some(Access::parse(&s.access).unwrap_or(Access::ReadOnly));
     }
     rec = rec.with_turn(json!({
@@ -1372,6 +1398,31 @@ fn steps_contract(
     crate::ownersteps::attach_hosts(&contract, d);
     contract
         .serve(&d.cfg.sockets_dir().join(format!("steps{id}x{turns}.sock")))
+        .ok()?;
+    Some(contract)
+}
+
+/// The contract a review chat's agent talks to: `file_review_tickets` files the approved tickets.
+/// `None` if its socket could not be made.
+fn review_contract(
+    d: &Arc<Daemon>,
+    id: u64,
+    turns: u32,
+) -> Option<mason_adapter_api::ContractHandle> {
+    use mason_adapter_api::contract::NoChecks;
+    let contract =
+        mason_adapter_api::ContractHandle::new(StepKind::PipelineReview, Box::new(NoChecks));
+    let weak = Arc::downgrade(d);
+    contract.set_on_state(Arc::new(move |tool, args| {
+        let d = weak.upgrade().ok_or("MASON is shutting down")?;
+        if tool == "file_review_tickets" {
+            crate::reviewchat::file_tickets(&d, id, args)
+        } else {
+            Err(format!("{tool} is not available in a review chat"))
+        }
+    }));
+    contract
+        .serve(&d.cfg.sockets_dir().join(format!("review{id}x{turns}.sock")))
         .ok()?;
     Some(contract)
 }

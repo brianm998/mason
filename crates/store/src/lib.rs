@@ -19,6 +19,7 @@ pub mod notify;
 pub mod owner_sessions;
 pub mod owner_steps;
 mod releases;
+pub mod takeovers;
 
 use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};
@@ -34,6 +35,7 @@ pub use devices::{DeviceRow, PushTarget};
 pub use introspect::{FindingRow, FullTestRow, ScheduleRow, StepHistoryRow, TriageRow};
 pub use nodes::NodeRow;
 pub use notify::{AnnouncementRow, DeliveryRow};
+pub use takeovers::TakeoverRow;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -4662,6 +4664,45 @@ impl Store {
                 params![p, number as i64],
             )?;
             Ok(())
+        })
+    }
+
+    /// Record that `task` is a child of the split of issue `number` (#1750).
+    pub fn add_tracker_item_task(
+        &self,
+        project: &str,
+        number: u64,
+        task: u64,
+    ) -> Result<(), StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR IGNORE INTO tracker_item_tasks(project, number, task) VALUES (?1,?2,?3)",
+                params![p, number as i64, task as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The children of every split issue of `project`: issue number to task numbers.
+    pub fn tracker_item_tasks(
+        &self,
+        project: &str,
+    ) -> Result<std::collections::BTreeMap<u64, Vec<u64>>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT number, task FROM tracker_item_tasks WHERE project = ?1 ORDER BY number, task",
+            )?;
+            let rows = st.query_map(params![p], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+            })?;
+            let mut m: std::collections::BTreeMap<u64, Vec<u64>> = Default::default();
+            for r in rows {
+                let (n, t) = r?;
+                m.entry(n).or_default().push(t);
+            }
+            Ok(m)
         })
     }
 

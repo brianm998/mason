@@ -748,6 +748,10 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
 
 pub fn run(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
     run_inner(d, task, step, run);
+    d.recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&run);
     d.provider_waits.forget(task.0);
     // A task that was the account's probe is not any longer once its job is over.
     crate::holds::task_done(d, task.0);
@@ -811,9 +815,88 @@ fn wait_for_agent(c: &Ctx) -> Result<(), ()> {
     Ok(())
 }
 
+/// Was this step run resumed by `Daemon::recover` and not yet through its first reattach?
+fn recovering(c: &Ctx) -> bool {
+    c.d.recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&c.run)
+}
+
+/// How long ago `Daemon::recover` resumed this run.
+fn since_recovered(c: &Ctx) -> Option<Duration> {
+    c.d.recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&c.run)
+        .map(|t| t.elapsed())
+}
+
+/// What a recovered agent step waits for when it has no live session to go back to: the
+/// pause, an owner's reply and its LLM session, as a new step does. Ends the recovery.
+fn waits_after_recovery(c: &Ctx) -> Result<(), ()> {
+    c.d.recovered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&c.run);
+    wait_while_paused(c)?;
+    wait_while_owner_replies(c)?;
+    get_lease(c)
+}
+
+/// The session slot of a recovered agent whose live session was found again. It queues like a
+/// parked agent coming back (counted by `llm_free` as waiting for its session, so no new
+/// admission takes its place), but gives the wait up when a `run_check` begins: the agent was
+/// parked on that check and stays parked (no lease) until it answers. A pause or an owner reply
+/// does not hold it: a running session is not cut off at the step boundary.
+fn lease_after_recovery(c: &Ctx) -> Result<(), ()> {
+    if c.d.take_over_own_wait(c.task) {
+        c.d.set_parked(c.task, false);
+    }
+    loop {
+        wait_open(c)?;
+        if !still_open(c) {
+            c.release_lease();
+            return Err(());
+        }
+        if c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Ok(());
+        }
+        let began = || {
+            c.d.live
+                .has_begun(crate::livework::Kind::Check, c.task.0, c.run.0)
+        };
+        let account = Some(c.project.account.as_str());
+        let needs = crate::sched::needs_of(&c.step.uses, account);
+        match acquire_needs_while(c, needs, &|| !began()) {
+            Ok(l) => *c.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l),
+            Err(_) if began() && still_open(c) => {
+                c.d.set_parked(c.task, true);
+                c.d.admit();
+                return Ok(());
+            }
+            Err(_) => return Err(()),
+        }
+        if matches!(
+            crate::holds::gate(&c.d, &c.project.account, c.task.0),
+            crate::holds::Gate::Wait(_)
+        ) {
+            c.release_lease();
+            continue;
+        }
+        return Ok(());
+    }
+}
+
 /// Run the step `c` describes, from waiting out a pause to its verdict.
 fn execute(c: &Ctx, step: State) {
     c.d.crash.point(&format!("job_started:{step:?}"));
+    // A recovered agent step goes straight to its session: the contract socket is served and the
+    // live session reattached before the pause, the owner's reply and the LLM session are waited
+    // for (#2086). `run_session` does those waits itself, in the case that finds no session.
+    if c.step.kind == StepType::Agent && !c.alt && recovering(c) {
+        return agent_job(c);
+    }
     // A pause stops work at the step boundary: nothing new starts until it
     // lifts or runs out. (A running step finishes.)
     if let Err(()) = wait_while_paused(c) {
@@ -1625,6 +1708,12 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
         );
     }
     let conflicts = wait_out_environment(c, "preparing the worktree", || prepare_locked(c))?;
+    // A conflict the known resolvers left goes to the short resolver session before it costs a
+    // develop round (task 2099); the gate throws its result away unless it is clean.
+    let conflicts = match conflicts {
+        Some(files) => try_agent_catch_up(c, files)?,
+        None => None,
+    };
     // A merge that conflicted leaves the setup due: the agent resolves it first.
     if conflicts.is_none() {
         crate::worktrees::run_due_setup(c)?;
@@ -1637,6 +1726,31 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
 fn prepare_xcode_cache(c: &Ctx) {
     let env = crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt);
     crate::xcodecache::prepare(&c.d, &env);
+}
+
+/// The conflict `files` of the base fold, after the resolver session had a go (task 2099):
+/// `None` when it merged them, the same files when it did not or the project does not use it.
+fn try_agent_catch_up(c: &Ctx, files: String) -> Result<Option<String>, String> {
+    let Ok(l) = crate::landing::load_config(&c.d, c.project_id) else {
+        return Ok(Some(files));
+    };
+    let Some(agent) = crate::conflictagent::for_project(&c.d, c.project_id, l.agent_resolver)
+    else {
+        return Ok(Some(files));
+    };
+    let base = c.project.base_ref();
+    match git::catch_up_agent(&c.wt, &base, &l.json_union, &l.resolve, &agent, c.task.0) {
+        Ok(CatchUp::Conflict(f)) => Ok(Some(f.trim().to_string())),
+        Ok(_) => {
+            write_prepared(c);
+            Ok(None)
+        }
+        Err(e) => {
+            tracing::warn!(task = c.task.0, "conflict resolver: {e}");
+            let _ = git::run(&c.wt, &["merge", "--abort"]);
+            Ok(Some(files))
+        }
+    }
 }
 
 fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
@@ -4283,6 +4397,9 @@ impl CheckHandler for TestChecks {
             .flatten();
         self.replay
             .store(before.is_some(), std::sync::atomic::Ordering::SeqCst);
+        if name == "tests" && scope.call.is_some() {
+            crate::takeover_cost::check_call(&self.slots.d, before.is_some());
+        }
         let note = match (&self.base_fold, name == "tests", before) {
             // The same call again: it runs on the tree it began on. The base is not folded
             // in (that would be a new tree, and every suite would run again), and the answer
@@ -4314,6 +4431,9 @@ impl CheckHandler for TestChecks {
                         Err(n) => crate::basefold::BaseFold::Skipped(n),
                     }
                 };
+                if matches!(fold, crate::basefold::BaseFold::Merged(_)) {
+                    crate::takeover_cost::check_fold(&self.slots.d);
+                }
                 if !matches!(fold, crate::basefold::BaseFold::Current) {
                     tracing::info!(
                         task = self.task,
@@ -5311,11 +5431,18 @@ impl CheckSlots {
                 .draining()
                 .then(|| crate::drainfill::typical_check(d, self.task))
                 .flatten();
-            let ok = crate::livework::Live::hold_new(&|| d.landing.holds_work(expected), &|| {
-                d.world()
-                    .map(|w| w.open_run(self.task) == Some(self.run))
-                    .unwrap_or(true)
-            });
+            let door = crate::takeover_cost::door_enter("check", self.task.0);
+            let (ok, held) = crate::livework::Live::hold_new_timed(
+                &|| d.landing.holds_work(expected),
+                &|| {
+                    d.world()
+                        .map(|w| w.open_run(self.task) == Some(self.run))
+                        .unwrap_or(true)
+                },
+                &crate::daemon::now_ms,
+                &|| std::thread::sleep(std::time::Duration::from_millis(200)),
+            );
+            crate::takeover_cost::door_leave(door, held);
             if !ok {
                 return Err(crate::sched::Cancelled);
             }
@@ -6290,7 +6417,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Health => "health",
         StepKind::Triage => "triage",
         StepKind::Critique => "critique",
-        StepKind::Steps => "chat",
+        StepKind::Steps | StepKind::PipelineReview => "chat",
         StepKind::Refine => "refine",
     };
     // Only while the feedback it was written with is still there.
@@ -6392,7 +6519,8 @@ fn agent_job(c: &Ctx) {
             | StepKind::Triage
             | StepKind::Critique
             | StepKind::Refine
-            | StepKind::Steps => String::new(),
+            | StepKind::Steps
+            | StepKind::PipelineReview => String::new(),
         }
     };
 
@@ -6601,6 +6729,10 @@ fn agent_job(c: &Ctx) {
         && conflicts.is_none()
         && forked::wanted(c, &dir)
     {
+        // Two attempts start new sessions: the waits a recovered step skipped come first.
+        if recovering(c) && waits_after_recovery(c).is_err() {
+            return;
+        }
         if let Some(alt) = forked::open(c) {
             return forked::run(c, alt, &input);
         }
@@ -6877,6 +7009,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     {
         contract.restore_accepted(v["tool"].as_str().unwrap_or_default(), v["args"].clone());
     }
+    // The answer given to each call id of this run, so a call the agent's bridge sends again
+    // after a takeover is answered the same and not applied twice (#2087).
+    contract.set_replay_file(&dir.join(format!("replies-r{}.jsonl", c.run.0)));
     {
         let (path, d) = (accepted_file.clone(), c.d.clone());
         contract.set_on_accept(Box::new(move |tool, args| {
@@ -6919,6 +7054,23 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             c.fail(why);
         }
         return None;
+    }
+    let socket_up_ms = crate::daemon::now_ms();
+    {
+        let (d, task) = (c.d.clone(), c.task.0);
+        contract.set_on_unavailable(Box::new(move |calls, down_ms| {
+            crate::takeover_cost::tool_errors(&d, task, calls, down_ms)
+        }));
+    }
+    if !c.alt {
+        if let Some(down) = since_recovered(c) {
+            tracing::info!(
+                task = c.task.0,
+                run = c.run.0,
+                socket_down_ms = down.as_millis() as u64,
+                "recovered agent: contract socket served again"
+            );
+        }
     }
 
     let adapter = adapter(c);
@@ -7192,8 +7344,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     spec.contract = Some(contract.clone());
 
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let recovered = !c.alt
+        && c.d
+            .recovered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&c.run)
+            .is_some();
     let first = match adapter.reattach(&key, spec.clone()) {
         Ok(Some(h)) => {
+            if recovered && lease_after_recovery(c).is_err() {
+                contract.shutdown();
+                return None;
+            }
             // The session found again keeps the model and effort it was launched
             // with, whatever the provider file says now; one reattach row is
             // written only when this run has no record at all.
@@ -7205,9 +7368,15 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 }
                 None => rec.write(c, "reattach", &spec),
             }
+            crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
             runner.adopt(h, spec.clone(), &contract)
         }
         _ => {
+            // No live session to go back to: a launch, after the waits a new step has.
+            if recovered && waits_after_recovery(c).is_err() {
+                contract.shutdown();
+                return None;
+            }
             // Looked at now, not when the task was claimed (s1287).
             if crate::agentbin::check(&c.d, c.project_id) {
                 keep_note();

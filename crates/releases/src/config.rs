@@ -282,7 +282,7 @@ const PUBLIC_WORDS: [&str; 9] = [
     "rollout",
 ];
 
-const PUBLIC_MSG: &str =
+pub const PUBLIC_MSG: &str =
     "would make a build public; MASON never publishes, that is the owner's step outside MASON";
 
 pub fn is_public_word(s: &str) -> bool {

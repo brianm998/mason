@@ -444,6 +444,37 @@ pub fn catch_up_with(
     }
 }
 
+/// [`catch_up_with`], and a conflict the known resolvers leave goes to `agent` (task 2099)
+/// before it is reported: the merge is made again, the session edits the files, and the result
+/// stands only if the gate passes (no markers, committed, no landed line dropped). Otherwise
+/// the tree is as [`catch_up_with`] leaves it: clean, with the conflict reported.
+pub fn catch_up_agent(
+    wt: &Path,
+    base_ref: &str,
+    json_union: &[String],
+    known: &crate::resolve::Resolvers,
+    agent: &dyn crate::agent::ConflictAgent,
+    task: u64,
+) -> Result<CatchUp, GitError> {
+    let first = catch_up_with(wt, base_ref, json_union, known)?;
+    let CatchUp::Conflict(files) = first else {
+        return Ok(first);
+    };
+    let head = rev_parse(wt, "HEAD")?;
+    let base_tip = rev_parse(wt, base_ref)?;
+    if run(wt, &["merge", "--no-edit", base_ref]).is_ok() {
+        return Ok(CatchUp::Merged);
+    }
+    let ok = crate::agent::run_gated(agent, task, wt, &files, &head, &base_tip, &[])?;
+    if ok {
+        return Ok(CatchUp::Merged);
+    }
+    let _ = run(wt, &["merge", "--abort"]);
+    let _ = run(wt, &["reset", "--hard", "--quiet", &head]);
+    let _ = run(wt, &["clean", "-fd", "--quiet"]);
+    Ok(CatchUp::Conflict(files))
+}
+
 /// Refuse anything but plain, safe branch names.
 pub fn valid_branch(name: &str) -> bool {
     !name.is_empty()

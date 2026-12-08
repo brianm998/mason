@@ -189,6 +189,7 @@ fn snapshot(w: &World, tags: &[&str], account: Account, build_tag: &str) -> Proj
     ProjectSnap {
         trains,
         error: None,
+        ..Default::default()
     }
 }
 

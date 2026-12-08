@@ -66,7 +66,7 @@ impl Default for Cfg {
             window_ms: DAY_MS,
             th: Thresholds::default(),
             triage: TriageCfg {
-                answer: false,
+                answer: true,
                 enabled: false,
                 percent: 20,
                 command: None,
@@ -78,9 +78,8 @@ impl Default for Cfg {
 /// `[introspect]` and `[triage]` of a project file.
 pub fn parse_cfg(id: &str, doc: &DocumentMut) -> Result<Cfg, String> {
     let mut cfg = Cfg::default();
-    // On for the project that is MASON itself (it has a `[self]` table), off for every other
-    // until the owner turns it on; `[triage] answer` says either way (decision 1333).
-    cfg.triage.answer = doc.get("self").is_some();
+    // On for every project; `[triage] answer = false` turns it off for one (decisions 1333, 1894).
+    cfg.triage.answer = true;
     if let Some(t) = doc.get("introspect").and_then(|v| v.as_table_like()) {
         for (k, v) in t.iter() {
             let at = format!("{id}: `[introspect] {k}`");
@@ -1985,10 +1984,11 @@ mod tests {
     }
 
     #[test]
-    fn answering_is_on_for_the_self_project_only_and_the_key_overrides_either_way() {
+    fn answering_is_on_for_every_project_and_the_key_can_turn_it_off() {
+        assert!(cfg("").unwrap().triage.answer, "on for an ordinary project");
         assert!(
-            !cfg("").unwrap().triage.answer,
-            "off for an ordinary project"
+            !cfg("[triage]\nanswer = false\n").unwrap().triage.answer,
+            "a project can turn it off"
         );
         assert!(
             cfg("[self]\nx = 1\n").unwrap().triage.answer,

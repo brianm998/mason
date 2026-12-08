@@ -907,6 +907,7 @@ version = "0.1.0"
 dependencies = [
  "mason-workspace-hack",
  "regex",
+ "serde_json",
  "toml_edit",
 ]
 

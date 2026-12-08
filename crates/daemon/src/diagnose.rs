@@ -74,11 +74,14 @@ pub struct Facts<'a> {
     /// The cause is a red base and the recommended option only files a fix and waits for it
     /// (`file_task`, `wait_for`): safe to apply without asking (task 1713, second stage on).
     pub red_base_safe: bool,
+    /// A `retry` was already applied by itself for a failure of this task with this signature
+    /// (task 2096): the first is the diagnosis' to make, a second goes to the owner.
+    pub signature_retried: bool,
 }
 
 /// Only a `retry` is applied by itself, and then only when the failure was not the task's code
 /// (any project), or when it was and the diagnosis says no code change is needed, once per task
-/// per day. Everything else is a card.
+/// per day, or when it was and no retry was applied for this failure signature yet (task 2096). Everything else is a card.
 pub fn decide(f: Facts) -> Action {
     if f.card_only {
         return Action::Card;
@@ -107,8 +110,19 @@ pub fn decide(f: Facts) -> Action {
         FailClass::Outside if f.auto_retry_pending => Action::Card,
         FailClass::Outside => Action::Apply,
         FailClass::Code if f.no_code_change && !f.applied_recently => Action::Apply,
+        FailClass::Code if !f.signature_retried => Action::Apply,
         FailClass::Code => Action::Card,
     }
+}
+
+/// Whether one of the task's diagnoses already applied a `retry` for a failure with `signature`.
+pub fn retried_signature(rows: &[DiagnosisRow], signature: &str) -> bool {
+    rows.iter().any(|r| {
+        r.status == "applied"
+            && matches!(r.verdict.as_str(), "retry" | "compound")
+            && serde_json::from_str::<Value>(&r.args)
+                .is_ok_and(|a| a["signature"].as_str() == Some(signature))
+    })
 }
 
 /// The `retry` of a `compound` whose actions are only `file_task` (any number) and one `retry`
@@ -1100,10 +1114,6 @@ pub fn recommended_first(mut a: Value) -> Value {
 /// Store a submitted diagnosis, and apply its recommended option or leave the card pending.
 pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     let a = recommended_first(a);
-    // No cause is not read as the task's own: the contract requires one.
-    let outside = a["cause"]
-        .as_str()
-        .is_some_and(mason_adapter_api::contract::is_outside);
     // A hand-off stands in for the card: the brief is kept and the owner is told.
     if a["handoff"].is_object() {
         crate::recovery::record_handoff(d, task, &a);
@@ -1153,8 +1163,14 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         card_only: crate::recovery::card_only(d, task.0, failed_at),
         repaired_before: crate::recovery::repaired_before(d, task.0, &signature),
         red_base_safe: false,
+        signature_retried: retried_signature(
+            &d.store.diagnoses(Some(task.0)).unwrap_or_default(),
+            &signature,
+        ),
     });
     drop(w);
+    let mut a = a;
+    a["signature"] = json!(signature);
     let task = task.0;
     let status = if action == Action::Apply {
         "applied"
@@ -1173,9 +1189,9 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     ) else {
         return;
     };
-    // A failure the diagnosis puts outside the task's own work is read by triage before the owner is asked
-    // (task 1271, only where the project turned it on).
-    if action != Action::Apply && outside {
+    // A card left for the owner is read by triage first, whatever the cause (tasks 1271, 2096;
+    // only where the project has not turned it off).
+    if action != Action::Apply {
         crate::triage::on_failure_card(d, TaskId(task));
     }
     if action == Action::Apply {
@@ -1745,6 +1761,7 @@ mod tests {
             approved: false,
             force_explore: false,
             refine: None,
+            split_into: vec![],
             started_at: None,
         };
         assert!(still_needs_you(Some(&t), 2_000), "failed, diagnosed after");
@@ -1770,7 +1787,32 @@ mod tests {
             card_only: false,
             repaired_before: false,
             red_base_safe: false,
+            // Most tests below are about the other rules; the new one has a test of its own.
+            signature_retried: true,
         }
+    }
+
+    #[test]
+    fn a_code_failure_retry_with_a_hint_is_applied_once_per_signature() {
+        for is_self in [true, false] {
+            let mut f = facts(is_self, FailClass::Code, "retry");
+            f.signature_retried = false;
+            assert_eq!(decide(f), Action::Apply, "the first of its signature");
+            f.signature_retried = true;
+            assert_eq!(decide(f), Action::Card, "the second goes to the owner");
+            let mut other = facts(is_self, FailClass::Code, "explore");
+            other.signature_retried = false;
+            assert_eq!(decide(other), Action::Card, "only a retry");
+        }
+        let applied = |sig: &str, status: &str| DiagnosisRow {
+            status: status.into(),
+            verdict: "retry".into(),
+            args: json!({"signature": sig}).to_string(),
+            ..row(1)
+        };
+        assert!(retried_signature(&[applied("a", "applied")], "a"));
+        assert!(!retried_signature(&[applied("a", "applied")], "b"));
+        assert!(!retried_signature(&[applied("a", "pending")], "a"));
     }
 
     #[test]

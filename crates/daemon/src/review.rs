@@ -771,7 +771,11 @@ fn normalized(text: &str) -> String {
 pub fn group_corrections(items: Vec<Value>) -> Value {
     let mut groups: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     for i in &items {
-        let key = normalized(i["text"].as_str().unwrap_or(""));
+        // The failure signature when an item has one, else what it says.
+        let key = match i["signature"].as_str().filter(|s| !s.is_empty()) {
+            Some(sig) => format!("sig:{sig}"),
+            None => normalized(i["text"].as_str().unwrap_or("")),
+        };
         if !key.is_empty() {
             groups.entry(key).or_default().push(i);
         }
@@ -788,7 +792,7 @@ pub fn group_corrections(items: Vec<Value>) -> Value {
     json!({"items": items, "repeated": repeated})
 }
 
-/// Everything the owner corrected in the last day, with task numbers.
+/// Everything the owner corrected since `from` (the last completed review), with task numbers.
 fn corrections(
     d: &Daemon,
     w: &mason_engine::World,
@@ -812,14 +816,77 @@ fn corrections(
             }));
         }
     };
+    // Kept in the store, so they outlive the task (task 2101).
+    let rows = d.store.interventions(from).unwrap_or_default();
+    let mut seen_notes: BTreeSet<(u64, String)> = BTreeSet::new();
+    for r in &rows {
+        let Some(task) = r.task else { continue };
+        if r.at < from || !about(&project_of(task)) {
+            continue;
+        }
+        match r.kind.as_str() {
+            "retry_note" => {
+                seen_notes.insert((task, r.reason.trim().to_string()));
+                add(task, "retry_note", r.at, &r.reason);
+            }
+            "cancel" | "cancel_reason" => add(task, "cancel_reason", r.at, &r.reason),
+            "reject" | "reject_reason" | "self_reject" => {
+                add(task, "reject_reason", r.at, &r.reason)
+            }
+            k if k == crate::taskedit::KIND => {
+                let was: Value = serde_json::from_str(&r.detail).unwrap_or(Value::Null);
+                let mut text = format!("edited the task text: {}", r.reason.trim());
+                if let Some(b) = was["body"].as_str() {
+                    text.push_str(&format!(
+                        " (the body was: {})",
+                        b.chars().take(400).collect::<String>()
+                    ));
+                }
+                add(task, "task_edit", r.at, &text);
+            }
+            _ => {}
+        }
+    }
+    // A card answered with something other than its recommended option.
+    for r in d.store.diagnoses(None).unwrap_or_default() {
+        if r.decided_ms < from || !about(&project_of(r.task)) {
+            continue;
+        }
+        let card: Value = serde_json::from_str(&r.card).unwrap_or(Value::Null);
+        let Some(rec) = card["options"]
+            .as_array()
+            .and_then(|o| o.iter().find(|o| o["recommended"].as_bool() == Some(true)))
+            .and_then(|o| o["label"].as_str())
+        else {
+            continue;
+        };
+        let chosen = rows
+            .iter()
+            .rfind(|x| {
+                x.kind == "answer"
+                    && x.task == Some(r.task)
+                    && x.at >= r.at_ms
+                    && x.at <= r.decided_ms.saturating_add(5000)
+            })
+            .map(|x| x.detail.as_str());
+        if let Some(c) = chosen.filter(|c| !c.trim().starts_with(rec)) {
+            add(
+                r.task,
+                "answer_against_recommendation",
+                r.decided_ms,
+                &format!("chose {c:?} over the recommended {rec:?}"),
+            );
+        }
+    }
     for id in w.tasks.keys() {
         if !about(&project_of(id.0)) {
             continue;
         }
         for n in crate::ownernotes::list(&d.task_dir(*id)) {
             let at = n["at_ms"].as_u64().unwrap_or(0);
-            if at >= from {
-                add(id.0, "retry_note", at, n["note"].as_str().unwrap_or(""));
+            let note = n["note"].as_str().unwrap_or("");
+            if at >= from && !seen_notes.contains(&(id.0, note.trim().to_string())) {
+                add(id.0, "retry_note", at, note);
             }
         }
     }
@@ -882,7 +949,7 @@ const FACTS_README: &str = "Facts for the pipeline review, computed from recorde
 - daemon.json: daemon starts and takeovers, job panics and other recorded bugs.
 - ci-watch.json: the base-branch CI watch of each project.
 - owner.json: sessions opened by hand, questions and the owner's answers.
-- corrections.json: what the owner corrected in the last day (retry notes, rejection reasons,
+- corrections.json: what the owner corrected since the last review (retry notes, cancel and rejection reasons, task edits, cards answered against the recommendation,
   answers to questions, blocking review findings, diagnosis notes), each with its task, and
   `repeated`: the same correction on two or more tasks. Part 7 of the review reads it.
 - tasks.json: every task (id, project, state, title, the first 400 characters of its body).
@@ -1192,10 +1259,7 @@ pub fn write_facts(d: &Daemon, task: TaskId, wt: &Path) -> Result<(), String> {
         }),
     )?;
 
-    write(
-        "corrections.json",
-        &corrections(d, &w, now.saturating_sub(DAY_MS), &log, &about),
-    )?;
+    write("corrections.json", &corrections(d, &w, since, &log, &about))?;
 
     let index: Vec<Value> = {
         let mut all: Vec<&Task> = w.tasks.values().collect();
