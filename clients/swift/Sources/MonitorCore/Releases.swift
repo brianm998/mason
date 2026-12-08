@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import MasonProtocol
 
 /// The pure rules of the Releases block and page (#1691): what each line says, whether the gear and
 /// Release now are enabled, and what the gear opens. The daemon computes the numbers (`ReleasesView`);

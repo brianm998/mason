@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import MasonProtocol
 
 /// One thing in the sidebar's scrolling part. Home and search are not here: they are
 /// pinned above the scrolling part and never scroll.
