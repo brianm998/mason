@@ -77,6 +77,9 @@ pub struct AutoCfg {
     /// so masond starts none of its own until the owner turns this on.
     pub enabled: bool,
     pub normal_max_wait_s: u64,
+    /// The least gap after a takeover before an urgent update goes (`urgent_min_gap_s`); `None`
+    /// uses `min_gap_s`, 0 goes at once.
+    pub urgent_min_gap_s: Option<u64>,
     /// The off-peak window as minutes of the local day, `(from, to)`; `None` has no window.
     pub offpeak: Option<(u32, u32)>,
     /// A normal update goes when a takeover would interrupt at most this many things.
@@ -91,6 +94,7 @@ impl Default for AutoCfg {
         AutoCfg {
             enabled: false,
             normal_max_wait_s: DEFAULT_NORMAL_MAX_WAIT_S,
+            urgent_min_gap_s: None,
             offpeak: parse_window(DEFAULT_OFFPEAK),
             cost_max: DEFAULT_COST_MAX,
             none: None,
@@ -123,6 +127,9 @@ impl AutoCfg {
         }
         if let Some(n) = int("normal_max_wait_s") {
             c.normal_max_wait_s = n;
+        }
+        if let Some(n) = int("urgent_min_gap_s") {
+            c.urgent_min_gap_s = Some(n);
         }
         if let Some(n) = int("cost_max") {
             c.cost_max = n.min(1000) as u32;
@@ -452,6 +459,10 @@ pub struct DecideInput {
     pub minute: u32,
     /// No agent is past its first hour, no landing verifies and no step runs.
     pub quiet: bool,
+    /// When the daemon last took over to a new runtime; `None`: never, or unknown.
+    pub last_takeover_ms: Option<u64>,
+    /// `min_gap_s` of `update.toml`: the least gap between planned takeovers.
+    pub min_gap_s: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -466,7 +477,35 @@ pub enum Verdict {
     Never,
 }
 
+/// A planned update inside the gap since the last takeover waits for the gap's end, unless a
+/// takeover would interrupt nothing. `Some(wait)` is that wait.
+fn gap_wait(cfg: &AutoCfg, i: &DecideInput) -> Option<Verdict> {
+    let gap_s = if i.priority == Priority::Urgent {
+        cfg.urgent_min_gap_s.unwrap_or(i.min_gap_s)
+    } else {
+        i.min_gap_s
+    };
+    let last = i.last_takeover_ms?;
+    let end = last.saturating_add(gap_s.saturating_mul(1000));
+    if gap_s == 0 || i.now_ms >= end || (i.cost.total() == 0 && !i.cost.exclusive) {
+        return None;
+    }
+    let ago_min = i.now_ms.saturating_sub(last) / 60_000;
+    Some(Verdict::Wait {
+        for_what: format!(
+            "the gap: last takeover {ago_min} min ago, goes at {}",
+            update::clock_at(end)
+        ),
+        latest_ms: end,
+    })
+}
+
 pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
+    if i.priority != Priority::None {
+        if let Some(w) = gap_wait(cfg, i) {
+            return w;
+        }
+    }
     match i.priority {
         Priority::None => Verdict::Never,
         Priority::Urgent => Verdict::Go("urgent".into()),
@@ -1167,6 +1206,8 @@ pub fn tick(d: &Arc<Daemon>) {
             cost,
             minute,
             quiet: n == 0 && oldest < 3_600_000 && d.landing.busy_projects().is_empty(),
+            last_takeover_ms: last_takeover_ms(d),
+            min_gap_s: cfg.min_gap_s,
         },
     );
     match v {
@@ -1178,6 +1219,9 @@ pub fn tick(d: &Arc<Daemon>) {
             latest_ms,
         } => {
             if pending.waiting_for != for_what || pending.latest_ms != latest_ms {
+                if for_what.starts_with("the gap:") && pending.waiting_for != for_what {
+                    tracing::info!("auto-update to {} waits for {for_what}", pending.target);
+                }
                 pending.waiting_for = for_what;
                 pending.latest_ms = latest_ms;
                 p.pending = Some(pending);
@@ -1203,6 +1247,17 @@ pub fn tick(d: &Arc<Daemon>) {
             }
         }
     }
+}
+
+/// When the daemon last took over to a new runtime, from the boot log (as `gap_input` reads it).
+fn last_takeover_ms(d: &Daemon) -> Option<u64> {
+    let rt = Runtimes::new(&d.cfg.data_dir);
+    update::Boots::new(&rt)
+        .all()
+        .iter()
+        .rev()
+        .find(|b| b.event == "start")
+        .map(|b| b.at_ms)
 }
 
 /// Local minute of the day (`date` knows the time zone).
@@ -1548,6 +1603,8 @@ mod tests {
             cost,
             minute: 12 * 60,
             quiet: false,
+            last_takeover_ms: None,
+            min_gap_s: 7200,
         }
     }
     fn check_without_call() -> Cost {
@@ -1630,6 +1687,88 @@ mod tests {
             ..noon
         };
         assert!(matches!(decide(&c, &quiet), Verdict::Go(_)));
+    }
+
+    fn gap_input(priority: Priority, cost: Cost, since_last_min: u64) -> DecideInput {
+        let base = input(priority, cost);
+        DecideInput {
+            now_ms: 100_000_000,
+            last_takeover_ms: Some(100_000_000 - since_last_min * 60_000),
+            ..base
+        }
+    }
+
+    #[test]
+    fn a_normal_update_inside_the_gap_waits_for_its_end() {
+        let c = AutoCfg::default();
+        let i = gap_input(Priority::Normal, check_without_call(), 41);
+        let end = 100_000_000 + 79 * 60_000;
+        match decide(&c, &i) {
+            Verdict::Wait {
+                for_what,
+                latest_ms,
+            } => {
+                assert_eq!(latest_ms, end);
+                assert!(
+                    for_what.starts_with("the gap: last takeover 41 min ago"),
+                    "{for_what}"
+                );
+            }
+            v => panic!("{v:?}"),
+        }
+        // Nothing to interrupt: it goes.
+        let i = gap_input(Priority::Normal, Cost::default(), 41);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+        // Past the gap, as before.
+        let i = gap_input(Priority::Normal, Cost::default(), 121);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+    }
+
+    #[test]
+    fn an_urgent_update_keeps_the_gap_too() {
+        let c = AutoCfg::default();
+        let i = gap_input(Priority::Urgent, check_without_call(), 180);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+        let i = gap_input(Priority::Urgent, check_without_call(), 60);
+        assert!(
+            matches!(decide(&c, &i), Verdict::Wait { latest_ms, .. } if latest_ms == 100_000_000 + 60 * 60_000)
+        );
+        let i = gap_input(Priority::Urgent, Cost::default(), 60);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+        let zero = AutoCfg {
+            urgent_min_gap_s: Some(0),
+            ..AutoCfg::default()
+        };
+        let i = gap_input(Priority::Urgent, check_without_call(), 1);
+        assert!(matches!(decide(&zero, &i), Verdict::Go(_)));
+    }
+
+    #[test]
+    fn a_newer_target_keeps_the_earlier_wait() {
+        let mk = |t: &str, since| Pending {
+            target: t.into(),
+            priority: Priority::Urgent,
+            reasons: vec![],
+            since_ms: since,
+            waiting_for: String::new(),
+            latest_ms: 0,
+        };
+        let m = merge(Some(&mk("a", 5)), mk("b", 9));
+        assert_eq!((m.target.as_str(), m.since_ms), ("b", 5));
+    }
+
+    #[test]
+    fn the_urgent_gap_config_parses() {
+        let p = |t: &str| AutoCfg::from_doc(&t.parse::<toml_edit::DocumentMut>().unwrap());
+        assert_eq!(p("[auto]\n").urgent_min_gap_s, None);
+        assert_eq!(
+            p("[auto]\nurgent_min_gap_s = 0\n").urgent_min_gap_s,
+            Some(0)
+        );
+        assert_eq!(
+            p("[auto]\nurgent_min_gap_s = 900\n").urgent_min_gap_s,
+            Some(900)
+        );
     }
 
     #[test]
