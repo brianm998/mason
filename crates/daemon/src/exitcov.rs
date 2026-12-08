@@ -1498,9 +1498,11 @@ mod tests {
             "scripts/exit/s1.sh".into(),
             entry(1, &[], &[], &["scripts/exit/s2.sh", "scripts/exit/s3.sh"]),
         );
-        let mut sc = scripts();
-        sc.insert("scripts/exit/s9.sh".into(), 9);
         let go = |diff: &str| {
+            let mut sc = scripts();
+            if diff.contains("s9.sh") {
+                sc.insert("scripts/exit/s9.sh".into(), 9);
+            }
             let diffs = parse_diff(diff);
             let read = |_: &str, _: bool| None;
             let s = select(&Ctx {
