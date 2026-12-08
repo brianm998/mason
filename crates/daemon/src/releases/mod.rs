@@ -4,6 +4,7 @@
 //! records themselves live in the event log and fold into `World::releases`; this module
 //! turns them into the JSON the `/releases` routes return.
 
+pub mod accounting;
 pub mod downloads;
 pub mod githost;
 pub mod runner;
