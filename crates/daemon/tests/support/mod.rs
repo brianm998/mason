@@ -9,6 +9,9 @@ pub mod release_fake;
 #[cfg(unix)]
 pub mod slots;
 
+/// Milliseconds of each network-retry wait, for in-process and subprocess daemons alike.
+pub const TEST_NETWORK_BACKOFF_MS: u64 = 20;
+
 use mason_core::*;
 use mason_daemon::config::DaemonConfig;
 use mason_daemon::Daemon;
@@ -562,7 +565,7 @@ impl Scratch {
         // That wait, once per failure, was the ~131 s the tests that reject pushes spent
         // (s1576). A short one keeps the retries and drops the clock; tests about the backoff
         // set their own.
-        c.network_backoff = vec![Duration::from_millis(20); 3];
+        c.network_backoff = vec![Duration::from_millis(TEST_NETWORK_BACKOFF_MS); 3];
         c
     }
 
@@ -1073,6 +1076,10 @@ impl Scratch {
                 "1",
                 "--sweep-ms",
                 "3600000",
+            ])
+            .args([
+                "--network-backoff-ms",
+                &format!("{0},{0},{0}", TEST_NETWORK_BACKOFF_MS),
             ])
             // A free port, so parallel test daemons never collide on the default.
             .args(if free_port {
