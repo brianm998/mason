@@ -101,6 +101,9 @@ pub struct Ctx<'a> {
     pub row_bodies: bool,
     /// The release build for the Release view (0: none).
     pub release: u64,
+    /// The bucket width for the Downloads view (empty: day) and whether it lists other releases.
+    pub downloads_by: String,
+    pub downloads_other: bool,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
@@ -245,6 +248,8 @@ impl<'a> Ctx<'a> {
             waits: d.broker.waits_snapshot(),
             row_bodies: true,
             release: 0,
+            downloads_by: String::new(),
+            downloads_other: false,
             projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d
@@ -2693,10 +2698,25 @@ impl<'a> Ctx<'a> {
                 project,
                 self.d.release_accounts().get(project),
             )),
-            ViewKind::Release => Body::Release(crate::releases::view::release_view(
-                self.w,
-                self.release,
-                self.now,
+            ViewKind::Release => {
+                let snap = self
+                    .w
+                    .releases
+                    .get(&ReleaseId(self.release))
+                    .and_then(|r| self.w.projects.get(&r.project))
+                    .and_then(|p| self.d.release_accounts().get(&p.name));
+                Body::Release(crate::releases::view::release_view_with(
+                    self.w,
+                    self.release,
+                    self.now,
+                    snap.as_ref().and_then(|s| s.downloads.as_ref()),
+                ))
+            }
+            ViewKind::Downloads => Body::Downloads(crate::releases::downloads::downloads_view(
+                self.d,
+                project,
+                &self.downloads_by,
+                self.downloads_other,
             )),
             _ => return None,
         };

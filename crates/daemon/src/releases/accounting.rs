@@ -47,6 +47,9 @@ pub struct Snap {
 pub struct ProjectSnap {
     pub trains: BTreeMap<String, Snap>,
     pub error: Option<String>,
+    /// Download numbers for the Releases card and the Release page (release-downloads D4);
+    /// `None` when the project has no GitHub repo.
+    pub downloads: Option<super::downloads::Numbers>,
 }
 
 #[derive(Default)]
@@ -124,18 +127,22 @@ pub fn schedule(d: &Arc<Daemon>) {
 /// Recompute every project's snapshot now (what the worker runs).
 pub fn refresh(d: &Daemon) {
     // No project has a release.toml: nothing to count, and no reason to touch the store.
-    if !d.projects().values().any(|p| config_of(p).is_ok()) {
+    if !d.projects().values().any(|p| config_of(p).is_ok())
+        && crate::release_downloads::release_repos(d).is_empty()
+    {
         return;
     }
     let Ok(w) = d.world() else { return };
     for (pid, p) in d.projects() {
-        let snap = match project_snap(d, &w, pid, p) {
+        let mut snap = match project_snap(d, &w, pid, p) {
             Ok(s) => s,
             Err(e) => ProjectSnap {
                 trains: BTreeMap::new(),
                 error: Some(e),
+                ..Default::default()
             },
         };
+        snap.downloads = super::downloads::numbers(d, &p.id);
         d.release_accounts()
             .snap
             .lock()

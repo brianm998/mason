@@ -432,6 +432,57 @@ pub fn report(
     }
 }
 
+// ---- numbers for the views (release-downloads series D4) ---------------------------------
+
+/// How many distinct releases of `snaps` are classed `Other`: the ones a view leaves out unless
+/// it is asked for them.
+pub fn hidden_other(snaps: &[Snap], classify: &dyn Fn(&str) -> Classified) -> u32 {
+    let mut seen: BTreeMap<(&str, u64), &str> = BTreeMap::new();
+    for s in snaps {
+        seen.insert((&s.repo, s.release_id), &s.tag);
+    }
+    seen.values()
+        .filter(|t| matches!(classify(t).class, ReleaseClass::Other))
+        .count() as u32
+}
+
+/// The 30 UTC days ending with the day of `as_of`, oldest first, from day buckets.
+pub fn daily_30(day_buckets: &[Bucket], as_of: u64) -> Vec<u32> {
+    let today = (as_of / DAY_MS) as i64;
+    (0..30)
+        .map(|i| {
+            let start = ymd(today - 29 + i);
+            day_buckets
+                .iter()
+                .find(|b| b.start == start)
+                .map_or(0, |b| b.total() as u32)
+        })
+        .collect()
+}
+
+/// Downloads gained in the UTC day, week (from Monday) and month that hold `as_of`, from
+/// day buckets.
+pub fn period_totals(day_buckets: &[Bucket], as_of: u64) -> (u64, u64, u64) {
+    let (day, week, month) = (
+        bucket_start(as_of, Grain::Day),
+        bucket_start(as_of, Grain::Week),
+        bucket_start(as_of, Grain::Month),
+    );
+    let sum = |from: &str| -> u64 {
+        day_buckets
+            .iter()
+            .filter(|b| b.start.as_str() >= from && b.start <= day)
+            .map(Bucket::total)
+            .sum()
+    };
+    (sum(&day), sum(&week), sum(&month))
+}
+
+/// The first ms of the UTC day 29 days before the day of `as_of`: where `daily_30` starts.
+pub fn daily_30_since(as_of: u64) -> u64 {
+    (as_of / DAY_MS).saturating_sub(29) * DAY_MS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +727,63 @@ mod tests {
         assert_eq!(bucket_start(ms, Grain::Week), "2026-11-30");
         assert_eq!(bucket_start(ms, Grain::Month), "2026-12-01");
         assert_eq!(bucket_start(0, Grain::Week), "1969-12-29");
+    }
+
+    fn day(start: &str, n: u64) -> Bucket {
+        Bucket {
+            start: start.into(),
+            by_platform: [n, 0, 0, 0],
+        }
+    }
+
+    #[test]
+    fn daily_30_runs_oldest_first_and_ends_today() {
+        // 2026-12-02 12:00 UTC.
+        let as_of = 20_789 * DAY_MS + 12 * 3_600_000;
+        let v = daily_30(&[day("2026-12-02", 4), day("2026-11-03", 2)], as_of);
+        assert_eq!(v.len(), 30);
+        assert_eq!(v[29], 4);
+        assert_eq!(v[0], 2);
+        assert_eq!(v.iter().sum::<u32>(), 6);
+        assert_eq!(date_of(daily_30_since(as_of)), "2026-11-03");
+    }
+
+    #[test]
+    fn period_totals_are_utc_calendar_periods() {
+        // 2026-12-02 is a Wednesday; the week began Monday 2026-11-30.
+        let as_of = 20_789 * DAY_MS + 1;
+        let b = [
+            day("2026-12-02", 1),
+            day("2026-12-01", 2),
+            day("2026-11-30", 4),
+            day("2026-11-29", 8),
+            day("2026-10-31", 16),
+        ];
+        assert_eq!(period_totals(&b, as_of), (1, 7, 3));
+        assert_eq!(period_totals(&[], as_of), (0, 0, 0));
+    }
+
+    #[test]
+    fn hidden_other_counts_each_release_once() {
+        let snap = |id: u64, tag: &str, asset: u64| Snap {
+            repo: "o/r".into(),
+            release_id: id,
+            tag: tag.into(),
+            published_at: 0,
+            asset_id: asset,
+            asset_name: "a".into(),
+            count: 1,
+            seen_at: 1,
+        };
+        let s = [
+            snap(1, "v1.0.0", 1),
+            snap(2, "test-data", 2),
+            snap(2, "test-data", 3),
+        ];
+        let cl = |t: &str| Classified {
+            class: classify_tag(None, t),
+            overrides: vec![],
+        };
+        assert_eq!(hidden_other(&s, &cl), 1);
     }
 }
