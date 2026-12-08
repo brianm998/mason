@@ -173,10 +173,22 @@ pub struct LandingConfig {
     /// `full_test_max_age` (s804): how long a green full test may stand, with untested commits
     /// since, before narrowed batches go back to the whole suite. `None`: 36 h.
     pub full_test_max_age: Option<Duration>,
+    /// `request_full_test = false`: a narrowed batch that would run the whole suite until a newer
+    /// full test (old, or red with no jobs on record) does not ask the schedule for one; only the
+    /// schedule's own triggers (nightly, quiet) start full tests. Default `true`.
+    pub request_full_test: bool,
+    /// `narrow_past_red = true`: a red or old full test never makes a batch run the whole suite.
+    /// It runs its narrowed selection (plus the red tests when jobs are on record), and the
+    /// nightly full test is the backstop. A project with no full test on record still runs
+    /// whole. Default `false`.
+    pub narrow_past_red: bool,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
     pub verify: Verify,
+    /// Keys this build does not know, skipped by [`parse_lenient`] (a newer MASON's file). Never
+    /// set by [`parse`], which refuses them. Each is a sentence for the operator.
+    pub ignored: Vec<String>,
 }
 
 /// When the heavy tiers run for a task that qualifies to land alone.
@@ -219,7 +231,10 @@ impl Default for LandingConfig {
             ci_local: Default::default(),
             floor_where: None,
             full_test_max_age: None,
+            request_full_test: true,
+            narrow_past_red: false,
             verify: Verify::Before,
+            ignored: vec![],
         }
     }
 }
@@ -295,16 +310,33 @@ const TOP: &[&str] = &[
     "ci",
     "floor_where",
     "full_test_max_age",
+    "request_full_test",
+    "narrow_past_red",
     "verify",
 ];
 
 /// Read a `landing.toml`. `Err` lists every problem, each naming its key.
 pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
+    parse_with(text, false)
+}
+
+/// [`parse`] for the daemon that lands with the file. A key this build does not know (top level,
+/// in a `[[tier]]` or in `[resolve]`) is skipped and listed in `ignored`, not refused: the file
+/// is read from the base branch, so a newer file reaches an older daemon by design, and refusing
+/// it stops all landing. Every other problem, such as a bad value for a known key, is still an
+/// error. Editing and `mason init` keep using [`parse`], so typos are caught there.
+pub fn parse_lenient(text: &str) -> Result<LandingConfig, Vec<String>> {
+    parse_with(text, true)
+}
+
+fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
     let doc: DocumentMut = text
         .parse()
         .map_err(|e: toml_edit::TomlError| vec![format!("not valid TOML: {e}")])?;
     let mut c = LandingConfig::default();
     let mut p: Vec<String> = vec![];
+    // Unknown keys: a problem when strict, a note when lenient.
+    let mut unknown: Vec<String> = vec![];
     for (k, v) in doc.iter() {
         match k {
             "mode" => match v.as_str().map(|s| (s, Mode::from_name(s))) {
@@ -356,6 +388,14 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
                         .into(),
                 ),
             },
+            "request_full_test" => match v.as_bool() {
+                Some(b) => c.request_full_test = b,
+                None => p.push("request_full_test: must be true or false".into()),
+            },
+            "narrow_past_red" => match v.as_bool() {
+                Some(b) => c.narrow_past_red = b,
+                None => p.push("narrow_past_red: must be true or false".into()),
+            },
             "resolver" => match v.as_str() {
                 Some(s) if !s.trim().is_empty() => c.resolver = Some(s.into()),
                 _ => p.push("resolver: must be a command".into()),
@@ -389,7 +429,7 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
                             "sorted_lines" => c.resolve.sorted_lines = g,
                             "append_lines" => c.resolve.append_lines = g,
                             "json_union" => c.json_union.extend(g),
-                            other => p.push(format!(
+                            other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  sorted_lines, append_lines, json_union"
                             )),
@@ -439,7 +479,7 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
                                         "tier[{i}].where: must be \"local\", \"remote\" or \"github\""
                                     )),
                                 },
-                                other => p.push(format!("tier[{i}]: unknown key `{other}`")),
+                                other => unknown.push(format!("tier[{i}]: unknown key `{other}`")),
                             }
                         }
                         if tier.name.is_empty() {
@@ -508,7 +548,7 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
                 let close = TOP
                     .iter()
                     .find(|t| t.starts_with(&other[..other.len().min(2)]));
-                p.push(format!(
+                unknown.push(format!(
                     "unknown key `{other}`{}",
                     close.map_or(String::new(), |c| format!("; did you mean `{c}`?"))
                 ));
@@ -516,6 +556,14 @@ pub fn parse(text: &str) -> Result<LandingConfig, Vec<String>> {
         }
     }
     let _: Option<&Item> = None;
+    if lenient {
+        c.ignored = unknown
+            .into_iter()
+            .map(|u| format!("ignored {u} (a newer MASON?)"))
+            .collect();
+    } else {
+        p.extend(unknown);
+    }
     p.extend(validate(&c));
     if p.is_empty() {
         Ok(c)
@@ -621,6 +669,39 @@ pub fn whole_later_problems(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lenient_parse_skips_keys_a_newer_mason_wrote() {
+        let text = "window = \"5m\"\nfuture_key = 1\n[[tier]]\nname = \"lint\"\nnext_thing = true\n\n[resolve]\nmigrations = [\"a\"]\nfancy = [\"b\"]\n";
+        let c = parse_lenient(text).unwrap();
+        assert_eq!(c.window, Duration::from_secs(300));
+        assert_eq!(c.tiers.len(), 1);
+        assert_eq!(c.resolve.migrations, vec!["a".to_string()]);
+        assert_eq!(c.ignored.len(), 3, "{:?}", c.ignored);
+        assert!(c.ignored[0].contains("`future_key`") && c.ignored[0].contains("newer MASON"));
+        assert!(c
+            .ignored
+            .iter()
+            .any(|w| w.contains("tier[0]") && w.contains("`next_thing`")));
+        assert!(c.ignored.iter().any(|w| w.contains("`fancy`")));
+        // The strict parse, for editing and init, still refuses all of them.
+        let e = parse(text).unwrap_err();
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(parse("window = \"5m\"\n").unwrap().ignored.is_empty());
+    }
+
+    #[test]
+    fn lenient_parse_still_refuses_bad_values_and_keeps_the_hint_strict() {
+        assert!(parse_lenient("verify = \"later\"\n").is_err());
+        assert!(parse_lenient("not toml [").is_err());
+        let c = parse_lenient("modee = \"direct\"\n").unwrap();
+        assert!(
+            c.ignored[0].contains("did you mean `mode`"),
+            "{:?}",
+            c.ignored
+        );
+        assert!(parse("modee = \"direct\"\n").unwrap_err()[0].contains("did you mean"));
+    }
+
     use super::*;
 
     /// s213 stage 1: its exit script runs the tests named `ci_local`.
@@ -689,6 +770,18 @@ mod tests {
         assert_eq!(parse("verify = \"after\"\n").unwrap().verify, Verify::After);
         assert!(parse("verify = \"later\"\n").is_err());
         assert!(parse("verify = 1\n").is_err());
+    }
+
+    #[test]
+    fn request_full_test_and_narrow_past_red_read_booleans() {
+        let c = parse("").unwrap();
+        assert!(c.request_full_test);
+        assert!(!c.narrow_past_red);
+        let c = parse("request_full_test = false\nnarrow_past_red = true\n").unwrap();
+        assert!(!c.request_full_test);
+        assert!(c.narrow_past_red);
+        assert!(parse("request_full_test = \"no\"\n").is_err());
+        assert!(parse("narrow_past_red = 1\n").is_err());
     }
 
     #[test]

@@ -7239,13 +7239,28 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
         crate::usage::record_snapshot(&c.d, &c.project.account, u);
     }
     if let Some(key) = &spec.run_key {
+        // The model as the stream reported it, else the one asked for.
+        let reported =
+            c.d.store
+                .launches(c.run.0)
+                .ok()
+                .and_then(|l| l.last().map(|r| r.reported_model.clone()))
+                .filter(|m| !m.is_empty());
+        let adapter =
+            c.d.accounts
+                .iter()
+                .find(|a| a.name == c.project.account)
+                .map(|a| crate::providers::adapter_name(a.adapter))
+                .unwrap_or_default();
         let who = crate::usage::Attempt {
             key,
             task: c.task.0,
             project: &c.project.id,
             step: &c.step.name,
             account: &c.project.account,
-            model: spec.model.as_deref(),
+            model: reported.as_deref().or(spec.model.as_deref()),
+            adapter,
+            elapsed_ms: report.elapsed_ms,
         };
         crate::usage::record_tokens(&c.d, &who, &report.tokens);
         let session = report.session_id.as_deref().unwrap_or_default();
@@ -8333,7 +8348,7 @@ impl From<String> for Unfinished {
 /// The test step as a suite, for placement alone: its name and what it uses, none of a
 /// suite's own settings. Placement then asks what it asks of any check of this task, and a
 /// step that uses `exclusive` stays here by the rule every run answers to.
-fn placed_suite(c: &Ctx) -> mason_testing::Suite {
+pub(crate) fn placed_suite(c: &Ctx) -> mason_testing::Suite {
     let mut s = mason_testing::Suite::new(&c.step.name, "", mason_testing::ParserKind::Junit);
     s.uses = c.step.uses.clone();
     s
@@ -8444,10 +8459,8 @@ fn run_placed(
         watch: None,
     };
     let said = |t: &str| c.d.progress_report(c.run, |p, now| p.set_message(t, now));
-    said(&format!(
-        "{what} runs {}",
-        crate::hostedcheck::where_ran(&c.d, &spec)
-    ));
+    let where_it_ran = crate::hostedcheck::where_ran(&c.d, &spec);
+    said(&format!("{what} runs {where_it_ran}"));
     const GIVE_UP_S: u64 = 30 * 60;
     let (mut waited, mut nap) = (0u64, 30u64);
     let o = loop {
@@ -8489,6 +8502,17 @@ fn run_placed(
             || "on this Mac".to_string(),
             |l| l.trim_matches(|ch| ch == '(' || ch == ')').to_string(),
         );
+    // Where a red ran is where its base check runs (task 2013). A node's red is kept by
+    // `node_exec`; GitHub's and this Mac's here.
+    if !o.passed && !o.timed_out {
+        let left = o.output.lines().next().is_some_and(|l| l.starts_with('('));
+        crate::basecheck::note_red_place(
+            &c.task_dir(),
+            c.run.0,
+            &c.step.name,
+            left && where_it_ran.starts_with("on GitHub"),
+        );
+    }
     let note = format!("{what} ran ({ran})");
     let _ = std::fs::write(
         c.task_dir()

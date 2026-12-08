@@ -23,6 +23,7 @@ const LIST_MAX_BYTES: u64 = 1 << 20;
 pub fn run(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, row: &mut ScheduleRow) -> String {
     match run_inner(d, project, spec, row) {
         Ok(say) => say,
+        Err(e) if e == crate::schedule_place::WAITING => e,
         Err(e) => format!("failed: {e}"),
     }
 }
@@ -84,6 +85,9 @@ fn list_on_base(
     cmd: &str,
 ) -> Result<String, String> {
     let wt = crate::schedule::checkout_base(d, project, spec)?;
+    if crate::schedule_place::decide(d, &project.id, spec) == crate::schedule_place::Where::Node {
+        return list_on_node(d, project, spec, cmd, &wt);
+    }
     // Beside the checkout, not in it: the command must see the base and nothing else.
     let beside = |end: &str| PathBuf::from(format!("{}.{end}", wt.display()));
     let (out, err) = (beside("stdout"), beside("stderr"));
@@ -108,6 +112,55 @@ fn list_on_base(
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&err);
     read
+}
+
+/// [`list_on_base`] on a node: the command's standard output comes back as a file in the
+/// checkout, its standard error as the run's output. The checkout is removed here.
+fn list_on_node(
+    d: &Arc<Daemon>,
+    project: &ProjectCfg,
+    spec: &Spec,
+    cmd: &str,
+    wt: &Path,
+) -> Result<String, String> {
+    const OUT: &str = ".mason-deps-out";
+    let wrapped = format!(
+        "(\n{cmd}\n) > {OUT} 2> .mason-deps-err; rc=$?; tail -n 10 .mason-deps-err >&2; exit $rc"
+    );
+    let alive = || !d.is_shutting_down();
+    let ran = crate::schedule_place::run_on_node(
+        d,
+        project,
+        &spec.name,
+        wt,
+        &wrapped,
+        &[],
+        spec.timeout,
+        Some(OUT),
+        &alive,
+    );
+    let read = std::fs::read_to_string(wt.join(OUT));
+    mason_landing::git::remove_worktree(&project.path, wt);
+    use crate::schedule_place::NodeRun;
+    match ran {
+        NodeRun::Waiting => Err(crate::schedule_place::WAITING.into()),
+        NodeRun::TimedOut => Err(format!("timed out after {}s", spec.timeout.as_secs())),
+        NodeRun::Failed(e) => Err(format!("could not run the command: {e}")),
+        NodeRun::Done { code, output } if code != 0 => Err(format!(
+            "the command failed: {}",
+            crate::schedule::tail(&output, 10)
+        )),
+        NodeRun::Done { .. } => {
+            let text = read.map_err(|e| format!("could not read the output: {e}"))?;
+            if text.len() as u64 > LIST_MAX_BYTES {
+                return Err(format!(
+                    "the command printed {} bytes, more than {LIST_MAX_BYTES}",
+                    text.len()
+                ));
+            }
+            Ok(text)
+        }
+    }
 }
 
 /// Run `sh -c cmd` in `dir` with its two outputs apart, killing it after `limit`. Whether it

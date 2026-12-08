@@ -4,8 +4,12 @@
 //! records themselves live in the event log and fold into `World::releases`; this module
 //! turns them into the JSON the `/releases` routes return.
 
+<<<<<<< HEAD
 pub mod githost;
 pub mod runner;
+=======
+pub mod downloads;
+>>>>>>> origin/develop
 pub mod version;
 
 use mason_core::*;

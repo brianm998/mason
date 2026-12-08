@@ -56,6 +56,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var settings by mutableStateOf<SettingsSnapshot?>(null)
     var notifySettings by mutableStateOf<NotifySettings?>(null)
     var settingsNotice by mutableStateOf<String?>(null)
+    /** An extension notice's button is running its action (s1789), and what it answered. */
+    var noticeWorking by mutableStateOf(false)
+    var noticeResult by mutableStateOf<String?>(null)
     var remoteSettings by mutableStateOf<RemoteSettings?>(null)
     var reviewSettings by mutableStateOf<ReviewSettings?>(null)
     /** The Devices section (s433): LAN state, paired devices, the code on show, and what the last action said. */
@@ -954,6 +957,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         raw("GET", "/sessions?state=all", id = "osession-history")
     }
 
+    /** Press an extension notice's button: run its action on the daemon. */
+    fun actOnNotice(action: String) {
+        val path = NoticeAction.path(action) ?: return
+        if (!canAct || noticeWorking) return
+        noticeWorking = true
+        noticeResult = null
+        raw("POST", path, id = "notice-act", json = "{}")
+    }
+
     fun reopenOwnerSession(id: Long) = raw("POST", "/sessions/$id/reopen", id = "osession-reopen:$id", json = "{}")
 
     /** The title of a task the sidebar lists ("" when it does not). */
@@ -1447,6 +1459,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 if (r.ok) reviewSettings = ReviewSettings.parse(r.json) else raw("GET", "/review", id = "review")
             }
             if (r.id == "review-run" && r.ok) raw("GET", "/review", id = "review")
+            if (r.id == "notice-act") {
+                noticeWorking = false
+                noticeResult = if (r.ok) NoticeAction.message(r.json) else r.error
+            }
             if (r.id in SETTINGS_RESULTS) {
                 settingsNotice = if (r.ok) SettingsPayload.done(r.id) else r.error
                 if (r.ok && (r.id == "settings-save" || r.id == "notify-save")) loadSettings()

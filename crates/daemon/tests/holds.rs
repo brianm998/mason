@@ -382,6 +382,7 @@ fn an_api_budget_reached_holds_the_account_until_the_owner_releases_it() {
         step: "develop",
         account: "metered",
         model: None,
+        ..Default::default()
     };
     mason_daemon::usage::record_tokens(&d, &attempt, &tokens);
     let h = holds::hold_of(&d, "metered").expect("budget held");

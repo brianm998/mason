@@ -227,3 +227,10 @@ exit code to `success`, `failed`, `retry` or `blocked` (code 0 must mean `succes
 `require_signed`, and `platforms`, a list of `{ glob, platform }` that overrides the platform
 guessed from an asset's name for the downloads views (`platform` is `macos`, `windows`, `linux`
 or `other`; an unknown name is refused). `[train.notes]`: `style` = `user-facing` or `changelog` (default).
+
+## Downloads totals and buckets (D3)
+
+`GET /releases/downloads?project=P[&train=T][&by=day|week|month][&release=TAG][&other=1][&since=ms]`
+and `mason release downloads <project> [--train T] [--by ...] [--release TAG] [--all] [--json]`
+turn the download snapshots into totals per release and asset, a "before tracking began" figure,
+and UTC buckets by platform. History starts at the first snapshot; see decision 1786.
