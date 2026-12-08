@@ -49,7 +49,7 @@ final class InstructionsTests: XCTestCase {
         XCTAssertEqual(OwnerStepsRules.marker(card(steps: [step("marmot", "x")]).options[0]), "needs you on marmot")
         XCTAssertEqual(OwnerStepsRules.marker(card(steps: [step("any", "x")]).options[0]), "needs you on any machine")
         XCTAssertNil(OwnerStepsRules.marker(c.options[1]))
-        XCTAssertEqual(OwnerStepsRules.hint(c.options[0]), "Open instructions: 2 steps on marmot and the coordinator ›")
+        XCTAssertEqual(OwnerStepsRules.hint(c.options[0]), "Open instructions: 3 steps on marmot and the coordinator ›")
         XCTAssertEqual(OwnerStepsRules.hint(card(steps: [step("marmot", "x")]).options[0]), "Open instructions: 1 step on marmot ›")
         XCTAssertNil(OwnerStepsRules.hint(c.options[1]))
         XCTAssertNil(OwnerStepsRules.preview(c.options[1]))
