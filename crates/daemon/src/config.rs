@@ -2071,6 +2071,20 @@ pub struct ServicesCfg {
     /// `[services.secrets]`: the token that lists secret and variable names, so owner-action
     /// tasks close themselves (#1694).
     pub secrets: Option<SecretsCfg>,
+    /// `[announce.<train>]`: chat webhook posts about builds, by train name (#1706).
+    pub announce: std::collections::BTreeMap<String, AnnounceCfg>,
+}
+
+/// `[announce.<train>]` of the project file. Both posts are off unless switched on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnnounceCfg {
+    /// `env:NAME` or `file:/path` holding the webhook URL; never the URL itself.
+    pub webhook: String,
+    /// Post when a build is ready for testers.
+    pub ready: bool,
+    /// Post when a build is recorded as public.
+    pub public: bool,
+    pub format: mason_releases::announce::Format,
 }
 
 /// `[services.secrets]` of the project file. Names only are ever read.
@@ -2748,6 +2762,46 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             token: token(t, sec)?,
             recheck_s: int(t, "recheck_s", 900).max(1),
         });
+    }
+    if let Some(v) = doc.get("announce") {
+        let tables = v
+            .as_table_like()
+            .ok_or_else(|| format!("{id}: `[announce]` must hold one table per train"))?;
+        for (train, v) in tables.iter() {
+            let sec = format!("announce.{train}");
+            let t = v
+                .as_table_like()
+                .ok_or_else(|| format!("{id}: `[{sec}]` must be a table"))?;
+            let flag = |k: &str| -> Result<bool, String> {
+                match t.get(k) {
+                    None => Ok(false),
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| format!("{id}: `[{sec}] {k}` is true or false")),
+                }
+            };
+            let webhook = need(t, &sec, "webhook")?;
+            if !(webhook.starts_with("env:") || webhook.starts_with("file:")) {
+                return Err(format!(
+                    "{id}: `[{sec}] webhook` is a reference, `env:NAME` or `file:/path`, never the URL itself"
+                ));
+            }
+            let format = match get(t, "format") {
+                None => Default::default(),
+                Some(f) => mason_releases::announce::Format::parse(&f).ok_or_else(|| {
+                    format!("{id}: `[{sec}] format` is `text` or `discord`, not {f:?}")
+                })?,
+            };
+            out.announce.insert(
+                train.to_string(),
+                AnnounceCfg {
+                    webhook,
+                    ready: flag("ready")?,
+                    public: flag("public")?,
+                    format,
+                },
+            );
+        }
     }
     Ok(out)
 }
@@ -3602,6 +3656,36 @@ mod tests {
         let other = ok.replace("\"sentry\"", "\"crashlytics\"");
         let e = parse_project("p", &other).unwrap_err();
         assert!(e.contains("is `sentry`"), "{e}");
+    }
+
+    #[test]
+    fn announce_tables_are_per_train_refs_and_off_by_default() {
+        let base = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n";
+        assert!(parse_project("p", base)
+            .unwrap()
+            .services
+            .announce
+            .is_empty());
+        let ok = format!("{base}[announce.ios]\nwebhook=\"env:HOOK\"\nready=true\n[announce.web]\nwebhook=\"file:/h\"\nformat=\"discord\"\n");
+        let a = parse_project("p", &ok).unwrap().services.announce;
+        assert_eq!((a["ios"].ready, a["ios"].public), (true, false));
+        assert_eq!((a["web"].ready, a["web"].public), (false, false));
+        assert_eq!(a["web"].format, mason_releases::announce::Format::Discord);
+        let lit = format!("{base}[announce.ios]\nwebhook=\"https://hooks.example/x\"\n");
+        let e = parse_project("p", &lit).unwrap_err();
+        assert!(
+            e.contains("`[announce.ios] webhook`") && e.contains("never the URL"),
+            "{e}"
+        );
+        assert!(!e.contains("hooks.example"), "{e}");
+        let none = format!("{base}[announce.ios]\nready=true\n");
+        assert!(parse_project("p", &none)
+            .unwrap_err()
+            .contains("`[announce.ios] webhook` is required"));
+        let bad = format!("{base}[announce.ios]\nwebhook=\"env:H\"\nready=\"yes\"\n");
+        assert!(parse_project("p", &bad)
+            .unwrap_err()
+            .contains("`[announce.ios] ready`"));
     }
 
     #[test]

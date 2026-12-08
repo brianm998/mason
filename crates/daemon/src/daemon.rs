@@ -927,6 +927,7 @@ impl Daemon {
             let _ = self.store.release_numbers(task.0);
         }
         let _ = self.bus.send(appended.seq);
+        crate::announce::after_emit(self, &kind_for_release);
         self.handle_effects(&appended.effects);
         self.admit();
         self.recover_failed(failing);
