@@ -17,6 +17,7 @@ struct PhoneDetailScreen: View {
             case .home: HomePage(model: model, compact: true)
             case .task(let id): TaskDetailPage(model: model, id: id, compact: true)
             case .landing: LandingPage(model: model)
+            case .releases: ReleasesPage(model: model, readOnly: true)
             case .landingBatch(let id): LandingBatchPage(model: model, id: id)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p)

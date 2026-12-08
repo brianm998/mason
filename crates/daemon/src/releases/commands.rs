@@ -81,6 +81,8 @@ pub struct Service {
     /// By (project, train). In memory only: a restart forgets it, the records do not.
     last: Mutex<BTreeMap<(u64, String), Value>>,
     kit: Mutex<Option<Kit>>,
+    /// The agent that writes release notes, in place of a real session (tests).
+    notes_agent: Mutex<Option<Arc<dyn super::notes::NotesAgent>>>,
     /// Plans whose build this process is starting (task 1700). A plan that is `Starting` in
     /// the log and not here was cut off by a restart.
     pub(super) starting: Mutex<std::collections::BTreeSet<u64>>,
@@ -96,6 +98,18 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Service {
     pub fn set_kit(&self, kit: Option<Kit>) {
         *lock(&self.kit) = kit;
+    }
+
+    pub fn set_notes_agent(&self, a: Option<Arc<dyn super::notes::NotesAgent>>) {
+        *lock(&self.notes_agent) = a;
+    }
+
+    pub(super) fn notes_agent(&self) -> Option<Arc<dyn super::notes::NotesAgent>> {
+        lock(&self.notes_agent).clone()
+    }
+
+    pub(super) fn kit(&self) -> Option<Kit> {
+        lock(&self.kit).clone()
     }
 
     fn forget(&self, key: &(u64, String)) {
@@ -414,8 +428,10 @@ fn begin(d: &Arc<Daemon>, c: &Ctx, job: Job, kind: &'static str) -> Out {
             let spawned = std::thread::Builder::new()
                 .name("release-build".into())
                 .spawn(move || {
-                    let _guard = guard;
-                    let res = runner.run_begun(&job, build);
+                    let res = {
+                        let _guard = guard;
+                        runner.run_begun(&job, build)
+                    };
                     note_end(&d2, &(project.0, train), kind, build, res);
                 });
             if let Err(e) = spawned {
@@ -441,14 +457,18 @@ fn project_name(d: &Daemon, pid: ProjectId) -> String {
 
 /// A build thread's end: a build that did not become ready is the train's last attempt.
 fn note_end(
-    d: &Daemon,
+    d: &Arc<Daemon>,
     key: &(u64, String),
     kind: &str,
     build: u64,
     res: Result<super::runner::Finished, RunError>,
 ) {
     match res {
-        Ok(f) if f.outcome == ReleaseOutcome::Ready => {}
+        // The build is already recorded ready; the notes come after, and whatever they
+        // produce changes nothing about it (task 1697).
+        Ok(f) if f.outcome == ReleaseOutcome::Ready => {
+            super::notes::after_ready(d, ProjectId(key.0), &key.1, build);
+        }
         Ok(f) => {
             let why = if f.errors.is_empty() {
                 format!("the build ended {}", f.outcome.name())
@@ -614,8 +634,10 @@ pub fn retry(d: &Arc<Daemon>, id: &str) -> Out {
             let spawned = std::thread::Builder::new()
                 .name("release-retry".into())
                 .spawn(move || {
-                    let _guard = guard;
-                    let res = runner.retry_locked(&job, build);
+                    let res = {
+                        let _guard = guard;
+                        runner.retry_locked(&job, build)
+                    };
                     note_end(
                         &d2,
                         &(job.project.0, job.train.name.clone()),
@@ -646,6 +668,22 @@ pub fn retry(d: &Arc<Daemon>, id: &str) -> Out {
     }
 }
 
+/// `POST /releases/{id}/notes-edit`: the owner's own words for a draft's notes (task 1697).
+pub fn notes_edit(d: &Arc<Daemon>, id: &str, text: &str) -> Out {
+    let w = world(d)?;
+    let r = find(&w, id)?;
+    super::notes::edit(d, r.id, text).map(|done| done.json())
+}
+
+/// `POST /releases/{id}/notes-regenerate`: the notes written again from what landed since the
+/// last public release. An edited body is refused unless `force`. The same code path as the
+/// trigger a publish pulls.
+pub fn notes_regenerate(d: &Arc<Daemon>, id: &str, force: bool) -> Out {
+    let w = world(d)?;
+    let r = find(&w, id)?;
+    super::notes::generate(d, r.id, force).map(|done| done.json())
+}
+
 /// Follow a build: an unfinished one is driven on from its record; a finished one is shown.
 pub fn watch(d: &Arc<Daemon>, id: &str) -> Out {
     let w = world(d)?;
@@ -666,8 +704,10 @@ pub fn watch(d: &Arc<Daemon>, id: &str) -> Out {
             let spawned = std::thread::Builder::new()
                 .name("release-watch".into())
                 .spawn(move || {
-                    let _guard = guard;
-                    let res = runner.run_begun(&job, build);
+                    let res = {
+                        let _guard = guard;
+                        runner.run_begun(&job, build)
+                    };
                     note_end(&d2, &key, "watch", build, res);
                 });
             spawned.is_ok()
@@ -799,6 +839,18 @@ pub fn ws_call(
             ),
             None,
         ),
+        // The notes text travels in `answer` and the force flag as `plan_action = "force"`, so
+        // the protocol message has no field of its own for them.
+        "notes-edit" => (
+            "POST",
+            format!("/releases/{}/notes-edit", enc(&need_id()?)),
+            Some(json!({"text": f.text})),
+        ),
+        "notes-regenerate" => (
+            "POST",
+            format!("/releases/{}/notes-regenerate", enc(&need_id()?)),
+            Some(json!({"force": f.force})),
+        ),
         "plan-create" => (
             "POST",
             "/releases/plans".into(),
@@ -854,6 +906,10 @@ pub struct WsFields {
     pub plan: String,
     pub answer: String,
     pub plan_action: String,
+    /// The text of `notes-edit` (the protocol's `answer`).
+    pub text: String,
+    /// `notes-regenerate` may overwrite the owner's edit.
+    pub force: bool,
 }
 
 fn enc(s: &str) -> String {
@@ -870,6 +926,35 @@ fn enc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notes_commands_are_the_same_calls_as_the_routes() {
+        let f = WsFields {
+            id: "7".into(),
+            text: "Words".into(),
+            force: true,
+            ..Default::default()
+        };
+        let (m, p, b) = ws_call("notes-edit", &f).unwrap();
+        assert_eq!(
+            (m, p.as_str(), b),
+            (
+                "POST",
+                "/releases/7/notes-edit",
+                Some(json!({"text": "Words"}))
+            )
+        );
+        let (m, p, b) = ws_call("notes-regenerate", &f).unwrap();
+        assert_eq!(
+            (m, p.as_str(), b),
+            (
+                "POST",
+                "/releases/7/notes-regenerate",
+                Some(json!({"force": true}))
+            )
+        );
+        assert!(ws_call("notes-edit", &WsFields::default()).is_err());
+    }
 
     #[test]
     fn a_protocol_command_is_the_http_call() {

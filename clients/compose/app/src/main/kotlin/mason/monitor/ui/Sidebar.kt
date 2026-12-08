@@ -68,6 +68,8 @@ fun SidebarPane(model: MonitorModel, width: Dp) {
                     is SidebarEntry.Header -> SectionHeader(model, e.section)
                     is SidebarEntry.Row -> RowView(model, e.row)
                     SidebarEntry.Rule -> HorizontalDivider(Modifier.padding(vertical = theme.spacing), color = theme.border)
+                    SidebarEntry.ReleasesHint -> ReleasesHintView()
+                    is SidebarEntry.ReleasesRow -> ReleasesRowView(model, e.project, e.train, e.count)
                     is SidebarEntry.PageLink -> NavRow(e.title, "sidebar:${e.title.lowercase().replace(' ', '-')}", model.page == e.page) { model.go(e.page) }
                 }
             }
