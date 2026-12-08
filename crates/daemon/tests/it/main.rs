@@ -24,6 +24,7 @@ mod base_probe_placement;
 mod base_red;
 mod batch_jobs;
 mod batch_remote_hold;
+mod batch_reopen;
 mod blockers;
 mod bug_alerts;
 mod cancel_no_relaunch;
