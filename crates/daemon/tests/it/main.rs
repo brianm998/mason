@@ -108,6 +108,7 @@ mod log_plain;
 mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
+mod node_leftovers;
 mod node_model;
 mod node_warm_slots;
 mod notify;

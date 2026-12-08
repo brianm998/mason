@@ -532,6 +532,8 @@ pub struct NodeSettings {
     pub lease_s: u64,
     /// 0: the node's own thermal defaults.
     pub max_die_c: u32,
+    /// The node takes no job while more swap than this (GB) is in use. 0: not checked.
+    pub max_swap_used_gb: u64,
 }
 
 impl Default for NodeSettings {
@@ -544,6 +546,7 @@ impl Default for NodeSettings {
             on_switch_off: OnSwitchOff::Drain,
             lease_s: 300,
             max_die_c: 0,
+            max_swap_used_gb: 4,
         }
     }
 }
@@ -558,6 +561,7 @@ pub struct SettingsPatch {
     pub on_switch_off: Option<OnSwitchOff>,
     pub lease_s: Option<u64>,
     pub max_die_c: Option<u32>,
+    pub max_swap_used_gb: Option<u64>,
 }
 
 impl SettingsPatch {
@@ -576,6 +580,7 @@ impl SettingsPatch {
             "min_disk_free_gb" => self.min_disk_free_gb = Some(int(0, 100_000)? as u64),
             "min_other_disk_free_gb" => self.min_other_disk_free_gb = Some(int(0, 100_000)? as u64),
             "lease_s" => self.lease_s = Some(int(10, 3600)? as u64),
+            "max_swap_used_gb" => self.max_swap_used_gb = Some(int(0, 100_000)? as u64),
             "max_die_c" => {
                 let n = int(0, 110)?;
                 if n != 0 && n < 50 {
@@ -626,6 +631,9 @@ impl SettingsPatch {
         if let Some(v) = self.max_die_c {
             s.max_die_c = v;
         }
+        if let Some(v) = self.max_swap_used_gb {
+            s.max_swap_used_gb = v;
+        }
     }
 }
 
@@ -639,6 +647,7 @@ impl NodeSettings {
             "on_switch_off": self.on_switch_off.name(),
             "lease_s": self.lease_s,
             "max_die_c": self.max_die_c,
+            "max_swap_used_gb": self.max_swap_used_gb,
         })
     }
 
@@ -688,6 +697,11 @@ impl NodeSettings {
             },
             lease_s: a.lease_s.min(b.lease_s),
             max_die_c: match (a.max_die_c, b.max_die_c) {
+                (0, x) | (x, 0) => x,
+                (x, y) => x.min(y),
+            },
+            // 0 means "not checked": no opinion.
+            max_swap_used_gb: match (a.max_swap_used_gb, b.max_swap_used_gb) {
                 (0, x) | (x, 0) => x,
                 (x, y) => x.min(y),
             },
@@ -4133,6 +4147,7 @@ mod tests {
             min_other_disk_free_gb: 5,
             lease_s: 300,
             max_die_c: 0,
+            max_swap_used_gb: 0,
             on_switch_off: OnSwitchOff::Drain,
         };
         let b = NodeSettings {
@@ -4142,6 +4157,7 @@ mod tests {
             min_other_disk_free_gb: 8,
             lease_s: 120,
             max_die_c: 85,
+            max_swap_used_gb: 6,
             on_switch_off: OnSwitchOff::Cancel,
         };
         let m = NodeSettings::strictest(&[a, b]);
@@ -4153,9 +4169,10 @@ mod tests {
                 m.min_other_disk_free_gb,
                 m.lease_s,
                 m.max_die_c,
+                m.max_swap_used_gb,
                 m.on_switch_off
             ),
-            (2, 60, 40, 8, 120, 85, OnSwitchOff::Cancel)
+            (2, 60, 40, 8, 120, 85, 6, OnSwitchOff::Cancel)
         );
         assert_eq!(NodeSettings::strictest(&[]), NodeSettings::default());
         assert_eq!(NodeSettings::strictest(&[a]), a);

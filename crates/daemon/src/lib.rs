@@ -104,6 +104,7 @@ pub mod node_doctor;
 pub mod node_exec;
 pub mod node_fleet;
 pub mod node_marked;
+pub mod node_mem;
 pub mod node_run;
 pub mod node_runtime;
 pub mod node_serve;
