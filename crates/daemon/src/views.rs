@@ -1027,6 +1027,7 @@ impl<'a> Ctx<'a> {
                             .tasks
                             .get(&TaskId(t))
                             .map_or_else(|| format!("#{t}"), |x| format!("#{t} {}", x.title)),
+                        None if s.kind == "review" => "Pipeline review".to_string(),
                         None => "Pipeline health".to_string(),
                     },
                     working: s.state == "working",
