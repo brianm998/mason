@@ -2251,6 +2251,9 @@ fn run_batch(
                     ci,
                     real_ci_red: std::sync::atomic::AtomicBool::new(false),
                     ci_red_jobs: Default::default(),
+                    ci_infra: Default::default(),
+                    ci_focus: Default::default(),
+                    ci_red_first: Default::default(),
                     redispatched: Mutex::new(None),
                     ci_red_pages: Default::default(),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
@@ -2424,6 +2427,16 @@ struct Runner {
     /// The jobs the last CI or PR verdict named as failed: what a send-back for them leaves for
     /// the task's next test step to run (decision 1329).
     ci_red_jobs: Mutex<Vec<String>>,
+    /// Set by the last CI verdict when it was red and every failed job looked like infrastructure
+    /// (cancelled, timed out, failed to start, a lost runner): why, one job per entry. Nobody is
+    /// to be blamed for such a red; the ladder reruns once and then holds the batch.
+    ci_infra: Mutex<Option<String>>,
+    /// While a split of a red batch runs: the CI jobs that were red. Each half is judged by
+    /// those jobs alone, and its local suites and lint (green over the whole batch) are not run.
+    ci_focus: Mutex<Option<Vec<String>>>,
+    /// The CI jobs the batch's full verification was red in, kept before any rerun overwrites
+    /// `ci_red_jobs` (a rerun may run a local suite of the same name and be red in that).
+    ci_red_first: Mutex<Vec<String>>,
     /// The last CI red's failed jobs that have a page, for the logs saved with a send-back
     /// (task 1466).
     ci_red_pages: Mutex<Vec<crate::cifiles::RedJob>>,
@@ -3256,6 +3269,14 @@ impl Runner {
                     self.narrow_tag()
                 ),
             );
+            *self.ci_red_first.lock().unwrap_or_else(|e| e.into_inner()) = if vr.green {
+                vec![]
+            } else {
+                self.ci_red_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
             // -- a stacked batch's result waits for the batch ahead
             if let Some(s) = &stack {
                 if !vr.green {
@@ -3433,6 +3454,7 @@ impl Runner {
                             &mapped,
                             None,
                             None,
+                            None,
                         );
                         if let Some(e) = self.take_service_error() {
                             break 'outer Err(e);
@@ -3531,6 +3553,30 @@ impl Runner {
                                 } else {
                                     "the base could not be checked,"
                                 }
+                            );
+                            self.d.landing.raise(
+                                self.pid,
+                                "environment",
+                                "landing",
+                                &format!("{}: {why}", self.project().id),
+                            );
+                            self.d.poke();
+                            break 'outer Err(why);
+                        }
+                    }
+                    // A CI that ended cancelled, timed out, failed to start or lost its runner,
+                    // with no job failing for a reason of the change, and did so again on the
+                    // rerun, has verified nothing: no task is blamed and nothing is searched.
+                    // The batch is held with an alert, as for a build failure of the machine's.
+                    if matches!(rung, Rung::BlameByImpact | Rung::Bisect) && !floor {
+                        let infra = self
+                            .ci_infra
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(infra) = infra {
+                            let why = format!(
+                                "batch #{batch_id}: CI could not verify it ({infra}); that is the runner's or GitHub's, not a task's: nobody is blamed and the batch waits"
                             );
                             self.d.landing.raise(
                                 self.pid,
@@ -3652,6 +3698,7 @@ impl Runner {
                                 &vr.failed.iter().cloned().collect::<Vec<_>>(),
                                 Some(&same),
                                 None,
+                                None,
                             );
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
@@ -3771,6 +3818,10 @@ impl Runner {
                                 self.park(&mut parked, &mut active, &[id], batch_id, &vr);
                                 continue 'outer;
                             }
+                            // The task the failure points at, tried alone first: one round, and
+                            // when it is red alone nothing else is run. Green alone, or nobody
+                            // singled out, the search goes on over every task.
+                            let guess = self.suspect_of(&vr, &active, &int_wt, &asm.base_tip);
                             // The failing tests the red run named, when every red suite
                             // has some and a `rerun` template: the search runs just those.
                             let alone = (!floor
@@ -3839,6 +3890,7 @@ impl Runner {
                                 None,
                                 &vr.failed.iter().cloned().collect::<Vec<_>>(),
                                 alone,
+                                guess,
                                 Some((&tested, &mut on_early)),
                             );
                             active.retain(|t| !early_ids.contains(&t.id));
@@ -3857,6 +3909,13 @@ impl Runner {
                                 &vr,
                             ) {
                                 Settled::Parked(mut n) => {
+                                    if let Some(g) = guess.filter(|g| {
+                                        n.contains(&format!("#{g} reproduces it alone"))
+                                    }) {
+                                        n = format!(
+                                            "{n} (the failure pointed at #{g}: tried alone first)"
+                                        );
+                                    }
                                     if let Some(a) = alone {
                                         let k: usize = a.values().map(Vec::len).sum();
                                         n = format!("{n} (bisected on {k} failing test(s))");
@@ -4880,6 +4939,7 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Force lands past verification, CI included.
         if self.kind == "force" || self.forced() {
             return green();
@@ -4890,7 +4950,20 @@ impl Runner {
         }
         // The lint tier runs first (s691): it takes seconds and names the files, where a red
         // found after the batch suite cost 15-25 min and then a bisect of the whole suite.
-        let l = self.lint_checks(def, wt, log_dir, prefix);
+        // A half of a split of a CI red is judged by the CI jobs that were red, and nothing else:
+        // the lint and the local suites were green over the whole batch, and the next round
+        // verifies what remains in full before anything lands.
+        let focused = self.cfg.mode.uses_candidate_ref()
+            && self
+                .ci_focus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+        let l = if focused {
+            green()
+        } else {
+            self.lint_checks(def, wt, log_dir, prefix)
+        };
         if !l.green {
             return crate::suites::OverRun {
                 green: false,
@@ -4918,7 +4991,11 @@ impl Runner {
                 ..Default::default()
             };
         }
-        let mut r = self.run_local(def, suites, wt, base, log_dir, prefix);
+        let mut r = if focused {
+            green()
+        } else {
+            self.run_local(def, suites, wt, base, log_dir, prefix)
+        };
         // Land now stopped the tests (kept: the freeze, the merge and the build floor); what it
         // stopped is owed after the merge. What lands must still build.
         let land_now = self.land_now();
@@ -6693,10 +6770,23 @@ impl Runner {
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
         let next_name = || format!("mason/ci/{}-b{batch}-{}", self.project().id, self.next_n());
         let mut name = next_name();
+        let focus = self
+            .ci_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let (sha, mut ref_id) = self.push_candidate(wt, "ci", &name)?;
         let started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
-        self.say(&format!("waiting for CI on {name}"));
+        match &focus {
+            Some(f) => self.say(&format!(
+                "waiting for CI on {name}: judged by {} alone",
+                f.join(", ")
+            )),
+            None => self.say(&format!("waiting for CI on {name}")),
+        }
+        // The jobs of a focused run have their answer: the run is cancelled, not waited out.
+        let answered = std::cell::Cell::new(false);
         let skipped = std::cell::Cell::new(false);
         let looks = std::cell::RefCell::new(Vec::<mason_core::ci_stuck::Look>::new());
         let stuck_key = self.alert_key("ci-stuck");
@@ -6720,7 +6810,13 @@ impl Runner {
                     skipped.set(true);
                     return Ok(Some(CiState::Green));
                 }
-                let (state, detail) = ci.status_detail(&run)?;
+                let (state, detail) = match &focus {
+                    None => ci.status_detail(&run)?,
+                    Some(f) => focus_state(ci.focus_verdict(&run, &name, f)?, f),
+                };
+                if focus.is_some() && state != CiState::Pending {
+                    answered.set(true);
+                }
                 Ok(match state {
                     CiState::Pending => {
                         self.ci_jobs(&name, &detail);
@@ -6808,7 +6904,7 @@ impl Runner {
         }
         self.point("ci_finished");
         // No verdict (land now, timeout, an error): the run must not carry on by itself.
-        let cancelled = if skipped.get() || r.is_err() {
+        let cancelled = if skipped.get() || r.is_err() || answered.get() {
             self.cancel_ci(&run_id, &name)
         } else {
             0
@@ -6855,6 +6951,22 @@ impl Runner {
                 jobs,
             } => {
                 let mut notes = vec![format!("CI on {name}: {summary}")];
+                // Nothing but infrastructure failed: the run says nothing about the change.
+                if !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some()) {
+                    *self.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                        jobs.iter()
+                            .map(|j| {
+                                format!(
+                                    "{}/{}: {}",
+                                    j.workflow,
+                                    j.job,
+                                    j.infra.as_deref().unwrap_or_default()
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    );
+                }
                 if judges(&cfg) {
                     notes.extend(self.judge_notes(&jobs));
                 }
@@ -7488,9 +7600,30 @@ impl Runner {
         mapped: Option<&[String]>,
         failed: &[String],
         alone: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+        guess: Option<u64>,
         early: Option<EarlyLand<'_>>,
     ) -> (plan::Pin, Vec<SplitRun>) {
         let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
+        // A red that came from CI jobs alone (the local suites and lint were green over the whole
+        // batch) is searched by those jobs alone: each half's CI run is judged by them and cut
+        // short once they have answered, and nothing local runs. What remains after the culprit is
+        // parked is verified in full by the next round before it lands, so nothing lands on a
+        // half's narrow green.
+        let ci_red = self
+            .ci_red_first
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let focus: Option<Vec<String>> = (alone.is_none()
+            && mapped.is_none()
+            && self.cfg.mode.uses_candidate_ref()
+            && !failed.is_empty()
+            && failed.iter().all(|f| ci_red.contains(f)))
+        .then(|| failed.to_vec());
+        let _focus_guard = FocusGuard::set(&self.ci_focus, focus.clone());
+        let focus_tag = focus
+            .as_ref()
+            .map_or(String::new(), |f| format!("|focus={}", f.join(",")));
         self.pin_cut
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let runs: Vec<SplitRun> = vec![];
@@ -7502,7 +7635,8 @@ impl Runner {
         // the culprit in minutes, but a lint-only green is not the verification a subset needs to
         // land early, so that path stays off.
         let lint_only = alone.is_none() && mapped.is_none() && self.lint_only_red(failed);
-        let can_land_early = alone.is_none() && mapped.is_none() && early.is_some() && !lint_only;
+        let can_land_early =
+            alone.is_none() && mapped.is_none() && early.is_some() && !lint_only && focus.is_none();
         let greens: Mutex<HashMap<Vec<u64>, Assembled>> = Default::default();
         let mark_green = |subset: &[u64], a: &Assembled| {
             if can_land_early && !subset.is_empty() {
@@ -7547,13 +7681,23 @@ impl Runner {
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 return Prep::Done(false, None);
             }
+            // The CI could not say (an earlier run of this search gave no answer): the search is
+            // over, and the caller leaves the batch with that reason. Nothing more is run.
+            if self
+                .service_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                return Prep::Done(false, None);
+            }
             let run_key = mason_store::batch_run_key(
                 &sub.iter()
                     .map(|t| (t.id, t.head.clone()))
                     .collect::<Vec<_>>(),
             );
             let run_filter = format!(
-                "split{}|alone={:?}|mapped={:?}|failed={}|narrow={}",
+                "split{}|alone={:?}|mapped={:?}|failed={}|narrow={}{focus_tag}",
                 if lint_only { "|lint-only" } else { "" },
                 alone,
                 mapped,
@@ -7647,6 +7791,48 @@ impl Runner {
                     again
                 } else {
                     r
+                }
+            } else {
+                r
+            };
+            // A CI that gave no answer (cancelled, timed out, failed to start, a lost runner) says
+            // nothing about this subset: it is run once more, and when it again gives none the
+            // search ends with the batch waiting, so no task is blamed for the runner's failure.
+            let r = if !r.green && alone.is_none() && self.ci_infra_now() {
+                self.say(&format!(
+                    "batch #{batch_id}: CI gave no answer in a split run, running it once more"
+                ));
+                let again = match mapped {
+                    Some(m) => self.run_local(def, m, &j.wt, &j.a.base_tip, log_dir, &j.prefix),
+                    None if j.subset.is_empty() => {
+                        self.verify(def, failed, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
+                    }
+                    None => {
+                        let s = self.suites_for(def, batch, &j.a);
+                        self.verify(def, &s, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
+                    }
+                };
+                if again.green || !self.ci_infra_now() {
+                    again
+                } else {
+                    let why = self
+                        .ci_infra
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_default();
+                    let why = format!(
+                        "batch #{batch_id}: CI could not verify a split run ({why}), twice; that is the runner's or GitHub's, not a task's: nobody is blamed and the batch waits"
+                    );
+                    self.d.landing.raise(
+                        self.pid,
+                        "environment",
+                        "landing",
+                        &format!("{}: {why}", self.project().id),
+                    );
+                    self.d.poke();
+                    self.fail_service(why);
+                    return again;
                 }
             } else {
                 r
@@ -7792,8 +7978,9 @@ impl Runner {
                 on_early(&k, commit, onto);
             }
         };
-        let found = plan::pin_early(
+        let found = plan::pin_early_guessed(
             &ids,
+            guess,
             &mut red,
             side_by_side.then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
             &mut passed,
@@ -7827,6 +8014,118 @@ impl Runner {
             }
         }
         (found, runs.into_inner())
+    }
+
+    /// Did the last CI verdict say nothing about the change (every failed job infrastructure)?
+    fn ci_infra_now(&self) -> bool {
+        self.ci_infra
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// The task a red points at, when the evidence singles one out (see `plan::rank_suspects`):
+    /// the failing tests' files (found by their names in the assembled tree, or named in the
+    /// failure text), the files the coverage map says they execute, and the words of the failure
+    /// text, against what each task's diff touches and adds. `None` when nobody stands out.
+    fn suspect_of(
+        &self,
+        vr: &crate::suites::OverRun,
+        active: &[BatchTask],
+        wt: &Path,
+        base: &str,
+    ) -> Option<u64> {
+        if active.len() < 2 {
+            return None;
+        }
+        let mut text = vr.notes.join("\n");
+        let mut names: Vec<String> = vec![];
+        for (suite, tests) in &vr.failing {
+            for t in tests {
+                text.push('\n');
+                text.push_str(t);
+                names.push(t.clone());
+            }
+            text.push('\n');
+            text.push_str(suite);
+        }
+        let tokens = plan::failure_tokens(&text);
+        let mut ev = plan::Evidence {
+            tokens,
+            ..Default::default()
+        };
+        // Paths the failure text prints.
+        let known: BTreeSet<&String> = self.fps.values().flat_map(|f| f.files.iter()).collect();
+        for w in text.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';'
+                )
+        }) {
+            let w = w.split(':').next().unwrap_or(w);
+            if w.contains('.')
+                && known
+                    .iter()
+                    .any(|k| k.ends_with(w) || w.ends_with(k.as_str()))
+                && w.len() > 4
+            {
+                ev.test_files.insert(w.to_string());
+            }
+        }
+        // The files that define the failing tests, by the last part of each name.
+        for n in names.iter().take(20) {
+            let short = n
+                .rsplit([':', '.', '/', ' '])
+                .find(|p| !p.is_empty())
+                .unwrap_or(n);
+            if short.len() < 5 {
+                continue;
+            }
+            if let Ok(out) = git::run(wt, &["grep", "-l", "-F", "--", short]) {
+                let files: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+                if files.len() <= 6 {
+                    ev.test_files.extend(files.into_iter().map(String::from));
+                }
+            }
+        }
+        // The files the failing tests are measured to execute.
+        if let Some(map) = crate::covmap::load_fresh(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        ) {
+            ev.covered_files = covered_files_of(&map, &names);
+        }
+        let mut diffs = vec![];
+        for t in active {
+            let range = format!("{base}...{}", t.head);
+            let added = git::run(wt, &["diff", "-U0", "--no-color", &range]).unwrap_or_default();
+            let added: String = added
+                .lines()
+                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                .map(|l| &l[1..])
+                .collect::<Vec<_>>()
+                .join("\n");
+            diffs.push(plan::TaskDiff {
+                id: t.id,
+                files: self
+                    .fps
+                    .get(&t.id)
+                    .map(|f| f.files.clone())
+                    .unwrap_or_default(),
+                added,
+            });
+        }
+        let ranked = plan::rank_suspects(&ev, &diffs);
+        let top = plan::top_suspect(&ranked);
+        if let Some(id) = top {
+            self.say(&format!(
+                "the failure points at #{id} (score {:.1}); trying it alone first",
+                ranked.first().map_or(0.0, |r| r.1)
+            ));
+        }
+        top
     }
 
     /// Promote a subset of a red batch that passed its split (#1396). Only when the split run
@@ -8957,6 +9256,70 @@ pub(crate) fn suites_needs(
 
 /// Does this CI judge its failed jobs? GitHub Actions only when `infra_judge` is on (it
 /// lists failed jobs, with their logs, either way); another kind judges when it says so.
+/// Holds `ci_focus` for the length of a search and clears it however the search ends.
+struct FocusGuard<'a>(&'a Mutex<Option<Vec<String>>>);
+
+impl<'a> FocusGuard<'a> {
+    fn set(m: &'a Mutex<Option<Vec<String>>>, v: Option<Vec<String>>) -> Self {
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = v;
+        FocusGuard(m)
+    }
+}
+
+impl Drop for FocusGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The files the coverage map says the tests named `names` execute (the name is the test's own,
+/// as the failure printed it: the whole libtest name or its last part).
+fn covered_files_of(map: &crate::covmap::CoverageMap, names: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for key in map.test_keys() {
+        let Some((_, test)) = crate::covmap::split_key(key) else {
+            continue;
+        };
+        if !names.iter().any(|n| {
+            n == test || test.ends_with(&format!("::{n}")) || n.ends_with(&format!("::{test}"))
+        }) {
+            continue;
+        }
+        for f in map.fns_of(key) {
+            out.insert(crate::covmap::key_file(f).to_string());
+        }
+    }
+    out
+}
+
+/// A focused verdict as the state and detail the landing's CI wait reads. A job that gave no
+/// answer is a red whose every failed job is infrastructure (`infra` set), so `ci_verify`
+/// treats it as the CI not having verified anything, never as a task's red.
+fn focus_state(
+    v: mason_adapter_api::service::FocusVerdict,
+    focus: &[String],
+) -> (CiState, Vec<mason_adapter_api::service::CiRunJobs>) {
+    use mason_adapter_api::service::FocusVerdict as F;
+    let red = |jobs: Vec<mason_adapter_api::service::JobFailure>, what: &str| {
+        let failed: Vec<String> = jobs.iter().map(|j| j.job.clone()).collect();
+        CiState::Red {
+            summary: format!(
+                "{} {what} (judged by {} alone)",
+                failed.join(", "),
+                focus.join(", ")
+            ),
+            failed,
+            jobs,
+        }
+    };
+    match v {
+        F::Pending(d) => (CiState::Pending, d),
+        F::Green => (CiState::Green, vec![]),
+        F::Red(j) => (red(j, "red"), vec![]),
+        F::NotVerified(j) => (red(j, "gave no answer"), vec![]),
+    }
+}
+
 fn judges(c: &crate::config::CiCfg) -> bool {
     c.infra_judge || !matches!(c.kind, crate::config::CiKind::GithubActions { .. })
 }
@@ -9551,5 +9914,69 @@ mod tests {
         let left = list(&repo);
         assert!(!left.contains("b1"), "{left}");
         assert!(left.contains("b2"), "{left}");
+    }
+
+    #[test]
+    fn a_focused_verdict_reads_as_a_red_of_the_named_jobs_and_infrastructure_stays_marked() {
+        use mason_adapter_api::service::{FocusVerdict as F, JobFailure};
+        let job = |n: &str, infra: Option<&str>| JobFailure {
+            workflow: "ci".into(),
+            job: n.into(),
+            infra: infra.map(String::from),
+            log: None,
+            url: None,
+        };
+        let focus = vec!["star tests".to_string()];
+        assert_eq!(focus_state(F::Green, &focus), (CiState::Green, vec![]));
+        assert_eq!(focus_state(F::Pending(vec![]), &focus).0, CiState::Pending);
+        let (st, _) = focus_state(F::Red(vec![job("star tests", None)]), &focus);
+        let CiState::Red { failed, jobs, .. } = st else {
+            panic!("not red")
+        };
+        assert_eq!(failed, vec!["star tests".to_string()]);
+        assert!(jobs.iter().all(|j| j.infra.is_none()));
+        // No answer: red in form, every job infrastructure, so it is never blamed on a task.
+        let (st, _) = focus_state(
+            F::NotVerified(vec![job("star tests", Some("cancelled"))]),
+            &focus,
+        );
+        let CiState::Red { jobs, .. } = st else {
+            panic!("not red")
+        };
+        assert!(!jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some()));
+    }
+
+    #[test]
+    fn the_focus_is_cleared_however_the_search_ends() {
+        let m: Mutex<Option<Vec<String>>> = Mutex::new(None);
+        {
+            let _g = FocusGuard::set(&m, Some(vec!["a".into()]));
+            assert_eq!(*m.lock().unwrap(), Some(vec!["a".to_string()]));
+        }
+        assert_eq!(*m.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn the_coverage_map_names_the_files_a_failing_test_runs() {
+        let mut map = crate::covmap::CoverageMap::new("c0", 1);
+        let bin = crate::covmap::bin_id("pkg", "lib", "pkg");
+        let fns = |f: &[&str]| -> BTreeSet<String> {
+            f.iter().map(|n| crate::covmap::fn_key(n, "go")).collect()
+        };
+        map.insert_test(
+            &bin,
+            "paint::tests::draws",
+            &fns(&["src/paint.rs"]),
+            &BTreeSet::new(),
+        );
+        map.insert_test(
+            &bin,
+            "other::tests::skips",
+            &fns(&["src/other.rs"]),
+            &BTreeSet::new(),
+        );
+        let files = covered_files_of(&map, &["draws".to_string()]);
+        assert_eq!(files, BTreeSet::from(["src/paint.rs".to_string()]));
+        assert!(covered_files_of(&map, &["unknown".to_string()]).is_empty());
     }
 }
