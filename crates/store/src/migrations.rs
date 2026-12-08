@@ -1184,6 +1184,10 @@ const STEPS: &[&str] = &[
         repo TEXT PRIMARY KEY,
         polled_at INTEGER NOT NULL
      );",
+    // (#1646) which adapter ran an attempt and how long it took, beside the account and model
+    // `usage_runs` already keeps. Empty / 0: not recorded (rows from before). Additive.
+    "ALTER TABLE usage_runs ADD COLUMN adapter TEXT NOT NULL DEFAULT '';
+     ALTER TABLE usage_runs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
