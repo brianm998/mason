@@ -139,6 +139,7 @@ pub fn spawn(d: &Arc<Daemon>) {
         };
         let tick = d.cfg.close_tick;
         expire(&d);
+        crate::owner_wait::tick(&d);
         drop(d);
         crate::bg::sleep(tick);
         true

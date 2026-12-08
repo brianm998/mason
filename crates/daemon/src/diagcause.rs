@@ -931,9 +931,13 @@ pub fn held(d: &Daemon, task: u64) -> bool {
     {
         return true;
     }
-    pending_causes(d)
-        .into_iter()
-        .any(|(r, a)| tasks_of(&r).contains(&task) && crate::diagnose::recommended(&a).0 != "retry")
+    // A card nobody answered stops holding retries after its TTL (task 2098).
+    let ttl = d.cfg.health.cause_hold_ttl_h;
+    pending_causes(d).into_iter().any(|(r, a)| {
+        tasks_of(&r).contains(&task)
+            && crate::diagnose::recommended(&a).0 != "retry"
+            && crate::owner_wait::cause_holds(r.at_ms, now, ttl)
+    })
 }
 
 // ---- starting -------------------------------------------------------------------------------
