@@ -47,6 +47,9 @@ pub struct DaemonConfig {
     pub watch_tick: Duration,
     pub host_bin: PathBuf,
     pub mcp_bin: PathBuf,
+    /// The `mason` CLI the daemon runs for `POST /providers/{name}/test` (task 1647); `None`:
+    /// the one beside `mcp_bin`.
+    pub cli_bin: Option<PathBuf>,
     /// 0 picks a free loopback port (written to `daemon.json`).
     pub port: u16,
     /// LAN access (Part 16): off unless the owner turns it on.
@@ -1449,6 +1452,7 @@ impl DaemonConfig {
             watch_tick: Duration::from_secs(5),
             host_bin,
             mcp_bin,
+            cli_bin: None,
             port: 0,
             lan: LanCfg::default(),
             node: NodeCfg::default(),

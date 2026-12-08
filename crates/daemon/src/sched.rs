@@ -1337,6 +1337,24 @@ impl Broker {
         true
     }
 
+    /// The accounts changed (a reload of `providers.toml`, task 1647): give each one its session
+    /// capacity. A capacity the owner fixed (`[llm]` in resources.toml, or a live limit) stands.
+    /// Lowering takes nothing from a holder; an account that went away keeps its entry, harmless.
+    pub fn sync_llm_accounts(&self, accounts: &[crate::providers::Account], default_llm: u32) {
+        let mut st = lock(&self.st);
+        for a in accounts {
+            let name = llm_resource(&a.name);
+            if st.fixed.contains(&name) {
+                continue;
+            }
+            st.ledger
+                .set_capacity(&name, a.sessions.unwrap_or(default_llm), Kind::Llm);
+        }
+        st = self.pass(st);
+        drop(st);
+        self.cv.notify_all();
+    }
+
     /// Change a limit while things run. Lowering it takes nothing away: it only
     /// stops new grants until the count falls. Survives a restart.
     pub fn set_limit(&self, name: &str, units: u32) -> Result<(), String> {

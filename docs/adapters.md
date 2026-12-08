@@ -15,7 +15,8 @@ Steps:
 3. Add one `AdapterDesc` to `ADAPTERS`: `name`, `bin_key` (such as `codex_bin`), `default_host`,
    `billing`, `skills`, `bin` (the project's path for the CLI), `effort_levels`, `bare` (an
    adapter that starts no session, for its usage model), `build` (from a `Build`: project,
-   account, paths, step host, sandbox, egress) and `login_note`.
+   account, paths, step host, sandbox, egress), `login_note`, and `install` and `login` (the words
+   the Providers screen shows the owner; MASON runs neither).
 4. If the CLI path is a new project-file key, parse it where `codex_bin` is parsed and add it to
    `projsettings::KEYS`.
 

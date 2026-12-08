@@ -125,6 +125,7 @@ mod prompt_packs;
 mod proposals;
 mod protected_approval;
 mod protocol;
+mod provider_api;
 mod provider_fields;
 mod provider_pause;
 mod provider_stats;

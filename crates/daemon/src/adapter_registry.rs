@@ -70,6 +70,11 @@ pub struct AdapterDesc {
     pub env_file: bool,
     /// The environment variable that points the CLI at another endpoint.
     pub endpoint_env: &'static str,
+    /// How the owner installs the CLI (task 1647). Shown by the Providers screen; MASON never
+    /// runs it.
+    pub install: &'static str,
+    /// The command the owner runs to log the CLI in. MASON never performs a login.
+    pub login: &'static str,
 }
 
 fn claude_bin(p: &ProjectCfg) -> Option<PathBuf> {
@@ -191,6 +196,8 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: true,
         endpoint_env: "ANTHROPIC_BASE_URL",
+        install: "npm install -g @anthropic-ai/claude-code",
+        login: "claude  (then /login)",
     },
     AdapterDesc {
         name: "codex",
@@ -217,6 +224,8 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: false,
         endpoint_env: "OPENAI_BASE_URL",
+        install: "npm install -g @openai/codex",
+        login: "codex login",
     },
     // Google Antigravity CLI on a personal account's free plan. Not checked against the
     // real CLI (docs/stages/s1639.md). The host is the one Gemini CLI used for the same
@@ -245,6 +254,8 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: false,
         endpoint_env: "GOOGLE_GEMINI_BASE_URL",
+        install: "install the Antigravity CLI (`agy`) from Google",
+        login: "agy  (sign in when asked)",
     },
     AdapterDesc {
         name: "opencode",
@@ -271,6 +282,8 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: false,
         endpoint_env: "OPENCODE_BASE_URL",
+        install: "npm install -g opencode-ai",
+        login: "opencode auth login",
     },
     // GitHub Copilot CLI on the Copilot Free plan (monthly credit allowance). Not checked
     // against the real CLI (docs/stages/s1659.md). The host is the Copilot API's, never
@@ -299,6 +312,8 @@ pub static ADAPTERS: &[AdapterDesc] = &[
         default_where: Where::Remote,
         env_file: false,
         endpoint_env: "COPILOT_PROVIDER_BASE_URL",
+        install: "npm install -g @github/copilot",
+        login: "copilot login",
     },
 ];
 
