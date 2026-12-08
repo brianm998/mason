@@ -53,18 +53,37 @@ fn a_step_skip_does_not_cover_a_kept_suite_and_a_named_skip_does() {
     s.push_files(&[(".mason/mason.toml", DEF)], "setup");
     let d = s.start_with(|c| c.env_retry = Duration::from_millis(200));
     let t = file_it(&d, "Skip me");
-    wait_for("the task is filed", 30, || d.world().unwrap().tasks.contains_key(&t));
+    wait_for("the task is filed", 30, || {
+        d.world().unwrap().tasks.contains_key(&t)
+    });
     for scope in ["step:test", "tests:all"] {
         let id = d
             .store
             .add_debt(t.0, "scratch", scope, "owner skipped", "brian", false, 0)
             .unwrap();
-        assert!(skip_for(&d, t, "slow", "test").is_some(), "{scope} skips slow");
-        assert!(skip_for(&d, t, "fmt", "test").is_none(), "{scope} leaves fmt");
+        assert!(
+            skip_for(&d, t, "slow", "test").is_some(),
+            "{scope} skips slow"
+        );
+        assert!(
+            skip_for(&d, t, "fmt", "test").is_none(),
+            "{scope} leaves fmt"
+        );
         d.store.pay_debt(id, 1, "test").unwrap();
     }
     d.store
-        .add_debt(t.0, "scratch", "suite:fmt", "owner skipped", "brian", false, 0)
+        .add_debt(
+            t.0,
+            "scratch",
+            "suite:fmt",
+            "owner skipped",
+            "brian",
+            false,
+            0,
+        )
         .unwrap();
-    assert!(skip_for(&d, t, "fmt", "test").is_some(), "a named skip covers it");
+    assert!(
+        skip_for(&d, t, "fmt", "test").is_some(),
+        "a named skip covers it"
+    );
 }

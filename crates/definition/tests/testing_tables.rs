@@ -670,10 +670,17 @@ fn narrow_packages_parses_and_needs_a_dev_command() {
 
 #[test]
 fn keep_on_skip_parses_and_defaults_to_false() {
-    let on = with(r#"parser = "playwright""#, "parser = \"playwright\"\nkeep_on_skip = true");
-    let d = mason_definition::parse(&on).unwrap();
+    let on = with(
+        r#"parser = "playwright""#,
+        "parser = \"playwright\"\nkeep_on_skip = true",
+    );
+    let d = parse(&on).unwrap();
     assert!(d.testing.suite("e2e").is_some_and(|s| s.keep_on_skip));
-    let off = mason_definition::parse(&with(r#"parser = "playwright""#, r#"parser = "playwright""#)).unwrap();
+    let off = parse(&with(
+        r#"parser = "playwright""#,
+        r#"parser = "playwright""#,
+    ))
+    .unwrap();
     assert!(off.testing.suite("e2e").is_some_and(|s| !s.keep_on_skip));
 }
 
