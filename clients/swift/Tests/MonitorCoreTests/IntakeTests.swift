@@ -65,7 +65,7 @@ final class IntakeTests: XCTestCase {
     func testNeedsYouCountsAndRefiningDoesNotCountInTheTile() {
         let m = fixture()
         XCTAssertEqual(m.intakeNeedsYouCount, 1)
-        XCTAssertEqual(m.intakeCount, 6)
+        XCTAssertEqual(m.intakeCount, 7, "eight entries, one of them refining")
     }
 
     func testButtonsFollowTheVerdict() {

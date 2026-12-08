@@ -21,6 +21,7 @@ final class TaskReferenceLinkScanTests: XCTestCase {
         ("Phone.swift", "Text(row.whyWaiting)", "the bare row without a model (previews, layout tests); the phone list passes the model"),
         ("Sidebar.swift", "Text(\"\\(row.project), \\(activity)\")", "a sidebar row is one lazy, equatable selection row that opens its task; the task page links its wait line and the row's blockers are TaskLinks"),
         ("Sidebar.swift", "issue #", "a tracker issue number, not a task"),
+        ("IntakePage.swift", "Text(verbatim: \"#\\(e.number)\")", "a tracker issue number, not a task"),
         ("TopBar.swift", "Text(\"#\\(issue.number)\")", "a tracker issue number, not a task"),
     ]
 
