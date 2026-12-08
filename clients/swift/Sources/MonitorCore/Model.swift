@@ -66,6 +66,12 @@ public final class MonitorModel {
     public var landing: LandingView?
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
+    /// The release build page's view (#1702), for the build the page shows.
+    public var releaseBuild: Mason_V1_ReleaseView?
+    /// Superseded drafts the daemon listed and the owner has not yet confirmed deleting; nil: no list asked.
+    public var releaseCleanupList: [String]?
+    /// What the last cleanup said.
+    public var releaseCleanupResult: String?
     public var usage: UsageView?
     public var editor: EditorView?
     public var health: HealthSnapshot?
@@ -1734,6 +1740,9 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .releases(let x)?: if releases != x { releases = x }
+        case .release(let x)?:
+            // Only the build the page shows; a view for another id is dropped.
+            if case .release(let id) = page, id == x.id, releaseBuild != x { releaseBuild = x }
         case .usage(let x)?: if usage != x { usage = x }
         case .editor(let x)?: if editor != x { editor = x }
         default: break
@@ -1760,6 +1769,7 @@ public final class MonitorModel {
         if r.id.hasPrefix("onb-") { handleOnboarding(r) }
         if r.id.hasPrefix("release-") { handleReleases(r) }
         if r.id.hasPrefix("prov-") { handleProviders(r) }
+        handleReleaseCleanup(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }
         if r.id.hasPrefix("session:"), let task = UInt64(r.id.dropFirst("session:".count)) {
             switch OpenSession.decide(ok: r.ok, json: r.json, error: r.error) {

@@ -4369,6 +4369,36 @@ async fn owner_session_choices(Shared(d): Shared<Arc<Daemon>>) -> Res {
     Ok(Json(crate::usersession::choices(&d)))
 }
 
+/// The pipeline-review chat's default prompt and choice (task 2081).
+async fn review_session_draft(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    Ok(Json(crate::reviewchat::draft(&d)))
+}
+
+/// Open the pipeline-review chat with the owner's choice and prompt, or return the one open
+/// (owner only). Nothing is created or sent before this call.
+async fn review_session_open(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "open a review chat")?;
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::reviewchat::open(&d2, &who, &b))
+        .await
+        .map_err(pool_err)?;
+    match r {
+        Ok((s, created)) => {
+            let mut v = crate::usersession::session_json_in(&d, &s);
+            v["created"] = json!(created);
+            Ok(Json(json!({"session": v})))
+        }
+        Err((c, msg)) => Err(fail(code(c), msg)),
+    }
+}
+
 /// Change a session's account, model, effort or access between turns (owner only).
 async fn owner_session_settings(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6276,6 +6306,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         )
         .route("/sessions", get(owner_sessions_list))
         .route("/sessions/choices", get(owner_session_choices))
+        .route("/sessions/review", post(review_session_open))
+        .route("/sessions/review/draft", get(review_session_draft))
         .route("/sessions/{id}", get(owner_session_show))
         .route("/sessions/{id}/messages", post(owner_session_post))
         .route("/sessions/{id}/stop", post(owner_session_stop))

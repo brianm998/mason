@@ -49,6 +49,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             is Page.Task -> TaskDetailPage(model, p.id)
             Page.Landing -> LandingPage(model)
             Page.Releases -> ReleasesPage(model)
+            is Page.Release -> ReleaseBuildPage(model, p.id)
             Page.Usage -> ProvidersPage(model)
             Page.Pipeline -> EditorPage(model)
             Page.Health -> HealthPage(model)

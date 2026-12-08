@@ -82,8 +82,11 @@ struct ReleasesCard: View {
                     Text(train.problem).font(theme.body()).foregroundStyle(theme.attention)
                 }
                 counts
-                Text(Releases.publicText(train)).font(theme.body())
-                    .accessibilityIdentifier("releases:public:\(project)")
+                Button { if train.hasLastPublic { model.go(.release(train.lastPublic.id)) } } label: {
+                    Text(Releases.publicText(train)).font(theme.body())
+                }
+                .buttonStyle(.plain).disabled(!train.hasLastPublic || train.lastPublic.id == 0)
+                .accessibilityIdentifier("releases:public:\(project)")
                 drafts
                 if !Releases.nextText(train).isEmpty {
                     Text(Releases.nextText(train)).font(theme.body()).accessibilityIdentifier("releases:next:\(project)")

@@ -108,7 +108,11 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             modifier = Modifier.clickable { open = if (open == "not-counted") null else "not-counted" }.testTag(Releases.countsId("not-counted", project)),
         )
         if (open == "not-counted") NotInView()
-        Text(Releases.publicText(t), style = theme.body(), modifier = Modifier.testTag("releases:public:$project"))
+        val pub = t.last_public
+        Text(
+            Releases.publicText(t), style = theme.body(),
+            modifier = (if (pub != null && pub.id != 0L) Modifier.clickable { model.go(Page.Release(pub.id)) } else Modifier).testTag("releases:public:$project"),
+        )
         val drafts = t.drafts
         if (drafts != null && drafts.count > 0) {
             Text(

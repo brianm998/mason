@@ -34,6 +34,8 @@ pub const CANCEL: &str = "Cancel the task (its branch is kept)";
 /// The options' places on the card. Any other answer, free words included, is one more round.
 pub const LAND_OPTION: usize = 0;
 pub const CANCEL_OPTION: usize = 2;
+/// The place of "one more round" (the recommended option).
+pub const ROUND_OPTION: usize = 1;
 
 const FILE: &str = "review-cap.json";
 /// The prompt pack the latest review session was given.
@@ -294,6 +296,10 @@ pub(crate) fn raise(c: &Ctx, dir: &Path, submission: &Value, reason: &str, feedb
         task: c.task,
         question: text,
     });
+    // Triage may recommend one more round, or leave it to the owner; it may not land (task 2096).
+    if c.project.introspect().triage.answer {
+        crate::triage::on_question(&c.d, c.task);
+    }
 }
 
 fn one_line(s: &str, max: usize) -> String {
