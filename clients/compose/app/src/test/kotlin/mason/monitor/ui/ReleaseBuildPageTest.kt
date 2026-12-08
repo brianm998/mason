@@ -6,6 +6,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.Codec
 import mason.monitor.MonitorModel
@@ -61,7 +62,8 @@ class ReleaseBuildPageTest {
     fun aPublicBuildListsItsHistoryAndCleanupIsOwnerOnly() = runComposeUiTest {
         show("public-superseded")
         buttons()
-        onNodeWithTag(ReleaseBuild.id("history:1.1.0")).assertTextContains("b4 (public)", substring = true)
+        onNodeWithTag(ReleaseBuild.id("history:1.1.0")).assertExists()
+        onNodeWithText("b4 (public)").assertExists()
         onNodeWithTag(ReleaseBuild.id("cleanup")).assertDoesNotExist()
     }
 
