@@ -217,6 +217,14 @@ impl TrackerAdapter for Fake {
     fn close(&self, _item: &Item, _note: &str) -> Result<(), ApiError> {
         Ok(())
     }
+    fn set_priority(&self, number: u64, priority: &str) -> Result<(), ApiError> {
+        for it in self.items.lock().unwrap().iter_mut() {
+            if it.number == number {
+                it.priority = priority.into();
+            }
+        }
+        Ok(())
+    }
     fn add_label(&self, number: u64, label: &str) -> Result<(), ApiError> {
         if *self.fail_label.lock().unwrap() {
             return Err(ApiError::new(ErrorKind::Auth, "the token cannot label"));
