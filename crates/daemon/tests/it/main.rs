@@ -26,6 +26,7 @@ mod base_red;
 mod batch_jobs;
 mod batch_remote_hold;
 mod batch_reopen;
+mod batch_reopen_split;
 mod blockers;
 mod branch_manifest;
 mod bug_alerts;
