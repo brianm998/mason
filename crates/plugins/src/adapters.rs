@@ -187,6 +187,7 @@ fn item_json(i: &Item) -> Value {
         "id": i.id, "number": i.number, "title": i.title, "body": i.body,
         "priority": i.priority, "labels": i.labels, "author": i.author,
         "open": i.open, "is_pr": i.is_pr,
+        "created_ms": i.created_ms, "updated_ms": i.updated_ms, "url": i.url,
     })
 }
 
@@ -206,6 +207,9 @@ fn read_item(v: &Value) -> Result<Item, ApiError> {
         author: text(v, "author"),
         open: v.get("open").and_then(Value::as_bool).unwrap_or(true),
         is_pr: flag(v, "is_pr"),
+        created_ms: v["created_ms"].as_u64().unwrap_or(0),
+        updated_ms: v["updated_ms"].as_u64().unwrap_or(0),
+        url: text(v, "url"),
     })
 }
 
