@@ -72,7 +72,7 @@ pub fn read_only_contract_with(
 /// The health session's validator: the evidence of every proposal is checked while the session
 /// can still add a file:line, not after it has ended (task 1985).
 pub fn health_evidence_validator() -> mason_adapter_api::contract::Validator {
-    Box::new(|tool, args| health_evidence_problems(tool, args))
+    Box::new(health_evidence_problems)
 }
 
 fn health_evidence_problems(tool: &str, args: &Value) -> Result<(), Vec<String>> {
