@@ -168,24 +168,78 @@ pub enum Gate {
 /// A red one narrows only when its red jobs are on record and each has an open ticket, and
 /// the batch then runs those red tests too; otherwise the whole suite runs. Red jobs not on
 /// record and a test that is too old answer [`Gate::WholeUntilNewer`].
+///
+/// With `past_red` (`narrow_past_red`) a red or old test never sends a batch to the whole
+/// suite: see [`narrow_gate_why`]. No test on record still answers [`Gate::Whole`].
 pub fn narrow_gate(
     runs: &[Tested],
     now: u64,
     max_age_ms: u64,
+    past_red: bool,
     commits_since: &dyn Fn(&str) -> Option<u64>,
     when: &dyn Fn(u64) -> String,
 ) -> Gate {
+    narrow_gate_why(runs, now, max_age_ms, past_red, commits_since, when).0
+}
+
+/// [`narrow_gate`] and, when `past_red` made a batch narrow where it would have run whole or
+/// where the ticketed-red note does not say enough (a red test with an unticketed job or none
+/// on record, or an old one), the note that says so plainly.
+pub fn narrow_gate_why(
+    runs: &[Tested],
+    now: u64,
+    max_age_ms: u64,
+    past_red: bool,
+    commits_since: &dyn Fn(&str) -> Option<u64>,
+    when: &dyn Fn(u64) -> String,
+) -> (Gate, Option<String>) {
     let Some(last) = runs.iter().find(|r| r.counts()) else {
-        return Gate::Whole("no full test is on record, so nothing backs a narrowed batch".into());
+        return (
+            Gate::Whole("no full test is on record, so nothing backs a narrowed batch".into()),
+            None,
+        );
     };
     let red = last.verdict == RED;
+    let old =
+        now.saturating_sub(last.finished_ms) > max_age_ms && commits_since(&last.commit) != Some(0);
+    let unticketed: Vec<String> = last
+        .red
+        .iter()
+        .filter(|j| j.ticket.is_none())
+        .map(RedJob::key)
+        .collect();
+    if past_red {
+        let mut why: Vec<String> = vec![];
+        if red && last.red.is_empty() {
+            why.push("its red jobs are not on record".into());
+        }
+        if !unticketed.is_empty() {
+            why.push(format!("no open ticket for {}", unticketed.join(", ")));
+        }
+        if old {
+            why.push(format!(
+                "it is older than {} h and commits have landed since",
+                max_age_ms / 3_600_000
+            ));
+        }
+        let note = (!why.is_empty()).then(|| {
+            format!(
+                "the batch narrowed past a {}{} full test ({} at {}) because `narrow_past_red` is on: {}; no full test is requested by it, the nightly full test is the backstop",
+                if red { "red" } else { "green" },
+                if old { " and old" } else { "" },
+                short(&last.commit),
+                when(last.finished_ms),
+                why.join("; ")
+            )
+        });
+        let gate = if red && !last.red.is_empty() {
+            Gate::NarrowPlus(last.red.clone())
+        } else {
+            Gate::Narrow
+        };
+        return (gate, note);
+    }
     if red {
-        let unticketed: Vec<String> = last
-            .red
-            .iter()
-            .filter(|j| j.ticket.is_none())
-            .map(RedJob::key)
-            .collect();
         let whole = |why: &str| {
             format!(
                 "the last full test ({} at {}) was red and {why}; batches run the whole suite until a full test is green or every red has a ticket",
@@ -194,36 +248,44 @@ pub fn narrow_gate(
             )
         };
         if last.red.is_empty() {
-            return Gate::WholeUntilNewer(whole("its red jobs are not on record"));
+            return (
+                Gate::WholeUntilNewer(whole("its red jobs are not on record")),
+                None,
+            );
         }
         if !unticketed.is_empty() {
             let why = format!("no open ticket for {}", unticketed.join(", "));
-            if now.saturating_sub(last.finished_ms) > max_age_ms
-                && commits_since(&last.commit) != Some(0)
-            {
-                return Gate::WholeUntilNewer(format!(
-                    "{}; it is also older than {} h and commits have landed since, so a newer full test is requested",
-                    whole(&why),
-                    max_age_ms / 3_600_000
-                ));
+            if old {
+                return (
+                    Gate::WholeUntilNewer(format!(
+                        "{}; it is also older than {} h and commits have landed since, so a newer full test is requested",
+                        whole(&why),
+                        max_age_ms / 3_600_000
+                    )),
+                    None,
+                );
             }
-            return Gate::Whole(whole(&why));
+            return (Gate::Whole(whole(&why)), None);
         }
     }
-    if now.saturating_sub(last.finished_ms) > max_age_ms && commits_since(&last.commit) != Some(0) {
-        return Gate::WholeUntilNewer(format!(
-            "the last {} full test ({} at {}) is older than {} h and commits have landed since; batches run the whole suite until a newer full test finishes",
-            last.verdict,
-            short(&last.commit),
-            when(last.finished_ms),
-            max_age_ms / 3_600_000
-        ));
+    if old {
+        return (
+            Gate::WholeUntilNewer(format!(
+                "the last {} full test ({} at {}) is older than {} h and commits have landed since; batches run the whole suite until a newer full test finishes",
+                last.verdict,
+                short(&last.commit),
+                when(last.finished_ms),
+                max_age_ms / 3_600_000
+            )),
+            None,
+        );
     }
-    if red {
+    let gate = if red {
         Gate::NarrowPlus(last.red.clone())
     } else {
         Gate::Narrow
-    }
+    };
+    (gate, None)
 }
 
 // ---- the red tests of a red run (s1323) -------------------------------------------------------
@@ -591,7 +653,13 @@ mod tests {
     }
 
     fn gate(runs: &[Tested], now: u64, since: Option<u64>) -> Gate {
-        narrow_gate(runs, now, DEFAULT_MAX_AGE_MS, &|_| since, &|ms| {
+        narrow_gate(runs, now, DEFAULT_MAX_AGE_MS, false, &|_| since, &|ms| {
+            ms.to_string()
+        })
+    }
+
+    fn past(runs: &[Tested], now: u64, since: Option<u64>) -> (Gate, Option<String>) {
+        narrow_gate_why(runs, now, DEFAULT_MAX_AGE_MS, true, &|_| since, &|ms| {
             ms.to_string()
         })
     }
@@ -749,6 +817,79 @@ mod tests {
         assert_eq!(
             red_groups(&jobs, &["x".to_string(), "y".to_string()]),
             ["-p x --doc", "-p x --test it", "-p x -p y -- m::t"]
+        );
+    }
+
+    fn red_run(red: Vec<RedJob>) -> Tested {
+        Tested {
+            red,
+            ..run(RED, 1000)
+        }
+    }
+
+    #[test]
+    fn past_red_narrows_a_red_with_unticketed_jobs_and_lists_them() {
+        let r = red_run(vec![
+            red_job("a", &["m::t"], Some("#1")),
+            red_job("b", &["m::u"], None),
+        ]);
+        let (g, note) = past(std::slice::from_ref(&r), 2000, Some(0));
+        assert_eq!(g, Gate::NarrowPlus(r.red.clone()));
+        let note = note.unwrap();
+        assert!(note.contains("narrow_past_red"), "{note}");
+        assert!(note.contains("no open ticket for"), "{note}");
+        assert!(note.contains(&r.red[1].key()), "{note}");
+        // Today's answer is unchanged with the switch off.
+        assert!(matches!(gate(&[r], 2000, Some(0)), Gate::Whole(_)));
+    }
+
+    #[test]
+    fn past_red_narrows_a_red_with_no_jobs_on_record() {
+        let (g, note) = past(&[run(RED, 1000)], 2000, Some(0));
+        assert_eq!(g, Gate::Narrow);
+        assert!(note.unwrap().contains("not on record"));
+        assert!(matches!(
+            gate(&[run(RED, 1000)], 2000, Some(0)),
+            Gate::WholeUntilNewer(_)
+        ));
+    }
+
+    #[test]
+    fn past_red_narrows_an_old_test_and_keeps_the_red_tests() {
+        let now = DEFAULT_MAX_AGE_MS + 5000;
+        let (g, note) = past(&[run(GREEN, 1000)], now, Some(3));
+        assert_eq!(g, Gate::Narrow);
+        assert!(note.unwrap().contains("older than 36 h"));
+        let r = red_run(vec![red_job("a", &["m::t"], Some("#1"))]);
+        let (g, note) = past(std::slice::from_ref(&r), now, None);
+        assert_eq!(g, Gate::NarrowPlus(r.red));
+        assert!(note.unwrap().contains("older than 36 h"));
+        // Old but nothing untested since: no note, it was never in question.
+        assert_eq!(
+            past(&[run(GREEN, 1000)], now, Some(0)),
+            (Gate::Narrow, None)
+        );
+    }
+
+    #[test]
+    fn past_red_with_no_full_test_on_record_still_runs_whole() {
+        let (g, note) = past(&[], 2000, None);
+        assert!(matches!(g, Gate::Whole(w) if w.contains("no full test")));
+        assert!(note.is_none());
+        let cut = [run(CUT_OFF, 1000)];
+        assert!(matches!(past(&cut, 2000, None).0, Gate::Whole(_)));
+    }
+
+    #[test]
+    fn past_red_says_nothing_for_a_fresh_green_or_a_fully_ticketed_red() {
+        assert_eq!(
+            past(&[run(GREEN, 1000)], 2000, Some(5)),
+            (Gate::Narrow, None)
+        );
+        let r = red_run(vec![red_job("a", &["m::t"], Some("#1"))]);
+        assert_eq!(
+            past(std::slice::from_ref(&r), 2000, Some(5)),
+            (Gate::NarrowPlus(r.red), None)
         );
     }
 }
