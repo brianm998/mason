@@ -6,7 +6,6 @@
 //! Nothing here asserts a duration.
 
 use crate::support;
-use mason_core::*;
 use serde_json::{json, Value};
 use support::lw::*;
 use support::*;
