@@ -183,6 +183,7 @@ mod retry_idempotent;
 mod retry_outside;
 mod review;
 mod review_cap;
+mod review_chat;
 mod review_rounds;
 mod review_severity;
 mod review_validate;

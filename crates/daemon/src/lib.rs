@@ -159,6 +159,7 @@ pub mod reuse;
 pub mod revert_blame;
 pub mod review;
 pub mod reviewcap;
+pub mod reviewchat;
 pub mod reviewfindings;
 pub mod reviewrounds;
 pub mod roundbudget;

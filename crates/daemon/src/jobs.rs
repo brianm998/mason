@@ -6290,7 +6290,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Health => "health",
         StepKind::Triage => "triage",
         StepKind::Critique => "critique",
-        StepKind::Steps => "chat",
+        StepKind::Steps | StepKind::PipelineReview => "chat",
     };
     // Only while the feedback it was written with is still there.
     let round_reason = if conflicts.is_some() {
@@ -6390,7 +6390,8 @@ fn agent_job(c: &Ctx) {
             | StepKind::Health
             | StepKind::Triage
             | StepKind::Critique
-            | StepKind::Steps => String::new(),
+            | StepKind::Steps
+            | StepKind::PipelineReview => String::new(),
         }
     };
 
