@@ -963,7 +963,11 @@ pub fn remove_checkout(d: &Daemon, sid: u64) {
 
 /// The read-only checkout: a detached worktree at the project's base. The project's own
 /// directory when the worktree cannot be made (a read of the same files).
-fn make_checkout(d: &Daemon, sid: u64, p: &crate::config::ProjectCfg) -> std::path::PathBuf {
+pub(crate) fn make_checkout(
+    d: &Daemon,
+    sid: u64,
+    p: &crate::config::ProjectCfg,
+) -> std::path::PathBuf {
     let dir = checkout_dir(d, sid);
     let _ = std::fs::create_dir_all(dir.parent().unwrap_or(&dir));
     let ok = mason_landing::git::ok(
