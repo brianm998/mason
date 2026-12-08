@@ -873,6 +873,10 @@ fn call_for(c: &Command) -> Result<Call, String> {
                     allow_empty: r.allow_empty,
                     dry_run: r.dry_run,
                     ci_override: r.ci_override.clone(),
+                    tasks: r.tasks.clone(),
+                    plan: r.plan.clone(),
+                    answer: r.answer.clone(),
+                    plan_action: r.plan_action.clone(),
                 },
             )?;
             Call {

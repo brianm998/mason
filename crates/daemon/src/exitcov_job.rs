@@ -921,7 +921,7 @@ pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
     let mut last = Instant::now();
     let mut first = true;
     crate::bg::spawn_loop(d, "exitcov", move |weak| {
-        std::thread::sleep(Duration::from_secs(30));
+        crate::bg::sleep(Duration::from_secs(30));
         let Some(d) = weak.upgrade() else {
             return false;
         };

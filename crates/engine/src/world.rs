@@ -28,6 +28,8 @@ impl Clone for World {
             next_decision: self.next_decision,
             releases: self.releases.clone(),
             next_release: self.next_release,
+            plans: self.plans.clone(),
+            next_plan: self.next_plan,
             owner_actions: self.owner_actions.clone(),
             owner_ticks: self.owner_ticks.clone(),
         }
@@ -51,6 +53,9 @@ pub struct World {
     /// Every build of every train, by record id.
     pub releases: BTreeMap<ReleaseId, BuildRecord>,
     pub(crate) next_release: u64,
+    /// Release plans, by id (task 1700). Not projected to the store: replay rebuilds them.
+    pub plans: BTreeMap<PlanId, ReleasePlan>,
+    pub(crate) next_plan: u64,
     /// The checklist of each owner-action task. Such a task is never given to an agent.
     pub owner_actions: BTreeMap<TaskId, Vec<ActionItem>>,
     /// The checklist item names the owner ticked by hand, per owner-action task.
@@ -134,6 +139,10 @@ impl World {
     }
 
     /// The id the next created build record gets (ids start at 1).
+    pub fn next_plan_id(&self) -> PlanId {
+        PlanId(self.next_plan + 1)
+    }
+
     pub(crate) fn next_release_id(&self) -> ReleaseId {
         ReleaseId(self.next_release + 1)
     }

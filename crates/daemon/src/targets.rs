@@ -255,7 +255,7 @@ pub fn spawn(d: &Arc<Daemon>) {
     }
     let every = Duration::from_millis(d.targets.cfg.poll_ms);
     crate::bg::spawn_loop(d, "targets", move |weak| {
-        std::thread::sleep(every);
+        crate::bg::sleep(every);
         let Some(d) = weak.upgrade() else {
             return false;
         };

@@ -784,7 +784,7 @@ pub fn on_start(d: &Arc<Daemon>) {
     }
     let mut last = now_ms();
     crate::bg::spawn_loop(d, "health", move |weak| {
-        std::thread::sleep(Duration::from_secs(30));
+        crate::bg::sleep(Duration::from_secs(30));
         let Some(d) = weak.upgrade() else {
             return false;
         };

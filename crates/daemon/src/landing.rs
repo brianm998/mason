@@ -6484,7 +6484,7 @@ impl Runner {
 
     /// Sleep, but not through a daemon that is gone.
     fn nap(&self, secs: u64) {
-        std::thread::sleep(Duration::from_secs(secs.max(1)));
+        crate::bg::sleep(Duration::from_secs(secs.max(1)));
     }
 
     /// Ask until a service answers with something final. A transient failure backs

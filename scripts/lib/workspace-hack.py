@@ -36,7 +36,9 @@ def differing():
         if p["id"] not in ws or p["name"] == "mason-workspace-hack":
             continue
         out = cargo("tree", "-p", p["name"], "--edges", "normal,build,dev",
-                    "--format", "{p}|{f}", "--prefix", "none").stdout
+                    "--format", "{p}|{f}", "--prefix", "none",
+                    # CI sets CARGO_TERM_COLOR=always, which colours the feature lists.
+                    "--color", "never").stdout
         for line in out.splitlines():
             line = line.replace(" (*)", "").replace(" (proc-macro)", "")
             if "(/" in line or "|" not in line:
