@@ -77,6 +77,81 @@ pub struct Inputs {
     pub xctest: Option<bool>,
     /// Each `needs` entry a paired coordinator asked about, with whether a job here has it.
     pub needs: Vec<(String, bool)>,
+    /// The node user's signing keychains; `None` when not asked (not macOS, or a test).
+    pub signing: Option<Signing>,
+}
+
+/// One keychain of the node user's search list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keychain {
+    pub path: PathBuf,
+    pub locked: bool,
+}
+
+/// What the node user can sign with (`security`), as of the last look.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Signing {
+    /// The node user's login name, for the unlock command.
+    pub user: String,
+    /// This machine's name and when it last started (`HH:MM`), for the words around it.
+    pub host: String,
+    pub boot: String,
+    /// The search list without the System keychains.
+    pub keychains: Vec<Keychain>,
+    /// Valid code-signing identities (`security find-identity -v -p codesigning`).
+    pub identities: u32,
+}
+
+/// The command that unlocks `path` for `user`, to run on the node as an administrator.
+pub fn unlock_command(user: &str, path: &Path) -> String {
+    if user.is_empty() {
+        format!("security unlock-keychain {}", path.display())
+    } else {
+        format!(
+            "sudo -u {user} -H security unlock-keychain {}",
+            path.display()
+        )
+    }
+}
+
+impl Signing {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "user": self.user, "host": self.host, "boot": self.boot,
+            "keychains": self.keychains.iter().map(|k| serde_json::json!({
+                "path": k.path.display().to_string(), "locked": k.locked,
+            })).collect::<Vec<_>>(),
+            "identities": self.identities,
+        })
+    }
+
+    /// Read what [`Signing::to_json`] wrote (a node's status); `None` when it reports none.
+    pub fn from_json(v: &serde_json::Value) -> Option<Signing> {
+        let ks = v["keychains"].as_array()?;
+        Some(Signing {
+            user: v["user"].as_str().unwrap_or_default().into(),
+            host: v["host"].as_str().unwrap_or_default().into(),
+            boot: v["boot"].as_str().unwrap_or_default().into(),
+            keychains: ks
+                .iter()
+                .filter_map(|k| {
+                    Some(Keychain {
+                        path: PathBuf::from(k["path"].as_str()?),
+                        locked: k["locked"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect(),
+            identities: v["identities"].as_u64().unwrap_or(0) as u32,
+        })
+    }
+
+    /// The first locked keychain's unlock command, if any is locked.
+    pub fn unlock(&self) -> Option<String> {
+        self.keychains
+            .iter()
+            .find(|k| k.locked)
+            .map(|k| unlock_command(&self.user, &k.path))
+    }
 }
 
 /// One line of the report.
@@ -89,6 +164,23 @@ pub struct Check {
     /// A failure of this check stops the node taking work.
     pub blocks: bool,
 }
+
+impl Check {
+    /// The command the owner should run for this check, when it has one (a locked keychain):
+    /// what follows the marker in its detail.
+    pub fn command(&self) -> Option<&str> {
+        if self.ok || self.name != "signing keychain" {
+            return None;
+        }
+        self.detail
+            .split_once(UNLOCK_MARK)
+            .map(|(_, c)| c.trim())
+            .filter(|c| !c.is_empty())
+    }
+}
+
+/// What comes just before the unlock command in a locked keychain's detail.
+const UNLOCK_MARK: &str = "as an administrator: ";
 
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -111,6 +203,7 @@ impl Report {
             "ok": self.checks.iter().all(|c| c.ok || !c.blocks),
             "checks": self.checks.iter().map(|c| serde_json::json!({
                 "name": c.name, "ok": c.ok, "detail": c.detail, "blocks": c.blocks,
+                "command": c.command().unwrap_or_default(),
             })).collect::<Vec<_>>(),
         })
     }
@@ -329,7 +422,161 @@ pub fn evaluate(i: &Inputs, at_ms: u64) -> Report {
         };
         add("need", *ok, false, detail);
     }
+    if let Some(sg) = &i.signing {
+        if sg.keychains.is_empty() {
+            add(
+                "signing keychain",
+                true,
+                false,
+                "no signing keychain".into(),
+            );
+        }
+        for k in &sg.keychains {
+            let p = k.path.display();
+            if k.locked {
+                add(
+                    "signing keychain",
+                    false,
+                    false,
+                    format!(
+                        "{p} is locked (macOS locks it at every restart; {} last started at {}): unlock it on the node {UNLOCK_MARK}{}",
+                        sg.host,
+                        sg.boot,
+                        unlock_command(&sg.user, &k.path)
+                    ),
+                );
+            } else {
+                add(
+                    "signing keychain",
+                    true,
+                    false,
+                    format!(
+                        "{p} is unlocked ({} valid code-signing identit{})",
+                        sg.identities,
+                        if sg.identities == 1 { "y" } else { "ies" }
+                    ),
+                );
+            }
+        }
+    }
     Report { at_ms, checks }
+}
+
+// ---- the signing keychains ---------------------------------------------------------------------
+
+/// The keychains `security list-keychains` printed, without the System ones. Pure.
+pub fn parse_keychains(out: &str) -> Vec<PathBuf> {
+    out.lines()
+        .map(|l| l.trim().trim_matches('"'))
+        .filter(|l| l.starts_with('/'))
+        .filter(|l| !l.starts_with("/Library/Keychains/") && !l.starts_with("/System/"))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// How many identities `security find-identity -v` found. Pure.
+pub fn parse_identities(out: &str) -> u32 {
+    out.lines()
+        .find_map(|l| {
+            let l = l.trim();
+            l.strip_suffix(" valid identities found")
+                .or_else(|| l.strip_suffix(" valid identity found"))
+                .and_then(|n| n.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Is a keychain locked, going by what `security show-keychain-info` said? Pure.
+pub fn is_locked(ok: bool, out: &str) -> bool {
+    !ok && out.contains("User interaction is not allowed")
+}
+
+/// A program run for [`read_signing`]: whether it succeeded and what it printed.
+pub type RunSecurity = dyn Fn(&str, &[&str]) -> Result<(bool, String), String>;
+
+/// Look at the node user's keychains through `run` (`security` and friends, which a test fakes).
+pub fn read_signing(run: &RunSecurity, user: String, host: String) -> Option<Signing> {
+    let (ok, list) = run("/usr/bin/security", &["list-keychains", "-d", "user"]).ok()?;
+    if !ok {
+        return None;
+    }
+    let keychains = parse_keychains(&list)
+        .into_iter()
+        .map(|path| {
+            let p = path.display().to_string();
+            let locked = run("/usr/bin/security", &["show-keychain-info", &p])
+                .is_ok_and(|(ok, out)| is_locked(ok, &out));
+            Keychain { path, locked }
+        })
+        .collect();
+    let identities = run(
+        "/usr/bin/security",
+        &["find-identity", "-v", "-p", "codesigning"],
+    )
+    .map(|(_, out)| parse_identities(&out))
+    .unwrap_or(0);
+    let boot = run("/usr/sbin/sysctl", &["-n", "kern.boottime"])
+        .ok()
+        .and_then(|(_, out)| {
+            let sec = out
+                .split("sec =")
+                .nth(1)?
+                .split(',')
+                .next()?
+                .trim()
+                .to_string();
+            run("/bin/date", &["-r", &sec, "+%H:%M"]).ok()
+        })
+        .map(|(_, t)| t.trim().to_string())
+        .unwrap_or_default();
+    Some(Signing {
+        user,
+        host,
+        boot,
+        keychains,
+        identities,
+    })
+}
+
+/// The node's signing state now: `MASON_NODE_SIGNING` or `MASON_NODE_SIGNING_FILE` (a test's, in
+/// the status's own JSON) if set,
+/// else what `security` says on macOS, looked at at most once a minute. `None` where there is
+/// nothing to say.
+pub fn signing_state() -> Option<Signing> {
+    // A file is read each time, so a test can change it while the node runs.
+    let said = std::env::var("MASON_NODE_SIGNING_FILE")
+        .ok()
+        .map(|f| std::fs::read_to_string(f).unwrap_or_default())
+        .or_else(|| std::env::var("MASON_NODE_SIGNING").ok());
+    if let Some(t) = said {
+        let v: serde_json::Value = serde_json::from_str(&t).ok()?;
+        return Signing::from_json(&v);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<Signing>)>> =
+            std::sync::Mutex::new(None);
+        let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, v)) = &*g {
+            if at.elapsed() < Duration::from_secs(60) {
+                return v.clone();
+            }
+        }
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_default();
+        let v = read_signing(
+            &|cmd, args| run_status(cmd, args, DEADLINE),
+            user,
+            crate::lan::hostname(),
+        );
+        *g = Some((std::time::Instant::now(), v.clone()));
+        v
+    }
 }
 
 // ---- testmanagerd ------------------------------------------------------------------------------
@@ -745,6 +992,7 @@ pub fn gather_in(
         tools,
         xctest: testmanagerd_reachable(),
         needs: vec![],
+        signing: None,
     }
 }
 
@@ -788,6 +1036,7 @@ mod tests {
             ],
             xctest: Some(true),
             needs: vec![],
+            signing: None,
         }
     }
 
@@ -1102,5 +1351,98 @@ mod tests {
             service_reachable("com.mason.no-such-service-xyz"),
             Some(false)
         );
+    }
+
+    const KC: &str = "/Users/masonnode/Library/Keychains/mason-signing.keychain-db";
+
+    fn with_signing(locked: Option<bool>, identities: u32) -> Inputs {
+        let mut i = good();
+        i.signing = Some(Signing {
+            user: "masonnode".into(),
+            host: "marmot".into(),
+            boot: "09:12".into(),
+            keychains: locked
+                .map(|l| Keychain {
+                    path: PathBuf::from(KC),
+                    locked: l,
+                })
+                .into_iter()
+                .collect(),
+            identities,
+        });
+        i
+    }
+
+    #[test]
+    fn a_locked_signing_keychain_is_reported_with_the_command_that_unlocks_it() {
+        let r = evaluate(&with_signing(Some(true), 1), 1);
+        assert_eq!(r.problem(), None, "it does not stop the node");
+        let c = r
+            .checks
+            .iter()
+            .find(|c| c.name == "signing keychain")
+            .unwrap();
+        assert!(!c.ok && !c.blocks);
+        let line = format!("sudo -u masonnode -H security unlock-keychain {KC}");
+        assert!(c.detail.contains(&line), "{}", c.detail);
+        assert!(
+            c.detail.contains("marmot last started at 09:12"),
+            "{}",
+            c.detail
+        );
+        assert_eq!(c.command(), Some(line.as_str()));
+        assert_eq!(
+            r.to_json()["checks"].as_array().unwrap().last().unwrap()["command"],
+            line
+        );
+    }
+
+    #[test]
+    fn an_unlocked_keychain_or_none_at_all_is_fine() {
+        for i in [with_signing(Some(false), 1), with_signing(None, 0)] {
+            let r = evaluate(&i, 1);
+            let c = r
+                .checks
+                .iter()
+                .find(|c| c.name == "signing keychain")
+                .unwrap();
+            assert!(c.ok && c.command().is_none(), "{c:?}");
+        }
+        let none = evaluate(&with_signing(None, 0), 1);
+        assert!(none
+            .checks
+            .iter()
+            .any(|c| c.detail == "no signing keychain"));
+    }
+
+    #[test]
+    fn what_security_prints_is_read() {
+        let list = "    \"/Users/masonnode/Library/Keychains/mason-signing.keychain-db\"\n    \"/Library/Keychains/System.keychain\"\n";
+        assert_eq!(parse_keychains(list), [PathBuf::from(KC)]);
+        assert_eq!(
+            parse_identities("  1) ABC \"Apple Development: x\"\n     1 valid identities found\n"),
+            1
+        );
+        assert_eq!(parse_identities("     0 valid identities found\n"), 0);
+        assert!(is_locked(
+            false,
+            "SecKeychainCopySettings: User interaction is not allowed."
+        ));
+        assert!(!is_locked(true, ""));
+        let fake = |cmd: &str, args: &[&str]| -> Result<(bool, String), String> {
+            Ok(match (cmd, args.first().copied()) {
+                (_, Some("list-keychains")) => (true, format!("    \"{KC}\"\n")),
+                (_, Some("show-keychain-info")) => {
+                    (false, "User interaction is not allowed.".into())
+                }
+                (_, Some("find-identity")) => (true, "     0 valid identities found\n".into()),
+                _ => (false, String::new()),
+            })
+        };
+        let s = read_signing(&fake, "masonnode".into(), "marmot".into()).unwrap();
+        assert_eq!(s.keychains.len(), 1);
+        assert!(s.keychains[0].locked);
+        assert_eq!(s.identities, 0);
+        assert_eq!(Signing::from_json(&s.to_json()), Some(s));
     }
 }

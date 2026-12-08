@@ -1025,6 +1025,15 @@ pub fn covers_run(status: &Value, suite_name: &str, command: &str, needs: &[Stri
     if runs_xcode_tests(command) && tc["xctest"].as_array().is_some_and(|a| a.is_empty()) {
         return false;
     }
+    // A run that signs needs a keychain that is unlocked and has an identity; a node that does not
+    // report `signing` (an older one) is taken at its word.
+    if signs(command) {
+        if let Some(sg) = crate::node_doctor::Signing::from_json(&status["signing"]) {
+            if sg.keychains.iter().any(|k| k.locked) || sg.identities == 0 {
+                return false;
+            }
+        }
+    }
     match crate::remote::xcode_requested(command) {
         Some(v) => tc["xcode"]
             .as_array()
@@ -1044,6 +1053,18 @@ pub fn has_xcode(d: &Daemon, nid: &str) -> bool {
                 .as_array()
                 .is_some_and(|a| !a.is_empty())
         })
+}
+
+/// Does `command` sign: `xcodebuild` without `CODE_SIGNING_ALLOWED=NO`, or `codesign`?
+pub fn signs(command: &str) -> bool {
+    let words: Vec<&str> = command
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+        .collect();
+    let is = |w: &&str, name: &str| w.rsplit('/').next() == Some(name);
+    words.iter().any(|w| is(w, "codesign"))
+        || (words.iter().any(|w| is(w, "xcodebuild"))
+            && !words.contains(&"CODE_SIGNING_ALLOWED=NO"))
 }
 
 /// Does `command` run `xcodebuild test` (or `test-without-building`)? A build alone does not
@@ -1133,6 +1154,57 @@ pub fn alerts_for(
             };
             Some((format!("node:{}:{what}", r.nid), "node".to_string(), text))
         })
+        .chain(keychain_alerts(rows, views, lost_after).into_iter().map(|(k, t, _)| {
+            (k, "keychain-locked".to_string(), t)
+        }))
+        .collect()
+}
+
+/// The `keychain-locked` alerts as `(key, text, command)`: one for each reachable node whose
+/// status reports a locked signing keychain. True exactly while it does. Pure.
+pub fn keychain_alerts(
+    rows: &[mason_store::NodeRow],
+    views: &BTreeMap<String, View>,
+    lost_after: u32,
+) -> Vec<(String, String, String)> {
+    rows.iter()
+        .filter_map(|r| {
+            let v = views.get(&r.nid)?;
+            if matches!(
+                state_of(v, lost_after),
+                NodeState::Lost(_)
+                    | NodeState::Incompatible(_)
+                    | NodeState::LocalNetworkDenied
+                    | NodeState::LocalNetworkUnapplied
+                    | NodeState::WrongCertificate
+                    | NodeState::NotPaired
+            ) {
+                return None;
+            }
+            let sg = crate::node_doctor::Signing::from_json(&v.status.as_ref()?["signing"])?;
+            let command = sg.unlock()?;
+            Some((
+                format!("node:{}:keychain-locked", r.nid),
+                format!(
+                    "node {} restarted and its signing keychain is locked: runs that sign are kept off it until it is unlocked",
+                    r.name
+                ),
+                command,
+            ))
+        })
+        .collect()
+}
+
+/// The command to copy for each node alert that has one, by alert key.
+pub fn alert_commands(d: &Daemon) -> Vec<(String, String)> {
+    let cfg = d.nodes.cfg(&d.cfg.config_dir);
+    if !cfg.enabled {
+        return vec![];
+    }
+    let g = d.nodes.lock();
+    keychain_alerts(&g.paired, &g.views, cfg.lost_after_polls)
+        .into_iter()
+        .map(|(k, _, c)| (k, c))
         .collect()
 }
 
@@ -2104,5 +2176,68 @@ mod tests {
             "/usr/bin/xcodebuild -scheme X test-without-building"
         ));
         assert!(!runs_xcode_tests("echo xcodebuild; ls test"));
+    }
+
+    const KEYCHAIN: &str = "/Users/masonnode/Library/Keychains/mason-signing.keychain-db";
+
+    fn signing_status(locked: bool, identities: u32) -> Value {
+        json!({"accepting": true, "toolchains": {"xcode": ["27.0"]}, "signing": {
+            "user": "masonnode", "host": "marmot", "boot": "09:12",
+            "keychains": [{"path": KEYCHAIN, "locked": locked}], "identities": identities}})
+    }
+
+    #[test]
+    fn a_run_that_signs_is_kept_off_a_node_whose_keychain_is_locked() {
+        let cmd = "cd Star && xcodebuild test -project Star.xcodeproj -scheme Star";
+        let unsigned = "xcodebuild test -scheme Star CODE_SIGNING_ALLOWED=NO";
+        let locked = signing_status(true, 1);
+        let open = signing_status(false, 1);
+        let none = signing_status(false, 0);
+        let old = json!({"toolchains": {"xcode": ["27.0"]}});
+        assert!(!covers_run(&locked, "swift", cmd, &[]));
+        assert!(!covers_run(&none, "swift", cmd, &[]));
+        assert!(covers_run(&open, "swift", cmd, &[]));
+        assert!(covers_run(&old, "swift", cmd, &[]));
+        assert!(covers_run(&locked, "swift", unsigned, &[]));
+        assert!(covers_run(&none, "swift", unsigned, &[]));
+        assert!(!covers_run(&locked, "swift", "codesign -s X app", &[]));
+        assert!(covers_run(&locked, "swift", "swift test", &[]));
+    }
+
+    #[test]
+    fn the_keychain_alert_is_true_exactly_while_the_node_reports_it_locked() {
+        let row = mason_store::NodeRow {
+            nid: "n1".into(),
+            name: "marmot".into(),
+            host: "h".into(),
+            port: 1,
+            fingerprint: "f".into(),
+            paired_at: 0,
+        };
+        let view = |locked| {
+            BTreeMap::from([(
+                "n1".to_string(),
+                View {
+                    status: Some(signing_status(locked, 1)),
+                    ..View::default()
+                },
+            )])
+        };
+        let rows = [row];
+        let a = alerts_for(&rows, &view(true), 6);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].0, "node:n1:keychain-locked");
+        assert_eq!(a[0].1, "keychain-locked");
+        assert_eq!(
+            a[0].2,
+            "node marmot restarted and its signing keychain is locked: runs that sign are kept off it until it is unlocked"
+        );
+        let c = keychain_alerts(&rows, &view(true), 6);
+        assert_eq!(
+            c[0].2,
+            format!("sudo -u masonnode -H security unlock-keychain {KEYCHAIN}")
+        );
+        assert!(alerts_for(&rows, &view(false), 6).is_empty());
+        assert!(keychain_alerts(&rows, &view(false), 6).is_empty());
     }
 }

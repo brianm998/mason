@@ -964,6 +964,8 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
         "disks_unreadable": g.other_disks.iter().filter(|v| v.free_gb.is_none())
             .map(|v| v.path.clone()).collect::<Vec<_>>(),
         "toolchains": toolchains(),
+        // Only where it was asked: a node that does not say is taken at its word.
+        "signing": signing_of(d).map(|s| s.to_json()),
         "needs": needs_here(&coord.map_or_else(|| d.node.jobs.all_needs(), |c| d.node.jobs.needs(c)))
             .into_iter()
             .map(|(n, ok)| (n, Value::Bool(ok)))
@@ -1620,6 +1622,19 @@ async fn job_ack(
     }
 }
 
+/// The signing keychains of this node's user: what a test says (`MASON_NODE_SIGNING`), or what
+/// the machine says unless the daemon is a test's.
+fn signing_of(d: &Daemon) -> Option<crate::node_doctor::Signing> {
+    if std::env::var_os("MASON_NODE_SIGNING").is_some()
+        || std::env::var_os("MASON_NODE_SIGNING_FILE").is_some()
+        || measures_machine(d)
+    {
+        crate::node_doctor::signing_state()
+    } else {
+        None
+    }
+}
+
 /// Run the doctor now and keep what it found. A daemon that is a test's has no machine to judge
 /// and keeps nothing.
 pub fn run_doctor(d: &Arc<Daemon>) -> crate::node_doctor::Report {
@@ -1634,6 +1649,7 @@ pub fn run_doctor(d: &Arc<Daemon>) -> crate::node_doctor::Report {
     let mut inputs =
         crate::node_doctor::gather(&exe, &d.cfg.data_dir, d.node.info().is_some(), mdns, allow);
     inputs.needs = needs_here(&d.node.jobs.all_needs());
+    inputs.signing = signing_of(d);
     let mut r = crate::node_doctor::evaluate(&inputs, now_ms());
     for (ok, detail) in crate::node_builddirs::doctor_lines(&d.node.jobs.build_dirs()) {
         r.checks.push(crate::node_doctor::Check {

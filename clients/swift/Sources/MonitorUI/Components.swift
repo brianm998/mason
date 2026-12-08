@@ -335,12 +335,7 @@ extension View {
 }
 
 public func copyToPasteboard(_ s: String) {
-    #if canImport(AppKit)
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(s, forType: .string)
-    #else
-    UIPasteboard.general.string = s
-    #endif
+    CommandPasteboard.copy(s)
 }
 
 /// What a tile does with a click or tap that landed `clicks` times in a row (1 single, 2 double).
