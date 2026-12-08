@@ -2454,6 +2454,7 @@ fn a_node_with_the_documented_length_of_data_dir_runs_jobs_with_long_ids() {
                 tools: vec![],
                 xctest: None,
                 needs: vec![],
+                signing: None,
             },
             1,
         );

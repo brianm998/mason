@@ -547,6 +547,7 @@ pub const KIND_PLACES: &[(&str, Place)] = &[
     ("never_fits", Place::Header),
     ("long_wait", Place::Header),
     ("node", Place::Header),
+    ("keychain-locked", Place::Header),
 ];
 
 /// Alert keys that name a task or a condition the header already shows, by prefix.

@@ -2502,6 +2502,10 @@ fn main() {
                     },
                     x["key"].as_str().unwrap_or("")
                 );
+                // A command to run, on a line of its own so it copies whole.
+                if let Some(cmd) = x["command"].as_str().filter(|c| !c.is_empty()) {
+                    println!("{cmd}");
+                }
             }
         }
         "digest" => {
