@@ -148,10 +148,10 @@ until m task show 0 --json 2>/dev/null | grep -q "on GitHub: waiting for a runne
   [ $SECONDS -lt $end ] || fail "the progress never named the GitHub wait"
   sleep 0.3
 done
-first=$(m task show 0 --json | python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(max(r["updated_at_ms"] for r in j["progress"]["runs"] if "GitHub" in r.get("message","")))')
+first=$(m task show 0 --json | python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(max([r["updated_at_ms"] for r in j.get("progress",{}).get("runs",[]) if "GitHub" in (r.get("message") or "")] or [0]))')
 sleep 3
 m task show 0 --json | grep -q "no output for" && fail "the step says no output while GitHub is polled"
-second=$(m task show 0 --json | python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(max(r["updated_at_ms"] for r in j["progress"]["runs"] if "GitHub" in r.get("message","")))')
+second=$(m task show 0 --json | python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(max([r["updated_at_ms"] for r in j.get("progress",{}).get("runs",[]) if "GitHub" in (r.get("message") or "")] or [0]))')
 [ "$second" -ge "$first" ] || fail "updated_at_ms went back"
 m task show 0 | grep -q "no output for" && fail "the progress line says no output"
 rm -f "$root/gh/run-hold"
