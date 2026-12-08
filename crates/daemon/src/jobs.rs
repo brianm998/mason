@@ -857,10 +857,11 @@ fn execute(c: &Ctx, step: State) {
         .unwrap_or_default();
         let bad = crate::plugins::branch_refusals(&c.wt, "HEAD", &changed);
         if !bad.is_empty() {
-            return c.fail(format!(
-                "{}; fix the manifest, and note that the extension's new hash needs `mason extension approve` after landing",
+            let text = format!(
+                "{}; the extension's new hash will need `mason extension approve` after landing",
                 bad.join("; ")
-            ));
+            );
+            return c.conclude(Outcome::Red, text.clone(), Some(text));
         }
     }
     match c.step.kind {
