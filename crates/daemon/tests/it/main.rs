@@ -169,6 +169,7 @@ mod selfguard;
 mod settings;
 mod single;
 mod skills;
+mod split_hosts;
 mod stall;
 mod stall_hold;
 mod step_phases;
