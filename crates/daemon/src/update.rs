@@ -68,7 +68,9 @@ pub struct UpdateCfg {
     pub channel: Channel,
     /// Where the source is: a path or a URL `git` can clone.
     pub repo: String,
-    /// Run in a clean copy of the source; produces the binaries.
+    /// Run in a clean copy of the source; produces the binaries. Exit code 75 means "a host or
+    /// the network is away, try again later": the planner then retries after 2, 5, 10 and 20
+    /// minutes, then hourly, instead of waiting an hour (#2012). Any other failure waits an hour.
     pub build: String,
     /// Where the build leaves them, relative to the source.
     pub out_dir: String,
@@ -88,6 +90,10 @@ pub struct UpdateCfg {
     pub update_wait_max_s: u64,
     /// How long a takeover waits for running landing batches, in seconds; then it goes anyway.
     pub takeover_wait_s: u64,
+    /// How long a takeover whose wait ran out still lets a batch already `promoting` finish,
+    /// in seconds (`takeover_promote_grace_s`, default 600); then it abandons it. Update now
+    /// does not wait.
+    pub takeover_promote_grace_s: u64,
     /// When a build is handed to a paired node instead of waiting for a `compile` slot here
     /// (`build_on_nodes`: `when-held` (default), `always`, `never`; #1953).
     pub build_on_nodes: crate::node_build::BuildOnNodes,
@@ -113,6 +119,8 @@ pub const DEFAULT_UPDATE_WAIT_MAX_S: u64 = 1800;
 
 /// An hour: longer than a batch's verify and CI usually take.
 pub const DEFAULT_TAKEOVER_WAIT_S: u64 = 3600;
+/// The default of `takeover_promote_grace_s`.
+pub const DEFAULT_TAKEOVER_PROMOTE_GRACE_S: u64 = 600;
 
 impl UpdateCfg {
     pub fn parse(text: &str) -> Result<UpdateCfg, String> {
@@ -169,6 +177,10 @@ impl UpdateCfg {
                 .get("takeover_wait_s")
                 .and_then(|v| v.as_integer())
                 .map_or(DEFAULT_TAKEOVER_WAIT_S, |n| n.max(0) as u64),
+            takeover_promote_grace_s: doc
+                .get("takeover_promote_grace_s")
+                .and_then(|v| v.as_integer())
+                .map_or(DEFAULT_TAKEOVER_PROMOTE_GRACE_S, |n| n.max(0) as u64),
             build_on_nodes: match s("build_on_nodes") {
                 Some(v) => crate::node_build::BuildOnNodes::parse(&v)?,
                 None => crate::node_build::BuildOnNodes::default(),
@@ -497,8 +509,13 @@ pub(crate) fn shell(cwd: &Path, cmd: &str, log: &Path, env: &[(&str, &str)]) -> 
         Ok(())
     } else {
         let tail: Vec<&str> = text.lines().rev().take(12).collect();
+        let lead = if out.status.code() == Some(TRY_LATER_EXIT) {
+            format!("{TRY_LATER}: ")
+        } else {
+            String::new()
+        };
         Err(format!(
-            "`{cmd}` failed:\n{}",
+            "{lead}`{cmd}` failed:\n{}",
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         ))
     }
@@ -887,6 +904,19 @@ fn gap_input(d: &Daemon, cfg: &UpdateCfg, urgent: bool) -> GapInput {
 /// The prefix of the error of an automatic update that is held for the gap.
 pub const HELD: &str = "held for the update window";
 
+/// The exit code a build script uses for "a host or the network is away; try again later"
+/// (`EX_TEMPFAIL`).
+pub const TRY_LATER_EXIT: i32 = 75;
+
+/// Starts the error of an update that failed for a reason outside the build itself: a host or
+/// the network is briefly away. The planner retries those within minutes (#2012).
+pub const TRY_LATER: &str = "try again later";
+
+/// Is this update error an environmental one (see [`TRY_LATER`])?
+pub fn is_try_later(err: &str) -> bool {
+    err.starts_with(TRY_LATER)
+}
+
 /// Run the new build's own self-test (`masond selftest --db COPY`) on a copy of
 /// the database, with a time limit. Ok carries what it said.
 pub fn selftest(
@@ -1160,7 +1190,7 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
                 "fetching",
                 &format!("fetching the source of {}", cfg.repo),
             );
-            fetch_locked(d, &cfg, &rt)?;
+            fetch_locked(d, &cfg, &rt).map_err(|e| format!("{TRY_LATER}: {e}"))?;
             let target = match &req.sha {
                 Some(s) => git::rev_parse(&rt.mirror(), s)
                     .map_err(|_| format!("{s} is not a commit in the source"))?,
@@ -2069,23 +2099,109 @@ pub fn start_monitor_build(d: &Arc<Daemon>, kind: MonitorKind) -> Result<(), Str
     Ok(())
 }
 
-/// The unfinished landing batches, as `<project> #<batch> (<phase>)`.
-pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
+/// The store rows of the batches the landing state is running now. A row left unfinished by a
+/// dead daemon is not one (#2014).
+fn live_batches(d: &Daemon) -> Vec<mason_store::BatchRow> {
+    let busy: Vec<String> = d
+        .landing
+        .busy_projects()
+        .into_iter()
+        .filter_map(|p| d.project(p).map(|c| c.id.clone()))
+        .collect();
     d.store
         .batches(None, 200)
         .unwrap_or_default()
         .into_iter()
-        .filter(|b| b.finished_at.is_none())
-        .map(|b| {
-            let ci = d
-                .landing
-                .ci
-                .get(b.id)
-                .map(|c| format!(", {}", crate::batch_ci::wait_text(&c)))
-                .unwrap_or_default();
-            format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
-        })
+        .filter(|b| b.finished_at.is_none() && busy.contains(&b.project))
         .collect()
+}
+
+/// Pure: must a takeover that began waiting at `since_ms` wait for this batch? Not for one the
+/// new daemon reopens (#2033): forming, merged or in its first verification. It waits for one
+/// that a restart would lose work of: `promoting` (the push itself), `red` (the ladder), or in a
+/// later round. A batch that began after the wait did is not waited for either, so what the wait
+/// covers is what was running when it began and cannot grow.
+pub fn takeover_waits_for(b: &mason_store::BatchRow, busy: &[String], since_ms: u64) -> bool {
+    let reopened = matches!(b.phase.as_str(), "forming" | "merged" | "verifying") && b.round <= 1;
+    b.finished_at.is_none() && busy.contains(&b.project) && b.at <= since_ms && !reopened
+}
+
+/// The batches a takeover begun at `since_ms` waits for ([`takeover_waits_for`]); a row a dead
+/// daemon left is not one, only a batch running now.
+fn blocking_batches(d: &Daemon, since_ms: u64) -> Vec<mason_store::BatchRow> {
+    let live = live_batches(d);
+    let busy: Vec<String> = live.iter().map(|b| b.project.clone()).collect();
+    live.into_iter()
+        .filter(|b| takeover_waits_for(b, &busy, since_ms))
+        .collect()
+}
+
+fn batch_line(d: &Daemon, b: &mason_store::BatchRow) -> String {
+    let ci = d
+        .landing
+        .ci
+        .get(b.id)
+        .map(|c| format!(", {}", crate::batch_ci::wait_text(&c)))
+        .unwrap_or_default();
+    format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
+}
+
+/// The checks and suites a takeover begun at `since_ms` waits for: those that had begun by
+/// then. Work admitted during the wait because it was expected to end inside it does not
+/// extend it, so new checks cannot keep a takeover waiting.
+fn blocking_check_lines(d: &Daemon, since_ms: u64) -> Vec<String> {
+    let now = now_ms();
+    d.live
+        .running()
+        .iter()
+        .filter(|i| i.since_ms <= since_ms)
+        .map(|i| i.line(now))
+        .collect()
+}
+
+/// The running landing batches, as `<project> #<batch> (<phase>)`.
+pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
+    live_batches(d).iter().map(|b| batch_line(d, b)).collect()
+}
+
+/// The running batches already landing (`promoting`), as `<project> #<batch>`.
+fn promoting_batches(d: &Daemon) -> Vec<String> {
+    live_batches(d)
+        .into_iter()
+        .filter(|b| b.phase == "promoting")
+        .map(|b| format!("{} #{}", b.project, b.id))
+        .collect()
+}
+
+/// Where a takeover whose wait has run out stands with the batches already promoting.
+#[derive(Debug, PartialEq, Eq)]
+enum Grace {
+    /// None is promoting: take over.
+    None,
+    /// The grace has just begun or still runs.
+    Waiting(Duration),
+    /// The grace is over: abandon.
+    Over,
+}
+
+/// The grace of a takeover past its deadline (`takeover_promote_grace_s`). `started` holds the
+/// moment it began; `now` is given, so tests need no clock.
+fn grace_step(
+    started: &mut Option<Instant>,
+    now: Instant,
+    grace: Duration,
+    promoting: bool,
+) -> Grace {
+    if !promoting {
+        return Grace::None;
+    }
+    let t = *started.get_or_insert(now);
+    let spent = now.saturating_duration_since(t);
+    if spent >= grace {
+        Grace::Over
+    } else {
+        Grace::Waiting(grace - spent)
+    }
 }
 
 /// The running checks and test-step suites, as `#1291 check (exit-scripts, marmot, 12 min)`.
@@ -2117,10 +2233,12 @@ pub fn wait_text(checks: &[String], batches: &[String]) -> String {
     )
 }
 
-/// Wait until no project has a landing batch running and no check or test-step suite is
-/// running, so the takeover abandons none. While it waits queued tasks keep their place, and a
-/// new batch, check or suite starts only if it is expected to end before the wait would
-/// (`drainfill`); the takeover waits for those too. Gives up after
+/// Wait until no batch that a restart would lose work of (promoting, or past its first
+/// verification) and no check or test-step suite that began before the wait is running. Landing
+/// batches go on forming and running meanwhile: the new daemon reopens one in its first
+/// verification (`reopen`, #2033), so the wait does not hold them, and a batch or check begun
+/// after the wait did is not waited for, so the wait cannot be extended. A new check or suite
+/// still starts only if it is expected to end before the wait would (`drainfill`). Gives up after
 /// `takeover_wait_s` (update.toml) and says which batches will be abandoned. The flag is left
 /// set: [`drain_and_take_over`] clears it if the takeover fails.
 pub fn drain(d: &Arc<Daemon>) {
@@ -2137,6 +2255,7 @@ pub fn drain_cap(d: &Daemon) -> Duration {
 /// [`drain`] with the cap given (zero: do not wait at all).
 pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
     d.landing.set_draining(true);
+    d.landing.set_batches_survive(true);
     d.update_now.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + cap;
     let deadline_label = clock_after(cap);
@@ -2148,6 +2267,13 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             .unwrap_or_else(|e| e.into_inner())
             .wait = None;
     };
+    let grace = Duration::from_secs(
+        UpdateCfg::load(&d.cfg.config_dir).map_or(DEFAULT_TAKEOVER_PROMOTE_GRACE_S, |c| {
+            c.takeover_promote_grace_s
+        }),
+    );
+    let mut grace_at: Option<Instant> = None;
+    let mut grace_said: Option<String> = None;
     let mut window_at: Option<Instant> = None;
     loop {
         // A landing batch, check or suite that ends before the drain would end anyway may start
@@ -2161,12 +2287,13 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
                 ));
             window_at = Some(Instant::now());
         }
-        let checks = running_check_lines(d);
-        if d.landing.busy_projects().is_empty() && checks.is_empty() {
+        let checks = blocking_check_lines(d, since_ms);
+        let blocking = blocking_batches(d, since_ms);
+        if blocking.is_empty() && checks.is_empty() {
             done(d);
             return;
         }
-        let lines = running_batch_lines(d);
+        let lines: Vec<String> = blocking.iter().map(|b| batch_line(d, b)).collect();
         let all: Vec<String> = checks.iter().chain(&lines).cloned().collect();
         let abandons = if all.is_empty() {
             "a running batch".into()
@@ -2185,12 +2312,41 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             return;
         }
         if Instant::now() >= deadline {
+            let promoting = promoting_batches(d);
+            let step = grace_step(&mut grace_at, Instant::now(), grace, !promoting.is_empty());
+            if let Grace::Waiting(left) = step {
+                let text = format!(
+                    "the wait of {}s is over; giving {} already promoting up to {}s more to land: {}",
+                    cap.as_secs(),
+                    promoting.join(", "),
+                    left.as_secs(),
+                    wait_text(&checks, &lines)
+                );
+                if grace_said.is_none() {
+                    grace_said = Some(promoting.join(", "));
+                    d.update_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .wait = Some(wait_info(d, &deadline_label, since_ms));
+                    say(d, "waiting for landing", &text);
+                }
+                d.landing.wait_idle_once(Duration::from_secs(1));
+                continue;
+            }
             done(d);
+            let after = match (&step, &grace_said) {
+                (Grace::Over, Some(g)) => format!(
+                    " ({g} got a grace of {}s to finish landing and did not)",
+                    grace.as_secs()
+                ),
+                (Grace::None, Some(g)) => format!(" ({g} landed within its grace)"),
+                _ => String::new(),
+            };
             say(
                 d,
                 "taking over",
                 &format!(
-                    "the wait of {}s is over; taking over anyway, which abandons: {abandons}",
+                    "the wait of {}s is over; taking over anyway{after}, which abandons: {abandons}",
                     cap.as_secs(),
                 ),
             );
@@ -2211,12 +2367,8 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
 
 /// The unfinished batches with their tasks and windows.
 fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
-    let batches = d
-        .store
-        .batches(None, 200)
-        .unwrap_or_default()
+    let batches = blocking_batches(d, since_ms)
         .into_iter()
-        .filter(|b| b.finished_at.is_none())
         .map(|b| WaitBatch {
             window_min: d
                 .project_id_by_name(&b.project)
@@ -2234,7 +2386,7 @@ fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
         .collect();
     Wait {
         batches,
-        checks: running_check_lines(d),
+        checks: blocking_check_lines(d, since_ms),
         deadline: deadline.into(),
         since_ms,
     }
@@ -2954,6 +3106,68 @@ mod tests {
         assert!(button_for(&s, true).1.contains(&check));
     }
 
+    fn brow(phase: &str, round: u64, at: u64) -> mason_store::BatchRow {
+        mason_store::BatchRow {
+            id: 1,
+            project: "p".into(),
+            at,
+            finished_at: None,
+            phase: phase.into(),
+            tasks: "1".into(),
+            landed: String::new(),
+            parked: String::new(),
+            note: String::new(),
+            head: String::new(),
+            round,
+            base_tip: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_takeover_waits_only_for_a_batch_a_restart_would_lose_work_of() {
+        let busy = vec!["p".to_string()];
+        let w = |b: &mason_store::BatchRow| takeover_waits_for(b, &busy, 100);
+        // Reopened by the new daemon: not waited for.
+        assert!(!w(&brow("forming", 0, 50)));
+        assert!(!w(&brow("merged", 1, 50)));
+        assert!(!w(&brow("verifying", 1, 50)));
+        // Lost by a restart: waited for.
+        assert!(w(&brow("promoting", 1, 50)));
+        assert!(w(&brow("verifying", 2, 50)));
+        assert!(w(&brow("red", 1, 50)));
+        // One that began after the wait did never extends it.
+        assert!(!w(&brow("promoting", 1, 150)));
+        // A row a dead daemon left (its project runs nothing) is not waited for.
+        assert!(!takeover_waits_for(&brow("promoting", 1, 50), &[], 100));
+        // Nor one that is finished.
+        let mut f = brow("promoting", 1, 50);
+        f.finished_at = Some(60);
+        assert!(!w(&f));
+    }
+
+    #[test]
+    fn a_promoting_batch_gets_a_bounded_grace_then_is_abandoned() {
+        let t0 = Instant::now();
+        let g = Duration::from_secs(600);
+        let mut at = None;
+        // Nothing promoting: no grace, and nothing is remembered.
+        assert_eq!(grace_step(&mut at, t0, g, false), Grace::None);
+        assert!(at.is_none());
+        assert_eq!(grace_step(&mut at, t0, g, true), Grace::Waiting(g));
+        let mid = t0 + Duration::from_secs(200);
+        assert_eq!(
+            grace_step(&mut at, mid, g, true),
+            Grace::Waiting(Duration::from_secs(400))
+        );
+        // The batch finished within the grace: take over.
+        assert_eq!(grace_step(&mut at, mid, g, false), Grace::None);
+        let end = t0 + g;
+        assert_eq!(grace_step(&mut at, end, g, true), Grace::Over);
+        // A zero grace is no grace.
+        let mut z = None;
+        assert_eq!(grace_step(&mut z, t0, Duration::ZERO, true), Grace::Over);
+    }
+
     #[test]
     fn a_waiting_update_says_so_offers_update_now_and_confirms() {
         let s = waiting();
@@ -3022,6 +3236,17 @@ mod tests {
         }
         let there = |sha: &str| rt.monitors().join(format!("swift-{sha}")).exists();
         assert!(!there(&s[0]) && there(&s[1]) && there(&s[2]));
+    }
+
+    #[test]
+    fn a_build_exiting_75_is_a_try_later_failure_and_others_are_not() {
+        let (_d, rt, mut cfg, s) = source();
+        cfg.build = "echo host away >&2; exit 75".into();
+        let e = build(&cfg, &rt, &s[0]).unwrap_err();
+        assert!(is_try_later(&e), "{e}");
+        cfg.build = "exit 3".into();
+        let e = build(&cfg, &rt, &s[0]).unwrap_err();
+        assert!(!is_try_later(&e), "{e}");
     }
 
     #[test]

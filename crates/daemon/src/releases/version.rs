@@ -92,7 +92,35 @@ fn calver(now_ms: u64) -> String {
     format!("{year}.{month:02}.{day:02}")
 }
 
-fn show(p: &ProjectCfg, path: &str) -> Option<String> {
+/// The part of a project the version rules read: where the checkout is, the base branch and
+/// the remote's name.
+#[derive(Clone, Debug)]
+pub struct Repo {
+    pub path: std::path::PathBuf,
+    pub base: String,
+    pub remote: Option<String>,
+}
+
+impl Repo {
+    pub fn base_ref(&self) -> String {
+        match &self.remote {
+            Some(r) => format!("{r}/{}", self.base),
+            None => self.base.clone(),
+        }
+    }
+}
+
+impl From<&ProjectCfg> for Repo {
+    fn from(p: &ProjectCfg) -> Repo {
+        Repo {
+            path: p.path.clone(),
+            base: p.base.clone(),
+            remote: p.remote.clone(),
+        }
+    }
+}
+
+pub(crate) fn show(p: &Repo, path: &str) -> Option<String> {
     let spec = format!("{}:{path}", p.base_ref());
     if git::ok(&p.path, &["cat-file", "-e", &spec]) {
         git::run(&p.path, &["show", &spec]).ok()
@@ -103,6 +131,11 @@ fn show(p: &ProjectCfg, path: &str) -> Option<String> {
 
 /// The train's configuration at the base commit.
 pub fn config_of(p: &ProjectCfg) -> Result<Config, String> {
+    config_in(&Repo::from(p))
+}
+
+/// The train's configuration at the base commit of `p`.
+pub fn config_in(p: &Repo) -> Result<Config, String> {
     let text = show(p, ".mason/release.toml")
         .ok_or("the base branch has no .mason/release.toml, so there are no trains")?;
     mason_releases::parse(&text).map_err(|e| {
@@ -139,10 +172,10 @@ fn tag_lines(text: &str) -> Vec<String> {
 }
 
 /// The facts about `train`: everything the engine reads, gathered without deciding anything.
-fn gather(
+pub(crate) fn gather(
     w: &World,
     pid: ProjectId,
-    p: &ProjectCfg,
+    p: &Repo,
     train: &Train,
     now_ms: u64,
 ) -> Result<Facts, String> {
@@ -268,7 +301,8 @@ pub fn version_json(
             )))
         }
     };
-    let facts = gather(&w, pid, &p, t, crate::daemon::now_ms()).map_err(Error::Cannot)?;
+    let facts =
+        gather(&w, pid, &Repo::from(&p), t, crate::daemon::now_ms()).map_err(Error::Cannot)?;
     Ok(plan_json(project_name, &t.name, &plan(t, &facts), check))
 }
 

@@ -790,6 +790,7 @@ pub const COORDINATES: &str = "this Mac only coordinates ([nodes] coordinator_on
 /// from. Pure.
 fn decide_off_mac(f: &Facts) -> Place {
     let (_, from) = f.effective();
+    let overridden = !f.suite_remote;
     let mut g = f.clone();
     g.coordinator_only = false;
     g.task = None;
@@ -808,16 +809,51 @@ fn decide_off_mac(f: &Facts) -> Place {
             nid: wait_nid(""),
             name: String::new(),
             from,
-            why: format!("{COORDINATES}; it would have stayed here: {why}"),
+            why: with_override(
+                overridden,
+                format!("{COORDINATES}; it would have stayed here: {why}"),
+                None,
+            ),
         },
         Place::GitHub { runs_on, why, .. } => Place::GitHub { runs_on, from, why },
-        Place::Node { nid, name, why, .. } => Place::Node {
-            nid,
-            name,
-            from,
-            why,
-        },
+        Place::Node { nid, name, why, .. } => {
+            let node = (!name.is_empty() && wait_for(&nid) != Some("")).then(|| name.clone());
+            Place::Node {
+                nid,
+                name,
+                from,
+                why: with_override(overridden, why, node.as_deref()),
+            }
+        }
     }
+}
+
+/// What a placement says when `[nodes] coordinator_only` moved a `remote = false` suite.
+pub const OVERRIDDEN: &str = "`remote = false` overridden: [nodes] coordinator_only";
+
+/// Put [`OVERRIDDEN`] (and the node it ran on, if chosen) before `why`, when the suite said
+/// `remote = false`. Pure.
+fn with_override(overridden: bool, why: String, node: Option<&str>) -> String {
+    if !overridden {
+        return why;
+    }
+    let head = match node {
+        Some(n) => format!("{OVERRIDDEN}, ran on node {n}"),
+        None => format!("{OVERRIDDEN}, waits for a node"),
+    };
+    if why.is_empty() {
+        head
+    } else {
+        format!("{head}; {why}")
+    }
+}
+
+/// The task view's placement line under `[nodes] coordinator_only`. Pure.
+pub fn coordinator_line() -> String {
+    format!(
+        "runs on: a node or GitHub, never this Mac ({COORDINATES}); a suite's `remote = false` \
+         is overridden ({OVERRIDDEN}) and runs on a node"
+    )
 }
 
 fn decide_here_or_off(f: &Facts) -> Place {
@@ -1325,7 +1361,7 @@ pub fn effective_line(d: &Daemon, task: u64) -> Value {
             "mode": Mode::Remote.name(),
             "where": "node",
             "from": Source::Global.key(),
-            "line": format!("runs on: a node or GitHub, never this Mac ({COORDINATES})"),
+            "line": coordinator_line(),
         });
     }
     let choice = task_choice(d, Some(task));
@@ -2994,6 +3030,64 @@ mod tests {
         });
         let p = decide(&f);
         assert!(p.waits_for_node(), "{p:?}");
+    }
+
+    #[test]
+    fn a_coordinator_names_the_remote_false_override() {
+        let f = coordinator(Facts {
+            suite_remote: false,
+            nodes: vec![room("marmot", 2, false, None)],
+            ..Facts::plain(Mode::Local)
+        });
+        let p = decide(&f);
+        assert!(matches!(p, Place::Node { ref name, .. } if name == "marmot"));
+        let t = p.text();
+        assert!(
+            t.contains(OVERRIDDEN) && t.contains("ran on node marmot"),
+            "{t}"
+        );
+
+        let f = coordinator(Facts {
+            suite_remote: false,
+            ..Facts::plain(Mode::Remote)
+        });
+        let p = decide(&f);
+        assert!(p.waits_for_node(), "{p:?}");
+        assert!(p.text().contains(OVERRIDDEN), "{}", p.text());
+
+        let f = coordinator(Facts {
+            suite_remote: true,
+            nodes: vec![room("marmot", 2, false, None)],
+            ..Facts::plain(Mode::Remote)
+        });
+        assert!(
+            !decide(&f).text().contains(OVERRIDDEN),
+            "{}",
+            decide(&f).text()
+        );
+    }
+
+    #[test]
+    fn a_coordinator_makes_a_device_or_exclusive_suite_wait_with_its_reason() {
+        for (device, exclusive, word) in [(true, false, "device"), (false, true, "exclusive")] {
+            for nodes in [vec![], vec![room("marmot", 2, false, None)]] {
+                let f = coordinator(Facts {
+                    device,
+                    exclusive,
+                    nodes,
+                    ..Facts::plain(Mode::Remote)
+                });
+                let p = decide(&f);
+                assert!(p.waits_for_node(), "{p:?}");
+                let t = p.text();
+                assert!(t.contains(COORDINATES) && t.contains(word), "{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_coordinator_line_names_the_override() {
+        assert!(coordinator_line().contains(OVERRIDDEN));
     }
 
     #[test]
