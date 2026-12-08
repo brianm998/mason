@@ -144,6 +144,7 @@ fn run_scenario(s: &Store, attempts: u64) -> u64 {
                 task,
                 reason: "x".into(),
                 class: None,
+                cause: None,
             },
             _ => match rnd(3) {
                 0 => EventKind::Retried {

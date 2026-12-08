@@ -172,6 +172,9 @@ pub enum EventKind {
         reason: String,
         /// Whether the failure is about the code (`None`: not classified).
         class: Option<FailClass>,
+        /// The typed cause set where the failure was raised (`None`: not recorded; an event
+        /// from before this field decodes as `None`).
+        cause: Option<FailCause>,
     },
     /// Re-enter a step. Brings the branch up to date with the base first.
     Retried {

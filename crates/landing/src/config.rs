@@ -156,6 +156,10 @@ pub struct LandingConfig {
     /// exit 0 with the conflict resolved and the tree clean, or the task is
     /// ejected. (The resolving agent plugs in here.)
     pub resolver: Option<String>,
+    /// `agent_resolver = true` (task 2099): a conflict the known resolvers leave goes to a short
+    /// light-tier session, gated by the marker check and the dropped-line audit, before the task
+    /// is deferred or sent back to development. A `resolver` command takes precedence.
+    pub agent_resolver: bool,
     /// `json_union = [globs]` (#1550): conflicted JSON files matching one are merged key-wise
     /// before the resolver runs, when no key was changed differently on both sides.
     pub json_union: Vec<String>,
@@ -181,6 +185,9 @@ pub struct LandingConfig {
     /// test finds reds and files tickets; it does not decide what may be skipped. Still accepted
     /// so existing files parse.
     pub narrow_past_red: bool,
+    /// `llm_blame` (#2100): before a red that the ladder could not pin sends every task back, a
+    /// light LLM session may name the one task (or pair) to send back. Off unless set.
+    pub llm_blame: bool,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
@@ -224,6 +231,7 @@ impl Default for LandingConfig {
                 Rung::Ask,
             ],
             resolver: None,
+            agent_resolver: false,
             json_union: vec![],
             resolve: Default::default(),
             max_fold: 3,
@@ -232,6 +240,7 @@ impl Default for LandingConfig {
             full_test_max_age: None,
             request_full_test: true,
             narrow_past_red: false,
+            llm_blame: false,
             verify: Verify::Before,
             ignored: vec![],
         }
@@ -303,6 +312,7 @@ const TOP: &[&str] = &[
     "tier",
     "on_red",
     "resolver",
+    "agent_resolver",
     "json_union",
     "resolve",
     "max_fold",
@@ -311,6 +321,7 @@ const TOP: &[&str] = &[
     "full_test_max_age",
     "request_full_test",
     "narrow_past_red",
+    "llm_blame",
     "verify",
 ];
 
@@ -391,6 +402,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some(b) => c.request_full_test = b,
                 None => p.push("request_full_test: must be true or false".into()),
             },
+            "llm_blame" => match v.as_bool() {
+                Some(b) => c.llm_blame = b,
+                None => p.push("llm_blame: must be true or false".into()),
+            },
             "narrow_past_red" => match v.as_bool() {
                 Some(b) => c.narrow_past_red = b,
                 None => p.push("narrow_past_red: must be true or false".into()),
@@ -398,6 +413,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "resolver" => match v.as_str() {
                 Some(s) if !s.trim().is_empty() => c.resolver = Some(s.into()),
                 _ => p.push("resolver: must be a command".into()),
+            },
+            "agent_resolver" => match v.as_bool() {
+                Some(b) => c.agent_resolver = b,
+                None => p.push("agent_resolver: must be true or false".into()),
             },
             "json_union" => match v.as_array().map(|a| {
                 a.iter()
@@ -781,6 +800,13 @@ mod tests {
         assert!(c.narrow_past_red);
         assert!(parse("request_full_test = \"no\"\n").is_err());
         assert!(parse("narrow_past_red = 1\n").is_err());
+    }
+
+    #[test]
+    fn llm_blame_is_off_until_set() {
+        assert!(!parse("").unwrap().llm_blame);
+        assert!(parse("llm_blame = true\n").unwrap().llm_blame);
+        assert!(parse("llm_blame = 1\n").is_err());
     }
 
     #[test]

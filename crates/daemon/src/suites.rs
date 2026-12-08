@@ -4530,7 +4530,14 @@ fn lease_suite(
         Some(p) => d.landing.holds_batch_work(p),
         None => d.landing.holds_work(expected),
     };
-    let open = crate::livework::Live::hold_new(&held, &|| check() == Stop::No);
+    let door = crate::takeover_cost::door_enter(&format!("suite {}", suite.name), c.task.0);
+    let (open, waited) = crate::livework::Live::hold_new_timed(
+        &held,
+        &|| check() == Stop::No,
+        &crate::daemon::now_ms,
+        &|| std::thread::sleep(Duration::from_millis(200)),
+    );
+    crate::takeover_cost::door_leave(door, waited);
     if !open {
         return match check() {
             Stop::Skipped => Leased::Skipped,
@@ -5833,7 +5840,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             match (suite, RedKind::parse(&w.kind)) {
                 (Some(suite), Some(kind)) => {
                     let fe = w.first_error.clone();
-                    match base_red::gate(c, &who, &lock, &suite, &tree.base, kind, &fe, Some(w)) {
+                    match base_red::gate(c, &who, &lock, &suite, &tree.base, kind, &fe, "", Some(w))
+                    {
                         base_red::Gate::Cleared => {
                             again.set(true);
                             return;
@@ -6057,6 +6065,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                     &tree.base,
                                     RedKind::Build,
                                     &err,
+                                    base_red::output_of(&feedback),
                                     None,
                                 ) {
                                     base_red::Gate::Cleared => {
@@ -6416,7 +6425,17 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 red,
             } => {
                 if let (true, Some((kind, err))) = (builds, red) {
-                    match base_red::gate(c, &who, &lock, &suite, &tree.base, kind, &err, None) {
+                    match base_red::gate(
+                        c,
+                        &who,
+                        &lock,
+                        &suite,
+                        &tree.base,
+                        kind,
+                        &err,
+                        base_red::output_of(&feedback),
+                        None,
+                    ) {
                         base_red::Gate::Cleared => {
                             again.set(true);
                             return;

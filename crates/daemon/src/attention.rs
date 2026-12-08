@@ -154,6 +154,25 @@ pub fn answer_with_steps(
 pub enum Actor {
     Owner,
     Triage,
+    /// The clock: a low-risk card whose window passed takes its recommended option
+    /// ([`crate::owner_wait`], task 2098).
+    Expiry,
+}
+
+/// What the next agent is told about an answer the clock gave.
+pub const EXPIRY_NOTE: &str =
+    "(Nobody answered within the window, so the recommended option was taken. The owner has not seen this.)";
+
+/// The recommended option of a low-risk card whose window passed. Everything an owner's answer
+/// must satisfy holds, except that the answerer is not the owner: [`crate::owner_wait::takeable`]
+/// must allow the card, and only a numbered option is taken.
+pub fn answer_as_expiry(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    answer: &str,
+    hash: &str,
+) -> Result<String, Refusal> {
+    answer_by(d, task, answer, hash, "expiry", None, None, Actor::Expiry)
 }
 
 /// The name triage answers under.
@@ -312,24 +331,43 @@ fn answer_inner(
     let picked = card
         .pick(answer)
         .and_then(|o| card.options.iter().position(|x| std::ptr::eq(x, o)));
-    if actor == Actor::Triage && card.key == crate::reviewcap::KEY {
+    // At the review round cap triage may pick one more round and nothing else: landing and
+    // cancelling are the owner's call (task 2096).
+    if actor == Actor::Triage
+        && card.key == crate::reviewcap::KEY
+        && picked != Some(crate::reviewcap::ROUND_OPTION)
+    {
         return Err((
             403,
-            "triage may not answer this: what happens at the review round cap is the owner's call"
+            "triage may not answer this: at the review round cap it may only pick one more round; landing or cancelling is the owner's call"
                 .into(),
         ));
     }
     if actor == Actor::Triage {
         triage_may_answer(&card, &text, diagnosis.as_ref(), picked)?;
     }
+    if actor == Actor::Expiry {
+        let stored_card = diagnosis
+            .as_ref()
+            .map(|r| serde_json::from_str::<Value>(&r.card).unwrap_or(Value::Null));
+        if picked.is_none() || crate::owner_wait::takeable(&card, stored_card.as_ref()) != picked {
+            return Err((
+                403,
+                "the clock may not answer this: it is not a low-risk card's recommended option"
+                    .into(),
+            ));
+        }
+    }
     let stored = match actor {
         Actor::Owner => stored,
         Actor::Triage => format!("{stored}\n{TRIAGE_NOTE}"),
+        Actor::Expiry => format!("{stored}\n{EXPIRY_NOTE}"),
     };
     // Who is on record as having answered.
     let record = |d: &Daemon, ask: &str| match actor {
         Actor::Owner => remember(d, task, ask, &stored),
         Actor::Triage => remember_by(d, task, ask, &stored, "Triage"),
+        Actor::Expiry => remember_by(d, task, ask, &stored, "The clock"),
     };
     let intervened = |d: &Daemon| {
         // Triage's answers are counted by its own rows, not as the owner's interventions.
@@ -358,7 +396,7 @@ fn answer_inner(
         .unwrap_or_default();
     // An explorer's close waiting for a veto (s254): "Close now" closes it; any other answer
     // reopens it, back in exploring with the owner's words.
-    if actor == Actor::Triage && matches!(d.store.explore_close(task.0), Ok(Some(_))) {
+    if actor != Actor::Owner && matches!(d.store.explore_close(task.0), Ok(Some(_))) {
         return Err((
             403,
             "an explorer's close is the owner's to confirm; triage may not answer it".into(),
@@ -440,7 +478,9 @@ fn triage_may_answer(
     picked: Option<usize>,
 ) -> Result<(), Refusal> {
     let refuse = |why: String| Err((403, format!("triage may not answer this: {why}")));
-    if let Some(why) = crate::triageguard::question_refusal(card, diagnosis.is_none()) {
+    // The review-cap card has "land it now" among its options; only the one it may pick is read.
+    let capped = card.key == crate::reviewcap::KEY;
+    if let Some(why) = crate::triageguard::question_refusal(card, diagnosis.is_none() && !capped) {
         return refuse(why);
     }
     if let Some(row) = diagnosis {
@@ -1144,6 +1184,60 @@ fn freeze_alerts(d: &Daemon, w: &mason_engine::World) -> Vec<(String, String, St
         .collect()
 }
 
+/// Whether recovery is acting on the failed task `t` and nothing is yet for the owner: its latest
+/// recovery row of this failure is `waiting` (an automatic retry), or `session` / `attached` with
+/// a diagnosis running or held now, and no card or hand-off exists (task 2103).
+fn recovery_in_progress(d: &Daemon, t: &Task) -> bool {
+    let rows = d.store.recoveries(Some(t.id.0)).unwrap_or_default();
+    let mine: Vec<_> = rows
+        .iter()
+        .filter(|r| r.failed_at == t.state_entered_at.0)
+        .collect();
+    let Some(last) = mine.last() else {
+        return false;
+    };
+    if mine.iter().any(|r| r.decision == "handoff") || crate::diagnose::pending_for(d, t).is_some()
+    {
+        return false;
+    }
+    match last.decision.as_str() {
+        "waiting" => last.why.contains("auto-retry"),
+        "session" | "attached" => {
+            crate::diagnose::running(d, t.id.0).is_some() || crate::diagcause::held(d, t.id.0)
+        }
+        _ => false,
+    }
+}
+
+/// The words that link a failed task's alert to the decision card it holds, if any.
+fn card_link(d: &Daemon, t: &Task) -> String {
+    match crate::diagnose::pending_for(d, t) {
+        Some(r) => format!(
+            ". Decision card: diagnosis #{}; answer it on the task page or with `mason task answer {} <option>`",
+            r.id, t.id.0
+        ),
+        None => String::new(),
+    }
+}
+
+/// The kind of a task's circling alert: informational while a fresh-eyes repeat session runs or
+/// has run for the red, `needs_you` when it handed the task to the owner or none ran (task 2103).
+fn circling_kind(d: &Daemon, t: &Task, tests: &[String]) -> String {
+    let handed_off = d
+        .store
+        .recoveries(Some(t.id.0))
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.failed_at == t.state_entered_at.0 && r.decision == "handoff");
+    let repeat = crate::diagnose::running(d, t.id.0).is_some()
+        || crate::repeatred::ran_for(d, t.id, tests).is_some();
+    if repeat && !handed_off {
+        "notice".into()
+    } else {
+        "needs_you".into()
+    }
+}
+
 /// The conditions that are true right now, as `(key, kind, text)`. An alert
 /// exists exactly as long as its condition does.
 pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
@@ -1172,13 +1266,17 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             State::Failed if crate::autoretry::pending(d, t) => {}
             // During a network outage the one outage entry names it (#1185).
             State::Failed if in_outage.contains(&t.id.0) => {}
+            // Recovery is already acting on it (a diagnosis runs, or an automatic step waits):
+            // the alert comes when there is a card or a hand-off for the owner (task 2103).
+            State::Failed if recovery_in_progress(d, t) => {}
             State::Failed => out.push((
                 format!("failed:{}", t.id.0),
                 "failed".into(),
                 format!(
-                    "Task #{} failed: {}",
+                    "Task #{} failed: {}{}",
                     t.id.0,
-                    t.failure.as_deref().unwrap_or("no reason recorded")
+                    t.failure.as_deref().unwrap_or("no reason recorded"),
+                    card_link(d, t)
                 ),
             )),
             _ => {}
@@ -1196,7 +1294,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             if let Some(c) = crate::circling::of_task(d, t.id) {
                 out.push((
                     format!("circling:{}", t.id.0),
-                    "needs_you".into(),
+                    circling_kind(d, t, &c.tests),
                     crate::circling::text(d, t.id, &c, crate::daemon::now_ms()),
                 ));
             }
@@ -1756,6 +1854,7 @@ mod tests {
             cancel_keeps_branch: false,
             failure: None,
             failure_class: None,
+            failure_cause: None,
             def: String::new(),
             step: String::new(),
             step_attempts: BTreeMap::new(),

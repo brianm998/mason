@@ -101,6 +101,17 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.review-popup]
+description = "The wand button in the top bar opens a popup with two tabs: Review (default) shows the prompt from GET /sessions/review/draft in a large editable field with the chat's account, model and effort picker (effort hidden when the adapter takes none), preselected from the draft (Opus, medium), and Cancel and Start; nothing is sent until Start, which calls POST /sessions/review and opens the session in the chat dialog; a refusal is shown in the popup and keeps the edited text; an already open review chat is offered with Open it; the Active sessions panel lists it as Pipeline review. Quick idea is the one-line box that files an improvement task"
+platform_reason = "The phone and iPad apps have no agent sessions: they keep the quick-idea box only"
+swift = "done"
+compose = "todo"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "difference"
+android_phone = "phone.agent-sessions"
+
 [feature.instructions-dialog]
 description = "An option of a decision card whose steps the owner must run on a machine is marked (\"needs you on marmot\"), shows an \"Open instructions: N step(s) on <hosts> ›\" line with a one-line preview of the first command and a tooltip saying it does not send an answer, and opens an Instructions dialog instead of answering: the card's question and the chosen option, one section per step with its machine as a badge, the directory, the command in monospace with Copy and Copy as one line (cd <dir> && ...), why and what to expect, a Done / Skipped / I changed it choice per step with a note, and a chat below that opens the option's steps session only when the owner first writes; steps revised by the agent replace the list with a revised marker and a way to see the previous version, ticks staying for steps whose command did not change; Done: send answer (once every step is settled) sends the answer with steps_run, Answer without doing them asks first, Close keeps the ticks for this card while the monitor runs"
 platform_reason = "The phone and iPad apps have no agent sessions"
@@ -549,9 +560,17 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.tracker-imports]
-description = "Tracker imports are listed apart as Proposed from the tracker, each with its issue link and (for the owner) Approve; a not-imported tile and list name the open issues a limit kept out, or whose task was cancelled, with the reason"
+description = "Tracker imports are listed apart as Proposed from the tracker, each with its issue link and (for the owner) Approve; a not-imported tile and list name the open issues a limit kept out, or whose task was cancelled, with the reason; the not-imported list is also the Blocked group of the Intake page"
 swift = "done"
 compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.intake]
+description = "An Intake tile and page across projects, following the project filter: issues grouped New, Proposed, Refining, Needs you, Ready, Split proposed and Blocked (Waiting on reporter once the daemon reports it), each row with project, issue, title, reporter badge, age, labels and the refine brief's one line; the owner can Enqueue, Propose, Refine, add a note (posting to the issue only after a confirmation), Dismiss with a reason and open the issue, and has the buttons the brief's verdict calls for, including a split editor"
+swift = "done"
+compose = "todo"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"

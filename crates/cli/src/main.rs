@@ -7,7 +7,7 @@
 //! mason task edit <id> [--title T] [--body TEXT | --body-file F | --body -] [--reason R]
 //! mason task list [--state S] [--json]
 //! mason task show <id> [--json] [--watch] [--edits [--run N]]
-//! mason task cancel <id> [--delete-branch]
+//! mason task cancel <id> [--delete-branch] [--reason TEXT]
 //! mason task move <id> [--to <account>]
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
@@ -89,7 +89,7 @@ mason: command-line client for the MASON pipeline
   mason task revive <id>              put a canceled task whose branch was kept back in the queue (owner only)
   mason task show <id> [--json] [--watch]   with --watch, follow the live step progress
   mason task show <id> --edits [--run N]    the agent's file edits as compact diffs, and per file how often and whether undone
-  mason task cancel <id> [--delete-branch]
+  mason task cancel <id> [--delete-branch] [--reason TEXT]
   mason task move <id> [--to <account>]   restart a session waiting at a provider limit elsewhere
   mason task retry <id> [--from STEP] [--restart] [--message TEXT]
                                       the message is shown once in the next round's prompt
@@ -266,6 +266,7 @@ mason: command-line client for the MASON pipeline
   mason proposal poll                 look at the upstream pull requests now
   mason improve \"<what to improve>\" [--project P]   ask MASON to change its own code
   mason update [--channel stable|main|release|branch:X | --sha S] [--rollback] [--check] [--now] [--auto]
+  mason update --history [--limit N] | --show N   what each takeover cost the work in flight
   mason update status | ack           the runtimes, a rollback alert, an update in progress
   mason config show [--project P]     every step's settings and where each came from
   mason config set <key> <value> --for 2h [--project P] [--owner O]
@@ -2945,6 +2946,38 @@ fn main() {
                     or_die(d.call("POST", "/update/ack", Some(&json!({}))));
                     println!("acknowledged");
                 }
+                _ if a.flag("--history") => {
+                    let limit: usize = a.opt("--limit").and_then(|v| v.parse().ok()).unwrap_or(30);
+                    finish(&a);
+                    let r =
+                        or_die(d.call("GET", &format!("/update/takeovers?limit={limit}"), None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    let list = r["takeovers"].as_array().cloned().unwrap_or_default();
+                    if list.is_empty() {
+                        println!("no takeover recorded yet");
+                    }
+                    for t in list {
+                        println!("{}", t["line"].as_str().unwrap_or("?"));
+                    }
+                }
+                _ if a.rest.iter().any(|w| w == "--show") => {
+                    let Some(n) = a
+                        .opt("--show")
+                        .and_then(|v| v.trim_start_matches('#').parse::<u64>().ok())
+                    else {
+                        die("mason update --show N: the number of a takeover from `mason update --history`")
+                    };
+                    finish(&a);
+                    let r = or_die(d.call("GET", &format!("/update/takeovers/{n}"), None));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    for l in r["lines"].as_array().into_iter().flatten() {
+                        println!("{}", l.as_str().unwrap_or(""));
+                    }
+                }
                 _ => {
                     // `mason update [--channel C | --sha S] [--rollback] [--check] [--now]`
                     let channel = a.opt("--channel");
@@ -4432,11 +4465,15 @@ fn main() {
                 "cancel" => {
                     let id = task_id(&mut a);
                     let del = a.flag("--delete-branch");
+                    let reason = a.opt("--reason").unwrap_or_default();
+                    if !reason.is_empty() {
+                        std::env::set_var("MASON_REASON", &reason);
+                    }
                     finish(&a);
                     or_die(d.call(
                         "POST",
                         &format!("/tasks/{id}/cancel"),
-                        Some(&json!({"delete_branch": del})),
+                        Some(&json!({"delete_branch": del, "reason": reason})),
                     ));
                     println!(
                         "Cancelled task #{id}{}",
@@ -5780,6 +5817,17 @@ fn provider_stats_text(r: &Value) -> String {
         if !models.is_empty() {
             out.push_str(&format!("  models as reported: {}\n", models.join(", ")));
         }
+    }
+    let sh = &r["shadowRouting"];
+    if let Some(total) = sh["comparisons"].as_u64() {
+        out.push_str(&match sh["agreement_rate"].as_f64() {
+            Some(rate) => format!(
+                "Shadow routing: the measured preference agreed with the proxy's choice {} of {total} times ({:.0}%); it routes nothing.\n",
+                sh["agreed"].as_u64().unwrap_or(0),
+                rate * 100.0
+            ),
+            None => "Shadow routing: no comparison yet (needs two accounts of the same priority with landed tasks); it routes nothing.\n".to_string(),
+        });
     }
     out
 }

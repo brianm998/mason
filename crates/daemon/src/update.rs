@@ -1155,6 +1155,7 @@ fn fail(d: &Daemon, why: String) -> String {
     s.error = Some(why.clone());
     s.log.push(format!("failed: {why}"));
     drop(s);
+    crate::takeover_cost::abort();
     d.poke();
     why
 }
@@ -1163,6 +1164,11 @@ fn fail(d: &Daemon, why: String) -> String {
 /// only to check) take over. Returns the commit it moved to (or would).
 /// A failure at any step leaves the running daemon exactly as it was.
 pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
+    crate::takeover_cost::set_kind(crate::takeover_cost::kind_of(
+        req.planned,
+        req.urgent,
+        req.auto,
+    ));
     {
         let mut s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
@@ -1675,6 +1681,13 @@ pub fn info(d: &Daemon) -> Option<mason_protocol::UpdateInfo> {
         daemon_text.push_str(&plan.join("; "));
         daemon_text.push('.');
     }
+    // What the last takeover cost the work in flight (#2088).
+    if let Some(cost) = crate::takeover_cost::panel_sentence(d) {
+        if !daemon_text.is_empty() {
+            daemon_text.push(' ');
+        }
+        daemon_text.push_str(&cost);
+    }
     let builds = d
         .monitor_builds
         .lock()
@@ -2146,6 +2159,15 @@ fn batch_line(d: &Daemon, b: &mason_store::BatchRow) -> String {
     format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
 }
 
+/// Pure: does this check's or suite's run outlive a restart (#2090)? A run out on GitHub or a
+/// node is found again and adopted (remote.rs reconcile, #1244, #1253, #1957); a local run sits in
+/// a step host that keeps running across the `exec`. Anything else (a place this does not know)
+/// has no adoption path and is waited for.
+pub fn run_survives(i: &crate::livework::Item) -> bool {
+    // `here`, `GitHub`, `remote` or a node's resource name; only a run with no place is unknown.
+    !i.place.is_empty()
+}
+
 /// The checks and suites a takeover begun at `since_ms` waits for: those that had begun by
 /// then. Work admitted during the wait because it was expected to end inside it does not
 /// extend it, so new checks cannot keep a takeover waiting.
@@ -2154,7 +2176,7 @@ fn blocking_check_lines(d: &Daemon, since_ms: u64) -> Vec<String> {
     d.live
         .running()
         .iter()
-        .filter(|i| i.since_ms <= since_ms)
+        .filter(|i| i.since_ms <= since_ms && !run_survives(i))
         .map(|i| i.line(now))
         .collect()
 }
@@ -2309,10 +2331,12 @@ pub fn drain_cap(d: &Daemon) -> Duration {
 pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
     d.landing.set_draining(true);
     d.landing.set_batches_survive(true);
+    d.landing.set_work_survives(true);
     d.update_now.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + cap;
     let deadline_label = clock_after(cap);
     let since_ms = crate::daemon::now_ms();
+    crate::takeover_cost::drain_start();
     let mut said = String::new();
     let done = |d: &Daemon| {
         d.update_status
@@ -2344,10 +2368,12 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
         let blocking = blocking_batches(d, since_ms);
         if blocking.is_empty() && checks.is_empty() {
             done(d);
+            crate::takeover_cost::drain_end(false, false, &[]);
             return;
         }
         let lines: Vec<String> = blocking.iter().map(|b| batch_line(d, b)).collect();
         let all: Vec<String> = checks.iter().chain(&lines).cloned().collect();
+        crate::takeover_cost::drain_saw(&all);
         let abandons = if all.is_empty() {
             "a running batch".into()
         } else {
@@ -2355,6 +2381,7 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
         };
         if d.update_now.swap(false, Ordering::SeqCst) {
             done(d);
+            crate::takeover_cost::drain_end(false, true, &all);
             say(
                 d,
                 "taking over",
@@ -2387,6 +2414,7 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
                 continue;
             }
             done(d);
+            crate::takeover_cost::drain_end(true, false, &all);
             let after = match (&step, &grace_said) {
                 (Grace::Over, Some(g)) => format!(
                     " ({g} got a grace of {}s to finish landing and did not)",
@@ -2512,6 +2540,7 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
     Boots::new(&rt).record(now_ms(), sha, "start");
     // Let an event being appended finish; nothing is half-written when we go.
     d.quiesce();
+    crate::takeover_cost::exec(d, sha);
     // A planned restart: the successor's `start` row is not a crash.
     let _ = d.store.add_health("planned", "", None, sha, now_ms());
     let mut args = d.cfg.exec_args.clone();

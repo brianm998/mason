@@ -1,0 +1,139 @@
+{
+  "releases": {
+    "releases": {
+      "project": "app",
+      "setup": "SETUP_CONFIGURED",
+      "trains": [
+        {
+          "name": "scratch",
+          "setup": "SETUP_CONFIGURED",
+          "lastPublic": {
+            "version": "1.1.0",
+            "build": "4",
+            "tag": "v1.1.0-4",
+            "atMs": "50000",
+            "id": "4"
+          },
+          "drafts": {},
+          "next": {
+            "defaultVersion": "1.1.0",
+            "build": "3",
+            "check": {
+              "ok": true
+            }
+          },
+          "counts": {
+            "sincePublic": 1,
+            "sinceBuild": 1
+          },
+          "phase": "idle",
+          "plan": {},
+          "releaseNow": {
+            "enabled": true
+          }
+        }
+      ]
+    }
+  },
+  "release": {
+    "release": {
+      "project": "app",
+      "train": "scratch",
+      "id": "4",
+      "version": "1.1.0",
+      "build": "4",
+      "tag": "v1.1.0-4",
+      "visibility": "public",
+      "outcome": "ready",
+      "steps": [
+        {
+          "name": "releasable",
+          "state": "done",
+          "startedMs": "30100",
+          "elapsedMs": "800"
+        },
+        {
+          "name": "gate",
+          "state": "done",
+          "startedMs": "31000",
+          "elapsedMs": "1000"
+        },
+        {
+          "name": "build",
+          "state": "done",
+          "startedMs": "40000",
+          "elapsedMs": "10000",
+          "typicalMs": "9000"
+        }
+      ],
+      "runs": [
+        {
+          "step": "build",
+          "provider": "github",
+          "runId": "123",
+          "url": "https://example.com/runs/123"
+        }
+      ],
+      "artifacts": [
+        {
+          "name": "app.ipa",
+          "location": "testflight"
+        }
+      ],
+      "errors": {},
+      "landed": 2,
+      "incoming": 1,
+      "baseSha": "abc1234",
+      "history": [
+        {
+          "version": "1.1.0",
+          "builds": [
+            {
+              "version": "1.1.0",
+              "build": "4",
+              "tag": "v1.1.0-4",
+              "atMs": "50000",
+              "id": "4"
+            },
+            {
+              "version": "1.1.0",
+              "build": "3",
+              "tag": "v1.1.0-3",
+              "atMs": "40000",
+              "id": "3"
+            },
+            {
+              "version": "1.1.0",
+              "build": "2",
+              "tag": "v1.1.0-2",
+              "atMs": "30000",
+              "id": "2"
+            }
+          ],
+          "publicBuild": "4"
+        },
+        {
+          "version": "1.0.0",
+          "builds": [
+            {
+              "version": "1.0.0",
+              "build": "1",
+              "tag": "v1.0.0-1",
+              "atMs": "1000",
+              "id": "1"
+            }
+          ],
+          "publicBuild": "1"
+        }
+      ],
+      "createdMs": "30000",
+      "found": true,
+      "draftUrl": "https://github.com/example/app/releases/tag/v1.1.0-4",
+      "notes": "Fixes the sync crash.\n\n- one change",
+      "logTail": [
+        "build finished",
+        "uploaded app.ipa"
+      ]
+    }
+  }
+}

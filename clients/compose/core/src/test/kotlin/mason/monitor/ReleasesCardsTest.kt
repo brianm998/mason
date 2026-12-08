@@ -51,22 +51,89 @@ class ReleasesCardsTest {
     @Test
     fun theGearPerSetupState() {
         assertTrue(Releases.gear(SetupState.SETUP_CONFIGURED).enabled)
-        assertEquals(Releases.Gear(false, "Not set up"), Releases.gear(SetupState.SETUP_NONE))
+        assertEquals(Releases.Gear(true, "Set up releases"), Releases.gear(SetupState.SETUP_NONE))
+        assertEquals("Not set up", Releases.statusText(SetupState.SETUP_NONE))
         assertEquals(Releases.Gear(false, "Setting up"), Releases.gear(SetupState.SETUP_SETTING_UP))
         val u = view("unconfigured")
         val t = Releases.trains(u).single()
-        assertEquals("Not set up", Releases.gear(t.setup).label)
+        assertEquals("Not set up", Releases.statusText(t.setup))
         assertEquals("app · not set up", Releases.sidebarLine(u.project, t))
         assertEquals(Releases.Dot.Unconfigured, Releases.statusDot(t))
     }
 
     @Test
-    fun theGearOpensThePipelineEditorOnlyWhenConfigured() {
+    fun theGearOpensTheReleaseSettingsSheetOnlyWhenConfigured() {
         val m = MonitorModel()
-        assertFalse(m.openReleaseSetup(SetupState.SETUP_NONE))
+        assertFalse(m.openReleaseSetup(SetupState.SETUP_SETTING_UP))
         assertEquals(Page.Home, m.page)
+        assertFalse(m.releaseSettingsOpen)
         assertTrue(m.openReleaseSetup(SetupState.SETUP_CONFIGURED))
+        assertTrue(m.releaseSettingsOpen)
+        assertEquals(Page.Home, m.page)
+    }
+
+    @Test
+    fun theSheetLinksToTheReleaseTab() {
+        val m = MonitorModel()
+        m.openReleaseSetup(SetupState.SETUP_CONFIGURED)
+        m.openReleaseTab()
+        assertFalse(m.releaseSettingsOpen)
+        assertEquals("Release", m.editorTabRequest)
         assertEquals(Page.Pipeline, m.page)
+    }
+
+    /** #1692: on a project with no releases the gear asks first; Yes sends one start, No sends nothing. */
+    @Test
+    fun theGearOnAnUnconfiguredProjectAsksAndYesStartsTheSetup() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent.add(it) }
+        assertFalse(m.openReleaseSetup(SetupState.SETUP_NONE), "no project is picked")
+        m.project = "app"
+        assertTrue(m.openReleaseSetup(SetupState.SETUP_NONE))
+        assertEquals("app", m.releaseSetupAsk)
+        assertEquals(Page.Home, m.page)
+        assertEquals(
+            "This will start an LLM session to help set up releases for app. Continue?",
+            Releases.confirmSetupText("app"),
+        )
+        m.confirmReleaseSetup(false)
+        assertNull(m.releaseSetupAsk)
+        assertTrue(sent.isEmpty())
+        assertTrue(m.openReleaseSetup(SetupState.SETUP_NONE))
+        m.confirmReleaseSetup(true)
+        assertEquals(1, sent.size)
+        assertEquals("setup-start", sent[0].release?.action)
+        assertEquals("app", sent[0].release?.project)
+        m.confirmReleaseSetup(true)
+        assertEquals(1, sent.size, "the confirmation is spent")
+    }
+
+    @Test
+    fun theSettingUpCardShowsItsProgressAndTheChatSession() {
+        val t = mason.v1.TrainReleases(setup = SetupState.SETUP_SETTING_UP, outlook = "inventory: done · decisions: doing · plan: pending")
+        assertEquals(listOf("inventory" to "done", "decisions" to "doing", "plan" to "pending"), Releases.setupProgress(t))
+        assertTrue(Releases.setupProgress(t.copy(setup = SetupState.SETUP_NONE)).isEmpty())
+        val s = mason.v1.ActiveSession(id = 9, kind = "release-setup", label = "Release setup: app")
+        assertEquals(9L, Releases.setupSession(listOf(s), "app"))
+        assertNull(Releases.setupSession(listOf(s), "other"))
+    }
+
+    @Test
+    fun theNightlyTriggerBodyIsARegistrationChange() {
+        val t = ReleaseSettings.Triggers(train = "app", at = "02:30", whenDrained = true, settle = "15m")
+        assertTrue(ReleaseSettings.canSave(t))
+        assertFalse(ReleaseSettings.canSave(ReleaseSettings.Triggers()))
+        val p = EditorJson.parse(ReleaseSettings.body(t, preview = true))
+        assertTrue(p.getBoolean("preview"))
+        assertFalse(p.has("confirm"))
+        val set = p.getJSONObject("set")
+        assertEquals("release", set.getString("schedule.release-app.kind"))
+        assertEquals("02:30", set.getString("schedule.release-app.at"))
+        assertTrue(set.getBoolean("schedule.release-app.when_drained"))
+        assertTrue(set.isNull("schedule.release-app.min_gap"))
+        assertTrue(EditorJson.parse(ReleaseSettings.body(t, preview = false)).getBoolean("confirm"))
+        assertEquals("+at", ReleaseSettings.diff("{\"result\":\"preview\",\"diff\":\"+at\"}"))
     }
 
     @Test

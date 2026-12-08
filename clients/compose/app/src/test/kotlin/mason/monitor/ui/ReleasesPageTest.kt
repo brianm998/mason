@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.Codec
 import mason.monitor.MonitorModel
@@ -19,6 +20,7 @@ import mason.v1.View
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /** s2082: the Releases page and its sidebar row, against #1690's golden views. */
 @OptIn(ExperimentalTestApi::class)
@@ -59,10 +61,19 @@ class ReleasesPageTest {
     }
 
     @Test
-    fun anUnconfiguredProjectSaysNotSetUpAndTheGearIsOff() = runComposeUiTest {
-        show(model("unconfigured"))
+    fun anUnconfiguredProjectSaysNotSetUpAndTheGearAsksBeforeStartingTheSetup() = runComposeUiTest {
+        val m = model("unconfigured")
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent.add(it) }
+        show(m)
         onNodeWithTag("releases:setup:app").assertTextContains("Not set up")
-        onNodeWithTag(Releases.gearId("app")).assertIsNotEnabled()
+        onNodeWithTag(Releases.gearId("app")).assertIsEnabled()
+        onNodeWithTag(Releases.gearId("app")).performClick()
+        onNodeWithTag("releases-setup-no").performClick()
+        assertTrue(sent.isEmpty())
+        onNodeWithTag(Releases.gearId("app")).performClick()
+        onNodeWithTag("releases-setup-yes").performClick()
+        assertEquals("setup-start", sent.single().release?.action)
     }
 
     @Test

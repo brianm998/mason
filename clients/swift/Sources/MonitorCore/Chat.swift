@@ -438,6 +438,7 @@ public enum ChatHeader {
     public static func line(_ s: OwnerSessionTranscript, title: String = "") -> String {
         var parts: [String] = []
         if s.kind == "health" { parts.append("Pipeline health") }
+        else if s.kind == "review" { parts.append("Pipeline review") }
         else if let t = s.task { parts.append(title.isEmpty ? "#\(t)" : "#\(t) \(title)") }
         else { parts.append("Session") }
         if !s.provider.isEmpty { parts.append(s.provider) }
@@ -534,7 +535,7 @@ public struct SessionHistoryEntry: Equatable, Sendable, Identifiable {
     public var ended: Bool { state == "ended" }
 
     public var label: String {
-        let what = kind == "health" ? "Pipeline health" : (task.map { "#\($0)" } ?? "Session")
+        let what = kind == "health" ? "Pipeline health" : kind == "review" ? "Pipeline review" : (task.map { "#\($0)" } ?? "Session")
         let via = [provider, model].filter { !$0.isEmpty }.joined(separator: " ")
         return via.isEmpty ? what : "\(what) · \(via)"
     }

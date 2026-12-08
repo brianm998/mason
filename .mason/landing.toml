@@ -25,6 +25,11 @@ parallel = 1
 narrow_past_red   = true
 request_full_test = false
 
+# A conflict the known resolvers below leave goes to a short light-tier session (task 2099) before
+# the task is deferred or sent back to development; its result passes the marker check and the
+# dropped-line audit or is thrown away.
+agent_resolver = true
+
 # What proves a change before it reaches `develop`: the whole workspace suite over the batch's
 # union (the impact map still picks the swift/compose suites for their paths only, and picks
 # `cargo-workspace` for any change that touches a crate). A red is rerun, blamed by impact, then
@@ -49,6 +54,10 @@ suites = ["exit-scripts-landing"]
 
 [on_red]
 ladder = ["rerun-failed", "blame-by-impact", "bisect"]
+
+# A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
+# name one task (or an interacting pair). It names none: every task goes back as before (#2100).
+llm_blame = true
 
 # Every batch is linted before it lands, whether its tests ran or were skipped (s521): the
 # `command` of each suite named here, in the batch's worktree (so its build directory is reused).

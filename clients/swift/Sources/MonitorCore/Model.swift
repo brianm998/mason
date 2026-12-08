@@ -66,6 +66,12 @@ public final class MonitorModel {
     public var landing: LandingView?
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
+    /// The release build page's view (#1702), for the build the page shows.
+    public var releaseBuild: Mason_V1_ReleaseView?
+    /// Superseded drafts the daemon listed and the owner has not yet confirmed deleting; nil: no list asked.
+    public var releaseCleanupList: [String]?
+    /// What the last cleanup said.
+    public var releaseCleanupResult: String?
     public var usage: UsageView?
     public var editor: EditorView?
     public var health: HealthSnapshot?
@@ -75,6 +81,14 @@ public final class MonitorModel {
     public var settings: SettingsSnapshot?
     public var notifySettings: NotifySettings?
     public var settingsNotice: String?
+    /// The release settings sheet (the gear on a configured project, #1703) is showing.
+    public var releaseSettingsOpen = false
+    /// The preview of the trigger change the sheet asked for (a unified diff), and the daemon's
+    /// answer to a confirmed one; nil until there is one.
+    public var releaseTriggerDiff: String?
+    public var releaseTriggerNotice: String?
+    /// A tab the Pipeline editor opens on when it next shows ("Release" from the sheet's link).
+    public var editorTabRequest: String?
     /// An extension notice's button is running its action (s1789), and what it answered.
     public var noticeWorking = false
     public var noticeResult: String?
@@ -450,6 +464,8 @@ public final class MonitorModel {
     public var ownerSessionDialog: UInt64?
     public var ownerSession: OwnerSessionTranscript?
     public var ownerSessionError: String?
+    /// The project whose "set up releases?" confirmation is showing (#1692); nil: none is.
+    public var releaseSetupAsk: String?
     /// The chat's composer (s1661), the picker's choices, the ended sessions and the task whose
     /// Chat button found its step running (it needs the owner's confirm).
     public var chatComposer = ChatComposer()
@@ -458,6 +474,8 @@ public final class MonitorModel {
     public var sessionHistoryOpen = false
     public var chatStepRunning: UInt64?
     public var chatOpenError: String?
+    /// The wand's Review tab (#2082): nil while the popup is closed.
+    public var reviewPopup: ReviewPopup?
     /// The step selected in the pipeline editor (for its inspector).
     public private(set) var editorStep = ""
     /// Called with every command result (the tools read them; the app shows errors).
@@ -1178,7 +1196,54 @@ public final class MonitorModel {
         if wasWorking, !s.working, let next = chatComposer.turnEnded() { sendOwnerMessage(next) }
     }
 
+    // MARK: the pipeline review popup (#2082)
+
+    /// The wand opened the Review tab: ask for the draft (and the picker's choices). Nothing is
+    /// created by this; only `startReview` creates the session.
+    public func beginReview() {
+        reviewPopup = ReviewPopup()
+        raw("GET", "/sessions/review/draft", id: "review-draft")
+        if chatChoices == nil { raw("GET", "/sessions/choices", id: "osession-choices") }
+    }
+
+    /// Cancel, or close without Start: nothing is sent.
+    public func cancelReview() { reviewPopup = nil }
+
+    /// Start: `POST /sessions/review` with the (edited) prompt and the choice.
+    public func startReview() {
+        guard var p = reviewPopup, p.canStart else { return }
+        p.starting = true
+        p.error = nil
+        reviewPopup = p
+        raw("POST", "/sessions/review", json: p.body, id: "review-start")
+    }
+
+    /// The Review tab found a review chat already open: show it.
+    public func openReviewChat() {
+        guard let id = reviewPopup?.openSession else { return }
+        reviewPopup = nil
+        openOwnerSession(id)
+    }
+
+    func handleReview(result r: Mason_V1_CommandResult) {
+        if r.id == "review-draft", var p = reviewPopup {
+            if r.ok { p.apply(draft: r.json) } else { p.error = r.error; p.loaded = true }
+            reviewPopup = p
+        }
+        if r.id == "review-start", var p = reviewPopup {
+            p.starting = false
+            if r.ok, let o = OwnerSessionOpened(json: r.json) {
+                reviewPopup = nil
+                openOwnerSession(o.id)
+                return
+            }
+            p.error = r.ok ? "The daemon's answer had no session." : r.error
+            reviewPopup = p
+        }
+    }
+
     func handleChat(result r: Mason_V1_CommandResult) {
+        handleReview(result: r)
         if r.id == "osession-choices", r.ok { chatChoices = ChatChoices(json: r.json) }
         if r.id == "osession-history" { sessionHistory = r.ok ? SessionHistoryEntry.ended(json: r.json) : [] }
         if r.id.hasPrefix("osession:"), r.ok {
@@ -1732,6 +1797,9 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .releases(let x)?: if releases != x { releases = x }
+        case .release(let x)?:
+            // Only the build the page shows; a view for another id is dropped.
+            if case .release(let id) = page, id == x.id, releaseBuild != x { releaseBuild = x }
         case .usage(let x)?: if usage != x { usage = x }
         case .editor(let x)?: if editor != x { editor = x }
         default: break
@@ -1758,6 +1826,7 @@ public final class MonitorModel {
         if r.id.hasPrefix("onb-") { handleOnboarding(r) }
         if r.id.hasPrefix("release-") { handleReleases(r) }
         if r.id.hasPrefix("prov-") { handleProviders(r) }
+        handleReleaseCleanup(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }
         if r.id.hasPrefix("session:"), let task = UInt64(r.id.dropFirst("session:".count)) {
             switch OpenSession.decide(ok: r.ok, json: r.json, error: r.error) {
@@ -1818,6 +1887,15 @@ public final class MonitorModel {
         }
         if r.id == "remote-save" {
             if r.ok { settingsNotice = Self.settingsDone(r.id); raw("GET", "/remote", id: "remote") } else { settingsNotice = r.error }
+        }
+        if r.id == "release-trigger-preview" {
+            releaseTriggerDiff = r.ok ? ReleaseSettings.diff(json: r.json) : nil
+            releaseTriggerNotice = r.ok ? nil : r.error
+        }
+        if r.id == "release-trigger-save" {
+            releaseTriggerDiff = nil
+            releaseTriggerNotice = r.ok ? "Saved. The schedule reloaded." : r.error
+            if r.ok { loadSettings() }
         }
         if ["settings-save", "notify-save", "notify-test", "schedule-run"].contains(r.id) {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error

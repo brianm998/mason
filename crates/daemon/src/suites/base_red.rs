@@ -307,6 +307,64 @@ fn file_once(
     })
 }
 
+/// Both the base and the task are red but the first lines differ (#2100): ask a light session
+/// whether it is one cause. Only an explicit `same` excuses the task; `unsure`, no reply and
+/// `different` keep the answer the comparison gave. The question and the reply are kept in the
+/// step's log directory.
+fn judged_same(
+    c: &Ctx,
+    who: &Who,
+    suite: &Suite,
+    first_error: &str,
+    task_output: &str,
+    base: &BaseSide,
+) -> bool {
+    use mason_landing::judge;
+    if base.green() {
+        return false;
+    }
+    let base_text = format!(
+        "{}\nfailing tests: {}{}",
+        base.build_error
+            .as_deref()
+            .map(|e| format!("build error: {e}"))
+            .unwrap_or_else(|| if base.vacuous {
+                "the run executed too few tests".to_string()
+            } else {
+                format!("first error: {}", base.first_error)
+            }),
+        if base.failing.is_empty() {
+            "none named".to_string()
+        } else {
+            base.failing.join(", ")
+        },
+        "\n(only the base's first error and test names are kept, not its log)"
+    );
+    let prompt = judge::cause_prompt(
+        &suite.name,
+        first_error,
+        &judge::tail(task_output, 60),
+        &base_text,
+    );
+    let wt = if c.wt.exists() {
+        c.wt.clone()
+    } else {
+        c.project.path.clone()
+    };
+    let reply = crate::blamejudge::ask(&who.d, c.task, &c.project, &wt, "base-red check", &prompt);
+    let cause = reply.as_ref().map_or(judge::Cause::Unsure, judge::cause_of);
+    let _ = std::fs::write(
+        who.log_dir
+            .join(format!("base-red-judge-{}.txt", suite.name)),
+        format!(
+            "{prompt}\n\nReply: {}\nRead as: {cause:?}\n",
+            reply.as_ref().map_or("none".to_string(), |r| r.to_string())
+        ),
+    );
+    tracing::info!(task = c.task.0, suite = %suite.name, ?cause, "base-red cause check");
+    cause == judge::Cause::Same
+}
+
 /// Compare a red with the base. If the base is red the same way, wait for it to be fixed.
 /// `resume` is the wait a restarted daemon found recorded: no new filing, no new comparison.
 #[allow(clippy::too_many_arguments)]
@@ -318,6 +376,7 @@ pub(super) fn gate(
     tree_base: &str,
     kind: RedKind,
     first_error: &str,
+    task_output: &str,
     resume: Option<BaseRedWait>,
 ) -> Gate {
     let d = &c.d;
@@ -332,7 +391,10 @@ pub(super) fn gate(
         let Some(p) = profile(c, who, lock, suite, tree_base) else {
             return Gate::NotBase;
         };
-        if !same_red(kind, first_error, &side(&p)) {
+        let base_side = side(&p);
+        if !same_red(kind, first_error, &base_side)
+            && !judged_same(c, who, suite, first_error, task_output, &base_side)
+        {
             return Gate::NotBase;
         }
         fix = file_once(c, &suite.name, tree_base, kind, first_error);

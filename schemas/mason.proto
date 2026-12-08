@@ -695,7 +695,43 @@ message TaskRow {
   string run_on_override = 32;
   // A failed task's diagnosis: "ready" (it holds a card), "running", or "" (none). Additive (#1046).
   string diagnosis = 33;
+  // The refine pass's state on a task imported from the tracker that is still proposed or
+  // deferred (#1752). Absent for every other task. Additive.
+  IntakeRefine refine = 34;
+}
 
+// What the refine pass made of one imported issue, for the Intake page.
+message IntakeRefine {
+  // "refining" while a session is queued or running, else the marker the brief left:
+  // "needs_owner", "refined" (ready), "split_proposed"; "" when there is no brief yet.
+  string marker = 1;
+  // "ready", "needs_owner", "split" or "".
+  string verdict = 2;
+  // The brief's one line.
+  string summary = 3;
+  // `needs_owner`: why, and what to ask.
+  string why = 4;
+  repeated string questions_for_owner = 5;
+  repeated string questions_for_reporter = 6;
+  // The issue or its notes changed after the brief was made.
+  bool stale = 7;
+  // Automatic refines left before the daemon stops and waits for the owner.
+  uint32 retries_left = 8;
+  // `split`: the parts, in order.
+  repeated IntakeSplitPart parts = 9;
+  // Earlier briefs kept for this task.
+  uint32 earlier_briefs = 10;
+  // Milliseconds since the epoch the brief was made (0: none).
+  uint64 brief_ms = 11;
+}
+
+message IntakeSplitPart {
+  string title = 1;
+  string body = 2;
+  string priority = 3;
+  string exit_test = 4;
+  // Indices of the parts this one comes after.
+  repeated uint32 after = 5;
 }
 
 // One party in a wait: a task, or a `mason run` lease that belongs to no task (a person's
@@ -2138,6 +2174,10 @@ message EditorView {
   string selected = 23;
   // This is MASON's own repository: its `.mason/` is protected.
   bool protected = 24;
+  // The release settings of the draft's .mason/release.toml, as JSON text (each train's tag,
+  // version scheme, build source, workflows, assets, notes style and private destinations,
+  // which fields are fixed because the train has builds, and the choices).
+  string release = 25;
 }
 
 // ---- releases (#1690) ------------------------------------------------------
