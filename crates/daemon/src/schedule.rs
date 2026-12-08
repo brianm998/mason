@@ -112,6 +112,10 @@ pub struct CiSpec {
     /// The most macOS runners the dispatched full run uses at once, sent as `max_macos_runners`
     /// (#1655). `None`: half of the account's `gha-macos` ceiling, at least 1.
     pub max_macos_runners: Option<u32>,
+    /// The least time between two full tests a landing batch asks this schedule for
+    /// (`request_gap`, milliseconds; default [`crate::ci_schedule::REQUEST_GAP_MS`]). A started
+    /// run, a cancelled one and the schedule's own timed run all count.
+    pub request_gap_ms: u64,
 }
 
 impl Default for CiSpec {
@@ -131,6 +135,7 @@ impl Default for CiSpec {
             max_tickets: 6,
             max_runners: 6,
             max_macos_runners: None,
+            request_gap_ms: crate::ci_schedule::REQUEST_GAP_MS,
         }
     }
 }
@@ -391,6 +396,14 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         .ok_or_else(|| format!("{at} `max_tickets` must be a whole number"))?
                         as usize;
                 }
+                "request_gap" => {
+                    ci_keys.push(k);
+                    ci.request_gap_ms = mason_core::introspect::parse_every(&s()?)
+                        .filter(|ms| *ms >= 60_000)
+                        .ok_or_else(|| {
+                            format!("{at} `request_gap` must be a duration of at least a minute, like \"6h\"")
+                        })?;
+                }
                 "max_runners" => {
                     ci_keys.push(k);
                     ci.max_runners = v
@@ -466,7 +479,7 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             // Runs MASON's own suites: no workflow and no CI host, so only the timing keys.
             if let Some(k) = ci_keys
                 .iter()
-                .find(|k| !["at", "when_quiet", "suites"].contains(k))
+                .find(|k| !["at", "when_quiet", "suites", "request_gap"].contains(k))
             {
                 return Err(format!("{at} `{k}` belongs to `kind = \"ci\"`"));
             }
@@ -1057,6 +1070,28 @@ env = { CORPUS = "/mnt/nas" }
             "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nmax_runners = 0\n"
                 .parse()
                 .unwrap();
+        assert!(parse("p", &bad).is_err());
+    }
+
+    #[test]
+    fn request_gap_defaults_to_six_hours_and_is_read() {
+        let doc: DocumentMut = "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\n[schedule.b]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nrequest_gap = \"2h\"\n"
+            .parse()
+            .unwrap();
+        let s = parse("p", &doc).unwrap();
+        let get = |n: &str| {
+            s.iter()
+                .find(|x| x.name == n)
+                .unwrap()
+                .ci
+                .clone()
+                .unwrap()
+                .request_gap_ms
+        };
+        assert_eq!((get("a"), get("b")), (6 * 3_600_000, 2 * 3_600_000));
+        let bad: DocumentMut = "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\nrequest_gap = \"1s\"\n"
+            .parse()
+            .unwrap();
         assert!(parse("p", &bad).is_err());
     }
 
