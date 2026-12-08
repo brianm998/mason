@@ -80,6 +80,7 @@ fn a_retry_note_survives_the_task_directory_and_reaches_the_corrections() {
         task: t,
         reason: "red".into(),
         class: None,
+        cause: None,
     })
     .unwrap();
     let (code, body) = post(
