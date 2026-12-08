@@ -500,6 +500,7 @@ impl Daemon {
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
             crate::releases::alerts::spawn(&d);
+            crate::releases::plans::spawn(&d);
             crate::covmap::spawn(&d);
             crate::exitcov_job::spawn(&d);
             crate::introspect::spawn(&d);

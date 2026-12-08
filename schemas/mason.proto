@@ -169,6 +169,13 @@ message ReleaseCommand {
   bool allow_empty = 6;
   bool dry_run = 7;
   string ci_override = 8;
+  // Release plans (#1700): the actions plan-create, plan-add, plan-drop, plan-cancel,
+  // plan-answer, plan-show and plan-list. `plan` is the plan's number; `plan_action` is
+  // start or ask (plan-create); `answer` is drop, wait or build (plan-answer).
+  repeated uint64 tasks = 9;
+  string plan = 10;
+  string answer = 11;
+  string plan_action = 12;
 }
 
 message TaskRef {

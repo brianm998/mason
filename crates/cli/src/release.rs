@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | cleanup <project> [--train T] [--yes] [--json]";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json]";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -26,6 +26,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
         "cancel" | "retry" | "watch" => act(&sub, a, d, json_out),
         "clear-failed" => clear_failed(a, d, json_out),
         "last-attempt" => last_attempt(a, d, json_out),
+        "plan" => plan(a, d, json_out),
         other => die(&format!("no release command {other:?}\n       {COMMANDS}")),
     }
 }
@@ -690,6 +691,194 @@ pub fn format_record(r: &Value) -> String {
     o
 }
 
+/// `mason release plan create|add|drop|show|cancel|answer`: the tasks a build waits for.
+fn plan(a: &mut Args, d: &Daemon, json_out: bool) {
+    let sub = a
+        .pos()
+        .unwrap_or_else(|| die("which plan command? create, add, drop, show, cancel or answer"));
+    match sub.as_str() {
+        "create" => {
+            let train = a.opt("--train");
+            let version = a.opt("--version");
+            let ci = a.opt("--ci-override");
+            let start = a.flag("--start");
+            let ask = a.flag("--ask");
+            if start && ask {
+                die("--start and --ask cannot go together");
+            }
+            let project = a.pos().unwrap_or_else(|| {
+                die("which project? mason release plan create <project> <task>...")
+            });
+            let tasks = task_args(a);
+            finish(a);
+            let body = plan_create_body(
+                &project,
+                train.as_deref(),
+                &tasks,
+                version.as_deref(),
+                if start { "start" } else { "ask" },
+                ci.as_deref(),
+            );
+            let r = or_die(d.call("POST", "/releases/plans", Some(&body)));
+            print_plan(&r, json_out);
+        }
+        "add" | "drop" => {
+            let id = plan_number(a);
+            let tasks = task_args(a);
+            finish(a);
+            let body = serde_json::json!({"tasks": tasks});
+            let r = or_die(d.call("POST", &format!("/releases/plans/{id}/{sub}"), Some(&body)));
+            print_plan(&r, json_out);
+        }
+        "cancel" => {
+            let id = plan_number(a);
+            finish(a);
+            let r = or_die(d.call("POST", &format!("/releases/plans/{id}/cancel"), None));
+            print_plan(&r, json_out);
+        }
+        "answer" => {
+            let id = plan_number(a);
+            let answer = a.pos().unwrap_or_else(|| die("answer drop, wait or build"));
+            finish(a);
+            let body = serde_json::json!({"answer": answer});
+            let r = or_die(d.call("POST", &format!("/releases/plans/{id}/answer"), Some(&body)));
+            print_plan(&r, json_out);
+        }
+        "show" => {
+            let train = a.opt("--train");
+            let what = a.pos();
+            finish(a);
+            let r = match what.as_deref() {
+                Some(w) if w.trim_start_matches('#').parse::<u64>().is_ok() => or_die(d.call(
+                    "GET",
+                    &format!("/releases/plans/{}", w.trim_start_matches('#')),
+                    None,
+                )),
+                Some(project) => {
+                    let mut q = format!("/releases/plans?project={}", enc(project));
+                    if let Some(t) = &train {
+                        q.push_str(&format!("&train={}", enc(t)));
+                    }
+                    let all = or_die(d.call("GET", &q, None));
+                    if json_out {
+                        return println!("{all:#}");
+                    }
+                    let plans = all["plans"].as_array().cloned().unwrap_or_default();
+                    // The open plan, or the latest.
+                    match plans
+                        .iter()
+                        .find(|p| p["phase"] != "closed")
+                        .or(plans.first())
+                    {
+                        Some(p) => p.clone(),
+                        None => return println!("no release plan"),
+                    }
+                }
+                None => die("which plan? give its number, or a project"),
+            };
+            print_plan(&r, json_out);
+        }
+        other => die(&format!(
+            "no plan command {other:?}: create, add, drop, show, cancel or answer"
+        )),
+    }
+}
+
+fn plan_number(a: &mut Args) -> u64 {
+    let w = a
+        .pos()
+        .unwrap_or_else(|| die("which plan? give its number"));
+    w.trim_start_matches('#')
+        .parse()
+        .unwrap_or_else(|_| die(&format!("{w:?} is not a plan number")))
+}
+
+/// The rest of the positional words, each a task number (`12` or `#12`).
+fn task_args(a: &mut Args) -> Vec<u64> {
+    let mut v = vec![];
+    while let Some(w) = a.pos() {
+        v.push(
+            w.trim_start_matches('#')
+                .parse()
+                .unwrap_or_else(|_| die(&format!("{w:?} is not a task number"))),
+        );
+    }
+    v
+}
+
+/// The body of `POST /releases/plans`. Pure.
+pub fn plan_create_body(
+    project: &str,
+    train: Option<&str>,
+    tasks: &[u64],
+    version: Option<&str>,
+    action: &str,
+    ci_override: Option<&str>,
+) -> Value {
+    serde_json::json!({
+        "project": project, "train": train, "tasks": tasks, "version": version,
+        "action": action, "ci_override": ci_override,
+    })
+}
+
+fn print_plan(r: &Value, json_out: bool) {
+    if json_out {
+        println!("{r:#}");
+    } else {
+        print!("{}", format_plan(r));
+    }
+}
+
+/// One plan as text. Pure.
+pub fn format_plan(r: &Value) -> String {
+    let mut o = format!(
+        "plan {}: {}/{}  {} of {} landed  [{}{}]  version {}  on landing: {}\n",
+        n(&r["id"]),
+        s(&r["project"]),
+        s(&r["train"]),
+        n(&r["progress"]["landed"]),
+        n(&r["progress"]["total"]),
+        s(&r["phase"]),
+        if r["outcome"].as_str().is_some_and(|x| !x.is_empty()) {
+            format!(" {}", s(&r["outcome"]))
+        } else {
+            String::new()
+        },
+        r["version"].as_str().unwrap_or("(worked out at the start)"),
+        s(&r["action"]),
+    );
+    for m in r["members"].as_array().into_iter().flatten() {
+        let dropped = if m["dropped"] == Value::Bool(true) {
+            "  (dropped)"
+        } else {
+            ""
+        };
+        o.push_str(&format!(
+            "  #{}  {}{dropped}\n",
+            n(&m["task"]),
+            s(&m["state"])
+        ));
+    }
+    if let Some(b) = r["build"].as_u64() {
+        o.push_str(&format!("  build {b} started\n"));
+    }
+    if r["card"].is_object() {
+        o.push_str(&format!(
+            "  QUESTION: {}\n  answer with: mason release plan answer {} {}\n",
+            s(&r["card"]["question"]),
+            n(&r["id"]),
+            r["card"]["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(s)
+                .collect::<Vec<_>>()
+                .join("|")
+        ));
+    }
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +998,30 @@ mod tests {
         assert!(out.contains("outcome running"));
         assert!(out.contains("step gate"));
         assert!(out.contains("error boom"));
+    }
+
+    #[test]
+    fn a_plan_reads_as_progress_members_and_its_question() {
+        let r = json!({
+            "id": 3, "project": "p", "train": "app", "version": null, "action": "ask",
+            "phase": "open", "outcome": "", "build": null,
+            "progress": {"landed": 2, "total": 3},
+            "members": [
+                {"task": 4, "state": "landed", "dropped": false},
+                {"task": 6, "state": "canceled", "dropped": false},
+            ],
+            "card": {"kind": "member", "task": 6, "question": "Drop it?",
+                     "options": ["drop", "wait", "build"]},
+        });
+        let out = format_plan(&r);
+        assert!(out.contains("2 of 3 landed"), "{out}");
+        assert!(out.contains("#6  canceled"), "{out}");
+        assert!(
+            out.contains("mason release plan answer 3 drop|wait|build"),
+            "{out}"
+        );
+        let b = plan_create_body("p", None, &[1, 2], None, "start", None);
+        assert_eq!(b["tasks"], json!([1, 2]));
+        assert_eq!(b["action"], "start");
     }
 }
