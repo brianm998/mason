@@ -1179,10 +1179,13 @@ fn a_burst_of_ticks_queues_at_most_one_rebuild_for_a_session() {
         d.demo_next().unwrap();
     }
     collect(&mut c, Duration::from_millis(500), |_| false);
-    assert_eq!(
-        d.view_pool.queue_depth(),
-        1,
-        "one rebuild, however many ticks"
+    // One rebuild, plus at most one release-accounting job, which every non-tick event
+    // queues on the same pool (and which coalesces itself). Without the coalescing
+    // there would be one rebuild per tick, eleven or more.
+    let depth = d.view_pool.queue_depth();
+    assert!(
+        (1..=2).contains(&depth),
+        "one rebuild (and at most one accounting job), however many ticks: {depth}"
     );
     drop(held);
 }
