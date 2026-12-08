@@ -781,6 +781,8 @@ pub fn on_start(d: &Arc<Daemon>) {
             end_session(d, s.id);
         }
     }
+    // A recovery session the last daemon took with it starts again (task 2069).
+    crate::recovery::restart_lost(d);
     let every = d.cfg.health.interval_m;
     if every == 0 {
         return;

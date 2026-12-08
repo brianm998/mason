@@ -147,6 +147,7 @@ mod proxy;
 mod pty;
 mod push_auth;
 mod recovery;
+mod recovery_lost;
 mod red_base;
 mod red_develop;
 mod registration;
