@@ -667,6 +667,10 @@ impl<'a> Ctx<'a> {
             state_since_ms: since,
             run_on_override: self.run_on.get(&t.id.0).cloned().unwrap_or_default(),
             diagnosis: self.diagnosis_state(t),
+            refine: self.issues.get(&t.id.0).and_then(|n| {
+                let p = self.d.project(t.project)?;
+                crate::refine::row(self.d, t, &p.id, *n)
+            }),
             model,
             display: model_use
                 .as_ref()

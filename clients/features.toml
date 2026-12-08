@@ -549,9 +549,17 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.tracker-imports]
-description = "Tracker imports are listed apart as Proposed from the tracker, each with its issue link and (for the owner) Approve; a not-imported tile and list name the open issues a limit kept out, or whose task was cancelled, with the reason"
+description = "Tracker imports are listed apart as Proposed from the tracker, each with its issue link and (for the owner) Approve; a not-imported tile and list name the open issues a limit kept out, or whose task was cancelled, with the reason; the not-imported list is also the Blocked group of the Intake page"
 swift = "done"
 compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.intake]
+description = "An Intake tile and page across projects, following the project filter: issues grouped New, Proposed, Refining, Needs you, Ready, Split proposed and Blocked (Waiting on reporter once the daemon reports it), each row with project, issue, title, reporter badge, age, labels and the refine brief's one line; the owner can Enqueue, Propose, Refine, add a note (posting to the issue only after a confirmation), Dismiss with a reason and open the issue, and has the buttons the brief's verdict calls for, including a split editor"
+swift = "done"
+compose = "todo"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
