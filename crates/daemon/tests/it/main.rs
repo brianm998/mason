@@ -75,6 +75,7 @@ mod hosted_check;
 mod idle;
 mod inflight_cap;
 mod introspection_policy;
+mod keychain_alert;
 mod known_red_output;
 mod landing;
 mod landing_cards;

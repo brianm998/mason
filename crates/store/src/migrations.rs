@@ -1184,6 +1184,8 @@ const STEPS: &[&str] = &[
         repo TEXT PRIMARY KEY,
         polled_at INTEGER NOT NULL
      );",
+    // A command the owner should run, shown beside an alert and copied whole (s1800).
+    "ALTER TABLE alerts ADD COLUMN command TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

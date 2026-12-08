@@ -816,6 +816,9 @@ message Banner {
   // banner. Additive.
   string action_label = 9;
   string action = 10;
+  // A command the owner should run (s1800), to copy whole: for example the line that unlocks a
+  // node's signing keychain. Empty for most banners. Additive.
+  string command = 11;
 }
 
 message HeaderView {

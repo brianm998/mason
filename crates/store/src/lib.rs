@@ -254,7 +254,7 @@ fn pause_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PauseRow> {
 }
 
 /// An alert tied to a live condition.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AlertRow {
     pub key: String,
     pub kind: String,
@@ -264,6 +264,8 @@ pub struct AlertRow {
     /// The owner has seen it: its noise stops, it stays visible while the condition holds.
     pub acked_at: Option<u64>,
     pub reminded_at: Option<u64>,
+    /// A command the owner should run to clear it, to copy whole; empty for most alerts.
+    pub command: String,
 }
 
 /// One suite round of a test step, for `mason report` (s1462).
@@ -1551,10 +1553,36 @@ impl Store {
         })
     }
 
+    /// Set the command of each live alert named (and empty it on the other live ones).
+    pub fn set_alert_commands(&self, commands: &[(String, String)]) -> Result<(), StoreError> {
+        let commands = commands.to_vec();
+        self.write(move |c| {
+            let live: Vec<(String, String)> = {
+                let mut st =
+                    c.prepare("SELECT key, command FROM alerts WHERE cleared_at IS NULL")?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for (key, old) in live {
+                let want = commands
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or("", |(_, v)| v.as_str());
+                if old != want {
+                    c.execute(
+                        "UPDATE alerts SET command = ?2 WHERE key = ?1",
+                        params![key, want],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn alerts(&self, active_only: bool) -> Result<Vec<AlertRow>, StoreError> {
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT key, kind, text, since, cleared_at, acked_at, reminded_at FROM alerts WHERE (?1 = 0 OR cleared_at IS NULL) ORDER BY since, key",
+                "SELECT key, kind, text, since, cleared_at, acked_at, reminded_at, command FROM alerts WHERE (?1 = 0 OR cleared_at IS NULL) ORDER BY since, key",
             )?;
             let rows = st.query_map(params![i64::from(active_only)], |r| {
                 Ok(AlertRow {
@@ -1565,6 +1593,7 @@ impl Store {
                     cleared_at: r.get::<_, Option<i64>>(4)?.map(|t| t as u64),
                     acked_at: r.get::<_, Option<i64>>(5)?.map(|t| t as u64),
                     reminded_at: r.get::<_, Option<i64>>(6)?.map(|t| t as u64),
+                    command: r.get(7)?,
                 })
             })?;
             rows.collect()

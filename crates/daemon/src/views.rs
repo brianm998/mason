@@ -807,6 +807,7 @@ impl<'a> Ctx<'a> {
             let mut b = Banner {
                 kind: a.kind.clone(),
                 text: a.text.clone(),
+                command: a.command.clone(),
                 target: match task {
                     Some(t) => format!("mason://task/{t}"),
                     None if pid.is_some() => "mason://landing".into(),

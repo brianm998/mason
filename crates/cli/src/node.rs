@@ -122,6 +122,20 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
             for p in r["disks_unreadable"].as_array().into_iter().flatten() {
                 println!("disk {}: free space could not be read", s(p));
             }
+            for k in r["signing"]["keychains"].as_array().into_iter().flatten() {
+                println!(
+                    "signing keychain {}: {}",
+                    s(&k["path"]),
+                    if k["locked"] == true {
+                        "LOCKED"
+                    } else {
+                        "unlocked"
+                    }
+                );
+            }
+            if let Some(cmd) = signing_unlock_command(&r["signing"]) {
+                println!("to unlock it, run on this Mac as an administrator:\n{cmd}");
+            }
             println!("serving as a node: {}", r["serving"]);
             println!("settings in force: {}", r["settings"]);
             let cs = r["coordinators"].as_array().cloned().unwrap_or_default();
@@ -145,6 +159,9 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
                         (false, false) => "note",
                     };
                     println!("{mark} {:<13} {}", s(&c["name"]), s(&c["detail"]));
+                    if let Some(cmd) = c["command"].as_str().filter(|c| !c.is_empty()) {
+                        println!("{cmd}");
+                    }
                 }
                 println!(
                     "{}",
@@ -440,6 +457,23 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
 
 /// The lines of `mason node show` for a node's mirrors: each path, then each `origin/<name>` and
 /// its commit, saying so when the project's own base is not among them.
+/// The command that unlocks the first locked keychain a node's `signing` status names.
+fn signing_unlock_command(signing: &Value) -> Option<String> {
+    let user = signing["user"].as_str().unwrap_or_default();
+    let k = signing["keychains"]
+        .as_array()?
+        .iter()
+        .find(|k| k["locked"] == true)?;
+    Some(if user.is_empty() {
+        format!("security unlock-keychain {}", s(&k["path"]))
+    } else {
+        format!(
+            "sudo -u {user} -H security unlock-keychain {}",
+            s(&k["path"])
+        )
+    })
+}
+
 fn mirror_lines(mirrors: &Value) -> Vec<String> {
     let mirrors = mirrors.as_array().cloned().unwrap_or_default();
     if mirrors.is_empty() {

@@ -341,7 +341,18 @@ is lost shows up before a job meets it:
   toolchain, and the coordinator sends no `xcodebuild test` run to it. Hosted macOS app tests also
   need a window server connection, so the only fix is a GUI session for the node user; with
   FileVault on, that means someone logging in at the console after each boot.
-
+- **signing keychain:** each keychain in the node user's search list (`security list-keychains -d
+  user`, the System ones left out): is it locked? macOS locks a keychain at every restart and the
+  node user never logs in to unlock it. A locked one is reported (it does not stop the node) with
+  the line that unlocks it, `sudo -u <node user> -H security unlock-keychain <path>`, to run on the
+  node as an administrator; `mason node status`, `mason node doctor` and `mason alerts` print it on
+  a line of its own, and the monitor's "?" dialog shows it with a Copy button. The node's status
+  carries `signing: {keychains: [{path, locked}], identities: N}`. While a keychain is locked (or
+  there is no valid code-signing identity) the coordinator sends no run that signs (`xcodebuild`
+  without `CODE_SIGNING_ALLOWED=NO`, or `codesign`) to the node, and raises the
+  `keychain-locked` alert `node:<nid>:keychain-locked`, which clears when the node reports it
+  unlocked. A node that does not report `signing` is taken at its word. A test sets the state with
+  `MASON_NODE_SIGNING` (JSON) or `MASON_NODE_SIGNING_FILE` (a file read each time).
 - **needs:** each `needs` entry a paired coordinator asked about (see "What a suite needs").
 
 A failure that stops the node doing a job makes it `not accepting`, with the reason as `mason node

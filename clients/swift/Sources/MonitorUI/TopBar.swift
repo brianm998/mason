@@ -387,6 +387,20 @@ struct BannersView: View {
                         Text(confirm).font(theme.small()).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if !row.command.isEmpty {
+                        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                            Text(row.command)
+                                .font(.system(.body, design: .monospaced))
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(theme.spacingSmall)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.secondary.opacity(0.12))
+                                .accessibilityIdentifier("notification-detail-command")
+                            Button("Copy") { copyToPasteboard(row.command) }
+                                .accessibilityIdentifier("notification-detail-copy")
+                        }
+                    }
                     if !row.taskNumbers.isEmpty {
                         TaskFlow(spacing: theme.spacingSmall) {
                             ForEach(row.taskNumbers, id: \.self) { n in

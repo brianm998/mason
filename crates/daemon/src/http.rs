@@ -4132,6 +4132,14 @@ async fn pauses_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     })))
 }
 
+/// One alert as `/alerts` serves it; `command` is empty unless the alert has one to copy.
+pub fn alert_json(a: &mason_store::AlertRow) -> Value {
+    json!({
+        "key": a.key, "kind": a.kind, "text": a.text, "since": a.since, "cleared_at": a.cleared_at,
+        "acked_at": a.acked_at, "reminded_at": a.reminded_at, "command": a.command,
+    })
+}
+
 async fn alerts_list(
     Shared(d): Shared<Arc<Daemon>>,
     Query(q): Query<HashMap<String, String>>,
@@ -4148,10 +4156,7 @@ async fn alerts_list(
         .map_err(pool_err)?
         .map_err(store_err)?;
     let unwritable = crate::notify::store_unwritable(&d);
-    let mut out = json!({"alerts": rows.iter().map(|a| json!({
-        "key": a.key, "kind": a.kind, "text": a.text, "since": a.since, "cleared_at": a.cleared_at,
-        "acked_at": a.acked_at, "reminded_at": a.reminded_at,
-    })).collect::<Vec<_>>()});
+    let mut out = json!({"alerts": rows.iter().map(alert_json).collect::<Vec<_>>()});
     if unwritable {
         out["store_writable"] = json!(false);
         out["note"] = json!(crate::notify::UNWRITABLE_NOTE);

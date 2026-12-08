@@ -2,6 +2,9 @@
 
 import MasonProtocol
 import XCTest
+#if canImport(AppKit)
+import AppKit
+#endif
 
 @testable import MonitorCore
 
@@ -217,5 +220,24 @@ final class NotificationLevelTests: XCTestCase {
             XCTAssertEqual(m.daemonCommitsBehind, 100)
         }
         XCTAssertEqual(MonitorModel.adviceBadge(""), "")
+    }
+    /// s1800: a banner's command reaches its row (so the "?" dialog shows it with Copy), makes the
+    /// row have details, and Copy puts exactly that text on a pasteboard.
+    func testACommandReachesTheRowAndCopiesWhole() {
+        let cmd = "sudo -u masonnode -H security unlock-keychain /Users/masonnode/Library/Keychains/mason-signing.keychain-db"
+        var b = banner("keychain-locked", "node marmot restarted and its signing keychain is locked")
+        b.command = cmd
+        let plain = banner("node", "node x went away")
+        let m = model([b, plain])
+        let rows = m.notificationRows()
+        XCTAssertEqual(rows.first { $0.daemonKind == "keychain-locked" }?.command, cmd)
+        XCTAssertTrue(rows.first { $0.daemonKind == "keychain-locked" }?.hasDetails ?? false)
+        XCTAssertEqual(rows.first { $0.daemonKind == "node" }?.command, "")
+        #if canImport(AppKit)
+        let board = NSPasteboard(name: NSPasteboard.Name("mason.test.\(UUID().uuidString)"))
+        XCTAssertTrue(CommandPasteboard.copy(cmd, to: board))
+        XCTAssertEqual(board.string(forType: .string), cmd)
+        board.releaseGlobally()
+        #endif
     }
 }
