@@ -148,6 +148,9 @@ pub struct TaskFact {
     /// Waits for a GitHub runner pool unit: no progress is expected, overloaded:slots and
     /// stuck:wait judge it.
     pub pool_wait: bool,
+    /// Every open remote request waits for a pool unit and none is granted: the step host has
+    /// nothing running to be silent about, so stuck:host leaves it to stuck:wait.
+    pub pool_only_wait: bool,
     /// Of `in_state_ms`, the time spent waiting for rationed capacity ([`capacity_wait_ms`]):
     /// `stuck:long` does not count it.
     pub capacity_wait_ms: u64,
@@ -682,7 +685,8 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
         // A host held for the owner's approval waits for a decision, not a resource.
         // A land step queued to land waits its turn (s1611).
         let task = x.tasks.iter().find(|k| k.id == *t);
-        let waiting = task.is_some_and(|k| k.waiting.is_some() || k.held || k.queued_to_land);
+        let waiting = task
+            .is_some_and(|k| k.waiting.is_some() || k.held || k.queued_to_land || k.pool_only_wait);
         let limit = if task.is_some_and(|k| k.suites_running) {
             l.suites_silent_ms
         } else {
@@ -1324,6 +1328,31 @@ mod tests {
             ..Default::default()
         };
         assert!(keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string()));
+    }
+
+    #[test]
+    fn a_silent_host_only_waiting_for_a_pool_unit_is_not_stuck() {
+        let host = |pool_wait: bool, pool_only_wait: bool| {
+            let x = Facts {
+                tasks: vec![TaskFact {
+                    id: 9,
+                    state: "testing".into(),
+                    is_step: true,
+                    in_state_ms: 2 * H,
+                    silent_ms: 2 * H,
+                    pool_wait,
+                    pool_only_wait,
+                    ..Default::default()
+                }],
+                silent_hosts: vec![(9, 2 * H)],
+                ..Default::default()
+            };
+            keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string())
+        };
+        assert!(!host(true, true));
+        assert!(host(false, false));
+        // One granted, silent run plus one waiting request: still reported.
+        assert!(host(true, false));
     }
 
     #[test]

@@ -298,6 +298,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 holders: hf.clone(),
                 held,
                 pool_wait: crate::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.id.0),
+                pool_only_wait: crate::remote_runs::pool_only_waiting(&d.cfg.hosts_dir(), t.id.0),
                 capacity_wait_ms: health::capacity_wait_ms(
                     &wait_events,
                     t.id,
@@ -323,6 +324,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     waiting: Some((r, in_state)),
                     holders: hf.clone(),
                     pool_wait: false,
+                    pool_only_wait: false,
                     capacity_wait_ms: 0,
                     held: false,
                     queued_to_land: false,
