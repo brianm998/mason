@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2099 exit test: a diagnosis is shown the open tasks that may cover its failure, an agent's
 # filing is compared with every live task, and a duplicate file_task waits instead.
 set -euo pipefail
