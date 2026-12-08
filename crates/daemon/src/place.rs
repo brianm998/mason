@@ -140,6 +140,9 @@ pub struct Facts {
     /// `[nodes] coordinator_only`: this Mac only coordinates, so it is never a target. See
     /// [`decide`].
     pub coordinator_only: bool,
+    /// Why a node with room was left out of `nodes` (its run times against GitHub's, or limit
+    /// hits, #2029): said in the `where` line when the run goes to GitHub instead.
+    pub slow_notes: Vec<String>,
 }
 
 /// What a `build` or `unit` check weighs when it is placed: the host of the task's last check
@@ -493,6 +496,7 @@ impl Facts {
             prefer_github: false,
             warm: None,
             coordinator_only: false,
+            slow_notes: vec![],
         }
     }
 
@@ -766,10 +770,24 @@ fn off_machine(f: &Facts, project_runs_on: &String, mode: Mode, from: Source) ->
 /// Two questions follow, in this order: may the run leave this machine (`may_leave`), and where
 /// off it (`off_machine`). The reason is always given.
 pub fn decide(f: &Facts) -> Place {
-    if f.coordinator_only {
-        return decide_off_mac(f);
+    let place = if f.coordinator_only {
+        decide_off_mac(f)
+    } else {
+        decide_here_or_off(f)
+    };
+    // A node that had room but is slower than GitHub for this suite: say so (#2029).
+    match place {
+        Place::GitHub { runs_on, from, why } if !f.slow_notes.is_empty() => Place::GitHub {
+            runs_on,
+            from,
+            why: if why.is_empty() {
+                f.slow_notes.join("; ")
+            } else {
+                format!("{why}; {}", f.slow_notes.join("; "))
+            },
+        },
+        other => other,
     }
-    decide_here_or_off(f)
 }
 
 /// Is `[nodes] coordinator_only` on: this Mac only coordinates and runs nothing of the pipeline?
@@ -923,6 +941,18 @@ pub fn node_room_for(
 ) -> Option<NodeRoom> {
     let f = facts_for(d, project, task, suite);
     if shared_stay(&f).is_some() {
+        return None;
+    }
+    // `prefer = "github"` holds for a waiting check as for a new run, where it has a GitHub to
+    // wait for (#2029).
+    if crate::placetimes::holds_for_github(
+        if f.prefer_github {
+            crate::config::Prefer::Github
+        } else {
+            crate::config::Prefer::Nodes
+        },
+        f.project_runs_on.is_some(),
+    ) {
         return None;
     }
     best_node(&f.nodes).cloned()
@@ -1440,10 +1470,12 @@ pub fn facts_for(
         prefer_github: false,
         warm: None,
         coordinator_only: coordinator_only(d),
+        slow_notes: vec![],
     };
-    let (nodes, prefer_github) = crate::nodes::rooms_for(d, project, Some(suite));
-    f.nodes = nodes;
-    f.prefer_github = prefer_github;
+    let r = crate::nodes::rooms_with_notes(d, project, Some(suite));
+    f.nodes = r.rooms;
+    f.prefer_github = r.prefer_github;
+    f.slow_notes = r.notes;
     // A `build` or `unit` check belongs to its own suites (`check = ...`).
     if suite.check.is_some() {
         f.warm = Some(Warm {
