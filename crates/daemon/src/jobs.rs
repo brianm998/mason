@@ -7317,11 +7317,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         }
         _ => {
             // No live session to go back to: a launch, after the waits a new step has.
-            if recovered {
-                if waits_after_recovery(c).is_err() {
-                    contract.shutdown();
-                    return None;
-                }
+            if recovered && waits_after_recovery(c).is_err() {
+                contract.shutdown();
+                return None;
             }
             // Looked at now, not when the task was claimed (s1287).
             if crate::agentbin::check(&c.d, c.project_id) {
