@@ -64,20 +64,20 @@ final class BackKeepsScrollTests: XCTestCase {
     private func offset(_ h: NSView) -> CGFloat { scroller(h)?.contentView.bounds.origin.y ?? -1 }
 
     /// Draw until `cond` holds (at most ~10 s of drawing, only as a bound).
-    private func wait(_ h: NSView, _ what: String, _ cond: () -> Bool) {
+    private func wait(_ h: NSView, _ m: MonitorModel, _ what: String, _ cond: () -> Bool) {
         for _ in 0..<200 {
             draw(h)
             if cond() { return }
         }
-        XCTFail("never: \(what)")
+        XCTFail("never: \(what); offset \(offset(h)), doc \(scroller(h)?.documentView?.frame.height ?? -1), live \(m.liveScroll), restore \(m.history.restore), visit \(m.history.visit)")
     }
 
-    private func scroll(_ h: NSView, to y: CGFloat) {
+    private func scroll(_ h: NSView, _ m: MonitorModel, to y: CGFloat) {
         guard let s = scroller(h) else { return XCTFail("no scroll view") }
         s.contentView.scroll(to: NSPoint(x: 0, y: y))
         s.reflectScrolledClipView(s.contentView)
         draw(h)
-        wait(h, "scrolled to \(y)") { abs(self.offset(h) - y) < 1 }
+        wait(h, m, "scrolled to \(y)") { abs(self.offset(h) - y) < 1 }
     }
 
     private func check(_ page: Page, at y: CGFloat) {
@@ -85,25 +85,25 @@ final class BackKeepsScrollTests: XCTestCase {
         let h = host(m)
         m.go(.landing)
         m.go(page)
-        wait(h, "\(page) is scrollable") {
+        wait(h, m, "\(page) is scrollable") {
             guard let s = self.scroller(h), let d = s.documentView else { return false }
             return d.frame.height > s.contentView.bounds.height + y + 1
         }
-        wait(h, "\(page) settled at the top") { self.offset(h) < 1 }
+        wait(h, m, "\(page) settled at the top") { self.offset(h) < 1 }
         // Give the page's own restore (none on a fresh visit) time to finish before the owner scrolls.
-        scroll(h, to: y)
+        scroll(h, m, to: y)
         m.go(.landing)
-        wait(h, "left \(page)") { m.page == .landing }
+        wait(h, m, "left \(page)") { m.page == .landing }
         m.goBack()
-        wait(h, "\(page) back at \(y)") { abs(self.offset(h) - y) < 1 }
+        wait(h, m, "\(page) back at \(y)") { abs(self.offset(h) - y) < 1 }
         m.go(.landing)
         m.goBack()
-        wait(h, "\(page) again at \(y)") { abs(self.offset(h) - y) < 1 }
+        wait(h, m, "\(page) again at \(y)") { abs(self.offset(h) - y) < 1 }
         // Back to the page before it (home or the landing page), then forward again.
         m.goBack()
-        wait(h, "went back") { m.page != page }
+        wait(h, m, "went back") { m.page != page }
         m.goForward()
-        wait(h, "\(page) forward at \(y)") { m.page == page && abs(self.offset(h) - y) < 1 }
+        wait(h, m, "\(page) forward at \(y)") { m.page == page && abs(self.offset(h) - y) < 1 }
     }
 
     func testHomeKeepsItsPosition() { check(.home, at: 900) }
