@@ -9313,13 +9313,16 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 }
 
 /// Does a path as a lint printed it name the repo-relative `known` path? Equal after a leading
-/// `./`, or the printed path ends with `/` + `known`, as when the lint ran on a runner or node
-/// and printed an absolute checkout path. The match is on whole components, so `xlib.rs` is not
-/// `lib.rs`. A printed path shorter than `known` never matches.
+/// `./`, or an absolute printed path ends with `/` + `known`, as when the lint ran on a runner or
+/// node and printed its checkout path. The match is on whole components, so `xlib.rs` is not
+/// `lib.rs`. A relative printed path is already repo-relative, so `crates/a/Cargo.toml` never
+/// names the top-level `Cargo.toml`.
 fn path_names(printed: &str, known: &str) -> bool {
     let p = printed.trim_start_matches("./");
     let k = known.trim_start_matches("./");
-    !k.is_empty() && (p == k || p.strip_suffix(k).is_some_and(|head| head.ends_with('/')))
+    !k.is_empty()
+        && (p == k
+            || (p.starts_with('/') && p.strip_suffix(k).is_some_and(|head| head.ends_with('/'))))
 }
 
 /// The distinct files a lint's output names, without lines: rustfmt's `Diff in file:line`
@@ -9756,8 +9759,14 @@ mod tests {
         assert!(blame_tasks(&["src/lib.rs"], &diffs).is_empty());
         // A different directory prefix on a shared tail is a different file...
         assert!(blame_tasks(&["crates/y/src/lib.rs"], &diffs).is_empty());
-        // ...but any prefix ending at a `/` is taken as a checkout root.
-        assert_eq!(blame_tasks(&["other/crates/x/src/lib.rs"], &diffs), vec![1]);
+        // A relative path is repo-relative already: no prefix is stripped from it, so a
+        // nested file never blames a change to the top-level one.
+        assert!(blame_tasks(&["other/crates/x/src/lib.rs"], &diffs).is_empty());
+        assert!(blame_tasks(&["crates/a/Cargo.toml"], &[(2, "Cargo.toml")]).is_empty());
+        assert_eq!(
+            blame_tasks(&["/w/Cargo.toml"], &[(2, "Cargo.toml")]),
+            vec![2]
+        );
         // Relative paths work as before, with or without `./`.
         assert_eq!(blame_tasks(&["crates/x/src/lib.rs"], &diffs), vec![1]);
         assert_eq!(blame_tasks(&["./crates/x/src/lib.rs"], &diffs), vec![1]);
