@@ -2341,6 +2341,9 @@ pub struct TrackerCfg {
     /// Seconds after the last change (issue edit, owner note, reporter reply) before a
     /// re-refine. Default 300.
     pub refine_quiet_s: u64,
+    /// Days a task may wait on the reporter's answer before the Intake page flags it (#1751).
+    /// Default 14.
+    pub reply_wait_days: u64,
 }
 
 /// `[tracker] refine`.
@@ -2368,6 +2371,7 @@ impl Default for TrackerCfg {
             refine: RefineMode::Auto,
             refine_max: 3,
             refine_quiet_s: 300,
+            reply_wait_days: 14,
         }
     }
 }
@@ -2866,6 +2870,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
         };
         let refine_max = count("refine_max", 3, 100)? as u32;
         let refine_quiet_s = count("refine_quiet_s", 300, 86_400)?;
+        let reply_wait_days = count("reply_wait_days", 14, 3650)?;
         let (api, repo, token) = if tracker_plugin.is_some() {
             (String::new(), String::new(), String::new())
         } else {
@@ -2886,6 +2891,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             refine,
             refine_max,
             refine_quiet_s,
+            reply_wait_days,
         });
     }
     if let Some(v) = table("services").and_then(|s| s.get("crash")) {

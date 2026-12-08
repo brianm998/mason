@@ -81,6 +81,14 @@ public final class MonitorModel {
     public var settings: SettingsSnapshot?
     public var notifySettings: NotifySettings?
     public var settingsNotice: String?
+    /// The release settings sheet (the gear on a configured project, #1703) is showing.
+    public var releaseSettingsOpen = false
+    /// The preview of the trigger change the sheet asked for (a unified diff), and the daemon's
+    /// answer to a confirmed one; nil until there is one.
+    public var releaseTriggerDiff: String?
+    public var releaseTriggerNotice: String?
+    /// A tab the Pipeline editor opens on when it next shows ("Release" from the sheet's link).
+    public var editorTabRequest: String?
     /// An extension notice's button is running its action (s1789), and what it answered.
     public var noticeWorking = false
     public var noticeResult: String?
@@ -1828,6 +1836,15 @@ public final class MonitorModel {
         }
         if r.id == "remote-save" {
             if r.ok { settingsNotice = Self.settingsDone(r.id); raw("GET", "/remote", id: "remote") } else { settingsNotice = r.error }
+        }
+        if r.id == "release-trigger-preview" {
+            releaseTriggerDiff = r.ok ? ReleaseSettings.diff(json: r.json) : nil
+            releaseTriggerNotice = r.ok ? nil : r.error
+        }
+        if r.id == "release-trigger-save" {
+            releaseTriggerDiff = nil
+            releaseTriggerNotice = r.ok ? "Saved. The schedule reloaded." : r.error
+            if r.ok { loadSettings() }
         }
         if ["settings-save", "notify-save", "notify-test", "schedule-run"].contains(r.id) {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error

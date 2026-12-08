@@ -135,13 +135,32 @@ impl Live {
     /// The door of a check or suite that has not begun: wait while `draining`, keeping the
     /// place in line (nothing is queued yet). `false` if `wanted` turned false meanwhile.
     pub fn hold_new(draining: &dyn Fn() -> bool, wanted: &dyn Fn() -> bool) -> bool {
+        Self::hold_new_timed(draining, wanted, &crate::daemon::now_ms, &|| {
+            std::thread::sleep(Duration::from_millis(200))
+        })
+        .0
+    }
+
+    /// [`Live::hold_new`] on a clock given, with the pause between looks given too: the same
+    /// answer, and how long it waited (`None` if the door was open at once). A takeover's
+    /// cost record keeps that (#2088).
+    pub fn hold_new_timed(
+        draining: &dyn Fn() -> bool,
+        wanted: &dyn Fn() -> bool,
+        now_ms: &dyn Fn() -> u64,
+        pause: &dyn Fn(),
+    ) -> (bool, Option<u64>) {
+        let from = now_ms();
+        let mut waited = false;
         while draining() {
             if !wanted() {
-                return false;
+                return (false, Some(now_ms().saturating_sub(from)));
             }
-            std::thread::sleep(Duration::from_millis(200));
+            waited = true;
+            pause();
         }
-        wanted()
+        let ok = wanted();
+        (ok, waited.then(|| now_ms().saturating_sub(from)))
     }
 }
 
@@ -180,5 +199,24 @@ mod tests {
     fn the_door_opens_when_the_drain_ends_and_closes_on_a_gone_run() {
         assert!(Live::hold_new(&|| false, &|| true));
         assert!(!Live::hold_new(&|| true, &|| false));
+    }
+
+    #[test]
+    fn the_door_says_how_long_it_held_on_the_clock_it_was_given() {
+        let t = std::cell::Cell::new(100u64);
+        let looks = std::cell::Cell::new(0);
+        let (ok, held) = Live::hold_new_timed(
+            &|| {
+                looks.set(looks.get() + 1);
+                looks.get() <= 3
+            },
+            &|| true,
+            &|| t.get(),
+            &|| t.set(t.get() + 250),
+        );
+        assert!(ok);
+        assert_eq!(held, Some(750));
+        let (_, none) = Live::hold_new_timed(&|| false, &|| true, &|| t.get(), &|| {});
+        assert_eq!(none, None);
     }
 }

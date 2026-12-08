@@ -4397,6 +4397,9 @@ impl CheckHandler for TestChecks {
             .flatten();
         self.replay
             .store(before.is_some(), std::sync::atomic::Ordering::SeqCst);
+        if name == "tests" && scope.call.is_some() {
+            crate::takeover_cost::check_call(&self.slots.d, before.is_some());
+        }
         let note = match (&self.base_fold, name == "tests", before) {
             // The same call again: it runs on the tree it began on. The base is not folded
             // in (that would be a new tree, and every suite would run again), and the answer
@@ -4428,6 +4431,9 @@ impl CheckHandler for TestChecks {
                         Err(n) => crate::basefold::BaseFold::Skipped(n),
                     }
                 };
+                if matches!(fold, crate::basefold::BaseFold::Merged(_)) {
+                    crate::takeover_cost::check_fold(&self.slots.d);
+                }
                 if !matches!(fold, crate::basefold::BaseFold::Current) {
                     tracing::info!(
                         task = self.task,
@@ -5425,11 +5431,18 @@ impl CheckSlots {
                 .draining()
                 .then(|| crate::drainfill::typical_check(d, self.task))
                 .flatten();
-            let ok = crate::livework::Live::hold_new(&|| d.landing.holds_work(expected), &|| {
-                d.world()
-                    .map(|w| w.open_run(self.task) == Some(self.run))
-                    .unwrap_or(true)
-            });
+            let door = crate::takeover_cost::door_enter("check", self.task.0);
+            let (ok, held) = crate::livework::Live::hold_new_timed(
+                &|| d.landing.holds_work(expected),
+                &|| {
+                    d.world()
+                        .map(|w| w.open_run(self.task) == Some(self.run))
+                        .unwrap_or(true)
+                },
+                &crate::daemon::now_ms,
+                &|| std::thread::sleep(std::time::Duration::from_millis(200)),
+            );
+            crate::takeover_cost::door_leave(door, held);
             if !ok {
                 return Err(crate::sched::Cancelled);
             }
@@ -7042,6 +7055,13 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         }
         return None;
     }
+    let socket_up_ms = crate::daemon::now_ms();
+    {
+        let (d, task) = (c.d.clone(), c.task.0);
+        contract.set_on_unavailable(Box::new(move |calls, down_ms| {
+            crate::takeover_cost::tool_errors(&d, task, calls, down_ms)
+        }));
+    }
     if !c.alt {
         if let Some(down) = since_recovered(c) {
             tracing::info!(
@@ -7348,6 +7368,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 }
                 None => rec.write(c, "reattach", &spec),
             }
+            crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
             runner.adopt(h, spec.clone(), &contract)
         }
         _ => {

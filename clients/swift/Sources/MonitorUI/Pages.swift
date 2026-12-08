@@ -1426,7 +1426,7 @@ struct SectionPage: View {
     var compact = false
 
     var body: some View {
-        ScrollView {
+        RestoringScroll(model: model, ready: model.home != nil) {
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 switch name {
                 case "active_models":

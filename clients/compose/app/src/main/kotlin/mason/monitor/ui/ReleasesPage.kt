@@ -29,6 +29,7 @@ import mason.v1.TrainReleases
 @Composable
 fun ReleasesPage(model: MonitorModel) {
     val theme = LocalTheme.current
+    ReleaseSettingsSheet(model)
     Scrolling(model) {
         Text("Releases", style = theme.title())
         val r = model.releases
