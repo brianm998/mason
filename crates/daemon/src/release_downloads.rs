@@ -206,7 +206,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             http2: false,
         });
         let targets = release_repos(&d);
-        pass(
+        let written = pass(
             &d.store,
             &targets,
             &mut state,
@@ -223,6 +223,10 @@ pub fn spawn(d: &Arc<Daemon>) {
                     .map_err(|e| e.to_string())
             },
         );
+        if written > 0 {
+            // The Releases card and the Release page read numbers kept by the accounting.
+            crate::releases::accounting::schedule(&d);
+        }
         true
     });
 }
