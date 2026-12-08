@@ -357,6 +357,8 @@ pub fn select_later(n: &Narrow, files: &BTreeMap<String, String>, change: &Chang
         Picked::NoUnits => Later::Whole,
         Picked::Plain(p) => Later::Run(smoke(p), None),
         Picked::Fallback(Case::Most, p) => Later::Run(p, Some(Case::Most)),
+        // `narrow_never` with no smoke list: do not trust narrowing for this path, run whole.
+        Picked::Fallback(Case::Never, _) if n.smoke.is_empty() => Later::Whole,
         Picked::Fallback(case, p) => match smoke(p) {
             v if v.is_empty() => Later::NotRun,
             v => Later::Run(v, Some(case)),
@@ -552,6 +554,32 @@ mod tests {
             command(&gui, &picked),
             "xcodebuild test -only-testing:starTests/DropZoneTests -only-testing:starTests/DeltaTests"
         );
+    }
+
+    #[test]
+    fn a_never_hit_without_smoke_runs_whole_later_and_with_smoke_runs_smoke_and_pick() {
+        let f = files(&[
+            ("app/src/test/kotlin/a/OneTest.kt", "One"),
+            ("app/src/test/kotlin/a/TwoTest.kt", "Two"),
+            ("app/src/test/kotlin/a/ThreeTest.kt", "Three"),
+        ]);
+        let p = paths(&["app/build.gradle.kts", "app/src/test/kotlin/a/OneTest.kt"]);
+        let added = BTreeMap::new();
+        let change = Change {
+            paths: &p,
+            added: &added,
+            map: None,
+        };
+        assert_eq!(select_later(&desktop(), &f, &change), Later::Whole);
+        let mut with = desktop();
+        with.smoke = vec!["a.SmokeTest".into()];
+        match select_later(&with, &f, &change) {
+            Later::Run(units, Some(Case::Never)) => {
+                let names: Vec<&str> = units.iter().map(|u| u.name.as_str()).collect();
+                assert_eq!(names, ["a.OneTest", "a.SmokeTest"]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     fn pytest(each: &str) -> Narrow {
