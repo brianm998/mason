@@ -210,6 +210,15 @@ pub trait ReleaseProvider: Send + Sync {
     /// Titled `{version} (build {build})`, never marked latest, and idempotent: a re-run
     /// finds the draft of the tag and returns it with `created: false`.
     fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError>;
+    /// The assets attached to the build's release, with name, size, sha256 and url, so the
+    /// runner can check them against the train's expected patterns. A provider that cannot
+    /// list them says so: the draft step then fails rather than passing unchecked.
+    fn draft_assets(&self, tag: &str) -> Result<Vec<Artifact>, ApiError> {
+        Err(ApiError::new(
+            crate::service::ErrorKind::Invalid,
+            format!("this provider cannot list the assets of {tag}"),
+        ))
+    }
     /// Draft, published or missing, as the forge reports it.
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError>;
     /// Only on the owner's command, or by the runner for its own `failed-before-upload`

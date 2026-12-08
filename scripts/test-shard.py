@@ -268,9 +268,22 @@ def main():
     # Doc tests, with cargo's own run so the lines are cargo's.
     docs = None
     no_lib = False
+    doc_flags = list(flags)
     if not selected:
         rc, out = run(flags + ["--doc"] + filters + ["--", "--list"], root, env)
         docs = listing(out) if rc == 0 else None
+        # A bin-only package named with `-p` has no doc tests and cargo refuses `--doc` for it:
+        # drop it from the doc command and list again.
+        while rc != 0:
+            m = re.search(r"no library targets found in package `([^`]+)`", out)
+            if not m:
+                break
+            doc_flags = strip_package(doc_flags, m.group(1))
+            if not any(f in ("-p", "--package") or f.startswith(("-p=", "--package=")) for f in doc_flags):
+                docs, rc = [], 0  # every named package was bin-only: no doc tests at all
+                break
+            rc, out = run(doc_flags + ["--doc"] + filters + ["--", "--list"], root, env)
+            docs = listing(out) if rc == 0 else None
         # A package with no library (the cli is only a binary) has no doc tests: cargo says so
         # with an error, which is not a failing test.
         no_lib = rc != 0 and "no library targets found" in out

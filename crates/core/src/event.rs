@@ -281,6 +281,16 @@ pub enum EventKind {
         name: String,
         location: String,
     },
+    /// An asset of the build's draft release, recorded by the `draft` step (task 1696).
+    ReleaseAssetRecorded {
+        project: ProjectId,
+        train: String,
+        build: u64,
+        name: String,
+        location: String,
+        size: u64,
+        sha256: String,
+    },
     ReleaseNotesDrafted {
         project: ProjectId,
         train: String,
@@ -313,6 +323,16 @@ pub enum EventKind {
         build: u64,
         visibility: ReleaseVisibility,
         observed: String,
+    },
+    /// The owner decided what MASON does with an open issue that is not a task: `take` (let
+    /// it in), `dismiss` (hide it) or `undismiss`. Nothing in the world changes; the log keeps
+    /// it and the monitors update by push. `detail` says how (`as=queued`, a reason).
+    IntakeDecided {
+        project: ProjectId,
+        number: u64,
+        decision: String,
+        by: String,
+        detail: String,
     },
     /// The owner made a release plan: the tasks a build waits for (task 1700, decision 1848).
     ReleasePlanCreated {

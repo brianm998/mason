@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Intake candidates (R1): an open issue MASON did not take is listed with why, unless a
-//! rule filters it; one alert per outsider candidate, ever, also across a restart.
+//! rule filters it; one alert per outsider candidate, ever, also across a restart. And the
+//! owner's actions on them (R2): take, dismiss, undismiss.
 
 use crate::support::*;
 use mason_adapter_api::service::*;
 use mason_core::*;
+use mason_daemon::config::{ImportAs, TrackerCfg};
 use mason_daemon::tracker::{sync_items, sync_with_rule};
 use mason_daemon::Daemon;
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 
 fn tracker_section(extra: &str) -> String {
     format!("[tracker]\nkind = \"github\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NO_SUCH_TOKEN\"\ninterval_s = 3600\nimport_as = \"queued\"\n{extra}")
@@ -175,4 +177,265 @@ fn one_alert_per_new_outsider_candidate_and_a_restart_does_not_repeat_it() {
     // A genuinely new one still alerts.
     sync_items(&d, pid, "mason", &[item(11, "other", &[])]);
     assert_eq!(intake_alerts(&d).len(), 1);
+}
+
+// ---- R2: take, dismiss, undismiss ----------------------------------------------------
+
+/// A tracker that lists what the test sets and records what MASON asks of it.
+#[derive(Default)]
+struct Fake {
+    items: Mutex<Vec<Item>>,
+    labels: Mutex<Vec<(u64, String)>>,
+    comments: Mutex<Vec<(u64, String)>>,
+    fail_label: Mutex<bool>,
+}
+
+impl TrackerAdapter for Fake {
+    fn name(&self) -> &'static str {
+        "fake-tracker"
+    }
+    fn capabilities(&self) -> TrackerCaps {
+        TrackerCaps {
+            labels: true,
+            comments: true,
+            ..Default::default()
+        }
+    }
+    fn list(&self, _etag: Option<&str>) -> Result<Listing, ApiError> {
+        Ok(Listing::Items {
+            items: self.items.lock().unwrap().clone(),
+            etag: None,
+        })
+    }
+    fn mirror(&self, item: &Item, note: &str) -> Result<(), ApiError> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((item.number, note.into()));
+        Ok(())
+    }
+    fn close(&self, _item: &Item, _note: &str) -> Result<(), ApiError> {
+        Ok(())
+    }
+    fn set_priority(&self, number: u64, priority: &str) -> Result<(), ApiError> {
+        for it in self.items.lock().unwrap().iter_mut() {
+            if it.number == number {
+                it.priority = priority.into();
+            }
+        }
+        Ok(())
+    }
+    fn add_label(&self, number: u64, label: &str) -> Result<(), ApiError> {
+        if *self.fail_label.lock().unwrap() {
+            return Err(ApiError::new(ErrorKind::Auth, "the token cannot label"));
+        }
+        self.labels.lock().unwrap().push((number, label.into()));
+        // The tracker now shows the label.
+        for it in self.items.lock().unwrap().iter_mut() {
+            if it.number == number {
+                it.labels.push(label.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cfg() -> TrackerCfg {
+    TrackerCfg {
+        plugin: None,
+        api: "x".into(),
+        repo: "o/r".into(),
+        token: "env:X".into(),
+        label: "mason".into(),
+        interval_s: 3600,
+        webhook_secret: None,
+        import_as: ImportAs::Proposed,
+        require_label: false,
+        ignore_labels: vec![],
+        ignore_authors: vec![],
+    }
+}
+
+/// A project that imports as proposed, with issues 102 and 103 from an outsider.
+fn start_r2() -> (Scratch, Arc<Daemon>, ProjectId, Fake) {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project(
+        "scratch",
+        "true",
+        &tracker_section("").replace("import_as = \"queued\"", "import_as = \"proposed\""),
+    );
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let f = Fake::default();
+    *f.items.lock().unwrap() = vec![item(102, "stranger", &[]), item(103, "stranger", &[])];
+    mason_daemon::tracker::poll_once(&d, pid, &f, &cfg()).unwrap();
+    assert_eq!(numbers(&d, pid), vec![102, 103]);
+    (s, d, pid, f)
+}
+
+fn state_of(d: &Arc<Daemon>, title: &str) -> Option<State> {
+    d.world()
+        .unwrap()
+        .tasks
+        .values()
+        .find(|t| t.title == title)
+        .map(|t| t.state)
+}
+
+fn owner(d: &Arc<Daemon>) -> String {
+    d.cfg.owner_names[0].clone()
+}
+
+#[test]
+fn take_labels_the_issue_and_the_task_appears_proposed() {
+    let (_s, d, pid, f) = start_r2();
+    let t = mason_daemon::intake::take(&d, pid, &f, &cfg(), 102, None, None, &owner(&d)).unwrap();
+    assert!(t.labelled, "{t:?}");
+    assert_eq!(*f.labels.lock().unwrap(), vec![(102, "mason".to_string())]);
+    assert_eq!(state_of(&d, "Issue 102"), Some(State::Proposed));
+    assert_eq!(numbers(&d, pid), vec![103]);
+    // Taking does not raise trust: the task is still an outsider's.
+    let w = d.world().unwrap();
+    let task = w.tasks.values().find(|x| x.title == "Issue 102").unwrap();
+    assert_eq!(task.trust, TrustSource::Outside);
+}
+
+#[test]
+fn take_as_queued_queues_it_and_the_choice_is_for_that_issue_only() {
+    let (_s, d, pid, f) = start_r2();
+    let who = owner(&d);
+    mason_daemon::intake::take(
+        &d,
+        pid,
+        &f,
+        &cfg(),
+        102,
+        Some(ImportAs::Queued),
+        Some("high"),
+        &who,
+    )
+    .unwrap();
+    assert_eq!(state_of(&d, "Issue 102"), Some(State::Queued));
+    mason_daemon::intake::take(&d, pid, &f, &cfg(), 103, None, None, &who).unwrap();
+    assert_eq!(state_of(&d, "Issue 103"), Some(State::Proposed));
+    let w = d.world().unwrap();
+    let t = w.tasks.values().find(|x| x.title == "Issue 102").unwrap();
+    assert_eq!(t.priority, Priority::High);
+    let ev = d.store.intake_decision("scratch", 102).unwrap().unwrap();
+    assert_eq!(ev.decision, "take-queued");
+}
+
+#[test]
+fn when_labelling_fails_the_store_admits_it() {
+    let (s, d, pid, f) = start_r2();
+    *f.fail_label.lock().unwrap() = true;
+    let t = mason_daemon::intake::take(&d, pid, &f, &cfg(), 102, None, None, &owner(&d)).unwrap();
+    assert!(!t.labelled, "{t:?}");
+    assert!(t.label_error.unwrap().contains("cannot label"));
+    assert_eq!(state_of(&d, "Issue 102"), Some(State::Proposed));
+    let row = d.store.intake_decision("scratch", 102).unwrap().unwrap();
+    assert!(row.reason.contains("owner took it here"), "{row:?}");
+    drop(d);
+    // The admission outlives a restart: the issue is still not a candidate.
+    let d = s.start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    mason_daemon::tracker::poll_once(&d, pid, &f, &cfg()).unwrap();
+    assert_eq!(numbers(&d, pid), vec![103]);
+}
+
+#[test]
+fn a_task_or_an_unknown_issue_cannot_be_taken() {
+    let (_s, d, pid, f) = start_r2();
+    let who = owner(&d);
+    let e = mason_daemon::intake::take(&d, pid, &f, &cfg(), 999, None, None, &who).unwrap_err();
+    assert!(e.contains("not an intake candidate"), "{e}");
+    mason_daemon::intake::take(&d, pid, &f, &cfg(), 102, None, None, &who).unwrap();
+    let e = mason_daemon::intake::take(&d, pid, &f, &cfg(), 102, None, None, &who).unwrap_err();
+    assert!(e.contains("already a task"), "{e}");
+}
+
+#[test]
+fn dismiss_hides_counts_and_survives_a_restart_and_undismiss_reverses_it() {
+    let (s, d, pid, f) = start_r2();
+    let who = owner(&d);
+    let sum = mason_daemon::intake::dismiss(&d, pid, &f, &cfg(), 103, "not ours", true, &who)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sum.candidates, sum.dismissed), (1, 1), "{sum:?}");
+    assert_eq!(numbers(&d, pid), vec![102]);
+    let c = f.comments.lock().unwrap().clone();
+    assert_eq!(c.len(), 1);
+    assert!(c[0].1.contains("not ours"), "{c:?}");
+    drop(d);
+    let d = s.start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let sum = mason_daemon::tracker::poll_once(&d, pid, &f, &cfg()).unwrap();
+    assert_eq!((sum.candidates, sum.dismissed), (1, 1), "{sum:?}");
+    assert_eq!(numbers(&d, pid), vec![102]);
+    let sum = mason_daemon::intake::undismiss(&d, pid, &f, &cfg(), 103, &who)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sum.candidates, sum.dismissed), (2, 0), "{sum:?}");
+    assert_eq!(numbers(&d, pid), vec![102, 103]);
+    let e = mason_daemon::intake::undismiss(&d, pid, &f, &cfg(), 103, &who).unwrap_err();
+    assert!(e.contains("not dismissed"), "{e}");
+}
+
+#[test]
+fn an_issue_edited_after_its_dismissal_comes_back() {
+    let (_s, d, pid, f) = start_r2();
+    mason_daemon::intake::dismiss(&d, pid, &f, &cfg(), 103, "", false, &owner(&d))
+        .unwrap()
+        .unwrap();
+    assert_eq!(numbers(&d, pid), vec![102]);
+    // Edited well after the dismissal.
+    for it in f.items.lock().unwrap().iter_mut() {
+        if it.number == 103 {
+            it.updated_ms = mason_daemon::daemon::now_ms() + 60_000;
+        }
+    }
+    let sum = mason_daemon::tracker::poll_once(&d, pid, &f, &cfg()).unwrap();
+    assert_eq!((sum.candidates, sum.dismissed), (2, 0), "{sum:?}");
+    assert_eq!(numbers(&d, pid), vec![102, 103]);
+}
+
+fn post(d: &Arc<Daemon>, who: &str, path: &str, body: Value) -> u16 {
+    let d = d.clone();
+    let (who, path) = (who.to_string(), path.to_string());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            use tower::ServiceExt;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("x-mason-as", who)
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let resp = mason_daemon::http::api_router(d)
+                .oneshot(req)
+                .await
+                .unwrap();
+            resp.status().as_u16()
+        })
+}
+
+#[test]
+fn a_caller_who_is_not_the_owner_is_refused() {
+    let (_s, d, pid, f) = start_r2();
+    for act in ["take", "dismiss", "undismiss"] {
+        let code = post(
+            &d,
+            "stranger",
+            &format!("/intake/scratch/102/{act}"),
+            json!({}),
+        );
+        assert_eq!(code, 403, "{act}");
+    }
+    assert_eq!(numbers(&d, pid), vec![102, 103]);
+    assert!(f.labels.lock().unwrap().is_empty());
 }

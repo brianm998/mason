@@ -129,6 +129,10 @@ pub struct ReleaseProviderRun {
 pub struct ReleaseArtifact {
     pub name: String,
     pub location: String,
+    /// Bytes; `0` when not recorded (an artifact logged before sizes were).
+    pub size: u64,
+    /// Lower-case hex; empty when not recorded.
+    pub sha256: String,
 }
 
 /// One build of a train.

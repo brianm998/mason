@@ -287,6 +287,14 @@ impl TrackerAdapter for PluginTracker {
             )
             .map(|_| ())
     }
+    fn add_label(&self, number: u64, label: &str) -> Result<(), ApiError> {
+        self.link
+            .call(
+                "tracker.add_label",
+                json!({"number": number, "label": label}),
+            )
+            .map(|_| ())
+    }
 }
 
 // ---- git host ----------------------------------------------------------------------
