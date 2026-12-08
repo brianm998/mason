@@ -19,6 +19,7 @@ pub mod notify;
 pub mod owner_sessions;
 pub mod owner_steps;
 mod releases;
+pub mod takeovers;
 
 use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};
@@ -34,6 +35,7 @@ pub use devices::{DeviceRow, PushTarget};
 pub use introspect::{FindingRow, FullTestRow, ScheduleRow, StepHistoryRow, TriageRow};
 pub use nodes::NodeRow;
 pub use notify::{AnnouncementRow, DeliveryRow};
+pub use takeovers::TakeoverRow;
 
 #[derive(Debug)]
 pub enum StoreError {

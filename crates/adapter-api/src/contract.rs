@@ -1991,6 +1991,10 @@ pub type OnAccept = Box<dyn Fn(&str, &Value) + Send + Sync>;
 /// agent is told it was accepted.
 pub type OnTried = Box<dyn Fn(&Value) + Send + Sync>;
 
+/// Called with how many calls the agent's `mason-mcp` could not make because the controller
+/// was away, and for how long, when it next connects (#2088).
+pub type OnUnavailable = Box<dyn Fn(u64, u64) + Send + Sync>;
+
 /// Rewrites a card that does not fit, given the card and what is wrong with
 /// it. Returns a replacement card (which must itself fit) or `None`.
 pub type AskRewriter = Box<dyn Fn(&Value, &[String]) -> Option<Value> + Send + Sync>;
@@ -2035,6 +2039,7 @@ struct Inner {
     on_fetch_ci: Mutex<Option<OnFetchCi>>,
     on_state: Mutex<Option<OnState>>,
     on_tried: Mutex<Option<OnTried>>,
+    on_unavailable: Mutex<Option<OnUnavailable>>,
     allowed: Mutex<Option<Vec<String>>>,
     validator: Option<Validator>,
     step: StepKind,
@@ -2081,6 +2086,7 @@ impl ContractHandle {
             on_fetch_ci: Mutex::new(None),
             on_state: Mutex::new(None),
             on_tried: Mutex::new(None),
+            on_unavailable: Mutex::new(None),
             allowed: Mutex::new(None),
             validator,
             step,
@@ -2189,6 +2195,15 @@ impl ContractHandle {
     /// `submit_close`, `report_progress`).
     pub fn set_on_tried(&self, f: OnTried) {
         *self.0.on_tried.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Run `f(calls, down_ms)` when `mason-mcp` reports calls that found the controller away.
+    pub fn set_on_unavailable(&self, f: OnUnavailable) {
+        *self
+            .0
+            .on_unavailable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     /// Hand an accepted call's non-empty `tried` list to the callback.
@@ -2576,7 +2591,22 @@ impl ContractHandle {
             let line = line?;
             let reply = match serde_json::from_str::<Value>(&line) {
                 Ok(v) => match v.get("tool").and_then(Value::as_str) {
-                    Some(t) => self.call(t, v.get("args").unwrap_or(&json!({}))),
+                    Some(t) => {
+                        if let Some(u) = v.get("unavailable") {
+                            let n = u["calls"].as_u64().unwrap_or(0);
+                            if let Some(f) = self
+                                .0
+                                .on_unavailable
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .filter(|_| n > 0)
+                            {
+                                f(n, u["down_ms"].as_u64().unwrap_or(0));
+                            }
+                        }
+                        self.call(t, v.get("args").unwrap_or(&json!({})))
+                    }
                     None => ToolReply {
                         ok: false,
                         text: "request needs a \"tool\"".into(),

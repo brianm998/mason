@@ -3271,6 +3271,35 @@ async fn update_start(
     Ok(Json(json!({"started": true})))
 }
 
+/// What the latest takeovers cost the work in flight (#2088).
+async fn update_takeovers(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let n: usize = q.get("limit").and_then(|a| a.parse().ok()).unwrap_or(30);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::takeover_cost::history_json(&d2, n))
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// One takeover with its detail.
+async fn update_takeover_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::takeover_cost::show_json(&d2, id))
+        .await
+        .map_err(pool_err)?;
+    match v {
+        Some(v) => Ok(Json(v)),
+        None => Err(fail(StatusCode::NOT_FOUND, format!("no takeover #{id}"))),
+    }
+}
+
 /// The owner has seen the rollback alert.
 async fn update_ack(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
@@ -6231,6 +6260,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/hooks/github", post(github_hook))
         .route("/update", get(update_status).post(update_start))
         .route("/update/ack", post(update_ack))
+        .route("/update/takeovers", get(update_takeovers))
+        .route("/update/takeovers/{id}", get(update_takeover_show))
         .route("/update/now", post(update_now))
         .route("/update/monitor", post(monitor_update_start))
         .route("/update/monitor/cancel", post(monitor_update_cancel))
