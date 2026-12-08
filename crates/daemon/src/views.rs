@@ -1031,6 +1031,7 @@ impl<'a> Ctx<'a> {
                             .tasks
                             .get(&TaskId(t))
                             .map_or_else(|| format!("#{t}"), |x| format!("#{t} {}", x.title)),
+                        None if s.kind == "review" => "Pipeline review".to_string(),
                         None if s.kind == crate::release_setup::KIND => format!(
                             "Release setup: {}",
                             s.project

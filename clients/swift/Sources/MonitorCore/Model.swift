@@ -474,6 +474,8 @@ public final class MonitorModel {
     public var sessionHistoryOpen = false
     public var chatStepRunning: UInt64?
     public var chatOpenError: String?
+    /// The wand's Review tab (#2082): nil while the popup is closed.
+    public var reviewPopup: ReviewPopup?
     /// The step selected in the pipeline editor (for its inspector).
     public private(set) var editorStep = ""
     /// Called with every command result (the tools read them; the app shows errors).
@@ -1194,7 +1196,54 @@ public final class MonitorModel {
         if wasWorking, !s.working, let next = chatComposer.turnEnded() { sendOwnerMessage(next) }
     }
 
+    // MARK: the pipeline review popup (#2082)
+
+    /// The wand opened the Review tab: ask for the draft (and the picker's choices). Nothing is
+    /// created by this; only `startReview` creates the session.
+    public func beginReview() {
+        reviewPopup = ReviewPopup()
+        raw("GET", "/sessions/review/draft", id: "review-draft")
+        if chatChoices == nil { raw("GET", "/sessions/choices", id: "osession-choices") }
+    }
+
+    /// Cancel, or close without Start: nothing is sent.
+    public func cancelReview() { reviewPopup = nil }
+
+    /// Start: `POST /sessions/review` with the (edited) prompt and the choice.
+    public func startReview() {
+        guard var p = reviewPopup, p.canStart else { return }
+        p.starting = true
+        p.error = nil
+        reviewPopup = p
+        raw("POST", "/sessions/review", json: p.body, id: "review-start")
+    }
+
+    /// The Review tab found a review chat already open: show it.
+    public func openReviewChat() {
+        guard let id = reviewPopup?.openSession else { return }
+        reviewPopup = nil
+        openOwnerSession(id)
+    }
+
+    func handleReview(result r: Mason_V1_CommandResult) {
+        if r.id == "review-draft", var p = reviewPopup {
+            if r.ok { p.apply(draft: r.json) } else { p.error = r.error; p.loaded = true }
+            reviewPopup = p
+        }
+        if r.id == "review-start", var p = reviewPopup {
+            p.starting = false
+            if r.ok, let o = OwnerSessionOpened(json: r.json) {
+                reviewPopup = nil
+                openOwnerSession(o.id)
+                return
+            }
+            p.error = r.ok ? "The daemon's answer had no session." : r.error
+            reviewPopup = p
+        }
+    }
+
     func handleChat(result r: Mason_V1_CommandResult) {
+        handleReview(result: r)
         if r.id == "osession-choices", r.ok { chatChoices = ChatChoices(json: r.json) }
         if r.id == "osession-history" { sessionHistory = r.ok ? SessionHistoryEntry.ended(json: r.json) : [] }
         if r.id.hasPrefix("osession:"), r.ok {

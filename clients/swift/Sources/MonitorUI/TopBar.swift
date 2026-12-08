@@ -41,7 +41,7 @@ struct TopBar: View {
         .background(theme.surface)
         .onPreferenceChange(Probe.self) { onProbe?($0) }
         .sheet(isPresented: $adding) { AddTaskSheet(model: model, isPresented: $adding) }
-        .sheet(isPresented: $improving) { ImproveSheet(model: model, isPresented: $improving) }
+        .sheet(isPresented: $improving) { ImprovePopup(model: model, isPresented: $improving) }
         #if os(macOS)
         .sheet(isPresented: Binding(get: { model.addProject != nil }, set: { if !$0 { model.closeAddProject() } })) {
             AddProjectSheet(model: model)
