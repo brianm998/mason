@@ -35,7 +35,7 @@ fun MonitorModel.sidebarEntries(): List<SidebarEntry> = buildList {
     }
     add(SidebarEntry.Rule)
     add(SidebarEntry.PageLink("Landing", Page.Landing))
-    add(SidebarEntry.PageLink("LLM usage", Page.Usage))
+    add(SidebarEntry.PageLink("Providers", Page.Usage))
     add(SidebarEntry.PageLink("Pipeline", Page.Pipeline))
     add(SidebarEntry.PageLink("Health", Page.Health))
     add(SidebarEntry.PageLink("Settings", Page.Settings))
