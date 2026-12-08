@@ -243,6 +243,37 @@ pub fn held_fallback(
         .map(|a| a.name.clone())
 }
 
+/// Why `a` cannot take the request now, or `None` when it can.
+fn skip_reason(
+    a: &Account,
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+) -> Option<String> {
+    if let Some(why) = structural_skip(a, req) {
+        return Some(why);
+    }
+    let st = states.get(&a.name).cloned().unwrap_or_default();
+    let at = st
+        .free_at
+        .as_ref()
+        .map_or(String::new(), |t| format!("{FREE_AT}{t}"));
+    if let Some(h) = st.held {
+        return Some(format!("held: {h}{at}"));
+    }
+    if let Some(p) = st.paused {
+        return Some(format!("paused: {p}{at}"));
+    }
+    if st.free == 0 {
+        return Some("full: no free session".into());
+    }
+    // A project pinned to this account is the owner's own choice of it, not the proxy's:
+    // the policy only decides among accounts the proxy may pick.
+    if st.extra && req.policy == Policy::Spending && req.pin.as_deref() != Some(&a.name) {
+        return Some(SPENDING_SKIP.into());
+    }
+    None
+}
+
 pub fn select(
     accounts: &[Account],
     states: &BTreeMap<String, AccountState>,
@@ -250,40 +281,40 @@ pub fn select(
 ) -> Choice {
     let mut skipped: Vec<(String, String)> = vec![];
     for a in by_priority(accounts) {
-        let mut skip = |why: String| skipped.push((a.name.clone(), why));
-        if let Some(why) = structural_skip(a, req) {
-            skip(why);
-            continue;
+        match skip_reason(a, states, req) {
+            Some(why) => skipped.push((a.name.clone(), why)),
+            None => {
+                return Choice::Use {
+                    account: a.name.clone(),
+                    skipped,
+                }
+            }
         }
-        let st = states.get(&a.name).cloned().unwrap_or_default();
-        let at = st
-            .free_at
-            .as_ref()
-            .map_or(String::new(), |t| format!("{FREE_AT}{t}"));
-        if let Some(h) = st.held {
-            skip(format!("held: {h}{at}"));
-            continue;
-        }
-        if let Some(p) = st.paused {
-            skip(format!("paused: {p}{at}"));
-            continue;
-        }
-        if st.free == 0 {
-            skip("full: no free session".into());
-            continue;
-        }
-        // A project pinned to this account is the owner's own choice of it, not the proxy's:
-        // the policy only decides among accounts the proxy may pick.
-        if st.extra && req.policy == Policy::Spending && req.pin.as_deref() != Some(&a.name) {
-            skip(SPENDING_SKIP.into());
-            continue;
-        }
-        return Choice::Use {
-            account: a.name.clone(),
-            skipped,
-        };
     }
     Choice::Wait { skipped }
+}
+
+/// The accounts of the same priority as `chosen` that could also have taken the request, in
+/// file order, `chosen` included. Task 2102 (shadow routing): this changes no choice, it only
+/// names the accounts a measured preference could have decided among.
+pub fn equal_priority_peers(
+    accounts: &[Account],
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+    chosen: &str,
+) -> Vec<String> {
+    let Some(prio) = accounts
+        .iter()
+        .find(|a| a.name == chosen)
+        .map(|a| a.priority)
+    else {
+        return vec![];
+    };
+    accounts
+        .iter()
+        .filter(|a| a.priority == prio && skip_reason(a, states, req).is_none())
+        .map(|a| a.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -557,5 +588,24 @@ mod tests {
         let c = select(&three(), &BTreeMap::new(), &req());
         assert_eq!(c.account(), None);
         assert_eq!(c.skipped().len(), 3);
+    }
+    #[test]
+    fn equal_priority_peers_are_the_usable_accounts_of_the_chosen_priority_and_change_no_choice() {
+        let accounts = vec![
+            acct("a", Some(1), Tier::Frontier),
+            acct("b", Some(1), Tier::Frontier),
+            acct("c", Some(1), Tier::Frontier),
+            acct("d", Some(2), Tier::Frontier),
+        ];
+        // `c` has no free session: it is not a peer.
+        let mut st = free(&["a", "b", "d"]);
+        st.insert("c".into(), AccountState::default());
+        let before = select(&accounts, &st, &req());
+        assert_eq!(before.account(), Some("a"));
+        let peers = equal_priority_peers(&accounts, &st, &req(), "a");
+        assert_eq!(peers, ["a", "b"]);
+        assert_eq!(equal_priority_peers(&accounts, &st, &req(), "d"), ["d"]);
+        assert!(equal_priority_peers(&accounts, &st, &req(), "nope").is_empty());
+        assert_eq!(select(&accounts, &st, &req()).account(), before.account());
     }
 }

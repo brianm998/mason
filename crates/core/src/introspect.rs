@@ -126,7 +126,7 @@ pub fn is_no_result(reason: &str) -> bool {
 // ---- metrics ------------------------------------------------------------------------------
 
 /// Every metric a finding may name.
-pub const METRICS: [&str; 8] = [
+pub const METRICS: [&str; 9] = [
     "retry_loop_rate",
     "no_result_rate",
     "repeat_failure_rate",
@@ -135,6 +135,7 @@ pub const METRICS: [&str; 8] = [
     "landing_idle_ms",
     "expired_switches",
     "interventions_per_landed",
+    "correction_recurrence",
 ];
 
 pub fn known_metric(m: &str) -> bool {
@@ -175,6 +176,28 @@ pub struct Stats {
     pub wait_by: std::collections::BTreeMap<String, u64>,
     /// The `compile` slot count in force now, if known.
     pub compile_cap: Option<u64>,
+    /// Task 2102: the texts of the owner's corrections in the window (retry notes, rejection and
+    /// cancel reasons), for `correction_recurrence`.
+    pub corrections: Vec<String>,
+    /// The source keys of the lesson being judged: what its corrections said.
+    pub keys: Vec<String>,
+}
+
+/// Whether a correction says what a lesson's source key says: the key, lower case and with
+/// its words in order, is part of the correction. A key with no letters or digits matches nothing.
+pub fn correction_matches(text: &str, keys: &[String]) -> bool {
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let t = norm(text);
+    keys.iter().any(|k| {
+        let k = norm(k);
+        !k.is_empty() && t.contains(&k)
+    })
 }
 
 /// `a slot 70%, the owner 20%, ...`, largest first, at most five.
@@ -253,6 +276,17 @@ pub fn measure(metric: &str, s: &Stats) -> Option<Measure> {
             den: s.landed as f64,
             n: s.landed,
         }),
+        // Corrections that say what a lesson says, per landed task: a lesson works when the
+        // owner stops making the correction it was written from.
+        "correction_recurrence" => Some(Measure {
+            num: s
+                .corrections
+                .iter()
+                .filter(|c| correction_matches(c, &s.keys))
+                .count() as f64,
+            den: s.landed as f64,
+            n: s.landed,
+        }),
         _ => None,
     }
 }
@@ -324,6 +358,8 @@ pub struct Finding {
     /// `[proposals.introspection]` table decide proposed or queued.
     pub impact: crate::proposal::Impact,
     pub cost: crate::proposal::Cost,
+    /// The corrections a lesson answers (task 2102); empty for any other finding.
+    pub source_keys: Vec<String>,
 }
 
 /// What a detector's rule estimates for its findings. Until a rule has a basis for a cheaper
@@ -352,7 +388,8 @@ impl Finding {
                 CATEGORIES.join(", ")
             ));
         }
-        let optional = review && self.metric.is_empty();
+        let optional =
+            (review || FOLLOW_UPS.contains(&self.rule.as_str())) && self.metric.is_empty();
         if !optional && !known_metric(&self.metric) {
             return Err(format!(
                 "unknown metric {:?}: name one of {}",
@@ -363,6 +400,9 @@ impl Finding {
         Ok(())
     }
 }
+
+/// Findings the daemon files from its own totals (task 2102); they name no metric.
+pub const FOLLOW_UPS: [&str; 2] = ["rule_expiry", "eval_case"];
 
 /// Where a rule points a reader, so a proposal's evidence names a file.
 fn pointer(rule: &str) -> &'static str {
@@ -419,6 +459,7 @@ pub fn detect(project: &str, s: &Stats, f: &Facts, t: &Thresholds) -> Vec<Findin
         before,
         impact: estimate(rule).0,
         cost: estimate(rule).1,
+        source_keys: vec![],
     };
 
     // A retry loop on a permanent error: the same permanent failure retried again and again.
@@ -798,7 +839,12 @@ pub struct Draft {
     pub severity: String,
     /// `small` or `large`; empty means large.
     pub cost: String,
+    /// A lesson: phrases its source corrections have in common (task 2102).
+    pub source_keys: Vec<String>,
 }
+
+/// At most this many source keys are kept on a finding.
+pub const MAX_KEYS: usize = 6;
 
 /// Turn the review's drafts into findings; every one that fails its check is refused, with
 /// the reason, and nothing from it is kept.
@@ -844,6 +890,13 @@ pub fn accept_drafts(project: &str, drafts: &[Draft]) -> (Vec<Finding>, Vec<(Str
             before: None,
             impact,
             cost,
+            source_keys: d
+                .source_keys
+                .iter()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .take(MAX_KEYS)
+                .collect(),
         };
         match f.check() {
             Ok(()) => ok.push(f),
@@ -864,6 +917,91 @@ pub fn sample_for_review(id: u64, percent: u32, unsure: bool) -> bool {
     }
     let h = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
     (h % 100) < u64::from(percent.min(100))
+}
+
+// ---- what the pipeline learns (task 2102) -------------------------------------------------
+
+/// How long a rule may go without a hit before it is proposed for removal.
+pub const RULE_IDLE_MS: u64 = 30 * 24 * 3_600_000;
+/// Blocks of one rule before the owner's overrides of it count.
+pub const MIN_BLOCKS: u64 = 3;
+
+/// What was recorded about one rule in the window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleUse {
+    pub id: String,
+    /// Hits of any action in the window.
+    pub hits: u64,
+    /// Hits that blocked an edit, and how many of those the owner then wrote against in a
+    /// retry note that names the rule.
+    pub blocks: u64,
+    pub overridden: u64,
+}
+
+/// Rules to propose removing, each with the reason. `observed_ms` is how long rule hits have
+/// been recorded: a rule is not called idle on less than [`RULE_IDLE_MS`] of history.
+pub fn rules_to_retire(uses: &[RuleUse], observed_ms: u64) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for u in uses {
+        if u.hits == 0 && observed_ms >= RULE_IDLE_MS {
+            out.push((u.id.clone(), "it had no hits in 30 days".to_string()));
+        } else if u.blocks >= MIN_BLOCKS && u.overridden * 2 >= u.blocks {
+            out.push((
+                u.id.clone(),
+                format!(
+                    "{} of its {} blocks were overridden by the owner's retry notes",
+                    u.overridden, u.blocks
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// How far the critic's estimates were from the working time that followed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EstimateError {
+    pub n: u64,
+    /// Mean of (actual - predicted) minutes: positive means the critic was too optimistic.
+    pub mean_error_min: f64,
+    /// Mean of |actual - predicted| minutes.
+    pub mean_abs_error_min: f64,
+}
+
+/// The error of `(predicted, actual)` minute pairs; `None` when there are none.
+pub fn estimate_error(pairs: &[(f64, f64)]) -> Option<EstimateError> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let n = pairs.len() as f64;
+    Some(EstimateError {
+        n: pairs.len() as u64,
+        mean_error_min: pairs.iter().map(|(p, a)| a - p).sum::<f64>() / n,
+        mean_abs_error_min: pairs.iter().map(|(p, a)| (a - p).abs()).sum::<f64>() / n,
+    })
+}
+
+impl EstimateError {
+    pub fn sentence(&self) -> String {
+        format!(
+            "critic estimates: {} task(s), off by {:.0} min on average ({}{:.0} min, {})",
+            self.n,
+            self.mean_abs_error_min,
+            if self.mean_error_min >= 0.0 { "+" } else { "" },
+            self.mean_error_min,
+            if self.mean_error_min >= 0.0 {
+                "tasks took longer than predicted"
+            } else {
+                "tasks took less than predicted"
+            }
+        )
+    }
+}
+
+/// The share of shadow routing choices where the measured preference agreed with the choice
+/// made; `None` when none were logged.
+pub fn agreement_rate(agreed: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| agreed as f64 / total as f64)
 }
 
 #[cfg(test)]
@@ -1221,6 +1359,7 @@ mod tests {
             metric: "wait_share".into(),
             severity: sev.into(),
             cost: cost.into(),
+            ..Default::default()
         };
         let (ok, refused) = accept_drafts("p", &[d("", ""), d("low", "small")]);
         assert!(refused.is_empty());
@@ -1230,6 +1369,106 @@ mod tests {
         assert!(ok.is_empty());
         assert!(refused[0].1.contains("severity"), "{refused:?}");
         assert!(refused[1].1.contains("cost"), "{refused:?}");
+    }
+
+    #[test]
+    fn a_correction_matches_a_lesson_key_by_its_words() {
+        let keys = vec!["Run cargo fmt".to_string()];
+        assert!(correction_matches(
+            "please, run  cargo-fmt before you submit",
+            &keys
+        ));
+        assert!(!correction_matches("run clippy", &keys));
+        assert!(!correction_matches(
+            "anything",
+            &["".to_string(), "--".to_string()]
+        ));
+    }
+
+    #[test]
+    fn correction_recurrence_counts_matching_corrections_per_landed_task() {
+        let s = Stats {
+            landed: 4,
+            corrections: vec![
+                "run cargo fmt".into(),
+                "use tabs".into(),
+                "Run cargo fmt!".into(),
+            ],
+            keys: vec!["cargo fmt".into()],
+            ..Default::default()
+        };
+        let m = measure("correction_recurrence", &s).unwrap();
+        assert_eq!((m.num, m.den, m.n), (2.0, 4.0, 4));
+        assert!(known_metric("correction_recurrence"));
+        let after = Stats {
+            corrections: vec![],
+            ..s.clone()
+        };
+        let v = verdict(Some(m), measure("correction_recurrence", &after), 3);
+        assert!(matches!(v, Verdict::Worked { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn a_lesson_that_did_not_cut_its_corrections_did_not_help() {
+        let mk = |n: usize| Stats {
+            landed: 4,
+            corrections: vec!["run cargo fmt".to_string(); n],
+            keys: vec!["cargo fmt".into()],
+            ..Default::default()
+        };
+        let v = verdict(
+            measure("correction_recurrence", &mk(2)),
+            measure("correction_recurrence", &mk(2)),
+            3,
+        );
+        assert!(matches!(v, Verdict::DidntHelp { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn idle_and_overridden_rules_are_retired_but_not_on_short_history() {
+        let uses = vec![
+            RuleUse {
+                id: "idle".into(),
+                ..Default::default()
+            },
+            RuleUse {
+                id: "busy".into(),
+                hits: 5,
+                blocks: 1,
+                overridden: 0,
+            },
+            RuleUse {
+                id: "ignored".into(),
+                hits: 4,
+                blocks: 4,
+                overridden: 3,
+            },
+            RuleUse {
+                id: "few".into(),
+                hits: 2,
+                blocks: 2,
+                overridden: 2,
+            },
+        ];
+        let ids = |v: Vec<(String, String)>| v.into_iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(
+            ids(rules_to_retire(&uses, RULE_IDLE_MS)),
+            ["idle", "ignored"]
+        );
+        assert_eq!(ids(rules_to_retire(&uses, RULE_IDLE_MS - 1)), ["ignored"]);
+    }
+
+    #[test]
+    fn the_estimate_error_is_the_mean_gap_between_predicted_and_actual() {
+        assert_eq!(estimate_error(&[]), None);
+        let e = estimate_error(&[(30.0, 50.0), (60.0, 50.0)]).unwrap();
+        assert_eq!(
+            (e.n, e.mean_error_min, e.mean_abs_error_min),
+            (2, 5.0, 15.0)
+        );
+        assert!(e.sentence().contains("longer than predicted"));
+        assert_eq!(agreement_rate(0, 0), None);
+        assert_eq!(agreement_rate(3, 4), Some(0.75));
     }
 
     #[test]

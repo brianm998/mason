@@ -5818,6 +5818,17 @@ fn provider_stats_text(r: &Value) -> String {
             out.push_str(&format!("  models as reported: {}\n", models.join(", ")));
         }
     }
+    let sh = &r["shadowRouting"];
+    if let Some(total) = sh["comparisons"].as_u64() {
+        out.push_str(&match sh["agreement_rate"].as_f64() {
+            Some(rate) => format!(
+                "Shadow routing: the measured preference agreed with the proxy's choice {} of {total} times ({:.0}%); it routes nothing.\n",
+                sh["agreed"].as_u64().unwrap_or(0),
+                rate * 100.0
+            ),
+            None => "Shadow routing: no comparison yet (needs two accounts of the same priority with landed tasks); it routes nothing.\n".to_string(),
+        });
+    }
     out
 }
 
