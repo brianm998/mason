@@ -18,14 +18,19 @@ use mason_adapter_api::contract::{tool_spec, StepKind};
 use mason_platform::net::UnixStream;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Calls answered `pipeline controller unavailable` since the controller was last reached, and
+/// how long they waited for it, in ms: sent with the next call that connects (#2088).
+static UNAVAILABLE_CALLS: AtomicU64 = AtomicU64::new(0);
+static UNAVAILABLE_MS: AtomicU64 = AtomicU64::new(0);
 
 /// How long a `run_check` waits for a controller that went away mid-check.
 const CHECK_RECONNECT: Duration = Duration::from_secs(180);
 
 /// A new id for a tool call: this process, the clock and a count.
 fn call_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -99,11 +104,21 @@ fn forward_with(
     // How long to keep trying, counted from `since`.
     let mut base = retry;
     let mut since = (env.now)();
+    let began = since;
     loop {
         match UnixStream::connect(sock) {
             Ok(mut s) => {
-                writeln!(s, "{}", json!({"tool": tool, "args": args}))
-                    .map_err(|e| e.to_string())?;
+                let mut req = json!({"tool": tool, "args": args});
+                // Calls that found the controller away are reported with the next one that
+                // reaches it, so a takeover's cost can count them (#2088).
+                let (calls, down_ms) = (
+                    UNAVAILABLE_CALLS.swap(0, Ordering::SeqCst),
+                    UNAVAILABLE_MS.swap(0, Ordering::SeqCst),
+                );
+                if calls > 0 {
+                    req["unavailable"] = json!({"calls": calls, "down_ms": down_ms});
+                }
+                writeln!(s, "{req}").map_err(|e| e.to_string())?;
                 let mut line = String::new();
                 let read = BufReader::new(s).read_line(&mut line);
                 if read.is_err() || line.is_empty() {
@@ -133,6 +148,11 @@ fn forward_with(
                     base
                 };
                 if (env.now)().saturating_sub(since) >= window {
+                    UNAVAILABLE_CALLS.fetch_add(1, Ordering::SeqCst);
+                    UNAVAILABLE_MS.fetch_add(
+                        (env.now)().saturating_sub(began).as_millis() as u64,
+                        Ordering::SeqCst,
+                    );
                     return Err(format!("pipeline controller unavailable: {e}"));
                 }
                 (env.sleep)(Duration::from_millis(200));

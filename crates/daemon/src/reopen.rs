@@ -143,6 +143,7 @@ pub fn on_start(d: &Arc<Daemon>, pid: ProjectId, project: &str) {
 }
 
 fn abandon_one(d: &Arc<Daemon>, b: &BatchRow, why: &str, now: u64) {
+    crate::takeover_cost::batch(d, b.id, "abandoned", why);
     let _ = d.store.abandon_batch(
         b.id,
         &format!("the daemon restarted; {why}; its tasks were queued again"),
@@ -167,6 +168,12 @@ pub fn abandon_unreopenable(d: &Arc<Daemon>, project: &str, now: u64) {
 
 /// Abandon an offered batch that cannot be reopened, saying why.
 pub fn give_up(d: &Arc<Daemon>, o: &Offer, why: &str) {
+    crate::takeover_cost::batch(
+        d,
+        o.batch,
+        "abandoned",
+        &format!("could not be reopened: {why}"),
+    );
     let _ = d.store.abandon_batch(
         o.batch,
         &format!(

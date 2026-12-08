@@ -132,6 +132,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         v["triage"] = crate::triage::view(d, t.id.0);
         v["owner_notes"] = json!(crate::ownernotes::list(&d.task_dir(t.id)));
         v["refine"] = crate::refine::view(d, t);
+        v["reply_wait"] = crate::replies::view(d, t, crate::daemon::now_ms());
         v["review_findings"] = json!(crate::reviewfindings::lines(&d.task_dir(t.id)));
         v["review_rounds"] = json!(crate::reviewrounds::lines(&d.task_dir(t.id)));
         v["review_cap"] = crate::reviewcap::view(d, t);
@@ -1414,7 +1415,14 @@ async fn owner_note_add(
                             ..Default::default()
                         };
                         match adapter.mirror(&item, &text) {
-                            Ok(()) => posted = json!(true),
+                            Ok(()) => {
+                                posted = json!(true);
+                                // The reporter is asked: the task waits for the answer.
+                                crate::replies::start_wait(
+                                    &d2.task_dir(TaskId(id)),
+                                    crate::daemon::now_ms(),
+                                );
+                            }
                             Err(e) => tracing::warn!(task = id, "posting the note failed: {e}"),
                         }
                     }
@@ -1506,11 +1514,29 @@ async fn releases_secrets(
     Ok(Json(v))
 }
 
+/// The reason a request body gives, when the `x-mason-reason` header (which the intervention
+/// already records) did not carry it.
+fn body_reason(headers: &axum::http::HeaderMap, body: Option<&Json<Value>>) -> Option<String> {
+    let in_header = headers
+        .get("x-mason-reason")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    if in_header {
+        return None;
+    }
+    body.and_then(|b| b["reason"].as_str())
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+}
+
 async fn cancel(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     body: Option<Json<Value>>,
 ) -> Res {
+    let extra = body_reason(&headers, body.as_ref());
+    let who = who_of(&headers);
     let delete = body.is_some_and(|b| b["delete_branch"].as_bool().unwrap_or(false));
     let d2 = d.clone();
     d.pool
@@ -1519,7 +1545,11 @@ async fn cancel(
                 task: TaskId(id),
                 delete_branch: delete,
             })
-            .map_err(store_err)
+            .map_err(store_err)?;
+            if let Some(r) = extra {
+                crate::attention::intervene(&d2, "cancel_reason", Some(TaskId(id)), &who, "", &r);
+            }
+            Ok(())
         })
         .await
         .map_err(pool_err)??;
@@ -1703,6 +1733,9 @@ pub fn retry_task(
         // daemon's own retries and diagnoses are not decisions.
         if !ask.auto {
             crate::ownernotes::append(&dir, crate::daemon::now_ms(), &step, m);
+            // The task's directory goes when it lands; the store keeps the note (task 2101).
+            let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
+            crate::attention::intervene(d, "retry_note", Some(TaskId(id)), &who, &step, m.trim());
         }
     }
     // Before the task can join a batch again, so the batch cannot find the old red.
@@ -2073,9 +2106,13 @@ async fn reject(
         .and_then(|b| b["reason"].as_str())
         .unwrap_or("no reason given")
         .to_string();
+    let extra = body_reason(&headers, body.as_ref());
     let d2 = d.clone();
     d.pool
         .run(move || {
+            if let Some(r) = &extra {
+                crate::attention::intervene(&d2, "reject_reason", Some(TaskId(id)), &who, "", r);
+            }
             let w = d2.world().map_err(store_err)?;
             let t = w
                 .tasks
@@ -3363,6 +3400,35 @@ async fn update_start(
             }
         });
     Ok(Json(json!({"started": true})))
+}
+
+/// What the latest takeovers cost the work in flight (#2088).
+async fn update_takeovers(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let n: usize = q.get("limit").and_then(|a| a.parse().ok()).unwrap_or(30);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::takeover_cost::history_json(&d2, n))
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// One takeover with its detail.
+async fn update_takeover_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::takeover_cost::show_json(&d2, id))
+        .await
+        .map_err(pool_err)?;
+    match v {
+        Some(v) => Ok(Json(v)),
+        None => Err(fail(StatusCode::NOT_FOUND, format!("no takeover #{id}"))),
+    }
 }
 
 /// The owner has seen the rollback alert.
@@ -6363,6 +6429,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/hooks/github", post(github_hook))
         .route("/update", get(update_status).post(update_start))
         .route("/update/ack", post(update_ack))
+        .route("/update/takeovers", get(update_takeovers))
+        .route("/update/takeovers/{id}", get(update_takeover_show))
         .route("/update/now", post(update_now))
         .route("/update/monitor", post(monitor_update_start))
         .route("/update/monitor/cancel", post(monitor_update_cancel))

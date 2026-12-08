@@ -67,11 +67,22 @@ final class ReleasesTests: XCTestCase {
         XCTAssertEqual(Releases.statusDot(t[0]), .unconfigured)
     }
 
-    func testGearOpensThePipelineEditorOnlyWhenConfigured() {
+    func testGearOpensTheReleaseSettingsSheetOnlyWhenConfigured() {
         let m = MonitorModel()
         XCTAssertFalse(m.openReleaseSetup(.setupSettingUp))
         XCTAssertEqual(m.page, .home)
+        XCTAssertFalse(m.releaseSettingsOpen)
         XCTAssertTrue(m.openReleaseSetup(.setupConfigured))
+        XCTAssertTrue(m.releaseSettingsOpen)
+        XCTAssertEqual(m.page, .home, "the sheet opens, not the Pipeline page")
+    }
+
+    func testTheSheetLinksToTheReleaseTab() {
+        let m = MonitorModel()
+        m.openReleaseSetup(.setupConfigured)
+        m.openReleaseTab()
+        XCTAssertFalse(m.releaseSettingsOpen)
+        XCTAssertEqual(m.editorTabRequest, "Release")
         XCTAssertEqual(m.page, .pipeline)
     }
 
@@ -111,6 +122,24 @@ final class ReleasesTests: XCTestCase {
         s.id = 9; s.kind = "release-setup"; s.label = "Release setup: app"
         XCTAssertEqual(Releases.setupSession([s], project: "app"), 9)
         XCTAssertNil(Releases.setupSession([s], project: "other"))
+    }
+
+    func testTheNightlyTriggerBodyIsARegistrationChange() throws {
+        let t = ReleaseSettings.Triggers(train: "app", at: "02:30", whenDrained: true, settle: "15m", minGap: "")
+        XCTAssertTrue(ReleaseSettings.canSave(t))
+        XCTAssertFalse(ReleaseSettings.canSave(ReleaseSettings.Triggers()))
+        let preview = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ReleaseSettings.body(t, preview: true).utf8)) as? [String: Any])
+        XCTAssertEqual(preview["preview"] as? Bool, true)
+        XCTAssertNil(preview["confirm"])
+        let set = try XCTUnwrap(preview["set"] as? [String: Any])
+        XCTAssertEqual(set["schedule.release-app.kind"] as? String, "release")
+        XCTAssertEqual(set["schedule.release-app.at"] as? String, "02:30")
+        XCTAssertEqual(set["schedule.release-app.when_drained"] as? Bool, true)
+        XCTAssertEqual(set["schedule.release-app.settle"] as? String, "15m")
+        XCTAssertTrue(set["schedule.release-app.min_gap"] is NSNull)
+        let save = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ReleaseSettings.body(t, preview: false).utf8)) as? [String: Any])
+        XCTAssertEqual(save["confirm"] as? Bool, true)
+        XCTAssertEqual(ReleaseSettings.diff(json: "{\"result\":\"preview\",\"diff\":\"+at\"}"), "+at")
     }
 
     func testCountsAndPublishedLine() throws {

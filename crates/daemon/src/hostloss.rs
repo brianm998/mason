@@ -251,6 +251,7 @@ pub fn record_as(
     };
     tracing::warn!(task = row.task, host = %row.host_id, "step host lost: {}", row.detail);
     let _ = d.store.record_host_loss(row);
+    crate::takeover_cost::host_lost(d);
 }
 
 #[cfg(test)]
