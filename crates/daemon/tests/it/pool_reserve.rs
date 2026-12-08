@@ -57,3 +57,51 @@ fn a_small_step_passes_a_stuck_big_request_after_the_reservation_lapses() {
     });
     b.lease_close(check);
 }
+
+/// #2109: a pool kept full by 1-unit requests still grants a 4-unit request, because it
+/// reserves again after the lapse. Waits for events, not durations.
+#[test]
+fn a_four_unit_request_is_granted_in_a_pool_of_single_unit_requests() {
+    let dir = std::env::temp_dir().join(format!("mason-pool-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = mason_daemon::sched::parse_resource_cfg(
+        "[pools]\ngha = 8\n[order]\npool_reserve_max_s = 1\n",
+    )
+    .unwrap();
+    let b = Broker::new(
+        dir.join("locks"),
+        dir.join("limits.kv"),
+        &cfg,
+        10,
+        FakeCpu::new(0),
+        &mason_daemon::providers::default_accounts(),
+    )
+    .unwrap();
+    let mut singles: Vec<u64> = (0..8)
+        .map(|i| b.lease_open(&format!("check {i}"), &gha(1)))
+        .collect();
+    for id in &singles {
+        assert!(granted(&b, *id));
+    }
+    let big = b.lease_open("test step", &gha(4));
+    // Each time a single finishes, another asks; the big one must still get its turn.
+    let mut next = 8;
+    let mut done = false;
+    for _ in 0..400 {
+        if granted(&b, big) {
+            done = true;
+            break;
+        }
+        let id = singles.remove(0);
+        if granted(&b, id) {
+            b.lease_close(id);
+        } else {
+            singles.push(id);
+        }
+        singles.push(b.lease_open(&format!("check {next}"), &gha(1)));
+        next += 1;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(done, "the 4-unit request was starved");
+}
