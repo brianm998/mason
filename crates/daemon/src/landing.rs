@@ -3942,7 +3942,7 @@ impl Runner {
             };
             let legacy = self.legacy_cmd(&def);
             let wt_for_cmd = int_wt.clone();
-            let mut verify_moved = |moved: &[String]| -> bool {
+            let verify_moved = |moved: &[String]| -> bool {
                 if force || self.forced() {
                     return true;
                 }
