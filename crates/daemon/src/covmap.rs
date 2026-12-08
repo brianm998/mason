@@ -1490,6 +1490,19 @@ fn covmap_spec(
     spec
 }
 
+/// The last `n` non-empty lines of a run's log, as ": a | b | c" (empty for no output).
+fn log_tail(output: &str, n: usize) -> String {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(": {}", lines[lines.len().saturating_sub(n)..].join(" | "))
+}
+
 /// The map a finished run left in the checkout `cwd`: its shards, put together.
 fn read_map(out: crate::remote::Outcome, cwd: &Path, tip: &str) -> Result<CoverageMap, String> {
     let f = match out {
@@ -1497,7 +1510,11 @@ fn read_map(out: crate::remote::Outcome, cwd: &Path, tip: &str) -> Result<Covera
         crate::remote::Outcome::Stopped(_) => return Err("stopped".into()),
     };
     if f.code != 0 {
-        return Err(format!("the covmap run exited {}", f.code));
+        return Err(format!(
+            "the covmap run exited {}{}",
+            f.code,
+            log_tail(&f.output, 5)
+        ));
     }
     let files = result_files(cwd);
     if files.is_empty() {
@@ -1601,7 +1618,7 @@ impl RunState {
 
     /// The alert text once [`ALERT_AFTER`] runs failed in a row; `made_at` is the age base of the
     /// map on disk.
-    pub fn alert(&self, made_at: Option<u64>, now: u64) -> Option<String> {
+    pub fn alert(&self, project: &str, made_at: Option<u64>, now: u64) -> Option<String> {
         if self.failures < ALERT_AFTER {
             return None;
         }
@@ -1613,8 +1630,9 @@ impl RunState {
             None => "there is no map on disk".to_string(),
         };
         Some(format!(
-            "The coverage map could not be made {} times in a row ({}); {age}, so test selection \
-             runs whole every test binary the map does not cover. The next try is in {} s.",
+            "The coverage map of project {project} could not be made {} times in a row ({}); {age}, \
+             so test selection runs whole every test binary the map does not cover. The next try \
+             is in {} s.",
             self.failures,
             self.last_error,
             (self.last_fail + self.backoff_secs()).saturating_sub(now)
@@ -1645,8 +1663,13 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
         .ok()
         .and_then(|t| CoverageMap::decode(&t))
         .map(|m| m.made_at);
+    let project = d
+        .projects()
+        .into_values()
+        .find(|p| maps_project(p))
+        .map_or("mason".to_string(), |p| p.id.clone());
     load_state(&dir)
-        .alert(made, now_secs())
+        .alert(&project, made, now_secs())
         .map(|t| ("covmap".to_string(), "covmap".to_string(), t))
         .into_iter()
         .collect()
@@ -1729,6 +1752,35 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Does the one map describe this project? Only MASON's own workspace (`[self]`) has one.
+fn maps_project(p: &crate::config::ProjectCfg) -> bool {
+    p.self_cfg.is_some()
+}
+
+/// The marker saying the state file was cleaned of runs of other projects (#2005).
+fn cleaned_marker(dir: &Path) -> PathBuf {
+    dir.join("state-per-project")
+}
+
+/// On the first pass after the fix, forget failures recorded while every project's run counted
+/// against the one state: they were not the map's own, and held its back-off.
+fn clear_foreign_failures(dir: &Path) {
+    let marker = cleaned_marker(dir);
+    if marker.exists() {
+        return;
+    }
+    let mut st = load_state(dir);
+    if st.failures > 0 || st.out_since > 0 {
+        st.failures = 0;
+        st.last_fail = 0;
+        st.out_since = 0;
+        st.last_error.clear();
+        save_state(dir, &st);
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&marker, b"done\n");
+}
+
 /// One look at every project. Idle time only: no compile waiting, and a `test-suite` slot taken
 /// as work behind every task.
 pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
@@ -1736,9 +1788,15 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
     let Some(dir) = DIR.get().cloned() else {
         return;
     };
+    clear_foreign_failures(&dir);
     for (pid, p) in d.projects() {
         if d.is_shutting_down() {
             return;
+        }
+        // The map is of MASON's own workspace: no other project's run is made, leased or
+        // recorded in the shared state (#2005).
+        if !maps_project(p) {
+            continue;
         }
         let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
             continue;
@@ -2643,18 +2701,72 @@ mod tests {
                 1000 + u64::from(i),
                 Err("timed out after 118 minutes".into()),
             );
-            assert_eq!(s.alert(Some(0), 2000), None);
+            assert_eq!(s.alert("mason", Some(0), 2000), None);
         }
         s.ended(1002, Err("timed out after 118 minutes".into()));
-        let t = s.alert(Some(1), 1 + 3 * 86_400).unwrap();
+        let t = s.alert("mason", Some(1), 1 + 3 * 86_400).unwrap();
         assert!(
             t.contains("3 times in a row") && t.contains("timed out after 118"),
             "{t}"
         );
         assert!(t.contains("72h"), "{t}");
-        assert!(s.alert(None, 1002).unwrap().contains("no map on disk"));
+        assert!(s
+            .alert("mason", None, 1002)
+            .unwrap()
+            .contains("no map on disk"));
         s.ended(1003, Ok(()));
-        assert_eq!(s.alert(None, 1003), None);
+        assert_eq!(s.alert("mason", None, 1003), None);
+    }
+
+    #[test]
+    fn only_the_self_project_has_a_map() {
+        let own = crate::config::parse_project(
+            "mason",
+            "path = \"/tmp/m\"\nbase = \"develop\"\ntest = \"true\"\n[self]\n",
+        )
+        .unwrap();
+        let other = crate::config::parse_project(
+            "trd",
+            "path = \"/tmp/t\"\nbase = \"main\"\ntest = \"true\"\n",
+        )
+        .unwrap();
+        assert!(maps_project(&own));
+        assert!(!maps_project(&other));
+    }
+
+    #[test]
+    fn old_failures_are_cleared_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = RunState::default();
+        for _ in 0..3 {
+            s.ended(5, Err("x".into()));
+        }
+        save_state(d.path(), &s);
+        clear_foreign_failures(d.path());
+        assert_eq!(load_state(d.path()), RunState::default());
+        note(d.path(), &Made::Failed("own".into()));
+        clear_foreign_failures(d.path());
+        assert_eq!(load_state(d.path()).failures, 1, "cleared only once");
+    }
+
+    #[test]
+    fn the_alert_names_the_project_and_the_log_tail() {
+        let out = "a\n\nb\nc\nd\ne\nerror: could not find `Cargo.toml` in /x/trd-slot-1\n";
+        let t = log_tail(out, 5);
+        assert!(
+            t.starts_with(": b | c | d | e | error: could not find"),
+            "{t}"
+        );
+        assert_eq!(log_tail("", 5), "");
+        let mut s = RunState::default();
+        for _ in 0..ALERT_AFTER {
+            s.ended(1, Err(format!("the covmap run exited 101{t}")));
+        }
+        let a = s.alert("mason", Some(0), 10).unwrap();
+        assert!(
+            a.contains("project mason") && a.contains("could not find `Cargo.toml`"),
+            "{a}"
+        );
     }
 
     #[test]
