@@ -160,6 +160,9 @@ pub struct TaskFact {
     /// A land-step task that only waits its turn: queued behind another batch, or held by a
     /// takeover drain or the network. It posts no progress; the landing findings judge the queue.
     pub queued_to_land: bool,
+    /// `queued_to_land` because a takeover drain or the network holds the queue, not because no
+    /// batch has formed: stuck:landing-queue leaves it alone.
+    pub queue_held: bool,
     /// A land batch in `verifying` or `red` (running suites): its silent host is judged
     /// against `suites_silent_ms`.
     pub suites_running: bool,
@@ -581,7 +584,9 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 .saturating_sub(ci_progress);
             let too_long = working > long && !t.pool_wait;
             let too_many = rounds > l.checks_max;
-            if (too_long || too_many) && !frozen {
+            // A landing queued to land waits for the next batch, which cannot form while the
+            // GitHub pool is full (#2057); stuck:landing-queue judges that wait.
+            if (too_long || too_many) && !frozen && !t.queued_to_land {
                 let mut ev = vec![
                     format!(
                         "in {} {} min, of which {} min waiting for capacity (a GitHub runner, a node or a slot); working {} min, limit {} min",
@@ -630,7 +635,36 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 None if t.state == "landing" => l.long_landing_min_ms.max(l.stuck_min_ms),
                 None => l.stuck_min_ms,
             };
-            if t.in_state_ms > limit && t.silent_ms >= l.stuck_min_ms && !t.pool_wait && !frozen {
+            if t.queued_to_land
+                && !t.queue_held
+                && t.state == "landing"
+                && t.in_state_ms > limit
+                && t.silent_ms >= l.stuck_min_ms
+                && !t.pool_wait
+                && !frozen
+            {
+                out.push(f(
+                    format!("stuck:landing-queue:{}", t.id),
+                    "stuck",
+                    Severity::Warn,
+                    format!(
+                        "#{} has waited to land for {} min with no batch forming (limit {} min)",
+                        t.id,
+                        mins(t.in_state_ms),
+                        mins(limit)
+                    ),
+                    vec![format!(
+                        "queued to land, no progress for {} min",
+                        mins(t.silent_ms)
+                    )],
+                ));
+            }
+            if t.in_state_ms > limit
+                && t.silent_ms >= l.stuck_min_ms
+                && !t.pool_wait
+                && !frozen
+                && !t.queued_to_land
+            {
                 let (usual, why) = match t.typical_hi_ms {
                     Some(hi) => (
                         format!("usually at most {} min", mins(hi)),
@@ -1070,6 +1104,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
         };
@@ -1126,6 +1161,7 @@ mod tests {
                 capacity_wait_ms: capacity_min * MIN,
                 held: false,
                 queued_to_land: false,
+                queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
             }],
@@ -1240,6 +1276,7 @@ mod tests {
                 capacity_wait_ms: 0,
                 held: false,
                 queued_to_land: false,
+                queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
             }],
@@ -1293,6 +1330,7 @@ mod tests {
                 capacity_wait_ms: 0,
                 held: false,
                 queued_to_land: false,
+                queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
             }],
@@ -1318,6 +1356,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
         };
@@ -1415,6 +1454,40 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_queued_to_land_is_judged_by_the_landing_queue_finding() {
+        let mut t = TaskFact {
+            id: 9,
+            state: "landing".into(),
+            is_step: true,
+            in_state_ms: 12 * H,
+            silent_ms: 12 * H,
+            queued_to_land: true,
+            ..Default::default()
+        };
+        let run = |t: &TaskFact| {
+            keys(&judge(
+                &Facts {
+                    tasks: vec![t.clone()],
+                    ..Default::default()
+                },
+                &l(),
+            ))
+        };
+        let k = run(&t);
+        assert!(!k.contains(&"stuck:task:9".to_string()));
+        assert!(!k.contains(&"stuck:long:9".to_string()));
+        assert!(k.contains(&"stuck:landing-queue:9".to_string()));
+        t.queue_held = true;
+        assert!(!run(&t).contains(&"stuck:landing-queue:9".to_string()));
+        t.queue_held = false;
+        t.queued_to_land = false;
+        let k = run(&t);
+        assert!(k.contains(&"stuck:task:9".to_string()));
+        assert!(k.contains(&"stuck:long:9".to_string()));
+        assert!(!k.contains(&"stuck:landing-queue:9".to_string()));
+    }
+
+    #[test]
     fn a_land_step_running_suites_is_judged_by_the_suites_limit() {
         let mk = |suites_running: bool| TaskFact {
             id: 9,
@@ -1461,6 +1534,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
         };
@@ -1501,6 +1575,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
         };
@@ -1648,6 +1723,7 @@ mod tests {
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
+            queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
         }

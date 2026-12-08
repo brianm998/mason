@@ -288,6 +288,8 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             x.tasks.push(TaskFact {
                 id: t.id.0,
                 queued_to_land,
+                queue_held: t.state == State::Landing
+                    && (d.landing.draining() || d.landing.offline(t.project)),
                 suites_running,
                 state: mason_store::state_name(t.state).to_string(),
                 is_step: true,
@@ -328,6 +330,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     capacity_wait_ms: 0,
                     held: false,
                     queued_to_land: false,
+                    queue_held: false,
                     suites_running: false,
                     ci_progress_ms: 0,
                 });
