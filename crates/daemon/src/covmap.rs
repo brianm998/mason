@@ -2753,7 +2753,10 @@ mod tests {
     fn the_alert_names_the_project_and_the_log_tail() {
         let out = "a\n\nb\nc\nd\ne\nerror: could not find `Cargo.toml` in /x/trd-slot-1\n";
         let t = log_tail(out, 5);
-        assert!(t.starts_with(": c | d | e | error: could not find"), "{t}");
+        assert!(
+            t.starts_with(": b | c | d | e | error: could not find"),
+            "{t}"
+        );
         assert_eq!(log_tail("", 5), "");
         let mut s = RunState::default();
         for _ in 0..ALERT_AFTER {
