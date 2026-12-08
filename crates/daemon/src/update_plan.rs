@@ -1307,7 +1307,7 @@ pub fn spawn_planner(d: &Arc<Daemon>) {
         };
         tick(&d);
         drop(d);
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        crate::bg::sleep(std::time::Duration::from_secs(30));
         true
     });
 }

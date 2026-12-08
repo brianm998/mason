@@ -111,6 +111,31 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   when the provider can; otherwise, and always after `failed-before-upload`, a new build of
   the same version with the next build number. A pushed tag is never moved.
 
+### Assets, the visibility watcher and cleanup (task 1696)
+
+- **Workflows only upload.** MASON writes the draft and its notes (`create_draft`, #1695). A
+  workflow uploads its files to the draft that exists for the tag; it never creates a draft or
+  writes a body. A repo whose workflows each run `action-gh-release` (star has two) must point
+  them at the existing draft (`draft: true` with the tag), or they make a second one.
+- **Expected assets.** In the `draft` step the runner lists the draft's assets
+  (`ReleaseProvider::draft_assets`) and checks each `[train.assets] patterns` entry, with
+  `{version}`, `{build}` and `{train}` filled in (`*` and `?` are wildcards): a pattern no asset
+  matches fails the step and names it, and the build ends `failed-after-upload`. With
+  `require_signed`, every matched asset needs a `<name>.minisig` next to it, else the step fails
+  and names the asset. Each asset is recorded (`ReleaseAssetRecorded`): name, size, sha256, url.
+  A provider that cannot list assets (script, plugin) passes only a train that expects none.
+- **Never publish.** No code path publishes a release, edits `draft`, or marks one latest.
+- **Visibility watcher.** The `release-visibility` loop (every 300 s, `MASON_RELEASE_VISIBILITY_POLL_S`
+  overrides) asks the provider about every `draft` or `superseded` build of a configured train that
+  ended `ready` or `unconfirmed`. Published: the build is `public`, and every older `draft` build of
+  the train is `superseded`. Gone: `discarded`. A draft newer than the public build stays `draft`.
+  `public`, `failed` and `discarded` builds are never asked about.
+- **Cleanup.** `mason release cleanup <project> [--train T] [--yes]` (owner only; also
+  `POST /releases/cleanup` `{project, train?, confirm?}`, which a protocol `raw` command reaches)
+  lists the superseded drafts and, after confirmation, deletes each with `delete_draft`, asking the
+  forge again first: a release that is now published is kept and noted `public`. Nothing runs it
+  on a timer.
+
 ## Release contract
 
 A train must meet these items. The setup session's gap analysis walks this list.
@@ -237,6 +262,20 @@ and `mason release downloads <project> [--train T] [--by ...] [--release TAG] [-
 turn the download snapshots into totals per release and asset, a "before tracking began" figure,
 and UTC buckets by platform. History starts at the first snapshot; see decision 1786.
 
+## Announcements
+
+Optional, per train, in the project's registration file (not the repository):
+
+```
+[announce.<train>]
+webhook = "env:RELEASE_HOOK"   # or "file:/path"; a literal URL is refused
+ready = true                   # post when the build is ready for testers (default false)
+public = true                  # post when the build is recorded as public (default false)
+format = "text"                # "text" (Slack, Teams) or "discord"
+```
+
+One post per tag and kind (`announced.json` in the data directory). See decision 1826.
+
 ## Failures and the release-fix loop
 
 A build that ends red has a class: `gate-refused`, `build-red`, `signing`, `upload`,
@@ -246,3 +285,7 @@ ready, or the build is discarded. `[train.fix]` (`enabled`, default false; `atte
 at most 5) turns on a loop for `gate-refused` and `build-red`: one fix task per red build with the
 failing log, and after it lands one new build of the same version with the next build number.
 See decision 1825.
+
+## Release plans
+
+A plan (#1700, decision 1848) makes a build wait for chosen tasks: `mason release plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON]`. With `--start` (the default is `--ask`) the last member's landing starts the build through the same start as `mason release start`, with the same gates; with `--ask` it raises an "all landed: build now?" card. `plan add|drop|show|cancel` change and read it; `plan answer <plan> drop|wait|build` answers a card. A member that is cancelled, fails or is deferred raises one card. One open plan per train. A start the gates refuse becomes a card, not a build.

@@ -11,6 +11,8 @@
 //! `parse` refuses anything that would make a build public.
 
 pub mod accounting;
+pub mod announce;
+pub mod assets;
 pub mod config;
 pub mod downloads;
 pub mod failure;
@@ -21,6 +23,7 @@ pub mod secrets;
 pub mod tags;
 pub mod version;
 pub mod view;
+pub mod visibility;
 pub mod write;
 
 pub use config::{

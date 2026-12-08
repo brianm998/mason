@@ -197,7 +197,7 @@ pub struct Runtime {
 pub fn spawn(d: &Arc<Daemon>) {
     let every = d.cfg.schedule_tick;
     crate::bg::spawn_loop(d, "introspect", move |weak| {
-        std::thread::sleep(every);
+        crate::bg::sleep(every);
         let Some(d) = weak.upgrade() else {
             return false;
         };

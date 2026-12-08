@@ -1747,7 +1747,7 @@ pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
     set_dir(d.cfg.data_dir.join("covmap"));
     let mut first = true;
     crate::bg::spawn_loop(d, "covmap", move |weak| {
-        std::thread::sleep(if first {
+        crate::bg::sleep(if first {
             every.min(std::time::Duration::from_secs(300))
         } else {
             every

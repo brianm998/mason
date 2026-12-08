@@ -1221,6 +1221,17 @@ const STEPS: &[&str] = &[
          at_ms   INTEGER NOT NULL
      );
      CREATE INDEX placement_times_key ON placement_times(project, suite, host, at_ms);",
+    // What the owner decided about an open issue that is not a task (R2): `take-*` lets it in
+    // when the tracker cannot be labelled, `dismiss` hides it until the tracker shows a newer edit.
+    "CREATE TABLE intake_decisions (
+        project TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        decision TEXT NOT NULL,
+        by TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        PRIMARY KEY (project, number)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

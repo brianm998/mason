@@ -19,7 +19,7 @@ for t in \
   exitcov::tests::comments_blank_lines_and_trailing_blanks_do_not_change_a_script_but_code_does \
   exitcov_job::tests::the_plan_splits_by_weight_heaviest_first_and_counts_runners_from_the_total \
   exitcov_job::tests::weights_files_are_read_with_measured_ones_winning \
-  exitcov_job::tests::a_merged_map_carries_what_is_not_measured_again_and_takes_what_is \
+  exitcov_job::tests::a_merge_keeps_what_is_not_measured_again_and_takes_what_is \
   exitcov_job::tests::a_map_is_due_when_none_exists_or_one_is_asked_for_or_a_day_old_with_changes \
   exitcov_job::tests::a_request_leaves_a_file_the_pass_looks_for; do
   out=$(cargo test -q -p mason-daemon --lib -- --exact "$t" 2>&1) || { echo "$out" >&2; echo "FAILED: $t" >&2; exit 1; }

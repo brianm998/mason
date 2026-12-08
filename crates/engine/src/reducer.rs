@@ -40,6 +40,10 @@ pub enum ReduceError {
     },
     /// The build already has an outcome; no more steps, runs or artifacts.
     ReleaseFinished(&'static str),
+    /// A plan event names a plan that was never created.
+    UnknownPlan(PlanId),
+    /// The plan event is not allowed from the plan's phase, or breaks a plan rule.
+    PlanRefused(&'static str),
     /// An owner-action task needs at least one checklist item.
     EmptyChecklist,
     /// The checklist has no item of that name.
@@ -157,11 +161,20 @@ fn name(k: &EventKind) -> &'static str {
         ReleaseStepSkipped { .. } => "ReleaseStepSkipped",
         ReleaseProviderRunAttached { .. } => "ReleaseProviderRunAttached",
         ReleaseArtifactRecorded { .. } => "ReleaseArtifactRecorded",
+        ReleaseAssetRecorded { .. } => "ReleaseAssetRecorded",
         ReleaseNotesDrafted { .. } => "ReleaseNotesDrafted",
         ReleaseNotesEdited { .. } => "ReleaseNotesEdited",
         ReleaseOutcomeRecorded { .. } => "ReleaseOutcomeRecorded",
         ReleaseCancelled { .. } => "ReleaseCancelled",
         ReleaseVisibilityChanged { .. } => "ReleaseVisibilityChanged",
+        IntakeDecided { .. } => "IntakeDecided",
+        ReleasePlanCreated { .. } => "ReleasePlanCreated",
+        ReleasePlanMembersChanged { .. } => "ReleasePlanMembersChanged",
+        ReleasePlanCardRaised { .. } => "ReleasePlanCardRaised",
+        ReleasePlanCardAnswered { .. } => "ReleasePlanCardAnswered",
+        ReleasePlanStarting { .. } => "ReleasePlanStarting",
+        ReleasePlanBuildStarted { .. } => "ReleasePlanBuildStarted",
+        ReleasePlanCancelled { .. } => "ReleasePlanCancelled",
         Tick => "Tick",
     }
 }
@@ -252,6 +265,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ProjectRenamed { .. }
         | TaskFiled { .. }
         | OwnerActionFiled { .. }
+        | IntakeDecided { .. }
         | Tick => None,
         ReleaseBuildCreated { .. }
         | ReleaseStepStarted { .. }
@@ -260,11 +274,19 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ReleaseStepSkipped { .. }
         | ReleaseProviderRunAttached { .. }
         | ReleaseArtifactRecorded { .. }
+        | ReleaseAssetRecorded { .. }
         | ReleaseNotesDrafted { .. }
         | ReleaseNotesEdited { .. }
         | ReleaseOutcomeRecorded { .. }
         | ReleaseCancelled { .. }
-        | ReleaseVisibilityChanged { .. } => None,
+        | ReleaseVisibilityChanged { .. }
+        | ReleasePlanCreated { .. }
+        | ReleasePlanMembersChanged { .. }
+        | ReleasePlanCardRaised { .. }
+        | ReleasePlanCardAnswered { .. }
+        | ReleasePlanStarting { .. }
+        | ReleasePlanBuildStarted { .. }
+        | ReleasePlanCancelled { .. } => None,
         OwnerActionTicked { task, .. }
         | Approved { task }
         | Rejected { task }
@@ -337,6 +359,12 @@ fn release_key(k: &EventKind) -> Option<(ProjectId, &str, u64)> {
             build,
             ..
         }
+        | ReleaseAssetRecorded {
+            project,
+            train,
+            build,
+            ..
+        }
         | ReleaseArtifactRecorded {
             project,
             train,
@@ -395,6 +423,17 @@ fn get(w: &World, id: TaskId) -> Result<&Task, ReduceError> {
 }
 
 /// The record a release event names, or `UnknownRelease`.
+/// The plan, which must be open (not starting, not over).
+fn open_plan(w: &World, id: PlanId) -> Result<PlanId, ReduceError> {
+    match w.plans.get(&id) {
+        None => Err(ReduceError::UnknownPlan(id)),
+        Some(p) if p.phase != PlanPhase::Open => {
+            Err(ReduceError::PlanRefused("the plan is starting or over"))
+        }
+        Some(_) => Ok(id),
+    }
+}
+
 fn release_id(w: &World, k: &EventKind) -> Result<ReleaseId, ReduceError> {
     let (project, train, build) = release_key(k).expect("a release event");
     w.release_of(project, train, build)
@@ -1124,6 +1163,29 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             r.artifacts.push(ReleaseArtifact {
                 name: n.clone(),
                 location: location.clone(),
+                size: 0,
+                sha256: String::new(),
+            });
+        }
+        E::ReleaseAssetRecorded {
+            name: n,
+            location,
+            size,
+            sha256,
+            ..
+        } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            if r.finished() {
+                return Err(ReduceError::ReleaseFinished(name(k)));
+            }
+            // A re-run of the draft step records the same asset again: the latest wins.
+            r.artifacts.retain(|a| a.name != *n);
+            r.artifacts.push(ReleaseArtifact {
+                name: n.clone(),
+                location: location.clone(),
+                size: *size,
+                sha256: sha256.clone(),
             });
         }
         E::ReleaseNotesDrafted { text, .. } | E::ReleaseNotesEdited { text, .. } => {
@@ -1161,6 +1223,163 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let r = w.releases.get_mut(&id).expect("found");
             r.visibility = *visibility;
             r.observed = observed.clone();
+        }
+        E::IntakeDecided { .. } => {}
+        E::ReleasePlanCreated {
+            plan,
+            project,
+            train,
+            members,
+            version,
+            action,
+            ci_override,
+        } => {
+            if !w.projects.contains_key(project) {
+                return Err(ReduceError::UnknownProject(*project));
+            }
+            if plan.0 <= w.next_plan || w.plans.contains_key(plan) {
+                return Err(ReduceError::PlanRefused("the plan number is taken"));
+            }
+            if w.plans
+                .values()
+                .any(|p| p.project == *project && p.train == *train && p.phase.is_open())
+            {
+                return Err(ReduceError::PlanRefused(
+                    "the train already has an open plan",
+                ));
+            }
+            for t in members {
+                if !w.tasks.contains_key(t) {
+                    return Err(ReduceError::UnknownTask(*t));
+                }
+            }
+            w.next_plan = plan.0;
+            w.plans.insert(
+                *plan,
+                ReleasePlan {
+                    id: *plan,
+                    project: *project,
+                    train: train.clone(),
+                    version: version.clone(),
+                    action: *action,
+                    ci_override: ci_override.clone(),
+                    members: members.iter().map(|t| (*t, false)).collect(),
+                    raised: vec![],
+                    card: None,
+                    asked: false,
+                    paused: false,
+                    force: false,
+                    phase: PlanPhase::Open,
+                    build: None,
+                },
+            );
+        }
+        E::ReleasePlanMembersChanged {
+            plan,
+            added,
+            dropped,
+        } => {
+            let p = open_plan(w, *plan)?;
+            for t in added {
+                if !w.tasks.contains_key(t) {
+                    return Err(ReduceError::UnknownTask(*t));
+                }
+            }
+            let p = w.plans.get_mut(&p).expect("found");
+            for t in added {
+                p.members.insert(*t, false);
+                p.raised.retain(|x| x != t);
+            }
+            for t in dropped {
+                if let Some(d) = p.members.get_mut(t) {
+                    *d = true;
+                }
+            }
+        }
+        E::ReleasePlanCardRaised { plan, card } => {
+            let id = *plan;
+            let p = w.plans.get_mut(&id).ok_or(ReduceError::UnknownPlan(id))?;
+            if !p.phase.is_open() || p.card.is_some() {
+                return Err(ReduceError::PlanRefused("the plan cannot take a card now"));
+            }
+            match card.kind {
+                CardKind::Member => {
+                    if let Some(t) = card.task {
+                        p.raised.push(t);
+                    }
+                }
+                CardKind::AllLanded => p.asked = true,
+                CardKind::Refused => p.phase = PlanPhase::Open,
+            }
+            p.card = Some(card.clone());
+        }
+        E::ReleasePlanCardAnswered { plan, answer } => {
+            let id = open_plan(w, *plan)?;
+            let landed = |w: &World, t: &TaskId| w.tasks.get(t).map(|x| x.state) == Some(S::Landed);
+            let (card, live) = {
+                let p = &w.plans[&id];
+                (p.card.clone(), p.live())
+            };
+            let unlanded: Vec<TaskId> = live.into_iter().filter(|t| !landed(w, t)).collect();
+            let p = w.plans.get_mut(&id).expect("found");
+            match (answer.as_str(), card) {
+                ("build", Some(c)) if c.kind == CardKind::Member => {
+                    for t in unlanded {
+                        p.members.insert(t, true);
+                    }
+                    p.force = true;
+                }
+                ("build", _) => {
+                    p.force = true;
+                    p.paused = false;
+                }
+                ("drop", Some(PlanCard { task: Some(t), .. })) => {
+                    p.members.insert(t, true);
+                }
+                ("wait", Some(c)) => {
+                    if c.kind != CardKind::Member {
+                        p.paused = true;
+                    }
+                }
+                _ => {
+                    return Err(ReduceError::PlanRefused(
+                        "that answer does not fit the card",
+                    ))
+                }
+            }
+            p.card = None;
+        }
+        E::ReleasePlanStarting { plan } => {
+            let id = open_plan(w, *plan)?;
+            let p = w.plans.get_mut(&id).expect("found");
+            if p.card.is_some() {
+                return Err(ReduceError::PlanRefused("a card is waiting for an answer"));
+            }
+            p.phase = PlanPhase::Starting;
+            p.force = false;
+        }
+        E::ReleasePlanBuildStarted { plan, build } => {
+            let p = w
+                .plans
+                .get_mut(plan)
+                .ok_or(ReduceError::UnknownPlan(*plan))?;
+            if p.phase != PlanPhase::Starting {
+                return Err(ReduceError::PlanRefused("the plan is not starting"));
+            }
+            p.phase = PlanPhase::Closed("started".into());
+            p.build = Some(*build);
+            p.card = None;
+        }
+        E::ReleasePlanCancelled { plan, .. } => {
+            let p = w
+                .plans
+                .get_mut(plan)
+                .ok_or(ReduceError::UnknownPlan(*plan))?;
+            if !p.phase.is_open() {
+                return Err(ReduceError::PlanRefused("the plan is over"));
+            }
+            p.phase = PlanPhase::Closed("cancelled".into());
+            p.card = None;
         }
         E::Tick => {}
     }

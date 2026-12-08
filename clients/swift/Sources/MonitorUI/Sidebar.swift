@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import MasonTokens
 import MasonProtocol
+import MasonTokens
 import MonitorCore
 import SwiftUI
 

@@ -12,6 +12,27 @@ use serde_json::{json, Value};
 
 pub const COMMANDS: &str = "node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]  (on a node)\n       node list | show NAME | sync NAME --project P [--base BRANCH] | add [NAME | --host H:PORT --fp FINGERPRINT] [--code C] [--name N] | remove NAME | use on|off | set NAME max_jobs N | update NAME|--all | export-runtime --arch ARCH --out DIR  (on the coordinator)";
 
+/// The memory readings and leftovers of a node's status, as one line.
+fn memory_line(r: &serde_json::Value) -> String {
+    let level = match r["memory"]["pressure"].as_u64() {
+        Some(1) => "normal".to_string(),
+        Some(2) => "warning".to_string(),
+        Some(4) => "critical".to_string(),
+        Some(n) => format!("level {n}"),
+        None => "?".to_string(),
+    };
+    let swap = r["memory"]["swap_used_mb"]
+        .as_u64()
+        .map_or("?".to_string(), |mb| {
+            format!("{:.1} GB", mb as f64 / 1024.0)
+        });
+    format!(
+        "memory pressure {level}   swap in use {swap} (limit {} GB)   leftover processes stopped {}",
+        r["memory"]["max_swap_used_gb"],
+        r["leftovers_stopped"].as_u64().unwrap_or(0)
+    )
+}
+
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("?")
 }
@@ -26,11 +47,7 @@ fn on_off(a: &mut Args, what: &str) -> bool {
 
 fn as_owner() {
     // Changing what a machine does is the owner's act: say who.
-    if std::env::var("MASON_AS").is_err() {
-        if let Ok(u) = std::env::var("USER") {
-            std::env::set_var("MASON_AS", u);
-        }
-    }
+    crate::act_as_owner();
 }
 
 fn pct(v: &Value) -> String {
@@ -111,6 +128,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
                 r["jobs"]["running"],
                 r["jobs"]["max"],
             );
+            println!("{}", memory_line(&r));
             for v in r["disks"].as_array().into_iter().flatten() {
                 println!(
                     "disk {}: {} GB free (needs {})",
@@ -177,6 +195,9 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
                     if let Some(cmd) = c["command"].as_str().filter(|c| !c.is_empty()) {
                         println!("{cmd}");
                     }
+                }
+                if let Ok(st) = d.call("GET", "/node/status", None) {
+                    println!("{}", memory_line(&st));
                 }
                 println!(
                     "{}",
@@ -284,6 +305,9 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
                         n["jobs"]["max"],
                         n["slots"]["compile"]["free"],
                     ));
+                    if n["memory"].is_object() {
+                        line.push_str(&format!("  {}", memory_line(&n)));
+                    }
                 }
                 println!("{line}");
             }

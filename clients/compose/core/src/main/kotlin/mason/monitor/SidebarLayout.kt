@@ -45,7 +45,7 @@ fun MonitorModel.sidebarEntries(): List<SidebarEntry> = buildList {
     if (r != null && ts.isNotEmpty()) ts.forEach { add(SidebarEntry.ReleasesRow(r.project, it, ts.size)) }
     else add(SidebarEntry.ReleasesHint)
     add(SidebarEntry.PageLink("Landing", Page.Landing))
-    add(SidebarEntry.PageLink("LLM usage", Page.Usage))
+    add(SidebarEntry.PageLink("Providers", Page.Usage))
     add(SidebarEntry.PageLink("Pipeline", Page.Pipeline))
     add(SidebarEntry.PageLink("Health", Page.Health))
     add(SidebarEntry.PageLink("Settings", Page.Settings))

@@ -51,6 +51,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The release trains of the current project (#1691); the sidebar block and the Releases page read it. */
     var releases by mutableStateOf<ReleasesView?>(null)
     var usage by mutableStateOf<UsageView?>(null)
+    /** The Providers screen's + dialog while it is open, the spend policy, and the last refusal. */
+    var addProvider by mutableStateOf<AddProviderForm?>(null)
+    var providerPolicy by mutableStateOf("")
+    var providerNotice by mutableStateOf<String?>(null)
     var editor by mutableStateOf<EditorView?>(null)
     var health by mutableStateOf<HealthSnapshot?>(null)
     var introspection by mutableStateOf<IntrospectionSnapshot?>(null)
@@ -1188,6 +1192,79 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun setProtectedApproval(task: Long, on: Boolean) =
         raw("POST", "/tasks/$task/approve-protected", json = "{\"on\":$on}")
 
+    // ---- Providers screen (the daemon's /providers endpoints) ----
+
+    /** Ask for the policy (the cards themselves come from the usage view). */
+    fun refreshProviders() = raw("GET", "/providers", id = "prov-list")
+
+    fun pauseProvider(name: String) { if (canAct) raw("POST", "/providers/$name/pause", id = "prov-pause", json = "{}") }
+    fun resumeProvider(name: String) { if (canAct) raw("POST", "/providers/$name/resume", id = "prov-resume", json = "{}") }
+
+    /** Save the new order, the names top to bottom. */
+    fun orderProviders(names: List<String>) {
+        if (canAct) raw("POST", "/providers/order", id = "prov-order", json = org.json.JSONObject().put("order", org.json.JSONArray(names)).toString())
+    }
+
+    fun switchProviderPolicy(p: String) {
+        if (canAct) raw("POST", "/llm/policy", id = "prov-policy", json = org.json.JSONObject().put("policy", p).toString())
+    }
+
+    /** End a task's wait at a provider limit and start it on another account. */
+    fun moveToAnotherProvider(task: Long) {
+        if (canAct) raw("POST", "/tasks/$task/move", id = "prov-move:$task", json = "{}")
+    }
+
+    fun openAddProvider() {
+        if (!canAct) return
+        addProvider = AddProviderForm()
+        raw("GET", "/providers/adapters", id = "prov-adapters")
+    }
+
+    fun closeAddProvider() { addProvider = null; refreshProviders() }
+
+    /** Add the account as filled in; with [thenTest] run its smoke test as soon as it is there. */
+    fun submitAddProvider(thenTest: Boolean) {
+        val f = addProvider ?: return
+        if (!f.canSubmit) return
+        f.refusal = null
+        if (f.added) { if (thenTest) testProvider(f.name.trim()); return }
+        f.busy = true
+        raw("POST", "/providers", id = if (thenTest) "prov-add-test" else "prov-add", json = f.body())
+    }
+
+    fun testProvider(name: String) {
+        addProvider?.busy = true
+        raw("POST", "/providers/$name/test", id = "prov-test-start", json = "{}")
+    }
+
+    fun pollProviderTest() {
+        val f = addProvider ?: return
+        if (f.added) raw("GET", "/providers/${f.name.trim()}/test", id = "prov-test")
+    }
+
+    private fun providersResult(r: CommandResult) {
+        when (r.id) {
+            "prov-list" -> if (r.ok) try {
+                org.json.JSONObject(r.json).optString("policy").takeIf { it.isNotEmpty() }?.let { providerPolicy = it }
+            } catch (e: org.json.JSONException) { }
+            "prov-adapters" -> addProvider?.let { if (r.ok) it.adapters = AdapterInfo.list(r.json) else it.refusal = r.error }
+            "prov-add", "prov-add-test" -> addProvider?.let { f ->
+                f.busy = false
+                if (r.ok) {
+                    f.added = true
+                    if (r.id == "prov-add-test") testProvider(f.name.trim()) else closeAddProvider()
+                } else f.refusal = r.error
+            }
+            "prov-test-start" -> addProvider?.let { f ->
+                f.busy = false
+                if (r.ok) pollProviderTest() else f.refusal = r.error
+            }
+            "prov-test" -> if (r.ok) addProvider?.test = ProviderTestResult.parse(r.json)
+            "prov-policy" -> if (r.ok) refreshProviders() else providerNotice = r.error
+            else -> if (!r.ok) providerNotice = r.error
+        }
+    }
+
     fun raw(method: String, path: String, id: String = "", json: String = "") =
         send(Command(id = id, raw = Raw(method = method, path = path, json = json)))
 
@@ -1472,6 +1549,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             }
             if (r.id.startsWith("publish:") && r.ok) publishPreview = PublishPreview.parse(r.json)
             if (r.id.startsWith("onboard-")) onboardingResult(r)
+            if (r.id.startsWith("prov-")) providersResult(r)
             onResult?.invoke(r)
         }
     }

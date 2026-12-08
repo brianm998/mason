@@ -1505,7 +1505,7 @@ class MonitorCoreTest {
         assertEquals(listOf("sidebar:home", "search"), SIDEBAR_PINNED_IDS)
         val es = m.sidebarEntries()
         assertTrue(es.first() is SidebarEntry.Header)
-        assertEquals(listOf("Landing", "LLM usage", "Pipeline", "Health", "Settings"), es.filterIsInstance<SidebarEntry.PageLink>().map { it.title })
+        assertEquals(listOf("Landing", "Providers", "Pipeline", "Health", "Settings"), es.filterIsInstance<SidebarEntry.PageLink>().map { it.title })
     }
 
     @Test fun aTileTargetResolvesToASectionInTheScrollingEntries() {

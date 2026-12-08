@@ -773,7 +773,7 @@ impl Daemon {
 
     pub(crate) fn spawn_progress_ticker(self: &Arc<Self>) {
         crate::bg::spawn_loop(self, "progress-ticker", move |weak| {
-            std::thread::sleep(TICK);
+            crate::bg::sleep(TICK);
             let Some(d) = weak.upgrade() else {
                 return false;
             };

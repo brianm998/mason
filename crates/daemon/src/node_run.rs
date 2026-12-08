@@ -318,6 +318,8 @@ pub struct Jobs {
     /// The `needs` each coordinator (its directory name) last asked about (s1468). Memory only:
     /// every poll says them again.
     needs: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    /// Processes stopped because a finished job left them running (since this node started).
+    leftovers: std::sync::atomic::AtomicU64,
 }
 
 fn key(coord: &str, id: &str) -> String {
@@ -391,7 +393,12 @@ impl Jobs {
             busy: Mutex::new(BTreeSet::new()),
             task_slots: Mutex::new(load_slot_map(&data_dir.join("node"))),
             needs: Default::default(),
+            leftovers: Default::default(),
         }
+    }
+
+    pub fn leftovers_stopped(&self) -> u64 {
+        self.leftovers.load(Ordering::SeqCst)
     }
 
     pub fn jobs_dir(&self, coord: &str) -> PathBuf {
@@ -829,6 +836,16 @@ impl Jobs {
                 drive(&jobs, &d, &h);
                 let j = h.job.lock().map(|j| j.clone());
                 if let Ok(j) = j {
+                    // Before the slot is given back, so that no other job is in it meanwhile.
+                    // The slot's `target` is inside it; a build directory the job's cargo was
+                    // pointed at is `~/.cache/mason-target/<slot name>`.
+                    let slot = jobs.slot_dir(&j.coord, &j.project, j.slot);
+                    let mut roots = vec![slot.clone()];
+                    if let (Some(home), Some(name)) = (std::env::var_os("HOME"), slot.file_name()) {
+                        roots.push(crate::node_builddirs::cache_root(Path::new(&home)).join(name));
+                    }
+                    let n = crate::node_mem::stop_leftovers(&roots);
+                    jobs.leftovers.fetch_add(n as u64, Ordering::SeqCst);
                     jobs.free_slot(&j);
                 }
             });

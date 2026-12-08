@@ -672,10 +672,12 @@ fn owner_only(d: &Daemon, who: &str, what: &str) -> Result<(), (StatusCode, Json
     if crate::attention::is_owner(d, who) {
         Ok(())
     } else {
-        Err(fail(
-            StatusCode::FORBIDDEN,
-            format!("{who:?} is not the owner's identity; only the owner can {what}"),
-        ))
+        let msg = if who.is_empty() {
+            format!("no identity was sent, and only the owner can {what}; pass --as <owner> (or set MASON_AS)")
+        } else {
+            format!("{who:?} is not the owner's identity; only the owner can {what}")
+        };
+        Err(fail(StatusCode::FORBIDDEN, msg))
     }
 }
 
@@ -1003,6 +1005,72 @@ async fn releases_start(
     release_cmd(d, move |d| crate::releases::commands::start(d, &req)).await
 }
 
+/// `POST /releases/plans` `{project, train?, tasks, version?, action?, ci_override?}`.
+async fn plans_create(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "make a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::create(d, &b)).await
+}
+
+/// `GET /releases/plans?project=&train=`.
+async fn plans_list(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").filter(|p| !p.is_empty()).cloned();
+    let train = q.get("train").filter(|t| !t.is_empty()).cloned();
+    release_cmd(d, move |d| {
+        crate::releases::plans::list(d, project.as_deref(), train.as_deref())
+    })
+    .await
+}
+
+async fn plans_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    release_cmd(d, move |d| crate::releases::plans::show(d, id)).await
+}
+
+async fn plans_add(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "add tasks to a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::change(d, id, &b, true)).await
+}
+
+async fn plans_drop(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "drop tasks from a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::change(d, id, &b, false)).await
+}
+
+async fn plans_cancel(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "cancel a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::cancel(d, id)).await
+}
+
+async fn plans_answer(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "answer a release plan")?;
+    release_cmd(d, move |d| crate::releases::plans::answer(d, id, &b)).await
+}
+
 /// `POST /releases/clear-failed` `{project, train?}`.
 async fn releases_clear_failed(
     Shared(d): Shared<Arc<Daemon>>,
@@ -1060,6 +1128,36 @@ async fn releases_last_attempt(
         crate::releases::commands::last_attempt(d, &project, train.as_deref())
     })
     .await
+}
+
+/// The owner's cleanup of superseded drafts (task 1696). The body is `{project, train?,
+/// confirm?}`. Without `"confirm": true` it only lists what it would delete; nothing calls it
+/// on a timer. The same route is reachable as a protocol `raw` command.
+async fn releases_cleanup(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    let Some(project) = b["project"].as_str().map(String::from) else {
+        return Err(fail(StatusCode::BAD_REQUEST, "project is required"));
+    };
+    let train = b["train"].as_str().map(String::from);
+    let confirm = b["confirm"].as_bool().unwrap_or(false);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            owner_only(&d2, &who, "delete superseded drafts")?;
+            crate::releases::visibility::cleanup_json_for(&d2, &project, train.as_deref(), confirm)
+                .map_err(|e| match e {
+                    crate::releases::version::Error::Missing(m) => missing(m),
+                    crate::releases::version::Error::Cannot(e) => fail(StatusCode::BAD_REQUEST, e),
+                })
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
 }
 
 async fn releases_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
@@ -2855,12 +2953,10 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         },
                         "batch_tests": match crate::landing::load_config(&d2, *pid)
                             .ok()
-                            .and_then(|c| crate::landing::batch_gate(&d2, p, &c))
+                            .map(|c| c.narrows())
                         {
-                            None => json!("whole suite"),
-                            Some(mason_core::full_test::Gate::Narrow) => json!("narrowed to the batch's tests; the scheduled full test is the backstop"),
-                            Some(mason_core::full_test::Gate::NarrowPlus(red)) => json!(format!("narrowed to the batch's tests plus the red tests of the last full test: {}", mason_core::full_test::backing_text(&red))),
-                            Some(mason_core::full_test::Gate::Whole(why) | mason_core::full_test::Gate::WholeUntilNewer(why)) => json!(format!("whole suite: {why}")),
+                            Some(true) => json!("narrowed to the batch's tests by changed files and measured coverage; the scheduled full test is the backstop"),
+                            _ => json!("whole suite"),
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
                         "running_batches": d2.landing().running_batches(*pid),
@@ -3228,9 +3324,16 @@ async fn intake(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
         .pool
         .run(move || {
             let mut out = vec![];
+            let mut counts = serde_json::Map::new();
             for (pid, p) in &d2.projects() {
                 if q.get("project").is_some_and(|n| *n != p.id) {
                     continue;
+                }
+                if let Some(r) = d2.tracker.record(*pid) {
+                    counts.insert(
+                        p.id.clone(),
+                        json!({"candidates": r.summary.candidates, "filtered": r.summary.filtered, "dismissed": r.summary.dismissed}),
+                    );
                 }
                 for c in d2.tracker.candidates(*pid) {
                     out.push(json!({
@@ -3241,10 +3344,100 @@ async fn intake(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
                     }));
                 }
             }
-            json!({"candidates": out})
+            json!({"candidates": out, "counts": counts})
         })
         .await
         .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// The owner's action on one intake candidate: `take`, `dismiss` or `undismiss`.
+/// Body: `{as?: "proposed"|"queued", priority?, reason?, comment?}`. Owner only.
+async fn intake_act(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path((project, number, act)): Path<(String, u64, String)>,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_header(&headers);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            owner_only(&d2, &who, "act on intake candidates")?;
+            let (pid, p) = d2
+                .projects()
+                .into_iter()
+                .find(|(_, p)| p.id == project)
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no project {project:?}")))?;
+            let (adapter, cfg) = crate::services::tracker(p)
+                .map_err(|e| fail(StatusCode::CONFLICT, e))?
+                .ok_or_else(|| {
+                    fail(
+                        StatusCode::CONFLICT,
+                        format!("{project} has no tracker, so it has no intake"),
+                    )
+                })?;
+            let sync = |r: Result<crate::tracker::Summary, String>| match r {
+                Ok(s) => json!({"imported": s.imported, "candidates": s.candidates, "dismissed": s.dismissed}),
+                Err(e) => json!({"error": e}),
+            };
+            let conflict = |e: String| fail(StatusCode::CONFLICT, e);
+            match act.as_str() {
+                "take" => {
+                    let as_ = match b["as"].as_str() {
+                        None => None,
+                        Some("proposed") => Some(crate::config::ImportAs::Proposed),
+                        Some("queued") => Some(crate::config::ImportAs::Queued),
+                        Some(o) => {
+                            return Err(fail(
+                                StatusCode::BAD_REQUEST,
+                                format!("as must be proposed or queued, not {o:?}"),
+                            ))
+                        }
+                    };
+                    let t = crate::intake::take(
+                        &d2,
+                        pid,
+                        adapter.as_ref(),
+                        &cfg,
+                        number,
+                        as_,
+                        b["priority"].as_str(),
+                        &who,
+                    )
+                    .map_err(conflict)?;
+                    crate::attention::intervene(&d2, "intake_take", None, &who, &format!("{project} #{number}"), "");
+                    Ok(json!({"ok": true, "labelled": t.labelled, "label_error": t.label_error, "sync": sync(t.sync)}))
+                }
+                "dismiss" => {
+                    let r = crate::intake::dismiss(
+                        &d2,
+                        pid,
+                        adapter.as_ref(),
+                        &cfg,
+                        number,
+                        b["reason"].as_str().unwrap_or_default(),
+                        b["comment"].as_bool().unwrap_or(false),
+                        &who,
+                    )
+                    .map_err(conflict)?;
+                    crate::attention::intervene(&d2, "intake_dismiss", None, &who, &format!("{project} #{number}"), b["reason"].as_str().unwrap_or_default());
+                    Ok(json!({"ok": true, "sync": sync(r)}))
+                }
+                "undismiss" => {
+                    let r = crate::intake::undismiss(&d2, pid, adapter.as_ref(), &cfg, number, &who)
+                        .map_err(conflict)?;
+                    Ok(json!({"ok": true, "sync": sync(r)}))
+                }
+                other => Err(fail(
+                    StatusCode::NOT_FOUND,
+                    format!("intake {other}? use take, dismiss or undismiss"),
+                )),
+            }
+        })
+        .await
+        .map_err(pool_err)??;
     Ok(Json(v))
 }
 
@@ -5776,6 +5969,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/last", get(releases_last))
         .route("/releases/last-attempt", get(releases_last_attempt))
         .route("/releases/start", post(releases_start))
+        .route("/releases/plans", get(plans_list).post(plans_create))
+        .route("/releases/plans/{id}", get(plans_show))
+        .route("/releases/plans/{id}/add", post(plans_add))
+        .route("/releases/plans/{id}/drop", post(plans_drop))
+        .route("/releases/plans/{id}/cancel", post(plans_cancel))
+        .route("/releases/plans/{id}/answer", post(plans_answer))
         .route("/releases/clear-failed", post(releases_clear_failed))
         .route("/releases/{id}/cancel", post(releases_cancel))
         .route("/releases/{id}/retry", post(releases_retry))
@@ -5784,6 +5983,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/version", get(releases_version))
         .route("/releases/accounting", get(releases_accounting))
         .route("/releases/downloads", get(releases_downloads))
+        .route("/releases/cleanup", post(releases_cleanup))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))
@@ -5933,6 +6133,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/revive", post(revive_task))
         .route("/pending-issues", get(pending_issues))
         .route("/intake", get(intake))
+        .route("/intake/{project}/{number}/{act}", post(intake_act))
         .route("/proposals", get(proposals_list).post(proposal_file))
         .route("/proposals/poll", post(proposals_poll))
         .route("/proposals/held", get(proposals_held))

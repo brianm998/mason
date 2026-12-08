@@ -419,6 +419,31 @@ impl GitHubRelease {
             .collect())
     }
 
+    /// The assets of the release (draft or published) of `tag`, with name, size, sha256 and
+    /// download url.
+    fn release_assets(&self, tag: &str) -> Result<Vec<Artifact>, ApiError> {
+        let mut out = vec![];
+        for rel in self.releases_of(tag)? {
+            for a in rel["assets"].as_array().into_iter().flatten() {
+                let name = a["name"].as_str().unwrap_or_default().to_string();
+                let sha256 = digest_hex(a["digest"].as_str()).or_else(|| {
+                    let id = a["id"].as_u64()?;
+                    self.hash_download(&name, |p| self.gh.download_release_asset(id, p, HASH_CAP))
+                });
+                out.push(Artifact {
+                    url: a["browser_download_url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    size: a["size"].as_u64().unwrap_or(0),
+                    name,
+                    sha256,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     fn warn_hash(&self, m: String) {
         if let Ok(mut w) = self.hash_warnings.lock() {
             if !w.contains(&m) {
@@ -657,24 +682,7 @@ impl ReleaseProvider for GitHubRelease {
                 });
             }
         }
-        for rel in self.releases_of(&r.tag)? {
-            for a in rel["assets"].as_array().into_iter().flatten() {
-                let name = a["name"].as_str().unwrap_or_default().to_string();
-                let sha256 = digest_hex(a["digest"].as_str()).or_else(|| {
-                    let id = a["id"].as_u64()?;
-                    self.hash_download(&name, |p| self.gh.download_release_asset(id, p, HASH_CAP))
-                });
-                out.push(Artifact {
-                    url: a["browser_download_url"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
-                    size: a["size"].as_u64().unwrap_or(0),
-                    name,
-                    sha256,
-                });
-            }
-        }
+        out.extend(self.release_assets(&r.tag)?);
         Ok(out)
     }
 
@@ -758,6 +766,10 @@ impl ReleaseProvider for GitHubRelease {
             id: made["id"].as_u64(),
             created: true,
         })
+    }
+
+    fn draft_assets(&self, tag: &str) -> Result<Vec<Artifact>, ApiError> {
+        self.release_assets(tag)
     }
 
     fn visibility(&self, tag: &str) -> Result<Visibility, ApiError> {

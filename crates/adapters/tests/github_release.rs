@@ -288,3 +288,17 @@ fn create_draft_makes_one_draft_that_a_re_run_finds_and_is_never_latest() {
     assert_eq!(body["target_commitish"], SHA);
     assert!(t.http.unused().is_empty(), "{:?}", t.http.unused());
 }
+
+#[test]
+fn draft_assets_carry_name_size_sha256_and_url_and_change_nothing() {
+    let t = provider("draft_assets.json", false);
+    let a = t.p.draft_assets("v1.0-4").unwrap();
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[0].name, "App-1.0.dmg");
+    assert_eq!(a[0].size, 4096);
+    assert_eq!(a[0].sha256.as_deref(), Some("ab".repeat(32).as_str()));
+    assert_eq!(a[0].url, "https://example.test/dl/App-1.0.dmg");
+    assert_eq!(a[1].name, "App-1.0.dmg.minisig");
+    assert!(t.p.draft_assets("v9").unwrap().is_empty());
+    assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+}

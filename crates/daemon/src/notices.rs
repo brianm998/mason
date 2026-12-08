@@ -240,7 +240,7 @@ pub fn spawn(d: &Arc<Daemon>) {
         // Sleep first: the definitions are still loading at start, and a test's daemon (whose
         // sweep interval is long) leaves the checks to its own calls.
         drop(d);
-        std::thread::sleep(every);
+        crate::bg::sleep(every);
         let Some(d) = weak.upgrade() else {
             return false;
         };
