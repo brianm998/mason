@@ -922,6 +922,19 @@ fn off_machine_until_placed(
             rm::Executor::Local => None,
         };
         cover.release_units();
+        if let (Some(r), rm::Executor::GitHub { .. }) = (&ran, &exec) {
+            if let Some(sw) = suite.or(watch) {
+                crate::placetimes::record_github(
+                    d,
+                    project,
+                    crate::nodes::refusal_key(&sw.name, &sw.command),
+                    r.ran_ms,
+                    r.timed_out,
+                    r.ran_on.as_deref().unwrap_or(""),
+                    limit.as_millis() as u64,
+                );
+            }
+        }
         if ran.is_none() && refused.is_none() {
             if let Some(room) = crate::nodes::best_room(d, project, suite) {
                 ran = run_on_node(

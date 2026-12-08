@@ -827,7 +827,14 @@ pub struct NodesCfg {
     /// and no local `compile`, `test-suite` or `test-small` slot is taken for such a run.
     /// Develop and review agents also get shims that refuse local builds and tests (`agentshim`).
     pub coordinator_only: bool,
+    /// `slower_max = 1.5` (stored as a percentage, 150): a run goes to a node only when the
+    /// node's median run time is at most this many times what GitHub would take (its median
+    /// plus the wait for a runner). 0 turns the comparison off (#2029).
+    pub slower_max_pct: u32,
 }
+
+/// The default of [`NodesCfg::slower_max_pct`].
+pub const SLOWER_MAX_PCT: u32 = 150;
 
 impl Default for NodesCfg {
     fn default() -> Self {
@@ -845,6 +852,7 @@ impl Default for NodesCfg {
             llm: std::collections::BTreeMap::new(),
             reconnect: std::collections::BTreeMap::new(),
             coordinator_only: false,
+            slower_max_pct: SLOWER_MAX_PCT,
         }
     }
 }
@@ -974,6 +982,15 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                 cfg.push_runtime = v
                     .as_bool()
                     .ok_or("daemon.toml: nodes.push_runtime must be true or false")?
+            }
+            "slower_max" => {
+                let bad = "daemon.toml: nodes.slower_max must be a number from 0 to 1000 (0: do not compare run times)";
+                let x = v
+                    .as_float()
+                    .or_else(|| v.as_integer().map(|i| i as f64))
+                    .filter(|x| (0.0..=1000.0).contains(x))
+                    .ok_or(bad)?;
+                cfg.slower_max_pct = (x * 100.0).round() as u32;
             }
             "coordinator_only" => {
                 cfg.coordinator_only = v
@@ -2155,6 +2172,8 @@ pub struct RemoteCfg {
     /// `test_env = { MASON_X = "v" }`: variables every run's `run.json` carries to the runner
     /// (only `MASON_*` names reach it). The owner's configuration.
     pub test_env: Vec<(String, String)>,
+    /// `prefer = "nodes" | "github"`: overrides `[nodes] prefer` for this project (#2029).
+    pub prefer: Option<Prefer>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2641,6 +2660,16 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             remote_queue_max: int(t, "remote_queue_max", 4) as u32,
             fallback_local,
             mode,
+            prefer: match get(t, "prefer").as_deref() {
+                None => None,
+                Some("nodes") => Some(Prefer::Nodes),
+                Some("github") => Some(Prefer::Github),
+                Some(o) => {
+                    return Err(format!(
+                        "{id}: `[remote_runs] prefer` is `nodes` or `github`, not {o:?}"
+                    ))
+                }
+            },
             test_env: match t.get("test_env") {
                 None => vec![],
                 Some(v) => {
@@ -3656,6 +3685,36 @@ mod tests {
         let p = parse_project("p", f).unwrap();
         assert_eq!(p.remote.as_deref(), Some("origin"));
         assert_eq!(p.services.remote.unwrap().repo, "o/r");
+    }
+
+    #[test]
+    fn a_projects_prefer_is_read_and_slower_max_is_a_factor() {
+        let f = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"origin\"\n[ci]\nkind=\"github-actions\"\nrepo=\"o/r\"\ntoken=\"env:T\"\n[remote_runs]\nkind=\"github-actions\"\n";
+        let p = parse_project("p", f).unwrap();
+        assert_eq!(p.services.remote.unwrap().prefer, None);
+        let p = parse_project("p", &format!("{f}prefer=\"github\"\n")).unwrap();
+        assert_eq!(p.services.remote.unwrap().prefer, Some(Prefer::Github));
+        let p = parse_project("p", &format!("{f}prefer=\"nodes\"\n")).unwrap();
+        assert_eq!(p.services.remote.unwrap().prefer, Some(Prefer::Nodes));
+        assert!(parse_project("p", &format!("{f}prefer=\"x\"\n"))
+            .unwrap_err()
+            .contains("`[remote_runs] prefer`"));
+        assert_eq!(parse_nodes("").unwrap().slower_max_pct, 150);
+        assert_eq!(
+            parse_nodes("[nodes]\nslower_max = 2.5\n")
+                .unwrap()
+                .slower_max_pct,
+            250
+        );
+        assert_eq!(
+            parse_nodes("[nodes]\nslower_max = 0\n")
+                .unwrap()
+                .slower_max_pct,
+            0
+        );
+        assert!(parse_nodes("[nodes]\nslower_max = \"x\"\n")
+            .unwrap_err()
+            .contains("nodes.slower_max"));
     }
 
     #[test]

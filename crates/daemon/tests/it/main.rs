@@ -121,6 +121,7 @@ mod panics;
 mod pause_banners;
 mod pause_record;
 mod placement_monitors;
+mod placement_times;
 mod plugin_adapters;
 mod plugins;
 mod pool_reserve;
