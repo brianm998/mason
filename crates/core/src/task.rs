@@ -311,6 +311,10 @@ impl FailClass {
     }
 }
 
+/// How many times a developing agent may send one task back to exploring. Past it the step
+/// fails with a reason, and recovery (not another trip round the loop) decides what next.
+pub const MAX_EXPLORE_RETURNS: u32 = 3;
+
 #[cfg(test)]
 mod fail_class_tests {
     use super::*;
@@ -370,7 +374,3 @@ mod fail_class_tests {
         assert_eq!(FailClass::parse("x"), None);
     }
 }
-
-/// How many times a developing agent may send one task back to exploring. Past it the step
-/// fails with a reason, and recovery (not another trip round the loop) decides what next.
-pub const MAX_EXPLORE_RETURNS: u32 = 3;
