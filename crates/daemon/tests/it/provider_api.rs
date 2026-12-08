@@ -210,6 +210,9 @@ fn a_remove_is_refused_while_a_session_runs_and_goes_through_after() {
     assert_eq!(code, 404);
 }
 
+// The stand-in CLI is a sh script with Unix permissions; Windows has none yet, so it and the
+// tests that use it are Unix-only.
+#[cfg(unix)]
 fn stand_in_cli(s: &Scratch, body: &str) -> std::path::PathBuf {
     let p = s.config_dir.join("fake-mason.sh");
     std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -218,6 +221,7 @@ fn stand_in_cli(s: &Scratch, body: &str) -> std::path::PathBuf {
     p
 }
 
+#[cfg(unix)]
 fn wait_test(d: &Arc<Daemon>, name: &str) -> Value {
     let mut last = Value::Null;
     wait_for("the test to end", 60, || {
@@ -227,6 +231,7 @@ fn wait_test(d: &Arc<Daemon>, name: &str) -> Value {
     last
 }
 
+#[cfg(unix)]
 #[test]
 fn a_test_runs_the_cli_in_the_background_and_keeps_its_progress_and_result() {
     let s = Scratch::new("test -f hello.txt", happy_script());
@@ -277,6 +282,7 @@ fn a_hand_edit_is_picked_up_by_a_reload() {
 
 /// The exit test's flow in one process: add an account, put it first, test it, and a task lands
 /// on it, with the same daemon throughout.
+#[cfg(unix)]
 #[test]
 fn a_task_lands_on_an_account_added_while_the_daemon_runs() {
     let s = Scratch::new("test -f hello.txt", happy_script());
