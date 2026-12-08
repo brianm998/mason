@@ -49,6 +49,13 @@ final class InstructionsTests: XCTestCase {
         XCTAssertEqual(OwnerStepsRules.marker(card(steps: [step("marmot", "x")]).options[0]), "needs you on marmot")
         XCTAssertEqual(OwnerStepsRules.marker(card(steps: [step("any", "x")]).options[0]), "needs you on any machine")
         XCTAssertNil(OwnerStepsRules.marker(c.options[1]))
+        XCTAssertEqual(OwnerStepsRules.hint(c.options[0]), "Open instructions: 2 steps on marmot and the coordinator ›")
+        XCTAssertEqual(OwnerStepsRules.hint(card(steps: [step("marmot", "x")]).options[0]), "Open instructions: 1 step on marmot ›")
+        XCTAssertNil(OwnerStepsRules.hint(c.options[1]))
+        XCTAssertNil(OwnerStepsRules.preview(c.options[1]))
+        XCTAssertEqual(OwnerStepsRules.preview(card(steps: [step("marmot", "echo hi")]).options[0]), "echo hi")
+        let long = String(repeating: "a", count: 100)
+        XCTAssertEqual(OwnerStepsRules.preview(card(steps: [step("marmot", long)]).options[0], max: 10), String(repeating: "a", count: 9) + "…")
     }
 
     func testDoneIsEnabledOnceEveryStepIsTickedSkippedOrChanged() {
