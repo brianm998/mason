@@ -152,6 +152,7 @@ class MonitorConnection(
         when (val p = model.page) {
             is Page.Task -> { views += ViewKind.TASK_DETAIL; task = p.id }
             Page.Landing -> views += ViewKind.LANDING
+            Page.Releases -> views += ViewKind.RELEASES
             Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY }
             Page.Pipeline -> views += ViewKind.EDITOR
             Page.Health -> {

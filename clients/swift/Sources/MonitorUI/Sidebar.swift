@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import MasonProtocol
 import MasonTokens
 import MonitorCore
 import SwiftUI
@@ -72,14 +73,46 @@ struct SidebarPane: View {
                 go: { [model] p in model.go(p) }, approve: { [model] id in model.approve(id) }
             ).equatable()
         case .rule: Divider().padding(.vertical, theme.spacing)
+        case .releasesHint:
+            Text("Pick a project to see its releases").font(theme.body()).foregroundStyle(theme.muted)
+                .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacingSmall + 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("sidebar:releases")
+        case .releasesRow(let project, let train, let count): releasesRow(project, train, count)
         case .pageLink(let title, let page):
             pageLink(title, icon: Self.icon(page), page: page)
+        }
+    }
+
+    @ViewBuilder func releasesRow(_ project: String, _ train: Mason_V1_TrainReleases, _ count: Int) -> some View {
+        let dot = Releases.statusDot(train)
+        Button { model.openReleases(project: project) } label: {
+            HStack(alignment: .top, spacing: theme.spacingSmall) {
+                Circle().fill(Self.dotColor(dot, theme)).frame(width: 8, height: 8).padding(.top, 5)
+                Text(Releases.sidebarLine(project: project, train: train, trainCount: count))
+                    .font(theme.body()).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacingSmall + 2)
+            .background(model.page == .releases ? theme.accent.opacity(0.18) : Color.clear)
+        }
+        .buttonStyle(.plain).touchTarget()
+        .accessibilityIdentifier(Releases.sidebarId(project))
+    }
+
+    static func dotColor(_ d: Releases.Dot, _ theme: Theme) -> Color {
+        switch d {
+        case .idle: return theme.muted
+        case .running: return theme.accent
+        case .failed: return theme.attention
+        case .unconfigured: return theme.muted.opacity(0.4)
         }
     }
 
     static func icon(_ p: Page) -> String {
         switch p {
         case .landing: return "arrow.down.to.line"
+        case .releases: return "shippingbox"
         case .usage: return "gauge"
         case .pipeline: return "point.3.connected.trianglepath.dotted"
         case .settings: return "gearshape"

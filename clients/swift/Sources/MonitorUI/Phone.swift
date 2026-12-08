@@ -84,6 +84,7 @@ func phoneTitle(_ page: Page, model: MonitorModel) -> String {
         if let r = model.taskDetail?.row, r.id == id, !r.key.isEmpty { return r.key }
         return "#\(id)"
     case .landing: return "Landing"
+    case .releases: return "Releases"
     case .landingBatch(let id): return "Batch #\(id)"
     case .landingHistory(let p): return "\(p) batches"
     case .landingDebts(let p): return "\(p) debts"
@@ -318,6 +319,7 @@ struct PhoneSidebarScreen: View {
                 }
                 PhoneNavRow(title: "Landing", icon: "arrow.down.to.line", id: "sidebar:landing") { choose(.landing) }
                 PhoneNavRow(title: "Providers", icon: "gauge", id: "sidebar:usage") { choose(.usage) }
+                PhoneNavRow(title: "Releases", icon: "shippingbox", id: "sidebar:releases") { choose(.releases) }
                 ForEach(PhoneLayout.morePages, id: \.self) { page in
                     PhoneNavRow(title: phoneTitle(page, model: model), icon: page == .health ? "heart.text.square" : "gearshape",
                                 id: "sidebar:\(page == .health ? "health" : "settings")") { choose(page) }
