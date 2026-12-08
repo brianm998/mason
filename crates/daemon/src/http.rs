@@ -2719,6 +2719,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                                 "max_size": c.max_size,
                                 "parallel": c.parallel,
                                 "speculate": c.speculate,
+                                "ignored": c.ignored,
                             }),
                             Err(e) => json!({"error": e}),
                         },

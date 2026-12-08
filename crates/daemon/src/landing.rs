@@ -635,6 +635,26 @@ fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
     git::run(&p.path, &["show", &format!("{base}:.mason/landing.toml")]).map_err(|e| e.to_string())
 }
 
+/// Say once per distinct text (log) and while it holds (alert) that `landing.toml` has keys this
+/// daemon skipped. `mason landing` shows them too (`config.ignored`).
+fn note_ignored_keys(d: &Daemon, pid: ProjectId, project: &str, ignored: &[String]) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let key = "config-ignored-keys";
+    if ignored.is_empty() {
+        d.landing.clear(pid, key);
+        return;
+    }
+    let text = format!("{project}: .mason/landing.toml: {}", ignored.join("; "));
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&text) {
+            tracing::warn!("{text}");
+            seen.push(text.clone());
+        }
+    }
+    d.landing.raise(pid, key, "environment", &text);
+}
+
 /// `.mason/landing.toml` on the base branch; absent means the defaults.
 pub fn load_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, String> {
     read_config(d, pid).map_err(|e| e.to_string())
@@ -646,9 +666,12 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
         .project(pid)
         .ok_or_else(|| ConfigError::Refused("no such project".into()))?;
     let text = read_config_text(p).map_err(ConfigError::Unread)?;
-    let c = config::parse(&text).map_err(|e| {
+    // Lenient: the file comes from the base branch and may be newer than this daemon, so a key
+    // it does not know is skipped and reported, not a reason to stop landing.
+    let c = config::parse_lenient(&text).map_err(|e| {
         ConfigError::Refused(format!("{} (.mason/landing.toml): {}", p.id, e.join("; ")))
     })?;
+    note_ignored_keys(d, pid, &p.id, &c.ignored);
     let problems = config::service_problems(
         &c,
         p.remote.is_some(),
