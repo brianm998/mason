@@ -1591,6 +1591,26 @@ pub(crate) const ENV_BUILD_MARKS: [&str; 2] = ["TEST BUILD FAILED", "BUILD FAILE
 /// Is this red a build failure of the machine's rather than the change's: a failed build that
 /// names no failing test and shows no compile error? A compile error in a file the batch
 /// changed is a task's, so any `error:` line keeps the red a real one.
+/// How many times a batch may wait on a build failure that names no test, over one base,
+/// before the failure is bisected like any other red.
+const ENV_WAIT_CAP: u32 = 3;
+
+/// Counts one more environment wait for `project` over `base` and returns the count so far.
+fn env_wait_count(project: &str, base: &str) -> u32 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static WAITS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    let mut m = WAITS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Keep only this project's current base: an older base's count no longer matters.
+    m.retain(|k, _| !k.starts_with(&format!("{project}@")) || k == &format!("{project}@{base}"));
+    let n = m.entry(format!("{project}@{base}")).or_insert(0);
+    *n += 1;
+    *n
+}
+
 pub(crate) fn env_build_red(r: &crate::suites::OverRun) -> bool {
     if r.green || r.failed.is_empty() || !r.failing.is_empty() || !r.unfinished.is_empty() {
         return false;
@@ -3391,7 +3411,20 @@ impl Runner {
                         if self.yield_now() {
                             yield_batch!('outer);
                         }
-                        if at_base != Some(false) {
+                        // At most ENV_WAIT_CAP waits over the same base: a failure that
+                        // keeps coming back is then searched for as any red is, so one
+                        // persistent machine fault cannot hold the project's landing forever.
+                        let waits = if at_base != Some(false) {
+                            env_wait_count(&self.project().id, &asm.base_tip)
+                        } else {
+                            0
+                        };
+                        if at_base != Some(false) && waits > ENV_WAIT_CAP {
+                            self.say(&format!(
+                                "batch #{batch_id}: the build failure with no test named came back {} times over this base; searching for its cause as for any red",
+                                waits - 1
+                            ));
+                        } else if at_base != Some(false) {
                             let why = format!(
                                 "batch #{batch_id} is red in {} with a build failure that names no test ({}), twice; {} nobody is blamed and the batch waits",
                                 failed.join(", "),
@@ -9133,6 +9166,21 @@ mod tests {
             );
         }
         r
+    }
+
+    #[test]
+    fn environment_waits_are_counted_per_base_and_reset_by_a_new_base() {
+        let p = "env-wait-count-test";
+        assert_eq!(env_wait_count(p, "a"), 1);
+        assert_eq!(env_wait_count(p, "a"), 2);
+        assert_eq!(env_wait_count(p, "a"), 3);
+        assert!(env_wait_count(p, "a") > ENV_WAIT_CAP);
+        assert_eq!(env_wait_count(p, "b"), 1, "a new base starts again");
+        assert_eq!(
+            env_wait_count(p, "a"),
+            1,
+            "the old base's count was dropped"
+        );
     }
 
     #[test]
