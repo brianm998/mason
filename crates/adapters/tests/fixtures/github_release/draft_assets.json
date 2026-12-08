@@ -1,0 +1,34 @@
+[
+ {
+  "method": "GET",
+  "url": "/releases?per_page=100",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": [
+    {
+     "id": 21,
+     "tag_name": "v1.0-4",
+     "draft": true,
+     "target_commitish": "1111111111111111111111111111111111111111",
+     "assets": [
+      {
+       "id": 501,
+       "name": "App-1.0.dmg",
+       "size": 4096,
+       "digest": "sha256:abababababababababababababababababababababababababababababababab",
+       "browser_download_url": "https://example.test/dl/App-1.0.dmg"
+      },
+      {
+       "id": 502,
+       "name": "App-1.0.dmg.minisig",
+       "size": 120,
+       "digest": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+       "browser_download_url": "https://example.test/dl/App-1.0.dmg.minisig"
+      }
+     ]
+    }
+   ]
+  }
+ }
+]

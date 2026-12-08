@@ -35,6 +35,32 @@ struct State {
     after_rerun: Option<(RunEvidence, Option<Visibility>)>,
     no_rerun: bool,
     reruns: u32,
+    /// Earlier tags this fake has seen, with what the forge says of each (one build's tag is
+    /// current at a time; a new tag moves the old one here).
+    archive: Vec<(String, Visibility)>,
+    /// The names `draft_assets` lists for the current tag.
+    assets: Vec<String>,
+}
+
+impl State {
+    /// Make `tag` the current one, keeping what was current in the archive.
+    fn switch_to(&mut self, tag: &str) {
+        if self.tag == tag {
+            return;
+        }
+        if let (false, Some(v)) = (self.tag.is_empty(), self.visibility) {
+            let old = std::mem::take(&mut self.tag);
+            self.archive.push((old, v));
+        }
+        if let Some(i) = self.archive.iter().position(|(t, _)| t == tag) {
+            let (_, v) = self.archive.remove(i);
+            self.visibility = Some(v);
+        } else {
+            self.visibility = None;
+        }
+        self.tag = tag.to_string();
+        self.run = None;
+    }
 }
 
 pub struct FakeRelease {
@@ -149,7 +175,24 @@ impl FakeRelease {
         let mut s = self.s.lock().unwrap();
         if s.tag == tag {
             s.visibility = Some(Visibility::Published);
+        } else if let Some(a) = s.archive.iter_mut().find(|(t, _)| t == tag) {
+            a.1 = Visibility::Published;
         }
+    }
+
+    /// Stands in for the owner deleting a draft on the forge.
+    pub fn owner_deletes(&self, tag: &str) {
+        let mut s = self.s.lock().unwrap();
+        if s.tag == tag {
+            s.visibility = Some(Visibility::Missing);
+        } else if let Some(a) = s.archive.iter_mut().find(|(t, _)| t == tag) {
+            a.1 = Visibility::Missing;
+        }
+    }
+
+    /// The asset names the draft carries (none by default).
+    pub fn set_assets(&self, names: &[&str]) {
+        self.s.lock().unwrap().assets = names.iter().map(|n| n.to_string()).collect();
     }
 
     /// The tags `create_draft` actually created (a find is not a creation).
@@ -209,6 +252,7 @@ impl ReleaseProvider for FakeRelease {
     fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError> {
         let mut s = self.s.lock().unwrap();
         s.create_calls += 1;
+        s.switch_to(&r.tag);
         let exists = s.tag == r.tag
             && matches!(
                 s.visibility,
@@ -221,7 +265,6 @@ impl ReleaseProvider for FakeRelease {
                 created: false,
             });
         }
-        s.tag = r.tag.clone();
         s.sha = r.sha.clone();
         s.visibility = Some(Visibility::Draft);
         s.drafts_created.push(r.tag.clone());
@@ -247,7 +290,7 @@ impl ReleaseProvider for FakeRelease {
     fn start(&self, r: &ReleaseRef) -> Result<RunRef, ApiError> {
         let mut s = self.s.lock().unwrap();
         s.runs_started += 1;
-        s.tag = r.tag.clone();
+        s.switch_to(&r.tag);
         s.sha = r.sha.clone();
         let id = format!("run-{}", s.runs_started);
         s.run = Some(id.clone());
@@ -335,11 +378,43 @@ impl ReleaseProvider for FakeRelease {
         Ok(if s.tag == tag {
             s.visibility.unwrap_or(Visibility::Missing)
         } else {
-            Visibility::Missing
+            s.archive
+                .iter()
+                .find(|(t, _)| t == tag)
+                .map_or(Visibility::Missing, |(_, v)| *v)
         })
+    }
+    fn draft_assets(&self, tag: &str) -> Result<Vec<Artifact>, ApiError> {
+        let s = self.s.lock().unwrap();
+        if s.tag != tag {
+            return Ok(vec![]);
+        }
+        Ok(s.assets
+            .iter()
+            .map(|n| Artifact {
+                name: n.clone(),
+                url: format!("fake://{tag}/{n}"),
+                size: 10,
+                sha256: Some("ab".repeat(32)),
+            })
+            .collect())
     }
     fn delete_draft(&self, tag: &str, by: DeleteBy) -> Result<(), ApiError> {
         let mut s = self.s.lock().unwrap();
+        if s.tag != tag {
+            let Some(a) = s.archive.iter_mut().find(|(t, _)| t == tag) else {
+                return Err(ApiError::new(ErrorKind::NotFound, "no such draft"));
+            };
+            return match a.1 {
+                Visibility::Draft => {
+                    a.1 = Visibility::Missing;
+                    s.deleted.push(tag.into());
+                    Ok(())
+                }
+                Visibility::Published => Err(invalid("a published release is not deleted")),
+                Visibility::Missing => Err(ApiError::new(ErrorKind::NotFound, "no such draft")),
+            };
+        }
         match s.visibility {
             Some(Visibility::Draft) if s.tag == tag => {}
             Some(Visibility::Published) if s.tag == tag => {

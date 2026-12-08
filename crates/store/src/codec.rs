@@ -561,6 +561,22 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.key(project, train, *build).s(name).s(location);
             "release_artifact_recorded"
         }
+        ReleaseAssetRecorded {
+            project,
+            train,
+            build,
+            name,
+            location,
+            size,
+            sha256,
+        } => {
+            w.key(project, train, *build)
+                .s(name)
+                .s(location)
+                .n(*size)
+                .s(sha256);
+            "release_asset_recorded"
+        }
         ReleaseNotesDrafted {
             project,
             train,
@@ -909,6 +925,18 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
                 build,
                 name: r.s()?,
                 location: r.s()?,
+            }
+        }
+        "release_asset_recorded" => {
+            let (project, train, build) = r.key()?;
+            ReleaseAssetRecorded {
+                project,
+                train,
+                build,
+                name: r.s()?,
+                location: r.s()?,
+                size: r.n()?,
+                sha256: r.s()?,
             }
         }
         "release_notes_drafted" => {
@@ -1262,6 +1290,15 @@ mod tests {
                 name: nasty.into(),
                 location: nasty.into(),
             },
+            ReleaseAssetRecorded {
+                project: ProjectId(1),
+                train: "app".into(),
+                build: 4,
+                name: nasty.into(),
+                location: nasty.into(),
+                size: 99,
+                sha256: "ab".repeat(32),
+            },
             ReleaseNotesDrafted {
                 project: ProjectId(1),
                 train: "app".into(),
@@ -1355,7 +1392,7 @@ mod tests {
         let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 53, "one sample per EventKind variant");
+        assert_eq!(kinds.len(), 54, "one sample per EventKind variant");
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");

@@ -49,6 +49,7 @@ pub(crate) fn github_caller(loop_name: &str) -> &'static str {
         "ci-watch" => "ci-watch",
         "other-workflows" => "other-workflows",
         "release-downloads" => "release-downloads",
+        "release-visibility" => "release-visibility",
         n if n.starts_with("landing-") => "landing",
         // Pays CI debts (`suites::pay_ci`).
         "debts" => "debt",

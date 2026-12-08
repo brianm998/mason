@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json]";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -21,6 +21,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
         "secrets" => secrets(a, d, json_out),
         "version" => version(a, d, json_out),
         "downloads" => downloads(a, d, json_out),
+        "cleanup" => cleanup(a, d, json_out),
         "start" => start(a, d, json_out),
         "cancel" | "retry" | "watch" => act(&sub, a, d, json_out),
         "clear-failed" => clear_failed(a, d, json_out),
@@ -349,6 +350,68 @@ fn clear_failed(a: &mut Args, d: &Daemon, json_out: bool) {
             n(&r["build"]),
             s(&r["tag"]),
             s(&r["note"])
+        );
+    }
+}
+
+/// `mason release cleanup <project> [--train T] [--yes]`: list the superseded drafts, ask, and
+/// delete them. Only the owner may; nothing runs it on its own.
+fn cleanup(a: &mut Args, d: &Daemon, json_out: bool) {
+    let train = a.opt("--train");
+    let yes = a.flag("--yes");
+    let project = a
+        .pos()
+        .unwrap_or_else(|| die("which project? mason release cleanup <project>"));
+    finish(a);
+    let ask = |confirm: bool| {
+        let mut b = serde_json::json!({"project": project, "confirm": confirm});
+        if let Some(t) = &train {
+            b["train"] = serde_json::json!(t);
+        }
+        or_die(d.call("POST", "/releases/cleanup", Some(&b)))
+    };
+    let listed = ask(false);
+    let would: Vec<&Value> = listed["would_delete"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    if would.is_empty() {
+        if json_out {
+            return println!("{listed:#}");
+        }
+        return println!("no superseded drafts to delete");
+    }
+    if !json_out {
+        println!("these superseded drafts would be deleted from GitHub:");
+        for w in &would {
+            println!(
+                "  {} build {}  {}",
+                w["train"].as_str().unwrap_or(""),
+                n(&w["build"]),
+                w["tag"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if !yes {
+        eprint!("delete {} draft(s)? [y/N] ", would.len());
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            return println!("nothing deleted");
+        }
+    }
+    let r = ask(true);
+    if json_out {
+        return println!("{r:#}");
+    }
+    for x in r["deleted"].as_array().into_iter().flatten() {
+        println!("deleted {}", x["tag"].as_str().unwrap_or(""));
+    }
+    for x in r["refused"].as_array().into_iter().flatten() {
+        println!(
+            "kept {}: {}",
+            x["tag"].as_str().unwrap_or(""),
+            x["why"].as_str().unwrap_or("")
         );
     }
 }

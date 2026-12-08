@@ -161,6 +161,7 @@ fn name(k: &EventKind) -> &'static str {
         ReleaseStepSkipped { .. } => "ReleaseStepSkipped",
         ReleaseProviderRunAttached { .. } => "ReleaseProviderRunAttached",
         ReleaseArtifactRecorded { .. } => "ReleaseArtifactRecorded",
+        ReleaseAssetRecorded { .. } => "ReleaseAssetRecorded",
         ReleaseNotesDrafted { .. } => "ReleaseNotesDrafted",
         ReleaseNotesEdited { .. } => "ReleaseNotesEdited",
         ReleaseOutcomeRecorded { .. } => "ReleaseOutcomeRecorded",
@@ -271,6 +272,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ReleaseStepSkipped { .. }
         | ReleaseProviderRunAttached { .. }
         | ReleaseArtifactRecorded { .. }
+        | ReleaseAssetRecorded { .. }
         | ReleaseNotesDrafted { .. }
         | ReleaseNotesEdited { .. }
         | ReleaseOutcomeRecorded { .. }
@@ -350,6 +352,12 @@ fn release_key(k: &EventKind) -> Option<(ProjectId, &str, u64)> {
             ..
         }
         | ReleaseProviderRunAttached {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseAssetRecorded {
             project,
             train,
             build,
@@ -1153,6 +1161,29 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             r.artifacts.push(ReleaseArtifact {
                 name: n.clone(),
                 location: location.clone(),
+                size: 0,
+                sha256: String::new(),
+            });
+        }
+        E::ReleaseAssetRecorded {
+            name: n,
+            location,
+            size,
+            sha256,
+            ..
+        } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            if r.finished() {
+                return Err(ReduceError::ReleaseFinished(name(k)));
+            }
+            // A re-run of the draft step records the same asset again: the latest wins.
+            r.artifacts.retain(|a| a.name != *n);
+            r.artifacts.push(ReleaseArtifact {
+                name: n.clone(),
+                location: location.clone(),
+                size: *size,
+                sha256: sha256.clone(),
             });
         }
         E::ReleaseNotesDrafted { text, .. } | E::ReleaseNotesEdited { text, .. } => {

@@ -63,12 +63,16 @@ pub(crate) fn write_record(conn: &Connection, r: &BuildRecord) -> rusqlite::Resu
             .map(|x| vec![&*x.step, &*x.provider, &*x.run_id, &*x.url])
             .collect(),
     );
-    let artifacts = join(
-        r.artifacts
-            .iter()
-            .map(|x| vec![&*x.name, &*x.location])
-            .collect(),
-    );
+    let artifacts = {
+        let sizes: Vec<String> = r.artifacts.iter().map(|x| x.size.to_string()).collect();
+        join(
+            r.artifacts
+                .iter()
+                .zip(&sizes)
+                .map(|(x, size)| vec![&*x.name, &*x.location, size.as_str(), &*x.sha256])
+                .collect(),
+        )
+    };
     let errors = join(r.errors.iter().map(|e| vec![e.as_str()]).collect());
     conn.execute(
         "INSERT OR REPLACE INTO releases(id, project, train, build, version, tag, base_sha,
@@ -155,11 +159,14 @@ pub(crate) fn read_record(r: &Row<'_>) -> rusqlite::Result<BuildRecord> {
                 url: f[3].clone(),
             })
             .collect(),
-        artifacts: split(&artifacts, 2)
+        // Rows written before sizes were recorded have two fields; `split` pads them.
+        artifacts: split(&artifacts, 4)
             .into_iter()
             .map(|f| ReleaseArtifact {
                 name: f[0].clone(),
                 location: f[1].clone(),
+                size: f[2].parse().unwrap_or(0),
+                sha256: f[3].clone(),
             })
             .collect(),
         notes: r.get(17)?,

@@ -1128,6 +1128,36 @@ async fn releases_last_attempt(
     .await
 }
 
+/// The owner's cleanup of superseded drafts (task 1696). The body is `{project, train?,
+/// confirm?}`. Without `"confirm": true` it only lists what it would delete; nothing calls it
+/// on a timer. The same route is reachable as a protocol `raw` command.
+async fn releases_cleanup(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    let Some(project) = b["project"].as_str().map(String::from) else {
+        return Err(fail(StatusCode::BAD_REQUEST, "project is required"));
+    };
+    let train = b["train"].as_str().map(String::from);
+    let confirm = b["confirm"].as_bool().unwrap_or(false);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            owner_only(&d2, &who, "delete superseded drafts")?;
+            crate::releases::visibility::cleanup_json_for(&d2, &project, train.as_deref(), confirm)
+                .map_err(|e| match e {
+                    crate::releases::version::Error::Missing(m) => missing(m),
+                    crate::releases::version::Error::Cannot(e) => fail(StatusCode::BAD_REQUEST, e),
+                })
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
 async fn releases_show(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     let w = d.world().map_err(store_err)?;
     crate::releases::show_json(&w, id)
@@ -5856,6 +5886,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/version", get(releases_version))
         .route("/releases/accounting", get(releases_accounting))
         .route("/releases/downloads", get(releases_downloads))
+        .route("/releases/cleanup", post(releases_cleanup))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
         .route("/tasks/{id}", get(task_detail))
