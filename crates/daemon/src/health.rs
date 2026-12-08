@@ -204,7 +204,9 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     // A recovery row that says why it waited (or what it decided) is an agent's
                     // answer: not "undiagnosed".
                     undiagnosed: wants
-                        && !diagnoses.iter().any(|r| r.task == t.id.0)
+                        && !diagnoses
+                            .iter()
+                            .any(|r| r.task == t.id.0 && r.failed_at == t.state_entered_at.0)
                         && !crate::recovery::explained(d, t.id.0, t.state_entered_at.0),
                 });
             }
@@ -590,6 +592,7 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         })
         .map(|f| f.key.clone())
         .collect();
+    crate::recovery::restart_lost(d);
     crate::recovery::on_findings(d, &stuck, now, limits.cooldown_ms);
     // A failed task that has no diagnosis and no recovery row for longer than a cooldown is a bug
     // of the recovery entry point, not of the task.
