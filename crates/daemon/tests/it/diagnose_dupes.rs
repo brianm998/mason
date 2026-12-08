@@ -41,8 +41,8 @@ fn owner_ticket(d: &Arc<Daemon>) -> TaskId {
     let a = d
         .emit(EventKind::TaskFiled {
             project: pid,
-            title: "test-gui and build-gui on GitHub: run on macos-26, since actool crashes on macos-15".into(),
-            body: "actool crashes in CompileAssetCatalogVariant".into(),
+            title: format!("{TITLE} (run on macos-26)"),
+            body: "actool crashes on macos-15.".into(),
             priority: Priority::Normal,
             trust: TrustSource::Owner,
             explored: false,
