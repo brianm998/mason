@@ -69,6 +69,12 @@ class LandingCardsTest {
     }
 
     @Test
+    fun aPromotingBatchListsItsRestAsPushing() {
+        val b = BatchLine(id = 9, phase = "promoting", split_round = 2, tasks = listOf(1L, 2L, 3L), landed = listOf(1L))
+        assertEquals(listOf("Landed", "Pushing"), LandingCards.split(b).map { it.label })
+    }
+
+    @Test
     fun plannedGroupsAreInLandingOrderFirstOnTop() {
         val c = ProjectLanding(project = "p", planned = listOf(
             PlannedGroup(ordinal = 2, tasks = listOf(3L), ends_text = "end of the queue"),

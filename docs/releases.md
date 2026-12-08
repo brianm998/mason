@@ -248,3 +248,14 @@ format = "text"                # "text" (Slack, Teams) or "discord"
 ```
 
 One post per tag and kind (`announced.json` in the data directory). See decision 1826.
+=======
+## Failures and the release-fix loop
+
+A build that ends red has a class: `gate-refused`, `build-red`, `signing`, `upload`,
+`store-timeout`, `unconfirmed` or `cancelled`. Each has a sentence for the owner and safe next
+actions, and raises the alert `release:<build id>` (kind `release`) until a later build is going or
+ready, or the build is discarded. `[train.fix]` (`enabled`, default false; `attempts`, default 2,
+at most 5) turns on a loop for `gate-refused` and `build-red`: one fix task per red build with the
+failing log, and after it lands one new build of the same version with the next build number.
+See decision 1825.
+>>>>>>> origin/develop
