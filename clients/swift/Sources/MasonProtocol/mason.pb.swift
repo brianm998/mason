@@ -832,6 +832,9 @@ public nonisolated struct Mason_V1_ReleaseCommand: Sendable {
 
   public var ciOverride: String = String()
 
+  /// Release plans (#1700): the actions plan-create, plan-add, plan-drop, plan-cancel,
+  /// plan-answer, plan-show and plan-list. `plan` is the plan's number; `plan_action` is
+  /// start or ask (plan-create); `answer` is drop, wait or build (plan-answer).
   public var tasks: [UInt64] = []
 
   public var plan: String = String()

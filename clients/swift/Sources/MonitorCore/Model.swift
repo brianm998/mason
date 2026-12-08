@@ -251,6 +251,9 @@ public final class MonitorModel {
     public var notificationDetailKey: String?
     /// The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm).
     public var landNowAsk: LandNowTarget?
+    /// The Release now dialog and the release-plan picker (#1701); nil when closed.
+    public var releaseDialog: ReleaseDialogState?
+    public var releasePlan: ReleasePlanState?
     /// The batch view, batch history and debt page (#1571).
     public var landingPages = LandingPagesState()
     /// The placement change the owner chose and has not yet confirmed (#834).
@@ -1762,6 +1765,7 @@ public final class MonitorModel {
     func handle(result r: Mason_V1_CommandResult) {
         handleLanding(result: r)
         if r.id.hasPrefix("onb-") { handleOnboarding(r) }
+        if r.id.hasPrefix("release-") { handleReleases(r) }
         if r.id.hasPrefix("prov-") { handleProviders(r) }
         handleReleaseCleanup(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }

@@ -46,6 +46,10 @@ pub enum StepKind {
     /// something on a machine (task 1622). The agent advises only; its one tool, `revise_steps`,
     /// stores a new version of the steps. Not a step of the graph, never ends by a submission.
     Steps,
+    /// A read-only light-tier session that reads an issue from outside and says what the task
+    /// needs: more from a human, one task, or several (#1749). Not a step of the graph. It ends
+    /// with `submit_brief`; nothing happens when it fails.
+    Refine,
 }
 
 /// The operational actions a health session may take, each one the owner can already take.
@@ -62,7 +66,8 @@ pub const HEALTH_ACTIONS: [&str; 5] = [
 /// tree. They have no side effects.
 pub const STATE_TOOLS: [&str; 3] = ["task_state", "batch_state", "node_state"];
 
-pub const ALL_TOOLS: [&str; 19] = [
+pub const ALL_TOOLS: [&str; 20] = [
+    "submit_brief",
     "submit_critique",
     "submit_triage",
     "submit_validation",
@@ -97,6 +102,7 @@ impl StepKind {
             StepKind::Triage => "triage",
             StepKind::Critique => "critique",
             StepKind::Steps => "steps",
+            StepKind::Refine => "refine",
         }
     }
 
@@ -112,6 +118,7 @@ impl StepKind {
             StepKind::Triage,
             StepKind::Critique,
             StepKind::Steps,
+            StepKind::Refine,
         ]
         .into_iter()
         .find(|k| k.name() == s)
@@ -167,6 +174,7 @@ impl StepKind {
             ],
             StepKind::Critique => &["submit_critique", "report_progress"],
             StepKind::Steps => &["revise_steps"],
+            StepKind::Refine => &["submit_brief", "report_progress"],
         }
     }
 
@@ -183,6 +191,7 @@ impl StepKind {
             StepKind::Triage => &["submit_triage"],
             StepKind::Critique => &["submit_critique"],
             StepKind::Steps => &[],
+            StepKind::Refine => &["submit_brief"],
         }
     }
 
@@ -252,6 +261,9 @@ pub const TRIED_TEXT_MAX: usize = 300;
 
 /// The most parts a critique may split a plan into.
 pub const CRITIQUE_PARTS_MAX: usize = 8;
+
+/// The most parts a brief may split an issue into, and the fewest.
+pub const BRIEF_PARTS_MAX: usize = 8;
 
 /// The most acceptance criteria a plan may have.
 pub const CRITERIA_MAX: usize = 8;
@@ -502,6 +514,44 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "description": "split: 2 or more parts, in the order they must land"}
             }),
             &["estimated_minutes", "verdict"],
+        ),
+        "submit_brief" => s(
+            "End your reading of the issue with a brief. verdict 'needs_owner': nobody can act on \
+             the issue yet (too vague, contradictory, a product decision, needs access or hardware \
+             you lack, or a likely duplicate): give `why` and the questions, each ready to post \
+             as-is. 'ready': one task will do: give the problem, the cause (file:line on the base \
+             branch), the change, the files it touches, the exit test, size, risk and a suggested \
+             priority. 'split': clear, but more than one task: give `why_split`, the `touches` of \
+             the whole, and 2 to 8 `parts`, each with the ready fields plus `title` and `after` \
+             (indexes of the parts it depends on). You may not change files.",
+            json!({
+                "verdict": {"type": "string", "enum": ["needs_owner", "ready", "split"]},
+                "summary": {"type": "string", "description": "ready and split: one line saying what the work is"},
+                "why": {"type": "string", "description": "needs_owner: one paragraph"},
+                "questions_for_owner": {"type": "array", "items": {"type": "string"}},
+                "questions_for_reporter": {"type": "array", "items": {"type": "string"}, "description": "Each ready to post to the reporter as-is"},
+                "duplicate_of": {"type": "integer", "description": "The number of the open task or issue this likely duplicates"},
+                "problem": {"type": "string"},
+                "cause": {"type": "string", "description": "file:line on the base branch"},
+                "change": {"type": "string"},
+                "touches": {"type": "array", "items": {"type": "string"}, "description": "Files and areas"},
+                "exit_test": {"type": "string"},
+                "size": {"type": "string", "enum": ["small", "medium", "large"]},
+                "risk": {"type": "string", "enum": ["low", "medium", "high"]},
+                "priority": {"type": "string", "enum": ["urgent", "high", "normal", "low"]},
+                "why_split": {"type": "string", "description": "split: one paragraph"},
+                "parts": {"type": "array", "maxItems": BRIEF_PARTS_MAX, "items": {"type": "object", "properties": {
+                    "title": {"type": "string"},
+                    "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes (from 0) of the parts this one depends on"},
+                    "problem": {"type": "string"}, "cause": {"type": "string"}, "change": {"type": "string"},
+                    "touches": {"type": "array", "items": {"type": "string"}},
+                    "exit_test": {"type": "string"},
+                    "size": {"type": "string", "enum": ["small", "medium", "large"]},
+                    "risk": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "priority": {"type": "string", "enum": ["urgent", "high", "normal", "low"]}},
+                    "required": ["title", "problem", "cause", "change", "touches", "exit_test"]}}
+            }),
+            &["verdict"],
         ),
         "submit_review" => s(
             "Submit your review. verdict is 'approve' or 'changes'. Every finding has a severity: only \
@@ -1135,6 +1185,142 @@ fn critique_problems(a: &Value, p: &mut Vec<String>) {
     }
 }
 
+/// The fields `ready` and each part of a `split` carry.
+fn brief_task_problems(a: &Value, with_title: bool, p: &mut Vec<String>) {
+    if with_title {
+        text(a, "title", 120, p);
+    }
+    text(a, "problem", 8000, p);
+    text(a, "cause", 4000, p);
+    text(a, "change", 8000, p);
+    text(a, "exit_test", 4000, p);
+    strings(a, "touches", p);
+    for (k, allowed) in [
+        ("size", &["small", "medium", "large"][..]),
+        ("risk", &["low", "medium", "high"][..]),
+        ("priority", &["urgent", "high", "normal", "low"][..]),
+    ] {
+        if let Some(v) = a.get(k) {
+            if !v.as_str().is_some_and(|s| allowed.contains(&s)) {
+                p.push(format!("{k}: must be one of {}", allowed.join(", ")));
+            }
+        }
+    }
+}
+
+fn opt_strings(a: &Value, key: &str, p: &mut Vec<String>) {
+    match a.get(key) {
+        None => {}
+        Some(Value::Array(v)) => {
+            for (i, x) in v.iter().enumerate() {
+                if x.as_str().is_none_or(|s| s.trim().is_empty()) {
+                    p.push(format!("{key}[{i}]: must be a non-empty string"));
+                }
+            }
+        }
+        Some(_) => p.push(format!("{key}: must be an array of strings")),
+    }
+}
+
+/// Whether the `after` lists of `parts` (indexes) have a cycle, a self-reference or an index
+/// out of range; the problem when they do.
+pub fn brief_order_problem(parts: &[Value]) -> Option<String> {
+    let n = parts.len();
+    let mut deps: Vec<Vec<usize>> = vec![];
+    for (i, part) in parts.iter().enumerate() {
+        let mut d = vec![];
+        for x in part
+            .get("after")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+        {
+            match x.as_u64() {
+                Some(j) if (j as usize) < n && j as usize != i => d.push(j as usize),
+                _ => {
+                    return Some(format!(
+                        "parts[{i}].after: {x} is not the index of another part"
+                    ))
+                }
+            }
+        }
+        deps.push(d);
+    }
+    // Peel parts whose dependencies are all done; what is left is in a cycle.
+    let mut done = vec![false; n];
+    loop {
+        let before = done.iter().filter(|d| **d).count();
+        for i in 0..n {
+            if !done[i] && deps[i].iter().all(|j| done[*j]) {
+                done[i] = true;
+            }
+        }
+        let now = done.iter().filter(|d| **d).count();
+        if now == n {
+            return None;
+        }
+        if now == before {
+            return Some("parts: the `after` lists form a cycle".into());
+        }
+    }
+}
+
+fn brief_problems(a: &Value, p: &mut Vec<String>) {
+    match a.get("verdict").and_then(Value::as_str) {
+        Some("needs_owner") => {
+            text(a, "why", 4000, p);
+            opt_strings(a, "questions_for_owner", p);
+            opt_strings(a, "questions_for_reporter", p);
+            let has = |k: &str| {
+                a.get(k)
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| !v.is_empty())
+            };
+            if !has("questions_for_owner") && !has("questions_for_reporter") {
+                p.push(
+                    "needs_owner: give at least one question for the owner or the reporter".into(),
+                );
+            }
+            if let Some(d) = a.get("duplicate_of") {
+                if d.as_u64().is_none() {
+                    p.push("duplicate_of: must be a whole number".into());
+                }
+            }
+        }
+        Some("ready") => {
+            text(a, "summary", 300, p);
+            brief_task_problems(a, false, p);
+        }
+        Some("split") => {
+            text(a, "summary", 300, p);
+            text(a, "why_split", 4000, p);
+            let whole = strings(a, "touches", p);
+            let parts: &[Value] = a
+                .get("parts")
+                .and_then(Value::as_array)
+                .map_or(&[], Vec::as_slice);
+            if !(2..=BRIEF_PARTS_MAX).contains(&parts.len()) {
+                p.push(format!("parts: split needs 2 to {BRIEF_PARTS_MAX} of them"));
+            }
+            let mut covered: Vec<String> = vec![];
+            for (i, part) in parts.iter().enumerate() {
+                let mut q = vec![];
+                brief_task_problems(part, true, &mut q);
+                p.extend(q.into_iter().map(|m| format!("parts[{i}].{m}")));
+                covered.extend(strings(part, "touches", &mut vec![]));
+            }
+            if let Some(m) = brief_order_problem(parts) {
+                p.push(m);
+            }
+            for f in whole {
+                if !covered.contains(&f) {
+                    p.push(format!("touches: {f} appears in no part"));
+                }
+            }
+        }
+        _ => p.push("verdict: required, 'needs_owner', 'ready' or 'split'".into()),
+    }
+}
+
 fn health_problems(a: &Value, p: &mut Vec<String>) {
     text(a, "summary", 2000, p);
     let chosen = [
@@ -1437,6 +1623,7 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             _ => p.push("verdicts: required, one entry per finding".into()),
         },
         "submit_critique" => critique_problems(a, &mut p),
+        "submit_brief" => brief_problems(a, &mut p),
         "submit_review" => {
             text(a, "summary", 4000, &mut p);
             let findings: &[Value] = a
@@ -2787,7 +2974,8 @@ mod tests {
                     StepKind::Health,
                     StepKind::Triage,
                     StepKind::Critique,
-                    StepKind::Steps
+                    StepKind::Steps,
+                    StepKind::Refine
                 ]
                 .iter()
                 .any(|s| s.tools().contains(&t)),
@@ -2867,6 +3055,42 @@ mod tests {
         ));
         assert!(!ok(json!({"verdict": "maybe", "reasoning": "r"})));
         assert!(!ok(json!({"verdict": "escalate"})));
+    }
+
+    #[test]
+    fn a_brief_is_validated_by_its_verdict() {
+        let ok = |v: Value| validate("submit_brief", &v).is_ok();
+        assert!(StepKind::Refine.read_only());
+        assert_eq!(StepKind::Refine.terminal_tools(), &["submit_brief"]);
+        assert_eq!(StepKind::from_name("refine"), Some(StepKind::Refine));
+        assert!(ok(json!({"verdict": "needs_owner", "why": "vague",
+            "questions_for_reporter": ["which screen?"]})));
+        assert!(!ok(json!({"verdict": "needs_owner", "why": "vague"})));
+        let part = |t: &str, after: Value, files: Value, test: &str| {
+            json!({"title": t, "after": after, "problem": "p", "cause": "a.rs:1",
+                "change": "c", "touches": files, "exit_test": test})
+        };
+        let ready = json!({"verdict": "ready", "summary": "s", "problem": "p",
+            "cause": "a.rs:1", "change": "c", "touches": ["a.rs"], "exit_test": "t"});
+        assert!(ok(ready.clone()));
+        let mut no_test = ready.clone();
+        no_test["exit_test"] = json!(" ");
+        assert!(!ok(no_test));
+        let split = |parts: Value| {
+            json!({"verdict": "split", "summary": "s", "why_split": "w",
+                "touches": ["a.rs", "b.rs"], "parts": parts})
+        };
+        let a = part("a", json!([]), json!(["a.rs"]), "t");
+        let b = part("b", json!([0]), json!(["b.rs"]), "t");
+        assert!(ok(split(json!([a, b]))));
+        // a cycle, a part with no exit test, a file in no part, one part only
+        let cyc_a = part("a", json!([1]), json!(["a.rs"]), "t");
+        assert!(!ok(split(json!([cyc_a, b]))));
+        let no_exit = part("b", json!([0]), json!(["b.rs"]), "");
+        assert!(!ok(split(json!([a, no_exit]))));
+        let only_a = part("b", json!([0]), json!(["c.rs"]), "t");
+        assert!(!ok(split(json!([a, only_a]))));
+        assert!(!ok(split(json!([a]))));
     }
 
     #[test]

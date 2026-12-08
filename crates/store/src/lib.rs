@@ -4402,6 +4402,41 @@ impl Store {
         })
     }
 
+    /// `(auto_runs, last_run_ms)` of issue `number`'s refines (#1749); zeros when never refined.
+    pub fn intake_refine(&self, project: &str, number: u64) -> Result<(u32, u64), StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT auto_runs, last_run_ms FROM intake_refines WHERE project = ?1 AND number = ?2",
+                params![p, number as i64],
+                |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+            .map(|o| o.unwrap_or((0, 0)))
+        })
+    }
+
+    /// A refine began at `at_ms`; `auto` ones are counted against the cap.
+    pub fn note_intake_refine(
+        &self,
+        project: &str,
+        number: u64,
+        auto: bool,
+        at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let p = project.to_string();
+        let add = i64::from(auto);
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO intake_refines(project, number, auto_runs, last_run_ms) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(project, number) DO UPDATE SET
+                   auto_runs = auto_runs + ?3, last_run_ms = ?4",
+                params![p, number as i64, add, at_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// What the owner decided about issue `number` of `project`, if anything.
     pub fn intake_decision(
         &self,

@@ -39,6 +39,8 @@ struct ReleasesPage: View {
                 }
             }
         }
+        .releaseDialogSheet(model)
+        .releasePlanSheet(model)
     }
 }
 
@@ -100,11 +102,16 @@ struct ReleasesCard: View {
     private var releaseNow: some View {
         let r = Releases.releaseNow(train)
         return VStack(alignment: .leading, spacing: theme.spacingSmall) {
-            // #1701 adds the dialog this opens.
-            Button("Release now") {}.disabled(!r.enabled)
-                .accessibilityIdentifier("releases-now:\(project)")
+            HStack {
+                Button("Release now") { model.openReleaseDialog(train: train) }.disabled(!r.enabled || !model.canAct)
+                    .accessibilityIdentifier("releases-now:\(project)")
+                Button("Build when these land…") { model.openReleasePlan(train: train.name) }.disabled(!model.canAct)
+                    .accessibilityIdentifier("releases-plan:\(project)")
+            }
             if !r.enabled && !r.reason.isEmpty {
                 Text(r.reason).font(theme.small()).foregroundStyle(theme.muted)
+            } else if let why = ReleaseDialog.disabledReason(canAct: model.canAct) {
+                Text(why).font(theme.small()).foregroundStyle(theme.muted)
             }
         }
     }
