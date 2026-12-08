@@ -1848,7 +1848,7 @@ impl Daemon {
         let mut tracker = crate::hung::Tracker::default();
         let mut read_at: Option<std::time::Instant> = None;
         crate::bg::spawn_loop(self, "compile-watch", move |weak| {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            crate::bg::sleep(std::time::Duration::from_secs(2));
             let Some(d) = weak.upgrade() else {
                 return false;
             };
@@ -1886,7 +1886,7 @@ impl Daemon {
             .sweep_interval
             .max(std::time::Duration::from_secs(60));
         crate::bg::spawn_loop(self, "red-watch", move |weak| {
-            std::thread::sleep(every);
+            crate::bg::sleep(every);
             let Some(d) = weak.upgrade() else {
                 return false;
             };
@@ -1898,7 +1898,7 @@ impl Daemon {
     fn spawn_sweeper(self: &Arc<Self>) {
         let every = self.cfg.sweep_interval;
         crate::bg::spawn_loop(self, "sweeper", move |weak| {
-            std::thread::sleep(every);
+            crate::bg::sleep(every);
             let Some(d) = weak.upgrade() else {
                 return false;
             };

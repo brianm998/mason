@@ -387,7 +387,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             }
         }
         drop(d);
-        std::thread::sleep(Duration::from_secs(1));
+        crate::bg::sleep(Duration::from_secs(1));
         true
     });
 }

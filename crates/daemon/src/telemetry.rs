@@ -89,7 +89,7 @@ pub fn spawn(d: &Arc<Daemon>) {
     let mut failing = false;
     let mut reads = 0u32;
     crate::bg::spawn_loop(d, "telemetry", move |weak| {
-        std::thread::sleep(every);
+        crate::bg::sleep(every);
         let Some(d) = weak.upgrade() else {
             return false;
         };

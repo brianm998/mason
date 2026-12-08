@@ -42,7 +42,7 @@ const TURN_DEADLINE: Duration = Duration::from_secs(1800);
 pub fn on_start(d: &Arc<Daemon>) {
     let _ = d.store.interrupt_owner_sessions(now_ms());
     crate::bg::spawn_loop(d, "owner-sessions", move |weak| {
-        std::thread::sleep(Duration::from_secs(60));
+        crate::bg::sleep(Duration::from_secs(60));
         let Some(d) = weak.upgrade() else {
             return false;
         };

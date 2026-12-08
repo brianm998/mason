@@ -1642,7 +1642,7 @@ pub fn spawn_checker(d: &Arc<Daemon>) {
         };
         let wait = check_once(&d);
         drop(d);
-        std::thread::sleep(wait);
+        crate::bg::sleep(wait);
         true
     });
     crate::update_plan::spawn_planner(d);

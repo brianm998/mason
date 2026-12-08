@@ -8124,7 +8124,7 @@ pub fn spawn_debts(d: &Arc<Daemon>) {
     }
     let mut first = true;
     crate::bg::spawn_loop(d, "debts", move |weak| {
-        std::thread::sleep(if first {
+        crate::bg::sleep(if first {
             every.min(Duration::from_secs(60))
         } else {
             every
