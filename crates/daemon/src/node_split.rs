@@ -13,8 +13,64 @@ use crate::daemon::Daemon;
 use crate::remote::{Fail, Finished, Outcome, RunSpec, StopWhy};
 use crate::shards::Part;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Where the shards of a split check run (#2031): the first `width` on the node, the others on
+/// GitHub at once. Shard numbers are 1-based.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub node: Vec<u32>,
+    pub github: Vec<u32>,
+}
+
+/// Plan `shards` shards for a node that has room for `width` of them now. `github`: the suite may
+/// run on GitHub. Without it, or when the node has room for all, every shard is the node's (a
+/// node with fewer slots than shards then takes them in turn, as before).
+pub fn plan(shards: u32, width: usize, github: bool) -> Plan {
+    let w = (width as u32).clamp(1, shards.max(1));
+    if !github || w >= shards {
+        return Plan {
+            node: (1..=shards).collect(),
+            github: vec![],
+        };
+    }
+    Plan {
+        node: (1..=w).collect(),
+        github: (w + 1..=shards).collect(),
+    }
+}
+
+/// The one time limit of a whole split check (#2031): the suite's limit counted from the start of
+/// the first shard, and longer by the time shards waited for a runner or a slot.
+pub struct Budget {
+    start: Instant,
+    limit: Duration,
+    waited_ms: AtomicU64,
+}
+
+impl Budget {
+    pub fn new(limit: Duration) -> Self {
+        Budget {
+            start: Instant::now(),
+            limit,
+            waited_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// A shard waited this long for a runner or a slot: the check has that long more.
+    pub fn add_wait(&self, d: Duration) {
+        self.waited_ms
+            .fetch_add(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// What is left of the limit; zero once it has ended.
+    pub fn remaining(&self) -> Duration {
+        (self.limit + Duration::from_millis(self.waited_ms.load(Ordering::SeqCst)))
+            .saturating_sub(self.start.elapsed())
+    }
+}
 
 /// How many jobs of one check run on a node at once, at most: half the node's job slots (so one
 /// check cannot take every slot), never more than the shards it has, and at least one. `free` is
@@ -94,6 +150,160 @@ pub fn merge(done: Vec<(usize, Finished)>, width: usize) -> Finished {
     }
 }
 
+/// The result of the shards one host ran.
+pub struct HostRun {
+    /// "node mac-1", "GitHub".
+    pub host: String,
+    /// The shards it was given, 1-based.
+    pub shards: Vec<u32>,
+    pub f: Finished,
+}
+
+/// The results of two or more hosts as the one result of the check (#2031): outputs in shard
+/// order, the worst status, and an answer that names where each shard ran and for how long.
+/// `not_run`: shards no host started because the check's time had ended.
+pub fn merge_hosts(runs: Vec<HostRun>, not_run: &[u32]) -> Finished {
+    let mut parts: Vec<Part> = vec![];
+    let mut where_ran: Vec<(u32, String, u64)> = vec![];
+    let (mut timed_out, mut ran_ms, mut phase) = (false, None::<u64>, None);
+    for r in &runs {
+        timed_out |= r.f.timed_out;
+        ran_ms = ran_ms.max(r.f.ran_ms);
+        if phase.is_none() {
+            phase = r.f.phase.clone();
+        }
+        let mine: Vec<Part> = if r.f.parts.is_empty() {
+            // A host that gave one result for all of its shards.
+            vec![Part {
+                shard: r.shards.first().copied().unwrap_or(1),
+                listed: 0,
+                code: r.f.code,
+                signal: r.f.signal,
+                output: r.f.output.clone(),
+                run_s: r.f.ran_ms.unwrap_or(0) / 1000,
+                build_s: 0,
+            }]
+        } else {
+            r.f.parts.clone()
+        };
+        for p in mine {
+            where_ran.push((p.shard, r.host.clone(), p.run_s));
+            parts.push(p);
+        }
+    }
+    parts.sort_by_key(|p| p.shard);
+    where_ran.sort();
+    let (mut code, signal, output) = crate::shards::merge(&parts);
+    if timed_out && code == 0 && signal == 0 {
+        code = 1;
+    }
+    let list: Vec<String> = where_ran
+        .iter()
+        .map(|(n, h, s)| format!("shard {n} on {h}, {s} s"))
+        .collect();
+    let mut f = Finished {
+        code,
+        signal,
+        output,
+        timed_out,
+        stop: None,
+        ran_ms,
+        phase,
+        ran_on: format!(
+            "split {} ways: {}",
+            parts.len() + not_run.len(),
+            list.join("; ")
+        ),
+        parts,
+        missing: vec![],
+    };
+    mark_not_run(&mut f, not_run);
+    f
+}
+
+type Pending = Result<(), Result<Outcome, Fail>>;
+
+/// Add GitHub's answer for `shards` to `runs`, or make it the check's answer if it is a stop or a
+/// failure and nothing else has been yet.
+fn take(runs: &mut Vec<HostRun>, result: &mut Pending, shards: &[u32], r: Result<Outcome, Fail>) {
+    match r {
+        Ok(Outcome::Done(f)) => runs.push(HostRun {
+            host: "GitHub".into(),
+            shards: shards.to_vec(),
+            f,
+        }),
+        Ok(stopped) => {
+            if result.is_ok() {
+                *result = Err(Ok(stopped));
+            }
+        }
+        Err(e) => {
+            if result.is_ok() {
+                *result = Err(Err(e));
+            }
+        }
+    }
+}
+
+/// What the node's part of a planned check gave.
+pub type NodePart<'a> = dyn Fn(&[u32]) -> Result<SplitRun, Fail> + 'a;
+/// What the GitHub part gave; told to stop when it returns true.
+pub type GithubPart<'a> =
+    dyn Fn(&[u32], &(dyn Fn() -> bool + Sync)) -> Result<Outcome, Fail> + Sync + 'a;
+
+/// Run a planned check: `plan.node` through `node`, `plan.github` through `github` at the same
+/// time, and the shards the node did not start (it had no result, #2028) through `github` after.
+/// The answer is both hosts' results merged ([`merge_hosts`]). A stop of either is the check's;
+/// a failure of either is the check's failure, and the other part is told to stop.
+pub fn run_planned(
+    plan: &Plan,
+    node_host: &str,
+    node: &NodePart<'_>,
+    github: &GithubPart<'_>,
+) -> Result<Outcome, Fail> {
+    let abort = AtomicBool::new(false);
+    let should_stop = || abort.load(Ordering::SeqCst);
+    std::thread::scope(|sc| {
+        let gh = (!plan.github.is_empty()).then(|| sc.spawn(|| github(&plan.github, &should_stop)));
+        let n = node(&plan.node);
+        let mut runs: Vec<HostRun> = vec![];
+        let mut result: Pending = Ok(());
+        let mut unstarted: Vec<u32> = vec![];
+        match n {
+            Ok(SplitRun {
+                outcome: Outcome::Done(f),
+                unstarted: u,
+            }) => {
+                unstarted = u;
+                runs.push(HostRun {
+                    host: node_host.to_string(),
+                    shards: plan.node.clone(),
+                    f,
+                });
+            }
+            Ok(SplitRun { outcome, .. }) => result = Err(Ok(outcome)),
+            Err(e) => result = Err(Err(e)),
+        }
+        if result.is_err() {
+            abort.store(true, Ordering::SeqCst);
+        }
+        if let Some(h) = gh {
+            let r = h
+                .join()
+                .unwrap_or_else(|_| Err(Fail::Error("the GitHub part panicked".into())));
+            take(&mut runs, &mut result, &plan.github, r);
+        }
+        if result.is_ok() && !unstarted.is_empty() {
+            let r = github(&unstarted, &should_stop);
+            take(&mut runs, &mut result, &unstarted, r);
+        }
+        match result {
+            Ok(()) => Ok(Outcome::Done(merge_hosts(runs, &[]))),
+            Err(r) => r,
+        }
+    })
+}
+
 /// Polls a job that found no room waits before asking the node again, at most this many times.
 fn room_tries() -> u32 {
     std::env::var("MASON_NODE_SHARD_ROOM_TRIES")
@@ -106,6 +316,11 @@ fn room_tries() -> u32 {
 /// node full waits for room while one of this run's own jobs is out (and a node with no room for
 /// the first is [`Fail::Environmental`], as for an unsplit run, so the caller takes the next
 /// place). Any job that cannot be had, or a stop, cancels the others.
+///
+/// The check has one limit, `budget` (#2031): a job that starts gets what is left of it as its own
+/// limit, and a job that would start after it has ended is not run (the answer says so). With
+/// `hand_back`, once a job ends with no result (#2028) no further job starts on this node: the
+/// shards not started are given back in [`SplitRun::unstarted`] for another place to run.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_split(
     d: &Arc<Daemon>,
@@ -115,9 +330,11 @@ pub fn execute_split(
     cwd: &Path,
     base_ref: &str,
     dir: &Path,
+    budget: &Budget,
+    hand_back: bool,
     stop: &(dyn Fn() -> Option<StopWhy> + Sync),
     live: &mut dyn FnMut(u64, &[u8]),
-) -> Result<Outcome, Fail> {
+) -> Result<SplitRun, Fail> {
     // Jobs a node already has, or whose result is kept, go first (a replay after a takeover):
     // a new one that finds the node full of them is then not taken for a node with no room.
     let mut order: Vec<usize> = (0..jobs.len()).collect();
@@ -130,6 +347,10 @@ pub fn execute_split(
     // with no room for the first job gives the run back, and a later job that finds the node full
     // knows that one of this run's own jobs is out (#1252).
     let placed = AtomicBool::new(false);
+    // A job ended with no result and `hand_back`: nothing more starts on this node.
+    let halted = AtomicBool::new(false);
+    let unstarted: Mutex<Vec<usize>> = Mutex::new(vec![]);
+    let late: Mutex<Vec<usize>> = Mutex::new(vec![]);
     let done: Mutex<Vec<(usize, Finished)>> = Mutex::new(vec![]);
     let failed: Mutex<Option<Fail>> = Mutex::new(None);
     let stopped: Mutex<Option<StopWhy>> = Mutex::new(None);
@@ -149,6 +370,7 @@ pub fn execute_split(
             let (next, out_now, abort, done, failed, stopped, stop_all, placed) = (
                 &next, &out_now, &abort, &done, &failed, &stopped, &stop_all, &placed,
             );
+            let (halted, unstarted, late) = (&halted, &unstarted, &late);
             sc.spawn(move || {
                 while worker > 0 && !placed.load(Ordering::SeqCst) {
                     if abort.load(Ordering::SeqCst) {
@@ -168,13 +390,27 @@ pub fn execute_split(
                         break;
                     }
                     let i = order[i];
+                    if halted.load(Ordering::SeqCst) {
+                        unstarted
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(i);
+                        continue;
+                    }
+                    let left = budget.remaining();
+                    if left.is_zero() {
+                        late.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+                        continue;
+                    }
+                    let mut job = jobs[i].clone();
+                    job.limit = job.limit.min(left);
                     let mut waited = 0u32;
                     let r = loop {
                         let started = std::cell::Cell::new(false);
                         let r = crate::node_exec::attempt_noting(
                             d,
                             Some(nid),
-                            &jobs[i],
+                            &job,
                             cwd,
                             base_ref,
                             dir,
@@ -198,16 +434,20 @@ pub fn execute_split(
                             if let Some(w) = stop_all() {
                                 break Ok(Outcome::Stopped(w));
                             }
+                            let t = Instant::now();
                             std::thread::sleep(pause);
+                            budget.add_wait(t.elapsed());
                             continue;
                         }
                         break r;
                     };
                     match r {
-                        Ok(Outcome::Done(f)) => done
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((i, f)),
+                        Ok(Outcome::Done(f)) => {
+                            if hand_back && crate::node_exec::is_no_result(f.timed_out, &f.output) {
+                                halted.store(true, Ordering::SeqCst);
+                            }
+                            done.lock().unwrap_or_else(|e| e.into_inner()).push((i, f));
+                        }
                         Ok(Outcome::Stopped(w)) => {
                             if !abort.swap(true, Ordering::SeqCst) {
                                 *stopped.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
@@ -240,14 +480,66 @@ pub fn execute_split(
         }
     });
     if let Some(w) = stopped.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Ok(Outcome::Stopped(w));
+        return Ok(SplitRun {
+            outcome: Outcome::Stopped(w),
+            unstarted: vec![],
+        });
     }
     if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(e);
     }
     let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     done.sort_by_key(|(i, _)| *i);
-    Ok(Outcome::Done(merge(done, width)))
+    let shard_of = |i: usize| jobs[i].only.first().copied().unwrap_or(i as u32 + 1);
+    let mut unstarted: Vec<u32> = unstarted
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(shard_of)
+        .collect();
+    unstarted.sort_unstable();
+    let mut late: Vec<u32> = late
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(shard_of)
+        .collect();
+    late.sort_unstable();
+    // Parts are numbered by the job's place in `jobs`; the shard is what the answer names.
+    let mut f = merge(done, width);
+    for p in &mut f.parts {
+        p.shard = shard_of(p.shard as usize - 1);
+    }
+    f.parts.sort_by_key(|p| p.shard);
+    mark_not_run(&mut f, &late);
+    Ok(SplitRun {
+        outcome: Outcome::Done(f),
+        unstarted,
+    })
+}
+
+/// What a node's jobs gave: their merged result, and the shards it did not start.
+pub struct SplitRun {
+    pub outcome: Outcome,
+    pub unstarted: Vec<u32>,
+}
+
+/// Shards that were not run because the check's time had ended: the result is timed out, with a
+/// line saying which.
+pub fn mark_not_run(f: &mut Finished, shards: &[u32]) {
+    if shards.is_empty() {
+        return;
+    }
+    f.timed_out = true;
+    if f.code == 0 && f.signal == 0 {
+        f.code = 1;
+    }
+    if !f.output.is_empty() && !f.output.ends_with('\n') {
+        f.output.push('\n');
+    }
+    f.output.push_str(&format!(
+        "shards {shards:?} not run: the check's time limit ended before they could start\n"
+    ));
 }
 
 // ---- passes kept by the coordinator (#1252) ------------------------------------------------
@@ -425,6 +717,93 @@ mod tests {
         assert_eq!(m.code, 1);
         assert_eq!(m.output, "PASS s1\nFAIL s2\nPASS s3\n");
         assert!(m.ran_on.contains("split 3 ways, 2 at a time"));
+    }
+
+    #[test]
+    fn the_plan_gives_the_node_its_width_and_github_the_rest() {
+        let p = plan(8, 3, true);
+        assert_eq!(p.node, vec![1, 2, 3]);
+        assert_eq!(p.github, vec![4, 5, 6, 7, 8]);
+        // GitHub may not take the suite: the node has every shard, as before.
+        let p = plan(8, 3, false);
+        assert_eq!(p.node.len(), 8);
+        assert!(p.github.is_empty());
+        // A node with room for all takes all, with or without GitHub.
+        for w in [8, 12] {
+            let p = plan(8, w, true);
+            assert_eq!(p.node.len(), 8);
+            assert!(p.github.is_empty());
+        }
+        // At least one shard is the node's.
+        assert_eq!(plan(4, 0, true).node, vec![1]);
+    }
+
+    fn part(shard: u32, code: i32, out: &str, run_s: u64) -> Part {
+        Part {
+            shard,
+            listed: 0,
+            code,
+            signal: 0,
+            output: out.into(),
+            run_s,
+            build_s: 0,
+        }
+    }
+
+    fn host(name: &str, shards: &[u32], parts: Vec<Part>) -> HostRun {
+        let mut f = fin(0, "");
+        f.parts = parts;
+        HostRun {
+            host: name.into(),
+            shards: shards.to_vec(),
+            f,
+        }
+    }
+
+    #[test]
+    fn two_hosts_merge_in_shard_order_with_the_worst_status_and_say_where_each_ran() {
+        let f = merge_hosts(
+            vec![
+                host(
+                    "GitHub",
+                    &[2, 4],
+                    vec![part(2, 1, "FAIL b\n", 30), part(4, 0, "PASS d\n", 20)],
+                ),
+                host(
+                    "node n1",
+                    &[1, 3],
+                    vec![part(1, 0, "PASS a\n", 10), part(3, 0, "PASS c\n", 12)],
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(f.code, 1);
+        assert_eq!(f.output, "PASS a\nFAIL b\nPASS c\nPASS d\n");
+        assert_eq!(
+            f.ran_on,
+            "split 4 ways: shard 1 on node n1, 10 s; shard 2 on GitHub, 30 s; shard 3 on node n1, 12 s; shard 4 on GitHub, 20 s"
+        );
+        assert!(!f.timed_out);
+    }
+
+    #[test]
+    fn shards_never_started_make_the_merge_timed_out_and_are_named() {
+        let f = merge_hosts(
+            vec![host("node n1", &[1], vec![part(1, 0, "PASS a\n", 1)])],
+            &[2, 3],
+        );
+        assert!(f.timed_out);
+        assert_eq!(f.code, 1);
+        assert!(f.output.contains("shards [2, 3] not run"));
+        assert!(f.ran_on.starts_with("split 3 ways"));
+    }
+
+    #[test]
+    fn the_budget_runs_out_and_a_wait_extends_it() {
+        let b = Budget::new(Duration::from_secs(0));
+        assert!(b.remaining().is_zero());
+        b.add_wait(Duration::from_secs(3600));
+        assert!(!b.remaining().is_zero());
     }
 
     #[test]
