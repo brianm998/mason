@@ -162,7 +162,30 @@ pub fn parse_lsof(text: &str) -> Vec<Row> {
     rows
 }
 
+/// Linux: the rows from `/proc`, with the owner's numeric id as the user.
+fn list_proc() -> Vec<Row> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let p = e.path();
+            Some(Row {
+                pid,
+                user: std::fs::metadata(&p).ok()?.uid().to_string(),
+                exe: std::fs::read_link(p.join("exe")).ok(),
+                cwd: std::fs::read_link(p.join("cwd")).ok(),
+            })
+        })
+        .collect()
+}
+
 fn list(user: &str) -> Vec<Row> {
+    if cfg!(target_os = "linux") {
+        return list_proc();
+    }
     command_text("lsof", &["-a", "-u", user, "-d", "cwd,txt", "-F", "pLfn"])
         .map(|t| parse_lsof(&t))
         .unwrap_or_default()
@@ -187,9 +210,16 @@ fn signal(sig: &str, pids: &[u32]) {
 /// Stop what a finished job left inside `roots`: SIGTERM, then SIGKILL for what is still there
 /// after a few seconds. Logs each process; returns how many were stopped.
 pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
-    let user = command_text("id", &["-un"])
-        .map(|t| t.trim().to_string())
-        .unwrap_or_default();
+    let user = command_text(
+        "id",
+        &[if cfg!(target_os = "linux") {
+            "-u"
+        } else {
+            "-un"
+        }],
+    )
+    .map(|t| t.trim().to_string())
+    .unwrap_or_default();
     if user.is_empty() {
         return 0;
     }
