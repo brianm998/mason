@@ -3759,11 +3759,62 @@ impl Runner {
                                 .filter_map(|t| self.fps.get(&t.id).map(|f| (t.id, f)))
                                 .collect();
                             let blamed = plan::blame_by_impact(&vr.failed, &fps);
-                            if !blamed.is_empty()
-                                && (blamed.len() < active.len() || active.len() == 1)
-                            {
+                            if !blamed.is_empty() && active.len() == 1 {
                                 self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                                 continue 'outer;
+                            }
+                            // Impact says who might be to blame, not who is (#2100): the blamed
+                            // tasks alone are run, and only the ones a run proves red go back.
+                            // A subset that is green alone, or red on the base, leaves the
+                            // search to the next rung over every task.
+                            if !blamed.is_empty() && blamed.len() < active.len() {
+                                let sub: Vec<BatchTask> = active
+                                    .iter()
+                                    .filter(|t| blamed.contains(&t.id))
+                                    .cloned()
+                                    .collect();
+                                let (found, runs) = self.pin_red(
+                                    &def,
+                                    &batch,
+                                    &lock,
+                                    &sub,
+                                    &int_wt,
+                                    &log_dir,
+                                    batch_id,
+                                    rounds,
+                                    None,
+                                    &vr.failed.iter().cloned().collect::<Vec<_>>(),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                if let Some(e) = self.take_service_error() {
+                                    break 'outer Err(e);
+                                }
+                                if self.take_pin_cut() {
+                                    yield_batch!('outer);
+                                }
+                                if matches!(&found, plan::Pin::Groups(g) if !g.is_empty()) {
+                                    if let Settled::Parked(n) = self.settle_pin(
+                                        found,
+                                        &runs,
+                                        &mut parked,
+                                        &mut active,
+                                        batch_id,
+                                        &vr,
+                                    ) {
+                                        note = format!(
+                                            "{n} (blamed by impact: {}; each was run alone)",
+                                            blamed
+                                                .iter()
+                                                .map(|t| format!("#{t}"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        );
+                                        split_note = note.clone();
+                                        continue 'outer;
+                                    }
+                                }
                             }
                         }
                         Rung::Bisect => {
@@ -3891,6 +3942,95 @@ impl Runner {
                     }
                 }
                 if !resolved {
+                    // Before every task goes back, a light session reads the failing tests, each
+                    // task's diff and what the ladder found, and may name one task (or an
+                    // interacting pair) to send back with a note (#2100). It names none: every
+                    // task goes back as before.
+                    if self.cfg.llm_blame
+                        && active.len() > 1
+                        && !self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
+                        let p = self.project().clone();
+                        let per_task: Vec<(u64, String)> = active
+                            .iter()
+                            .map(|t| {
+                                let stat =
+                                    git::run(&p.path, &["diff", "--stat", &asm.base_tip, &t.head])
+                                        .unwrap_or_default();
+                                (t.id, mason_landing::judge::tail(&stat, 40))
+                            })
+                            .collect();
+                        let failed_list = vr.failed.iter().cloned().collect::<Vec<_>>().join(", ");
+                        let failing = vr
+                            .failing
+                            .iter()
+                            .flat_map(|(s, t)| t.iter().map(move |t| format!("{s}: {t}")))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let notes = format!(
+                            "{}\n{}",
+                            split_note,
+                            mason_landing::judge::tail(&vr.notes.join("\n"), 60)
+                        );
+                        let prompt = mason_landing::judge::ask_prompt(
+                            &failed_list,
+                            &failing,
+                            &per_task,
+                            &notes,
+                        );
+                        let reply = crate::blamejudge::ask(
+                            d,
+                            TaskId(ids[0]),
+                            &p,
+                            &int_wt,
+                            &format!("batch #{batch_id} blame"),
+                            &prompt,
+                        );
+                        let _ = std::fs::write(
+                            log_dir.join(format!("b{batch_id}-r{rounds}-blame-judge.txt")),
+                            format!(
+                                "{prompt}\n\nReply: {}\n",
+                                reply.as_ref().map_or("none".to_string(), |r| r.to_string())
+                            ),
+                        );
+                        if let Some(sb) = reply
+                            .as_ref()
+                            .and_then(|r| mason_landing::judge::send_back_of(r, &ids))
+                        {
+                            let names = sb
+                                .tasks
+                                .iter()
+                                .map(|t| format!("#{t}"))
+                                .collect::<Vec<_>>()
+                                .join(" and ");
+                            let why = format!(
+                                "red in batch #{batch_id}: {failed_list}; a review of the red points at {names}: {}",
+                                sb.reason
+                            );
+                            let jobs = self.ci_jobs_of(&vr);
+                            for t in &sb.tasks {
+                                self.leave_jobs(*t, &jobs);
+                                parked.push(Parked {
+                                    task: *t,
+                                    reason: why.clone(),
+                                    feedback: self.with_ci_logs(
+                                        *t,
+                                        format!(
+                                            "Batch #{batch_id} is red in {failed_list} and the red could not be pinned by running tasks alone. A review of the evidence points at your change ({names}).\n{}\n{}",
+                                            sb.note,
+                                            vr.notes.join("\n")
+                                        ),
+                                    ),
+                                    conflict: false,
+                                });
+                            }
+                            active.retain(|t| !sb.tasks.contains(&t.id));
+                            note = format!("{why}; the rest went on");
+                            split_note = note.clone();
+                            continue 'outer;
+                        }
+                    }
                     // Asking: the owner is told by an alert; nothing lands, and the batch's
                     // tasks go back with the evidence rather than waiting on a guess.
                     let all: Vec<u64> = active.iter().map(|t| t.id).collect();

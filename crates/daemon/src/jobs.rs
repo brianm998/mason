@@ -6445,6 +6445,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Critique => "critique",
         StepKind::Steps | StepKind::PipelineReview => "chat",
         StepKind::Refine => "refine",
+        StepKind::Judge => "judge",
         StepKind::ReleaseSetup => "chat",
     };
     // Only while the feedback it was written with is still there.
@@ -6546,6 +6547,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Triage
             | StepKind::Critique
             | StepKind::Refine
+            | StepKind::Judge
             | StepKind::Steps
             | StepKind::ReleaseSetup
             | StepKind::PipelineReview => String::new(),
