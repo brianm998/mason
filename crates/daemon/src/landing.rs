@@ -2823,6 +2823,8 @@ impl Runner {
         };
         let int_wt = self.int_wt();
         let int_branch = format!("mason/int/{}/b{batch_id}", p.id);
+        let resolver_agent =
+            crate::conflictagent::for_project(d, self.pid, self.cfg.agent_resolver);
         let batch = Batch {
             repo: &p.path,
             int_wt: &int_wt,
@@ -2832,6 +2834,9 @@ impl Runner {
             resolver: self.cfg.resolver.as_deref(),
             json_union: &self.cfg.json_union,
             known: &self.cfg.resolve,
+            agent: resolver_agent
+                .as_ref()
+                .map(|a| a as &dyn mason_landing::agent::ConflictAgent),
             max_fold: self.cfg.max_fold,
             push_backoff: &d.cfg.network_backoff,
         };
