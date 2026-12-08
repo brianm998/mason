@@ -58,7 +58,7 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
     })
     .and_then(|()| {
         if fresh {
-            setup_checkout(&c.def, &wt)?;
+            crate::schedule_place::setup_checkout(&c.d, &c.def, &wt)?;
         }
         std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(&marker, wt.to_string_lossy().as_bytes()))

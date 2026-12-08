@@ -126,6 +126,312 @@ pub fn platform_of(asset_name: &str, overrides: &[PlatformRule]) -> Platform {
     }
 }
 
+// ---- totals and buckets (release-downloads series D3) ----------------------------------
+
+use std::collections::{BTreeMap, HashMap};
+
+const DAY_MS: u64 = 86_400_000;
+
+/// One stored snapshot row of an asset's cumulative count (D1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snap {
+    pub repo: String,
+    pub release_id: u64,
+    pub tag: String,
+    /// ms since the epoch; 0 when GitHub gave none.
+    pub published_at: u64,
+    pub asset_id: u64,
+    pub asset_name: String,
+    pub count: u64,
+    pub seen_at: u64,
+}
+
+/// The width of a bucket, in UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grain {
+    Day,
+    /// ISO weeks, starting on Monday.
+    Week,
+    Month,
+}
+
+impl Grain {
+    pub fn parse(s: &str) -> Option<Grain> {
+        Some(match s {
+            "day" => Grain::Day,
+            "week" => Grain::Week,
+            "month" => Grain::Month,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Grain::Day => "day",
+            Grain::Week => "week",
+            Grain::Month => "month",
+        }
+    }
+}
+
+/// What a tag is and how its assets map to platforms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Classified {
+    pub class: ReleaseClass,
+    pub overrides: Vec<PlatformRule>,
+}
+
+pub struct Opts<'a> {
+    pub grain: Grain,
+    /// Keep `Other` releases.
+    pub other: bool,
+    pub train: Option<&'a str>,
+    /// Only the release with this tag (whatever its class).
+    pub release: Option<&'a str>,
+    /// Bucket rows before this time (ms) are left out; totals are not affected.
+    pub since: u64,
+    /// The last poll time (ms): the end of the 7 and 30 day windows.
+    pub as_of: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetRow {
+    pub asset_id: u64,
+    pub name: String,
+    pub platform: Platform,
+    pub total: u64,
+    pub before_tracking: u64,
+    pub since_tracking: u64,
+    /// `(total - before_tracking) - since_tracking`: what falling counts took off.
+    pub corrections: i64,
+    pub lowered: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseRow {
+    pub release_id: u64,
+    pub repo: String,
+    pub tag: String,
+    pub class: ReleaseClass,
+    /// `YYYY-MM-DD` (UTC), empty when GitHub gave none.
+    pub published: String,
+    pub total: u64,
+    pub before_tracking: u64,
+    pub since_tracking: u64,
+    pub corrections: i64,
+    pub last_7d: u64,
+    pub last_30d: u64,
+    pub lowered: u64,
+    pub assets: Vec<AssetRow>,
+}
+
+/// Downloads gained in one bucket, by platform (macos, windows, linux, other).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bucket {
+    /// `YYYY-MM-DD`: the day, the Monday, or the first of the month.
+    pub start: String,
+    pub by_platform: [u64; 4],
+}
+
+impl Bucket {
+    pub fn total(&self) -> u64 {
+        self.by_platform.iter().sum()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Report {
+    pub releases: Vec<ReleaseRow>,
+    pub buckets: Vec<Bucket>,
+    /// Current totals of the shown releases, by platform.
+    pub platforms: [u64; 4],
+    pub before_tracking: u64,
+    /// The earliest repo tracking start (ms), when there is a snapshot.
+    pub tracking_since: Option<u64>,
+    pub notes: Vec<String>,
+}
+
+pub fn platform_index(p: Platform) -> usize {
+    match p {
+        Platform::MacOs => 0,
+        Platform::Windows => 1,
+        Platform::Linux => 2,
+        Platform::Other => 3,
+    }
+}
+
+/// Days since 1970-01-01 to (year, month, day).
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+fn ymd(days: i64) -> String {
+    let (y, m, d) = civil(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The `YYYY-MM-DD` start of the bucket that holds `ms`.
+pub fn bucket_start(ms: u64, grain: Grain) -> String {
+    let days = (ms / DAY_MS) as i64;
+    match grain {
+        Grain::Day => ymd(days),
+        // 1970-01-01 was a Thursday, three days after a Monday.
+        Grain::Week => ymd(days - (days + 3).rem_euclid(7)),
+        Grain::Month => {
+            let (y, m, _) = civil(days);
+            format!("{y:04}-{m:02}-01")
+        }
+    }
+}
+
+/// The date of `ms` as `YYYY-MM-DD` (UTC).
+pub fn date_of(ms: u64) -> String {
+    ymd((ms / DAY_MS) as i64)
+}
+
+/// Totals, tracked gains and buckets from the snapshot rows of one project. `starts` is each
+/// repo's tracking start (its first poll, ms). An asset first seen then keeps its first count
+/// as `before_tracking`; one first seen later is new, so all its downloads are tracked. A step
+/// where a count falls is clamped to 0 and counted in `lowered`.
+pub fn report(
+    snaps: &[Snap],
+    starts: &HashMap<String, u64>,
+    classify: &dyn Fn(&str) -> Classified,
+    o: &Opts,
+) -> Report {
+    let mut by_asset: BTreeMap<(&str, u64), Vec<&Snap>> = BTreeMap::new();
+    for s in snaps {
+        by_asset.entry((&s.repo, s.asset_id)).or_default().push(s);
+    }
+    let mut rels: BTreeMap<(String, u64), ReleaseRow> = BTreeMap::new();
+    let mut classes: HashMap<(String, u64), Classified> = HashMap::new();
+    let mut buckets: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    let mut notes = vec![];
+    for ((repo, _), mut rows) in by_asset {
+        rows.sort_by_key(|s| s.seen_at);
+        let (first, last) = (rows[0], rows[rows.len() - 1]);
+        let key = (repo.to_string(), last.release_id);
+        let cl = classes
+            .entry(key.clone())
+            .or_insert_with(|| classify(&last.tag))
+            .clone();
+        let shown = match (o.release, &cl.class) {
+            (Some(t), _) => t == last.tag,
+            (None, ReleaseClass::Other) => o.other && o.train.is_none(),
+            (None, ReleaseClass::Train { train, .. }) => o.train.is_none_or(|t| t == train),
+            (None, ReleaseClass::Versioned { .. }) => o.train.is_none(),
+        };
+        if !shown {
+            continue;
+        }
+        let start = starts.get(repo).copied().unwrap_or(first.seen_at);
+        let (before, mut prev) = if first.seen_at <= start {
+            (first.count, first.count)
+        } else {
+            (0, 0)
+        };
+        let platform = platform_of(&last.asset_name, &cl.overrides);
+        let (mut since, mut lowered, mut d7, mut d30) = (0u64, 0u64, 0u64, 0u64);
+        let steps = rows.iter().skip(usize::from(first.seen_at <= start));
+        for s in steps {
+            let step = if s.count >= prev {
+                s.count - prev
+            } else {
+                lowered += 1;
+                0
+            };
+            prev = s.count;
+            since += step;
+            if s.seen_at + 7 * DAY_MS > o.as_of {
+                d7 += step;
+            }
+            if s.seen_at + 30 * DAY_MS > o.as_of {
+                d30 += step;
+            }
+            if step > 0 && s.seen_at >= o.since {
+                buckets.entry(bucket_start(s.seen_at, o.grain)).or_default()
+                    [platform_index(platform)] += step;
+            }
+        }
+        let total = last.count;
+        let corrections = (total as i64 - before as i64) - since as i64;
+        if lowered > 0 {
+            notes.push(format!(
+                "{} of {}: the count fell {lowered} time(s); a fall is not counted as a negative download",
+                last.asset_name, last.tag
+            ));
+        }
+        let r = rels.entry(key).or_insert_with(|| ReleaseRow {
+            release_id: last.release_id,
+            repo: repo.to_string(),
+            tag: last.tag.clone(),
+            class: cl.class.clone(),
+            published: if last.published_at == 0 {
+                String::new()
+            } else {
+                date_of(last.published_at)
+            },
+            total: 0,
+            before_tracking: 0,
+            since_tracking: 0,
+            corrections: 0,
+            last_7d: 0,
+            last_30d: 0,
+            lowered: 0,
+            assets: vec![],
+        });
+        r.total += total;
+        r.before_tracking += before;
+        r.since_tracking += since;
+        r.corrections += corrections;
+        r.last_7d += d7;
+        r.last_30d += d30;
+        r.lowered += lowered;
+        r.assets.push(AssetRow {
+            asset_id: last.asset_id,
+            name: last.asset_name.clone(),
+            platform,
+            total,
+            before_tracking: before,
+            since_tracking: since,
+            corrections,
+            lowered,
+        });
+    }
+    let mut releases: Vec<ReleaseRow> = rels.into_values().collect();
+    releases.sort_by(|a, b| {
+        b.published
+            .cmp(&a.published)
+            .then_with(|| a.tag.cmp(&b.tag))
+    });
+    let mut platforms = [0u64; 4];
+    let mut before_tracking = 0;
+    for r in &releases {
+        before_tracking += r.before_tracking;
+        for a in &r.assets {
+            platforms[platform_index(a.platform)] += a.total;
+        }
+    }
+    Report {
+        releases,
+        buckets: buckets
+            .into_iter()
+            .map(|(start, by_platform)| Bucket { start, by_platform })
+            .collect(),
+        platforms,
+        before_tracking,
+        tracking_since: starts.values().copied().min(),
+        notes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +517,164 @@ mod tests {
         }];
         assert_eq!(platform_of("star_cli_1.0.0_windows_x64.zip", &o), Linux);
         assert_eq!(platform_of("star_app_1.0.0.pkg", &o), MacOs);
+    }
+
+    // ---- totals and buckets ----
+
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    fn at(y: i64, m: i64, d: i64, h: u64) -> u64 {
+        days_from_civil(y, m, d) as u64 * DAY_MS + h * 3_600_000
+    }
+
+    fn snap(asset: u64, name: &str, release: u64, tag: &str, count: u64, seen: u64) -> Snap {
+        Snap {
+            repo: "o/r".into(),
+            release_id: release,
+            tag: tag.into(),
+            published_at: at(2026, 11, 1, 0),
+            asset_id: asset,
+            asset_name: name.into(),
+            count,
+            seen_at: seen,
+        }
+    }
+
+    fn run(snaps: &[Snap], start: u64, grain: Grain, other: bool, as_of: u64) -> Report {
+        let starts = HashMap::from([("o/r".to_string(), start)]);
+        let cl = |t: &str| Classified {
+            class: classify_tag(None, t),
+            overrides: vec![],
+        };
+        report(
+            snaps,
+            &starts,
+            &cl,
+            &Opts {
+                grain,
+                other,
+                train: None,
+                release: None,
+                since: 0,
+                as_of,
+            },
+        )
+    }
+
+    #[test]
+    fn buckets_sum_to_the_tracked_gain_over_a_month_boundary() {
+        let t0 = at(2026, 11, 29, 12);
+        let snaps = [
+            snap(1, "a.pkg", 10, "v1.0.0", 100, t0),
+            snap(1, "a.pkg", 10, "v1.0.0", 105, at(2026, 11, 30, 3)),
+            snap(1, "a.pkg", 10, "v1.0.0", 112, at(2026, 12, 1, 3)),
+            snap(1, "a.pkg", 10, "v1.0.0", 115, at(2026, 12, 7, 3)),
+            snap(2, "a.exe", 10, "v1.0.0", 40, t0),
+            snap(2, "a.exe", 10, "v1.0.0", 42, at(2026, 12, 2, 3)),
+        ];
+        for g in [Grain::Day, Grain::Week, Grain::Month] {
+            let r = run(&snaps, t0, g, false, at(2026, 12, 7, 4));
+            let rel = &r.releases[0];
+            assert_eq!(
+                (
+                    rel.total,
+                    rel.before_tracking,
+                    rel.since_tracking,
+                    rel.corrections
+                ),
+                (157, 140, 17, 0)
+            );
+            assert_eq!(
+                r.buckets.iter().map(Bucket::total).sum::<u64>(),
+                17,
+                "{g:?}"
+            );
+            assert_eq!(rel.before_tracking + rel.since_tracking, rel.total);
+        }
+        let m = run(&snaps, t0, Grain::Month, false, 0);
+        let starts: Vec<_> = m.buckets.iter().map(|b| b.start.as_str()).collect();
+        assert_eq!(starts, ["2026-11-01", "2026-12-01"]);
+        assert_eq!(m.buckets[0].by_platform, [5, 0, 0, 0]);
+        assert_eq!(m.buckets[1].by_platform, [10, 2, 0, 0]);
+        // 2026-11-30 is a Monday: that step and the 12-01 step share a week; 12-07 is the next.
+        let w = run(&snaps, t0, Grain::Week, false, 0);
+        let starts: Vec<_> = w.buckets.iter().map(|b| b.start.as_str()).collect();
+        assert_eq!(starts, ["2026-11-30", "2026-12-07"]);
+        assert_eq!(w.buckets[0].total(), 14);
+        // 7 and 30 day windows end at the last poll.
+        let r = run(&snaps, t0, Grain::Day, false, at(2026, 12, 7, 4));
+        assert_eq!((r.releases[0].last_7d, r.releases[0].last_30d), (12, 17));
+        let r = run(&snaps, t0, Grain::Day, false, at(2026, 12, 8, 4));
+        assert_eq!(r.releases[0].last_7d, 5);
+    }
+
+    #[test]
+    fn an_asset_first_seen_later_is_wholly_tracked() {
+        let t0 = at(2026, 11, 29, 12);
+        let snaps = [
+            snap(1, "a.pkg", 10, "v1.0.0", 100, t0),
+            snap(9, "b.pkg", 11, "v1.1.0", 6, at(2026, 12, 3, 1)),
+            snap(9, "b.pkg", 11, "v1.1.0", 9, at(2026, 12, 4, 1)),
+        ];
+        let r = run(&snaps, t0, Grain::Day, false, at(2026, 12, 5, 0));
+        let new = r.releases.iter().find(|x| x.tag == "v1.1.0").unwrap();
+        assert_eq!(
+            (new.before_tracking, new.since_tracking, new.total),
+            (0, 9, 9)
+        );
+        assert_eq!(r.before_tracking, 100);
+        assert_eq!(r.buckets.iter().map(Bucket::total).sum::<u64>(), 9);
+    }
+
+    #[test]
+    fn a_falling_count_is_never_a_negative_bucket() {
+        let t0 = at(2026, 11, 29, 12);
+        let snaps = [
+            snap(1, "a.pkg", 10, "v1.0.0", 10, t0),
+            snap(1, "a.pkg", 10, "v1.0.0", 8, at(2026, 11, 30, 0)),
+            snap(1, "a.pkg", 10, "v1.0.0", 12, at(2026, 12, 1, 0)),
+        ];
+        let r = run(&snaps, t0, Grain::Day, false, at(2026, 12, 2, 0));
+        let rel = &r.releases[0];
+        assert_eq!(rel.lowered, 1);
+        assert_eq!((rel.since_tracking, rel.corrections), (4, -2));
+        assert_eq!(
+            rel.before_tracking as i64 + rel.since_tracking as i64 + rel.corrections,
+            rel.total as i64
+        );
+        assert_eq!(r.buckets.iter().map(Bucket::total).sum::<u64>(), 4);
+        assert_eq!(r.notes.len(), 1);
+    }
+
+    #[test]
+    fn other_releases_hide_unless_asked_and_platforms_follow_the_names() {
+        let t0 = at(2026, 11, 29, 12);
+        let snaps = [
+            snap(1, "a.pkg", 10, "v1.0.0", 5, t0),
+            snap(2, "a.exe", 10, "v1.0.0", 3, t0),
+            snap(3, "data.bin", 12, "test-data", 70, t0),
+        ];
+        let r = run(&snaps, t0, Grain::Day, false, t0);
+        assert_eq!(r.releases.len(), 1);
+        assert_eq!(r.platforms, [5, 3, 0, 0]);
+        let r = run(&snaps, t0, Grain::Day, true, t0);
+        assert_eq!(r.releases.len(), 2);
+        assert_eq!(r.platforms, [5, 3, 0, 70]);
+    }
+
+    #[test]
+    fn buckets_start_on_utc_days_mondays_and_first_of_month() {
+        let ms = at(2026, 12, 6, 23); // a Sunday
+        assert_eq!(bucket_start(ms, Grain::Day), "2026-12-06");
+        assert_eq!(bucket_start(ms, Grain::Week), "2026-11-30");
+        assert_eq!(bucket_start(ms, Grain::Month), "2026-12-01");
+        assert_eq!(bucket_start(0, Grain::Week), "1969-12-29");
     }
 }

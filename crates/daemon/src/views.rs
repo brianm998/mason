@@ -496,6 +496,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn why_waiting(&self, t: &Task) -> String {
+        // A session waiting at a provider limit says so, with when it should pass (task 1645).
+        if let Some(l) = crate::moves::line(self.d, t.id.0) {
+            return l;
+        }
         if let Some(i) = self.own_command(t) {
             return i.sentence;
         }
@@ -2883,7 +2887,8 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         .unwrap_or("?")
         .to_string();
     let task = match kind {
-        EventKind::Approved { task }
+        EventKind::OwnerActionTicked { task, .. }
+        | EventKind::Approved { task }
         | EventKind::Rejected { task }
         | EventKind::Admitted { task, .. }
         | EventKind::StepSucceeded { task, .. }
@@ -2913,6 +2918,12 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
     };
     let summary = match kind {
         EventKind::TaskFiled { title, .. } => format!("filed: {title}"),
+        EventKind::OwnerActionFiled {
+            title, checklist, ..
+        } => {
+            format!("owner action filed: {title} ({} items)", checklist.len())
+        }
+        EventKind::OwnerActionTicked { item, .. } => format!("owner ticked: {item}"),
         EventKind::StepFailed { reason, .. } => format!("failed: {reason}"),
         EventKind::SentBack { reason, .. } => format!("sent back: {reason}"),
         EventKind::Reopened { reason, .. } => format!("reopened: {reason}"),

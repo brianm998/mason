@@ -243,6 +243,13 @@ fn main() {
             std::process::exit(1);
         }
     }
+    match mason_daemon::config::load_move_after(&cfg.config_dir) {
+        Ok(v) => cfg.move_after_ms = v,
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    }
     match mason_daemon::config::load_health(&cfg.config_dir) {
         Ok(Some(h)) => cfg.health = h,
         Ok(None) => {}
@@ -276,6 +283,13 @@ fn main() {
     };
     cfg.node = match mason_daemon::config::load_node(&cfg.config_dir) {
         Ok(n) => n,
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    };
+    cfg.llm_policy = match mason_daemon::config::load_llm_policy(&cfg.config_dir) {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("masond: {}: {e}", cfg.config_dir.display());
             std::process::exit(1);

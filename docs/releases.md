@@ -180,7 +180,8 @@ A train has:
 - `provider`: `github-actions` or `script`, with the matching `[train.github]` or
   `[train.script]` table.
 - `secrets`: `[{ name, scope }]`, the names the train needs; `scope` is `repo`, `var` or
-  `env:<name>`. Checked by the later secrets task.
+  `env:<name>`. `mason release secrets <project>` lists, per train, which of these names exist
+  (names only, never values); see "Owner-action tasks" in docs/stages/s1723.md.
 - `destinations`: `[{ kind, track }]`. Private only: `github-draft` (required),
   `testflight`, `firebase`, `notarized`, `play` with `track` = `internal` or
   `closed:<name>`. A Play `production` or open track, and any publish, submit or
@@ -208,3 +209,10 @@ exit code to `success`, `failed`, `retry` or `blocked` (code 0 must mean `succes
 `require_signed`, and `platforms`, a list of `{ glob, platform }` that overrides the platform
 guessed from an asset's name for the downloads views (`platform` is `macos`, `windows`, `linux`
 or `other`; an unknown name is refused). `[train.notes]`: `style` = `user-facing` or `changelog` (default).
+
+## Downloads totals and buckets (D3)
+
+`GET /releases/downloads?project=P[&train=T][&by=day|week|month][&release=TAG][&other=1][&since=ms]`
+and `mason release downloads <project> [--train T] [--by ...] [--release TAG] [--all] [--json]`
+turn the download snapshots into totals per release and asset, a "before tracking began" figure,
+and UTC buckets by platform. History starts at the first snapshot; see decision 1786.

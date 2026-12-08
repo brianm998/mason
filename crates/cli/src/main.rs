@@ -8,6 +8,7 @@
 //! mason task list [--state S] [--json]
 //! mason task show <id> [--json] [--watch] [--edits [--run N]]
 //! mason task cancel <id> [--delete-branch]
+//! mason task move <id> [--to <account>]
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
@@ -88,6 +89,7 @@ mason: command-line client for the MASON pipeline
   mason task show <id> [--json] [--watch]   with --watch, follow the live step progress
   mason task show <id> --edits [--run N]    the agent's file edits as compact diffs, and per file how often and whether undone
   mason task cancel <id> [--delete-branch]
+  mason task move <id> [--to <account>]   restart a session waiting at a provider limit elsewhere
   mason task retry <id> [--from STEP] [--restart] [--message TEXT]
                                       the message is shown once in the next round's prompt
   mason task diagnose <id>            ask for a diagnosis of a failed task (owner only)
@@ -227,6 +229,8 @@ mason: command-line client for the MASON pipeline
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
+  mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
+  mason llm policy [speed|spending]   show or set the spend policy: speed uses every account, spending never starts a session that costs extra
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
@@ -722,7 +726,11 @@ fn main() {
             )),
         }
     }
-    if cmd == "provider" && !matches!(a.rest.first().map(String::as_str), Some("pause" | "resume"))
+    if cmd == "provider"
+        && !matches!(
+            a.rest.first().map(String::as_str),
+            Some("pause" | "resume" | "stats")
+        )
     {
         exit(provider_test::run(
             std::mem::take(&mut a.rest),
@@ -1851,6 +1859,19 @@ fn main() {
                 );
             }
         },
+        "provider" if a.rest.first().map(String::as_str) == Some("stats") => {
+            a.pos();
+            let days = a.opt("--days").map_or(14, |v| match v.parse::<u32>() {
+                Ok(n) if n > 0 => n,
+                _ => die("--days wants a positive number"),
+            });
+            finish(&a);
+            let r = or_die(d.call("GET", &format!("/provider/stats?days={days}"), None));
+            if json_out {
+                return println!("{r:#}");
+            }
+            print!("{}", provider_stats_text(&r));
+        }
         "account" | "provider" => {
             let sub = a.pos().unwrap_or_else(|| {
                 die("provider pause <account> | provider resume <account> (or account hold|release)")
@@ -1923,6 +1944,27 @@ fn main() {
                 Some(&json!({"project": project, "mode": mode})),
             ));
             println!("Lifted {} pause(s)", r["lifted"]);
+        }
+        "llm" => {
+            if a.pos().as_deref() != Some("policy") {
+                die("usage: mason llm policy [speed|spending]");
+            }
+            let want = a.pos();
+            finish(&a);
+            match want {
+                None => {
+                    let r = or_die(d.call("GET", "/llm/policy", None));
+                    println!("{}", r["policy"].as_str().unwrap_or("?"));
+                }
+                Some(p) if p == "speed" || p == "spending" => {
+                    let by = std::env::var("MASON_AS")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_default();
+                    or_die(d.call("POST", "/llm/policy", Some(&json!({"policy": p, "by": by}))));
+                    println!("LLM policy is now {p}; the next admission uses it.");
+                }
+                Some(_) => die("usage: mason llm policy [speed|spending]"),
+            }
         }
         "lan" => {
             if !matches!(a.pos().as_deref(), Some("status") | None) {
@@ -2487,6 +2529,9 @@ fn main() {
                         if let Some(line) = s["full"]["line"].as_str() {
                             println!("    {line}");
                         }
+                        if let Some(l) = s["runs_here_line"].as_str() {
+                            println!("    {l}");
+                        }
                         print_command_run(&s["command"]);
                     }
                 }
@@ -2745,6 +2790,22 @@ fn main() {
                             .as_str()
                             .map_or(String::new(), |e| format!(": {e}"))
                     );
+                    if let Some(w) = r["build_where"].as_str() {
+                        let secs = r["build_secs"].as_u64();
+                        println!(
+                            "build     {}",
+                            match (w, secs) {
+                                ("found", _) => "found a finished build; not built".to_string(),
+                                (w, Some(s)) if w.starts_with("building") => format!("{w} ({s} s)"),
+                                ("this machine", Some(s)) =>
+                                    format!("built on this machine in {s} s"),
+                                (w, Some(s)) => format!("built on {w} in {s} s"),
+                                (w, None) if w.starts_with("building") => w.to_string(),
+                                ("this machine", None) => "building on this machine".to_string(),
+                                (w, None) => format!("building on {w}"),
+                            }
+                        );
+                    }
                     if let (Some(since), Some(next)) =
                         (r["held_since_ms"].as_u64(), r["next_window_ms"].as_u64())
                     {
@@ -3267,6 +3328,9 @@ fn main() {
                     p["running_batches"],
                     p["queue_idle_ms"].as_u64().unwrap_or(0) / 1000
                 );
+                for w in c["ignored"].as_array().into_iter().flatten() {
+                    println!("  warning: {}", w.as_str().unwrap_or("?"));
+                }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]
                     .as_array()
@@ -3741,6 +3805,13 @@ fn main() {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let owner_action: Option<Value> = a.opt("--owner-action").map(|f| {
+                        let text = std::fs::read_to_string(&f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")));
+                        serde_json::from_str(&text).unwrap_or_else(|e| {
+                            die(&format!("{f} is not JSON (a list of items): {e}"))
+                        })
+                    });
                     let run_on = a.opt("--run-on");
                     if let Some(r) = &run_on {
                         if !matches!(
@@ -3772,7 +3843,15 @@ fn main() {
                             )),
                         }
                     });
-                    let r = or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on}))));
+                    let mut req = json!({"project": project, "title": title, "after": after});
+                    if let Some(items) = &owner_action {
+                        req["owner_action"] = items.clone();
+                    }
+                    let r = if owner_action.is_some() {
+                        or_die(d.call("POST", "/tasks", Some(&req)))
+                    } else {
+                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on}))))
+                    };
                     if json_out {
                         return println!("{r:#}");
                     }
@@ -3872,6 +3951,16 @@ fn main() {
                         );
                     }
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
+                    if let Some(w) = t["waiting_for_provider"]["text"].as_str() {
+                        println!("  provider  {w}");
+                        match t["waiting_for_provider"]["move_to"].as_str() {
+                            Some(to) => println!(
+                                "            `mason task move {}` restarts it now on {to} (or `--to <account>`)",
+                                t["id"]
+                            ),
+                            None => println!("            no other account is accepting, so it cannot be moved now"),
+                        }
+                    }
                     for l in t["agent_wait"]["detail"].as_array().into_iter().flatten() {
                         println!("  waiting   {}", l.as_str().unwrap_or(""));
                     }
@@ -4181,6 +4270,39 @@ fn main() {
                                 .unwrap_or_default()
                         );
                     }
+                    let who: Vec<&Value> = t["step_providers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|l| l["account"].as_str().is_some_and(|a| !a.is_empty()))
+                        .collect();
+                    if !who.is_empty() {
+                        println!("\nran on:");
+                        for l in who {
+                            let n = |k: &str| l[k].as_u64().unwrap_or(0);
+                            println!(
+                                "  {:<11} {} ({}), model {}, in {} out {}{}, {:.1} min",
+                                l["name"].as_str().unwrap_or("?"),
+                                l["account"].as_str().unwrap_or("?"),
+                                l["adapterName"]
+                                    .as_str()
+                                    .filter(|a| !a.is_empty())
+                                    .unwrap_or("?"),
+                                l["model"]
+                                    .as_str()
+                                    .filter(|a| !a.is_empty())
+                                    .unwrap_or("not reported"),
+                                n("input"),
+                                n("output"),
+                                if l["hasCost"].as_bool() == Some(true) {
+                                    format!(", ${:.2}", l["costUsd"].as_f64().unwrap_or(0.0))
+                                } else {
+                                    String::new()
+                                },
+                                n("durationMs") as f64 / 60_000.0
+                            );
+                        }
+                    }
                 }
                 "progress" => {
                     let id = task_id(&mut a);
@@ -4209,6 +4331,19 @@ fn main() {
                         std::thread::sleep(Duration::from_millis(1000));
                     }
                 }
+                "tick" => {
+                    let id = task_id(&mut a);
+                    let item = a
+                        .pos()
+                        .unwrap_or_else(|| die("which item? mason task tick <task> <name>"));
+                    finish(&a);
+                    or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/tick"),
+                        Some(&json!({"item": item})),
+                    ));
+                    println!("Ticked {item} on task #{id}");
+                }
                 "cancel" => {
                     let id = task_id(&mut a);
                     let del = a.flag("--delete-branch");
@@ -4225,6 +4360,17 @@ fn main() {
                         } else {
                             " (its branch is kept)"
                         }
+                    );
+                }
+                "move" => {
+                    let id = task_id(&mut a);
+                    let to = a.opt("--to");
+                    finish(&a);
+                    let body = to.as_ref().map_or(json!({}), |t| json!({"to": t}));
+                    let r = or_die(d.call("POST", &format!("/tasks/{id}/move"), Some(&body)));
+                    println!(
+                        "Task #{id}: the wait is over; its step starts again on {} in the same worktree, with a note of what the earlier session did",
+                        r["to"].as_str().unwrap_or("another account")
                     );
                 }
                 "retry" => {
@@ -4879,6 +5025,9 @@ fn print_health(r: &serde_json::Value) {
             s["runs"],
             s["last_status"].as_str().unwrap_or("")
         );
+        if let Some(l) = s["runs_here_line"].as_str() {
+            println!("    {l}");
+        }
         print_command_run(&s["command"]);
     }
     println!(
@@ -5428,6 +5577,62 @@ fn pascal(k: &str) -> String {
 }
 
 /// The usage view as text, from its JSON.
+/// `mason provider stats`: what was measured on MASON's own steps, beside the owner's figures.
+fn provider_stats_text(r: &Value) -> String {
+    let days = r["days"].as_u64().unwrap_or(0);
+    let mut out = format!("Measured on MASON's own steps over the last {days} days:\n");
+    for p in r["providers"].as_array().into_iter().flatten() {
+        let n = |k: &str| p[k].as_u64().unwrap_or(0);
+        let on = |k: &str| p[k].as_bool() == Some(true);
+        let speed = p["speedTps"].as_f64().unwrap_or(0.0);
+        out.push_str(&format!(
+            "{} ({}) owner-given: tier {}, {}\n",
+            p["account"].as_str().unwrap_or("?"),
+            p["adapter"].as_str().unwrap_or("?"),
+            p["tier"].as_str().unwrap_or("?"),
+            if speed > 0.0 {
+                format!("{speed:.0} tokens/s")
+            } else {
+                "speed not given".into()
+            }
+        ));
+        let mean = if on("hasMeanDuration") {
+            format!("{:.1} min", n("meanDurationMs") as f64 / 60_000.0)
+        } else {
+            "n/a".into()
+        };
+        let tokens = if on("hasTokensPerStep") {
+            n("tokensPerStep").to_string()
+        } else {
+            "n/a".into()
+        };
+        let cost = if on("hasCostPerLanded") {
+            format!("${:.2}", p["costPerLandedUsd"].as_f64().unwrap_or(0.0))
+        } else {
+            "n/a".into()
+        };
+        out.push_str(&format!(
+            "  measured: {} steps; {} tasks developed, {} landed, {} on the first try; {} review rejections, {} red checks; mean {mean} per step, {tokens} tokens per step, {cost} reported cost per landed task\n",
+            n("steps"),
+            n("tasks"),
+            n("landed"),
+            n("firstTry"),
+            n("reviewRejections"),
+            n("redChecks"),
+        ));
+        let models: Vec<&str> = p["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !models.is_empty() {
+            out.push_str(&format!("  models as reported: {}\n", models.join(", ")));
+        }
+    }
+    out
+}
+
 fn usage_text(r: &Value) -> String {
     let mut out = String::new();
     for p in r["providers"].as_array().into_iter().flatten() {

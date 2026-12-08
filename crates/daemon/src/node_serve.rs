@@ -669,7 +669,12 @@ pub fn toolchains() -> Value {
     let java = probe("/usr/libexec/java_home", &["-V"])
         .map(|t| parse_java_home(&t))
         .unwrap_or_default();
-    let mut v = json!({"rust": rust, "xcode": xcode, "java": java});
+    // The targets `rustup` has added: a cross build for the coordinator's architecture needs its
+    // own (#1953).
+    let rust_targets: Vec<String> = probe("rustup", &["target", "list", "--installed"])
+        .map(|t| t.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    let mut v = json!({"rust": rust, "xcode": xcode, "java": java, "rust_targets": rust_targets});
     // Only where it was asked: a node that does not say leaves `xcodebuild test` runs to the
     // coordinator's old rule (it has Xcode, so it may).
     if let Some(ok) = crate::node_doctor::testmanagerd_reachable() {
@@ -899,6 +904,7 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
             "pressure": g.pressure, "hot": g.readings.hot.is_some(),
         },
         "slots": g.slots,
+        "build_dirs": d.node.jobs.build_dirs(),
         "jobs": {"running": jobs_running, "max": s.max_jobs},
         "disk_free_gb": g.disk_free_gb,
         "disks": g.other_disks.iter().map(|v| json!({
@@ -1145,6 +1151,7 @@ pub async fn start(d: Arc<Daemon>) -> std::io::Result<u16> {
             }
         }
     }
+    d.node.jobs.resume_removals();
     d.node.jobs.resume(&d);
     spawn_upkeep(&d);
     let app = router(d.clone());
@@ -1577,7 +1584,15 @@ pub fn run_doctor(d: &Arc<Daemon>) -> crate::node_doctor::Report {
     let mut inputs =
         crate::node_doctor::gather(&exe, &d.cfg.data_dir, d.node.info().is_some(), mdns, allow);
     inputs.needs = needs_here(&d.node.jobs.all_needs());
-    let r = crate::node_doctor::evaluate(&inputs, now_ms());
+    let mut r = crate::node_doctor::evaluate(&inputs, now_ms());
+    for (ok, detail) in crate::node_builddirs::doctor_lines(&d.node.jobs.build_dirs()) {
+        r.checks.push(crate::node_doctor::Check {
+            name: "build dirs".into(),
+            ok,
+            detail,
+            blocks: false,
+        });
+    }
     if measures_machine(d) {
         *d.node.doctor.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
     }

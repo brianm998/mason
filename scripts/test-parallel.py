@@ -211,7 +211,9 @@ def main():
             cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         sys.stdout.write(doc.stdout.decode("utf-8", "replace"))
-        if doc.returncode != 0:
+        text = doc.stdout.decode("utf-8", "replace")
+        # A bin-only package named with `-p` has no doc tests; cargo refuses `--doc` for it.
+        if doc.returncode != 0 and "no library targets found" not in text:
             failed.append("doc tests")
     secs = time.monotonic() - started
     print(f"test-parallel: {ran} executables ({len(serial)} serial)"

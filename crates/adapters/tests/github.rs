@@ -70,7 +70,7 @@ fn the_tracker_passes_its_conformance_kit_and_sees_prs_as_prs() {
     let Listing::Items { items, etag } = g.gh.list(None).unwrap() else {
         panic!()
     };
-    assert_eq!(etag.as_deref(), Some("\"v1\""));
+    assert!(etag.as_deref().unwrap().contains("v1"));
     assert_eq!(items.len(), 4);
     assert_eq!(items[0].priority, "high");
     assert_eq!(items[3].priority, "urgent");
@@ -79,7 +79,7 @@ fn the_tracker_passes_its_conformance_kit_and_sees_prs_as_prs() {
     // The conditional request carried the ETag.
     g.gh.list(Some("\"v1\"")).unwrap();
     let reqs = g.http.requests();
-    assert!(reqs[1]
+    assert!(reqs[2]
         .headers
         .iter()
         .any(|(k, v)| k == "If-None-Match" && v == "\"v1\""));
@@ -1272,6 +1272,178 @@ fn the_floor_is_the_newest_run_on_the_ref() {
     );
     assert_eq!(g.gh.runs_floor("mason/ci/p-debt7").unwrap(), 40);
     assert_eq!(g.gh.runs_floor("mason/ci/p-debt8").unwrap(), 0);
+}
+
+fn issues_json(from: u32, n: u32) -> serde_json::Value {
+    (from..from + n)
+        .map(|i| serde_json::json!({"number": i, "node_id": format!("I_{i}"), "title": "t", "state": "open", "user": {"login": "u"}, "labels": []}))
+        .collect()
+}
+
+fn entry(
+    url: &str,
+    status: u16,
+    etag: &str,
+    link: bool,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let mut h = serde_json::json!({"ETag": etag});
+    if link {
+        h["Link"] = "<https://api.github.com/x>; rel=\"next\"".into();
+    }
+    serde_json::json!({"method": "GET", "url": url, "response": {"status": status, "headers": h, "body": body}})
+}
+
+fn recorded(entries: Vec<serde_json::Value>) -> Gh {
+    let d = tempfile::tempdir().unwrap();
+    let tok = d.path().join("token");
+    std::fs::write(&tok, "t\n").unwrap();
+    let http =
+        Arc::new(Recorded::from_json(&serde_json::Value::Array(entries).to_string()).unwrap());
+    let gh = GitHub::new(
+        http.clone(),
+        "https://api.github.com",
+        "o/r",
+        TokenRef::File(tok),
+    );
+    Gh { gh, http, _d: d }
+}
+
+#[test]
+fn every_open_page_is_read_and_a_304_on_each_is_one_not_modified() {
+    let g = recorded(vec![
+        entry("page=1", 200, "\"a\"", true, issues_json(1, 100)),
+        entry("page=2", 200, "\"b\"", true, issues_json(101, 100)),
+        entry("page=3", 200, "\"c\"", false, issues_json(201, 50)),
+        entry("state=closed", 200, "\"z\"", false, serde_json::json!([])),
+        entry("page=1", 304, "\"a\"", false, "".into()),
+        entry("page=2", 304, "\"b\"", false, "".into()),
+        entry("page=3", 304, "\"c\"", false, "".into()),
+    ]);
+    let Listing::Items { items, etag } = g.gh.list(None).unwrap() else {
+        panic!()
+    };
+    assert_eq!(items.len(), 250);
+    assert!(items.iter().any(|i| i.number == 250));
+    assert!(g.gh.page_cap_hit().is_none());
+    assert!(matches!(
+        g.gh.list(etag.as_deref()).unwrap(),
+        Listing::NotModified
+    ));
+    assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
+}
+
+#[test]
+fn one_changed_page_is_read_again_and_closures_come_with_since() {
+    let closed = serde_json::json!([{"number": 500, "node_id": "I_500", "title": "t", "state": "closed", "user": {"login": "u"}, "labels": []}]);
+    let g = recorded(vec![
+        entry("page=1", 200, "\"a\"", true, issues_json(101, 100)),
+        entry("page=2", 200, "\"b\"", false, issues_json(1, 10)),
+        entry("state=closed", 200, "\"z\"", false, serde_json::json!([])),
+        entry("page=1", 304, "\"a\"", false, "".into()),
+        entry("page=2", 200, "\"b2\"", false, issues_json(1, 9)),
+        entry(
+            "state=closed&per_page=100&sort=updated&direction=desc&page=1&since=",
+            200,
+            "\"z\"",
+            false,
+            closed,
+        ),
+    ]);
+    let Listing::Items { etag, .. } = g.gh.list(None).unwrap() else {
+        panic!()
+    };
+    let Listing::Items { items, .. } = g.gh.list(etag.as_deref()).unwrap() else {
+        panic!("a changed page is not NotModified")
+    };
+    assert_eq!(items.len(), 100 + 9 + 1);
+    assert!(items.iter().any(|i| i.number == 500 && !i.open));
+    assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
+}
+
+#[test]
+fn the_page_cap_is_reported() {
+    let mut e = vec![];
+    for _ in 0..mason_adapters::github::MAX_PAGES {
+        e.push(serde_json::json!({"method": "GET", "url": "state=open", "repeat": true,
+            "response": {"status": 200, "headers": {"ETag": "\"p\"", "Link": "<x>; rel=\"next\""}, "body": []}}));
+    }
+    e.push(entry(
+        "state=closed",
+        200,
+        "\"z\"",
+        false,
+        serde_json::json!([]),
+    ));
+    let g = recorded(e);
+    g.gh.list(None).unwrap();
+    assert_eq!(g.gh.page_cap_hit(), Some(mason_adapters::github::MAX_PAGES));
+}
+
+// ---- owner-action names (#1694) --------------------------------------------------------------
+
+#[test]
+fn names_are_read_from_the_four_list_endpoints_and_no_value_is_asked_for() {
+    use mason_adapters::github::ActionNames;
+    let g = inline_gh(
+        r#"[
+        {"method": "GET", "url": "/repos/o/r/actions/secrets?", "response": {"status": 200,
+          "body": {"total_count": 2, "secrets": [{"name": "A", "created_at": "x"}, {"name": "B"}]}}},
+        {"method": "GET", "url": "/repos/o/r/actions/variables?", "response": {"status": 200,
+          "body": {"total_count": 1, "variables": [{"name": "V", "value": "hunter2"}]}}},
+        {"method": "GET", "url": "/repos/o/r/environments/prod/secrets?", "response": {"status": 200,
+          "body": {"total_count": 1, "secrets": [{"name": "E"}]}}},
+        {"method": "GET", "url": "/repos/o/r/environments/prod/variables?", "response": {"status": 200,
+          "body": {"total_count": 1, "variables": [{"name": "EV", "value": "s3cret"}]}}}
+    ]"#,
+    );
+    assert_eq!(g.gh.action_names(ActionNames::Secrets).unwrap(), ["A", "B"]);
+    let v = g.gh.action_names(ActionNames::Variables).unwrap();
+    assert_eq!(v, ["V"]);
+    assert!(
+        !format!("{v:?}").contains("hunter2"),
+        "a value reached the result"
+    );
+    assert_eq!(
+        g.gh.action_names(ActionNames::EnvSecrets("prod")).unwrap(),
+        ["E"]
+    );
+    let ev =
+        g.gh.action_names(ActionNames::EnvVariables("prod"))
+            .unwrap();
+    assert_eq!(ev, ["EV"]);
+    // Only list endpoints: never `/secrets/{name}` or `/variables/{name}`, never a write.
+    for r in g.http.requests() {
+        let path = r.url.split('?').next().unwrap();
+        assert_eq!(r.method, "GET", "{}", r.url);
+        assert!(
+            path.ends_with("/actions/secrets")
+                || path.ends_with("/actions/variables")
+                || path.ends_with("/environments/prod/secrets")
+                || path.ends_with("/environments/prod/variables"),
+            "{path}"
+        );
+    }
+    assert!(g.http.unused().is_empty());
+}
+
+#[test]
+fn a_403_on_the_names_is_an_auth_error_and_a_404_is_not_found() {
+    use mason_adapters::github::ActionNames;
+    let g = inline_gh(
+        r#"[
+        {"method": "GET", "url": "/actions/secrets", "response": {"status": 403,
+          "body": {"message": "Resource not accessible by personal access token"}}},
+        {"method": "GET", "url": "/environments/gone/secrets", "response": {"status": 404,
+          "body": {"message": "Not Found"}}}
+    ]"#,
+    );
+    let e = g.gh.action_names(ActionNames::Secrets).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Auth);
+    let e =
+        g.gh.action_names(ActionNames::EnvSecrets("gone"))
+            .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound);
 }
 
 #[test]

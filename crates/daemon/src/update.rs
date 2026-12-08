@@ -92,6 +92,9 @@ pub struct UpdateCfg {
     /// in seconds (`takeover_promote_grace_s`, default 600); then it abandons it. Update now
     /// does not wait.
     pub takeover_promote_grace_s: u64,
+    /// When a build is handed to a paired node instead of waiting for a `compile` slot here
+    /// (`build_on_nodes`: `when-held` (default), `always`, `never`; #1953).
+    pub build_on_nodes: crate::node_build::BuildOnNodes,
     /// The code-signing identity installed binaries are signed with (macOS): a certificate's
     /// SHA-1 or its name, e.g. "Developer ID Application: Name (TEAMID)". None signs ad hoc.
     /// A real identity gives the binaries a stable designated requirement (team + identifier),
@@ -176,6 +179,10 @@ impl UpdateCfg {
                 .get("takeover_promote_grace_s")
                 .and_then(|v| v.as_integer())
                 .map_or(DEFAULT_TAKEOVER_PROMOTE_GRACE_S, |n| n.max(0) as u64),
+            build_on_nodes: match s("build_on_nodes") {
+                Some(v) => crate::node_build::BuildOnNodes::parse(&v)?,
+                None => crate::node_build::BuildOnNodes::default(),
+            },
             sign_identity: s("sign_identity").filter(|v| !v.trim().is_empty()),
             app_dir: s("app_dir").filter(|v| !v.trim().is_empty()),
             release_api: s("release_api").unwrap_or_else(|| crate::release::DEFAULT_API.into()),
@@ -668,9 +675,13 @@ pub fn build(cfg: &UpdateCfg, rt: &Runtimes, sha: &str) -> Result<(), String> {
 
 /// [`build`] under a `compile` lease. An update the owner started goes ahead of all task work
 /// and past the heat hold (s868); an automatic one is ranked below all task work (s473) until
-/// it has waited `update_wait_max_s`. A build that is already complete asks for nothing.
+/// it has waited `update_wait_max_s`. A build that is already complete asks for nothing, and one
+/// that is finished while the request waits (made by hand, or on a node) is noticed on the next
+/// poll: the request is closed and nothing is built (#1953). When the lease would wait, or heat
+/// holds it, a paired node may build it instead (`build_on_nodes`); a node that fails leaves the
+/// local build as it was.
 pub fn build_leased(
-    d: &Daemon,
+    d: &Arc<Daemon>,
     cfg: &UpdateCfg,
     rt: &Runtimes,
     sha: &str,
@@ -679,8 +690,25 @@ pub fn build_leased(
     if rt.is_ready(sha) {
         return Ok(());
     }
+    let begun = Instant::now();
+    if crate::node_build::build_runtime_on_node(
+        d,
+        cfg,
+        rt,
+        sha,
+        &crate::node_build::Product::Coordinator,
+        &|| crate::node_build::lease_would_wait(&d.broker, "self-update build probe", owner),
+    )
+    .is_some()
+    {
+        return Ok(());
+    }
+    if rt.is_ready(sha) {
+        return Ok(());
+    }
+    crate::node_build::set_where(d, Some("this machine".into()), None);
     let started = Instant::now();
-    with_compile_lease(
+    let r = with_compile_lease(
         &d.broker,
         "self-update build",
         owner,
@@ -691,8 +719,35 @@ pub fn build_leased(
                 s.log.push(crate::sched::OWNER_UPDATE_NOTE.to_string());
             }
         },
+        &|| rt.is_ready(sha),
         || build(cfg, rt, sha),
-    )
+    );
+    match r {
+        None => {
+            let line = format!(
+                "found a finished build of {}; not building",
+                &sha[..sha.len().min(10)]
+            );
+            tracing::info!("{line}");
+            if let Ok(mut s) = d.update_status.lock() {
+                s.log.push(line);
+                s.build_where = Some("found".into());
+                s.build_secs = None;
+            }
+            d.poke();
+            Ok(())
+        }
+        Some(r) => {
+            if r.is_ok() {
+                crate::node_build::set_where(
+                    d,
+                    Some("this machine".into()),
+                    Some(begun.elapsed().as_secs()),
+                );
+            }
+            r
+        }
+    }
 }
 
 /// Does the update's `compile` request go ahead of task work and past the heat hold? The
@@ -704,6 +759,9 @@ pub fn update_promoted(owner: bool, waited: Duration, wait_max: Duration) -> boo
 /// Wait for a `compile` slot, run `f`, give the slot back. The request starts at the rank
 /// [`update_promoted`] gives it and is reopened ahead of task work once an automatic one has
 /// waited long enough. `elapsed` is the clock; `on_promoted` is told when the rank rises.
+/// `done` is asked before the request and on every poll: when it turns true the request is closed
+/// and `None` comes back without `f` having run.
+#[allow(clippy::too_many_arguments)]
 pub fn with_compile_lease<T>(
     broker: &crate::sched::Broker,
     label: &str,
@@ -711,14 +769,24 @@ pub fn with_compile_lease<T>(
     wait_max: Duration,
     elapsed: &dyn Fn() -> Duration,
     on_promoted: &dyn Fn(),
+    done: &dyn Fn() -> bool,
     f: impl FnOnce() -> T,
-) -> T {
+) -> Option<T> {
+    // Whatever `f` would make is there already: ask for nothing.
+    if done() {
+        return None;
+    }
     let mut promoted = update_promoted(owner, elapsed(), wait_max);
     let mut lease = broker.lease_open_update(label, promoted);
     if promoted {
         on_promoted();
     }
     loop {
+        // Checked on every poll: a build finished while this waits is not made again.
+        if done() {
+            broker.lease_close(lease);
+            return None;
+        }
         match broker.lease_poll(lease) {
             crate::sched::LeaseState::Granted { .. } => break,
             // Closed under us (a daemon shutting down): build anyway rather than hang.
@@ -735,9 +803,13 @@ pub fn with_compile_lease<T>(
             }
         }
     }
+    if done() {
+        broker.lease_close(lease);
+        return None;
+    }
     let r = f();
     broker.lease_close(lease);
-    r
+    Some(r)
 }
 
 /// What decides whether an automatic self-update goes now (s473).
@@ -999,6 +1071,11 @@ pub struct Status {
     pub log: Vec<String>,
     /// While `waiting for landing`: the batches being waited for.
     pub wait: Option<Wait>,
+    /// Where the build ran: `building on marmot` while it does, then the machine's name
+    /// (`this machine`, or `found` for a build that was already there).
+    pub build_where: Option<String>,
+    /// How long the build took, once it has.
+    pub build_secs: Option<u64>,
 }
 
 /// What a takeover is waiting for.
@@ -2002,8 +2079,8 @@ pub fn start_monitor_build(d: &Arc<Daemon>, kind: MonitorKind) -> Result<(), Str
     Ok(())
 }
 
-/// The store rows of the batches the landing state is running now: the set the takeover
-/// waits for (`busy_projects`). A row left unfinished by a dead daemon is not one (#2014).
+/// The store rows of the batches the landing state is running now. A row left unfinished by a
+/// dead daemon is not one (#2014).
 fn live_batches(d: &Daemon) -> Vec<mason_store::BatchRow> {
     let busy: Vec<String> = d
         .landing
@@ -2019,20 +2096,52 @@ fn live_batches(d: &Daemon) -> Vec<mason_store::BatchRow> {
         .collect()
 }
 
+/// Pure: must a takeover that began waiting at `since_ms` wait for this batch? Not for one the
+/// new daemon reopens (#2033): forming, merged or in its first verification. It waits for one
+/// that a restart would lose work of: `promoting` (the push itself), `red` (the ladder), or in a
+/// later round. A batch that began after the wait did is not waited for either, so what the wait
+/// covers is what was running when it began and cannot grow.
+pub fn takeover_waits_for(b: &mason_store::BatchRow, busy: &[String], since_ms: u64) -> bool {
+    let reopened = matches!(b.phase.as_str(), "forming" | "merged" | "verifying") && b.round <= 1;
+    b.finished_at.is_none() && busy.contains(&b.project) && b.at <= since_ms && !reopened
+}
+
+/// The batches a takeover begun at `since_ms` waits for ([`takeover_waits_for`]); a row a dead
+/// daemon left is not one, only a batch running now.
+fn blocking_batches(d: &Daemon, since_ms: u64) -> Vec<mason_store::BatchRow> {
+    let live = live_batches(d);
+    let busy: Vec<String> = live.iter().map(|b| b.project.clone()).collect();
+    live.into_iter()
+        .filter(|b| takeover_waits_for(b, &busy, since_ms))
+        .collect()
+}
+
+fn batch_line(d: &Daemon, b: &mason_store::BatchRow) -> String {
+    let ci = d
+        .landing
+        .ci
+        .get(b.id)
+        .map(|c| format!(", {}", crate::batch_ci::wait_text(&c)))
+        .unwrap_or_default();
+    format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
+}
+
+/// The checks and suites a takeover begun at `since_ms` waits for: those that had begun by
+/// then. Work admitted during the wait because it was expected to end inside it does not
+/// extend it, so new checks cannot keep a takeover waiting.
+fn blocking_check_lines(d: &Daemon, since_ms: u64) -> Vec<String> {
+    let now = now_ms();
+    d.live
+        .running()
+        .iter()
+        .filter(|i| i.since_ms <= since_ms)
+        .map(|i| i.line(now))
+        .collect()
+}
+
 /// The running landing batches, as `<project> #<batch> (<phase>)`.
 pub fn running_batch_lines(d: &Daemon) -> Vec<String> {
-    live_batches(d)
-        .into_iter()
-        .map(|b| {
-            let ci = d
-                .landing
-                .ci
-                .get(b.id)
-                .map(|c| format!(", {}", crate::batch_ci::wait_text(&c)))
-                .unwrap_or_default();
-            format!("{} #{} ({}{ci})", b.project, b.id, b.phase)
-        })
-        .collect()
+    live_batches(d).iter().map(|b| batch_line(d, b)).collect()
 }
 
 /// The running batches already landing (`promoting`), as `<project> #<batch>`.
@@ -2104,10 +2213,12 @@ pub fn wait_text(checks: &[String], batches: &[String]) -> String {
     )
 }
 
-/// Wait until no project has a landing batch running and no check or test-step suite is
-/// running, so the takeover abandons none. While it waits queued tasks keep their place, and a
-/// new batch, check or suite starts only if it is expected to end before the wait would
-/// (`drainfill`); the takeover waits for those too. Gives up after
+/// Wait until no batch that a restart would lose work of (promoting, or past its first
+/// verification) and no check or test-step suite that began before the wait is running. Landing
+/// batches go on forming and running meanwhile: the new daemon reopens one in its first
+/// verification (`reopen`, #2033), so the wait does not hold them, and a batch or check begun
+/// after the wait did is not waited for, so the wait cannot be extended. A new check or suite
+/// still starts only if it is expected to end before the wait would (`drainfill`). Gives up after
 /// `takeover_wait_s` (update.toml) and says which batches will be abandoned. The flag is left
 /// set: [`drain_and_take_over`] clears it if the takeover fails.
 pub fn drain(d: &Arc<Daemon>) {
@@ -2124,6 +2235,7 @@ pub fn drain_cap(d: &Daemon) -> Duration {
 /// [`drain`] with the cap given (zero: do not wait at all).
 pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
     d.landing.set_draining(true);
+    d.landing.set_batches_survive(true);
     d.update_now.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + cap;
     let deadline_label = clock_after(cap);
@@ -2155,12 +2267,13 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
                 ));
             window_at = Some(Instant::now());
         }
-        let checks = running_check_lines(d);
-        if d.landing.busy_projects().is_empty() && checks.is_empty() {
+        let checks = blocking_check_lines(d, since_ms);
+        let blocking = blocking_batches(d, since_ms);
+        if blocking.is_empty() && checks.is_empty() {
             done(d);
             return;
         }
-        let lines = running_batch_lines(d);
+        let lines: Vec<String> = blocking.iter().map(|b| batch_line(d, b)).collect();
         let all: Vec<String> = checks.iter().chain(&lines).cloned().collect();
         let abandons = if all.is_empty() {
             "a running batch".into()
@@ -2234,7 +2347,7 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
 
 /// The unfinished batches with their tasks and windows.
 fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
-    let batches = live_batches(d)
+    let batches = blocking_batches(d, since_ms)
         .into_iter()
         .map(|b| WaitBatch {
             window_min: d
@@ -2253,7 +2366,7 @@ fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
         .collect();
     Wait {
         batches,
-        checks: running_check_lines(d),
+        checks: blocking_check_lines(d, since_ms),
         deadline: deadline.into(),
         since_ms,
     }
@@ -2973,6 +3086,45 @@ mod tests {
         assert!(button_for(&s, true).1.contains(&check));
     }
 
+    fn brow(phase: &str, round: u64, at: u64) -> mason_store::BatchRow {
+        mason_store::BatchRow {
+            id: 1,
+            project: "p".into(),
+            at,
+            finished_at: None,
+            phase: phase.into(),
+            tasks: "1".into(),
+            landed: String::new(),
+            parked: String::new(),
+            note: String::new(),
+            head: String::new(),
+            round,
+            base_tip: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_takeover_waits_only_for_a_batch_a_restart_would_lose_work_of() {
+        let busy = vec!["p".to_string()];
+        let w = |b: &mason_store::BatchRow| takeover_waits_for(b, &busy, 100);
+        // Reopened by the new daemon: not waited for.
+        assert!(!w(&brow("forming", 0, 50)));
+        assert!(!w(&brow("merged", 1, 50)));
+        assert!(!w(&brow("verifying", 1, 50)));
+        // Lost by a restart: waited for.
+        assert!(w(&brow("promoting", 1, 50)));
+        assert!(w(&brow("verifying", 2, 50)));
+        assert!(w(&brow("red", 1, 50)));
+        // One that began after the wait did never extends it.
+        assert!(!w(&brow("promoting", 1, 150)));
+        // A row a dead daemon left (its project runs nothing) is not waited for.
+        assert!(!takeover_waits_for(&brow("promoting", 1, 50), &[], 100));
+        // Nor one that is finished.
+        let mut f = brow("promoting", 1, 50);
+        f.finished_at = Some(60);
+        assert!(!w(&f));
+    }
+
     #[test]
     fn a_promoting_batch_gets_a_bounded_grace_then_is_abandoned() {
         let t0 = Instant::now();
@@ -3206,8 +3358,10 @@ mod tests {
             Duration::from_secs(1800),
             &|| Duration::ZERO,
             &|| {},
+            &|| false,
             || b.compile_holders(),
-        );
+        )
+        .unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].label.contains("self-update build"), "{seen:?}");
         assert!(
@@ -3215,6 +3369,52 @@ mod tests {
             "it ranks as pipeline work, not a person's"
         );
         assert!(b.compile_holders().is_empty(), "the slot is given back");
+    }
+
+    #[test]
+    fn a_build_that_turns_up_while_the_request_waits_ends_the_wait_without_running_f() {
+        let dir = tempfile::tempdir().unwrap();
+        // Capacity 1, held by a task for the whole test.
+        let b = crate::sched::broker_with_waiting(dir.path(), 1);
+        assert_eq!(b.compile_holders().len(), 1);
+        let polls = std::cell::Cell::new(0);
+        let ran = std::cell::Cell::new(false);
+        let r = with_compile_lease(
+            &b,
+            "self-update build",
+            true,
+            Duration::from_secs(1800),
+            &|| Duration::ZERO,
+            &|| {},
+            // True from the third look on: it turned up while the request waited.
+            &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 3
+            },
+            || ran.set(true),
+        );
+        assert!(r.is_none());
+        assert!(!ran.get(), "f never ran");
+        assert!(polls.get() >= 3, "it was looked at on each poll");
+        // The request is closed: the other holder alone has the slot, and nothing waits behind it.
+        let holders = b.compile_holders();
+        assert_eq!(holders.len(), 1, "{holders:?}");
+        assert!(
+            !holders[0].label.contains("self-update build"),
+            "{holders:?}"
+        );
+        // Done at the start: nothing is asked for at all.
+        let r = with_compile_lease(
+            &b,
+            "self-update build",
+            true,
+            Duration::from_secs(1800),
+            &|| Duration::ZERO,
+            &|| {},
+            &|| true,
+            || ran.set(true),
+        );
+        assert!(r.is_none() && !ran.get());
     }
 
     #[test]

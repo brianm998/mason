@@ -48,6 +48,15 @@ impl TokenRef {
     }
 }
 
+/// Which list of names `action_names` reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionNames<'a> {
+    Secrets,
+    Variables,
+    EnvSecrets(&'a str),
+    EnvVariables(&'a str),
+}
+
 #[derive(Clone)]
 pub struct GitHub {
     http: Arc<dyn Http>,
@@ -63,6 +72,10 @@ pub struct GitHub {
     pub infra: Option<Vec<String>>,
     /// The repository's workflows, by id and by file path, read once and again on a miss.
     names: Arc<std::sync::Mutex<WorkflowNames>>,
+    /// The open pages of the last listing (ETag and items), for a page that answers 304.
+    pages: Arc<std::sync::Mutex<KeptPages>>,
+    /// Set to the cap when the last listing stopped at it.
+    cap_hit: Arc<std::sync::atomic::AtomicUsize>,
     /// The runs and jobs the last unfinished `status_detail` read, for the `progress` that the
     /// landing asks for right after it (the same commit): not read twice.
     last_read: Arc<std::sync::Mutex<Option<ReadRuns>>>,
@@ -174,6 +187,8 @@ impl GitHub {
             workflow: None,
             infra: None,
             names: Default::default(),
+            pages: Default::default(),
+            cap_hit: Default::default(),
             last_read: Default::default(),
             disowned: Default::default(),
         }
@@ -587,6 +602,69 @@ fn fold_reviews(reviews: &Value, mergeable_state: &str, checks: Checks) -> Revie
     }
 }
 
+/// The last listing's open pages by number: ETag and items.
+type KeptPages = std::collections::BTreeMap<usize, (Option<String>, Vec<Item>)>;
+
+/// The open pages read in one listing at most (100 issues each).
+pub const MAX_PAGES: usize = 30;
+
+/// What the poller keeps between listings: one ETag per open page, and when the listing began.
+struct ListEtag {
+    p: Vec<String>,
+    s: String,
+}
+
+impl ListEtag {
+    /// A plain ETag (not ours) stands for one page and no time.
+    fn parse(e: Option<&str>) -> (Vec<Option<String>>, Option<String>) {
+        let Some(e) = e else {
+            return (vec![], None);
+        };
+        match serde_json::from_str::<Value>(e) {
+            Ok(v) if v.is_object() => (
+                v["p"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|x| x.as_str().filter(|s| !s.is_empty()).map(String::from))
+                    .collect(),
+                v["s"].as_str().map(String::from),
+            ),
+            _ => (vec![Some(e.to_string())], None),
+        }
+    }
+
+    fn encode(&self) -> String {
+        json!({"p": self.p, "s": self.s}).to_string()
+    }
+}
+
+/// Whether a `Link` header names a next page.
+fn has_next(link: Option<&str>) -> bool {
+    link.is_some_and(|l| l.split(',').any(|part| part.contains("rel=\"next\"")))
+}
+
+/// Seconds since the epoch as `2026-11-11T12:30:00Z`.
+fn iso_of(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
 // ---- tracker -----------------------------------------------------------------------------
 
 impl TrackerAdapter for GitHub {
@@ -633,31 +711,140 @@ impl TrackerAdapter for GitHub {
     }
 
     fn list(&self, etag: Option<&str>) -> Result<Listing, ApiError> {
-        let mut r =
-            Request::get(&self.url("/issues?state=all&per_page=100&sort=updated&direction=desc"));
-        if let Some(e) = etag {
-            r = r.with("If-None-Match", e);
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let (known, since) = ListEtag::parse(etag);
+        self.cap_hit.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut pages: Vec<(Option<String>, Vec<Item>)> = vec![];
+        let mut changed = false;
+        let mut hollow = false;
+        let mut page = 1usize;
+        loop {
+            let want = known.get(page - 1).cloned().flatten();
+            let url = self.url(&format!(
+                "/issues?state=open&per_page=100&sort=created&direction=desc&page={page}"
+            ));
+            let cached = self
+                .pages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&page)
+                .cloned();
+            // A page whose items are not at hand is read whole, unless nothing else changed:
+            // then a 304 on every page still ends the listing as unchanged.
+            let ask = want.as_ref().filter(|w| {
+                cached
+                    .as_ref()
+                    .is_some_and(|c| c.0.as_deref() == Some(w.as_str()))
+                    || (!changed && pages.len() + 1 == page)
+            });
+            let mut r = Request::get(&url);
+            if let Some(e) = ask {
+                r = r.with("If-None-Match", e);
+            }
+            let resp = self.send(r)?;
+            let more;
+            if resp.status == 304 {
+                more = page < known.len();
+                match cached {
+                    Some(c) => pages.push((want.clone(), c.1)),
+                    // Nothing at hand for this page: it is read again, whole.
+                    None => {
+                        hollow = true;
+                        pages.push((want.clone(), vec![]));
+                    }
+                }
+            } else {
+                changed = true;
+                let v: Value = serde_json::from_str(&resp.body).map_err(|e| {
+                    ApiError::new(
+                        ErrorKind::Unavailable,
+                        format!("the answer is not JSON: {e}"),
+                    )
+                })?;
+                let items: Vec<Item> = v
+                    .as_array()
+                    .ok_or_else(|| {
+                        ApiError::new(ErrorKind::Unavailable, "a list of issues was expected")
+                    })?
+                    .iter()
+                    .map(item_of)
+                    .collect();
+                let tag = resp.header("etag").map(String::from);
+                self.pages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(page, (tag.clone(), items.clone()));
+                more = has_next(resp.header("link"));
+                pages.push((tag, items));
+            }
+            if !more {
+                break;
+            }
+            if page >= MAX_PAGES {
+                self.cap_hit
+                    .store(MAX_PAGES, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            page += 1;
         }
-        let resp = self.send(r)?;
-        if resp.status == 304 {
+        self.pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|n, _| *n <= pages.len());
+        if !changed {
             return Ok(Listing::NotModified);
         }
-        let v: Value = serde_json::from_str(&resp.body).map_err(|e| {
-            ApiError::new(
-                ErrorKind::Unavailable,
-                format!("the answer is not JSON: {e}"),
-            )
-        })?;
-        let items = v
-            .as_array()
-            .ok_or_else(|| ApiError::new(ErrorKind::Unavailable, "a list of issues was expected"))?
-            .iter()
-            .map(item_of)
-            .collect();
+        if hollow {
+            // A page answered 304 whose items were not kept (a restart): read everything.
+            let again = json!({"p": [], "s": since}).to_string();
+            return self.list(Some(&again));
+        }
+        let mut items: Vec<Item> = pages.iter().flat_map(|p| p.1.iter().cloned()).collect();
+        // Closures since the last listing; the first listing reads one page of them.
+        let mut cpage = 1usize;
+        loop {
+            let mut url = format!(
+                "/issues?state=closed&per_page=100&sort=updated&direction=desc&page={cpage}"
+            );
+            if let Some(s) = &since {
+                url.push_str(&format!("&since={s}"));
+            }
+            let resp = self.send(Request::get(&self.url(&url)))?;
+            let v: Value = serde_json::from_str(&resp.body).map_err(|e| {
+                ApiError::new(
+                    ErrorKind::Unavailable,
+                    format!("the answer is not JSON: {e}"),
+                )
+            })?;
+            items.extend(v.as_array().into_iter().flatten().map(item_of));
+            if since.is_none() || !has_next(resp.header("link")) || cpage >= MAX_PAGES {
+                break;
+            }
+            cpage += 1;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        items.retain(|i| seen.insert(i.number));
+        // A little before the start, so an issue closed during the read is not missed.
+        let etag = ListEtag {
+            p: pages
+                .iter()
+                .map(|p| p.0.clone().unwrap_or_default())
+                .collect(),
+            s: iso_of(started.saturating_sub(60)),
+        };
         Ok(Listing::Items {
             items,
-            etag: resp.header("etag").map(String::from),
+            etag: Some(etag.encode()),
         })
+    }
+
+    fn page_cap_hit(&self) -> Option<usize> {
+        match self.cap_hit.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
     }
 
     fn mirror(&self, item: &Item, note: &str) -> Result<(), ApiError> {
@@ -1543,6 +1730,35 @@ impl GitHub {
             }
         }
         Ok(deleted)
+    }
+
+    /// The names of the repository's secrets (`repo`), variables (`var`) or an environment's
+    /// secrets (`Some(env)`), from the list endpoints only. Names, never values: a variable's
+    /// list carries its value, and only the `name` field is read. A 401 or 403 is
+    /// `ErrorKind::Auth` (the token may not list them); a 404 is `ErrorKind::NotFound`.
+    pub fn action_names(&self, scope: ActionNames<'_>) -> Result<Vec<String>, ApiError> {
+        const PAGES: u32 = 20;
+        let (path, key) = match scope {
+            ActionNames::Secrets => ("/actions/secrets".to_string(), "secrets"),
+            ActionNames::Variables => ("/actions/variables".to_string(), "variables"),
+            ActionNames::EnvSecrets(e) => (format!("/environments/{e}/secrets"), "secrets"),
+            ActionNames::EnvVariables(e) => (format!("/environments/{e}/variables"), "variables"),
+        };
+        let mut names = vec![];
+        for page in 1..=PAGES {
+            let v = self.json(Request::get(
+                &self.url(&format!("{path}?per_page=100&page={page}")),
+            ))?;
+            let list = v[key].as_array().cloned().unwrap_or_default();
+            names.extend(
+                list.iter()
+                    .filter_map(|x| x["name"].as_str().map(String::from)),
+            );
+            if list.len() < 100 {
+                break;
+            }
+        }
+        Ok(names)
     }
 
     /// The bytes the repository's Actions caches use (`GET /actions/cache/usage`).

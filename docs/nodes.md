@@ -609,8 +609,21 @@ status says "waiting for a node or GitHub: this Mac only coordinates ([nodes] co
 Waiting is never a red verdict. It holds whatever a project's `[remote_runs]` `mode`/`fallback`
 says, a task's `run_on` pin (`local`, `favor-*`), a project with no `[remote_runs]` (then it is
 nodes only), a node giving a job back, and GitHub not picking a run up within `pickup_timeout`.
-A suite with `remote = false` means "not GitHub" here: it goes to a node the project may use.
+A suite with `remote = false` means "not GitHub" here: it goes to a node the project may use. The run's placement text and the task view's placement line say
+so ("`remote = false` overridden: [nodes] coordinator_only, ran on node <name>").
 A suite that is `exclusive` or leases a device has no node that fits it and waits with that reason.
+
+Recurring shell commands leave the Mac too (#2011): a `kind = "command"` schedule, and the
+`deps`, `mutants`, `base-health` and `live` schedules, run on whichever node has room, the way a
+base check does. When no node takes one within the schedule's `timeout`, its row says "waiting for a
+node: this Mac only coordinates (`[nodes] coordinator_only`)"; that is no failure, and it is tried
+again at the next due time. A schedule with `runs_here = true` is the opt-in for a light command
+that needs something only this Mac has (the Keychain token of star's `horizon-drain`): it runs here
+whatever the switch says, the daemon logs it, and `mason health` shows "runs on this Mac although it
+only coordinates" under it. A worktree setup step (the command steps before the first agent change
+in a definition) that calls cargo, swift, xcodebuild or gradle is refused when a checkout is made
+here, naming the step; plain file and git setup stays. Not moved: monitor in-place builds (#1953).
+With the switch off none of this applies.
 
 A run placed off this Mac holds none of its `compile`, `test-suite` or `test-small` slots, so those
 limits can be set to 0 without stopping anything. What the Mac still does is coordinate: the

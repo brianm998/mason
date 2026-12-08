@@ -55,6 +55,9 @@ pub struct DaemonConfig {
     pub node: NodeCfg,
     /// `[telemetry]`: OpenTelemetry export, off unless an endpoint is set. Read once at start.
     pub telemetry: TelemetryCfg,
+    /// `[llm] policy` in `daemon.toml`: `spending` (default) or `speed` (task 1642). Read once at
+    /// start; `mason llm policy` changes it live and the daemon keeps that choice.
+    pub llm_policy: crate::proxy::Policy,
     pub stall_threshold: Duration,
     /// How long a provider hold waits before the session is resumed.
     pub hold_retry: Duration,
@@ -133,6 +136,9 @@ pub struct DaemonConfig {
     /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
     /// second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.
     pub second_stage: bool,
+    /// `[llm] move_after` in `daemon.toml` (task 1645): a session waiting at a provider limit
+    /// for this long is moved to another account that is accepting. `None`: never by itself.
+    pub move_after_ms: Option<u64>,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,
     /// The commit of the runtime this process is (set when started from
@@ -364,6 +370,38 @@ pub fn parse_telemetry(text: &str) -> Result<TelemetryCfg, String> {
         }
     }
     Ok(out)
+}
+
+/// `[llm] policy = "spending" | "speed"` of `daemon.toml`; absent: `spending`.
+pub fn parse_llm_policy(text: &str) -> Result<crate::proxy::Policy, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(item) = doc.get("llm") else {
+        return Ok(Default::default());
+    };
+    let t = item
+        .as_table_like()
+        .ok_or("daemon.toml: `llm` must be a table: [llm]")?;
+    let mut out = Default::default();
+    for (k, v) in t.iter() {
+        match k {
+            "policy" => {
+                out = v
+                    .as_str()
+                    .and_then(crate::proxy::Policy::parse)
+                    .ok_or("daemon.toml: llm.policy must be \"spending\" or \"speed\"")?
+            }
+            other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
+        }
+    }
+    Ok(out)
+}
+
+pub fn load_llm_policy(config_dir: &std::path::Path) -> Result<crate::proxy::Policy, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_llm_policy(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
 }
 
 pub fn load_telemetry(config_dir: &std::path::Path) -> Result<TelemetryCfg, String> {
@@ -1323,6 +1361,40 @@ pub fn load_second_stage(config_dir: &std::path::Path) -> Result<bool, String> {
     }
 }
 
+/// `move_after` from `[llm]` in `daemon.toml` (`"30m"`, `"2h"`, bare seconds), if set.
+pub fn parse_move_after(text: &str) -> Result<Option<u64>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("llm") else {
+        return Ok(None);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: llm must be a table")?;
+    let mut out = None;
+    for (k, v) in t.iter() {
+        match k {
+            "move_after" => {
+                out = Some(
+                    v.as_str()
+                        .and_then(mason_core::notify::parse_span)
+                        .filter(|ms| *ms > 0)
+                        .ok_or("daemon.toml: llm.move_after must be a span such as \"30m\"")?,
+                )
+            }
+            other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
+        }
+    }
+    Ok(out)
+}
+
+pub fn load_move_after(config_dir: &std::path::Path) -> Result<Option<u64>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_move_after(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 pub fn load_idle_end_h(config_dir: &std::path::Path) -> Result<Option<u64>, String> {
     match std::fs::read_to_string(config_dir.join("daemon.toml")) {
         Ok(t) => parse_idle_end_h(&t),
@@ -1345,6 +1417,7 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
                 | "nodes"
                 | "telemetry"
                 | "recovery"
+                | "llm"
         ) {
             continue; // each read by its own `parse_…`
         }
@@ -1417,6 +1490,7 @@ impl DaemonConfig {
             lan: LanCfg::default(),
             node: NodeCfg::default(),
             telemetry: TelemetryCfg::default(),
+            llm_policy: crate::proxy::Policy::default(),
             stall_threshold: Duration::from_millis(500),
             hold_retry: Duration::from_secs(60),
             debug: false,
@@ -1460,6 +1534,7 @@ impl DaemonConfig {
             idle_end_h: DEFAULT_IDLE_END_H,
             health: HealthCfg::default(),
             second_stage: false,
+            move_after_ms: None,
             onboarding: OnboardingCfg::default(),
         }
     }
@@ -1701,6 +1776,8 @@ pub struct AgentCfg {
     /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
     /// side and the first green one is kept (task 1392; off by default).
     pub develop_attempts: bool,
+    /// `llm_policy` in the overlay: this project's spend policy over the daemon's (task 1642).
+    pub llm_policy: Option<crate::proxy::Policy>,
 }
 
 /// The allowlist of a project that names no `network_hosts`: the model API and GitHub.
@@ -1861,6 +1938,14 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
             .as_bool()
             .ok_or_else(|| format!("{id}: `develop_attempts` is `true` or `false`"))?,
     };
+    let llm_policy = match doc.get("llm_policy") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(crate::proxy::Policy::parse)
+                .ok_or_else(|| format!("{id}: `llm_policy` is \"spending\" or \"speed\""))?,
+        ),
+    };
     let sandbox = match s("sandbox") {
         None => Default::default(),
         Some(v) => {
@@ -1869,6 +1954,7 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
     };
     Ok(AgentCfg {
         develop_attempts,
+        llm_policy,
         network_allow: parse_network(id, doc, provider, sandbox)?,
         user_skills_off: parse_user_skills_off(id, doc)?,
         provider,
@@ -1982,6 +2068,21 @@ pub struct ServicesCfg {
     /// `[services.crash]`: the crash service whose new and regressed issues become
     /// proposed tasks (s1418).
     pub crash: Option<CrashCfg>,
+    /// `[services.secrets]`: the token that lists secret and variable names, so owner-action
+    /// tasks close themselves (#1694).
+    pub secrets: Option<SecretsCfg>,
+}
+
+/// `[services.secrets]` of the project file. Names only are ever read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretsCfg {
+    pub api: String,
+    /// `owner/name`.
+    pub repo: String,
+    /// `env:NAME` or `file:/path`, a token allowed to list secrets (`Secrets: read`).
+    pub token: String,
+    /// Seconds between two re-checks of the open owner-action tasks.
+    pub recheck_s: u64,
 }
 
 /// `[release]` of the project file: a plugin, or GitHub Actions.
@@ -2634,6 +2735,18 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             project: need(t, sec, "project")?,
             token: token(t, sec)?,
             poll_s: int(t, "poll_s", 900),
+        });
+    }
+    if let Some(v) = table("services").and_then(|s| s.get("secrets")) {
+        let sec = "services.secrets";
+        let t = v
+            .as_table_like()
+            .ok_or_else(|| format!("{id}: `[{sec}]` must be a table"))?;
+        out.secrets = Some(SecretsCfg {
+            api: get(t, "api").unwrap_or_else(|| "https://api.github.com".into()),
+            repo: need(t, sec, "repo")?,
+            token: token(t, sec)?,
+            recheck_s: int(t, "recheck_s", 900).max(1),
         });
     }
     Ok(out)

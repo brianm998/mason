@@ -22,7 +22,7 @@ import SwiftUI
 ///     monitor-tool mascot-check                     load every mascot image; exit 1 if one is missing
 ///     monitor-tool usage --port P --out DIR         write what the LLM usage page shows (the demo daemon), as items
 ///     monitor-tool remote --host H --port P --fp HEX --token T   connect through PinnedSocket and RemoteDiscovery, print the snapshot
-///     monitor-tool instructions --port P --task N --option K --say TEXT   open the Instructions dialog on option K, tick, write to the steps chat, follow the revision, send the answer
+///     monitor-tool instructions --port P --task N --option K --say TEXT [--switch-account A --expect-partial --say-again T --say-after T]   open the Instructions dialog on option K, tick, write to the steps chat, follow the revision, send the answer
 ///     monitor-tool cancel --port P --task N         cancel a task as the Cancel button does
 ///     monitor-tool skip --port P --task N [--step S]  skip a test step as the Skip button does
 @main
@@ -219,6 +219,8 @@ struct Tool {
             if let c = card() { model.followInstructions(card: c) }
             return (model.instructions?.version ?? 0) > s.version
         }
+        // The cross-provider flow (s1782): partial text, Stop, send again, switch the chat's account.
+        if let other = opt("--switch-account") { await stepsChatAcrossProviders(model, other: other, args: args, card: card) }
         s = model.instructions!
         print("revised: version \(s.version), \(s.steps.count) steps, previous version \(s.previous?.version ?? 0)")
         print("ticks carried: \(s.progress.map(\.status.rawValue).joined(separator: ","))")
@@ -231,6 +233,52 @@ struct Tool {
         await until("the answer's result") { result != nil }
         guard result?.ok == true else { fail("the daemon refused the answer (\(result?.status ?? 0)): \(result?.error ?? "?")") }
         print("answered task #\(t) with steps_run version \(s.version)")
+    }
+
+    /// What the steps chat does after the agent revised the steps (s1782): its partial text was
+    /// live, the turn is still running, so Stop it and send again; then switch the chat to
+    /// another account (another provider) and send, so the new agent is given the transcript.
+    @MainActor
+    static func stepsChatAcrossProviders(_ model: MonitorModel, other: String, args: [String], card: @MainActor () -> Mason_V1_DecisionCard?) async {
+        func opt(_ n: String) -> String? {
+            args.firstIndex(of: n).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        }
+        func agentTexts() -> [String] { model.ownerSession?.messages.filter { $0.kind == "agent" }.map(\.text) ?? [] }
+        func session() -> OwnerSessionTranscript { model.ownerSession ?? OwnerSessionTranscript() }
+        await until("the steps session") { model.ownerSession != nil && model.ownerSession?.id != 0 }
+        print("steps chat: \(ChatHeader.line(session()))")
+        if args.contains("--expect-partial") {
+            await until("the live partial text") { ChatControls.showsPartial(session()) }
+            print("partial: \(session().partial.trimmingCharacters(in: .whitespaces))")
+        } else {
+            await until("the working turn") { ChatControls.canStop(session()) }
+            print("partial: none (this adapter streams no deltas; \(session().provider))")
+        }
+        // The revision arrives while the turn is still running.
+        await until("the revision on the card", seconds: 60) {
+            if let c = card() { model.followInstructions(card: c) }
+            return (model.instructions?.version ?? 0) > 0
+        }
+        print("revised while working: version \(model.instructions!.version)")
+        // 4. Stop the turn, then send again.
+        await until("the turn to be stoppable") { ChatControls.canStop(session()) }
+        model.stopOwnerSession()
+        await until("the stop") { session().messages.contains { $0.kind == "notice" && $0.what == "stopped" } && !session().working }
+        print("stopped: the session stays \(session().ended ? "ended" : "open")")
+        let first = agentTexts().count
+        model.sendOwnerMessage(opt("--say-again") ?? "go on")
+        await until("the answer after the stop") { agentTexts().count == first + 1 && !session().working }
+        print("agent: \(agentTexts().last ?? "")")
+        // 3. Switch the account: another provider's agent has no memory of the conversation.
+        let before = session().messages.count
+        let from = session().provider
+        model.changeSessionSettings(account: other)
+        await until("the account switch") { session().account == other }
+        print("switched account: \(from) -> \(session().provider) (\(other))")
+        print("transcript kept: \(session().messages.count >= before ? "yes" : "no"), notice: \(session().messages.contains { $0.kind == "notice" && $0.what == "settings" })")
+        model.sendOwnerMessage(opt("--say-after") ?? "continue")
+        await until("the other provider's answer") { agentTexts().count == first + 2 && !session().working }
+        print("agent: \(agentTexts().last ?? "")")
     }
 
     // MARK: chat (s1661)
