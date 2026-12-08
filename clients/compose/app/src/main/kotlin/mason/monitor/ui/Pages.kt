@@ -572,6 +572,7 @@ fun LandingPage(model: MonitorModel) {
     Scrolling(model) {
         Text("Landing", style = theme.title())
         model.landing?.let { l ->
+            LandingCards.drainLine(l)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain")) }
             if (l.note.isNotEmpty()) Text(l.note, style = theme.body(color = if (l.frozen) theme.attention else theme.muted))
             l.modes.forEach { Text(it, style = theme.body(color = theme.muted)) }
             // One line per project: tracker off, polling with counts, or stopped with why.

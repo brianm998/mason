@@ -692,7 +692,7 @@ when = ["development", "test_step"]
     );
     wait_state(&d, t, State::Landed, 120);
     let ran = std::fs::read_to_string(marks.path().join("mark")).unwrap();
-    (ran, render_logs(&d, t.0))
+    (ran, describe_task(&d, t))
 }
 
 /// #1291: beside the cargo suite, the exit scripts are told its tests already ran, in a check and

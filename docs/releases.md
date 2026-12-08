@@ -144,7 +144,9 @@ A train must meet these items. The setup session's gap analysis walks this list.
 - **C2** Version and build source: where the current version and build number are read from and written to.
 - **C3** Version and build rule: how the next version is chosen; the build number only goes up.
 - **C4** Change scope: which changes belong to a build (landed and incoming, since the last build).
-- **C5** Start: how a build is started (trigger, schedule or webhook).
+- **C5** Start: how a build is started (trigger, schedule or webhook). Besides the owner's start, a
+  project's `[schedule.x] kind = "release"` (`at = "02:30"`, `when_drained = true`, `settle`,
+  `min_gap`, `train`) starts private builds with the trigger `nightly` or `drained`; see decision 1847.
 - **C6** Progress: how MASON follows the run, step by step.
 - **C7** Outcome: how the run's result is read back and mapped to one of the five outcomes.
 - **C8** Resume: how an interrupted or unconfirmed run is picked up again by watching the tag.

@@ -3366,6 +3366,9 @@ fn main() {
             if json_out {
                 return println!("{r:#}");
             }
+            if let Some(l) = r["drain"].as_str() {
+                println!("{l}");
+            }
             for p in r["projects"].as_array().into_iter().flatten() {
                 let c = &p["config"];
                 if let Some(e) = c["error"].as_str() {
@@ -3394,7 +3397,9 @@ fn main() {
                     .filter_map(|t| t.as_u64().map(|t| format!("#{t}")))
                     .collect();
                 if queued > 0 && p["running_batches"].as_u64().unwrap_or(0) == 0 {
-                    if moving.is_empty() {
+                    if p["update_hold"].as_bool().unwrap_or(false) {
+                        println!("  not forming: held for the masond update (see above)");
+                    } else if moving.is_empty() {
                         println!("  forming now: nothing else is moving");
                     } else {
                         println!(

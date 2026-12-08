@@ -2896,6 +2896,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "running_batches": d2.landing().running_batches(*pid),
                         "queue_idle_ms": d2.landing().idle_ms(*pid),
                         "collecting_for": d2.landing().collecting(*pid),
+                        "update_hold": d2.landing().holds_batch_work(*pid),
                     })
                 })
                 .collect();
@@ -2935,7 +2936,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .iter()
                 .map(|f| json!({"project": f.project, "reason": f.reason, "fix_task": f.fix_task, "since": f.since, "source": f.source}))
                 .collect();
-            json!({"projects": projects, "batches": batches, "freezes": freezes,
+            let drain = crate::update::drain_page_line(&d2).map(|l| l.0);
+            json!({"projects": projects, "batches": batches, "freezes": freezes, "drain": drain,
                    "runs": crate::place::landing_runs()})
         })
         .await

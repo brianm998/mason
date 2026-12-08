@@ -242,6 +242,31 @@ pub(crate) fn gather(
     Ok(f)
 }
 
+/// The plan from facts that were gathered without the remote or a hook: the local tags, the
+/// base commit's build files and version files, and the date. It is what the Releases view
+/// shows; the build itself uses `gather`, which also asks the remote and runs the hooks.
+pub(crate) fn plan_local(base: &Facts, p: &ProjectCfg, train: &Train, now_ms: u64) -> Option<Plan> {
+    let repo = Repo::from(p);
+    let mut f = base.clone();
+    if let BuildSource::Files(rules) = &train.build.source {
+        for r in rules {
+            if let Some(t) = show(&repo, &r.path) {
+                let vals = read_capture(&t, &r.pattern).ok()?;
+                f.build_files
+                    .extend(vals.iter().filter_map(|v| v.trim().parse::<u64>().ok()));
+            }
+        }
+    }
+    f.files_version = train.version.files.iter().find_map(|r| {
+        let t = show(&repo, &r.path)?;
+        read_capture(&t, &r.pattern).ok()?.into_iter().next()
+    });
+    if train.version.scheme == Scheme::Calver {
+        f.calver = Some(calver(now_ms));
+    }
+    Some(plan(train, &f))
+}
+
 fn entry_json(e: &Option<Entry>) -> Value {
     match e {
         Some(e) => {

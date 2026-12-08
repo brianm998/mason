@@ -12,6 +12,7 @@ pub mod fix;
 pub mod githost;
 pub mod runner;
 pub mod version;
+pub mod view;
 pub mod visibility;
 
 use mason_core::*;

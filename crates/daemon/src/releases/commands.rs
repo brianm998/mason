@@ -70,6 +70,9 @@ pub struct Kit {
     pub poll: Duration,
 }
 
+/// The sha asked about, when, and what `landed_since` answered.
+pub(crate) type LandedLook = (String, u64, Option<u64>);
+
 /// What the daemon keeps for these commands: the locks every runner shares, the last attempt
 /// of each train, and (for tests) the kit.
 #[derive(Default)]
@@ -78,6 +81,9 @@ pub struct Service {
     /// By (project, train). In memory only: a restart forgets it, the records do not.
     last: Mutex<BTreeMap<(u64, String), Value>>,
     kit: Mutex<Option<Kit>>,
+    /// What `landed_since` answered for an automatic build's look, by (project, train): the
+    /// sha asked about, when, and the answer. Keeps an idle queue from running git every tick.
+    pub(crate) landed_cache: Mutex<BTreeMap<(u64, String), LandedLook>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -261,6 +267,9 @@ pub struct StartReq {
     pub dry_run: bool,
     /// The owner's reason for building on a sha whose CI is not green.
     pub ci_override: Option<String>,
+    /// Who started it, as the record keeps it; `owner` when unset. Only MASON's own automatic
+    /// builds set it (`release_schedule`): `from_json` never does, so no HTTP caller can.
+    pub trigger: Option<String>,
 }
 
 impl StartReq {
@@ -278,6 +287,7 @@ impl StartReq {
             allow_empty: v["allow_empty"].as_bool().unwrap_or(false),
             dry_run: v["dry_run"].as_bool().unwrap_or(false),
             ci_override: text("ci_override"),
+            trigger: None,
         }
     }
 }
@@ -292,7 +302,7 @@ pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
     let job = Job {
         project: pid,
         train: c.train.clone(),
-        trigger: "owner".into(),
+        trigger: req.trigger.clone().unwrap_or_else(|| "owner".into()),
         version: req.version.clone(),
         ci_override: req.ci_override.clone(),
     };
@@ -333,6 +343,37 @@ pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
         }
     }
     begin(d, &c, job, "start")
+}
+
+/// The name of the train a project's automatic build is for: the one named, or the only one.
+pub(crate) fn train_name(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    train: Option<&str>,
+) -> Result<String, Refusal> {
+    Ok(ctx(d, pid, train)?.train.name)
+}
+
+/// How many commits landed since `sha` on the train's base, as the runner's host counts them
+/// (its own release commits excluded). `None` when git cannot say. Cached for `ttl_ms`.
+pub(crate) fn landed_since_cached(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    train: &str,
+    sha: &str,
+    now: u64,
+    ttl_ms: u64,
+) -> Option<u64> {
+    let key = (pid.0, train.to_string());
+    if let Some((s, at, v)) = lock(&d.release_cmds.landed_cache).get(&key) {
+        if s == sha && now.saturating_sub(*at) < ttl_ms {
+            return *v;
+        }
+    }
+    let c = ctx(d, pid, Some(train)).ok()?;
+    let v = c.runner.host.landed_since(sha).ok().flatten();
+    lock(&d.release_cmds.landed_cache).insert(key, (sha.to_string(), now, v));
+    v
 }
 
 /// Record a build, run what comes before the build step here (so a gate's refusal is the
