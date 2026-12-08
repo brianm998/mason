@@ -115,13 +115,33 @@ public enum Releases {
 }
 
 extension MonitorModel {
-    /// The one hook behind every gear. A configured project opens the Pipeline editor; #1703 and
-    /// #1692 replace this for the other states. Returns whether anything opened.
+    /// The one hook behind every gear. A configured project opens the release settings sheet
+    /// (triggers, and a link to the editor's Release tab); #1692 replaces this for the other
+    /// states. Returns whether anything opened.
     @discardableResult
     public func openReleaseSetup(_ setup: Mason_V1_SetupState) -> Bool {
         guard Releases.gear(setup).enabled else { return false }
-        go(.pipeline)
+        releaseTriggerDiff = nil
+        releaseTriggerNotice = nil
+        releaseSettingsOpen = true
         return true
+    }
+
+    /// The sheet's link: close it and open the Pipeline editor on its Release tab.
+    public func openReleaseTab() {
+        releaseSettingsOpen = false
+        editorTabRequest = "Release"
+        go(.pipeline)
+    }
+
+    /// Ask what a trigger change would write, without writing it.
+    public func previewReleaseTriggers(_ t: ReleaseSettings.Triggers) {
+        raw("POST", SettingsPayload.settingsPath(project: editorProject), json: ReleaseSettings.body(t, preview: true), id: "release-trigger-preview")
+    }
+
+    /// Write a trigger change the owner has seen the preview of.
+    public func saveReleaseTriggers(_ t: ReleaseSettings.Triggers) {
+        raw("POST", SettingsPayload.settingsPath(project: editorProject), json: ReleaseSettings.body(t, preview: false), id: "release-trigger-save")
     }
 
     /// A sidebar row's tap: select its project and show the Releases page.
@@ -129,4 +149,51 @@ extension MonitorModel {
         if project != p { project = p }
         go(.releases)
     }
+}
+
+/// The "when" half of the release settings: registration keys of a `kind = "release"` schedule.
+/// The daemon catalogues them (`schedule.<name>.train`, `at`, `when_drained`, `settle`,
+/// `min_gap`); a change is previewed, then confirmed, and makes no commit.
+public enum ReleaseSettings {
+    public struct Triggers: Equatable, Sendable {
+        public var train = ""
+        /// "02:30", or empty for no nightly build.
+        public var at = ""
+        public var whenDrained = false
+        /// A duration like "10m"; empty leaves the default.
+        public var settle = ""
+        public var minGap = ""
+        public init(train: String = "", at: String = "", whenDrained: Bool = false, settle: String = "", minGap: String = "") {
+            self.train = train; self.at = at; self.whenDrained = whenDrained; self.settle = settle; self.minGap = minGap
+        }
+    }
+
+    /// The schedule row's name for a train.
+    public static func rowName(_ train: String) -> String { "release-\(train.isEmpty ? "main" : train)" }
+
+    /// The body of `POST /projects/<p>/settings` for `t`: the row is made (`kind`) and each trigger
+    /// set, or unset when empty. `preview` writes nothing; otherwise `confirm` is sent.
+    public static func body(_ t: Triggers, preview: Bool) -> String {
+        let n = "schedule.\(rowName(t.train))"
+        var set: [String: Any] = [
+            "\(n).kind": "release",
+            "\(n).when_drained": t.whenDrained,
+            "\(n).at": t.at.isEmpty ? NSNull() : t.at,
+            "\(n).settle": t.settle.isEmpty ? NSNull() : t.settle,
+            "\(n).min_gap": t.minGap.isEmpty ? NSNull() : t.minGap,
+        ]
+        set["\(n).train"] = t.train.isEmpty ? NSNull() : t.train
+        let o: [String: Any] = preview ? ["set": set, "preview": true] : ["set": set, "confirm": true]
+        guard let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) else { return "{}" }
+        return s
+    }
+
+    /// The diff of a preview answer.
+    public static func diff(json: String) -> String? {
+        guard let d = json.data(using: .utf8), let v = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        return v["diff"] as? String
+    }
+
+    /// A schedule needs a nightly time or the on-drain trigger, so Save is off without either.
+    public static func canSave(_ t: Triggers) -> Bool { !t.at.isEmpty || t.whenDrained }
 }

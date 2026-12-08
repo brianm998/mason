@@ -301,6 +301,17 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0);
             "approved_refined"
         }
+        TaskSplit { parent, parts } => {
+            w.n(parent.0).n(parts.len() as u64);
+            for p in parts {
+                let after: Vec<TaskId> = p.after.iter().map(|a| TaskId(*a as u64)).collect();
+                w.s(&p.title)
+                    .word(priority_name(p.priority))
+                    .ids(&after)
+                    .s(&p.body);
+            }
+            "task_split"
+        }
         RefineMarked { task, mark } => {
             w.n(task.0).s(mark);
             "refine_marked"
@@ -773,6 +784,20 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
         },
         "approved" => Approved { task: t(&mut r)? },
         "approved_refined" => ApprovedRefined { task: t(&mut r)? },
+        "task_split" => {
+            let parent = t(&mut r)?;
+            let n = r.n()?;
+            let mut parts = vec![];
+            for _ in 0..n {
+                parts.push(SplitPart {
+                    title: r.s()?,
+                    priority: priority_from(r.raw()?)?,
+                    after: r.ids()?.into_iter().map(|a| a.0 as usize).collect(),
+                    body: r.s()?,
+                });
+            }
+            TaskSplit { parent, parts }
+        }
         "refine_marked" => RefineMarked {
             task: t(&mut r)?,
             mark: r.s()?,
@@ -1193,6 +1218,23 @@ mod tests {
                 task: t,
                 mark: nasty.into(),
             },
+            TaskSplit {
+                parent: t,
+                parts: vec![
+                    SplitPart {
+                        title: nasty.into(),
+                        body: nasty.into(),
+                        priority: Priority::Normal,
+                        after: vec![],
+                    },
+                    SplitPart {
+                        title: "b".into(),
+                        body: String::new(),
+                        priority: Priority::High,
+                        after: vec![0],
+                    },
+                ],
+            },
             Rejected { task: t },
             Deferred { task: t },
             Undeferred { task: t },
@@ -1518,6 +1560,7 @@ mod tests {
             EventKind::Approved { .. } => {}
             EventKind::ApprovedRefined { .. } => {}
             EventKind::RefineMarked { .. } => {}
+            EventKind::TaskSplit { .. } => {}
             EventKind::Rejected { .. } => {}
             EventKind::Deferred { .. } => {}
             EventKind::Undeferred { .. } => {}
@@ -1579,7 +1622,7 @@ mod tests {
         let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 57, "one sample per EventKind variant");
+        assert_eq!(kinds.len(), 60, "one sample per EventKind variant");
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");

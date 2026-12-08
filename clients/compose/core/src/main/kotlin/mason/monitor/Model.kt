@@ -50,6 +50,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var landing by mutableStateOf<LandingView?>(null)
     /** The release trains of the current project (#1691); the sidebar block and the Releases page read it. */
     var releases by mutableStateOf<ReleasesView?>(null)
+    /** The release build page's view (#1702), for the build the page shows. */
+    var releaseBuild by mutableStateOf<mason.v1.ReleaseView?>(null)
+    /** Superseded drafts the daemon listed and the owner has not yet confirmed deleting; null: no list asked. */
+    var releaseCleanupList by mutableStateOf<List<String>?>(null)
+    /** What the last cleanup said. */
+    var releaseCleanupResult by mutableStateOf<String?>(null)
     var usage by mutableStateOf<UsageView?>(null)
     /** The Providers screen's + dialog while it is open, the spend policy, and the last refusal. */
     var addProvider by mutableStateOf<AddProviderForm?>(null)
@@ -62,6 +68,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var settings by mutableStateOf<SettingsSnapshot?>(null)
     var notifySettings by mutableStateOf<NotifySettings?>(null)
     var settingsNotice by mutableStateOf<String?>(null)
+    /** The release settings sheet (the gear on a configured project, #1703) is showing. */
+    var releaseSettingsOpen by mutableStateOf(false)
+    /** The preview of the trigger change the sheet asked for (a unified diff), and the answer to a confirmed one. */
+    var releaseTriggerDiff by mutableStateOf<String?>(null)
+    var releaseTriggerNotice by mutableStateOf<String?>(null)
+    /** A tab the Pipeline editor opens on when it next shows ("Release" from the sheet's link). */
+    var editorTabRequest by mutableStateOf<String?>(null)
     /** An extension notice's button is running its action (s1789), and what it answered. */
     var noticeWorking by mutableStateOf(false)
     var noticeResult by mutableStateOf<String?>(null)
@@ -1546,11 +1559,21 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 noticeWorking = false
                 noticeResult = if (r.ok) NoticeAction.message(r.json) else r.error
             }
+            if (r.id == "release-trigger-preview") {
+                releaseTriggerDiff = if (r.ok) ReleaseSettings.diff(r.json) else null
+                releaseTriggerNotice = if (r.ok) null else r.error
+            }
+            if (r.id == "release-trigger-save") {
+                releaseTriggerDiff = null
+                releaseTriggerNotice = if (r.ok) "Saved. The schedule reloaded." else r.error
+                if (r.ok) loadSettings()
+            }
             if (r.id in SETTINGS_RESULTS) {
                 settingsNotice = if (r.ok) SettingsPayload.done(r.id) else r.error
                 if (r.ok && (r.id == "settings-save" || r.id == "notify-save")) loadSettings()
                 if (r.ok && r.id == "remote-save") raw("GET", "/remote", id = "remote")
             }
+            handleReleaseCleanup(r)
             if (r.id.startsWith("publish:") && r.ok) publishPreview = PublishPreview.parse(r.json)
             if (r.id.startsWith("onboard-")) onboardingResult(r)
             if (r.id.startsWith("prov-")) providersResult(r)
@@ -1606,6 +1629,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
         v.releases?.let { if (releases != it) releases = it }
+        // Only the build the page shows; a view for another id is dropped.
+        v.release?.let { x -> (page as? Page.Release)?.takeIf { it.id == x.id }?.let { if (releaseBuild != x) releaseBuild = x } }
         v.usage?.let { usage = it }
         v.editor?.let { editor = it }
     }

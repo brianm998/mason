@@ -270,6 +270,9 @@ fn check_tracker(p: &ProjectCfg, status: Option<&serde_json::Value>, out: &mut V
             t.repo,
             import_rule(t)
         )));
+        if t.require_label && t.ignore_labels.is_empty() {
+            out.push(shared_tracker_warning(name));
+        }
         return;
     };
     let Some(v) = s["trackers"]
@@ -302,12 +305,43 @@ fn check_tracker(p: &ProjectCfg, status: Option<&serde_json::Value>, out: &mut V
             import_rule(t)
         ),
     };
+    if v["candidates"].is_number() {
+        line.push_str(&format!(
+            "; intake: {}",
+            intake_line(n("candidates"), n("filtered"), n("dismissed"), t)
+        ));
+    }
+    let shared_unfiltered = t.require_label && t.ignore_labels.is_empty();
     if let Some(e) = v["error"].as_str() {
         line.push_str(&format!("; the last look failed: {e}"));
         out.push(warn(line));
     } else {
         out.push(ok(line));
     }
+    if shared_unfiltered {
+        out.push(shared_tracker_warning(name));
+    }
+}
+
+/// "N candidates, M filtered, K dismissed; refine auto/off". The needs-you and
+/// waiting-on-reporter counts are left out: the status does not carry them yet.
+fn intake_line(
+    candidates: u64,
+    filtered: u64,
+    dismissed: u64,
+    t: &mason_daemon::config::TrackerCfg,
+) -> String {
+    let refine = match t.refine {
+        mason_daemon::config::RefineMode::Auto => "auto",
+        mason_daemon::config::RefineMode::Off => "off",
+    };
+    format!("{candidates} candidates, {filtered} filtered, {dismissed} dismissed; refine {refine}")
+}
+
+fn shared_tracker_warning(name: &str) -> Finding {
+    warn(format!(
+        "project {name}: `require_label = true` marks a tracker shared with another pipeline, but there is no `ignore_labels`, so that pipeline's labelled issues list as intake candidates; add `ignore_labels = [\"...\"]` under [tracker]"
+    ))
 }
 
 /// What a project needs for remote runs (#703), read from the base branch's workflows and the
@@ -1434,6 +1468,40 @@ mod tests {
         let mut out = vec![];
         check_tracker(&project(d.path(), tr), Some(&st), &mut out);
         assert!(matches!(out[0].level, Level::Warn) && out[0].text.contains("stopped: 404"));
+    }
+
+    #[test]
+    fn the_tracker_line_carries_the_intake_counts_and_a_shared_tracker_warns() {
+        let d = repo_with(&[("README", "x")]);
+        let st = serde_json::json!({"trackers": [{"project": "p", "state": "polling",
+            "last_poll_ms": 1, "imported": 0, "ignored": 0, "unchanged": 0, "waiting_slot": 0,
+            "candidates": 4, "filtered": 7, "dismissed": 2}]});
+        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\n";
+        let run = |extra: &str| {
+            let mut out = vec![];
+            check_tracker(
+                &project(d.path(), &format!("{head}{extra}")),
+                Some(&st),
+                &mut out,
+            );
+            out
+        };
+        let out = run("");
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0]
+                .text
+                .contains("intake: 4 candidates, 7 filtered, 2 dismissed; refine auto"),
+            "{}",
+            out[0].text
+        );
+        let out = run("refine = \"off\"\n");
+        assert!(out[0].text.contains("refine off"), "{}", out[0].text);
+        let out = run("require_label = true\n");
+        assert_eq!(out.len(), 2);
+        assert!(matches!(out[1].level, Level::Warn) && out[1].text.contains("ignore_labels"));
+        let out = run("require_label = true\nignore_labels = [\"pipe:*\"]\n");
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

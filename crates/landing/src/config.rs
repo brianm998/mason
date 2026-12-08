@@ -156,6 +156,10 @@ pub struct LandingConfig {
     /// exit 0 with the conflict resolved and the tree clean, or the task is
     /// ejected. (The resolving agent plugs in here.)
     pub resolver: Option<String>,
+    /// `agent_resolver = true` (task 2099): a conflict the known resolvers leave goes to a short
+    /// light-tier session, gated by the marker check and the dropped-line audit, before the task
+    /// is deferred or sent back to development. A `resolver` command takes precedence.
+    pub agent_resolver: bool,
     /// `json_union = [globs]` (#1550): conflicted JSON files matching one are merged key-wise
     /// before the resolver runs, when no key was changed differently on both sides.
     pub json_union: Vec<String>,
@@ -227,6 +231,7 @@ impl Default for LandingConfig {
                 Rung::Ask,
             ],
             resolver: None,
+            agent_resolver: false,
             json_union: vec![],
             resolve: Default::default(),
             max_fold: 3,
@@ -307,6 +312,7 @@ const TOP: &[&str] = &[
     "tier",
     "on_red",
     "resolver",
+    "agent_resolver",
     "json_union",
     "resolve",
     "max_fold",
@@ -407,6 +413,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "resolver" => match v.as_str() {
                 Some(s) if !s.trim().is_empty() => c.resolver = Some(s.into()),
                 _ => p.push("resolver: must be a command".into()),
+            },
+            "agent_resolver" => match v.as_bool() {
+                Some(b) => c.agent_resolver = b,
+                None => p.push("agent_resolver: must be true or false".into()),
             },
             "json_union" => match v.as_array().map(|a| {
                 a.iter()

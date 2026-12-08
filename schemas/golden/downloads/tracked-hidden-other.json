@@ -1,0 +1,81 @@
+{
+  "downloads": {
+    "project": "scratch",
+    "by": "day",
+    "asOfMs": "1796299200000",
+    "trackingSince": "2026-11-30",
+    "releases": [
+      {
+        "id": "10",
+        "repo": "o/r",
+        "tag": "v1.0.0-1",
+        "class": "train",
+        "train": "scratch",
+        "version": "1.0.0",
+        "build": "1",
+        "published": "2026-11-10",
+        "total": "146",
+        "beforeTracking": "140",
+        "sinceTracking": "6",
+        "last7d": "6",
+        "last30d": "6",
+        "assets": [
+          {
+            "id": "1",
+            "name": "app.pkg",
+            "platform": "macos",
+            "total": "106",
+            "beforeTracking": "100",
+            "sinceTracking": "6"
+          },
+          {
+            "id": "2",
+            "name": "app.exe",
+            "platform": "windows",
+            "total": "40",
+            "beforeTracking": "40"
+          }
+        ]
+      },
+      {
+        "id": "11",
+        "repo": "o/r",
+        "tag": "v1.1.0-1",
+        "class": "train",
+        "train": "scratch",
+        "version": "1.1.0",
+        "build": "1",
+        "published": "2026-11-10",
+        "total": "5",
+        "sinceTracking": "5",
+        "last7d": "5",
+        "last30d": "5",
+        "assets": [
+          {
+            "id": "9",
+            "name": "app2.deb",
+            "platform": "linux",
+            "total": "5",
+            "sinceTracking": "5"
+          }
+        ]
+      }
+    ],
+    "buckets": [
+      {
+        "start": "2026-12-02",
+        "macos": "6",
+        "linux": "5",
+        "total": "11"
+      }
+    ],
+    "platforms": {
+      "macos": "106",
+      "windows": "40",
+      "linux": "5"
+    },
+    "beforeTracking": "140",
+    "hiddenOther": 1,
+    "hasRepo": true
+  }
+}

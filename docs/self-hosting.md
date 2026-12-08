@@ -114,6 +114,24 @@ Proposed tasks spend nothing, so `max_open`, `per_week` and `max_steps` never re
 
 A task titled `... (GitHub #N)` that no issue is linked to is adopted by issue #N instead of being imported a second time. If an open issue is linked to a cancelled task, the alert says so; link a live task with `mason task relink <id> --issue N` (owner only).
 
+## Intake
+
+Issues filed by people other than the owner reach you through an **Intake** page on the monitors (and `mason intake`), for every project with a tracker. Each open issue is in one stage:
+
+- **imported**: the owner's issue, or a labelled one; it became a proposed task (see above).
+- **candidate**: an outside issue MASON did not take. It is listed with why, and nothing starts from it.
+- **filtered**: it matches `ignore_labels` or comes from a bot. It is counted, never listed.
+- **dismissed**: you hid it; it comes back when the issue is edited, or with `undismiss`.
+- **refined**: with `refine = "auto"` a read-only LLM session reads a proposed issue and says what it needs (at most `refine_max` runs per issue, at least `refine_quiet_s` apart).
+
+Commands: `mason intake list [--project P] [--all]`, `mason intake take <project> <issue#> [--as proposed|queued] [--priority P]`, `mason intake dismiss <project> <issue#> [--reason R] [--comment]`, `mason intake undismiss <project> <issue#>`. Take, dismiss and undismiss are owner only.
+
+Config keys under `[tracker]`: `require_label` (import only labelled issues, for a tracker shared with another pipeline), `ignore_labels` (globs for issues to filter), `refine` (`auto` or `off`), `refine_max`, `refine_quiet_s`. `mason doctor` prints the counts and refine mode per project and warns when `require_label = true` has no `ignore_labels`; `mason init` and the Add Project wizard ask whether a GitHub tracker is shared and offer both keys.
+
+Trust: taking an issue is the owner's act. An issue's text, labels or comments cannot take it, set `import_as`, or lift a dismissal. What a reporter writes is data to the refine session.
+
+A plugin tracker supports intake by implementing `tracker.list` as a full open listing, with `created_ms` and `url` on each item, and, optionally, `tracker.add_label` (the owner took an issue) and `comments`. See `docs/plugin-protocol.md`.
+
 ## The port
 
 `masond` listens on **127.0.0.1:7423** unless told otherwise, so a monitor that is open when the daemon restarts (an update, a changed limit, a crash and relaunch) finds it in the same place. It listens on loopback only; nothing beyond this machine can reach it. `daemon.json` in the data directory (`pid`, `port`, `started_ms`) is still written after the bind and is what the command line and the monitors read, so a different port works too.

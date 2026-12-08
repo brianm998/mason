@@ -42,3 +42,33 @@ fn a_resume_record_round_trips_and_is_pruned_once_its_batch_is_finished() {
     assert_eq!(row.phase, "abandoned");
     assert!(row.note.contains("a head moved"));
 }
+
+#[test]
+fn the_split_state_of_a_red_batch_survives_a_store_reopen() {
+    // #2089: a later round's resume record, its split verdicts and its kept runs are what a
+    // restarted daemon replays.
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("mason.db");
+    let id = {
+        let s = Store::open(&path).unwrap();
+        let id = s.add_batch("p", "1,2", 1).unwrap();
+        s.set_batch_round(id, 2).unwrap();
+        s.put_batch_resume(id, "p", "1:aa", "base2", 1, 5).unwrap();
+        s.add_batch_split(id, 2, &[1], false, "green (run)", 6)
+            .unwrap();
+        s.put_batch_run("p", "base2", "1@aa", "split", true, "{}", 7)
+            .unwrap();
+        id
+    };
+    let s = Store::open(&path).unwrap();
+    let r = s.batch_resume(id).unwrap().unwrap();
+    assert_eq!((r.heads.as_str(), r.base.as_str()), ("1:aa", "base2"));
+    let sp = s.batch_splits(id).unwrap();
+    assert_eq!(sp.len(), 1);
+    assert!(!sp[0].red);
+    assert_eq!(s.batches(Some("p"), 5).unwrap()[0].round, 2);
+    assert!(s
+        .batch_run("p", "base2", "1@aa", "split")
+        .unwrap()
+        .is_some_and(|(green, _)| green));
+}

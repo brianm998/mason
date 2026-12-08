@@ -924,6 +924,26 @@ impl TrackerAdapter for GitHub {
         Ok(())
     }
 
+    fn comments(&self, number: u64, since_ms: u64) -> Result<Vec<Comment>, ApiError> {
+        let since = iso_of(since_ms / 1000);
+        let v = self.json(Request::get(&self.url(&format!(
+            "/issues/{number}/comments?per_page=100&since={since}"
+        ))))?;
+        Ok(v.as_array()
+            .ok_or_else(|| {
+                ApiError::new(ErrorKind::Unavailable, "a list of comments was expected")
+            })?
+            .iter()
+            .map(|c| Comment {
+                id: c["id"].as_u64().map(|n| n.to_string()).unwrap_or_default(),
+                author: c["user"]["login"].as_str().unwrap_or_default().to_string(),
+                body: c["body"].as_str().unwrap_or_default().to_string(),
+                at_ms: iso_ms(c["created_at"].as_str().unwrap_or_default()),
+            })
+            .filter(|c| !c.id.is_empty())
+            .collect())
+    }
+
     fn add_label(&self, number: u64, label: &str) -> Result<(), ApiError> {
         self.send(Request::post(
             &self.url(&format!("/issues/{number}/labels")),

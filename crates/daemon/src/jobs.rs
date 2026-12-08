@@ -1708,6 +1708,12 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
         );
     }
     let conflicts = wait_out_environment(c, "preparing the worktree", || prepare_locked(c))?;
+    // A conflict the known resolvers left goes to the short resolver session before it costs a
+    // develop round (task 2099); the gate throws its result away unless it is clean.
+    let conflicts = match conflicts {
+        Some(files) => try_agent_catch_up(c, files)?,
+        None => None,
+    };
     // A merge that conflicted leaves the setup due: the agent resolves it first.
     if conflicts.is_none() {
         crate::worktrees::run_due_setup(c)?;
@@ -1720,6 +1726,31 @@ pub(crate) fn prepare_for(c: &Ctx, resumable: bool) -> Result<Option<String>, St
 fn prepare_xcode_cache(c: &Ctx) {
     let env = crate::xcodecache::env(&c.d, &c.project, c.task.0, &c.wt);
     crate::xcodecache::prepare(&c.d, &env);
+}
+
+/// The conflict `files` of the base fold, after the resolver session had a go (task 2099):
+/// `None` when it merged them, the same files when it did not or the project does not use it.
+fn try_agent_catch_up(c: &Ctx, files: String) -> Result<Option<String>, String> {
+    let Ok(l) = crate::landing::load_config(&c.d, c.project_id) else {
+        return Ok(Some(files));
+    };
+    let Some(agent) = crate::conflictagent::for_project(&c.d, c.project_id, l.agent_resolver)
+    else {
+        return Ok(Some(files));
+    };
+    let base = c.project.base_ref();
+    match git::catch_up_agent(&c.wt, &base, &l.json_union, &l.resolve, &agent, c.task.0) {
+        Ok(CatchUp::Conflict(f)) => Ok(Some(f.trim().to_string())),
+        Ok(_) => {
+            write_prepared(c);
+            Ok(None)
+        }
+        Err(e) => {
+            tracing::warn!(task = c.task.0, "conflict resolver: {e}");
+            let _ = git::run(&c.wt, &["merge", "--abort"]);
+            Ok(Some(files))
+        }
+    }
 }
 
 fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
@@ -4366,6 +4397,9 @@ impl CheckHandler for TestChecks {
             .flatten();
         self.replay
             .store(before.is_some(), std::sync::atomic::Ordering::SeqCst);
+        if name == "tests" && scope.call.is_some() {
+            crate::takeover_cost::check_call(&self.slots.d, before.is_some());
+        }
         let note = match (&self.base_fold, name == "tests", before) {
             // The same call again: it runs on the tree it began on. The base is not folded
             // in (that would be a new tree, and every suite would run again), and the answer
@@ -4397,6 +4431,9 @@ impl CheckHandler for TestChecks {
                         Err(n) => crate::basefold::BaseFold::Skipped(n),
                     }
                 };
+                if matches!(fold, crate::basefold::BaseFold::Merged(_)) {
+                    crate::takeover_cost::check_fold(&self.slots.d);
+                }
                 if !matches!(fold, crate::basefold::BaseFold::Current) {
                     tracing::info!(
                         task = self.task,
@@ -5394,11 +5431,18 @@ impl CheckSlots {
                 .draining()
                 .then(|| crate::drainfill::typical_check(d, self.task))
                 .flatten();
-            let ok = crate::livework::Live::hold_new(&|| d.landing.holds_work(expected), &|| {
-                d.world()
-                    .map(|w| w.open_run(self.task) == Some(self.run))
-                    .unwrap_or(true)
-            });
+            let door = crate::takeover_cost::door_enter("check", self.task.0);
+            let (ok, held) = crate::livework::Live::hold_new_timed(
+                &|| d.landing.holds_work(expected),
+                &|| {
+                    d.world()
+                        .map(|w| w.open_run(self.task) == Some(self.run))
+                        .unwrap_or(true)
+                },
+                &crate::daemon::now_ms,
+                &|| std::thread::sleep(std::time::Duration::from_millis(200)),
+            );
+            crate::takeover_cost::door_leave(door, held);
             if !ok {
                 return Err(crate::sched::Cancelled);
             }
@@ -6373,7 +6417,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Health => "health",
         StepKind::Triage => "triage",
         StepKind::Critique => "critique",
-        StepKind::Steps => "chat",
+        StepKind::Steps | StepKind::PipelineReview => "chat",
         StepKind::Refine => "refine",
         StepKind::Judge => "judge",
     };
@@ -6477,7 +6521,8 @@ fn agent_job(c: &Ctx) {
             | StepKind::Critique
             | StepKind::Refine
             | StepKind::Judge
-            | StepKind::Steps => String::new(),
+            | StepKind::Steps
+            | StepKind::PipelineReview => String::new(),
         }
     };
 
@@ -6966,6 +7011,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     {
         contract.restore_accepted(v["tool"].as_str().unwrap_or_default(), v["args"].clone());
     }
+    // The answer given to each call id of this run, so a call the agent's bridge sends again
+    // after a takeover is answered the same and not applied twice (#2087).
+    contract.set_replay_file(&dir.join(format!("replies-r{}.jsonl", c.run.0)));
     {
         let (path, d) = (accepted_file.clone(), c.d.clone());
         contract.set_on_accept(Box::new(move |tool, args| {
@@ -7008,6 +7056,13 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             c.fail(why);
         }
         return None;
+    }
+    let socket_up_ms = crate::daemon::now_ms();
+    {
+        let (d, task) = (c.d.clone(), c.task.0);
+        contract.set_on_unavailable(Box::new(move |calls, down_ms| {
+            crate::takeover_cost::tool_errors(&d, task, calls, down_ms)
+        }));
     }
     if !c.alt {
         if let Some(down) = since_recovered(c) {
@@ -7315,6 +7370,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 }
                 None => rec.write(c, "reattach", &spec),
             }
+            crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
             runner.adopt(h, spec.clone(), &contract)
         }
         _ => {

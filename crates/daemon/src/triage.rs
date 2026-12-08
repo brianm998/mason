@@ -2,8 +2,8 @@
 
 //! Triage answers first (task 1271, decision 1333).
 //!
-//! When a task asks a question, or fails for a reason its diagnosis puts outside the code, and
-//! the project has `[triage] answer = true`, a read-only session on the deep tier reads the task
+//! When a task asks a question, its failure leaves a diagnosis card (any cause, task 2096) or it
+//! reaches the review round cap, and the project has not set `[triage] answer = false`, a read-only session on the deep tier reads the task
 //! and the code before the owner is asked. It returns one of two verdicts:
 //!
 //! - `answer`: applied like an owner's answer by [`crate::attention::answer_as_triage`] (which
@@ -126,7 +126,10 @@ fn escalate(d: &Daemon, task: TaskId, card: &Card, why: &str) {
 
 fn run(d: &Arc<Daemon>, task: TaskId, card: &Card, hash: &str, failure: bool) {
     // Excluded topics reach the owner untouched: no session reads them.
-    if let Some(why) = crate::triageguard::question_refusal(card, !failure) {
+    // The review-cap card lists "land it now" among its options: its topics are read without them,
+    // and the answer is limited to "one more round" by `attention`.
+    let capped = card.key == crate::reviewcap::KEY;
+    if let Some(why) = crate::triageguard::question_refusal(card, !failure && !capped) {
         return escalate(d, task, card, &format!("no session was run: {why}"));
     }
     let rows = d.store.triage_of(task.0).unwrap_or_default();
@@ -221,10 +224,15 @@ fn prompt(s: &Session, card: &Card, failure: bool) -> String {
             if o.recommended { " (recommended)" } else { "" }
         ));
     }
-    let how = if failure {
-        "This is the card of a failed task whose cause is outside its own code. Answer only by the \
-         NUMBER of an option; you cannot answer in words. Only options that retry, file a ticket \
-         or wait for another task can be chosen by you; the others are the owner's."
+    let how = if card.key == crate::reviewcap::KEY {
+        "This is the card at the end of the review rounds: the last review still has blocking \
+         findings. You may answer only `2` (one more round, sent back to develop with the findings), \
+         and only when the findings are concrete and fixable. Landing and cancelling are the \
+         owner's: escalate if neither more work nor a person's decision is plainly what is needed."
+    } else if failure {
+        "This is the card of a failed task. Answer only by the NUMBER of an option; you cannot \
+         answer in words. Only options that retry, file a ticket or wait for another task can be \
+         chosen by you; the others are the owner's."
     } else if card.options.is_empty() {
         "The question has no options: answer in words, as short and concrete as the question needs."
     } else {

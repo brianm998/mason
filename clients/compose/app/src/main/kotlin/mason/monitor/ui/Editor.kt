@@ -45,6 +45,8 @@ private const val NODE_W = 170
 private const val NODE_H = 70
 private const val LANE_H = 140
 
+private val EDITOR_TABS = listOf("Graph", "Tests", "Landing", "Release", "Preview")
+
 /**
  * The pipeline editor (Part 18). The daemon validates, lays out and computes everything
  * (`EditorView`); this draws it and sends small operations back. Nothing here knows a
@@ -55,6 +57,13 @@ fun EditorPage(model: MonitorModel) {
     val theme = LocalTheme.current
     var tab by remember { mutableStateOf(0) }
     var message by remember { mutableStateOf("") }
+    // The release settings sheet's link asks for the Release tab.
+    LaunchedEffect(model.editorTabRequest) {
+        model.editorTabRequest?.let { r ->
+            EDITOR_TABS.indexOf(r).takeIf { it >= 0 }?.let { tab = it }
+            model.editorTabRequest = null
+        }
+    }
     val e = model.editor
     Column(Modifier.fillMaxSize().padding(theme.spacingLarge), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         if (e == null || e.project.isEmpty()) {
@@ -68,7 +77,7 @@ fun EditorPage(model: MonitorModel) {
             Button(onClick = { model.editorCall("undo") }, enabled = e.can_undo, modifier = Modifier.testTag("undo")) { Text("Undo") }
             Button(onClick = { model.editorCall("redo") }, enabled = e.can_redo, modifier = Modifier.testTag("redo")) { Text("Redo") }
             Button(onClick = { model.editorCall("discard") }, enabled = e.dirty, modifier = Modifier.testTag("discard")) { Text("Discard") }
-            Button(onClick = { model.editorCall("simulate"); tab = 3 }, modifier = Modifier.testTag("simulate")) { Text("Simulate") }
+            Button(onClick = { model.editorCall("simulate"); tab = EDITOR_TABS.indexOf("Preview") }, modifier = Modifier.testTag("simulate")) { Text("Simulate") }
             OutlinedTextField(message, { message = it }, label = { Text("Message") }, singleLine = true, modifier = Modifier.width(220.dp))
             Button(onClick = { model.editorCall("apply", mapOf("message" to message)); message = "" }, enabled = e.dirty, modifier = Modifier.testTag("apply")) { Text("Apply") }
         }
@@ -77,12 +86,13 @@ fun EditorPage(model: MonitorModel) {
         model.lastResult?.let { Text(it, style = theme.body(color = theme.attention)) }
         e.problems.forEachIndexed { i, p -> Text(p, style = theme.body(color = theme.attention), modifier = Modifier.testTag("problem:$i")) }
         TabRow(selectedTabIndex = tab, modifier = Modifier.width(520.dp).testTag("editor-tabs")) {
-            listOf("Graph", "Tests", "Landing", "Preview").forEachIndexed { i, t -> Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) }) }
+            EDITOR_TABS.forEachIndexed { i, t -> Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) }) }
         }
         when (tab) {
             0 -> GraphTab(model, e)
             1 -> TestsTab(model, e)
             2 -> LandingTab(model, e)
+            3 -> ReleaseTab(model, e)
             else -> PreviewTab(model, e)
         }
     }
@@ -383,6 +393,85 @@ private fun TestsTab(model: MonitorModel, e: EditorView) {
                             Checkbox(i < r.cells.size && r.cells[i], { on -> model.editorOp(mapOf("op" to "set_binding", "level" to r.level, "when" to c, "on" to on)) }, modifier = Modifier.testTag("cell:${r.suite}:$c"))
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/** The release editor (#1703): how a train builds, edited in `.mason/release.toml` through the draft. */
+@Composable
+private fun ReleaseTab(model: MonitorModel, e: EditorView) {
+    val theme = LocalTheme.current
+    val f = EditorJson.parse(e.release)
+    val trains = f.optJSONArray("trains") ?: JSONArray()
+    val kinds = EditorJson.strings(f.optJSONArray("kinds"))
+    var newKind by remember { mutableStateOf("testflight") }
+    var newTrack by remember { mutableStateOf("") }
+    fun set(train: String, key: String, v: Any?) = model.editorOp(mapOf("op" to "release_set", "train" to train, "key" to key, "value" to v))
+    fun dests(train: String, list: List<Any?>) = model.editorOp(mapOf("op" to "release_set_destinations", "train" to train, "destinations" to list))
+    @Composable
+    fun row(title: String, initial: String, locked: Boolean, commit: (String) -> Unit) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+            Text(title, style = theme.body(), modifier = Modifier.width(340.dp))
+            if (locked) Text(initial, style = theme.body(color = theme.muted)) else CommitField(initial, title + initial, Modifier.width(240.dp), commit)
+        }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(theme.spacingLarge)) {
+        if (trains.length() == 0) {
+            Text(EditorJson.strings(f.optJSONArray("problems")).firstOrNull() ?: "This project has no release.toml.", style = theme.body(color = theme.muted))
+        }
+        for (i in 0 until trains.length()) {
+            val t = trains.getJSONObject(i)
+            val name = t.optString("name")
+            val built = t.optBoolean("has_builds")
+            val ds = (0 until (t.optJSONArray("destinations")?.length() ?: 0)).map { t.getJSONArray("destinations").getJSONObject(it) }
+            Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("train:$name")) {
+                Text("Train $name", style = theme.title())
+                if (built) {
+                    Text(
+                        "This train has builds: its tag pattern, version scheme and build-number placement can no longer change.",
+                        style = theme.small(color = theme.attention), modifier = Modifier.testTag("release:locked:$name"),
+                    )
+                }
+                row("Tag pattern", t.optString("tag"), built) { set(name, "tag", it) }
+                row("Version scheme (semver, calver, script)", t.optString("scheme"), built) { set(name, "version.scheme", it) }
+                Text("Build number: ${t.optString("build_from")}", style = theme.body(color = theme.muted))
+                row("Notes style (changelog, user-facing)", t.optString("notes"), false) { set(name, "notes.style", it) }
+                row("Asset patterns (comma separated)", EditorJson.strings(t.optJSONArray("assets")).joinToString(", "), false) {
+                    set(name, "assets.patterns", it.split(",").map { p -> p.trim() }.filter { p -> p.isNotEmpty() })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(t.optBoolean("require_signed"), { on -> set(name, "assets.require_signed", on) })
+                    Text("Assets must be signed", style = theme.body())
+                }
+                val wf = t.optJSONArray("workflows") ?: JSONArray()
+                for (w in 0 until wf.length()) {
+                    val x = wf.getJSONObject(w)
+                    Text("Workflow ${x.optString("file")}${if (x.optBoolean("required")) " (required)" else ""}", style = theme.body())
+                }
+                Text("Destinations (private only)", style = theme.body(FontWeight.SemiBold))
+                ds.forEachIndexed { di, d ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                        Text(d.optString("kind") + (if (d.has("track")) " · ${d.optString("track")}" else ""), style = theme.body(), modifier = Modifier.width(300.dp))
+                        if (d.optString("kind") != "github-draft") {
+                            OutlinedButton(onClick = {
+                                dests(name, ds.filterIndexed { j, _ -> j != di }.map { x -> x.keys().asSequence().associateWith { k -> x.get(k) } })
+                            }) { Text("Remove") }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                    Choice(newKind, kinds.filter { k -> ds.none { it.optString("kind") == k } }) { if (it.isNotEmpty()) newKind = it }
+                    if (newKind == "play") OutlinedTextField(newTrack, { newTrack = it }, label = { Text("internal or closed:<name>") }, singleLine = true, modifier = Modifier.width(240.dp))
+                    OutlinedButton(
+                        onClick = {
+                            val d = mutableMapOf<String, Any?>("kind" to newKind)
+                            if (newKind == "play") d["track"] = newTrack.ifEmpty { "internal" }
+                            dests(name, ds.map { x -> x.keys().asSequence().associateWith { k -> x.get(k) } } + d)
+                        },
+                        modifier = Modifier.testTag("release:add-destination:$name"),
+                    ) { Text("Add") }
                 }
             }
         }

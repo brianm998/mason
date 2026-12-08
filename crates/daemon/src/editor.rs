@@ -19,6 +19,7 @@ use mason_definition::editor::{self as ed, Edge, Files, Op};
 use mason_definition::graph::Outcome;
 use mason_definition::{parse_with, Capabilities, Plugins};
 use mason_landing::{edit as landing_edit, git};
+use mason_releases::edit as release_edit;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -123,6 +124,7 @@ fn edge(v: &Value) -> Result<Edge, String> {
 enum Parsed {
     Pipeline(Op),
     Landing(landing_edit::Op),
+    Release(release_edit::Op),
 }
 
 fn parse_op(v: &Value) -> Result<Parsed, String> {
@@ -218,6 +220,19 @@ fn parse_op(v: &Value) -> Result<Parsed, String> {
                 })
                 .unwrap_or_default(),
         }),
+        "release_set" => Parsed::Release(release_edit::Op::Set {
+            train: s(v, "train")?,
+            key: s(v, "key")?,
+            value: v["value"].clone(),
+        }),
+        "release_unset" => Parsed::Release(release_edit::Op::Unset {
+            train: s(v, "train")?,
+            key: s(v, "key")?,
+        }),
+        "release_set_destinations" => Parsed::Release(release_edit::Op::SetDestinations {
+            train: s(v, "train")?,
+            destinations: v["destinations"].as_array().cloned().unwrap_or_default(),
+        }),
         other => return Err(format!("unknown operation `{other}`")),
     })
 }
@@ -228,11 +243,29 @@ fn project_caps(d: &Daemon, pid: ProjectId) -> Capabilities {
         .map_or_else(Capabilities::now, |p| d.caps_for(p))
 }
 
+/// The trains of the project that have at least one build record: their tag, version scheme
+/// and build-number placement are fixed.
+pub fn trains_with_builds(d: &Daemon, pid: ProjectId) -> Vec<String> {
+    let mut v: Vec<String> = match d.world() {
+        Ok(w) => w
+            .releases
+            .values()
+            .filter(|r| r.project == pid)
+            .map(|r| r.train.clone())
+            .collect(),
+        Err(_) => vec![],
+    };
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// One operation on the project's draft. `Err` is why it was refused (the draft is
 /// unchanged, and the reasons are remembered for the view).
 pub fn operate(d: &Daemon, pid: ProjectId, op: &Value) -> Result<(), Vec<String>> {
     let parsed = parse_op(op).map_err(|e| vec![e])?;
     let caps = project_caps(d, pid);
+    let built = trains_with_builds(d, pid);
     d.with_draft(pid, |st| {
         let cur = st.current().clone();
         let r: Result<Files, Vec<String>> = match &parsed {
@@ -251,6 +284,17 @@ pub fn operate(d: &Daemon, pid: ProjectId, op: &Value) -> Result<(), Vec<String>
                 landing: t,
                 ..cur.clone()
             }),
+            Parsed::Release(o) => {
+                let train = match o {
+                    release_edit::Op::Set { train, .. }
+                    | release_edit::Op::Unset { train, .. }
+                    | release_edit::Op::SetDestinations { train, .. } => train,
+                };
+                release_edit::apply(o, &cur.release, built.contains(train)).map(|t| Files {
+                    release: t,
+                    ..cur.clone()
+                })
+            }
         };
         match r {
             Ok(f) => {
@@ -485,6 +529,7 @@ pub fn model(d: &Daemon, pid: ProjectId, selected: &str) -> Value {
             "rows": pic.grid.rows.iter().map(|r| json!({"suite": r.suite, "level": r.level, "cells": r.cells})).collect::<Vec<_>>(),
         },
         "landing": landing_edit::form(&files.landing),
+        "release": release_edit::form(&files.release, &trains_with_builds(d, pid)),
         "inspector": inspector,
         "palette": ed::palette(&caps),
         "steps": def.as_ref().map(|d| d.steps.iter().map(|s| s.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),

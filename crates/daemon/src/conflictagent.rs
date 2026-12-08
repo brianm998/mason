@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The built-in merge-conflict resolver (task 2099): one short light-tier session in the
+//! integration or task worktree, given both sides' diffs and the conflict hunks. The landing
+//! crate gates what it leaves ([`mason_landing::agent`]); this is only the session and the
+//! record of how each attempt ended.
+
+use crate::Daemon;
+use mason_adapter_api::{Access, AgentEvent, Outcome as AgentOutcome, SessionSpec, StepKind};
+use mason_core::*;
+use mason_landing::agent::{ConflictAgent, End, Outcome, Request, INSTRUCTIONS};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Where each attempt is recorded, one JSON object per line.
+pub const RUNS_FILE: &str = "conflict-resolver-runs.jsonl";
+
+pub struct SessionResolver {
+    d: Arc<Daemon>,
+    project: ProjectId,
+}
+
+impl std::fmt::Debug for SessionResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SessionResolver({})", self.project.0)
+    }
+}
+
+impl SessionResolver {
+    pub fn new(d: Arc<Daemon>, project: ProjectId) -> SessionResolver {
+        SessionResolver { d, project }
+    }
+}
+
+impl ConflictAgent for SessionResolver {
+    fn resolve(&self, req: &Request<'_>) -> End {
+        let d = &self.d;
+        let Some(p) = d.project(self.project) else {
+            return End::Failed("the project is gone".into());
+        };
+        let task_text = d.world().ok().and_then(|w| {
+            w.tasks
+                .get(&TaskId(req.task))
+                .map(|t| format!("TASK #{}: {}\n{}", req.task, t.title, t.body))
+        });
+        let prompt = format!(
+            "{INSTRUCTIONS}\n\nConflicted files: {}\n\n{}\n\n{}",
+            req.files.join(", "),
+            task_text.unwrap_or_default(),
+            req.context
+        );
+        let eff = crate::tiermap::effective(&d.cfg.config_dir, p.agent().provider, &p.overlay_text);
+        let entry = eff.mapping.entry(
+            mason_definition::tiers::Tier::Light,
+            mason_definition::tiers::Level::default(),
+        );
+        let adapter = crate::jobs::adapter_for(d, p, req.wt);
+        let mut spec = SessionSpec::new(StepKind::Chat, &prompt, req.wt);
+        spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
+        spec.effort = entry.effort;
+        spec.access = Some(Access::Write);
+        spec.env = p.agent_env.clone();
+        spec.env.retain(|(k, _)| k != "MASON_TASK");
+        spec.tool_timeout = Duration::from_secs(120);
+        spec.deadline = Some(req.deadline);
+        spec.run_key = Some(format!("conflict{}x{}", req.task, crate::daemon::now_ms()));
+        let mut h = match adapter.start(spec) {
+            Ok(h) => h,
+            Err(e) => return End::Failed(format!("the agent could not be started: {e}")),
+        };
+        while let Some(ev) = h.next_event() {
+            if let AgentEvent::Finished(end) = ev {
+                return match end {
+                    AgentOutcome::Accepted | AgentOutcome::NoResult => End::Done,
+                    AgentOutcome::Timeout => End::TimedOut,
+                    other => End::Failed(format!("{other:?}")),
+                };
+            }
+        }
+        End::Failed("the session ended without a result".into())
+    }
+
+    fn record(&self, task: u64, files: &[String], outcome: Outcome) {
+        tracing::info!(task, outcome = outcome.name(), "conflict resolver");
+        let line = serde_json::json!({
+            "at_ms": crate::daemon::now_ms(),
+            "project": self.project.0,
+            "task": task,
+            "files": files,
+            "outcome": outcome.name(),
+        });
+        let path = self.d.cfg.data_dir.join(RUNS_FILE);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// The resolver for a project whose landing file turns it on.
+pub fn for_project(d: &Arc<Daemon>, project: ProjectId, on: bool) -> Option<SessionResolver> {
+    on.then(|| SessionResolver::new(d.clone(), project))
+}
