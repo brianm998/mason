@@ -17,6 +17,7 @@ mod event;
 pub mod full_test;
 pub mod health;
 mod ids;
+pub mod intake;
 pub mod introspect;
 pub mod notify;
 pub mod owner_action;

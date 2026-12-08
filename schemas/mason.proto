@@ -816,6 +816,9 @@ message Banner {
   // banner. Additive.
   string action_label = 9;
   string action = 10;
+  // A command the owner should run (s1800), to copy whole: for example the line that unlocks a
+  // node's signing keychain. Empty for most banners. Additive.
+  string command = 11;
 }
 
 message HeaderView {
@@ -842,6 +845,9 @@ message HeaderView {
   repeated ActiveSession active_sessions = 11;
   // The placement mode of every project (protocol 2, #834). Additive.
   repeated ProjectPlacement project_placements = 12;
+  // Open issues MASON did not take that the owner may want to look at: the intake candidates
+  // of every project (or the filtered one), oldest number first (R1). Additive.
+  repeated IntakeCandidate candidates = 13;
 }
 
 // One open owner session in the sidebar's Active sessions panel.
@@ -922,6 +928,23 @@ message PendingIssue {
   string title = 3;
   string reason = 4;
   string url = 5;
+}
+
+// An open issue that is not a task and was not admitted (intake).
+message IntakeCandidate {
+  string project = 1;
+  uint64 number = 2;
+  string title = 3;
+  string author = 4;
+  repeated string labels = 5;
+  // Milliseconds since the epoch; 0 when the tracker does not say.
+  uint64 created_ms = 6;
+  uint64 updated_ms = 7;
+  string url = 8;
+  // Why it was not admitted.
+  string reason = 9;
+  // Filed by someone other than the owner.
+  bool outsider = 10;
 }
 
 message SidebarSection {
