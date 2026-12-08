@@ -315,6 +315,16 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
             .collect();
         tasks.sort_by_key(|t| t.id.0);
         for t in tasks {
+            // A rejected proposal is answered by the proposal loop below, in the owner-rejected
+            // wording (task 2085).
+            if d.store
+                .proposal(t.id.0)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == "rejected")
+            {
+                continue;
+            }
             let live = !matches!(t.state, State::Landed | State::Canceled | State::Failed);
             let recently_over = matches!(t.state, State::Landed | State::Canceled)
                 && now.saturating_sub(t.state_entered_at.0) < REJECTED_MEMORY_MS;

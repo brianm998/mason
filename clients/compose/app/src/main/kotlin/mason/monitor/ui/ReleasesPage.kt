@@ -45,6 +45,8 @@ fun ReleasesPage(model: MonitorModel) {
                 Releases.trains(r).forEach { ReleasesCard(model, r.project, it) }
             }
         }
+        ReleaseDialogUi(model)
+        ReleasePlanPickerUi(model)
     }
 }
 
@@ -103,9 +105,12 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
         if (t.outlook.isNotEmpty()) Text(t.outlook, style = theme.small(color = theme.muted))
         if (!readOnly) {
             val r = Releases.releaseNow(t)
-            // #1701 adds the dialog this opens.
-            TextButton(onClick = {}, enabled = r.enabled, modifier = Modifier.testTag("releases-now:$project")) { Text("Release now") }
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                TextButton(onClick = { model.openReleaseDialog(t) }, enabled = r.enabled && model.canAct, modifier = Modifier.testTag("releases-now:$project")) { Text("Release now") }
+                TextButton(onClick = { model.openReleasePlan(t.name) }, enabled = model.canAct, modifier = Modifier.testTag("releases-plan:$project")) { Text("Build when these land…") }
+            }
             if (!r.enabled && r.reason.isNotEmpty()) Text(r.reason, style = theme.small(color = theme.muted))
+            else ReleaseDialog.disabledReason(model.canAct)?.let { Text(it, style = theme.small(color = theme.muted)) }
         }
     }
 }

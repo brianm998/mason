@@ -3035,6 +3035,8 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
     let task = match kind {
         EventKind::OwnerActionTicked { task, .. }
         | EventKind::Approved { task }
+        | EventKind::ApprovedRefined { task }
+        | EventKind::RefineMarked { task, .. }
         | EventKind::Rejected { task }
         | EventKind::Admitted { task, .. }
         | EventKind::StepSucceeded { task, .. }
@@ -3663,6 +3665,7 @@ mod section_order_tests {
             explore_returns: 0,
             approved: false,
             force_explore: false,
+            refine: None,
             started_at: None,
         }
     }

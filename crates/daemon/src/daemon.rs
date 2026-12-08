@@ -86,6 +86,10 @@ pub struct Daemon {
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
     /// When each agent was last parked on a check, epoch ms (#1526).
     pub(crate) parked_at: Mutex<std::collections::HashMap<TaskId, u64>>,
+    /// Step runs this process resumed after a restart, with when `recover` started them. An
+    /// agent step among them serves its contract socket before it waits for an LLM session
+    /// (#2086); the entry ends with the run's job.
+    pub(crate) recovered: Mutex<std::collections::HashMap<StepRunId, std::time::Instant>>,
     /// The account the provider proxy chose for each task (`None`: not chosen, the project's
     /// account stands); the store's task override `account` is the record (task 1641).
     pub(crate) task_accts: Mutex<std::collections::HashMap<TaskId, Option<String>>>,
@@ -369,6 +373,7 @@ impl Daemon {
             notices: Default::default(),
             parked: Mutex::default(),
             parked_at: Mutex::default(),
+            recovered: Mutex::default(),
             task_accts: Mutex::default(),
             llm_policy: Mutex::new(crate::llmpolicy::initial(&cfg)),
             resume_gate: Mutex::default(),
@@ -1775,7 +1780,12 @@ impl Daemon {
     /// normal path after a restart, not a repair, so it files no bug.
     pub fn recover(self: &Arc<Self>) {
         if let Ok(w) = self.store.world() {
+            let now = std::time::Instant::now();
             for r in w.step_runs.values().filter(|r| r.outcome.is_none()) {
+                self.recovered
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(r.id, now);
                 self.start_job(r.task, r.step, r.id);
             }
         }

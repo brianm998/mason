@@ -32,12 +32,14 @@ fn held(gate: &Path) -> Value {
     ])
 }
 
-fn submit(args: Value) -> Value {
+pub(crate) fn submit(args: Value) -> Value {
     json!([{"call": {"tool": "submit_health", "args": args}}])
 }
 
 /// A world whose only project is MASON's own, with a developing task held at a gate.
-fn world(health_turns: Value) -> (Scratch, Arc<Daemon>, mason_core::TaskId, tempfile::TempDir) {
+pub(crate) fn world(
+    health_turns: Value,
+) -> (Scratch, Arc<Daemon>, mason_core::TaskId, tempfile::TempDir) {
     world_with(
         health_turns,
         "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
@@ -88,7 +90,7 @@ fn wait_verdict(d: &Arc<Daemon>, sid: u64) {
     });
 }
 
-fn later() -> u64 {
+pub(crate) fn later() -> u64 {
     mason_daemon::daemon::now_ms() + 10 * H
 }
 
@@ -686,7 +688,7 @@ fn a_health_proposal_refused_by_the_cap_is_held_and_counted_once_per_title() {
 }
 
 /// Close a scripted session the way a verdict would, so `apply` can be driven for it.
-fn second_session(d: &Arc<Daemon>, key: &str) -> u64 {
+pub(crate) fn second_session(d: &Arc<Daemon>, key: &str) -> u64 {
     let sid = d
         .store
         .add_owner_session(None, "health", "default", "health", 1)
