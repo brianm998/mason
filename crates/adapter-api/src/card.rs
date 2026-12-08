@@ -172,6 +172,32 @@ pub fn unknown_hosts(steps: &[OwnerStep], nodes: &[String], at: &str) -> Vec<Str
         .collect()
 }
 
+/// The steps on a registered node that lack `dir` or `expect`, as problems. A node's shell has
+/// no checkout to start in, and the owner must know what to look for and report.
+pub fn node_step_gaps(steps: &[OwnerStep], nodes: &[String], at: &str) -> Vec<String> {
+    let mut out = vec![];
+    for (i, s) in steps.iter().enumerate() {
+        if STEP_HOSTS.contains(&s.host.as_str()) || !nodes.contains(&s.host) {
+            continue;
+        }
+        if s.dir.trim().is_empty() {
+            out.push(format!(
+                "{at}[{i}].dir: required for a step on node {:?}: the directory to run it in \
+                 (write the step for a fresh login shell there: clone or fetch, cd, setup)",
+                s.host
+            ));
+        }
+        if s.expect.trim().is_empty() {
+            out.push(format!(
+                "{at}[{i}].expect: required for a step on node {:?}: what success looks like, \
+                 and what to paste back if it differs",
+                s.host
+            ));
+        }
+    }
+    out
+}
+
 /// Steps from whatever the agent gave, for the fallback: what can be kept is kept, cut to the
 /// limits, so the card that results is itself valid.
 fn lenient_steps(v: Option<&Value>) -> Vec<OwnerStep> {
