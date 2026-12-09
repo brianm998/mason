@@ -122,6 +122,11 @@ public final class MonitorModel {
     /// A task's cells as shown now: live ones if a progress message set them, else its last view's.
     public func progressCells(task id: UInt64) -> [ProgressCell] {
         if let c = progress.cells(id) { return c }
+        return restingCells(task: id)
+    }
+    /// A task's cells as its last sidebar view drew them, without reading the live entry (so a
+    /// view that calls this is not redrawn by a progress message).
+    public func restingCells(task id: UInt64) -> [ProgressCell] {
         for sec in sidebar?.sections ?? [] { if let r = sec.rows.first(where: { $0.id == id }) { return r.progress } }
         return []
     }
