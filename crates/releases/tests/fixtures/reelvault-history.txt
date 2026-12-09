@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# RECONSTRUCTED, NOT RECORDED. The task asked for `git ls-remote --tags` and
+# `git log --first-parent --name-only v0.3.13..<sha>` read from github.com/brianm998/ReelVault.
+# The develop session had no network and no ReelVault checkout, so the tag list below is the
+# one the repository tests already use (v0.3.10..v0.3.13 and opencv-prebuilt) and the log is
+# synthesized in the same format. The owner re-records it (docs/releases/pilots/reelvault.md,
+# step 1): replace the two sections and the [expected] counts, nothing else changes.
+## tags
+0000000000000000000000000000000000000001	refs/tags/v0.3.10
+0000000000000000000000000000000000000001	refs/tags/v0.3.10^{}
+0000000000000000000000000000000000000002	refs/tags/v0.3.11
+0000000000000000000000000000000000000002	refs/tags/v0.3.11^{}
+0000000000000000000000000000000000000003	refs/tags/v0.3.12
+0000000000000000000000000000000000000003	refs/tags/v0.3.12^{}
+0000000000000000000000000000000000000004	refs/tags/v0.3.13
+0000000000000000000000000000000000000004	refs/tags/v0.3.13^{}
+0000000000000000000000000000000000000005	refs/tags/opencv-prebuilt
+0000000000000000000000000000000000000005	refs/tags/opencv-prebuilt^{}
+## play
+floor: 313
+## log
+0000000000000000000000000000000000abc000	Merge branch 'mason/reelvault/t101'
+desktop/src/a.ts
+shared/x.rs
+
+0000000000000000000000000000000000abc001	Merge branch 'mason/reelvault/t102'
+ios/App.swift
+
+0000000000000000000000000000000000abc002	Merge branch 'mason/reelvault/t103'
+android/app/src/Main.kt
+
+0000000000000000000000000000000000abc003	Merge branch 'mason/reelvault/t104'
+desktop/README.md
+
+0000000000000000000000000000000000abc004	Fix typo in CI
+.github/workflows/ci.yml
+
+0000000000000000000000000000000000abc005	Merge branch 'mason/reelvault/t105'
+desktop/src/b.ts
+
+## expected
+last_public: 0.3.13
+default_version: 0.3.14
+train reelvault: tasks=101,102,103,104,105 untasked=1
+train desktop: tasks=101,105 untasked=0
+train ios: tasks=101,102 untasked=0
+train android: tasks=101,103 untasked=0

@@ -570,7 +570,7 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.intake]
 description = "An Intake tile and page across projects, following the project filter: issues grouped New, Proposed, Refining, Needs you, Ready, Split proposed and Blocked (Waiting on reporter once the daemon reports it), each row with project, issue, title, reporter badge, age, labels and the refine brief's one line; the owner can Enqueue, Propose, Refine, add a note (posting to the issue only after a confirmation), Dismiss with a reason and open the issue, and has the buttons the brief's verdict calls for, including a split editor"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
 platform_reason = "The Compose monitor's Intake page is not on develop yet (s2144); compose becomes done when it lands"
@@ -931,9 +931,9 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 
 [feature.release-downloads-card]
 description = "The download counts on a train's Releases card: total, last 7 and 30 days and a 30-day sparkline (TrainReleases.downloads)"
-swift = "todo"
-compose = "todo"
-ios = "todo"
+swift = "done"
+compose = "done"
+ios = "done"
 android = "todo"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
 
@@ -952,3 +952,11 @@ compose = "todo"
 ios = "todo"
 android = "todo"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
+[feature.task-graph-page]
+description = "The task dependency graph page: cards laid out left to right by pipeline place, blocker arrows, green/yellow/red by status (ViewKind TASK_GRAPH)"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by the task graph series (#2092, #2093) first; the Android phone app follows"

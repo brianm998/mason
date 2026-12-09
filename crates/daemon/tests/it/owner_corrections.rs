@@ -76,6 +76,11 @@ fn texts(facts: &Value, kind: &str) -> Vec<String> {
 fn a_retry_note_survives_the_task_directory_and_reaches_the_corrections() {
     let (_s, d) = start();
     let t = file_task(&d, "Noted");
+    d.emit(EventKind::Admitted {
+        task: t,
+        entry: None,
+    })
+    .unwrap();
     d.emit(EventKind::StepFailed {
         task: t,
         reason: "red".into(),

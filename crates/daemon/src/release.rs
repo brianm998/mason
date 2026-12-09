@@ -41,19 +41,57 @@ pub fn asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
+    /// The build number of a `vX.Y.Z-B` tag; `None` for a legacy `vX.Y.Z` tag.
+    pub build: Option<u64>,
     /// `(name, download url)`.
     pub assets: Vec<(String, String)>,
+}
+
+/// Pure: a release tag as a version and an optional build. `v0.4.2-17` is version 0.4.2,
+/// build 17 (a digits-only suffix is a build, never a pre-release); `v0.4.2` is a legacy tag
+/// without a build; `v0.4.2-rc1` stays a pre-release.
+pub fn parse_tag(tag: &str) -> Option<(Version, Option<u64>)> {
+    let bare = tag.strip_prefix('v').unwrap_or(tag);
+    if let Some((core, b)) = bare.rsplit_once('-') {
+        if !b.is_empty() && b.len() <= 18 && b.bytes().all(|c| c.is_ascii_digit()) {
+            if let (Some(v), Ok(n)) = (Version::parse_release(core), b.parse::<u64>()) {
+                return Some((v, Some(n)));
+            }
+        }
+    }
+    Version::parse(tag).map(|v| (v, None))
+}
+
+/// Pure: whether `tag` is a tag of version `want` (`vX.Y.Z` or `vX.Y.Z-<digits>`), and its
+/// build.
+fn tag_build(tag: &str, want: &str) -> Option<Option<u64>> {
+    let rest = tag.strip_prefix('v')?.strip_prefix(want)?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let b = rest.strip_prefix('-')?;
+    if b.is_empty() || b.len() > 18 || !b.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    b.parse().ok().map(Some)
 }
 
 impl Release {
     pub fn parse(json: &str) -> Result<Release, String> {
         let v: serde_json::Value =
             serde_json::from_str(json).map_err(|e| format!("the release is not JSON: {e}"))?;
+        Release::from_value(&v)
+    }
+
+    fn from_value(v: &serde_json::Value) -> Result<Release, String> {
+        if v["draft"].as_bool() == Some(true) {
+            return Err("the release is a draft; drafts are never offered".into());
+        }
         let tag = v["tag_name"]
             .as_str()
             .ok_or("the release has no tag_name")?;
-        let version =
-            Version::parse(tag).ok_or_else(|| format!("the release tag {tag:?} is not vX.Y.Z"))?;
+        let (version, build) =
+            parse_tag(tag).ok_or_else(|| format!("the release tag {tag:?} is not vX.Y.Z"))?;
         let assets = v["assets"]
             .as_array()
             .map(|a| {
@@ -67,7 +105,11 @@ impl Release {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Release { version, assets })
+        Ok(Release {
+            version,
+            build,
+            assets,
+        })
     }
 
     fn asset(&self, name: &str) -> Option<&str> {
@@ -127,23 +169,56 @@ fn curl(url: &str, scheme: &str, out: &Path) -> Result<(), String> {
     }
 }
 
-/// Ask for a release: the newest, or the one tagged `v<want>`.
+/// Pure: from a GitHub release list, the published release of version `want`: tag `v{want}`
+/// or `v{want}-{build}`, never a draft; the highest build wins, a legacy tag is lowest.
+pub fn pick_published(list_json: &str, want: &str) -> Result<Release, String> {
+    let v: serde_json::Value = serde_json::from_str(list_json)
+        .map_err(|e| format!("the release list is not JSON: {e}"))?;
+    let list = v.as_array().ok_or("the release list is not an array")?;
+    let mut best: Option<(Option<u64>, &serde_json::Value)> = None;
+    for r in list {
+        if r["draft"].as_bool() != Some(false) {
+            continue;
+        }
+        let Some(build) = r["tag_name"].as_str().and_then(|t| tag_build(t, want)) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(b, _)| build > *b) {
+            best = Some((build, r));
+        }
+    }
+    let (_, r) = best.ok_or_else(|| format!("no published release for {want}"))?;
+    Release::from_value(r)
+}
+
+/// Ask for a release: the newest, or the published one of version `want` (its tag is
+/// `v<want>` or `v<want>-<build>`). Only the first 100 releases are listed.
 pub fn lookup(api: &str, want: Option<&str>, scratch: &Path) -> Result<Release, String> {
     let api = api.trim_end_matches('/');
     let scheme = scheme_of(api)?;
-    let url = match want {
-        Some(w) => {
-            let v = Version::parse(w).ok_or_else(|| format!("{w:?} is not a release version"))?;
-            format!("{api}/releases/tags/v{}", v.text())
-        }
-        None => format!("{api}/releases/latest"),
+    let want = match want {
+        Some(w) => Some(
+            Version::parse(w)
+                .ok_or_else(|| format!("{w:?} is not a release version"))?
+                .text(),
+        ),
+        None => None,
+    };
+    let url = match (&want, scheme) {
+        (Some(_), "file") => format!("{api}/releases"),
+        (Some(_), _) => format!("{api}/releases?per_page=100"),
+        (None, _) => format!("{api}/releases/latest"),
     };
     std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
     let f = scratch.join("release.json");
     curl(&url, scheme, &f)?;
-    let text = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(&f).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&f);
-    Release::parse(&text)
+    let text = text?;
+    match want {
+        Some(w) => pick_published(&text, &w),
+        None => Release::parse(&text),
+    }
 }
 
 /// Pure: the SHA-256 listed for `name` in a `SHA256SUMS` file.
@@ -356,6 +431,46 @@ mod tests {
     }
 
     use super::*;
+
+    const FIXTURE: &str = include_str!("../../../scripts/tests/fixtures/release/releases.json");
+
+    #[test]
+    fn build_tags_parse_and_rc_stays_a_prerelease() {
+        let (v, b) = parse_tag("v0.4.2-17").unwrap();
+        assert_eq!((v.text(), b), ("0.4.2".to_string(), Some(17)));
+        let (v, b) = parse_tag("v0.4.2").unwrap();
+        assert_eq!((v.text(), b), ("0.4.2".to_string(), None));
+        let (v, b) = parse_tag("v0.4.2-rc1").unwrap();
+        assert_eq!((v.text(), b), ("0.4.2-rc1".to_string(), None));
+        assert!(parse_tag("v0.4-17").is_none());
+        let r = Release::parse(r#"{"tag_name":"v0.4.2-17","draft":false}"#).unwrap();
+        assert_eq!((r.version.text(), r.build), ("0.4.2".to_string(), Some(17)));
+        assert!(Release::parse(r#"{"tag_name":"v0.4.2-18","draft":true}"#).is_err());
+    }
+
+    fn lookup_fixture(want: &str) -> Result<Release, String> {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mason-rel-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("releases"), FIXTURE).unwrap();
+        let api = format!("file://{}", dir.display());
+        let r = lookup(&api, Some(want), &dir.join("scratch"));
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    #[test]
+    fn lookup_finds_the_published_build_never_a_draft() {
+        let r = lookup_fixture("0.4.2").unwrap();
+        assert_eq!((r.version.text(), r.build), ("0.4.2".to_string(), Some(17)));
+        assert_eq!(pick_published(FIXTURE, "0.4.1").unwrap().build, None);
+        // 0.4.3 has only a draft.
+        assert!(lookup_fixture("0.4.3").is_err());
+        assert!(pick_published(FIXTURE, "0.4.9").is_err());
+    }
 
     #[test]
     fn versions_compare_as_numbers_and_prereleases_sort_first() {

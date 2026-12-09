@@ -37,4 +37,21 @@ public enum GraphLayout {
         let dx = max(pad - left, (width - (right + left)) / 2)
         return Horizontal(width: width, dx: dx, left: left, right: right)
     }
+
+    public struct Point: Equatable {
+        public var x: Double
+        public var y: Double
+        public init(x: Double, y: Double) { self.x = x; self.y = y }
+    }
+
+    /// A sparkline's points in a `width` x `height` box: x spread evenly, y scaled by the largest value
+    /// (0 at the bottom), a flat baseline when every value is 0. Fewer than 2 values: none.
+    public static func sparkline(_ values: [UInt32], width: Double, height: Double) -> [Point] {
+        guard values.count > 1 else { return [] }
+        let top = Double(values.max() ?? 0)
+        let step = width / Double(values.count - 1)
+        return values.enumerated().map { i, v in
+            Point(x: step * Double(i), y: top == 0 ? height : height * (1 - Double(v) / top))
+        }
+    }
 }

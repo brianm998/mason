@@ -31,4 +31,17 @@ object GraphLayout {
         val dx = max(PAD - left, (width - (right + left)) / 2)
         return Horizontal(width, dx, left, right)
     }
+
+    data class Point(val x: Double, val y: Double)
+
+    /**
+     * A sparkline's points in a width x height box: x spread evenly, y scaled by the largest value
+     * (0 at the bottom), a flat baseline when every value is 0. Fewer than 2 values: none.
+     */
+    fun sparkline(values: List<Int>, width: Double, height: Double): List<Point> {
+        if (values.size < 2) return emptyList()
+        val top = (values.maxOrNull() ?: 0).toDouble()
+        val step = width / (values.size - 1)
+        return values.mapIndexed { i, v -> Point(step * i, if (top == 0.0) height else height * (1 - v / top)) }
+    }
 }

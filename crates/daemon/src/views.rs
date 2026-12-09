@@ -411,7 +411,7 @@ impl<'a> Ctx<'a> {
     /// owner's approval of a held change. (Proposed and failed tasks have their own
     /// sections, which are marked as wanting you.) A held task is in a step state, so
     /// without this it counted in the header but never showed in the section or the tile.
-    fn needs_you(&self, t: &Task) -> bool {
+    pub(crate) fn needs_you(&self, t: &Task) -> bool {
         t.state == State::NeedsAttention
             || (t.state != State::Proposed && self.needs_approval(t))
             || self.circling(t)
@@ -503,7 +503,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn why_waiting(&self, t: &Task) -> String {
+    pub(crate) fn why_waiting(&self, t: &Task) -> String {
         // A session waiting at a provider limit says so, with when it should pass (task 1645).
         if let Some(l) = crate::moves::line(self.d, t.id.0) {
             return l;
@@ -756,7 +756,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn matches(&self, t: &Task, project: &str) -> bool {
+    pub(crate) fn matches(&self, t: &Task, project: &str) -> bool {
         project.is_empty() || self.project_name(t) == project
     }
 
@@ -2071,7 +2071,7 @@ impl<'a> Ctx<'a> {
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
     /// why). Read through existing accessors; nothing is changed.
-    fn landing_items(&self, project: &str) -> Vec<TaskLanding> {
+    pub(crate) fn landing_items(&self, project: &str) -> Vec<TaskLanding> {
         let batches = self.d.store.batches(None, 200).unwrap_or_default();
         let freezes = self.d.store.freezes().unwrap_or_default();
         let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
@@ -2684,6 +2684,9 @@ impl<'a> Ctx<'a> {
         let body = match kind {
             ViewKind::Header => Body::Header(self.header(project)),
             ViewKind::Sidebar => Body::Sidebar(self.sidebar(project)),
+            ViewKind::TaskGraph => {
+                Body::TaskGraph(crate::task_graph_view::task_graph(self, project))
+            }
             ViewKind::Home => Body::Home(self.home(project)),
             ViewKind::TaskDetail => Body::TaskDetail(self.task_detail(task)?),
             ViewKind::Landing => Body::Landing(self.landing(project)),
@@ -3650,7 +3653,7 @@ mod batch_phase_tests {
 }
 
 /// Whether a task is waiting: the same activities `why_waiting` explains.
-fn is_waiting(t: &Task) -> bool {
+pub(crate) fn is_waiting(t: &Task) -> bool {
     matches!(
         t.activity,
         Activity::Waiting(_) | Activity::Held(_) | Activity::Paused
@@ -3658,7 +3661,7 @@ fn is_waiting(t: &Task) -> bool {
 }
 
 /// Order of the Queued section: tasks waiting for a slot first, then by rank.
-fn sort_queued<R: Ord>(tasks: &mut [&Task], rank: impl Fn(&Task) -> R) {
+pub(crate) fn sort_queued<R: Ord>(tasks: &mut [&Task], rank: impl Fn(&Task) -> R) {
     tasks.sort_by_cached_key(|t| (t.activity != Activity::Waiting(WaitReason::Slot), rank(t)));
 }
 

@@ -68,13 +68,16 @@ fn only_the_last_ten_runs_are_kept() {
 fn two_limit_hits_in_a_row_keep_the_suite_off_the_node_and_a_green_between_resets_the_count() {
     let s = Scratch::new("true", happy_script());
     let d = s.start();
-    let now = mason_daemon::daemon::now_ms();
-    let off = |k: &str| d.nodes.refused("n1", "scratch", k, now);
+    let off = |k: &str| {
+        d.nodes
+            .refused("n1", "scratch", k, mason_daemon::daemon::now_ms())
+    };
     pt::record(&d, "scratch", "a", "n1", "marmot", 60 * MIN, 0, true);
     assert!(!off("a"), "one hit is not a streak");
     let before = mason_daemon::daemon::now_ms();
     pt::record(&d, "scratch", "a", "n1", "marmot", 60 * MIN, 0, true);
     let after = mason_daemon::daemon::now_ms();
+    let now = after;
     assert!(off("a"), "two in a row");
     let why = d.nodes.limit_refusal("n1", "scratch", "a", now).unwrap();
     assert!(

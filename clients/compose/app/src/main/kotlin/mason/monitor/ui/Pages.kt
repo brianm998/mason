@@ -1222,6 +1222,7 @@ private fun ScheduleRow(model: MonitorModel, job: SettingsSnapshot.Schedule) {
 fun SectionPage(model: MonitorModel, name: String) {
     val theme = LocalTheme.current
     LandingPages.route(name)?.let { LandingDetailPage(model, it); return }
+    if (name == "intake") { IntakePage(model); return }
     Scrolling(model) {
         when (name) {
             "active_models" -> Section(SectionPages.title(name)) {

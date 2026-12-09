@@ -362,9 +362,46 @@ impl GitHostAdapter for PluginHost {
                 labels: flag(&v, "labels"),
                 checks: flag(&v, "checks"),
                 merge_queue: flag(&v, "merge_queue"),
+                create_repo: flag(&v, "create_repo"),
             },
             Err(_) => HostCaps::default(),
         }
+    }
+    fn create_repo(&self, req: &NewRepo) -> Result<CreatedRepo, ApiError> {
+        if !self.capabilities().create_repo {
+            return Err(ApiError::new(
+                ErrorKind::Invalid,
+                "this host cannot create repositories",
+            ));
+        }
+        let v = self.link.call(
+            "host.create_repo",
+            json!({"owner": req.owner, "name": req.name, "private": req.private,
+                   "description": req.description}),
+        )?;
+        Ok(CreatedRepo {
+            clone_url: text(&v, "clone_url"),
+            ssh_url: text(&v, "ssh_url"),
+            web_url: text(&v, "web_url"),
+            default_branch: v["default_branch"].as_str().unwrap_or("main").to_string(),
+        })
+    }
+    fn whoami(&self) -> Result<Account, ApiError> {
+        if !self.capabilities().create_repo {
+            return Err(ApiError::new(
+                ErrorKind::Invalid,
+                "this host cannot say whose token it is",
+            ));
+        }
+        let v = self.link.call("host.whoami", json!({}))?;
+        Ok(Account {
+            login: text(&v, "login"),
+            scopes: v["scopes"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            }),
+        })
     }
     fn open_pr(&self, base: &str, head: &str, title: &str, body: &str) -> Result<PrRef, ApiError> {
         let v = self.link.call(
