@@ -20,6 +20,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
@@ -54,7 +55,7 @@ private fun DownloadsContent(model: MonitorModel, d: Downloads, readOnly: Boolea
         Text(DownloadsRules.emptyText(d, other) ?: "", style = theme.body(color = theme.muted), modifier = Modifier.testTag("downloads:empty"))
         return
     }
-    Column(Modifier.testTag(DownloadsRules.HEADER_ID)) {
+    Column(Modifier.semantics(mergeDescendants = true) {}.testTag(DownloadsRules.HEADER_ID)) {
         DownloadsRules.headerLine(d, other)?.let { Text(it, style = theme.body(FontWeight.SemiBold)) }
         Text(
             listOfNotNull(DownloadsRules.trackingLine(d), DownloadsRules.asOfText(d)).joinToString(" · "),
