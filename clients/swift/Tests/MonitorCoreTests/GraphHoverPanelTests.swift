@@ -6,6 +6,7 @@ import XCTest
 @testable import MonitorCore
 
 /// Task #2144: the text of the task graph's hover panel.
+@MainActor
 final class GraphHoverPanelTests: XCTestCase {
     private func node(status: String = "running", needs: [UInt64] = []) -> Mason_V1_GraphNode {
         var n = Mason_V1_GraphNode()
