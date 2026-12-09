@@ -123,6 +123,7 @@ mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
 mod newproject;
+mod newproject_assess;
 mod newproject_steps;
 mod nightly_no_narrow_gate;
 mod node_leftovers;

@@ -17,7 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use support::*;
 
-fn call(d: &Arc<Daemon>, method: &str, who: &str, path: &str, body: Value) -> (u16, Value) {
+pub(crate) fn call(
+    d: &Arc<Daemon>,
+    method: &str,
+    who: &str,
+    path: &str,
+    body: Value,
+) -> (u16, Value) {
     let d = d.clone();
     let (method, who, path) = (method.to_string(), who.to_string(), path.to_string());
     tokio::runtime::Builder::new_current_thread()
@@ -161,15 +167,15 @@ fn serve(c: &mut std::net::TcpStream, root: &Path, refuse: &AtomicBool, log: &Mu
     );
 }
 
-struct T {
-    s: Scratch,
-    d: Arc<Daemon>,
-    root: tempfile::TempDir,
-    owner: String,
+pub(crate) struct T {
+    pub(crate) s: Scratch,
+    pub(crate) d: Arc<Daemon>,
+    pub(crate) root: tempfile::TempDir,
+    pub(crate) owner: String,
 }
 
 /// A daemon whose New Project agent plays `turns` (one list of actions per turn).
-fn world(turns: Vec<Value>, github_api: Option<String>) -> T {
+pub(crate) fn world(turns: Vec<Value>, github_api: Option<String>) -> T {
     let s = Scratch::new("true", json!({"steps": {"newproject": turns}}));
     s.write_project("scratch", "true", "");
     let root = tempfile::tempdir().unwrap();
@@ -186,7 +192,7 @@ fn world(turns: Vec<Value>, github_api: Option<String>) -> T {
 
 /// One turn: the brief, two starter files written in the draft directory, the list of them, and
 /// `ready_to_create`.
-fn full_turn(brief: Value, ready: bool) -> Value {
+pub(crate) fn full_turn(brief: Value, ready: bool) -> Value {
     let mut v = vec![
         json!({"call": {"tool": "update_brief", "args": brief}}),
         json!({"sh": "mkdir -p src && printf '# Notes\\n\\nA notes app.\\n' > README.md && printf 'fn main() {}\\n' > src/main.rs"}),
@@ -201,18 +207,18 @@ fn full_turn(brief: Value, ready: bool) -> Value {
     Value::Array(v)
 }
 
-fn local_brief() -> Value {
+pub(crate) fn local_brief() -> Value {
     json!({"name": "Notes", "id": "notes", "summary": "A notes app", "audience": "me",
            "platforms": ["CLI"], "stack": ["rust"], "host": "local", "directory": "notes"})
 }
 
-fn open(t: &T) -> u64 {
+pub(crate) fn open(t: &T) -> u64 {
     let (code, v) = call(&t.d, "POST", &t.owner, "/newproject", json!({}));
     assert_eq!(code, 200, "{v}");
     v["session"]["id"].as_u64().unwrap()
 }
 
-fn wait_idle(d: &Arc<Daemon>, id: u64, turns: u32) {
+pub(crate) fn wait_idle(d: &Arc<Daemon>, id: u64, turns: u32) {
     wait_for("the reply to finish", 60, || {
         d.store
             .owner_session(id)
@@ -221,7 +227,7 @@ fn wait_idle(d: &Arc<Daemon>, id: u64, turns: u32) {
     });
 }
 
-fn notices(d: &Arc<Daemon>, id: u64, what: &str) -> Vec<Value> {
+pub(crate) fn notices(d: &Arc<Daemon>, id: u64, what: &str) -> Vec<Value> {
     d.store
         .owner_messages(id, 0)
         .unwrap()

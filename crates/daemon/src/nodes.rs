@@ -589,6 +589,42 @@ fn endpoint(row: &mason_store::NodeRow, seen: Option<&Discovered>) -> (String, u
     }
 }
 
+/// What every paired node has for building software, by node name (task 2114). A node that did
+/// not answer, answered with an error, or has no inventory route (an old one) says why instead.
+/// The nodes are asked at the same time.
+pub async fn node_inventories(
+    d: &Arc<Daemon>,
+) -> Vec<(String, Result<crate::inventory::Inventory, String>)> {
+    let rows = paired(d);
+    let mut tasks = vec![];
+    for row in rows {
+        let d = d.clone();
+        tasks.push((
+            row.name.clone(),
+            tokio::spawn(async move {
+                let Some((_, client, _)) = d.nodes.client_for(&d, &row.nid) else {
+                    return Err("this Mac cannot reach the node".to_string());
+                };
+                let client = client.with_timeout(Duration::from_secs(60));
+                match client.request("GET", "/node/inventory", None).await {
+                    Ok(r) => crate::inventory::from_reply(r.status, &r.json()),
+                    Err(e) => Err(format!("did not answer: {e}")),
+                }
+            }),
+        ));
+    }
+    let mut out = vec![];
+    for (name, t) in tasks {
+        out.push((
+            name,
+            t.await
+                .unwrap_or_else(|_| Err("the request failed inside MASON".to_string())),
+        ));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// Ask one paired node for its status, sending it the settings this coordinator has for it.
 async fn poll_one(
     d: &Arc<Daemon>,
