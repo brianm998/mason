@@ -1634,14 +1634,67 @@ mod tests {
         }
     }
 
+    /// The source of `EventKind`, read so the expected variant count is
+    /// derived from the enum itself and never edited by hand.
+    const EVENT_SOURCE: &str = include_str!("../../core/src/event.rs");
+
+    /// The variant names declared in the `EventKind` enum of `src`: the
+    /// lines indented four spaces that start with a capital letter.
+    fn declared_variants(src: &str) -> Vec<String> {
+        let body = src
+            .split("pub enum EventKind {")
+            .nth(1)
+            .expect("EventKind enum");
+        let body = body.split("\n}\n").next().expect("enum end");
+        body.lines()
+            .filter(|l| {
+                l.starts_with("    ") && l[4..].starts_with(|c: char| c.is_ascii_uppercase())
+            })
+            .map(|l| l[4..].chars().take_while(|c| c.is_alphanumeric()).collect())
+            .collect()
+    }
+
+    /// Declared variants that no sample in `all` has.
+    fn variants_without_sample(src: &str, all: &[EventKind]) -> Vec<String> {
+        let have: std::collections::BTreeSet<String> = all
+            .iter()
+            .map(|k| {
+                format!("{k:?}")
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric())
+                    .collect()
+            })
+            .collect();
+        declared_variants(src)
+            .into_iter()
+            .filter(|v| !have.contains(v))
+            .collect()
+    }
+
+    #[test]
+    fn a_sample_list_missing_a_variant_fails_with_its_name() {
+        let mut all = samples();
+        assert!(!declared_variants(EVENT_SOURCE).is_empty());
+        all.retain(|k| !matches!(k, EventKind::Tick));
+        assert_eq!(variants_without_sample(EVENT_SOURCE, &all), ["Tick"]);
+    }
+
+    #[test]
+    fn a_new_declared_variant_needs_a_sample() {
+        let src = "pub enum EventKind {\n    Tick,\n    Brand { a: u8 },\n}\n";
+        let missing = variants_without_sample(src, &[EventKind::Tick]);
+        assert_eq!(missing, ["Brand"]);
+    }
+
     #[test]
     fn every_event_kind_round_trips() {
         let all = samples();
         all.iter().for_each(every_variant_is_listed);
-        let mut kinds: Vec<_> = all.iter().map(|k| encode(k).0).collect();
-        kinds.sort_unstable();
-        kinds.dedup();
-        assert_eq!(kinds.len(), 60, "one sample per EventKind variant");
+        let missing = variants_without_sample(EVENT_SOURCE, &all);
+        assert!(
+            missing.is_empty(),
+            "no sample for EventKind variant(s) {missing:?}"
+        );
         for k in all {
             let (kind, payload) = encode(&k);
             assert!(!payload.contains('\n'), "payload is one line");
