@@ -98,6 +98,8 @@ fn recovery_decides_again_after_a_no_session_wait_past_the_cooldown() {
     let t = file(&d, "x", false);
     fail(&d, t);
     let failed_at = d.world().unwrap().tasks[&t].state_entered_at.0;
+    // After the row the failure itself made, so it is the last word.
+    let at = mason_daemon::daemon::now_ms() + 1000;
     d.store
         .add_recovery(
             t.0,
@@ -105,15 +107,15 @@ fn recovery_decides_again_after_a_no_session_wait_past_the_cooldown() {
             "waiting",
             "no session started: the agent CLI is down",
             failed_at,
-            1,
+            at,
         )
         .unwrap();
     let before = d.store.recoveries(Some(t.0)).unwrap().len();
     // Within the cooldown the row explains the failure and nothing is tried again.
-    recovery::retry_no_session(&d, 2);
+    recovery::retry_no_session(&d, at + 1);
     assert_eq!(d.store.recoveries(Some(t.0)).unwrap().len(), before);
     // Past it, the row explains nothing and recovery is decided again (a new row).
-    recovery::retry_no_session(&d, 1 + recovery::NO_SESSION_COOLDOWN_MS);
+    recovery::retry_no_session(&d, at + recovery::NO_SESSION_COOLDOWN_MS);
     assert!(d.store.recoveries(Some(t.0)).unwrap().len() > before);
 }
 
