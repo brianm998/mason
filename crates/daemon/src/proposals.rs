@@ -762,7 +762,7 @@ pub fn file_follow_up(d: &Arc<Daemon>, task: TaskId) -> Option<TaskId> {
         })
         .ok()?;
     let new = appended.effects.iter().find_map(|e| match e {
-        Effect::TaskCreated { task } => Some(task),
+        Effect::TaskCreated { task } => Some(*task),
         _ => None,
     })?;
     let _ = d.store.put_proposal(&ProposalRow {
