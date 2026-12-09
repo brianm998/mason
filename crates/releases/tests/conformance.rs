@@ -69,7 +69,10 @@ fn last_public_default_version_and_build_follow_the_tag_list() {
             ..Default::default()
         },
     );
-    assert_eq!(p.last_public.as_ref().unwrap().version, expected("last_public"));
+    assert_eq!(
+        p.last_public.as_ref().unwrap().version,
+        expected("last_public")
+    );
     assert_eq!(p.default_version, Some(expected("default_version")));
     assert!(p.next_build > play_floor(), "{} <= floor", p.next_build);
 }
@@ -108,11 +111,22 @@ fn landed_counts_match_a_direct_scope_filter_and_the_recorded_values() {
         }
         tasks.sort_unstable();
         let l = landed(cfg.train(name).unwrap(), &log);
-        assert_eq!(summary(&l.tasks, l.untasked.len()), summary(&tasks, untasked), "{name}");
-        assert_eq!(summary(&l.tasks, l.untasked.len()), expected(&format!("train {name}")), "{name}");
+        assert_eq!(
+            summary(&l.tasks, l.untasked.len()),
+            summary(&tasks, untasked),
+            "{name}"
+        );
+        assert_eq!(
+            summary(&l.tasks, l.untasked.len()),
+            expected(&format!("train {name}")),
+            "{name}"
+        );
     }
     // The one-train fixture has no scope: every non-bump commit counts.
     let one = parse(ONE).unwrap().trains.remove(0);
     let l = landed(&one, &log);
-    assert_eq!(summary(&l.tasks, l.untasked.len()), expected("train reelvault"));
+    assert_eq!(
+        summary(&l.tasks, l.untasked.len()),
+        expected("train reelvault")
+    );
 }

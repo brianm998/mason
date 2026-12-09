@@ -75,7 +75,10 @@ pub fn parse_snapshot(text: &str) -> Result<Snapshot, String> {
                 covers: covers.split(',').map(|c| c.trim().to_string()).collect(),
             });
         } else {
-            s.facts.entry(k.to_string()).or_default().push(v.to_string());
+            s.facts
+                .entry(k.to_string())
+                .or_default()
+                .push(v.to_string());
         }
     }
     Ok(s)
@@ -85,7 +88,12 @@ impl Snapshot {
     fn all(&self, key: &str) -> Vec<&str> {
         self.facts
             .get(key)
-            .map(|v| v.iter().map(String::as_str).filter(|x| *x != "none").collect())
+            .map(|v| {
+                v.iter()
+                    .map(String::as_str)
+                    .filter(|x| *x != "none")
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -130,12 +138,22 @@ pub fn check(s: &Snapshot) -> Vec<Finding> {
             .any(|f| f.ends_with(name))
             .then(|| format!("the bump script does not write {name}"))
     };
-    add("R1", "bump skips core/Cargo.lock; the next CI --locked fails", skipped("Cargo.lock"));
-    add("R2", "bump skips AppVersion.swift (stale version, wrong repository)", skipped("AppVersion.swift"));
+    add(
+        "R1",
+        "bump skips core/Cargo.lock; the next CI --locked fails",
+        skipped("Cargo.lock"),
+    );
+    add(
+        "R2",
+        "bump skips AppVersion.swift (stale version, wrong repository)",
+        skipped("AppVersion.swift"),
+    );
     add(
         "R3",
         "iOS build number is fixed",
-        s.one("ios.build_number").filter(|v| v.starts_with("fixed")).map(|v| format!("ios.build_number: {v}")),
+        s.one("ios.build_number")
+            .filter(|v| v.starts_with("fixed"))
+            .map(|v| format!("ios.build_number: {v}")),
     );
     add(
         "R4",
@@ -145,17 +163,35 @@ pub fn check(s: &Snapshot) -> Vec<Finding> {
     add(
         "R5",
         "tags carry no build number",
-        s.one("tag.pattern").filter(|p| !p.contains("{build}")).map(|p| format!("tag.pattern: {p}")),
+        s.one("tag.pattern")
+            .filter(|p| !p.contains("{build}"))
+            .map(|p| format!("tag.pattern: {p}")),
     );
-    let red = s.one("play.red_runs").and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    let red = s
+        .one("play.red_runs")
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(0);
     add(
         "R6",
         "the Play upload is red and nobody was told",
-        (red > 0 && s.one("play.notified") != Some("yes")).then(|| format!("{red} red Play runs, no notice")),
+        (red > 0 && s.one("play.notified") != Some("yes"))
+            .then(|| format!("{red} red Play runs, no notice")),
     );
-    add("R7", "each workflow reruns CI", list("workflow.reruns_ci", "workflows"));
-    add("R8", "unsigned macOS packages can be attached", list("asset.unsigned", "unsigned assets"));
-    add("R9", "the .ipa and .aab are not attached", list("asset.missing", "not attached"));
+    add(
+        "R7",
+        "each workflow reruns CI",
+        list("workflow.reruns_ci", "workflows"),
+    );
+    add(
+        "R8",
+        "unsigned macOS packages can be attached",
+        list("asset.unsigned", "unsigned assets"),
+    );
+    add(
+        "R9",
+        "the .ipa and .aab are not attached",
+        list("asset.missing", "not attached"),
+    );
     let no_sums = s.one("checksums").is_none();
     let no_check = s.one("asset_check").is_none();
     add(
@@ -179,7 +215,12 @@ pub fn check(s: &Snapshot) -> Vec<Finding> {
     add(
         "R12",
         "a manual dispatch uploads to both stores",
-        (s.all("dispatch.uploads").len() > 1).then(|| format!("dispatch uploads to {}", s.all("dispatch.uploads").join(", "))),
+        (s.all("dispatch.uploads").len() > 1).then(|| {
+            format!(
+                "dispatch uploads to {}",
+                s.all("dispatch.uploads").join(", ")
+            )
+        }),
     );
     add(
         "R13",
