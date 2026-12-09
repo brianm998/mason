@@ -253,7 +253,45 @@ impl GitHostAdapter for FakeHost {
             labels: false,
             checks: true,
             merge_queue: self.merge_queue,
+            create_repo: true,
         }
+    }
+
+    fn whoami(&self) -> Result<Account, ApiError> {
+        Ok(Account {
+            login: "fake-owner".into(),
+            scopes: None,
+        })
+    }
+
+    fn create_repo(&self, req: &NewRepo) -> Result<CreatedRepo, ApiError> {
+        if req.name.is_empty() || req.name.contains(['/', '\\']) || req.name.starts_with('.') {
+            return Err(invalid(format!("{:?} is not a repository name", req.name)));
+        }
+        let owner = req.owner.clone().unwrap_or_else(|| "fake-owner".into());
+        if owner.is_empty() || owner.contains(['/', '\\']) || owner.starts_with('.') {
+            return Err(invalid(format!("{owner:?} is not an owner")));
+        }
+        let path = self
+            .dir
+            .join("repos")
+            .join(&owner)
+            .join(format!("{}.git", req.name));
+        if path.exists() {
+            return Err(invalid(format!(
+                "{owner}/{} already exists on the fake host; choose another name or add it with Add Project",
+                req.name
+            )));
+        }
+        std::fs::create_dir_all(&path).map_err(|e| invalid(e.to_string()))?;
+        git(&path, &["init", "--bare", "-b", "main", "."]).map_err(invalid)?;
+        let url = path.display().to_string();
+        Ok(CreatedRepo {
+            clone_url: url.clone(),
+            ssh_url: url,
+            web_url: format!("https://fake-host.example/{owner}/{}", req.name),
+            default_branch: "main".into(),
+        })
     }
 
     fn open_pr(&self, base: &str, head: &str, title: &str, body: &str) -> Result<PrRef, ApiError> {

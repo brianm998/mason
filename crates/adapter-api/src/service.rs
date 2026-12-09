@@ -234,6 +234,36 @@ pub struct HostCaps {
     pub labels: bool,
     pub checks: bool,
     pub merge_queue: bool,
+    /// Can create a repository (`GitHostAdapter::create_repo`), for the New Project wizard.
+    pub create_repo: bool,
+}
+
+/// A repository to create on a host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewRepo {
+    /// The user or organisation to create it under; `None` is the token's own account.
+    pub owner: Option<String>,
+    pub name: String,
+    pub private: bool,
+    pub description: String,
+}
+
+/// A repository the host created (empty: the first push is the caller's).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreatedRepo {
+    pub clone_url: String,
+    pub ssh_url: String,
+    pub web_url: String,
+    pub default_branch: String,
+}
+
+/// The account a host token belongs to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Account {
+    pub login: String,
+    /// The token's scopes where the host reports them (classic GitHub tokens); `None` when it
+    /// does not (fine-grained tokens).
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,6 +393,20 @@ pub trait GitHostAdapter: Send + Sync {
     /// Hand the PR to the host's own merge queue.
     fn enqueue(&self, number: u64) -> Result<(), ApiError>;
     fn close_pr(&self, number: u64) -> Result<(), ApiError>;
+    /// Create a repository (only where `capabilities().create_repo`).
+    fn create_repo(&self, _req: &NewRepo) -> Result<CreatedRepo, ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this host cannot create repositories",
+        ))
+    }
+    /// Whose token this is.
+    fn whoami(&self) -> Result<Account, ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this host cannot say whose token it is",
+        ))
+    }
 }
 
 // ---- tracker -----------------------------------------------------------------------
@@ -837,5 +881,44 @@ mod tests {
         );
         assert_eq!(p.etag.as_deref(), Some("\"a\""));
         assert!(!p.due(34) && p.due(35));
+    }
+}
+
+#[cfg(test)]
+mod create_repo_tests {
+    use super::*;
+
+    struct Bare;
+    impl GitHostAdapter for Bare {
+        fn name(&self) -> &'static str {
+            "bare"
+        }
+        fn capabilities(&self) -> HostCaps {
+            HostCaps::default()
+        }
+        fn open_pr(&self, _: &str, _: &str, _: &str, _: &str) -> Result<PrRef, ApiError> {
+            unreachable!()
+        }
+        fn pr_status(&self, _: u64) -> Result<PrStatus, ApiError> {
+            unreachable!()
+        }
+        fn merge_pr(&self, _: u64) -> Result<(), ApiError> {
+            unreachable!()
+        }
+        fn enqueue(&self, _: u64) -> Result<(), ApiError> {
+            unreachable!()
+        }
+        fn close_pr(&self, _: u64) -> Result<(), ApiError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_host_without_the_capability_refuses_create_repo_and_whoami() {
+        let e = Bare.create_repo(&NewRepo::default()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.detail.contains("cannot create repositories"));
+        assert_eq!(Bare.whoami().unwrap_err().kind, ErrorKind::Invalid);
+        assert!(!Bare.capabilities().create_repo);
     }
 }

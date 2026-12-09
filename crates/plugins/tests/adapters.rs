@@ -184,3 +184,13 @@ fn run_step_ends_a_canceled_step_as_the_plugin_answers() {
     assert!(!r.passed);
     assert_eq!(r.summary, "canceled");
 }
+
+#[test]
+fn a_plugin_host_that_does_not_declare_create_repo_is_refused() {
+    let (l, m) = launch("adapters");
+    let h = PluginHost::new(l, &m.name, m.protocol, "fixture-adapters", T);
+    assert!(!h.capabilities().create_repo);
+    let e = h.create_repo(&NewRepo::default()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert!(e.detail.contains("cannot create repositories"), "{e}");
+}
