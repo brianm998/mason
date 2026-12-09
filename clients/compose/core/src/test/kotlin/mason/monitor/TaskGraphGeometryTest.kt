@@ -247,4 +247,17 @@ class TaskGraphGeometryTest {
         assertEquals(GPoint(a.minX, a.midY), arc.end)
         assertEquals(GPoint(b.minX, b.midY), arc.start)
     }
+
+    /** Task #2173: the text column ends above the bar block at every size and title length. */
+    @Test fun cardTextColumnEndsAboveTheBarBlock() {
+        for (scale in listOf(1.0, 1.5, 2.0, 3.0)) for (titleLines in listOf(1, 5)) for (hasStatus in listOf(true, false)) {
+            val hasCount = scale >= TaskGraphGeometry.COUNT_FROM_SCALE
+            val l = TaskGraphGeometry.cardLayout(scale, titleLines, hasStatus, true, hasCount)
+            val block = TaskGraphGeometry.barBlockHeight(scale, hasCount)
+            val blockTop = TaskGraphGeometry.CARD_HEIGHT * scale - block
+            assertTrue(TaskGraphGeometry.CARD_TOP_PAD + l.textHeight <= blockTop, "scale $scale title $titleLines")
+            assertTrue(block >= (if (hasCount) TaskGraphGeometry.COUNT_LINE_HEIGHT else 0.0) + TaskGraphGeometry.BAR_HEIGHT * scale)
+            assertTrue(l.titleLines >= 1)
+        }
+    }
 }

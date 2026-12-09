@@ -36,21 +36,15 @@ struct TaskGraphCard: View {
         let w = TaskGraphGeometry.cardWidth * CGFloat(scale), h = TaskGraphGeometry.cardHeight * CGFloat(scale)
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone))
-            Group {
-                if scale > 1 { roomy } else { compact }
-            }
-            .foregroundStyle(theme.background)
-            .padding(.leading, 6).padding(.top, 4).padding(.trailing, 14)
-            Circle().fill(theme.background).frame(width: 6, height: 6)
-                .offset(x: w - 12, y: 6)
             if let model {
                 LiveProgress(live: model.progress.entry(node.id), fallback: model.restingCells(task: node.id)) { cells in
-                    if let bar = GraphProgressBar(cells: cells, status: node.status) {
-                        GraphBarView(bar: bar, scale: scale, theme: theme)
-                            .frame(width: w, height: h, alignment: .bottom)
-                    }
+                    column(bar: GraphProgressBar(cells: cells, status: node.status))
                 }
+            } else {
+                column(bar: nil)
             }
+            Circle().fill(theme.background).frame(width: 6, height: 6)
+                .offset(x: w - 12, y: 6)
         }
         .frame(width: w, height: h)
         .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -75,26 +69,30 @@ struct TaskGraphCard: View {
         }
     }
 
-    private var compact: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            keyLine
-            Text(node.title).font(.system(size: 10)).lineLimit(1).truncationMode(.tail)
-        }
-    }
-
-    private var roomy: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            keyLine.layoutPriority(4)
-            Text(node.title).font(.system(size: 10)).lineLimit(nil).truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: false).layoutPriority(3)
-            if !node.statusText.isEmpty {
-                Text(node.statusText).font(.system(size: 9)).lineLimit(1).opacity(0.9).layoutPriority(2)
+    /// Text on top, the bar block under it: one column, so no two lines share pixels.
+    private func column(bar: GraphProgressBar?) -> some View {
+        let showCount = bar != nil && scale >= GraphProgressBar.countFromScale && !(bar?.countText.isEmpty ?? true)
+        let layout = TaskGraphGeometry.cardLayout(
+            scale: scale, titleLines: TaskGraphGeometry.titleLinesNeeded(node.title, scale: scale), hasStatus: !node.statusText.isEmpty, hasProject: showProject, hasCount: showCount)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 1) {
+                keyLine
+                Text(node.title).font(.system(size: 10)).lineLimit(scale > 1 ? layout.titleLines : 1).truncationMode(.tail)
+                if layout.showStatus {
+                    Text(node.statusText).font(.system(size: 9)).lineLimit(1).opacity(0.9)
+                }
+                if layout.showProject {
+                    Text(node.project).font(.system(size: 9)).lineLimit(1).opacity(0.85)
+                }
             }
-            if showProject {
-                Text(node.project).font(.system(size: 9)).lineLimit(1).opacity(0.85).layoutPriority(1)
+            .padding(.leading, 6).padding(.top, TaskGraphGeometry.cardTopPad).padding(.trailing, 14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .clipped()
+            .foregroundStyle(theme.background)
+            if let bar {
+                GraphBarView(bar: bar, scale: scale, theme: theme)
             }
         }
-        .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 }
 

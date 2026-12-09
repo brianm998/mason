@@ -65,6 +65,70 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     /// The height of the row above a vertical graph that holds the band labels.
     public static let bandHeaderHeight: CGFloat = 22
 
+    /// A card's inner layout (#2173): the text column on top, the bar block under it, never sharing
+    /// a pixel. Heights in points at the card's own scale; text sizes do not scale.
+    public static let cardTopPad: CGFloat = 4
+    public static let keyLineHeight: CGFloat = 13
+    /// A title, status or project line plus the 1 pt gap above it.
+    public static let textLineHeight: CGFloat = 13
+    public static let countLineHeight: CGFloat = 11
+
+    /// The bar block: the count line when shown, 1 pt, the bar, and the padding under it.
+    public static func barBlockHeight(scale: Double, hasCount: Bool) -> CGFloat {
+        let s = CGFloat(scale)
+        return (hasCount ? countLineHeight + 1 : 0) + GraphProgressBar.height * s + 2 * s
+    }
+
+    /// The room the text column has: the card, less the top padding and the bar block.
+    public static func textColumnHeight(scale: Double, hasCount: Bool) -> CGFloat {
+        cardHeight * CGFloat(scale) - cardTopPad - barBlockHeight(scale: scale, hasCount: hasCount)
+    }
+
+    /// What of a card's text fits. Lines are cut in the order project, status text, title lines
+    /// (down to one); the key line always stays.
+    public struct CardLayout: Equatable, Sendable {
+        public var titleLines: Int
+        public var showStatus: Bool
+        public var showProject: Bool
+        /// The height the shown text needs.
+        public var textHeight: CGFloat {
+            keyLineHeight + textLineHeight * CGFloat(titleLines + (showStatus ? 1 : 0) + (showProject ? 1 : 0))
+        }
+    }
+
+    /// The frames of a card's text lines and, when shown, the count line, in card coordinates, as
+    /// the card lays them out: text from the top, the count line at the top of the bar block.
+    public static func textFrames(scale: Double, layout: CardLayout, hasCount: Bool) -> [CGRect] {
+        let w = cardWidth * CGFloat(scale)
+        var y = cardTopPad
+        var out = [CGRect(x: 6, y: y, width: w - 20, height: keyLineHeight)]
+        y += keyLineHeight
+        for _ in 0..<(layout.titleLines + (layout.showStatus ? 1 : 0) + (layout.showProject ? 1 : 0)) {
+            out.append(CGRect(x: 6, y: y + 1, width: w - 20, height: textLineHeight - 1))
+            y += textLineHeight
+        }
+        if hasCount {
+            let top = cardHeight * CGFloat(scale) - barBlockHeight(scale: scale, hasCount: true)
+            out.append(CGRect(x: 6, y: top, width: w - 12, height: countLineHeight))
+        }
+        return out
+    }
+
+    /// How many lines a title needs at this scale, estimated at about 5.3 pt a character.
+    public static func titleLinesNeeded(_ title: String, scale: Double) -> Int {
+        let perLine = max(1, Int((cardWidth * CGFloat(scale) - 20) / 5.3))
+        return max(1, (title.count + perLine - 1) / perLine)
+    }
+
+    public static func cardLayout(scale: Double, titleLines: Int, hasStatus: Bool, hasProject: Bool, hasCount: Bool) -> CardLayout {
+        var l = CardLayout(titleLines: max(1, titleLines), showStatus: hasStatus && scale > 1, showProject: hasProject && scale > 1)
+        let room = textColumnHeight(scale: scale, hasCount: hasCount)
+        if l.textHeight > room { l.showProject = false }
+        if l.textHeight > room { l.showStatus = false }
+        while l.titleLines > 1 && l.textHeight > room { l.titleLines -= 1 }
+        return l
+    }
+
     /// The card sizes the - and + buttons step through (1 is the original size).
     public static let scaleSteps: [Double] = [0.75, 1, 1.25, 1.5, 2, 2.5, 3]
 

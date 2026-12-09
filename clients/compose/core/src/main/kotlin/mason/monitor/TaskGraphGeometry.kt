@@ -63,6 +63,13 @@ data class GraphEdgePath(
 /** How much text a card of a given size holds: title lines, then status text lines, then a project line. */
 data class GraphCardText(val titleLines: Int, val statusLines: Int, val projectLine: Boolean)
 
+/** What of a card's text fits (#2173): lines are cut in the order project, status text, title lines (down to one); the key stays. */
+data class GraphCardLayout(val titleLines: Int, val showStatus: Boolean, val showProject: Boolean) {
+    val textHeight: Double
+        get() = TaskGraphGeometry.KEY_LINE_HEIGHT +
+            TaskGraphGeometry.TEXT_LINE_HEIGHT * (titleLines + (if (showStatus) 1 else 0) + (if (showProject) 1 else 0))
+}
+
 data class TaskGraphGeometry(
     val slotCount: Int,
     val laneCount: Int,
@@ -94,6 +101,37 @@ data class TaskGraphGeometry(
         const val ARROW_HALF_WIDTH = 4.0
         const val BAND_LABEL_HEIGHT = 14.0
         const val BAND_LABEL_WIDTH = 120.0
+
+        /** The card's inner layout (#2173), equal to the Swift TaskGraphGeometry: text column above the bar block. */
+        const val CARD_TOP_PAD = 4.0
+        const val KEY_LINE_HEIGHT = 13.0
+        const val TEXT_LINE_HEIGHT = 13.0
+        const val COUNT_LINE_HEIGHT = 11.0
+        const val BAR_HEIGHT = 4.0
+        const val COUNT_FROM_SCALE = 1.5
+
+        /** The bar block: the count line when shown, 1 dp, the bar, and the padding under it (all but the count scale). */
+        fun barBlockHeight(scale: Double, hasCount: Boolean) =
+            (if (hasCount) COUNT_LINE_HEIGHT + 1 else 0.0) + BAR_HEIGHT * scale + 2 * scale
+
+        /** The room the text column has: the card, less the top padding and the bar block. */
+        fun textColumnHeight(scale: Double, hasCount: Boolean) =
+            CARD_HEIGHT * scale - CARD_TOP_PAD - barBlockHeight(scale, hasCount)
+
+        /** How many lines a title needs at this scale, estimated at about 5.3 dp a character. */
+        fun titleLinesNeeded(title: String, scale: Double): Int {
+            val perLine = maxOf(1, ((CARD_WIDTH * scale - 20) / 5.3).toInt())
+            return maxOf(1, (title.length + perLine - 1) / perLine)
+        }
+
+        fun cardLayout(scale: Double, titleLines: Int, hasStatus: Boolean, hasProject: Boolean, hasCount: Boolean): GraphCardLayout {
+            var l = GraphCardLayout(maxOf(1, titleLines), hasStatus && scale > 1, hasProject && scale > 1)
+            val room = textColumnHeight(scale, hasCount)
+            if (l.textHeight > room) l = l.copy(showProject = false)
+            if (l.textHeight > room) l = l.copy(showStatus = false)
+            while (l.titleLines > 1 && l.textHeight > room) l = l.copy(titleLines = l.titleLines - 1)
+            return l
+        }
 
         /** The card size steps; the default is 1. */
         val SCALES = listOf(0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)

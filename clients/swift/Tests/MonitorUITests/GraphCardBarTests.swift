@@ -98,4 +98,23 @@ final class GraphCardBarTests: XCTestCase {
         draw()
         XCTAssertLessThanOrEqual(LiveProgressCounter.n - before, 2, "only task 2's bar")
     }
+
+    /// Task #2173: the five cards of the owner's screenshot render, and no two text frames in a card intersect.
+    func testNoTwoTextFramesOfACardIntersect() throws {
+        let ids: [UInt64] = [2172, 2171, 2170, 2169, 2168]
+        let m = model(cellsFor: ids)
+        for id in ids {
+            var n = node(id)
+            n.title = "Task graph cards: text overlaps above the progress bar; reserve space or drop text"
+            n.statusText = "develop"
+            for scale in [1.5, 2.0, 3.0] {
+                XCTAssertNotNil(render(TaskGraphCard(node: n, showProject: true, scale: scale, model: m)))
+                let l = TaskGraphGeometry.cardLayout(scale: scale, titleLines: 99, hasStatus: true, hasProject: true, hasCount: true)
+                let frames = TaskGraphGeometry.textFrames(scale: scale, layout: l, hasCount: true)
+                for (i, a) in frames.enumerated() {
+                    for b in frames[(i + 1)...] { XCTAssertFalse(a.intersects(b), "\(id) at \(scale): \(a) \(b)") }
+                }
+            }
+        }
+    }
 }
