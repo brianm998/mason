@@ -225,6 +225,7 @@ mod s1746_short_grant;
 mod script_release;
 mod second_stage;
 mod selfguard;
+mod serving;
 mod settings;
 mod single;
 mod skills;

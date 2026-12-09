@@ -706,6 +706,9 @@ message TaskRow {
   // The refine pass's state on a task imported from the tracker that is still proposed or
   // deferred (#1752). Absent for every other task. Additive.
   IntakeRefine refine = 34;
+  // The account the task runs (or last ran) on: the proxy's choice, else its project's pin;
+  // "" when no step has needed an LLM yet. Additive (#2179).
+  string account = 35;
 }
 
 // What the refine pass made of one imported issue, for the Intake page.
@@ -2079,7 +2082,7 @@ message ProviderStatus {
   SpendView spend = 16;       // api accounts only
   UsageTokens tokens_window = 17; // the current (shortest reported) window; empty without one
   UsageTokens tokens_week = 18;   // the last 7 days
-  string doing = 19;          // what MASON is doing about it; "nothing" until ticket 4
+  string doing = 19;          // holds and pacing only ("nothing" when neither); the tasks running are in `serving`
   // The same as `adapter` (5). Wire's Kotlin classes already have a member called
   // `adapter`, so a client there cannot read a field of that name; it reads this one.
   string adapter_name = 20;
@@ -2108,6 +2111,20 @@ message ProviderStatus {
   // Task 1646: what MASON measured on this account's steps over the last `days`. Unset when
   // the daemon could not read the store.
   ProviderMeasured measured = 38;
+  // Task 2179: the tasks holding a live LLM session on this account, then those admitted to it
+  // and waiting at its gate (`waiting`); oldest first within each.
+  repeated ProviderTask serving = 39;
+}
+
+// One task on an account (task 2179).
+message ProviderTask {
+  uint64 task = 1;
+  string project = 2;
+  string title = 3;
+  string step = 4;
+  string model = 5;
+  uint64 since_ms = 6;  // epoch ms the session (or the wait) began
+  bool waiting = 7;     // admitted to the account, waiting at its gate
 }
 
 // Task 1646: figures measured on MASON's own work for one account, over a window. A has_*
