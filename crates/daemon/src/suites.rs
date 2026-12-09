@@ -5096,6 +5096,9 @@ fn whole_later_why(
     }
 }
 
+/// A narrowed suite, its step note and its target groups.
+type NarrowedStep = (Suite, String, Option<Vec<String>>);
+
 /// The package-mode narrowing of `suite` for a task's test step (s396): its `dev_command`
 /// (and `dev_build`) with `{packages}` for the crates the change touches and their dependents,
 /// as `run_check` does. `None` (runs whole) when the suite has no `dev_command`, or no package
@@ -5105,7 +5108,7 @@ fn narrow_packages_for_step(
     suite: &Suite,
     since: Option<&Since>,
     reds: Option<&Vec<String>>,
-) -> Result<(Suite, String, Option<Vec<String>>), Option<String>> {
+) -> Result<NarrowedStep, Option<String>> {
     let dc = suite.dev_command.as_ref().ok_or(None)?;
     let all = match since {
         Some(s) => s.paths.clone(),
