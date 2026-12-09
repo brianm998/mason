@@ -60,6 +60,8 @@ next = "land"
 # point `command` and `dev_command` at `python3 -I scripts/test-parallel.py -- {project_test}` (and
 # `{packages}`) and set MASON_TEST_JOBS if the machine has headroom; decision 0243 says why it is off.
 [suite.cargo-workspace]
+# CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
+ci_jobs = ["test (ubuntu-latest, *)"]
 # The whole suite takes 22-35 min (landing.toml) and the 1800 s default killed it at 30 on a busy
 # machine, seven times in b387-b418 (s702, decision 0695). The per-task narrowed runs are far
 # shorter and are not affected in practice; a run that hangs still ends here.
@@ -140,6 +142,8 @@ level = "check"
 uses = { test-suite = 1 }
 
 [suite.swift-clients]
+# CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
+ci_jobs = ["monitor-swift"]
 build = "cd clients/swift && swift build --build-tests"
 command = "cd clients/swift && swift test"
 parser = "xctest"
@@ -154,6 +158,8 @@ uses = { test-suite = 1 }
 # and six tasks failed `compose-clients` on 2026-11-12. `cleanTest` forces the run; the per-class XML files are
 # joined into one file for `results_file`, and Gradle's exit status is kept.
 [suite.compose-clients]
+# CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
+ci_jobs = ["monitor-compose (ubuntu-latest)"]
 build = "cd clients/compose && gradle testClasses --console=plain"
 command = '''cd clients/compose && gradle cleanTest test --console=plain; rc=$?; mkdir -p build; { echo '<testsuites>'; for f in */build/test-results/test/TEST-*.xml; do [ -f "$f" ] && sed '1{/^<?xml/d;}' "$f"; done; echo '</testsuites>'; } > build/mason-test-results.xml; exit $rc'''
 parser = "junit"
@@ -165,6 +171,8 @@ uses = { test-suite = 1 }
 # The exit scripts this change adds or edits, relative to its merge base (s249). One `PASS sNNN` or
 # `FAIL sNNN` line per script; CI runs all of them, this runs the ones the change can have broken.
 [suite.exit-scripts]
+# CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
+ci_jobs = ["exit-scripts (ubuntu-latest, *)"]
 # The scripts run one after another, up to 900 s each; on a heat-throttled machine 21 of them took
 # 135 min, and the 1800 s default stopped the test step's run long before an agent's check (held to
 # the project's 5400 s) would have. 90 min matches the check. The runner reads MASON_RUN_BUDGET_S
@@ -196,6 +204,8 @@ uses = { test-suite = 1 }
 # lines. Its own suite, so a skip of `cargo-workspace` does not skip it. The landing `lint` tier
 # runs the same check again over the union.
 [suite.fmt]
+# CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
+ci_jobs = ["lint"]
 command = '''if cargo fmt --all -- --check; then echo "test fmt_clean ... ok"; else echo "test fmt_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
@@ -234,6 +244,8 @@ uses = {}
 # the whole workspace, for an unnarrowed pick. One pass/fail line like `fmt`, with the first
 # warnings printed before it. The landing `lint` tier still runs clippy over the batch.
 [suite.clippy]
+# CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
+ci_jobs = ["lint"]
 command = '''bash scripts/clippy-suite.sh --workspace'''
 dev_command = '''bash scripts/clippy-suite.sh {packages}'''
 narrow_packages = true
