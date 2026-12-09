@@ -74,5 +74,7 @@ fn lines_the_base_removed_and_restored_after_the_last_merge_are_not_dropped() {
 
 #[test]
 fn a_line_the_branchs_own_resolution_dropped_is_still_reported() {
-    X
+    // The resolution drops landed_c, which the base still has at the last merge.
+    let got = scenario(Some("one\ntwo\nlanded_a\nlanded_b\nthree\n"));
+    assert_eq!(got, vec!["landed_c".to_string()], "{got:?}");
 }
