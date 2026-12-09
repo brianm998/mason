@@ -137,7 +137,7 @@ internal fun TaskGraphCard(
     val segments = GraphProgress.segments(cells, node.state)
     val countText = if (segments.isEmpty()) "" else GraphProgress.countLabel(cells, geometry.scale)
     val showCount = countText.isNotEmpty() && segments.isNotEmpty()
-    val layout = TaskGraphGeometry.cardLayout(geometry.scale, 99, node.status_text.isNotEmpty(), showProject, showCount)
+    val layout = TaskGraphGeometry.cardLayout(geometry.scale, TaskGraphGeometry.titleLinesNeeded(node.title, geometry.scale), node.status_text.isNotEmpty(), showProject, showCount)
     var overCard by remember { mutableStateOf(false) }
     var overPanel by remember { mutableStateOf(false) }
     var shown by remember { mutableStateOf(false) }

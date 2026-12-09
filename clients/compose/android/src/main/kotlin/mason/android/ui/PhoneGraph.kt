@@ -93,7 +93,7 @@ private fun NeedLink(need: GraphNeed, open: (Long) -> Unit) {
 @Composable
 private fun Card(n: GraphNode, showProject: Boolean, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
     val ink = Color.White
-    val layout = TaskGraphGeometry.cardLayout(geo.scale, 99, n.status_text.isNotEmpty(), showProject, false)
+    val layout = TaskGraphGeometry.cardLayout(geo.scale, TaskGraphGeometry.titleLinesNeeded(n.title, geo.scale), n.status_text.isNotEmpty(), showProject, false)
     var panel by remember { mutableStateOf(false) }
     Column(
         Modifier.size(geo.cardWidth.dp, geo.cardHeight.dp)

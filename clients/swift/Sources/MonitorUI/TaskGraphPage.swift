@@ -73,7 +73,7 @@ struct TaskGraphCard: View {
     private func column(bar: GraphProgressBar?) -> some View {
         let showCount = bar != nil && scale >= GraphProgressBar.countFromScale && !(bar?.countText.isEmpty ?? true)
         let layout = TaskGraphGeometry.cardLayout(
-            scale: scale, titleLines: 99, hasStatus: !node.statusText.isEmpty, hasProject: showProject, hasCount: showCount)
+            scale: scale, titleLines: TaskGraphGeometry.titleLinesNeeded(node.title, scale: scale), hasStatus: !node.statusText.isEmpty, hasProject: showProject, hasCount: showCount)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 1) {
                 keyLine

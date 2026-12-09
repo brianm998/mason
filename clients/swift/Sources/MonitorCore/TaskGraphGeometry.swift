@@ -114,6 +114,12 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         return out
     }
 
+    /// How many lines a title needs at this scale, estimated at about 5.3 pt a character.
+    public static func titleLinesNeeded(_ title: String, scale: Double) -> Int {
+        let perLine = max(1, Int((cardWidth * CGFloat(scale) - 20) / 5.3))
+        return max(1, (title.count + perLine - 1) / perLine)
+    }
+
     public static func cardLayout(scale: Double, titleLines: Int, hasStatus: Bool, hasProject: Bool, hasCount: Bool) -> CardLayout {
         var l = CardLayout(titleLines: max(1, titleLines), showStatus: hasStatus && scale > 1, showProject: hasProject && scale > 1)
         let room = textColumnHeight(scale: scale, hasCount: hasCount)

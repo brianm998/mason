@@ -118,6 +118,12 @@ data class TaskGraphGeometry(
         fun textColumnHeight(scale: Double, hasCount: Boolean) =
             CARD_HEIGHT * scale - CARD_TOP_PAD - barBlockHeight(scale, hasCount)
 
+        /** How many lines a title needs at this scale, estimated at about 5.3 dp a character. */
+        fun titleLinesNeeded(title: String, scale: Double): Int {
+            val perLine = maxOf(1, ((CARD_WIDTH * scale - 20) / 5.3).toInt())
+            return maxOf(1, (title.length + perLine - 1) / perLine)
+        }
+
         fun cardLayout(scale: Double, titleLines: Int, hasStatus: Boolean, hasProject: Boolean, hasCount: Boolean): GraphCardLayout {
             var l = GraphCardLayout(maxOf(1, titleLines), hasStatus && scale > 1, hasProject && scale > 1)
             val room = textColumnHeight(scale, hasCount)
