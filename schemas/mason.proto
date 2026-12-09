@@ -68,17 +68,7 @@ enum ViewKind {
   // The download counts of a project's GitHub releases (release-downloads D4);
   // `Subscribe.project` picks it, `downloads_by` and `downloads_other` shape it.
   DOWNLOADS = 12;
-  // A run of lanes holding the cards of one priority, for a band label and a separator.
-message GraphBand {
-  // `urgent`, `high`, `normal` or `low`; bands run in that order from the top.
-  string priority = 1;
-  uint32 first_lane = 2;
-  uint32 last_lane = 3;
-  // Cards in the band.
-  uint32 count = 4;
-}
-
-// The dependency graph of the selected projects' tasks, laid out left to right (#2091).
+  // The dependency graph of the selected projects' tasks, laid out left to right (#2091).
   // `Subscribe.project` and `Subscribe.projects` pick the tasks.
   TASK_GRAPH = 13;
 }
@@ -1094,6 +1084,16 @@ message GraphZone {
   string title = 1;
   uint32 first_slot = 2;
   uint32 last_slot = 3;
+  uint32 count = 4;
+}
+
+// A run of lanes holding the cards of one priority, for a band label and a separator.
+message GraphBand {
+  // `urgent`, `high`, `normal` or `low`; bands run in that order from the top.
+  string priority = 1;
+  uint32 first_lane = 2;
+  uint32 last_lane = 3;
+  // Cards in the band.
   uint32 count = 4;
 }
 
