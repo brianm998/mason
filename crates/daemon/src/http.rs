@@ -5586,6 +5586,26 @@ async fn home_view(
     Ok(Json(v))
 }
 
+/// The task dependency graph, laid out (debugging and tooling): `?project=` filters.
+async fn task_graph_view(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").cloned().unwrap_or_default();
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let g = crate::task_graph_view::task_graph(&crate::views::Ctx::new(&d2, &w), &project);
+            serde_json::to_value(&g)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
 /// The runs MASON has on GitHub (`mason remote runs`): the home view's GitHub section.
 async fn remote_runs_get(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6355,6 +6375,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/disk/worktrees", get(disk_worktrees))
         .route("/disk/clean", post(disk_clean))
         .route("/views/home", get(home_view))
+        .route("/views/task_graph", get(task_graph_view))
         .route("/targets", get(targets))
         .route("/health", get(health))
         .route("/digest", get(digest))

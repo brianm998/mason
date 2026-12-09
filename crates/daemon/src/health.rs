@@ -492,6 +492,21 @@ pub struct Tick {
     pub held_back: String,
 }
 
+/// The tasks that current `stuck` findings name (warnings and worse; a note says the holders are
+/// progressing), with the finding's summary. A key ends in the task number (`stuck:long:12`).
+pub fn stuck_tasks(findings: &[Finding]) -> std::collections::BTreeMap<u64, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for f in findings {
+        if f.category != "stuck" || f.severity == health::Severity::Note {
+            continue;
+        }
+        if let Some(id) = f.key.rsplit(':').next().and_then(|n| n.parse::<u64>().ok()) {
+            out.entry(id).or_insert_with(|| f.summary.clone());
+        }
+    }
+    out
+}
+
 /// The open health session, if any.
 pub fn open_session(d: &Daemon) -> Option<mason_store::owner_sessions::OwnerSessionRow> {
     d.store
@@ -562,6 +577,7 @@ pub fn has_open_card(d: &Daemon, key: &str) -> bool {
 /// One check at `now`. Callable directly: tests drive it with a time of their own.
 pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
     let (_facts, findings) = report(d, now);
+    *d.health_stuck.lock().unwrap_or_else(|e| e.into_inner()) = stuck_tasks(&findings);
     expire_waiting(d, now);
     note_late_loop(d, now);
     note_update(d, now);

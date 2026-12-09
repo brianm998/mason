@@ -952,3 +952,11 @@ compose = "todo"
 ios = "todo"
 android = "todo"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
+[feature.task-graph-page]
+description = "The task dependency graph page: cards laid out left to right by pipeline place, blocker arrows, green/yellow/red by status (ViewKind TASK_GRAPH)"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by the task graph series (#2092, #2093) first; the Android phone app follows"
