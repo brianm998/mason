@@ -106,7 +106,7 @@ class DownloadsPageTest {
         assertNull(m.downloads)
         m.apply(View(downloads = d))
         assertNull(m.downloads)
-        val w = d.copy(by = "week")
+        val w = d.copy(by_ = "week")
         m.apply(View(downloads = w))
         assertEquals(w, m.downloads)
         m.setDownloadsOther(true)

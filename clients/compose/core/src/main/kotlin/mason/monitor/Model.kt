@@ -1704,7 +1704,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.landing?.let { landing = it }
         v.releases?.let { if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.
-        v.downloads?.let { if (it.by == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
+        v.downloads?.let { if (it.by_ == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
         // Only the build the page shows; a view for another id is dropped.
         v.release?.let { x -> (page as? Page.Release)?.takeIf { it.id == x.id }?.let { if (releaseBuild != x) releaseBuild = x } }
         v.usage?.let { usage = it }
