@@ -20,26 +20,26 @@ use support::*;
 /// A fake secret planted in the project's agent environment. It must appear nowhere.
 const CANARY: &str = "canary-9f3a7c1e-NOT-A-REAL-SECRET";
 
-struct Fixture {
-    name: &'static str,
-    files: Vec<(&'static str, &'static str)>,
+pub(super) struct Fixture {
+    pub(super) name: &'static str,
+    pub(super) files: Vec<(&'static str, &'static str)>,
     /// Open tasks the project already has: `(title)`.
-    open: Vec<&'static str>,
+    pub(super) open: Vec<&'static str>,
     /// One scripted turn per owner message, the first being the owner's request to begin.
-    turns: Vec<Value>,
-    answers: Vec<&'static str>,
+    pub(super) turns: Vec<Value>,
+    pub(super) answers: Vec<&'static str>,
     /// The titles the session must file, in the normalised form, as `(title, is_owner_task)`.
-    expect_filed: Vec<(&'static str, bool)>,
+    pub(super) expect_filed: Vec<(&'static str, bool)>,
     /// The open tasks the session must link instead of filing, by title.
-    expect_linked: Vec<&'static str>,
+    pub(super) expect_linked: Vec<&'static str>,
 }
 
-fn code(title: &str) -> Value {
+pub(super) fn code(title: &str) -> Value {
     json!({"call": {"tool": "file_task", "args": {"kind": "code", "title": title,
         "body": format!("{title}.\n\n**Change.** As the setup plan says.")}}})
 }
 
-fn owner(title: &str, name: &str, scope: &str) -> Value {
+pub(super) fn owner(title: &str, name: &str, scope: &str) -> Value {
     json!({"call": {"tool": "file_task", "args": {"kind": "owner_action", "title": title,
         "checklist": [{"name": name, "scope": scope,
             "how": "Create it as the setup plan describes",
@@ -47,7 +47,7 @@ fn owner(title: &str, name: &str, scope: &str) -> Value {
             "verify": "mason release secrets scratch"}]}}})
 }
 
-fn progress(step: &str) -> Value {
+pub(super) fn progress(step: &str) -> Value {
     json!({"call": {"tool": "setup_progress", "args": {"step": step, "state": "done"}}})
 }
 
@@ -185,7 +185,7 @@ fn fixture_c() -> Fixture {
     }
 }
 
-fn wait_turns(d: &Arc<Daemon>, id: u64, turns: u32) {
+pub(super) fn wait_turns(d: &Arc<Daemon>, id: u64, turns: u32) {
     wait_for("the reply to finish", 60, || {
         d.store
             .owner_session(id)
@@ -194,13 +194,14 @@ fn wait_turns(d: &Arc<Daemon>, id: u64, turns: u32) {
     });
 }
 
-struct Outcome {
-    filed: Vec<(String, bool)>,
-    linked: Vec<u64>,
-    report: String,
+pub(super) struct Outcome {
+    pub(super) filed: Vec<(String, bool)>,
+    pub(super) linked: Vec<u64>,
+    pub(super) report: String,
+    pub(super) texts: Vec<String>,
 }
 
-fn rehearse(f: &Fixture) -> Outcome {
+pub(super) fn rehearse(f: &Fixture) -> Outcome {
     // An open task stays open: its explore step holds until the rehearsal ends.
     let gate = tempfile::tempdir().unwrap();
     let gate_file = gate.path().join("go");
@@ -293,14 +294,19 @@ fn rehearse(f: &Fixture) -> Outcome {
         assert!(linked.contains(n), "#{n} should be linked");
     }
     std::fs::write(&gate_file, "").unwrap();
+    let texts = msgs
+        .iter()
+        .flat_map(|m| [m.text.clone(), m.meta.clone()])
+        .collect();
     Outcome {
         filed,
         linked,
         report,
+        texts,
     }
 }
 
-fn check(f: Fixture) {
+pub(super) fn check(f: Fixture) {
     let out = rehearse(&f);
     let mut want: Vec<(String, bool)> = f
         .expect_filed
