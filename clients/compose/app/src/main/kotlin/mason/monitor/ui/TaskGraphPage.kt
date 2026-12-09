@@ -97,6 +97,20 @@ internal fun TaskGraphCard(node: GraphNode, showProject: Boolean, open: (Long) -
     }
 }
 
+/**
+ * A zone heading: the state icon above the text, left-aligned. The icon row keeps its height
+ * when the state is unknown or empty, so headings stay level.
+ */
+@Composable
+internal fun ZoneHeading(state: String, text: String, modifier: Modifier = Modifier) {
+    val theme = LocalTheme.current
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(TaskGraphGeometry.HEADING_ICON_GAP.dp)) {
+        Box(Modifier.height(TaskGraphGeometry.HEADING_ICON_HEIGHT.dp).testTag("graph:zone-icon")) { StateIcon(state) }
+        Text(text, style = theme.small(FontWeight.SemiBold), maxLines = 1,
+            modifier = Modifier.height(TaskGraphGeometry.HEADING_TEXT_HEIGHT.dp).testTag("graph:zone-text"))
+    }
+}
+
 /** The whole graph at full size: zone headings and separators, then the edges, then the cards on top. */
 @Composable
 internal fun TaskGraphCanvas(graph: TaskGraphView, openLanded: () -> Unit = {}, open: (Long) -> Unit) {
@@ -106,8 +120,7 @@ internal fun TaskGraphCanvas(graph: TaskGraphView, openLanded: () -> Unit = {}, 
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:canvas")) {
         graph.zones.forEachIndexed { i, z ->
             val r = g.zoneRect(z.first_slot, z.last_slot)
-            Text("${z.title} ${z.count}", style = theme.small(FontWeight.SemiBold), maxLines = 1,
-                modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp))
+            ZoneHeading(z.state, "${z.title} ${z.count}", Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).testTag("graph:zone:$i"))
             if (i > 0) {
                 Box(Modifier.offset(g.separatorX(z.first_slot).dp, TaskGraphGeometry.MARGIN.dp)
                     .size(1.dp, (g.canvasHeight - TaskGraphGeometry.MARGIN).dp).background(theme.border))
@@ -124,8 +137,8 @@ internal fun TaskGraphCanvas(graph: TaskGraphView, openLanded: () -> Unit = {}, 
         }
         if (g.hasLanded) {
             val r = g.landedRect()
-            Text(LandedPageData.cellText(graph.landed_count), style = theme.small(FontWeight.SemiBold), maxLines = 1,
-                modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).clickable(onClick = openLanded).testTag("graph:landed"))
+            ZoneHeading("landed", LandedPageData.cellText(graph.landed_count),
+                Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).clickable(onClick = openLanded).testTag("graph:landed"))
         }
         TaskGraphEdges(graph, g, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))
         for (n in graph.nodes) {

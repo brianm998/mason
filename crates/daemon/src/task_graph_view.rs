@@ -206,6 +206,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
             .iter()
             .map(|z| GraphZone {
                 title: z.title.to_string(),
+                state: z.state.to_string(),
                 first_slot: z.first_slot,
                 last_slot: z.last_slot,
                 count: z.count,

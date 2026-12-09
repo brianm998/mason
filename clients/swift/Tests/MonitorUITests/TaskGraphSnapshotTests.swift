@@ -30,10 +30,10 @@ final class TaskGraphSnapshotTests: XCTestCase {
             var x = Mason_V1_GraphEdge(); x.from = a; x.to = b; x.arc = arc; return x
         }
         v.edges = [e(1, 5, false), e(1, 3, true)]
-        func z(_ t: String, _ a: UInt32, _ b: UInt32) -> Mason_V1_GraphZone {
-            var x = Mason_V1_GraphZone(); x.title = t; x.firstSlot = a; x.lastSlot = b; x.count = b - a + 1; return x
+        func z(_ t: String, _ st: String, _ a: UInt32, _ b: UInt32) -> Mason_V1_GraphZone {
+            var x = Mason_V1_GraphZone(); x.title = t; x.state = st; x.firstSlot = a; x.lastSlot = b; x.count = b - a + 1; return x
         }
-        v.zones = [z("Queued", 0, 0), z("Developing", 1, 2), z("Landed", 3, 3)]
+        v.zones = [z("Queued", "queued", 0, 0), z("Developing", "developing", 1, 2), z("Landed", "landed", 3, 3)]
         return v
     }
 
@@ -123,6 +123,32 @@ final class TaskGraphSnapshotTests: XCTestCase {
         let tip = CGPoint(x: e.end.x + 3, y: e.end.y + (e.start.y - e.end.y) * 3 / (e.start.x - e.end.x))
         XCTAssertFalse(close(rgb(rep, tip), [1, 1, 1], tol: 0.05), "arrowhead next to the blocker's card")
     }
+
+    /// Task #2142: each zone's icon is drawn in the top of its heading cell, above the text line;
+    /// an unknown state leaves that part empty. One test per region, so a red one names it.
+    private func headingInk() throws -> (queuedIcon: Bool, queuedText: Bool, devText: Bool, devIcon: Bool) {
+        var v = fixture()
+        v.zones[1].state = "nonsense"
+        let g = TaskGraphGeometry(v)
+        let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
+        func inked(_ r: CGRect) -> Bool {
+            for x in stride(from: Int(r.minX), to: Int(r.maxX), by: 1) {
+                for y in stride(from: Int(r.minY), to: Int(r.maxY), by: 1)
+                where !close(rgb(rep, CGPoint(x: x, y: y)), [1, 1, 1], tol: 0.1) { return true }
+            }
+            return false
+        }
+        let iconH = TaskGraphGeometry.headingIconHeight, textH = TaskGraphGeometry.headingTextHeight
+        func icon(_ r: CGRect) -> Bool { inked(CGRect(x: r.minX, y: r.minY, width: iconH, height: iconH)) }
+        func text(_ r: CGRect) -> Bool { inked(CGRect(x: r.minX, y: r.maxY - textH, width: r.width, height: textH)) }
+        let queued = g.zoneRect(first: 0, last: 0), dev = g.zoneRect(first: 1, last: 2)
+        return (icon(queued), text(queued), text(dev), icon(dev))
+    }
+
+    func testQueuedZoneDrawsItsIcon() throws { XCTAssertTrue(try headingInk().queuedIcon) }
+    func testQueuedZoneDrawsItsText() throws { XCTAssertTrue(try headingInk().queuedText) }
+    func testDevelopingZoneKeepsItsTextPlace() throws { XCTAssertTrue(try headingInk().devText) }
+    func testAnUnknownStateDrawsNoIcon() throws { XCTAssertFalse(try headingInk().devIcon) }
 
     /// The Landed cell's action is `model.go(.landed)`.
     func testLandedCellActionRoutesToTheLandedPage() {

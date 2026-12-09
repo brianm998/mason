@@ -75,6 +75,25 @@ struct TaskGraphEdges: View {
     }
 }
 
+/// A zone heading: its state icon above the text, left-aligned. The icon row keeps its height
+/// when the state is unknown or empty, so headings stay level.
+struct ZoneHeading: View {
+    @Environment(\.theme) var theme
+    let state: String
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: TaskGraphGeometry.headingIconGap) {
+            // A clear row with the icon over it: an unknown state draws no icon, and the row (and
+            // so the text under it) keeps its place.
+            Color.clear.frame(width: TaskGraphGeometry.headingIconHeight, height: TaskGraphGeometry.headingIconHeight)
+                .overlay(alignment: .leading) { StateIcon(state: state) }
+            Text(text).font(theme.small(.semibold)).foregroundStyle(theme.muted).lineLimit(1)
+                .frame(height: TaskGraphGeometry.headingTextHeight, alignment: .leading)
+        }
+    }
+}
+
 /// A band's label: its priority with a capital.
 func bandTitle(_ priority: String) -> String { priority.prefix(1).uppercased() + priority.dropFirst() }
 
@@ -93,8 +112,8 @@ struct TaskGraphCanvas: View {
         ZStack(alignment: .topLeading) {
             ForEach(Array(graph.zones.enumerated()), id: \.offset) { i, z in
                 let r = g.zoneRect(first: Int(z.firstSlot), last: Int(z.lastSlot))
-                Text("\(z.title) \(z.count)").font(theme.small(.semibold)).foregroundStyle(theme.muted).lineLimit(1)
-                    .frame(width: r.width, height: r.height, alignment: .leading)
+                ZoneHeading(state: z.state, text: "\(z.title) \(z.count)")
+                    .frame(width: r.width, height: r.height, alignment: .topLeading)
                     .offset(x: r.minX, y: r.minY)
                 if i > 0 {
                     Rectangle().fill(theme.border).frame(width: 1, height: size.height - TaskGraphGeometry.margin)
@@ -106,8 +125,8 @@ struct TaskGraphCanvas: View {
                 Rectangle().fill(theme.border).frame(width: 1, height: size.height - TaskGraphGeometry.margin)
                     .offset(x: g.separatorX(beforeSlot: g.slotCount), y: TaskGraphGeometry.margin)
                 Button(action: openLanded) {
-                    Text("Landed \(graph.landedCount) >").font(theme.small(.semibold)).foregroundStyle(theme.muted).lineLimit(1)
-                        .frame(width: r.width, height: r.height, alignment: .leading)
+                    ZoneHeading(state: "landed", text: "Landed \(graph.landedCount) >")
+                        .frame(width: r.width, height: r.height, alignment: .topLeading)
                 }
                 .buttonStyle(.plain)
                 .offset(x: r.minX, y: r.minY)

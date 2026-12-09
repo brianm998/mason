@@ -1105,6 +1105,8 @@ message GraphZone {
   uint32 first_slot = 2;
   uint32 last_slot = 3;
   uint32 count = 4;
+  // The state whose icon heads the zone: `queued`, `exploring`, ..., `needs_attention` for Stopped.
+  string state = 5;
 }
 
 // A run of lanes holding the cards of one priority, for a band label and a separator.

@@ -61,7 +61,13 @@ data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int, val hasLand
         const val SLOT_PITCH = CARD_WIDTH + SLOT_GAP
         const val LANE_PITCH = CARD_HEIGHT + LANE_GAP
         const val MARGIN = 8.0
-        const val HEADING_HEIGHT = 22.0
+        /** The line of text in a heading cell. */
+        const val HEADING_TEXT_HEIGHT = 22.0
+        /** The small state icon above the heading text, and the gap under it. */
+        const val HEADING_ICON_HEIGHT = 20.0
+        const val HEADING_ICON_GAP = 2.0
+        /** The heading row: icon, gap, text line. */
+        const val HEADING_HEIGHT = HEADING_ICON_HEIGHT + HEADING_ICON_GAP + HEADING_TEXT_HEIGHT
         const val ARC_RISE = 20.0
         const val ARROW_LENGTH = 8.0
         const val ARROW_HALF_WIDTH = 4.0
