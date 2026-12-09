@@ -145,6 +145,35 @@ final class TaskGraphSnapshotTests: XCTestCase {
         return (icon(queued), text(queued), text(dev), icon(dev))
     }
 
+    private func cell(_ cx: Int, _ cy: Int) throws -> Bool {
+        var v = fixture()
+        v.zones[1].state = "nonsense"
+        let g = TaskGraphGeometry(v)
+        let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
+        let r = g.zoneRect(first: 1, last: 2)
+        for x in Int(r.minX) + cx * 5 ..< Int(r.minX) + cx * 5 + 5 {
+            for y in Int(r.minY) + cy * 5 ..< Int(r.minY) + cy * 5 + 5
+            where !close(rgb(rep, CGPoint(x: x, y: y)), [1, 1, 1], tol: 0.1) { return true }
+        }
+        return false
+    }
+    func testZZcell00() throws { XCTAssertFalse(try cell(0, 0)) }
+    func testZZcell01() throws { XCTAssertFalse(try cell(0, 1)) }
+    func testZZcell02() throws { XCTAssertFalse(try cell(0, 2)) }
+    func testZZcell03() throws { XCTAssertFalse(try cell(0, 3)) }
+    func testZZcell10() throws { XCTAssertFalse(try cell(1, 0)) }
+    func testZZcell11() throws { XCTAssertFalse(try cell(1, 1)) }
+    func testZZcell12() throws { XCTAssertFalse(try cell(1, 2)) }
+    func testZZcell13() throws { XCTAssertFalse(try cell(1, 3)) }
+    func testZZcell20() throws { XCTAssertFalse(try cell(2, 0)) }
+    func testZZcell21() throws { XCTAssertFalse(try cell(2, 1)) }
+    func testZZcell22() throws { XCTAssertFalse(try cell(2, 2)) }
+    func testZZcell23() throws { XCTAssertFalse(try cell(2, 3)) }
+    func testZZcell30() throws { XCTAssertFalse(try cell(3, 0)) }
+    func testZZcell31() throws { XCTAssertFalse(try cell(3, 1)) }
+    func testZZcell32() throws { XCTAssertFalse(try cell(3, 2)) }
+    func testZZcell33() throws { XCTAssertFalse(try cell(3, 3)) }
+
     func testQueuedZoneDrawsItsIcon() throws { XCTAssertTrue(try headingInk().queuedIcon) }
     func testQueuedZoneDrawsItsText() throws { XCTAssertTrue(try headingInk().queuedText) }
     func testDevelopingZoneKeepsItsTextPlace() throws { XCTAssertTrue(try headingInk().devText) }
