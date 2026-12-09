@@ -15,6 +15,8 @@ public enum Page: Hashable, Sendable {
     case pipeline
     case health
     case settings
+    /// The task dependency graph (#2092).
+    case graph
     /// Stub routes of the Landing cards (#1569) until the detail pages land.
     case landingBatch(UInt64)
     case landingHistory(String)
@@ -45,6 +47,7 @@ public enum Page: Hashable, Sendable {
         case .pipeline: return URL(string: "mason://pipeline")!
         case .health: return URL(string: "mason://health")!
         case .settings: return URL(string: "mason://settings")!
+        case .graph: return URL(string: "mason://graph")!
         case .section(let name): return URL(string: "mason://section/\(name)")!
         case .landingBatch(let id): return URL(string: "mason://landing/batch/\(id)")!
         case .landingHistory(let p): return Self.landingURL("history", p)
@@ -76,6 +79,7 @@ public enum Page: Hashable, Sendable {
         case ("pipeline", nil): return .pipeline
         case ("health", nil): return .health
         case ("settings", nil): return .settings
+        case ("graph", nil): return .graph
         case ("section", let name?) where rest.count == 1: return sectionPage(name)
         default: return nil
         }

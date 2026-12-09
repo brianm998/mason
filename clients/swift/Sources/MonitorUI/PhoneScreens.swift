@@ -24,6 +24,7 @@ struct PhoneDetailScreen: View {
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
             case .usage: ProvidersPage(model: model, compact: true)
             case .health: HealthPage(model: model)
+            case .graph: TaskGraphPage(model: model, compact: true)
             case .settings: SettingsPage(model: model)
             case .section(let name): SectionPage(model: model, name: name, compact: true)
             case .pipeline:
