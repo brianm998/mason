@@ -270,15 +270,17 @@ class TaskGraphPageTest {
         assertEquals(Page.Home, none.page)
     }
 
-    @Test fun doubleClickOnTheDevelopingHeadingOpensItsPageAndASingleClickDoesNot() = runComposeUiTest {
+    @Test fun doubleClickOnTheDevelopingHeadingOpensItsPage() = runComposeUiTest {
         val model = zoneModel(3)
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, model = model) { model.go(Page.Task(it)) } } }
-        val heading = onAllNodesWithTag("graph:zone")[1]
-        heading.performMouseInput { click() }
-        assertEquals(Page.Home, model.page)
-        waitForIdle()
-        Thread.sleep(700)
-        heading.performMouseInput { doubleClick() }
+        onAllNodesWithTag("graph:zone")[1].performMouseInput { doubleClick() }
         assertEquals(Page.Section("developing"), model.page)
+    }
+
+    @Test fun singleClickOnTheDevelopingHeadingChangesNothing() = runComposeUiTest {
+        val model = zoneModel(3)
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, model = model) { model.go(Page.Task(it)) } } }
+        onAllNodesWithTag("graph:zone")[1].performMouseInput { click() }
+        assertEquals(Page.Home, model.page)
     }
 }
