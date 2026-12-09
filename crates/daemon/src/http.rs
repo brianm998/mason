@@ -4465,6 +4465,65 @@ async fn review_session_open(
     }
 }
 
+/// `GET /newproject/choices`: where a new project may go, the hosts that can create a repository
+/// and the accounts and models the chat offers (task 2113). Owner only.
+async fn newproject_choices(Shared(d): Shared<Arc<Daemon>>, headers: axum::http::HeaderMap) -> Res {
+    owner_only(&d, &who_of(&headers), "start a new project")?;
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::newproject::choices(&d2))
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// `POST /newproject`: open a New Project session (owner only).
+async fn newproject_open(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "start a new project")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject::open(&d2, &who, &b))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `GET /newproject/{id}`: the session with its brief and drafted files.
+async fn newproject_show(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "see a new project's brief")?;
+    crate::newproject::show(&d, id)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /newproject/{id}/create`: make the repository and register the project (owner only).
+async fn newproject_create(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "create a new project")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject::create(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, v)| (code(c), Json(v)))
+}
+
 /// Change a session's account, model, effort or access between turns (owner only).
 async fn owner_session_settings(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6417,6 +6476,10 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         )
         .route("/sessions", get(owner_sessions_list))
         .route("/sessions/choices", get(owner_session_choices))
+        .route("/newproject", post(newproject_open))
+        .route("/newproject/choices", get(newproject_choices))
+        .route("/newproject/{id}", get(newproject_show))
+        .route("/newproject/{id}/create", post(newproject_create))
         .route("/sessions/review", post(review_session_open))
         .route("/sessions/review/draft", get(review_session_draft))
         .route("/sessions/{id}", get(owner_session_show))

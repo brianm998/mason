@@ -175,6 +175,34 @@ impl Rules {
         (first, at)
     }
 
+    /// `text` with every secret the built-in patterns find replaced by a marker, and how many
+    /// were taken out. Banned words are not touched: they are not secrets.
+    pub fn redact_secrets(&self, text: &str) -> (String, usize) {
+        let mut out = String::with_capacity(text.len());
+        let mut n = 0;
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let (_, mut at) = self.secrets_in(line);
+            at.sort_by_key(|r| r.start);
+            let mut pos = 0;
+            for r in at {
+                if r.start < pos {
+                    // Inside one already taken out.
+                    pos = pos.max(r.end);
+                    continue;
+                }
+                out.push_str(&line[pos..r.start]);
+                out.push_str("[secret removed]");
+                n += 1;
+                pos = r.end;
+            }
+            out.push_str(&line[pos..]);
+        }
+        (out, n)
+    }
+
     fn banned_in(&self, line: &str) -> Vec<Range<usize>> {
         self.banned
             .iter()
@@ -461,6 +489,26 @@ mod tests {
             (ASSIGNED, format!("client_secret: '{}'", a(20))),
             (ASSIGNED, format!("\"api_token\": \"{}\"", a(24))),
         ]
+    }
+
+    #[test]
+    fn redact_secrets_takes_every_shape_out_and_leaves_the_rest() {
+        let rules = Rules::from_files([]);
+        for (_, f) in fakes() {
+            let text = format!("before {f} after\nsecond line");
+            let (out, n) = rules.redact_secrets(&text);
+            assert!(n >= 1, "{f}");
+            assert!(
+                out.contains("[secret removed]") && !out.contains(&f),
+                "{out}"
+            );
+            assert!(
+                out.starts_with("before ") && out.ends_with("second line"),
+                "{out}"
+            );
+        }
+        let (out, n) = rules.redact_secrets("nothing here\nenv:GITHUB_TOKEN");
+        assert_eq!((out.as_str(), n), ("nothing here\nenv:GITHUB_TOKEN", 0));
     }
 
     fn diff_of(lines: &[String]) -> String {

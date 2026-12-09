@@ -102,6 +102,7 @@ pub mod modelbench;
 pub mod monitor_inplace;
 pub mod moves;
 pub mod net;
+pub mod newproject;
 pub mod newtests;
 pub mod node_build;
 pub mod node_builddirs;
