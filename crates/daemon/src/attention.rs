@@ -214,8 +214,12 @@ fn answer_by(
             .and_then(|t| card_of(d, t))
             .is_some_and(|(c, _)| {
                 c.key == "weakening"
-                    && c.pick(answer)
-                        .is_some_and(|o| o.label.trim().eq_ignore_ascii_case("Waive"))
+                    && c.pick(answer).is_some_and(|o| {
+                        let l = o.label.trim();
+                        // A card made over by the fallback prefixes its labels.
+                        let l = l.strip_prefix("Choose:").unwrap_or(l).trim();
+                        l.eq_ignore_ascii_case("Waive")
+                    })
             })
     };
     let r = answer_inner(d, task, answer, hash, who, context, steps_run, actor);

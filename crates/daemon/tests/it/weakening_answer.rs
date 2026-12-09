@@ -54,7 +54,7 @@ fn owner_waive_answer_records_the_waiver() {
     // the refusal to waive nothing is only logged.
     let (_s, d, t, h) = waiting();
     let said = attention::answer(&d, t, "1", &h, "brian").unwrap();
-    assert_eq!(said, "Waive");
+    assert!(said.ends_with("Waive"), "{said}");
     assert!(d.store.hold(t.0).unwrap().is_none());
 }
 
@@ -70,6 +70,6 @@ fn non_owner_waive_answer_records_nothing() {
 fn non_waive_answer_is_text_only() {
     let (_s, d, t, h) = waiting();
     let said = attention::answer(&d, t, "2", &h, "brian").unwrap();
-    assert_eq!(said, "Restore the check");
+    assert!(said.ends_with("Restore the check"), "{said}");
     assert!(d.store.hold(t.0).unwrap().is_none());
 }
