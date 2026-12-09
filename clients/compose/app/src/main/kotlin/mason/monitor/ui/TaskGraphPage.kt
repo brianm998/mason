@@ -13,7 +13,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.window.Popup
@@ -208,6 +215,40 @@ internal fun ZoneHeading(state: String, text: String, modifier: Modifier = Modif
     }
 }
 
+/**
+ * What a zone heading does with a click that landed [clicks] times in a row: a double click does what
+ * a double click on the state's tile does (the model's rules); a single click does nothing.
+ */
+internal fun zoneHeadingClicked(model: MonitorModel, state: String, clicks: Int) {
+    if (clicks >= 2) model.tileDoubleClicked(state)
+}
+
+/** Makes a heading a double-click target for its state's page; nothing without a model or a page. */
+@Composable
+internal fun Modifier.zoneHeadingDoubleClick(model: MonitorModel?, state: String): Modifier {
+    if (model == null || Page.sectionPage(state) == null) return this
+    val interval = remember { (java.awt.Toolkit.getDefaultToolkit().getDesktopProperty("awt.multiClickInterval") as? Int ?: 500).toLong() }
+    return this
+        .pointerHoverIcon(PointerIcon.Hand)
+        .pointerInput(state) {
+            var last = 0L
+            var clicks = 0
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                val now = System.currentTimeMillis()
+                clicks = if (now - last <= interval) clicks + 1 else 1
+                last = now
+                val up = waitForUpOrCancellation()
+                if (up != null) {
+                    zoneHeadingClicked(model, state, clicks)
+                    if (clicks >= 2) clicks = 0
+                }
+            }
+        }
+        .semantics { onClick(label = "Double-click to open all $state tasks") { false } }
+        .testTag("graph:zone")
+}
+
 /** The whole graph: zone headings and separators, then the edges, then the cards on top. */
 @Composable
 internal fun TaskGraphCanvas(
@@ -224,7 +265,9 @@ internal fun TaskGraphCanvas(
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:canvas")) {
         graph.zones.forEachIndexed { i, z ->
             val r = g.zoneRect(z.first_slot, z.last_slot)
-            ZoneHeading(z.state, "${z.title} ${z.count}", Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).testTag("graph:zone:$i"))
+            Box(Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).zoneHeadingDoubleClick(model, z.state)) {
+                ZoneHeading(z.state, "${z.title} ${z.count}", Modifier.fillMaxWidth().testTag("graph:zone:$i"))
+            }
             if (i > 0) {
                 val rule = g.zoneRule(z.first_slot)
                 Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border))

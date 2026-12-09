@@ -13,6 +13,7 @@ import androidx.compose.ui.test.filterToOne
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.onChildren
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
@@ -22,6 +23,11 @@ import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.*
 import mason.v1.GraphEdge
+import mason.v1.SidebarSection
+import mason.v1.SidebarView
+import mason.v1.TaskRow
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import mason.v1.GraphNode
 import mason.v1.GraphZone
 import mason.v1.TaskGraphView
@@ -237,5 +243,44 @@ class TaskGraphPageTest {
         val model = withCells()
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, scale = 1.5, model = model) { model.go(Page.Task(it)) } } }
         onNodeWithTag("graph:card:2:count", useUnmergedTree = true).assertExists()
+    }
+
+    private fun zoneModel(n: Int, connected: Boolean = true): MonitorModel {
+        val m = MonitorModel()
+        m.connected = connected
+        m.taskGraph = view()
+        m.sidebar = SidebarView(sections = listOf("queued", "developing", "failed", "landed").map { st ->
+            SidebarSection(state = st, title = st, count = n, rows = (0 until n).map { TaskRow(id = 100L + it, key = "#${100 + it}", title = "t", project = "web", state = st) })
+        })
+        return m
+    }
+
+    @Test fun zoneHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads() {
+        val states = listOf("exploring", "developing", "testing", "review", "landing", "proposed", "failed", "landed")
+        for (n in listOf(0, 1, 3)) for (connected in listOf(true, false)) for (st in states) {
+            val tile = zoneModel(n, connected); tile.tileDoubleClicked(st)
+            val heading = zoneModel(n, connected); zoneHeadingClicked(heading, st, 2)
+            assertEquals(tile.page, heading.page, "$st n=$n connected=$connected")
+            val single = zoneModel(n, connected); zoneHeadingClicked(single, st, 1)
+            assertEquals(Page.Home, single.page, "$st single click")
+        }
+        val one = zoneModel(1); zoneHeadingClicked(one, "developing", 2)
+        assertEquals(Page.Task(100), one.page)
+        val none = zoneModel(0); zoneHeadingClicked(none, "failed", 2)
+        assertEquals(Page.Home, none.page)
+    }
+
+    @Test fun doubleClickOnTheDevelopingHeadingOpensItsPage() = runComposeUiTest {
+        val model = zoneModel(3)
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, model = model) { model.go(Page.Task(it)) } } }
+        onAllNodesWithTag("graph:zone")[1].performMouseInput { doubleClick() }
+        assertEquals(Page.Section("developing"), model.page)
+    }
+
+    @Test fun singleClickOnTheDevelopingHeadingChangesNothing() = runComposeUiTest {
+        val model = zoneModel(3)
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, model = model) { model.go(Page.Task(it)) } } }
+        onAllNodesWithTag("graph:zone")[1].performMouseInput { click() }
+        assertEquals(Page.Home, model.page)
     }
 }

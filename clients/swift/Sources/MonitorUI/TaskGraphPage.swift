@@ -197,6 +197,7 @@ struct TaskGraphCanvas: View {
                 let r = g.zoneRect(first: Int(z.firstSlot), last: Int(z.lastSlot))
                 ZoneHeading(state: z.state, text: zoneHeadingLabel(z.title, z.count))
                     .frame(width: r.width, height: r.height, alignment: .topLeading)
+                    .modifier(ZoneHeadingTap(model: model, state: z.state))
                     .offset(x: r.minX, y: r.minY)
                 if i > 0 {
                     separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: Int(z.firstSlot)), width: size.width - m, height: 1)
