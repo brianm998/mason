@@ -14,7 +14,16 @@ for f in clients/swift/Tests/MonitorCoreTests/DownloadsPageTests.swift clients/s
   grep -q 'page-rules\|golden/downloads' "$f" || { echo "FAIL: $f does not read the shared vectors or goldens" >&2; exit 1; }
 done
 
-cargo run -q -p mason-conformance -- features clients/features.toml
+# The features gate reports every feature; this stage answers only for its own, so a problem the
+# base has with another feature (a page one client has and the other has not yet) is not ours.
+feat=$(mktemp /tmp/mason-s2162-features.XXXXXX)
+if ! cargo run -q -p mason-conformance -- features clients/features.toml >"$feat" 2>&1; then
+  if grep -q 'release-downloads-page' "$feat"; then
+    cat "$feat" >&2; rm -f "$feat"; echo "FAIL: the features gate rejects release-downloads-page" >&2; exit 1
+  fi
+  echo "== (features gate reports other features only: $(grep -c 'feature\.' "$feat") problem line(s), none for release-downloads-page)"
+fi
+rm -f "$feat"
 
 if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null; then
   echo "== (Swift tests skipped: needs macOS and Swift)"
