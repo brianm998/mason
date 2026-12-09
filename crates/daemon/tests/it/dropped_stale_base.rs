@@ -29,8 +29,8 @@ fn commit(cwd: &Path, file: &str, body: &str) {
 }
 
 const START: &str = "one\ntwo\nthree\n";
-const WITH: &str = "one\ntwo\nlanded_a\nlanded_b\nlanded_c\nthree\n";
-const REMOVED: &str = "one\ntwo\nlanded_c\nthree\n";
+const WITH: &str = "one\ntwo\nlanded_a\nlanded_b\nthree\nlanded_c\n";
+const REMOVED: &str = "one\ntwo\nthree\nlanded_c\n";
 
 /// Base adds three lines, the branch merges; base removes two of them, the branch merges; base
 /// restores those. `resolution` is what the branch's merge of the first commit leaves of
