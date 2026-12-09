@@ -25,6 +25,7 @@ struct TaskGraphCard: View {
     @Environment(\.theme) var theme
     let node: Mason_V1_GraphNode
     let showProject: Bool
+    var open: (UInt64) -> Void = { _ in }
 
     var body: some View {
         let tone = GraphTone(status: node.status)
@@ -45,9 +46,9 @@ struct TaskGraphCard: View {
                 .offset(x: TaskGraphGeometry.cardWidth - 12, y: 6)
         }
         .frame(width: TaskGraphGeometry.cardWidth, height: TaskGraphGeometry.cardHeight)
-        .hint(node.statusText.isEmpty ? node.title : node.statusText)
+        .graphHoverPanel(node: node, open: open)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(node.key) \(node.title). \(node.statusText)")
+        .accessibilityLabel(GraphHoverPanel(node).accessibilityLabel(key: node.key))
         .accessibilityIdentifier("graph:card:\(node.id)")
     }
 }
@@ -146,7 +147,7 @@ struct TaskGraphCanvas: View {
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
             ForEach(graph.nodes, id: \.id) { n in
                 let r = g.cardRect(n)
-                Button { open(n.id) } label: { TaskGraphCard(node: n, showProject: showProject) }
+                Button { open(n.id) } label: { TaskGraphCard(node: n, showProject: showProject, open: open) }
                     .buttonStyle(.plain)
                     .offset(x: r.minX, y: r.minY)
             }
