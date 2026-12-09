@@ -247,7 +247,7 @@ mason: command-line client for the MASON pipeline
   mason lan status                    whether LAN access is on, its port and certificate fingerprint
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
-  mason provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME
+  mason provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload
                                       the provider accounts in the owner's order; changes apply without a restart
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
@@ -753,7 +753,17 @@ fn main() {
     if cmd == "provider"
         && !matches!(
             a.rest.first().map(String::as_str),
-            Some("pause" | "resume" | "stats" | "list" | "order" | "add" | "remove" | "adapters")
+            Some(
+                "pause"
+                    | "resume"
+                    | "stats"
+                    | "list"
+                    | "order"
+                    | "add"
+                    | "remove"
+                    | "reload"
+                    | "adapters"
+            )
         )
     {
         exit(provider_test::run(
@@ -1976,7 +1986,7 @@ fn main() {
         "provider"
             if matches!(
                 a.peek_pos(),
-                Some("list" | "order" | "add" | "remove" | "adapters")
+                Some("list" | "order" | "add" | "remove" | "reload" | "adapters")
             ) =>
         {
             let rest = std::mem::take(&mut a.rest);

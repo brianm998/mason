@@ -100,6 +100,11 @@ fn commit(d: &Arc<Daemon>, text: &str) -> Result<Vec<Account>, ApiError> {
 
 /// Read `providers.toml` again, as after an edit by hand, and make the accounts live.
 pub fn reload(d: &Arc<Daemon>) -> Result<usize, ApiError> {
+    reload_as(d, "")
+}
+
+/// [`reload`] for the route: the same, and recorded as an owner intervention by `who`.
+pub fn reload_as(d: &Arc<Daemon>, who: &str) -> Result<usize, ApiError> {
     let _g = EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let accounts = providers::load(&d.cfg.config_dir).map_err(bad)?;
     let rcfg = crate::sched::load_resource_cfg(&d.cfg.config_dir).map_err(bad)?;
@@ -108,6 +113,16 @@ pub fn reload(d: &Arc<Daemon>) -> Result<usize, ApiError> {
     d.broker
         .sync_llm_accounts(&accounts, d.cfg.max_concurrent as u32);
     d.poke();
+    if !who.is_empty() {
+        crate::attention::intervene(
+            d,
+            "provider_reload",
+            None,
+            who,
+            &format!("reloaded providers.toml ({} accounts)", accounts.len()),
+            "",
+        );
+    }
     Ok(accounts.len())
 }
 
