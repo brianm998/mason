@@ -3698,6 +3698,7 @@ mod section_order_tests {
             landed: None,
             explored: false,
             blockers: BTreeSet::new(),
+            needed: BTreeSet::new(),
             not_before: None,
             paused: false,
             failures: 0,
