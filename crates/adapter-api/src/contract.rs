@@ -455,6 +455,12 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "file": {"type": "string"}, "line": {"type": "string"}, "reason": {"type": "string"}},
                     "required": ["file", "line", "reason"]},
                     "description": "Lines the base branch landed that your change removes on purpose, each with a reason. Landing sends a task back when a merge with the base dropped a landed line that is not listed here."},
+                "follow_up": {"type": "object", "properties": {
+                    "project": {"type": "string", "description": "The project whose protected file needs the edit"},
+                    "file": {"type": "string", "description": "The protected file, relative to that project's repository"},
+                    "change": {"type": "string", "description": "The edit to make, up to 1000 characters"}},
+                    "required": ["project", "file", "change"],
+                    "description": "Only when this change lands a key or setting that is useless until a protected file is edited in a later step (a file under .mason/): MASON files that edit as a proposed task for the project when this task lands."},
                 "tried": tried_schema(TRIED_DESCRIPTION)
             }),
             &["summary", "head"],
@@ -2120,6 +2126,7 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
                 }
             }
             removes(a, &mut p);
+            follow_up(a, &mut p);
             tried(a, &mut p);
             change_criteria(a, &mut p);
         }
@@ -3426,9 +3433,39 @@ fn removes(a: &Value, p: &mut Vec<String>) {
     }
 }
 
+/// The optional `follow_up` of a submission: `{project, file, change}`, all non-empty strings.
+fn follow_up(a: &Value, p: &mut Vec<String>) {
+    match a.get("follow_up") {
+        None | Some(Value::Null) => {}
+        Some(v @ Value::Object(_)) => {
+            for (k, max) in [("project", 100), ("file", 300), ("change", 1000)] {
+                let mut q = vec![];
+                text(v, k, max, &mut q);
+                p.extend(q.into_iter().map(|m| format!("follow_up.{m}")));
+            }
+        }
+        Some(_) => p.push("follow_up: must be an object {project, file, change}".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_follow_up_is_optional_and_needs_project_file_and_change() {
+        let base = json!({"summary": "s", "head": "0123abc"});
+        assert!(validate("submit_change", &base).is_ok());
+        let mut ok = base.clone();
+        ok["follow_up"] = json!({"project": "star", "file": ".mason/landing.toml", "change": "json_union = [\"x\"]"});
+        assert!(validate("submit_change", &ok).is_ok());
+        let mut bad = base.clone();
+        bad["follow_up"] = json!({"project": "star", "file": ".mason/landing.toml"});
+        let why = validate("submit_change", &bad).unwrap_err().join("\n");
+        assert!(why.contains("follow_up.change"), "{why}");
+        bad["follow_up"] = json!("later");
+        assert!(validate("submit_change", &bad).is_err());
+    }
 
     #[test]
     fn a_close_needs_its_kind_and_evidence_and_is_an_explore_terminal() {

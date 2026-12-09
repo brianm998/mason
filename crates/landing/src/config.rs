@@ -302,7 +302,8 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     (num.is_empty() && any).then(|| Duration::from_secs(total))
 }
 
-const TOP: &[&str] = &[
+/// Every top-level key of a `landing.toml` this build parses.
+pub const TOP: &[&str] = &[
     "mode",
     "base",
     "window",
