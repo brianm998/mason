@@ -106,6 +106,7 @@ pub mod net;
 pub mod newproject;
 pub mod newproject_assess;
 pub mod newproject_steps;
+pub mod newproject_tasks;
 pub mod newtests;
 pub mod node_build;
 pub mod node_builddirs;

@@ -4543,6 +4543,58 @@ async fn newproject_assess(
         .map_err(|(c, e)| fail(code(c), e))
 }
 
+/// `GET /newproject/{id}/tasks`: the proposed starter tasks.
+async fn newproject_tasks(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "see a new project's starter tasks")?;
+    crate::newproject_tasks::show(&d, id)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /newproject/{id}/tasks/{n}`: the owner edits (`title`, `body`) or removes (`remove`)
+/// proposed task `n`.
+async fn newproject_task_edit(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path((id, n)): Path<(u64, usize)>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "edit a new project's starter tasks")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_tasks::edit(&d2, id, n, &b))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /newproject/{id}/tasks/approve {keys?}`: file the approved starter tasks (owner only).
+async fn newproject_tasks_approve(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    body: Option<Json<Value>>,
+) -> Res {
+    owner_only(
+        &d,
+        &who_of(&headers),
+        "approve a new project's starter tasks",
+    )?;
+    let b = body.map_or(Value::Null, |Json(b)| b);
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_tasks::approve(&d2, id, &b))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, v)| (code(c), Json(v)))
+}
+
 /// `GET /newproject/{id}/steps`: the setup steps with each one's state and last check.
 async fn newproject_steps(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6533,6 +6585,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/newproject/{id}/create", post(newproject_create))
         .route("/newproject/{id}/assess", post(newproject_assess))
         .route("/newproject/{id}/steps", get(newproject_steps))
+        .route("/newproject/{id}/tasks", get(newproject_tasks))
+        .route(
+            "/newproject/{id}/tasks/approve",
+            post(newproject_tasks_approve),
+        )
+        .route("/newproject/{id}/tasks/{n}", post(newproject_task_edit))
         .route("/newproject/{id}/steps/{n}", post(newproject_step_mark))
         .route("/sessions/review", post(review_session_open))
         .route("/sessions/review/draft", get(review_session_draft))
