@@ -290,6 +290,26 @@ pub fn audit(
     result: &str,
     deliberate: &[Removal],
 ) -> Result<Vec<Dropped>, GitError> {
+    audit_since(
+        repo, merge_base, base, task, later_base, None, result, deliberate,
+    )
+}
+
+/// [`audit`] that also excuses what the base removed between `base` and `last_merged`, the
+/// newest base commit the task's branch has merged (#2132). A line the base removed and
+/// later restored is in `base` and in the tip, yet a branch that merged the removal and not
+/// the restore lacks it: the base took it, not the task.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_since(
+    repo: &Path,
+    merge_base: &str,
+    base: &str,
+    task: &str,
+    later_base: Option<&str>,
+    last_merged: Option<&str>,
+    result: &str,
+    deliberate: &[Removal],
+) -> Result<Vec<Dropped>, GitError> {
     let added = parse_diff(&diff_text(repo, &format!("{merge_base}..{base}"))?).added;
     if added.is_empty() {
         return Ok(vec![]);
@@ -297,6 +317,11 @@ pub fn audit(
     let mut removed = parse_diff(&diff_text(repo, &format!("{merge_base}..{task}"))?).removed;
     if let Some(tip) = later_base {
         for (f, s) in parse_diff(&diff_text(repo, &format!("{base}..{tip}"))?).removed {
+            removed.entry(f).or_default().extend(s);
+        }
+    }
+    if let Some(last) = last_merged {
+        for (f, s) in parse_diff(&diff_text(repo, &format!("{base}..{last}"))?).removed {
             removed.entry(f).or_default().extend(s);
         }
     }
