@@ -129,6 +129,14 @@ fn run(d: &Arc<Daemon>, task: TaskId, card: &Card, hash: &str, failure: bool) {
     // The review-cap card lists "land it now" among its options: its topics are read without them,
     // and the answer is limited to "one more round" by `attention`.
     let capped = card.key == crate::reviewcap::KEY;
+    if card.key == crate::task_budget::KEY {
+        return escalate(
+            d,
+            task,
+            card,
+            "no session was run: a task over its budget is the owner's call",
+        );
+    }
     if let Some(why) = crate::triageguard::question_refusal(card, !failure && !capped) {
         return escalate(d, task, card, &format!("no session was run: {why}"));
     }

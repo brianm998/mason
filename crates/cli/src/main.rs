@@ -123,6 +123,7 @@ mason: command-line client for the MASON pipeline
   mason task explore-anyway <id>      explore after all, even if it skipped exploring
   mason task override <id> <key> <value>
   mason task priority <id> urgent|high|normal|low   owner only; re-ranks its waiting requests
+  mason task budget <id> [--raise]    the task's LLM use against its limits; --raise (owner only) doubles them and lets a held task go on
   mason task update-priority <id> urgent|normal   owner only; urgent: its landing takes the daemon's own update over at once
   mason task answer <id> <option number | 1,3 | text> [--context TEXT] [--steps-file F] [--card HASH] [--as NAME]
                                       answer the open question or a failed task's diagnosis card (a multi-select card takes 1,3);
@@ -4297,6 +4298,9 @@ fn main() {
                     for l in t["blocked"].as_array().into_iter().flatten() {
                         println!("  network   {}", l.as_str().unwrap_or(""));
                     }
+                    if t["task_budget"].is_object() {
+                        print_budget(t["id"].as_u64().unwrap_or(0), &t["task_budget"]);
+                    }
                     for l in t["send_backs"].as_array().into_iter().flatten() {
                         println!("  send-backs {}", l.as_str().unwrap_or(""));
                     }
@@ -5101,6 +5105,18 @@ fn main() {
                         "Task #{id}: priority {level} ({} waiting request(s) re-ranked)",
                         r["reranked"]
                     );
+                }
+                "budget" => {
+                    let id = task_id(&mut a);
+                    let raise = a.flag("--raise");
+                    finish(&a);
+                    let r = if raise {
+                        act_as_owner();
+                        or_die(d.call("POST", &format!("/tasks/{id}/budget"), None))
+                    } else {
+                        or_die(d.call("GET", &format!("/tasks/{id}/budget"), None))
+                    };
+                    print_budget(id, &r);
                 }
                 "update-priority" => {
                     let id = task_id(&mut a);
@@ -6363,4 +6379,31 @@ mod owner_steps_tests {
         );
         assert!(text.contains("2) on coordinator: mason update"), "{text}");
     }
+}
+
+/// The task's LLM use against its limits (task 2171).
+fn print_budget(id: u64, b: &Value) {
+    let line = |name: &str, used: &Value, max: &Value| {
+        let m = max.as_u64().unwrap_or(0);
+        if m == 0 {
+            println!("  budget    {name}: {used} (no limit)");
+        } else {
+            println!("  budget    {name}: {used} of {m}");
+        }
+    };
+    println!(
+        "Task #{id} budget{}{}",
+        match b["raises"].as_u64().unwrap_or(0) {
+            0 => String::new(),
+            n => format!(" (raised {n}x)"),
+        },
+        if b["held"].as_bool() == Some(true) {
+            ", held for the owner"
+        } else {
+            ""
+        }
+    );
+    line("sessions", &b["sessions"], &b["max_sessions"]);
+    line("fresh tokens", &b["fresh_tokens"], &b["max_fresh_tokens"]);
+    line("total tokens", &b["total_tokens"], &b["max_total_tokens"]);
 }

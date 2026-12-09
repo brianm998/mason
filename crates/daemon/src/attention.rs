@@ -420,6 +420,13 @@ fn answer_inner(
                 .into(),
         ));
     }
+    // The per-task budget card (task 2171) is the owner's: neither triage nor the clock answers.
+    if actor != Actor::Owner && card.key == crate::task_budget::KEY {
+        return Err((
+            403,
+            "the per-task budget card is the owner's to answer".into(),
+        ));
+    }
     if actor == Actor::Triage {
         triage_may_answer(&card, &text, diagnosis.as_ref(), picked)?;
     }
@@ -527,6 +534,30 @@ fn answer_inner(
             return Ok(stored);
         }
     }
+    // The per-task budget card: "cancel" cancels; any other answer raises the limit and the
+    // task resumes in the category it was held in.
+    if crate::task_budget::pending(d, task, &card.key) {
+        if picked == Some(crate::task_budget::CANCEL_OPTION) {
+            record(d, &card.ask);
+            d.emit(EventKind::Canceled {
+                task,
+                delete_branch: false,
+            })
+            .map_err(|e| match e {
+                StoreError::Rejected(r) => (409, format!("not allowed: {r:?}")),
+                other => (500, other.to_string()),
+            })?;
+            crate::task_budget::released(d, task);
+            intervened(d);
+            return Ok(stored);
+        }
+        if crate::task_budget::raised(d, task).as_deref() == Some("Exploring") {
+            step = def
+                .first_in(State::Exploring)
+                .map(|s| s.name.clone())
+                .unwrap_or(step);
+        }
+    }
     record(d, &card.ask);
     d.emit(EventKind::Answered {
         task,
@@ -586,13 +617,72 @@ fn remember_by(d: &Daemon, task: TaskId, ask: &str, answer: &str, by: &str) {
     use std::io::Write;
     let dir = d.cfg.task_dir(task.0);
     let _ = std::fs::create_dir_all(&dir);
+    let entry = format!("You asked: {ask}\n{by} answered: {answer}\n");
+    // The same Q/A is kept once (task 2170).
+    if std::fs::read_to_string(dir.join("decisions.txt")).is_ok_and(|t| t.contains(&entry)) {
+        return;
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("decisions.txt"))
     {
-        let _ = writeln!(f, "You asked: {ask}\n{by} answered: {answer}\n");
+        let _ = writeln!(f, "{entry}");
     }
+}
+
+/// What an acknowledgement of an earlier answer starts with.
+pub const ACK_PREFIX: &str = "(acknowledged, not asked again) ";
+
+/// An answer without any acknowledgement prefix: the owner's own words.
+pub fn strip_ack(answer: &str) -> &str {
+    let mut a = answer;
+    while let Some(rest) = a.strip_prefix(ACK_PREFIX) {
+        a = rest;
+    }
+    a
+}
+
+/// The most `decisions.txt` a develop prompt includes.
+pub const DECISIONS_PROMPT_MAX: usize = 32 * 1024;
+
+/// `text` limited to its last [`DECISIONS_PROMPT_MAX`] bytes, with a note when older ones are cut.
+pub fn trim_decisions(text: &str) -> String {
+    if text.len() <= DECISIONS_PROMPT_MAX {
+        return text.to_string();
+    }
+    let mut cut = text.len() - DECISIONS_PROMPT_MAX;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!(
+        "(older decisions were trimmed; only the last {} KB follow)\n{}",
+        DECISIONS_PROMPT_MAX / 1024,
+        &text[cut..]
+    )
+}
+
+/// How many acknowledgements of `key` the task has had since the owner's last real answer.
+pub fn acks_since_answer(d: &Daemon, task: TaskId, key: &str) -> u32 {
+    let Ok(w) = d.world() else { return 0 };
+    let mut n = 0;
+    for x in w.decisions.values().filter(|x| x.task == task) {
+        let Some(a) = x.answer.as_deref() else {
+            continue;
+        };
+        if a.starts_with(ACK_PREFIX) {
+            let same = serde_json::from_str::<Value>(&x.question)
+                .ok()
+                .and_then(|v| Card::from_json(&v))
+                .is_some_and(|c| c.key == key);
+            if same {
+                n += 1;
+            }
+        } else {
+            n = 0;
+        }
+    }
+    n
 }
 
 fn decisions_len(d: &Daemon, task: TaskId) -> u64 {
@@ -2047,5 +2137,25 @@ mod tests {
         ));
         let s = check(&more, NOW - 90 * MIN, &[], 30 * MIN).unwrap();
         assert_eq!(s.tasks, vec![TaskId(8)]);
+    }
+}
+
+#[cfg(test)]
+mod reask_tests {
+    use super::*;
+
+    #[test]
+    fn acknowledgements_do_not_nest() {
+        let once = format!("{ACK_PREFIX}{ACK_PREFIX}One hour");
+        assert_eq!(strip_ack(&once), "One hour");
+    }
+
+    #[test]
+    fn a_prompt_includes_at_most_the_cap_of_a_huge_decisions_file() {
+        let big = "x".repeat(1024 * 1024);
+        let t = trim_decisions(&big);
+        assert!(t.len() < DECISIONS_PROMPT_MAX + 200);
+        assert!(t.starts_with("(older decisions were trimmed"));
+        assert_eq!(trim_decisions("small"), "small");
     }
 }
