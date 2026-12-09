@@ -228,7 +228,13 @@ final class TaskGraphScaleSnapshotTests: XCTestCase {
     }
 
     func testVerticalGraphIsTallerThanWideWithQueuedAboveDeveloping() throws {
-        let v = fixture()
+        var v = fixture()
+        // A longer run of slots, as a real graph has.
+        for i in 3..<9 {
+            var n = v.nodes[0]; n.id = UInt64(10 + i); n.key = "#\(10 + i)"; n.slot = UInt32(i); n.lane = 0
+            v.nodes.append(n)
+        }
+        v.zones[1].lastSlot = 8
         let g = TaskGraphGeometry(v, vertical: true)
         let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, vertical: true).background(Color.white)))
         XCTAssertEqual(CGFloat(rep.pixelsHigh), g.canvasSize.height.rounded(.up), accuracy: 1)

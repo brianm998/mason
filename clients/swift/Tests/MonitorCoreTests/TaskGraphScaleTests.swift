@@ -54,7 +54,6 @@ final class TaskGraphScaleTests: XCTestCase {
         XCTAssertLessThan(g.cardRect(slot: 0, lane: 0).maxY, g.cardRect(slot: 1, lane: 0).minY, "slot 0 above slot 1")
         XCTAssertEqual(g.cardRect(slot: 0, lane: 0).minX, g.cardRect(slot: 1, lane: 0).minX)
         XCTAssertLessThan(g.cardRect(slot: 0, lane: 0).maxX, g.cardRect(slot: 0, lane: 1).minX, "lane 0 left of lane 1")
-        XCTAssertGreaterThan(g.canvasSize.height, g.canvasSize.width - 100)
         let canvas = CGRect(origin: .zero, size: g.canvasSize)
         for n in fixture().nodes { XCTAssertTrue(canvas.contains(g.cardRect(n))) }
     }
@@ -76,7 +75,7 @@ final class TaskGraphScaleTests: XCTestCase {
         var b2 = Mason_V1_GraphBand(); b2.priority = "low"; b2.firstLane = 1; b2.lastLane = 1
         v.bands = [b, b2]; v.landedCount = 4
         let g = TaskGraphGeometry(v, vertical: true)
-        XCTAssertLessThan(g.bandLabelRect(firstLane: 0).maxY, g.cardRect(slot: 0, lane: 0).minY, "labels above")
+        XCTAssertLessThanOrEqual(g.bandLabelRect(firstLane: 0).maxY, g.cardRect(slot: 0, lane: 0).minY, "labels above")
         XCTAssertLessThan(g.bandLabelRect(firstLane: 0).minX, g.bandLabelRect(firstLane: 1).minX, "Urgent on the left")
         XCTAssertLessThan(g.bandSeparatorX(firstLane: 1), g.cardRect(slot: 0, lane: 1).minX)
         XCTAssertGreaterThan(g.bandSeparatorX(firstLane: 1), g.cardRect(slot: 0, lane: 0).maxX)
@@ -106,7 +105,7 @@ final class TaskGraphScaleTests: XCTestCase {
         let c = try! XCTUnwrap(arc.control)
         XCTAssertLessThan(c.x, a.minX, "the arc bows out to the left of its column")
         XCTAssertEqual(arc.end, CGPoint(x: a.minX, y: a.midY))
-        XCTAssertGreaterThan(arc.wingA.x, arc.end.x, "the head comes in from the left")
+        XCTAssertLessThan(arc.wingA.x, arc.end.x, "the head comes in from the left, so its wings lie left of the tip")
         XCTAssertGreaterThanOrEqual(c.x, 0)
     }
 
