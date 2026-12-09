@@ -206,7 +206,7 @@ const NO_SESSION: &str = "no session started";
 pub const NO_SESSION_COOLDOWN_MS: u64 = 10 * 60 * 1000;
 
 /// Whether `r` is a "no session started" wait that has stood past the cooldown at `now`.
-fn stale_no_session(r: &mason_store::RecoveryRow, now: u64) -> bool {
+pub fn stale_no_session(r: &mason_store::RecoveryRow, now: u64) -> bool {
     r.decision == "waiting"
         && r.why.starts_with(NO_SESSION)
         && now.saturating_sub(r.at_ms) >= NO_SESSION_COOLDOWN_MS

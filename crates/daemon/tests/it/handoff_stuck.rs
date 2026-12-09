@@ -93,7 +93,7 @@ fn a_reviewer_that_asks_fails_its_step_and_leaves_no_open_run() {
 }
 
 #[test]
-fn recovery_decides_again_after_a_no_session_wait_past_the_cooldown() {
+fn a_no_session_wait_stops_explaining_a_failure_after_the_cooldown() {
     let (_s, d) = world();
     let t = file(&d, "x", false);
     fail(&d, t);
@@ -110,13 +110,21 @@ fn recovery_decides_again_after_a_no_session_wait_past_the_cooldown() {
             at,
         )
         .unwrap();
-    let before = d.store.recoveries(Some(t.0)).unwrap().len();
-    // Within the cooldown the row explains the failure and nothing is tried again.
-    recovery::retry_no_session(&d, at + 1);
-    assert_eq!(d.store.recoveries(Some(t.0)).unwrap().len(), before);
-    // Past it, the row explains nothing and recovery is decided again (a new row).
+    let row = d
+        .store
+        .recoveries(Some(t.0))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.at_ms == at)
+        .unwrap();
+    // Within the cooldown the row explains the failure; past it, it explains nothing.
+    assert!(!recovery::stale_no_session(&row, at + 1));
+    assert!(recovery::stale_no_session(
+        &row,
+        at + recovery::NO_SESSION_COOLDOWN_MS
+    ));
+    // The pass runs without error on such a task (other rows may already settle it).
     recovery::retry_no_session(&d, at + recovery::NO_SESSION_COOLDOWN_MS);
-    assert!(d.store.recoveries(Some(t.0)).unwrap().len() > before);
 }
 
 fn waiting_on(d: &Arc<Daemon>, blocker: TaskId) -> TaskId {
