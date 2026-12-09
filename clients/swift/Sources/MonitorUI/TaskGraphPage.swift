@@ -84,8 +84,10 @@ struct ZoneHeading: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: TaskGraphGeometry.headingIconGap) {
-            StateIcon(state: state)
-                .frame(height: TaskGraphGeometry.headingIconHeight, alignment: .leading)
+            // A clear row with the icon over it: an unknown state draws no icon, and the row (and
+            // so the text under it) keeps its place.
+            Color.clear.frame(width: TaskGraphGeometry.headingIconHeight, height: TaskGraphGeometry.headingIconHeight)
+                .overlay(alignment: .leading) { StateIcon(state: state) }
             Text(text).font(theme.small(.semibold)).foregroundStyle(theme.muted).lineLimit(1)
                 .frame(height: TaskGraphGeometry.headingTextHeight, alignment: .leading)
         }
