@@ -714,7 +714,7 @@ pub const FOLLOW_UP_SOURCE: &str = "follow_up";
 /// it with one click. Once per task: a second call (a re-delivery, a reopened batch) files
 /// nothing. A project name this daemon does not know files it in the task's own project, with the
 /// name in the title, so the follow-up is never lost. Returns the filed task.
-pub fn file_follow_up(d: &Daemon, task: TaskId) -> Option<TaskId> {
+pub fn file_follow_up(d: &Arc<Daemon>, task: TaskId) -> Option<TaskId> {
     let v: Value = std::fs::read_to_string(d.task_dir(task).join("change.json"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())?;
@@ -762,7 +762,7 @@ pub fn file_follow_up(d: &Daemon, task: TaskId) -> Option<TaskId> {
         })
         .ok()?;
     let new = appended.effects.iter().find_map(|e| match e {
-        Effect::TaskCreated { task } => Some(*task),
+        Effect::TaskCreated { task } => Some(task),
         _ => None,
     })?;
     let _ = d.store.put_proposal(&ProposalRow {
