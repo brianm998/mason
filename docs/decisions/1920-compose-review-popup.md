@@ -1,0 +1,3 @@
+# 1920: the Compose wand opens the same review popup
+
+The Compose monitor's wand opens a popup with a Review tab (default) and a Quick idea tab, with the same identifiers and texts as the Swift popup (decision 1911): the draft from `GET /sessions/review/draft` in an editable field, the account/model/effort menu from `GET /sessions/choices`, and nothing sent until Start, which calls `POST /sessions/review` and opens the chat. The chat's `ChatPicker` became the shared `ChoiceMenu`. Android phone does not use this popup (its own top bar has no agent sessions). `review-popup` is `done` for Compose in `clients/features.toml`.

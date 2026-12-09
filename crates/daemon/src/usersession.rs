@@ -1239,7 +1239,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         if s.adapter_session.is_empty() && s.turns == 0 {
             owned_text = format!(
                 "{}\n\n# The owner writes\n{text}",
-                crate::release_setup::seed(&project)
+                crate::release_setup::seed(d, &project)
             );
         }
         crate::release_setup::contract(d, id, s.turns)
