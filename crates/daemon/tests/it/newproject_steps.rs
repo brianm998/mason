@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
+// Unix-only: the chmod checks use std::os::unix permissions (PermissionsExt::from_mode).
 
 //! Setup steps of a New Project session (task 2115): the agent proposes them, the owner ticks
 //! them, the daemon runs each step's read-only check, and Create waits for the checked ones. The
