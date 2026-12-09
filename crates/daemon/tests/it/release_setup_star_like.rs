@@ -59,7 +59,7 @@ const FINDINGS: &[Finding] = &[
             },
             Evidence {
                 path: ".github/workflows/ios-release.yml",
-                line: 15,
+                line: 16,
                 snippet: "draft: true",
             },
         ],
