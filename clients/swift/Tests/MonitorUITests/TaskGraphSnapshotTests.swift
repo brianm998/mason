@@ -105,4 +105,44 @@ final class TaskGraphSnapshotTests: XCTestCase {
     func testEmptyGraphSaysSo() {
         XCTAssertNotNil(render(TaskGraphStripContent(graph: nil).frame(width: 300)))
     }
+
+    // PROBES (temporary)
+    private func canvasRep() -> NSBitmapImageRep? { render(TaskGraphCanvas(graph: fixture()).background(Color.white)) }
+    private func stripRep() -> NSBitmapImageRep? { render(TaskGraphStripContent(graph: fixture()).frame(width: 400).background(Color.white)) }
+    func testProbe01CanvasRenders() { XCTAssertNotNil(canvasRep()) }
+    func testProbe02CanvasWidth436() { XCTAssertEqual(canvasRep()?.pixelsWide, 436) }
+    func testProbe03CanvasHeight() { XCTAssertEqual(canvasRep()?.pixelsHigh, Int(TaskGraphGeometry(fixture()).canvasSize.height.rounded(.up))) }
+    func testProbe04Card2NotWhite() {
+        let r = TaskGraphGeometry(fixture()).cardRect(slot: 1, lane: 0)
+        XCTAssertFalse(close(rgb(canvasRep()!, CGPoint(x: r.minX + 4, y: r.maxY - 4)), [1, 1, 1], tol: 0.05))
+    }
+    func testProbe05Card2Loose() {
+        let r = TaskGraphGeometry(fixture()).cardRect(slot: 1, lane: 0)
+        XCTAssertTrue(close(rgb(canvasRep()!, CGPoint(x: r.minX + 4, y: r.maxY - 4)), expected(theme.graph(.running)), tol: 0.3))
+    }
+    func testProbe06Card2Tight() {
+        let r = TaskGraphGeometry(fixture()).cardRect(slot: 1, lane: 0)
+        XCTAssertTrue(close(rgb(canvasRep()!, CGPoint(x: r.minX + 4, y: r.maxY - 4)), expected(theme.graph(.running)), tol: 0.02))
+    }
+    func testProbe07Card2CentreNotWhite() {
+        let r = TaskGraphGeometry(fixture()).cardRect(slot: 1, lane: 0)
+        XCTAssertFalse(close(rgb(canvasRep()!, CGPoint(x: r.midX, y: r.midY)), [1, 1, 1], tol: 0.05))
+    }
+    func testProbe08StripRenders() { XCTAssertNotNil(stripRep()) }
+    func testProbe09StripWidth() { XCTAssertEqual(stripRep()?.pixelsWide, 400) }
+    func testProbe10StripHeight() { XCTAssertEqual(stripRep()?.pixelsHigh, 48) }
+    func testProbe11StripNodeNotWhite() {
+        let r = TaskGraphStrip(fixture(), width: 400).rect(fixture().nodes[1])
+        XCTAssertFalse(close(rgb(stripRep()!, CGPoint(x: r.midX, y: r.midY)), [1, 1, 1], tol: 0.05))
+    }
+    func testProbe12StripNodeLoose() {
+        let r = TaskGraphStrip(fixture(), width: 400).rect(fixture().nodes[1])
+        XCTAssertTrue(close(rgb(stripRep()!, CGPoint(x: r.midX, y: r.midY)), expected(theme.graph(.running)), tol: 0.3))
+    }
+    func testProbe13CardAloneNotWhite() {
+        let rep = render(TaskGraphCard(node: fixture().nodes[1], showProject: false).background(Color.white))
+        XCTAssertFalse(close(rgb(rep!, CGPoint(x: 4, y: 40)), [1, 1, 1], tol: 0.05))
+    }
+    func testProbe14ExpectedIsGreenish() { XCTAssertGreaterThan(expected(theme.graph(.running))[1], expected(theme.graph(.running))[0]) }
+    func testProbe15RepIsOpaqueAtCorner() { XCTAssertTrue(close(rgb(canvasRep()!, CGPoint(x: 1, y: 1)), [1, 1, 1], tol: 0.01)) }
 }
