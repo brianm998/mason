@@ -1,0 +1,8 @@
+[
+  {"tag_name": "v0.4.3-19", "draft": true, "assets": []},
+  {"tag_name": "v0.4.2-18", "draft": true, "assets": []},
+  {"tag_name": "v0.4.2-17", "draft": false, "assets": [
+    {"name": "SHA256SUMS", "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.4.2-17/SHA256SUMS"}
+  ]},
+  {"tag_name": "v0.4.1", "draft": false, "assets": []}
+]

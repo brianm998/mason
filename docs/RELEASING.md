@@ -50,6 +50,13 @@ Built by `scripts/package/tarball.sh <target> [--out DIR]`, `deb.sh <target>` an
 4. Review the draft: all assets present, `SHA256SUMS` matches, installers start.
 5. Publish the release.
 
+### Tags
+
+A tag is `vX.Y.Z-B`, version and build number (`v0.4.2-17`); `vX.Y.Z` is still accepted.
+`scripts/release-version.sh` prints the version, and the build with `--build`. `mason update`
+picks the published release for its version, highest build first, and never a draft. See
+docs/releases/pilots/mason.md for the first run.
+
 ### Secrets
 
 Repository secrets for the signed macOS builds (copy them from the star repository's settings):
