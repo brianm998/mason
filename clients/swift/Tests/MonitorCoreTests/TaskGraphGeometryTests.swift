@@ -59,13 +59,17 @@ final class TaskGraphGeometryTests: XCTestCase {
         let a = g.cardRect(slot: 0, lane: 0), c = g.cardRect(slot: 2, lane: 1), b = g.cardRect(slot: 1, lane: 0)
         let straight = g.edge(from: a, to: c, arc: false)
         XCTAssertNil(straight.control)
-        XCTAssertEqual(straight.start, CGPoint(x: a.maxX, y: a.midY))
-        XCTAssertEqual(straight.end, CGPoint(x: c.minX, y: c.midY))
+        // The edge starts at the waiting task `c` and its head points into the blocker `a`.
+        XCTAssertEqual(straight.start, CGPoint(x: c.minX, y: c.midY))
+        XCTAssertEqual(straight.end, CGPoint(x: a.maxX, y: a.midY))
+        XCTAssertGreaterThan(straight.wingA.x, straight.end.x, "wings lie on the waiting side of the tip")
+        XCTAssertGreaterThan(straight.wingB.x, straight.end.x)
         let arc = g.edge(from: a, to: b, arc: true)
         let control = try! XCTUnwrap(arc.control)
         XCTAssertLessThan(control.y, a.minY, "the arc rises above the lane")
-        XCTAssertEqual(arc.start.y, a.minY)
-        XCTAssertEqual(arc.end, CGPoint(x: b.midX, y: b.minY))
+        XCTAssertEqual(arc.start, CGPoint(x: b.midX, y: b.minY))
+        XCTAssertEqual(arc.end, CGPoint(x: a.midX, y: a.minY), "the tip is on the blocker's top edge")
+        XCTAssertLessThan(arc.wingA.y, arc.end.y, "the head comes down into the blocker's top")
         XCTAssertEqual(g.edges(of: fixture()).count, 2)
     }
 
@@ -73,8 +77,25 @@ final class TaskGraphGeometryTests: XCTestCase {
         let g = TaskGraphGeometry(slotCount: 4, laneCount: 1)
         let left = g.cardRect(slot: 0, lane: 0), right = g.cardRect(slot: 3, lane: 0)
         let e = g.edge(from: right, to: left, arc: false)
-        XCTAssertEqual(e.start.x, right.minX)
-        XCTAssertEqual(e.end.x, left.maxX)
+        XCTAssertEqual(e.start.x, left.maxX)
+        XCTAssertEqual(e.end.x, right.minX, "the tip is on the blocker's left edge")
+        XCTAssertLessThan(e.wingA.x, e.end.x, "wings are on the waiting task's side")
+    }
+
+    func testBandsAndLandedCellMakeRoom() {
+        var v = fixture()
+        var b = Mason_V1_GraphBand(); b.priority = "high"; b.firstLane = 0; b.lastLane = 0; b.count = 4
+        var b2 = Mason_V1_GraphBand(); b2.priority = "low"; b2.firstLane = 1; b2.lastLane = 1; b2.count = 1
+        v.bands = [b, b2]; v.landedCount = 3
+        let g = TaskGraphGeometry(v)
+        let plain = TaskGraphGeometry(fixture())
+        XCTAssertEqual(g.cardRect(slot: 0, lane: 0).minX, plain.cardRect(slot: 0, lane: 0).minX + g.gutter)
+        XCTAssertGreaterThan(g.gutter, 0)
+        XCTAssertLessThan(g.bandLabelRect(firstLane: 1).maxX, g.cardRect(slot: 0, lane: 1).minX)
+        XCTAssertLessThan(g.bandSeparatorY(firstLane: 1), g.cardRect(slot: 0, lane: 1).minY)
+        XCTAssertGreaterThan(g.bandSeparatorY(firstLane: 1), g.cardRect(slot: 0, lane: 0).maxY)
+        XCTAssertGreaterThan(g.landedRect.minX, g.cardRect(slot: 3, lane: 0).maxX)
+        XCTAssertLessThanOrEqual(g.landedRect.maxX, g.canvasSize.width)
     }
 
     func testZoneRectsCoverTheirSlots() {
