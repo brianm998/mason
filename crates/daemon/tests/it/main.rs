@@ -125,6 +125,7 @@ mod net_outage;
 mod new_docs_no_smoke;
 mod newproject;
 mod newproject_assess;
+mod newproject_e2e;
 mod newproject_steps;
 mod newproject_tasks;
 mod nightly_no_narrow_gate;

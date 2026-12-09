@@ -54,7 +54,7 @@ pub(crate) fn call(
         })
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
@@ -68,15 +68,15 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// A GitHub API on loopback that knows `GET /user` and `POST /user/repos`. A repository is a
 /// bare one under `dir/repos`; with `refuse` set, creating answers 422 as GitHub does for a name
 /// that exists.
-struct FakeGithub {
+pub(crate) struct FakeGithub {
     dir: tempfile::TempDir,
-    port: u16,
-    refuse: Arc<AtomicBool>,
-    log: Arc<Mutex<Vec<String>>>,
+    pub(crate) port: u16,
+    pub(crate) refuse: Arc<AtomicBool>,
+    pub(crate) log: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeGithub {
-    fn start() -> FakeGithub {
+    pub(crate) fn start() -> FakeGithub {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -98,7 +98,7 @@ impl FakeGithub {
         }
     }
 
-    fn bare(&self, name: &str) -> PathBuf {
+    pub(crate) fn bare(&self, name: &str) -> PathBuf {
         self.dir.path().join("repos").join(format!("{name}.git"))
     }
 }
