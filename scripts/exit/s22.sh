@@ -9,7 +9,7 @@
 #     retries, and the digest says "this fix worked" with the before and after values.
 #  2. A second fix that changes nothing is reported as "this fix didn't help".
 #  3. The pipeline review's findings (s1093) are checked like any proposal: one filed, two refused.
-#  4. Triage (off by default) records what it would do and queues it for review; it answers nothing.
+#  4. Triage with `[triage] answer = false` records what it would do and queues it for review; it answers nothing.
 #  5. The digest shows exploring skips by route and forced landings with their reasons.
 #  6. Base health files only failures that the baseline did not list.
 #  7. A schedule runs by itself and does not pile up tasks.
@@ -165,6 +165,7 @@ parser = "tap"
 proj askshop ask.json '
 [triage]
 enabled = true
+answer = false
 sample_percent = 100
 command = "sh '"$root"'/triage.sh"
 '
@@ -287,7 +288,7 @@ m health --json | grep -q '"rule": "review"'
 echo "   one review finding became a proposal; the one without evidence and the one with an unknown metric filed nothing"
 
 echo "== 4. triage never answers: it records what it would do, for review"
-[ -z "$(m triage list | grep 'would')" ]    # off by default: nothing recorded yet
+[ -z "$(m triage list | grep 'would')" ]    # askshop opts out (answer = false): nothing recorded yet
 m resume >/dev/null
 m task add "choose the token lifetime" --project askshop --explored --body "x" >/dev/null
 asked=$(m task list | sed -n 's/^#\([0-9]*\) .*choose the token lifetime.*/\1/p')
