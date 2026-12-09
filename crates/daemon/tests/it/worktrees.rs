@@ -78,6 +78,10 @@ fn hosts_stopped(d: &Daemon) -> bool {
         .all(|h| h.state != mason_step_host::registry::HostState::Running)
 }
 
+fn no_host_launching(d: &Daemon) -> bool {
+    mason_step_host::launcher::launching_under(&d.cfg.hosts_dir()).is_empty()
+}
+
 fn cancel_keeping_the_branch(d: &Arc<Daemon>, t: TaskId) {
     d.emit(EventKind::Canceled {
         task: t,
@@ -244,7 +248,12 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
             Activity::Waiting(WaitReason::On(_))
         )
     });
-    wait_for("the explore job to end", 30, || d.job_count() == 1);
+    wait_for("only the develop job to be live", 30, || {
+        d.job_count() == 1 && d.has_job_for_task(t)
+    });
+    wait_for("no step host to launch or run", 30, || {
+        hosts_stopped(&d) && no_host_launching(&d)
+    });
     wait_for("the worktree to exist", 30, || wt.join(".git").exists());
     let target = plant_target(&wt);
     std::fs::write(wt.join("source.txt"), "kept, though not committed\n").unwrap();
