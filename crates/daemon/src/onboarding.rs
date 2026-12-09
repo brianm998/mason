@@ -94,7 +94,7 @@ fn parse(body: &Value) -> Result<(PathBuf, Flags), Refusal> {
 /// What this daemon can see: the agent binaries other projects use. PATH, HOME and the
 /// environment are the daemon's own, which is the point: it is the process that runs the agent
 /// and reads the tokens.
-fn machine(d: &Daemon) -> mason_onboard::questions::Machine {
+pub(crate) fn machine(d: &Daemon) -> mason_onboard::questions::Machine {
     use mason_onboard::questions::Agent;
     let mut m = mason_onboard::questions::Machine::default();
     for p in d.projects().values() {

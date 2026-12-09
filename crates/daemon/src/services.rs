@@ -266,6 +266,28 @@ pub fn account_host(api: &str, token_ref: &str) -> Result<GitHub, String> {
     ))
 }
 
+/// The host adapter of an approved host plugin called `name`, found among `projects`, for an
+/// account-level call (`create_repo`) with no repository yet.
+pub fn plugin_account_host(
+    projects: &[ProjectCfg],
+    name: &str,
+) -> Result<Arc<dyn GitHostAdapter>, String> {
+    for p in projects {
+        if !crate::plugins::approved_names(p, "adapter:host:").contains(&name.to_string()) {
+            continue;
+        }
+        let (l, m) = plugin_parts(p, "host", name)?;
+        return Ok(Arc::new(PluginHost::new(
+            l,
+            &m.name,
+            m.protocol,
+            name,
+            PLUGIN_CALL,
+        )));
+    }
+    Err(format!("no approved host extension called {name:?}"))
+}
+
 #[cfg(test)]
 mod create_repo_tests {
     use super::*;

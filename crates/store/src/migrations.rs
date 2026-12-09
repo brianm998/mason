@@ -1271,6 +1271,15 @@ const STEPS: &[&str] = &[
     // Additive; NULL for every earlier session.
     "ALTER TABLE owner_sessions ADD COLUMN project INTEGER;",
     "ALTER TABLE findings ADD COLUMN source_keys TEXT NOT NULL DEFAULT '';",
+    // The New Project wizard's brief (task 2113): one row per session, the brief and the starter
+    // files as JSON the daemon reads and writes whole, and whether the agent said it is ready.
+    "CREATE TABLE newproject_briefs (
+         session INTEGER PRIMARY KEY,
+         brief TEXT NOT NULL,
+         files TEXT NOT NULL DEFAULT '[]',
+         ready INTEGER NOT NULL DEFAULT 0,
+         updated_ms INTEGER NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

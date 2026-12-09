@@ -144,6 +144,8 @@ pub struct DaemonConfig {
     pub move_after_ms: Option<u64>,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,
+    /// The New Project session (`[newproject]` in `daemon.toml`, task 2113).
+    pub newproject: NewProjectCfg,
     /// The commit of the runtime this process is (set when started from
     /// `runtimes/<sha>/`); `None` when run from a build directory.
     pub runtime_sha: Option<String>,
@@ -1276,6 +1278,80 @@ pub fn load_onboarding(config_dir: &Path) -> Result<OnboardingCfg, String> {
     }
 }
 
+/// `[newproject]` in `daemon.toml`: what the New Project session runs on (task 2113).
+///
+/// ```toml
+/// [newproject]
+/// model = "opus"
+/// effort = "medium"
+/// account = "default"
+/// github_api = "https://api.github.com"
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewProjectCfg {
+    /// `None`: Opus on a Claude account, the account's own default model on any other.
+    pub model: Option<String>,
+    /// Used only where the account's adapter offers it.
+    pub effort: String,
+    /// `None`: the chat default (a Claude account that can run it).
+    pub account: Option<String>,
+    /// The GitHub API Create calls. Only this file sets it: the session's brief never does, so
+    /// the agent cannot send a token anywhere else.
+    pub github_api: String,
+}
+
+impl Default for NewProjectCfg {
+    fn default() -> Self {
+        NewProjectCfg {
+            model: None,
+            effort: "medium".into(),
+            account: None,
+            github_api: "https://api.github.com".into(),
+        }
+    }
+}
+
+/// `[newproject]`: `model`, `effort`, `account`, `github_api`.
+pub fn parse_newproject(text: &str) -> Result<NewProjectCfg, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let mut c = NewProjectCfg::default();
+    let Some(t) = doc.get("newproject") else {
+        return Ok(c);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [newproject] must be a table")?;
+    for (k, v) in t.iter() {
+        let text = |name: &str| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .ok_or(format!("daemon.toml: newproject.{name} must be a string"))
+        };
+        match k {
+            "model" => c.model = Some(text("model")?).filter(|s| !s.is_empty()),
+            "effort" => c.effort = text("effort")?,
+            "account" => c.account = Some(text("account")?).filter(|s| !s.is_empty()),
+            "github_api" => {
+                let u = text("github_api")?;
+                if !(u.starts_with("https://") || u.starts_with("http://127.0.0.1")) {
+                    return Err("daemon.toml: newproject.github_api must be an https:// URL".into());
+                }
+                c.github_api = u.trim_end_matches('/').to_string();
+            }
+            other => return Err(format!("daemon.toml: unknown setting newproject.{other}")),
+        }
+    }
+    Ok(c)
+}
+
+pub fn load_newproject(config_dir: &Path) -> Result<NewProjectCfg, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_newproject(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NewProjectCfg::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 /// `[health]` in `daemon.toml`: how often the pipeline checks itself and its thresholds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthCfg {
@@ -1463,6 +1539,7 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
                 | "targets"
                 | "sessions"
                 | "onboarding"
+                | "newproject"
                 | "node"
                 | "nodes"
                 | "telemetry"
@@ -1591,6 +1668,7 @@ impl DaemonConfig {
             second_stage: false,
             move_after_ms: None,
             onboarding: OnboardingCfg::default(),
+            newproject: NewProjectCfg::default(),
         }
     }
 

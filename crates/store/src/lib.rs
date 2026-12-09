@@ -14,6 +14,7 @@ pub mod devices;
 pub mod health_log;
 pub mod introspect;
 pub mod migrations;
+pub mod newproject;
 pub mod nodes;
 pub mod notify;
 pub mod owner_sessions;

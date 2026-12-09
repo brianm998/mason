@@ -121,6 +121,7 @@ mod log_plain;
 mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
+mod newproject;
 mod nightly_no_narrow_gate;
 mod node_leftovers;
 mod node_model;

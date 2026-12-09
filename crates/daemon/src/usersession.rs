@@ -72,6 +72,7 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
                 crate::release_setup::remove_checkout(d, s.id);
             }
             crate::health::remove_checkout(d, s.id);
+            crate::newproject::remove_scratch(d, s.id);
             ended.push(s.id);
         }
     }
@@ -738,6 +739,14 @@ pub fn post(d: &Arc<Daemon>, id: u64, text: &str, who: &str) -> Result<(), Strin
         }
     }
     let now = now_ms();
+    // A New Project chat never keeps a secret the owner pasted: it is taken out of the stored
+    // transcript and of what the agent is sent, and the owner is told.
+    let (redacted, removed) = if s.kind == crate::newproject::KIND {
+        crate::newproject::redact(text)
+    } else {
+        (text.to_string(), 0)
+    };
+    let text = redacted.as_str();
     let mid = d
         .store
         .add_owner_message_kind(id, "owner", "owner", text, "", now)
@@ -748,6 +757,17 @@ pub fn post(d: &Arc<Daemon>, id: u64, text: &str, who: &str) -> Result<(), Strin
     let _ = who;
     let first = row(mid, "owner", "owner", text, &json!({}), now);
     push(d, id, mid.saturating_sub(1), vec![first], true);
+    if removed > 0 {
+        notice(
+            d,
+            id,
+            "something that looks like a token or secret was taken out of your message. Never \
+             paste one here: put it in a file or an environment variable and give its \
+             reference (env:NAME or file:/path) instead.",
+            "secret_removed",
+            mid,
+        );
+    }
     d.poke();
     let d2 = d.clone();
     let text = text.to_string();
@@ -805,7 +825,14 @@ pub struct SessionPush {
     pub working: bool,
 }
 
-fn row(id: u64, role: &str, kind: &str, text: &str, meta: &Value, at: u64) -> OwnerMessageRow {
+pub(crate) fn row(
+    id: u64,
+    role: &str,
+    kind: &str,
+    text: &str,
+    meta: &Value,
+    at: u64,
+) -> OwnerMessageRow {
     OwnerMessageRow {
         id,
         session: 0,
@@ -822,7 +849,13 @@ fn row(id: u64, role: &str, kind: &str, text: &str, meta: &Value, at: u64) -> Ow
 }
 
 /// Send a change to the sockets that follow this session.
-fn push(d: &Daemon, session: u64, after: u64, rows: Vec<OwnerMessageRow>, working: bool) {
+pub(crate) fn push(
+    d: &Daemon,
+    session: u64,
+    after: u64,
+    rows: Vec<OwnerMessageRow>,
+    working: bool,
+) {
     let partial = d
         .owner_partial
         .lock()
@@ -1207,6 +1240,16 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 )
             })
         }
+        // A New Project chat works in its own scratch directory; the project whose agent
+        // settings it borrows is MASON's own, or the first registered.
+        None if s.kind == crate::newproject::KIND => crate::newproject::host_project(d).map(|p| {
+            let wt = crate::newproject::draft_dir(d, id);
+            (
+                p,
+                wt,
+                Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
+            )
+        }),
         None if s.kind == crate::release_setup::KIND => crate::release_setup::project_of(d, &s)
             .map(|p| {
                 let wt = crate::release_setup::checkout(d, id, &p);
@@ -1234,8 +1277,18 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let steps_chat = s.kind == crate::ownersteps::KIND;
     let setup_chat = s.kind == crate::release_setup::KIND;
     let review_chat = s.kind == crate::reviewchat::KIND;
+    let new_project_chat = s.kind == crate::newproject::KIND;
     let mut owned_text = text.to_string();
-    let contract = if setup_chat {
+    let contract = if new_project_chat {
+        // Every fresh adapter session needs the instructions, not only the first of the chat.
+        if before.is_none() {
+            owned_text = format!(
+                "{}\n\n# The owner writes\n{text}",
+                crate::newproject::seed(d, id)
+            );
+        }
+        crate::newproject::contract(d, id, s.turns)
+    } else if setup_chat {
         if s.adapter_session.is_empty() && s.turns == 0 {
             owned_text = format!(
                 "{}\n\n# The owner writes\n{text}",
@@ -1293,6 +1346,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             StepKind::ReleaseSetup
         } else if review_chat {
             StepKind::PipelineReview
+        } else if new_project_chat {
+            StepKind::NewProject
         } else {
             StepKind::Chat
         },
@@ -1512,6 +1567,7 @@ pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     crate::health::remove_checkout(d, id);
     crate::release_setup::remove_checkout(d, id);
+    crate::newproject::remove_scratch(d, id);
     if let Some(c) = d
         .owner_turns
         .lock()
