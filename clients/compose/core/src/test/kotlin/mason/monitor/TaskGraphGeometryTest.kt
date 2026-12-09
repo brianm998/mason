@@ -177,4 +177,73 @@ class TaskGraphGeometryTest {
         m.apply(View(task_graph = fixture().copy(project = "other")))
         assertEquals(fixture(), m.taskGraph)
     }
+
+    @Test fun scaleDoublesTheCardRects() {
+        val one = TaskGraphGeometry.of(fixture())
+        val two = TaskGraphGeometry.of(fixture(), scale = 2.0)
+        assertEquals(one.cardRect(0, 0).width * 2, two.cardRect(0, 0).width)
+        assertEquals(one.cardRect(0, 0).height * 2, two.cardRect(0, 0).height)
+        // The gaps between cards do not scale.
+        assertEquals(12.0, two.cardRect(1, 0).minX - two.cardRect(0, 0).maxX)
+        assertEquals(28.0, two.cardRect(0, 1).minY - two.cardRect(0, 0).maxY)
+        val canvas = GRect(0.0, 0.0, two.canvasWidth, two.canvasHeight)
+        for (n in fixture().nodes) assertTrue(canvas.contains(two.cardRect(n)))
+    }
+
+    @Test fun scaleStepsStopAtTheEnds() {
+        assertEquals(listOf(0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0), TaskGraphGeometry.SCALES)
+        assertEquals(1.25, TaskGraphGeometry.biggerScale(1.0))
+        assertEquals(0.75, TaskGraphGeometry.smallerScale(1.0))
+        assertEquals(3.0, TaskGraphGeometry.biggerScale(3.0))
+        assertEquals(0.75, TaskGraphGeometry.smallerScale(0.75))
+        assertEquals(2.0, TaskGraphGeometry.snapScale(1.9))
+    }
+
+    @Test fun biggerCardsShowMoreText() {
+        fun text(s: Double) = TaskGraphGeometry(1, 1, scale = s).cardText
+        assertEquals(GraphCardText(1, 0, false), text(1.0))
+        assertTrue(text(1.25).titleLines > text(1.0).titleLines)
+        assertTrue(text(2.0).statusLines > 0 && !text(2.0).projectLine)
+        assertTrue(text(3.0).projectLine)
+    }
+
+    @Test fun verticalSwapsTheAxes() {
+        val g = TaskGraphGeometry.of(fixture(), vertical = true)
+        // Slots run down, Queued (slot 0) at the top; lanes run across.
+        assertTrue(g.cardRect(1, 0).minY > g.cardRect(0, 0).maxY)
+        assertEquals(g.cardRect(0, 0).minY, g.cardRect(0, 1).minY)
+        assertTrue(g.cardRect(0, 1).minX > g.cardRect(0, 0).maxX)
+        // Zone headings on the left, the Landed cell below the last slot.
+        val queued = g.zoneRect(0, 0)
+        assertTrue(queued.maxX <= g.cardRect(0, 0).minX)
+        assertEquals(g.cardRect(0, 0).minY, queued.minY)
+        assertTrue(g.landedRect().minY >= g.cardRect(3, 0).maxY)
+        assertTrue(g.zoneRect(1, 2).minY > queued.maxY)
+        val canvas = GRect(0.0, 0.0, g.canvasWidth, g.canvasHeight)
+        for (n in fixture().nodes) assertTrue(canvas.contains(g.cardRect(n)), "${n.key} outside the canvas")
+        assertTrue(canvas.contains(g.landedRect()))
+        // Band labels sit above their columns.
+        val band = GraphBand(priority = "normal", first_lane = 1, count = 1)
+        assertEquals(g.cardRect(0, 1).minX, g.bandLabelRect(band).minX)
+        assertTrue(g.bandLabelRect(band).maxY <= g.cardRect(0, 1).minY)
+    }
+
+    @Test fun verticalEdgesEndOnTheNeededCardsTopEdge() {
+        val g = TaskGraphGeometry(4, 2, scale = 1.0, vertical = true)
+        // The needed task (a) is below the waiting one (c): the arrow leaves c's bottom and ends on a's top.
+        val a = g.cardRect(2, 0)
+        val c = g.cardRect(0, 0)
+        val straight = g.edge(a, c, arc = false)
+        assertNull(straight.control)
+        assertEquals(GPoint(c.midX, c.maxY), straight.start)
+        assertEquals(GPoint(a.midX, a.minY), straight.end)
+        // The head points down: both wings are above the tip.
+        assertTrue(straight.wingA.y < straight.end.y && straight.wingB.y < straight.end.y)
+        // An arc bows to the left and ends on the needed card's left side.
+        val b = g.cardRect(1, 0)
+        val arc = g.edge(a, b, arc = true)
+        assertTrue(arc.control!!.x < a.minX, "the arc bows left")
+        assertEquals(GPoint(a.minX, a.midY), arc.end)
+        assertEquals(GPoint(b.minX, b.midY), arc.start)
+    }
 }
