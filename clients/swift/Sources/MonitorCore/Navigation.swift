@@ -7,6 +7,8 @@ public enum Page: Hashable, Sendable {
     case home
     case task(UInt64)
     case landing
+    /// The landed tasks by project and release (#2139).
+    case landed
     /// The release trains of the current project (#1691).
     case releases
     /// One release build (#1702), by its record id.
@@ -28,13 +30,17 @@ public enum Page: Hashable, Sendable {
 
     /// The sections that have a page of their own (`mason://section/<name>`). `landing` is the
     /// existing Landing page, so it parses to `.landing`, not to `.section`.
-    public static let sectionNames = ["active_models", "landing", "queued", "cpu", "disk", "github", "compilation",
+    public static let sectionNames = ["active_models", "landing", "landed", "queued", "cpu", "disk", "github", "compilation",
                                       "exploring", "developing", "testing", "review", "needs_attention", "proposed", "failed", "intake"]
 
     /// The page for a section of home, by name.
     public static func sectionPage(_ name: String) -> Page? {
         guard sectionNames.contains(name) else { return nil }
-        return name == "landing" ? .landing : .section(name)
+        switch name {
+        case "landing": return .landing
+        case "landed": return .landed
+        default: return .section(name)
+        }
     }
 
     /// The `mason://` address of a page, for deep links from notifications.
@@ -43,6 +49,7 @@ public enum Page: Hashable, Sendable {
         case .home: return URL(string: "mason://home")!
         case .task(let id): return URL(string: "mason://task/\(id)")!
         case .landing: return URL(string: "mason://landing")!
+        case .landed: return URL(string: "mason://landed")!
         case .releases: return URL(string: "mason://releases")!
         case .release(let id): return URL(string: "mason://release/\(id)")!
         case .downloads: return URL(string: "mason://downloads")!
@@ -73,6 +80,7 @@ public enum Page: Hashable, Sendable {
         case ("home", nil): return .home
         case ("task", let id?): return UInt64(id).map(Page.task)
         case ("landing", nil): return .landing
+        case ("landed", nil): return .landed
         case ("landing", "batch"?) where rest.count == 2: return UInt64(rest[1]).map(Page.landingBatch)
         case ("landing", "history"?) where rest.count == 2: return .landingHistory(rest[1])
         case ("landing", "debts"?) where rest.count == 2: return .landingDebts(rest[1])
