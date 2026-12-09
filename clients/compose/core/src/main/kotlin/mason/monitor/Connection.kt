@@ -146,7 +146,11 @@ class MonitorConnection(
         write(subscriptionMessage())
     }
 
-    private fun subscriptionMessage(): ClientMessage {
+    private fun subscriptionMessage(): ClientMessage = subscribeMessage(model)
+
+    companion object {
+    /** What to subscribe to, given the model: a pure read, so tests can check what would be sent. */
+    fun subscribeMessage(model: MonitorModel): ClientMessage {
         val views = mutableListOf(ViewKind.HEADER, ViewKind.SIDEBAR, ViewKind.HOME, ViewKind.USAGE)
         var task = 0L
         var release = 0L
@@ -155,7 +159,9 @@ class MonitorConnection(
             Page.Landing -> views += ViewKind.LANDING
             Page.Releases -> views += ViewKind.RELEASES
             is Page.Release -> { views += ViewKind.RELEASE; release = p.id }
-            Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY }
+            Page.Downloads -> views += ViewKind.DOWNLOADS
+            Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY; views += ViewKind.TASK_GRAPH }
+            Page.Graph -> views += ViewKind.TASK_GRAPH
             Page.Pipeline -> views += ViewKind.EDITOR
             Page.Health -> {
                 model.raw("GET", "/resources", id = "health")
@@ -164,7 +170,8 @@ class MonitorConnection(
             Page.Settings -> model.loadSettings()
             else -> {}
         }
-        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L))
+        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L, downloads_by = model.downloadsBy, downloads_other = model.downloadsOther))
+    }
     }
 
     private fun send(c: Command) {

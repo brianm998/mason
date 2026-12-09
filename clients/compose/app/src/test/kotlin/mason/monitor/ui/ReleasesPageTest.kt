@@ -81,7 +81,7 @@ class ReleasesPageTest {
         show(model("build-assets", dir = "downloads"))
         onNodeWithTag(ReleaseDownloads.lineId("scratch"))
             .assertTextContains("151 downloads · 11 last 7 days · 11 last 30 days")
-        onNodeWithTag(ReleaseDownloads.lineId("scratch")).assertIsNotEnabled()
+        onNodeWithTag(ReleaseDownloads.lineId("scratch")).assertIsEnabled()
         onNodeWithTag(ReleaseDownloads.trackingId("scratch")).assertTextContains("tracking since 2026-11-30")
         onNodeWithTag(ReleaseDownloads.sparkId("scratch")).assertExists()
     }

@@ -36,6 +36,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var cpuSpan by mutableStateOf(CpuSpan.Hour)
     /** The latest disk history for [diskSpan]; null until it arrives (and just after a new span is picked). */
     var diskHistory by mutableStateOf<mason.v1.DiskHistory?>(null)
+    /** The latest task graph (#2093); null until it arrives and after the project selection changes. */
+    var taskGraph by mutableStateOf<mason.v1.TaskGraphView?>(null)
     var diskSpan by mutableStateOf(DiskSpan.Hour)
     /** True once the daemon has sent any disk history; an older daemon never does, which hides the section. */
     var diskSeen by mutableStateOf(false)
@@ -52,6 +54,14 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var releases by mutableStateOf<ReleasesView?>(null)
     /** The release build page's view (#1702), for the build the page shows. */
     var releaseBuild by mutableStateOf<mason.v1.ReleaseView?>(null)
+    /** The Downloads page's view (D6), for [downloadsBy] and [downloadsOther]. */
+    var downloads by mutableStateOf<mason.v1.Downloads?>(null)
+    /** The bucket width the Downloads page asks for: `day`, `week` or `month`. */
+    var downloadsBy by mutableStateOf("day")
+        private set
+    /** Whether the Downloads page also lists the releases that are no train's or version's. */
+    var downloadsOther by mutableStateOf(false)
+        private set
     /** Superseded drafts the daemon listed and the owner has not yet confirmed deleting; null: no list asked. */
     var releaseCleanupList by mutableStateOf<List<String>?>(null)
     /** What the last cleanup said. */
@@ -522,6 +532,20 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (s == cpuSpan) return
         cpuSpan = s
         cpuHistory = null
+        subscribe?.invoke()
+    }
+    /** Pick the Downloads chart's bucket width and ask the daemon for it. */
+    fun pickDownloadsBy(by: String) {
+        if (by !in DownloadsRules.UNITS || by == downloadsBy) return
+        downloadsBy = by
+        downloads = null
+        subscribe?.invoke()
+    }
+    /** Show or hide the releases that are no train's or version's, and ask the daemon. */
+    fun pickDownloadsOther(on: Boolean) {
+        if (on == downloadsOther) return
+        downloadsOther = on
+        downloads = null
         subscribe?.invoke()
     }
     /** Pick the disk graph's span and ask the daemon for that range. */
@@ -1638,11 +1662,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         home = null
         landing = null
         releases = null
+        downloads = null
+        downloadsBy = "day"
+        downloadsOther = false
+        taskGraph = null
     }
 
     /** The project a view was computed for, when it is one of the project-scoped views. */
     private fun scopeOf(v: View): String? =
-        v.header_?.project ?: v.sidebar?.project ?: v.home?.project ?: v.landing?.project ?: v.releases?.project
+        v.header_?.project ?: v.sidebar?.project ?: v.home?.project ?: v.landing?.project ?: v.releases?.project ?: v.downloads?.project ?: v.task_graph?.project
 
     /** Chime once when a task that needs the owner appears that was not there before. */
     internal fun noteAttention(s: SidebarView) {
@@ -1677,7 +1705,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.cpu_history?.let { cpuHistory = it }
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
+        v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.releases?.let { if (releases != it) releases = it }
+        // Only the width and switch the page asked for; a view for another pair is dropped.
+        v.downloads?.let { if (it.by_ == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
         // Only the build the page shows; a view for another id is dropped.
         v.release?.let { x -> (page as? Page.Release)?.takeIf { it.id == x.id }?.let { if (releaseBuild != x) releaseBuild = x } }
         v.usage?.let { usage = it }

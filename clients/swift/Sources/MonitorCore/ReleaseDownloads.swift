@@ -9,8 +9,8 @@ import MasonProtocol
 public enum ReleaseDownloads {
     /// Tracking shorter than this shows "tracking since", so a short history is not read as low demand.
     public static let trackingDays = 30
-    /// The click on the line opens the Downloads page (D6); off until that page exists.
-    public static let downloadsOpenEnabled = false
+    /// The click on the line opens the Downloads page (D6).
+    public static let downloadsOpenEnabled = true
 
     public static func lineId(_ project: String) -> String { "releases:downloads:\(project)" }
     public static func trackingId(_ project: String) -> String { "releases:downloads-tracking:\(project)" }
@@ -56,7 +56,7 @@ public enum ReleaseDownloads {
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
-    static func utcTime(_ ms: UInt64) -> String {
+    public static func utcTime(_ ms: UInt64) -> String {
         let s = Int(ms / 1000) % 86_400
         return String(format: "%02d:%02d", s / 3600, s % 3600 / 60)
     }
