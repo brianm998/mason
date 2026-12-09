@@ -101,14 +101,29 @@ fn debt_world() -> (Scratch, Arc<mason_daemon::Daemon>, TaskId) {
         c.env_retry = Duration::from_millis(200);
         c.debt_interval = Duration::ZERO;
     });
-    let t = file_task_as(&d, "Add hello", "Please do it.", true, TrustSource::Owner, false);
+    let t = file_task_as(
+        &d,
+        "Add hello",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
     wait_state(&d, t, State::Landed, 120);
     wait_for("the landed task's run to finish", 60, || {
         d.jobs_running() == 0
     });
     let id = d
         .store
-        .add_debt(t.0, "scratch", "step:test", "owner skipped", "brian", false, 0)
+        .add_debt(
+            t.0,
+            "scratch",
+            "step:test",
+            "owner skipped",
+            "brian",
+            false,
+            0,
+        )
         .unwrap();
     d.store.set_debt_landed(id, &base_tip(&d)).unwrap();
     d.store
