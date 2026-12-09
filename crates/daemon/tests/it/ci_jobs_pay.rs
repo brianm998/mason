@@ -5,6 +5,7 @@
 
 use crate::support;
 use mason_core::*;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use support::*;
@@ -44,6 +45,21 @@ level = "unit"
 ci_jobs = {ci_jobs}
 "#
     )
+}
+
+fn commit(cmd: &str, msg: &str) -> Value {
+    json!([
+        {"sh": format!("{cmd} && git add -A && git -c user.name=t -c user.email=t@t commit -qm '{msg}'")},
+        {"call": {"tool": "submit_change", "args": {"summary": msg, "head": "$HEAD"}}}
+    ])
+}
+
+fn world(turns: Vec<Value>, files: &[(&str, &str)], definition: &str) -> Scratch {
+    let s = Scratch::new("false", json!({"steps": {"develop": turns}}));
+    let mut all: Vec<(&str, &str)> = vec![(".mason/mason.toml", definition)];
+    all.extend_from_slice(files);
+    s.push_files(&all, "project setup");
+    s
 }
 
 struct FakeCi {
