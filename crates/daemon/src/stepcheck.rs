@@ -281,14 +281,24 @@ fn file(p: &Path, config_dir: &Path) -> Outcome {
     if !m.is_file() {
         return Outcome::Failed(format!("{shown} is not a regular file"));
     }
-    use std::os::unix::fs::PermissionsExt;
-    let mode = m.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Outcome::Failed(format!(
-            "{shown} is readable by others (mode {mode:04o}): run chmod 600 {shown}"
-        ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = m.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Outcome::Failed(format!(
+                "{shown} is readable by others (mode {mode:04o}): run chmod 600 {shown}"
+            ));
+        }
+        Outcome::Ok(format!("{shown} exists and only you can read it"))
     }
-    Outcome::Ok(format!("{shown} exists and only you can read it"))
+    #[cfg(not(unix))]
+    {
+        let _ = &m;
+        Outcome::Ok(format!(
+            "{shown} exists; owner-only permissions are not checked on this platform"
+        ))
+    }
 }
 
 /// The real probe: the daemon's environment, the hosts, git.
@@ -418,14 +428,36 @@ mod tests {
     }
 
     #[test]
-    fn a_file_must_exist_be_regular_and_private() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_file_must_exist_and_be_regular() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path();
         let p = dir.join("tok");
         let check = format!("file:{}", p.display());
         let f = Fake::default();
         assert!(matches!(go(&check, dir, &f), Outcome::Failed(m) if m.contains("does not exist")));
+        std::fs::write(&p, "SECRET-VALUE-123").unwrap();
+        #[cfg(not(unix))]
+        {
+            let o = go(&check, dir, &f);
+            assert!(matches!(o, Outcome::Ok(_)), "{o:?}");
+            assert!(!o.text().contains("SECRET"));
+            assert!(!o.text().contains("only you"));
+        }
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let c = format!("file:{}", sub.display());
+        assert!(matches!(go(&c, dir, &f), Outcome::Failed(m) if m.contains("regular")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let p = dir.join("tok");
+        let check = format!("file:{}", p.display());
+        let f = Fake::default();
         std::fs::write(&p, "SECRET-VALUE-123").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         let o = go(&check, dir, &f);
@@ -440,10 +472,6 @@ mod tests {
         assert!(!o.text().contains("SECRET"));
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
         assert!(matches!(go(&check, dir, &f), Outcome::Ok(_)));
-        let sub = dir.join("sub");
-        std::fs::create_dir(&sub).unwrap();
-        let c = format!("file:{}", sub.display());
-        assert!(matches!(go(&c, dir, &f), Outcome::Failed(m) if m.contains("regular")));
     }
 
     #[test]
