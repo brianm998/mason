@@ -39,8 +39,8 @@ fn a_climbing_window_holds_the_queue_until_it_resets() {
     let d = s.start();
     let t = now();
     let reset = t + 4 * 3600;
-    // 2% eight minutes ago, 22% five minutes ago, 47% now.
-    for (u, at) in [(0.02, t - 480), (0.22, t - 300), (0.47, t - 5)] {
+    // 2% twelve minutes ago, 22% five minutes ago, 47% now.
+    for (u, at) in [(0.02, t - 720), (0.22, t - 300), (0.47, t - 5)] {
         mason_daemon::usage::record_snapshot(&d, "claude", &snap(u, at, reset));
     }
     let id = file_task(&d, "Held by the pace");
