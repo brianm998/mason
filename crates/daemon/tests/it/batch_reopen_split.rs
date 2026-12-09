@@ -128,7 +128,16 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         let states: Vec<Option<String>> = (0..2)
             .map(|i| state_of(&s, i)["state"].as_str().map(String::from))
             .collect();
-        if states.iter().any(|x| x.as_deref() == Some("landed")) {
+        // A task can land early while the batch is still searching for the red, so wait for
+        // the batch itself to finish.
+        if states.iter().any(|x| x.as_deref() == Some("landed"))
+            && Store::open(s.data_dir.join("store.db"))
+                .unwrap()
+                .batches(None, 50)
+                .unwrap()
+                .iter()
+                .any(|b| b.phase == "landed")
+        {
             break;
         }
         if states.iter().all(|x| x.as_deref() == Some("failed")) {
