@@ -136,6 +136,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         v["review_findings"] = json!(crate::reviewfindings::lines(&d.task_dir(t.id)));
         v["review_rounds"] = json!(crate::reviewrounds::lines(&d.task_dir(t.id)));
         v["review_cap"] = crate::reviewcap::view(d, t);
+        v["task_budget"] = crate::task_budget::view(d, t.id);
         v["blocked"] = json!(crate::jobs::blocked_connections(&d.task_dir(t.id)));
         v["send_backs"] = json!(crate::roundbudget::lines(&d.task_dir(t.id)));
         v["priority"] = json!(format!("{:?}", t.priority).to_lowercase());
@@ -2301,6 +2302,37 @@ async fn task_priority(
         .await
         .map_err(pool_err)??;
     Ok(Json(json!({"ok": true, "reranked": reranked})))
+}
+
+/// `GET /tasks/{id}/budget`: what the task's sessions used and its limits (task 2171).
+async fn task_budget_get(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::task_budget::view(&d2, TaskId(id)))
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// `POST /tasks/{id}/budget` (owner only): double the task's limits; a task held for its budget
+/// goes on.
+async fn task_budget_raise(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            owner_only(&d2, &who, "raise a task's budget")?;
+            crate::task_budget::raise(&d2, TaskId(id)).map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
 }
 
 /// `mason task update-priority <id> urgent|normal` (owner only): whether a landing of the
@@ -6516,6 +6548,10 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/explore-anyway", post(explore_anyway))
         .route("/tasks/{id}/overrides", post(task_override))
         .route("/tasks/{id}/priority", post(task_priority))
+        .route(
+            "/tasks/{id}/budget",
+            get(task_budget_get).post(task_budget_raise),
+        )
         .route("/tasks/{id}/update-priority", post(task_update_priority))
         .route("/tasks/{id}/edit", post(task_edit))
         .route("/tasks/{id}/run_on", post(task_run_on))
