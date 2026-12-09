@@ -182,6 +182,7 @@ mod release_runner;
 mod release_settings;
 mod release_setup;
 mod release_setup_rehearsal;
+mod release_setup_star_like;
 mod release_version;
 mod releases;
 mod releases_view;
