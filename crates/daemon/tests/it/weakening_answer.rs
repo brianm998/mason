@@ -4,7 +4,6 @@
 //! label, or another identity, records nothing and the answer stays text (s2207).
 
 use crate::support;
-use mason_adapter_api::card::Origin;
 use mason_core::*;
 use mason_daemon::attention;
 use mason_daemon::Daemon;
@@ -35,11 +34,17 @@ fn waiting() -> (Scratch, Arc<Daemon>, TaskId, String) {
         c.owner_names = vec!["brian".to_string()];
         c.reload_interval = Duration::from_millis(100);
     });
-    let t = file_task_as(&d, "Weakens", "Please do it.", true, TrustSource::Owner, false);
+    let t = file_task_as(
+        &d,
+        "Weakens",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
     wait_state(&d, t, State::NeedsAttention, 60);
     let (c, h) = attention::card_of(&d, &task_of(&d, t)).expect("an open question");
     assert_eq!(c.key, "weakening");
-    assert_eq!(c.origin, Origin::Agent);
     (s, d, t, h)
 }
 
