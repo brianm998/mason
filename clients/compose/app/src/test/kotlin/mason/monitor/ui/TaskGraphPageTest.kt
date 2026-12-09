@@ -185,4 +185,34 @@ class TaskGraphPageTest {
         onNodeWithTag("graph:panel:need:4").performClick()
         assertEquals(Page.Task(4), model.page)
     }
+
+    private fun withCells(): MonitorModel {
+        val model = MonitorModel()
+        model.taskGraph = view()
+        val cells = listOf(
+            mason.v1.ProgressCell(step = "develop", state = mason.v1.CellState.FILLED),
+            mason.v1.ProgressCell(step = "test", state = mason.v1.CellState.PART, done = 50, total = 200,
+                done_source = mason.v1.ProgressSource.SOURCE_REPORTED, total_source = mason.v1.ProgressSource.SOURCE_REPORTED, run = 1),
+            mason.v1.ProgressCell(step = "land", state = mason.v1.CellState.EMPTY),
+        )
+        model.sidebar = mason.v1.SidebarView(sections = listOf(mason.v1.SidebarSection(state = "testing",
+            rows = listOf(mason.v1.TaskRow(id = 2, state = "testing", progress = cells)))))
+        return model
+    }
+
+    @Test fun aCardWithCellsShowsOneSegmentPerStepAndOthersNone() = runComposeUiTest {
+        val model = withCells()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, model = model) { model.go(Page.Task(it)) } } }
+        onNodeWithTag("graph:card:2:bar", useUnmergedTree = true).assertExists()
+        for (i in 0..2) onNodeWithTag("graph:card:2:bar:$i", useUnmergedTree = true).assertExists()
+        onNodeWithTag("graph:card:2:bar:3", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithTag("graph:card:1:bar", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithTag("graph:card:2:count", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun theCountShowsFromScaleOnePointFive() = runComposeUiTest {
+        val model = withCells()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, scale = 1.5, model = model) { model.go(Page.Task(it)) } } }
+        onNodeWithTag("graph:card:2:count", useUnmergedTree = true).assertExists()
+    }
 }
