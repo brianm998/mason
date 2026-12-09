@@ -123,6 +123,7 @@ mod log_plain;
 mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
+mod new_docs_no_smoke;
 mod newproject;
 mod newproject_assess;
 mod newproject_steps;

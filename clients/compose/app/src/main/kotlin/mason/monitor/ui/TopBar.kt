@@ -27,7 +27,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.ContentScale
+import mason.monitor.NewProjectWords
 import mason.monitor.ReviewPopup
+import mason.monitor.openNewProjectWindow
 import mason.monitor.busiestState
 import mason.monitor.topBarMascot
 import mason.monitor.topBarMascotTooltip
@@ -127,6 +129,7 @@ private fun TopBarRow(
             // Desktop monitors only; the Android app draws its own bar and never this one.
             if (model.canAct && model.addProjectAvailable) {
                 NavButton("+", "add-project", true) { model.openAddProject() }
+                NavButton(NewProjectWords.pickerEntry, "new-project", true) { model.openNewProjectWindow() }
             }
         }
 
@@ -414,7 +417,8 @@ fun BannersView(model: MonitorModel) {
         }
         if (model.sshKeyProject != null) SshKeyDialog(model)
         // The steps chat of the Instructions dialog is drawn inside it, not as a dialog of its own.
-        if (model.ownerSessionDialog != null && model.instructions == null) OwnerSessionDialog(model)
+        // The New Project window draws its own session's chat.
+        if (model.ownerSessionDialog != null && model.instructions == null && model.newProject?.session != model.ownerSessionDialog) OwnerSessionDialog(model)
         if (model.sessionHistoryOpen) SessionHistoryDialog(model)
         model.header?.pending_issues?.forEach { p ->
             val uri = androidx.compose.ui.platform.LocalUriHandler.current

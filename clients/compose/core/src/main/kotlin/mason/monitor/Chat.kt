@@ -59,6 +59,8 @@ data class ChatMessage(
     val status: ChatStatus? = null,
     /** A notice's `what`: `stopped`, `ended`, `retry`, `interrupted`, `failed`, `settings`, `reopened`. */
     val what: String = "",
+    /** The row's `meta` object as the daemon sent it (a notice's details: the New Project wizard reads them). */
+    val meta: Map<*, *> = emptyMap<String, Any?>(),
 ) {
     val isOwner: Boolean get() = kind == "owner"
     val isAgent: Boolean get() = kind == "agent"
@@ -82,6 +84,10 @@ data class ChatMessage(
             )
 
         private fun withMeta(m: ChatMessage, meta: Map<*, *>): ChatMessage {
+            return withKind(m.copy(meta = meta), meta)
+        }
+
+        private fun withKind(m: ChatMessage, meta: Map<*, *>): ChatMessage {
             fun num(v: Any?): Double? = (v as? Number)?.toDouble()
             return when (m.kind) {
                 "tool" -> m.copy(tool = ChatTool(meta["name"] as? String ?: "", meta["input"] as? String ?: ""))
