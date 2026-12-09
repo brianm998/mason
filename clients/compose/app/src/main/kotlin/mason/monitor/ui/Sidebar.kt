@@ -94,7 +94,7 @@ fun ActiveSessionsPanel(model: MonitorModel) {
             modifier = Modifier.padding(horizontal = theme.spacing).padding(top = theme.spacing).testTag("active-sessions-title"))
         sessions.forEach { s ->
             Row(
-                Modifier.fillMaxWidth().clickable { model.openOwnerSession(s.id) }
+                Modifier.fillMaxWidth().clickable { if (s.kind == "newproject") model.resumeNewProject(s.id) else model.openOwnerSession(s.id) }
                     .padding(horizontal = theme.spacing, vertical = theme.spacing / 2).testTag("active-session:${s.id}"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
