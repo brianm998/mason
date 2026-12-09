@@ -527,6 +527,7 @@ mod tests {
             run: "launchctl kickstart x".into(),
             why: "because".into(),
             expect: String::new(),
+            ..Default::default()
         };
         let t = seed_prompt(7, &card, 1, 2, &[step]);
         assert!(t.contains("task #7") && t.contains("Fix the relay?"));

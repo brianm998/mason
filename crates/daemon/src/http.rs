@@ -4524,6 +4524,38 @@ async fn newproject_create(
         .map_err(|(c, v)| (code(c), Json(v)))
 }
 
+/// `GET /newproject/{id}/steps`: the setup steps with each one's state and last check.
+async fn newproject_steps(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "see a new project's setup steps")?;
+    crate::newproject_steps::show(&d, id)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /newproject/{id}/steps/{n}`: the owner ticks step `n` done, skipped or changed; the
+/// daemon runs its check (read-only) and stores the result.
+async fn newproject_step_mark(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path((id, n)): Path<(u64, usize)>,
+    Json(b): Json<Value>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "tick a setup step")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            crate::newproject_steps::mark(&d2, id, n, &b, &crate::stepcheck::Live { d: &d2 })
+        })
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
 /// Change a session's account, model, effort or access between turns (owner only).
 async fn owner_session_settings(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6480,6 +6512,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/newproject/choices", get(newproject_choices))
         .route("/newproject/{id}", get(newproject_show))
         .route("/newproject/{id}/create", post(newproject_create))
+        .route("/newproject/{id}/steps", get(newproject_steps))
+        .route("/newproject/{id}/steps/{n}", post(newproject_step_mark))
         .route("/sessions/review", post(review_session_open))
         .route("/sessions/review/draft", get(review_session_draft))
         .route("/sessions/{id}", get(owner_session_show))

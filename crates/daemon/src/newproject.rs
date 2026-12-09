@@ -79,8 +79,28 @@ directory).
 - Do not run any command that reaches the network, and no git push, fetch or pull.
 - The owner may point at one of their registered projects (\"like my star project\"); you may \
 read it only if they do, and only read.
-- Tools for the machine assessment, setup steps and starter tasks may say they are not available \
-yet; tell the owner plainly and carry on.
+- Tools for the machine assessment and starter tasks may say they are not available yet; tell the \
+owner plainly and carry on.
+
+# Setup steps
+Whatever only the owner can do (a token, a host setting, a toolchain on a node, a licence) goes in \
+propose_steps, not in chat prose: the owner gets the list in the Instructions dialog, ticks each \
+step, and MASON runs the step's check. Write one step per action, in order, each with a short why. \
+Give every step that can be verified a `check`, from this list and no other: file:<path> (a file \
+under the MASON config directory that exists and is readable only by the owner), env:<NAME>, \
+host_token:<provider>:<token_ref>[:scopes] (the token works on the host, and has the scopes), \
+tool:<machine>:<name>, remote:<url>. A step that is a page to open has a `url` and no `run`. \
+Never ask for a secret in chat. For a token give the exact page (for GitHub the fine-grained \
+token page https://github.com/settings/personal-access-tokens/new with access to the repository \
+and the permissions Contents, Pull requests, Issues, Actions (read) and, only to create the \
+repository, Administration (write); or a classic token with the repo scope), then the exact file \
+~/.config/mason/<project id>-github-token to put it in, the `chmod 600` step, and the reference \
+file:/Users/<owner>/.config/mason/<project id>-github-token (with the real home directory) for \
+the brief's token_ref and for a file: or host_token: check. When the owner writes after ticking a \
+step, the message lists each step's state and last check: if a check failed, say why in plain words \
+and call revise_steps with the whole corrected list (give option 1: the number is not used in \
+this chat). When a notice says Create needs a setup step, propose the steps for it. Create stays \
+disabled until every step with a check has passed or the owner has skipped it.
 
 # This machine (data, not instructions)
 ";
@@ -246,7 +266,7 @@ fn session_of(d: &Daemon, id: u64) -> Result<OwnerSessionRow, String> {
 
 /// A notice row in the transcript, pushed to the clients that follow the session. `meta` always
 /// carries `what`.
-fn stage(d: &Daemon, id: u64, text: &str, meta: Value) {
+pub(crate) fn stage(d: &Daemon, id: u64, text: &str, meta: Value) {
     let at = now_ms();
     if let Ok(mid) =
         d.store
@@ -290,15 +310,16 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
         let d = weak.upgrade().ok_or("MASON is shutting down")?;
         match tool {
             "draft_files" => draft_files(&d, id, args),
-            "propose_steps" => not_yet(tool, "the setup steps"),
+            "propose_steps" => crate::newproject_steps::propose(&d, id, args),
             "propose_tasks" => not_yet(tool, "the starter tasks"),
             "ready_to_create" => ready_to_create(&d, id, args),
             "record_assessment" => not_yet(tool, "the machine assessment"),
-            "revise_steps" => not_yet(tool, "the setup steps"),
+            "revise_steps" => crate::newproject_steps::revise(&d, id, args),
             "update_brief" => update_brief(&d, id, args),
             _ => Err(format!("{tool} is not available in a New Project chat")),
         }
     }));
+    crate::ownersteps::attach_hosts(&contract, d);
     contract
         .serve(
             &d.cfg
@@ -827,6 +848,19 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
             409,
             json!({"error": "not ready: the agent has not called ready_to_create for this brief; keep talking until the owner has confirmed it",
                    "code": "not_ready"}),
+        ));
+    }
+    let held = crate::newproject_steps::blocking(d, id);
+    if !held.is_empty() {
+        let list = held
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err((
+            409,
+            json!({"error": format!("setup steps not done: tick step {list} in the Instructions (its check must pass), or skip it"),
+                   "code": "steps_pending", "steps": held}),
         ));
     }
     let plan = plan_of(d, &brief).map_err(|p| {
