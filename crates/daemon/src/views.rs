@@ -2687,6 +2687,7 @@ impl<'a> Ctx<'a> {
             ViewKind::TaskGraph => {
                 Body::TaskGraph(crate::task_graph_view::task_graph(self, project))
             }
+            ViewKind::Landed => Body::Landed(crate::landed_view::landed(self, project)),
             ViewKind::Home => Body::Home(self.home(project)),
             ViewKind::TaskDetail => Body::TaskDetail(self.task_detail(task)?),
             ViewKind::Landing => Body::Landing(self.landing(project)),

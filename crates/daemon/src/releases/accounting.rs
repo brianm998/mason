@@ -50,6 +50,19 @@ pub struct ProjectSnap {
     /// Download numbers for the Releases card and the Release page (release-downloads D4);
     /// `None` when the project has no GitHub repo.
     pub downloads: Option<super::downloads::Numbers>,
+    /// The project's release tags, oldest first (the LANDED view's groups).
+    pub releases: Vec<ReleaseTag>,
+    /// For each task whose merge is in a release tag's history, the oldest such tag.
+    pub task_release: BTreeMap<u64, String>,
+}
+
+/// One release tag of a project, as the LANDED view names it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseTag {
+    pub tag: String,
+    /// The build's version, or the tag when it has none.
+    pub release: String,
+    pub released_ms: u64,
 }
 
 #[derive(Default)]
@@ -170,8 +183,13 @@ fn project_snap(
         Err(_) => return Ok(ProjectSnap::default()),
     };
     let tags = local_tags(p)?;
+    let (releases, task_release) = release_membership(w, pid, p, &tags);
     let (preds, waiters) = open_tasks(d, w, pid, p);
-    let mut out = ProjectSnap::default();
+    let mut out = ProjectSnap {
+        releases,
+        task_release,
+        ..Default::default()
+    };
     for t in &cfg.trains {
         let records: Vec<&BuildRecord> = w
             .releases
@@ -205,6 +223,57 @@ fn project_snap(
         );
     }
     Ok(out)
+}
+
+/// The project's release tags, oldest first, and for each task whose merge a tag's history
+/// holds, the oldest tag that does. Each tag is read only back to the one before it.
+fn release_membership(
+    w: &World,
+    pid: ProjectId,
+    p: &ProjectCfg,
+    tags: &[String],
+) -> (Vec<ReleaseTag>, BTreeMap<u64, String>) {
+    let mut records: Vec<&BuildRecord> = w
+        .releases
+        .values()
+        .filter(|r| {
+            r.project == pid
+                && !matches!(
+                    r.visibility,
+                    ReleaseVisibility::Discarded | ReleaseVisibility::Failed
+                )
+                && tags.contains(&r.tag)
+        })
+        .collect();
+    records.sort_by_key(|r| r.id);
+    let mut releases: Vec<ReleaseTag> = vec![];
+    let mut member: BTreeMap<u64, String> = BTreeMap::new();
+    for r in records {
+        if releases.iter().any(|x| x.tag == r.tag) {
+            continue;
+        }
+        let range = match releases.last() {
+            Some(prev) => format!("{}..{}", prev.tag, r.tag),
+            None => r.tag.clone(),
+        };
+        if let Ok(out) = git::run(&p.path, &["log", "--first-parent", "--format=%s", &range]) {
+            for subject in out.lines() {
+                if let Some(t) = crate::update_plan::task_ids_in(subject).first() {
+                    member.entry(*t).or_insert_with(|| r.tag.clone());
+                }
+            }
+        }
+        releases.push(ReleaseTag {
+            tag: r.tag.clone(),
+            release: if r.version.is_empty() {
+                r.tag.clone()
+            } else {
+                r.version.clone()
+            },
+            released_ms: r.created_at.0,
+        });
+    }
+    (releases, member)
 }
 
 /// The version facts of one train from the local tags and its records (what the snapshot and

@@ -88,6 +88,7 @@ pub mod introspect;
 pub mod jobs;
 pub mod knownred;
 pub mod lan;
+pub mod landed_view;
 pub mod landing;
 pub mod launchview;
 pub mod learning;
