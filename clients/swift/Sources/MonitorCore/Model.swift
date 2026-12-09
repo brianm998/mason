@@ -64,6 +64,8 @@ public final class MonitorModel {
     public let disk: DiskModel
     public var taskDetail: TaskDetailView? { didSet { linkRevision &+= 1 } }
     public var landing: LandingView?
+    /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
+    public var taskGraph: TaskGraphView?
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     /// The release build page's view (#1702), for the build the page shows.
@@ -1768,6 +1770,7 @@ public final class MonitorModel {
         case .landing(let x)?: return x.project
         case .releases(let x)?: return x.project
         case .downloads(let x)?: return x.project
+        case .taskGraph(let x)?: return x.project
         default: return nil
         }
     }
@@ -1816,6 +1819,7 @@ public final class MonitorModel {
             if liveLog != lines { liveLog = lines }
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
+        case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
         case .releases(let x)?: if releases != x { releases = x }
         case .downloads(let x)?:
             // Only the width and switch the page asked for; a view for another pair is dropped.

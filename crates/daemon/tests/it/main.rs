@@ -78,6 +78,7 @@ mod foreign_instructions;
 mod gates;
 mod gha_hop;
 mod ghost_batch;
+mod handoff_stuck;
 mod health;
 mod health_family;
 mod history_cap;

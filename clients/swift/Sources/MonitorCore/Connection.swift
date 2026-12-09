@@ -220,7 +220,9 @@ public final class MonitorConnection {
         case .releases: views.append(.releases)
         case .release(let id): views.append(.release); releaseId = id
         case .downloads: views.append(.downloads)
-        case .home, .section("cpu"), .section("disk"): views.append(contentsOf: [.cpuHistory, .diskHistory])
+        case .home: views.append(contentsOf: [.cpuHistory, .diskHistory, .taskGraph])
+        case .section("cpu"), .section("disk"): views.append(contentsOf: [.cpuHistory, .diskHistory])
+        case .graph: views.append(.taskGraph)
         case .pipeline: views.append(.editor)
         case .health:
             model.raw("GET", "/resources")

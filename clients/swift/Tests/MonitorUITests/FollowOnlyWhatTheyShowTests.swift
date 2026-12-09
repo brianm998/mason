@@ -126,6 +126,21 @@ final class FollowOnlyWhatTheyShowTests: XCTestCase {
         XCTAssertEqual(m.usage?.note, "no accounts")
     }
 
+    func testANewTaskGraphViewRedrawsNotHome() {
+        let m = fixture()
+        let h = host(m)
+        settle(h)
+        let before = counts()
+        var g = TaskGraphView()
+        var n = Mason_V1_GraphNode()
+        n.id = 1; n.key = "#1"; n.title = "one"; n.status = "running"
+        g.nodes = [n]
+        m.apply(view { $0.taskGraph = g })
+        settle(h)
+        XCTAssertEqual(m.taskGraph, g)
+        XCTAssertEqual(counts().home, before.home)
+    }
+
     func testASuccessfulResultWithNothingShownRedrawsNothing() {
         let m = fixture()
         let h = host(m)

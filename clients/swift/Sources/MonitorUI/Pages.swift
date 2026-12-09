@@ -29,6 +29,7 @@ struct MainPane: View {
             case .usage: ProvidersPage(model: model)
             case .pipeline: EditorPage(model: model)
             case .health: HealthPage(model: model)
+            case .graph: TaskGraphPage(model: model)
             case .settings: SettingsPage(model: model)
             case .section(let name): SectionPage(model: model, name: name)
             }
@@ -113,6 +114,10 @@ struct HomePage: View {
                     }
                 }
                 versionLine
+
+                section("Task graph", theme: theme, open: { model.go(.graph) }) {
+                    TaskGraphStripView(model: model)
+                }
 
                 if let h = model.home, h.hasQueueHold {
                     QueueHoldBanner(model: model, hold: h.queueHold)

@@ -1268,15 +1268,26 @@ pub fn pass_waits(d: &Arc<Daemon>) {
                     Ok((_, step)) => {
                         tracing::info!(task, blocker, %step, "retried: the task it waited for landed")
                     }
-                    Err(_) => tracing::info!(
-                        task,
-                        blocker,
-                        "the task it waited for landed; the retry was refused"
-                    ),
+                    Err(_) => {
+                        tracing::info!(
+                            task,
+                            blocker,
+                            "the task it waited for landed; the retry was refused"
+                        );
+                        // Nobody else will look at it now: recovery decides.
+                        crate::recovery::on_stuck(d, TaskId(task), crate::recovery::Cause::GaveUp);
+                    }
                 }
             }
-            Some(State::Canceled) | None => {
+            // The task it waits for will not land by itself: the wait ends, and recovery decides.
+            Some(State::Canceled | State::Deferred | State::Failed) | None => {
                 let _ = d.store.clear_diagnosis_wait(task);
+                tracing::info!(
+                    task,
+                    blocker,
+                    "the task it waited for will not land; the wait ends"
+                );
+                crate::recovery::on_stuck(d, TaskId(task), crate::recovery::Cause::GaveUp);
             }
             _ => {}
         }
@@ -1708,6 +1719,15 @@ pub fn apply_all(
             act["task"] = json!(filed);
         }
         if matches!(name.as_str(), "file_task" | "open_session") {
+            // A fix the same option waits on blocks the waiting task: it is filed as a blocker,
+            // not as an ordinary proposal that waits for the owner unseen.
+            if name == "file_task"
+                && acts
+                    .iter()
+                    .any(|x| x["action"] == "wait_for" && x["task"].is_null())
+            {
+                act["blocks_task"] = json!(true);
+            }
             // A cause card keeps its refusal of a duplicate filing (the card names the ticket).
             act["keep_refusal"] = json!(true);
             let out = crate::diagnose::apply_args(d, primary, &name, &act, auto)?;
@@ -1784,9 +1804,16 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String
         from_task: Some(TaskId(task)),
         project: pid,
         title: s_of(a, "title").unwrap_or_default(),
-        body: s_of(a, "body").unwrap_or_default(),
+        body: {
+            let body = s_of(a, "body").unwrap_or_default();
+            if a["blocks_task"].as_bool().unwrap_or(false) {
+                format!("{body}\n\nFailed task #{task} waits for this fix to land.")
+            } else {
+                body
+            }
+        },
         evidence,
-        blocks_task: false,
+        blocks_task: a["blocks_task"].as_bool().unwrap_or(false),
         explored: false,
         estimate: None,
         lookback: None,
@@ -1865,6 +1892,13 @@ pub fn wait_for(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String>
         .ok_or_else(|| format!("no task #{blocker}"))?;
     if matches!(other.state, State::Landed | State::Canceled | State::Failed) || blocker == task {
         return Err(format!("#{blocker} is not an open task to wait for"));
+    }
+    // Nothing moves a proposed or deferred task by itself: waiting for it never ends.
+    if matches!(other.state, State::Proposed | State::Deferred) {
+        return Err(format!(
+            "#{blocker} is {:?}: it waits for the owner, so waiting for it would never end",
+            other.state
+        ));
     }
     drop(w);
     d.store

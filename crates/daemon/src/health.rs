@@ -634,6 +634,7 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
         .map(|f| f.key.clone())
         .collect();
     crate::recovery::restart_lost(d);
+    crate::recovery::retry_no_session(d, now_ms());
     crate::recovery::on_findings(d, &stuck, now, limits.cooldown_ms);
     // A failed task that has no diagnosis and no recovery row for longer than a cooldown is a bug
     // of the recovery entry point, not of the task.
@@ -831,6 +832,7 @@ pub fn on_start(d: &Arc<Daemon>) {
     }
     // A recovery session the last daemon took with it starts again (task 2069).
     crate::recovery::restart_lost(d);
+    crate::recovery::retry_no_session(d, now_ms());
     let every = d.cfg.health.interval_m;
     if every == 0 {
         return;

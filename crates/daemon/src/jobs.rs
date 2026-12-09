@@ -8221,6 +8221,20 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
             c.green();
         }
         StepEnd::ExplorationRequested { reason } => match c.def.first_in(State::Exploring) {
+            Some(_)
+                if c.d
+                    .world()
+                    .ok()
+                    .and_then(|w| w.tasks.get(&task).map(|t| t.explore_returns))
+                    .unwrap_or(0)
+                    >= mason_core::MAX_EXPLORE_RETURNS =>
+            {
+                c.fail(format!(
+                    "the agent asked to go back to exploring ({reason}) again, after {} returns already: \
+                     the task is not converging, so it stops here",
+                    mason_core::MAX_EXPLORE_RETURNS
+                ))
+            }
             Some(first) => {
                 c.d.crash.point(&format!("before_event:{:?}", c.state));
                 c.emit(EventKind::ExplorationRequested { task, reason, to_step: first.name.clone() });
@@ -8236,7 +8250,11 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
             c.d.crash.point(&format!("before_event:{:?}", c.state));
             let earlier = crate::attention::earlier_answer(&c.d, task, &card.key);
             if !c.emit(EventKind::QuestionAsked { task, question: card.to_text() }) {
-                return;
+                // Refused (a review step may not ask): the step must not stay open with no job.
+                return c.fail(format!(
+                    "the agent asked the owner a question from a step that cannot ask ({:?}): {}",
+                    c.state, card.ask
+                ));
             }
             if let Some(prev) = earlier {
                 let w = c.d.world().ok();

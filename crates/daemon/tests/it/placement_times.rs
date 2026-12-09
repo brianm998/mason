@@ -74,8 +74,10 @@ fn two_limit_hits_in_a_row_keep_the_suite_off_the_node_and_a_green_between_reset
     };
     pt::record(&d, "scratch", "a", "n1", "marmot", 60 * MIN, 0, true);
     assert!(!off("a"), "one hit is not a streak");
+    let before = mason_daemon::daemon::now_ms();
     pt::record(&d, "scratch", "a", "n1", "marmot", 60 * MIN, 0, true);
-    let now = mason_daemon::daemon::now_ms();
+    let after = mason_daemon::daemon::now_ms();
+    let now = after;
     assert!(off("a"), "two in a row");
     let why = d.nodes.limit_refusal("n1", "scratch", "a", now).unwrap();
     assert!(
@@ -83,8 +85,13 @@ fn two_limit_hits_in_a_row_keep_the_suite_off_the_node_and_a_green_between_reset
         "{why}"
     );
     assert!(
+        d.nodes
+            .refused("n1", "scratch", "a", before + pt::LIMIT_REFUSED_MS - 1),
+        "held for the 30 minutes"
+    );
+    assert!(
         !d.nodes
-            .refused("n1", "scratch", "a", now + pt::LIMIT_REFUSED_MS + 1),
+            .refused("n1", "scratch", "a", after + pt::LIMIT_REFUSED_MS),
         "after 30 minutes one run may try again"
     );
     // A green run in between: no streak.
