@@ -9,6 +9,8 @@ import SwiftUI
 struct GraphHoverPanelView: View {
     @Environment(\.theme) var theme
     let panel: GraphHoverPanel
+    var model: MonitorModel?
+    var taskId: UInt64 = 0
     var open: (UInt64) -> Void = { _ in }
     static let width: CGFloat = 320
 
@@ -26,6 +28,11 @@ struct GraphHoverPanelView: View {
                 if !panel.statusText.isEmpty {
                     Text(panel.statusText).font(theme.small()).foregroundStyle(theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let model {
+                LiveProgress(live: model.progress.entry(taskId), fallback: model.restingCells(task: taskId)) { cells in
+                    if let c = cells.running { ProgressLine(clock: model.live, cell: c) }
                 }
             }
             Text("Needs:").font(theme.small(.semibold)).foregroundStyle(theme.muted)
@@ -55,6 +62,7 @@ struct GraphHoverPanelView: View {
 /// or the panel, and closes it after it leaves both. On a touch screen a long press opens it.
 private struct GraphHoverPanelModifier: ViewModifier {
     let node: Mason_V1_GraphNode
+    let model: MonitorModel?
     let open: (UInt64) -> Void
     @State private var shown = false
     @State private var overCard = false
@@ -69,7 +77,7 @@ private struct GraphHoverPanelModifier: ViewModifier {
             .onLongPressGesture { shown = true }
             #endif
             .popover(isPresented: $shown, arrowEdge: .bottom) {
-                GraphHoverPanelView(panel: GraphHoverPanel(node), open: { shown = false; open($0) })
+                GraphHoverPanelView(panel: GraphHoverPanel(node), model: model, taskId: node.id, open: { shown = false; open($0) })
                     #if canImport(AppKit)
                     .onHover { overPanel = $0; settle() }
                     #endif
@@ -89,7 +97,7 @@ private struct GraphHoverPanelModifier: ViewModifier {
 }
 
 extension View {
-    func graphHoverPanel(node: Mason_V1_GraphNode, open: @escaping (UInt64) -> Void) -> some View {
-        modifier(GraphHoverPanelModifier(node: node, open: open))
+    func graphHoverPanel(node: Mason_V1_GraphNode, model: MonitorModel? = nil, open: @escaping (UInt64) -> Void) -> some View {
+        modifier(GraphHoverPanelModifier(node: node, model: model, open: open))
     }
 }
