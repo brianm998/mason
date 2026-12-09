@@ -88,7 +88,7 @@ pub const HEALTH_ACTIONS: [&str; 5] = [
 /// tree. They have no side effects.
 pub const STATE_TOOLS: [&str; 3] = ["task_state", "batch_state", "node_state"];
 
-pub const ALL_TOOLS: [&str; 30] = [
+pub const ALL_TOOLS: [&str; 31] = [
     "submit_blame",
     "submit_brief",
     "submit_critique",
@@ -116,6 +116,7 @@ pub const ALL_TOOLS: [&str; 30] = [
     "update_brief",
     "draft_files",
     "ready_to_create",
+    "assess_machines",
     "record_assessment",
     "propose_steps",
     "propose_tasks",
@@ -227,6 +228,7 @@ impl StepKind {
                 "node_state",
             ],
             StepKind::NewProject => &[
+                "assess_machines",
                 "draft_files",
                 "propose_steps",
                 "propose_tasks",
@@ -901,20 +903,31 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
             }),
             &["summary", "owner_confirmed"],
         ),
+        "assess_machines" => s(
+            "Look at this Mac and every paired node: the reply lists, per machine, what is \
+             installed (OS, memory, disk, GPU, toolchains with versions, simulator runtimes). \
+             Call it once the platforms and the stack are known, then judge from that list only \
+             and call record_assessment.",
+            json!({}),
+            &[],
+        ),
         "record_assessment" => s(
-            "Record whether this Mac and the registered nodes can build the project. Not \
-             available until the machine assessment stage lands.",
+            "Record, per machine, whether it can develop the new project, judged from the list \
+             assess_machines gave and from nothing else. Name every machine of that list.",
             json!({
-                "verdict": {"type": "string", "enum": ["can_build", "needs_setup", "cannot_build"]},
-                "summary": {"type": "string", "description": "Up to 2000 characters"},
-                "machines": {"type": "array", "maxItems": 20, "items": {"type": "object", "properties": {
-                    "where": {"type": "string", "description": "This Mac, or a node's name"},
-                    "ok": {"type": "boolean"},
-                    "note": {"type": "string"}},
-                    "required": ["where", "ok"]}},
-                "missing": {"type": "array", "maxItems": 20, "items": {"type": "string"}, "description": "Toolchains or accounts that are missing"}
+                "machines": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "properties": {
+                    "machine": {"type": "string", "description": "A machine name exactly as assess_machines listed it"},
+                    "verdict": {"type": "string", "enum": ["can_build_and_test", "can_build", "cannot"]},
+                    "why": {"type": "string", "description": "One or two sentences the owner can read"},
+                    "missing": {"type": "array", "maxItems": 20, "items": {"type": "object", "properties": {
+                        "what": {"type": "string"},
+                        "how": {"type": "string", "description": "What the owner does to get it"}},
+                        "required": ["what", "how"]}}},
+                    "required": ["machine", "verdict", "why"]}},
+                "placement": {"type": "string", "enum": ["local", "favor-local", "favor-remote", "remote"], "description": "Where the project's runs should go"},
+                "blocking": {"type": "boolean", "description": "true when no machine can test it"}
             }),
-            &["verdict", "summary"],
+            &["machines", "placement", "blocking"],
         ),
         "propose_steps" => s(
             "Propose the steps the owner must do themselves before or after Create (a token, a \
@@ -1561,6 +1574,48 @@ fn draft_files_problems(a: &Value, p: &mut Vec<String>) {
         }
         text(f, "reason", 300, &mut q);
         p.extend(q.into_iter().map(|m| format!("files[{i}].{m}")));
+    }
+}
+
+fn assessment_problems(a: &Value, p: &mut Vec<String>) {
+    match a.get("machines").and_then(Value::as_array) {
+        Some(l) if !l.is_empty() && l.len() <= 20 => {
+            for (i, x) in l.iter().enumerate() {
+                let mut q = vec![];
+                text(x, "machine", 100, &mut q);
+                text(x, "why", 1000, &mut q);
+                if !matches!(
+                    x.get("verdict").and_then(Value::as_str),
+                    Some("can_build_and_test" | "can_build" | "cannot")
+                ) {
+                    q.push("verdict: required, can_build_and_test, can_build or cannot".into());
+                }
+                if let Some(m) = x.get("missing") {
+                    match m.as_array() {
+                        Some(l) if l.len() <= 20 => {
+                            for (j, y) in l.iter().enumerate() {
+                                let mut r = vec![];
+                                text(y, "what", 300, &mut r);
+                                text(y, "how", 600, &mut r);
+                                q.extend(r.into_iter().map(|m| format!("missing[{j}].{m}")));
+                            }
+                        }
+                        _ => q.push("missing: a list of at most 20".into()),
+                    }
+                }
+                p.extend(q.into_iter().map(|m| format!("machines[{i}].{m}")));
+            }
+        }
+        _ => p.push("machines: required, 1 to 20 machines".into()),
+    }
+    if !matches!(
+        a.get("placement").and_then(Value::as_str),
+        Some("local" | "favor-local" | "favor-remote" | "remote")
+    ) {
+        p.push("placement: required, local, favor-local, favor-remote or remote".into());
+    }
+    if a.get("blocking").and_then(Value::as_bool).is_none() {
+        p.push("blocking: required, true or false".into());
     }
 }
 
@@ -2263,38 +2318,8 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
                 );
             }
         }
-        "record_assessment" => {
-            if !matches!(
-                a.get("verdict").and_then(Value::as_str),
-                Some("can_build" | "needs_setup" | "cannot_build")
-            ) {
-                p.push("verdict: required, can_build, needs_setup or cannot_build".into());
-            }
-            text(a, "summary", 2000, &mut p);
-            if let Some(m) = a.get("machines") {
-                match m.as_array() {
-                    Some(l) if l.len() <= 20 => {
-                        for (i, x) in l.iter().enumerate() {
-                            let mut q = vec![];
-                            text(x, "where", 100, &mut q);
-                            if x.get("ok").and_then(Value::as_bool).is_none() {
-                                q.push("ok: required, true or false".into());
-                            }
-                            p.extend(q.into_iter().map(|m| format!("machines[{i}].{m}")));
-                        }
-                    }
-                    _ => p.push("machines: a list of at most 20".into()),
-                }
-            }
-            if let Some(m) = a.get("missing") {
-                if !m
-                    .as_array()
-                    .is_some_and(|l| l.len() <= 20 && l.iter().all(Value::is_string))
-                {
-                    p.push("missing: a list of at most 20 strings".into());
-                }
-            }
-        }
+        "assess_machines" => {}
+        "record_assessment" => assessment_problems(a, &mut p),
         "propose_steps" => {
             match a.get("steps") {
                 Some(Value::Array(l)) if !l.is_empty() => {}
@@ -3227,6 +3252,7 @@ impl ContractHandle {
             | "draft_files"
             | "ready_to_create"
             | "record_assessment"
+            | "assess_machines"
             | "propose_steps"
             | "propose_tasks" => {
                 let bad = self.host_problems(tool, args);
@@ -4727,6 +4753,7 @@ mod tests {
         assert_eq!(
             StepKind::NewProject.tools(),
             &[
+                "assess_machines",
                 "draft_files",
                 "propose_steps",
                 "propose_tasks",
@@ -4803,20 +4830,22 @@ mod tests {
         );
         bad("ready_to_create", json!({"summary": "s"}));
         bad("ready_to_create", json!({"owner_confirmed": true}));
+        good("assess_machines", json!({}));
         good(
             "record_assessment",
-            json!({"verdict": "needs_setup", "summary": "s",
-                   "machines": [{"where": "this Mac", "ok": true}], "missing": ["Xcode"]}),
+            json!({"machines": [{"machine": "coordinator", "verdict": "can_build", "why": "w",
+                                 "missing": [{"what": "a simulator", "how": "install one"}]}],
+                   "placement": "local", "blocking": false}),
         );
-        bad(
-            "record_assessment",
-            json!({"verdict": "maybe", "summary": "s"}),
-        );
-        bad("record_assessment", json!({"verdict": "can_build"}));
-        bad(
-            "record_assessment",
-            json!({"verdict": "can_build", "summary": "s", "machines": [{"where": "x"}]}),
-        );
+        for v in [
+            json!({"machines": [{"machine": "m", "verdict": "maybe", "why": "w"}], "placement": "local", "blocking": false}),
+            json!({"machines": [], "placement": "local", "blocking": false}),
+            json!({"machines": [{"machine": "m", "verdict": "cannot", "why": "w"}], "placement": "sideways", "blocking": false}),
+            json!({"machines": [{"machine": "m", "verdict": "cannot", "why": "w"}], "placement": "local"}),
+            json!({"machines": [{"machine": "m", "verdict": "cannot", "why": "w", "missing": [{"what": "x"}]}], "placement": "local", "blocking": true}),
+        ] {
+            bad("record_assessment", v);
+        }
         let step = json!({"host": "coordinator", "run": "xcode-select --install", "why": "w"});
         good("propose_steps", json!({"steps": [step], "why": "w"}));
         bad("propose_steps", json!({"steps": [], "why": "w"}));

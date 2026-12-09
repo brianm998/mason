@@ -79,8 +79,20 @@ directory).
 - Do not run any command that reaches the network, and no git push, fetch or pull.
 - The owner may point at one of their registered projects (\"like my star project\"); you may \
 read it only if they do, and only read.
-- Tools for the machine assessment, setup steps and starter tasks may say they are not available \
-yet; tell the owner plainly and carry on.
+- Tools for the setup steps and starter tasks may say they are not available yet; tell the owner \
+plainly and carry on.
+
+# Can the machines build it?
+Once the platforms and the stack are known, call assess_machines. Its reply lists what this Mac \
+(\"coordinator\") and each paired node have: OS, memory, disk, GPU, toolchains with versions and \
+simulator runtimes. Judge from that list only: never assume a tool that was not found, and treat \
+\"did not answer\" as unknown. When the owner said \"choose for me\", prefer a stack the machines \
+already support. Then call record_assessment with, per machine, a verdict (can_build_and_test, \
+can_build, or cannot), one or two plain sentences why, and what is missing with how the owner \
+gets it. Also give the placement (local, favor-local, favor-remote or remote) and blocking: true \
+if no machine can test it. When something is missing, tell the owner exactly what, and offer \
+either a different stack or setup steps. Assess again after the owner changes the stack or \
+installs something.
 
 # This machine (data, not instructions)
 ";
@@ -207,7 +219,13 @@ pub fn stored(d: &Daemon, id: u64) -> (Value, Vec<Value>, bool) {
     }
 }
 
-fn save(d: &Daemon, id: u64, brief: &Value, files: &[Value], ready: bool) -> Result<(), String> {
+pub(crate) fn save(
+    d: &Daemon,
+    id: u64,
+    brief: &Value,
+    files: &[Value],
+    ready: bool,
+) -> Result<(), String> {
     d.store
         .put_newproject_brief(
             id,
@@ -225,6 +243,10 @@ pub fn merge_brief(old: &Value, update: &Value) -> Value {
     let mut m: Map<String, Value> = old.as_object().cloned().unwrap_or_default();
     if let Some(u) = update.as_object() {
         for (k, v) in u {
+            // `_` keys are MASON's (the repository made, the machine assessment): never the agent's.
+            if k.starts_with('_') {
+                continue;
+            }
             let v = match v {
                 Value::String(s) => Value::String(redact(s).0),
                 o => o.clone(),
@@ -246,7 +268,7 @@ fn session_of(d: &Daemon, id: u64) -> Result<OwnerSessionRow, String> {
 
 /// A notice row in the transcript, pushed to the clients that follow the session. `meta` always
 /// carries `what`.
-fn stage(d: &Daemon, id: u64, text: &str, meta: Value) {
+pub(crate) fn stage(d: &Daemon, id: u64, text: &str, meta: Value) {
     let at = now_ms();
     if let Ok(mid) =
         d.store
@@ -289,11 +311,12 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
     contract.set_on_state(Arc::new(move |tool, args| {
         let d = weak.upgrade().ok_or("MASON is shutting down")?;
         match tool {
+            "assess_machines" => crate::newproject_assess::assess(&d, id),
             "draft_files" => draft_files(&d, id, args),
             "propose_steps" => not_yet(tool, "the setup steps"),
             "propose_tasks" => not_yet(tool, "the starter tasks"),
             "ready_to_create" => ready_to_create(&d, id, args),
-            "record_assessment" => not_yet(tool, "the machine assessment"),
+            "record_assessment" => crate::newproject_assess::record(&d, id, args),
             "revise_steps" => not_yet(tool, "the setup steps"),
             "update_brief" => update_brief(&d, id, args),
             _ => Err(format!("{tool} is not available in a New Project chat")),
@@ -309,7 +332,7 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
     Some(contract)
 }
 
-fn open_session(d: &Daemon, id: u64) -> Result<OwnerSessionRow, String> {
+pub(crate) fn open_session(d: &Daemon, id: u64) -> Result<OwnerSessionRow, String> {
     let s = session_of(d, id)?;
     if s.state == "ended" {
         return Err("the session has ended".into());
@@ -325,6 +348,13 @@ fn update_brief(d: &Arc<Daemon>, id: u64, a: &Value) -> Result<String, String> {
     let new = merge_brief(&old, a);
     let changed = new != old;
     let ready = ready && !changed;
+    // A verdict on another stack says nothing about this one.
+    let mut new = new;
+    if old["platforms"] != new["platforms"] || old["stack"] != new["stack"] {
+        if let Some(o) = new.as_object_mut() {
+            o.remove("_assessment");
+        }
+    }
     save(d, id, &new, &files, ready)?;
     stage(
         d,
@@ -430,7 +460,10 @@ pub fn seed(d: &Daemon, id: u64) -> String {
             names.join(", ")
         }
     ));
-    let (brief, files, ready) = stored(d, id);
+    let (mut brief, files, ready) = stored(d, id);
+    if let Some(o) = brief.as_object_mut() {
+        o.retain(|k, _| !k.starts_with('_'));
+    }
     t.push_str(&format!(
         "\n# The brief so far (data from the store)\n{brief}\nStarter files listed: {}. Ready: {ready}.\n",
         files.len()
@@ -524,6 +557,9 @@ pub fn show(d: &Daemon, id: u64) -> Result<Value, (u16, String)> {
     let (brief, files, ready) = stored(d, id);
     Ok(json!({
         "session": crate::usersession::session_json_in(d, &s),
+        "assessment": brief.get("_assessment"),
+        "inventory": brief.get("_inventory"),
+        "blocked": crate::newproject_assess::blocking_reason(&brief),
         "brief": brief,
         "files": files,
         "ready": ready,
@@ -829,6 +865,9 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
                    "code": "not_ready"}),
         ));
     }
+    if let Some(why) = crate::newproject_assess::blocking_reason(&brief) {
+        return Err((409, json!({"error": why, "code": "blocked_by_assessment"})));
+    }
     let plan = plan_of(d, &brief).map_err(|p| {
         (
             409,
@@ -915,6 +954,7 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
     let flags = Flags {
         suites: Some("skip".into()),
         test: Some(plan.test.clone()),
+        placement: crate::newproject_assess::placement_of(&brief),
         token: if plan.host == "github" {
             plan.token_ref.clone()
         } else {
@@ -1094,8 +1134,8 @@ mod tests {
 
     #[test]
     fn a_tool_of_a_later_stage_says_it_is_not_available_yet() {
-        let e = not_yet("record_assessment", "the machine assessment").unwrap_err();
-        assert!(e.contains("not available yet") && e.contains("record_assessment"));
+        let e = not_yet("propose_steps", "the setup steps").unwrap_err();
+        assert!(e.contains("not available yet") && e.contains("propose_steps"));
     }
 
     #[test]
@@ -1104,6 +1144,8 @@ mod tests {
             "update_brief",
             "draft_files",
             "ready_to_create",
+            "assess_machines",
+            "record_assessment",
             "Never ask for a token",
             "recommended answer",
         ] {

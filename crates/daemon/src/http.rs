@@ -4524,6 +4524,25 @@ async fn newproject_create(
         .map_err(|(c, v)| (code(c), Json(v)))
 }
 
+/// `POST /newproject/{id}/assess`: gather what this Mac and every paired node have, store it with
+/// the brief and give it to the agent (owner only; the agent's own call is the `assess_machines`
+/// tool).
+async fn newproject_assess(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "assess the machines for a new project")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_assess::assess_for_owner(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
 /// Change a session's account, model, effort or access between turns (owner only).
 async fn owner_session_settings(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6480,6 +6499,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/newproject/choices", get(newproject_choices))
         .route("/newproject/{id}", get(newproject_show))
         .route("/newproject/{id}/create", post(newproject_create))
+        .route("/newproject/{id}/assess", post(newproject_assess))
         .route("/sessions/review", post(review_session_open))
         .route("/sessions/review/draft", get(review_session_draft))
         .route("/sessions/{id}", get(owner_session_show))

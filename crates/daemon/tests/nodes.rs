@@ -4054,3 +4054,25 @@ fn a_rerun_off_this_mac_skips_the_passes_the_coordinator_kept() {
     assert!(!step.full.contains("(cached)"), "{}", step.full);
     assert_eq!(marks(&mark), ["1", "1", "1", "2", "2", "2"]);
 }
+
+#[test]
+fn a_node_answers_its_inventory_and_the_coordinator_gathers_it() {
+    let p = pair();
+    let (c, fp) = code(&p);
+    add(&p, &c, &fp, "b").unwrap();
+    let got = run(&p, nodes::node_inventories(&p.a));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, "b");
+    let inv = got[0].1.as_ref().unwrap_or_else(|e| panic!("{e}"));
+    // git is what the test machine runs its own fixtures with.
+    assert!(inv.has("git"), "{}", inv.render("b"));
+    assert!(inv.cores >= 1 && !inv.os.is_empty());
+
+    // The route is behind the pairing: a certificate that was never paired is refused.
+    let (_, fp_b) = code(&p);
+    let stranger =
+        lan::load_or_create_identity(p.sa.root.path().join("stranger").as_path()).unwrap();
+    let client = NodeClient::new(stranger, "127.0.0.1", p.port, &fp_b).unwrap();
+    let r = run(&p, client.request("GET", "/node/inventory", None)).unwrap();
+    assert_eq!(r.status, 403);
+}

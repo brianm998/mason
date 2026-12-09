@@ -1219,6 +1219,7 @@ pub async fn start(d: Arc<Daemon>) -> std::io::Result<u16> {
 pub fn router(d: Arc<Daemon>) -> Router {
     let guarded = Router::new()
         .route("/node/status", post(remote_status))
+        .route("/node/inventory", get(inventory))
         .route("/node/mirror/{project}/has", get(mirror_has))
         .route("/node/mirror/{project}", put(mirror_put))
         .route("/node/mirror/{project}/base", post(mirror_base))
@@ -1321,6 +1322,18 @@ async fn pair(
         "node_proto": NODE_PROTO,
         "version": env!("CARGO_PKG_VERSION"),
     })))
+}
+
+/// `GET /node/inventory`: what this machine has for building software (task 2114), read as the
+/// user the node runs as. Read-only; nothing is installed or changed.
+async fn inventory(State(d): State<Arc<Daemon>>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::inventory::gather_local(&d2.cfg.data_dir, None).to_json())
+        .await
+        .map_err(|_| fail(503, "the daemon is busy; try again"))?;
+    Ok(Json(v))
 }
 
 /// `POST /node/status {settings}`: the coordinator's settings for this node, remembered in
