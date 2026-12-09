@@ -87,11 +87,48 @@ final class TaskGraphSnapshotTests: XCTestCase {
         let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
         let want = expected(theme.graph(.running))
         XCTAssertTrue(close(rgb(rep, p), want), "edge drawn above a card")
-        // And the edge is visible where no card covers it: just before the arrowhead, in the gap.
-        let gapX = c.minX - 6
+        // And the edge is visible where no card covers it: in the gap just past the blocker's arrowhead.
+        let gapX = a.maxX + 10
         let tg = (gapX - e.start.x) / (e.end.x - e.start.x)
         let q = CGPoint(x: gapX, y: e.start.y + tg * (e.end.y - e.start.y))
         XCTAssertFalse(close(rgb(rep, q), [1, 1, 1], tol: 0.05), "the edge is not drawn at all")
+    }
+
+    /// Bands and the Landed cell: both labels exist, the arrowhead touches the blocker's card.
+    func testBandsLandedCellAndArrowheadAtTheBlocker() throws {
+        var v = fixture()
+        var b = Mason_V1_GraphBand(); b.priority = "high"; b.firstLane = 0; b.lastLane = 0; b.count = 4
+        var b2 = Mason_V1_GraphBand(); b2.priority = "low"; b2.firstLane = 1; b2.lastLane = 1; b2.count = 1
+        v.bands = [b, b2]; v.landedCount = 3
+        let g = TaskGraphGeometry(v)
+        let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
+        XCTAssertEqual(CGFloat(rep.pixelsWide), g.canvasSize.width.rounded(.up), accuracy: 1)
+        func inked(_ r: CGRect) -> Bool {
+            for x in stride(from: Int(r.minX), to: Int(r.maxX), by: 1) {
+                for y in stride(from: Int(r.minY), to: Int(r.maxY), by: 1)
+                where !close(rgb(rep, CGPoint(x: x, y: y)), [1, 1, 1], tol: 0.1) { return true }
+            }
+            return false
+        }
+        XCTAssertTrue(inked(g.landedRect), "the Landed 3 cell is drawn")
+        XCTAssertTrue(inked(g.bandLabelRect(firstLane: 0)), "the High label is drawn")
+        XCTAssertTrue(inked(g.bandLabelRect(firstLane: 1)), "the Low label is drawn")
+        let sepY = g.bandSeparatorY(firstLane: 1)
+        XCTAssertTrue(inked(CGRect(x: g.bandLabelRect(firstLane: 1).midX, y: sepY - 1, width: 4, height: 3)),
+                      "a separator lies between the bands")
+        // Edge 1 -> 5: card 1 blocks card 5, so the head is by card 1's right edge.
+        let a = g.cardRect(slot: 0, lane: 0), c = g.cardRect(slot: 2, lane: 1)
+        let e = g.edge(from: a, to: c, arc: false)
+        XCTAssertEqual(e.end.x, a.maxX, accuracy: 0.01)
+        let tip = CGPoint(x: e.end.x + 3, y: e.end.y + (e.start.y - e.end.y) * 3 / (e.start.x - e.end.x))
+        XCTAssertFalse(close(rgb(rep, tip), [1, 1, 1], tol: 0.05), "arrowhead next to the blocker's card")
+    }
+
+    /// The Landed cell's action is `model.go(.landed)`.
+    func testLandedCellActionRoutesToTheLandedPage() {
+        let m = MonitorModel()
+        m.go(.landed)
+        XCTAssertEqual(m.page, .landed)
     }
 
     func testStripRendersWithAFixedShortHeight() throws {
