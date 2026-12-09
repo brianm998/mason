@@ -103,6 +103,28 @@ fn list_text(r: &Value) -> String {
             },
             s("description"),
         ));
+        let serving: Vec<String> = p["serving"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                // 64-bit ids are JSON strings in the protocol's mapping.
+                let n = t["task"]
+                    .as_u64()
+                    .or_else(|| t["task"].as_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(0);
+                let step = t["step"].as_str().unwrap_or("");
+                let wait = if t["waiting"].as_bool().unwrap_or(false) {
+                    " (waiting)"
+                } else {
+                    ""
+                };
+                format!("#{n} {step}{wait}")
+            })
+            .collect();
+        if !serving.is_empty() {
+            out.push_str(&format!("   serving: {}\n", serving.join(", ")));
+        }
         let t = &p["test"];
         if let Some(state) = t["state"].as_str() {
             out.push_str(&format!("   last test: {state}\n"));

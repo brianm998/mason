@@ -706,6 +706,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                 api,
             )),
             doing: crate::holds::doing_with_pacing(d, &a.name),
+            serving: vec![],
         });
     }
     UsageView {
