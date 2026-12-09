@@ -15,13 +15,17 @@ use std::time::{Duration, Instant};
 use support::*;
 
 fn file(d: &Arc<Daemon>, title: &str, after: Vec<TaskId>) -> TaskId {
+    file_with(d, title, after, Priority::Normal)
+}
+
+fn file_with(d: &Arc<Daemon>, title: &str, after: Vec<TaskId>, priority: Priority) -> TaskId {
     let pid = d.project_id_by_name("scratch").unwrap();
     let a = d
         .emit(EventKind::TaskFiled {
             project: pid,
             title: title.into(),
             body: String::new(),
-            priority: Priority::Normal,
+            priority,
             trust: TrustSource::Owner,
             explored: false,
             proposed: false,
@@ -122,4 +126,34 @@ fn the_graph_view_carries_nodes_edges_and_zones_and_follows_changes() {
     file(&d, "fourth", vec![]);
     let g = graph_with(&mut c, 4);
     assert_eq!(g.nodes.len(), 4);
+}
+
+#[test]
+fn a_landed_task_is_left_out_and_counted_and_lanes_run_by_priority() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let low = file_with(&d, "low", vec![], Priority::Low);
+    let urgent = file_with(&d, "urgent", vec![], Priority::Urgent);
+    let done = file(&d, "done", vec![]);
+    d.emit(EventKind::ClosedNoChange {
+        task: done,
+        reason: "test".into(),
+    })
+    .unwrap();
+    assert_eq!(state_of(&d, done), State::Landed);
+    let port = serve(&d);
+
+    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    c.hello(0, false).unwrap();
+    c.subscribe(&[ViewKind::TaskGraph], "scratch", 0).unwrap();
+    let g = graph_with(&mut c, 2);
+    assert_eq!(g.nodes.len(), 2);
+    assert!(g.nodes.iter().all(|n| n.id != done.0));
+    assert_eq!(g.landed_count, 1);
+    let lane = |id: TaskId| g.nodes.iter().find(|n| n.id == id.0).unwrap().lane;
+    assert!(lane(urgent) < lane(low));
+    assert_eq!(g.bands.len(), 2);
+    assert_eq!(g.bands[0].priority, "urgent");
 }

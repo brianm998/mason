@@ -4,12 +4,13 @@
 //! order, on which lane, and whether each is running, waiting or in trouble. A pure function of
 //! plain task facts; "now" comes in the input.
 
-use crate::{State, TaskId};
+use crate::{Priority, State, TaskId};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// How long a landed or failed task stays in the graph (default).
+/// How long a failed task stays in the graph, and how recent a landing counts for the Landed link
+/// (default).
 pub const WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
-/// Most landed and failed tasks shown (the newest).
+/// Most failed tasks shown (the newest).
 pub const HISTORY_CAP: usize = 100;
 
 /// What the daemon knows about one task.
@@ -29,6 +30,7 @@ pub struct GraphTask {
     /// running batch, 1 the next to land. Ignored otherwise.
     pub order: u64,
     pub blockers: Vec<TaskId>,
+    pub priority: Priority,
     /// The summary of a current health `stuck` finding naming this task.
     pub stuck: Option<String>,
     /// The wait sentence, the failure or the step, in one line.
@@ -64,6 +66,7 @@ pub struct Node {
     pub step: String,
     pub slot: u32,
     pub lane: u32,
+    pub priority: Priority,
     pub status: Status,
     pub text: String,
 }
@@ -83,30 +86,54 @@ pub struct Zone {
     pub count: u32,
 }
 
+/// A run of lanes holding the cards of one priority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Band {
+    pub priority: Priority,
+    pub first_lane: u32,
+    pub last_lane: u32,
+    pub count: u32,
+}
+
+impl Priority {
+    /// `urgent`, `high`, `normal` or `low`.
+    pub fn graph_name(self) -> &'static str {
+        match self {
+            Priority::Urgent => "urgent",
+            Priority::High => "high",
+            Priority::Normal => "normal",
+            Priority::Low => "low",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graph {
     /// In slot order.
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub zones: Vec<Zone>,
+    pub bands: Vec<Band>,
+    /// Failed tasks left out by the window and the cap.
     pub hidden_history: u32,
+    /// Tasks of the selected projects that landed within the window.
+    pub landed_count: u32,
 }
 
 /// The zones from the left, as `(title)`; the index is the zone's rank.
-const ZONES: [&str; 8] = [
+const ZONES: [&str; 7] = [
     "Queued",
     "Exploring",
     "Developing",
     "Testing",
     "Review",
     "Landing",
-    "Landed",
     "Stopped",
 ];
 
 fn zone_of(t: &GraphTask) -> Option<usize> {
     if t.attention {
-        return Some(7);
+        return Some(6);
     }
     Some(match t.state {
         State::Queued => 0,
@@ -115,9 +142,8 @@ fn zone_of(t: &GraphTask) -> Option<usize> {
         State::Testing => 3,
         State::Review => 4,
         State::Landing => 5,
-        State::Landed => 6,
-        State::NeedsAttention | State::Failed | State::Canceled => 7,
-        State::Proposed | State::Deferred => return None,
+        State::NeedsAttention | State::Failed | State::Canceled => 6,
+        State::Landed | State::Proposed | State::Deferred => return None,
     })
 }
 
@@ -130,12 +156,19 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
     // Who is in it.
     let mut shown: BTreeSet<TaskId> = BTreeSet::new();
     let mut history: Vec<&GraphTask> = vec![];
+    let mut landed_count = 0u32;
     for t in tasks.iter().filter(|t| selected(t)) {
+        if t.state == State::Landed {
+            if now_ms.saturating_sub(t.entered_ms) <= window_ms {
+                landed_count += 1;
+            }
+            continue;
+        }
         let Some(z) = zone_of(t) else { continue };
-        let ended = matches!(t.state, State::Landed | State::Failed) && !t.attention;
+        let ended = t.state == State::Failed && !t.attention;
         if ended {
             history.push(t);
-        } else if z != 7 || t.state != State::Canceled {
+        } else if z != 6 || t.state != State::Canceled {
             shown.insert(t.id);
         }
     }
@@ -150,7 +183,7 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
             excluded.push(t);
         }
     }
-    // A finished or canceled task that still blocks a shown one stays, so every edge has both ends.
+    // A failed or canceled task that still blocks a shown one stays, so every edge has both ends.
     let live: Vec<TaskId> = shown.iter().copied().collect();
     let mut pulled = 0usize;
     for id in live {
@@ -159,7 +192,7 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
             if !selected(bt) || shown.contains(b) || zone_of(bt).is_none() {
                 continue;
             }
-            if matches!(bt.state, State::Landed | State::Failed | State::Canceled) {
+            if matches!(bt.state, State::Failed | State::Canceled) {
                 shown.insert(*b);
                 if excluded.iter().any(|e| e.id == *b) {
                     pulled += 1;
@@ -172,7 +205,7 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
     // Slot order.
     let mut order: Vec<&GraphTask> = shown.iter().map(|id| by_id[id]).collect();
     let key = |t: &GraphTask| -> (usize, u64, u64, u64) {
-        let z = zone_of(t).unwrap_or(7);
+        let z = zone_of(t).unwrap_or(6);
         // Ascending key is left to right.
         let k = match z {
             // The task admitted last on the far left.
@@ -199,7 +232,8 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
         }
     }
 
-    // Groups: the connected components of the edges.
+    // Groups: the connected components of the edges between cards of one priority.
+    let prio: BTreeMap<TaskId, Priority> = order.iter().map(|t| (t.id, t.priority)).collect();
     let mut parent: BTreeMap<TaskId, TaskId> = BTreeMap::new();
     fn find(p: &mut BTreeMap<TaskId, TaskId>, x: TaskId) -> TaskId {
         let mut r = x;
@@ -210,6 +244,9 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
         r
     }
     for (a, b) in &pairs {
+        if prio[a] != prio[b] {
+            continue;
+        }
         parent.entry(*a).or_insert(*a);
         parent.entry(*b).or_insert(*b);
         let (ra, rb) = (find(&mut parent, *a), find(&mut parent, *b));
@@ -227,23 +264,52 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
         g.1 = g.1.max(s);
         g.2.push(m);
     }
-    let mut groups: Vec<(u32, u32, Vec<TaskId>)> = groups.into_values().collect();
-    groups.sort_by_key(|g| (g.0, g.1));
-    // Interval packing: a lane takes a group that starts two or more slots after its last end.
-    let mut lane_end: Vec<u32> = vec![];
+    let groups: Vec<(u32, u32, Vec<TaskId>)> = groups.into_values().collect();
+    // One band per priority that has a card, Urgent first. In a band the ungrouped cards take its
+    // first lane and the groups are interval-packed on the lanes below.
     let mut lane_of: BTreeMap<TaskId, u32> = BTreeMap::new();
-    for (lo, hi, ids) in &groups {
-        let l = lane_end
-            .iter()
-            .position(|end| *lo >= end + 2)
-            .unwrap_or_else(|| {
-                lane_end.push(0);
-                lane_end.len() - 1
-            });
-        lane_end[l] = *hi;
-        for id in ids {
-            lane_of.insert(*id, l as u32 + 1);
+    let mut bands: Vec<Band> = vec![];
+    let mut next_lane = 0u32;
+    for p in [
+        Priority::Urgent,
+        Priority::High,
+        Priority::Normal,
+        Priority::Low,
+    ] {
+        let count = order.iter().filter(|t| t.priority == p).count() as u32;
+        if count == 0 {
+            continue;
         }
+        let base = next_lane;
+        let mut mine: Vec<&(u32, u32, Vec<TaskId>)> =
+            groups.iter().filter(|g| prio[&g.2[0]] == p).collect();
+        mine.sort_by_key(|g| (g.0, g.1));
+        // A lane takes a group that starts two or more slots after its last end.
+        let mut lane_end: Vec<u32> = vec![];
+        for (lo, hi, ids) in mine {
+            let l = lane_end
+                .iter()
+                .position(|end| *lo >= end + 2)
+                .unwrap_or_else(|| {
+                    lane_end.push(0);
+                    lane_end.len() - 1
+                });
+            lane_end[l] = *hi;
+            for id in ids {
+                lane_of.insert(*id, base + l as u32 + 1);
+            }
+        }
+        for t in order.iter().filter(|t| t.priority == p) {
+            lane_of.entry(t.id).or_insert(base);
+        }
+        let last = base + lane_end.len() as u32;
+        bands.push(Band {
+            priority: p,
+            first_lane: base,
+            last_lane: last,
+            count,
+        });
+        next_lane = last + 1;
     }
 
     let failed_blocker = |t: &GraphTask| {
@@ -291,7 +357,8 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
                 state: t.state,
                 step: t.step.clone(),
                 slot: slot[&t.id],
-                lane: lane_of.get(&t.id).copied().unwrap_or(0),
+                lane: lane_of[&t.id],
+                priority: t.priority,
                 status,
                 text,
             }
@@ -304,9 +371,10 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
             let (sa, sb) = (slot[a], slot[b]);
             let (lo, hi) = (sa.min(sb), sa.max(sb));
             let lane = lane_of[a];
-            let arc = nodes
-                .iter()
-                .any(|n| n.lane == lane && n.slot > lo && n.slot < hi);
+            let arc = lane == lane_of[b]
+                && nodes
+                    .iter()
+                    .any(|n| n.lane == lane && n.slot > lo && n.slot < hi);
             Edge {
                 from: *a,
                 to: *b,
@@ -316,7 +384,7 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
         .collect();
 
     let mut zones: Vec<Zone> = vec![];
-    for n in order.iter().map(|t| (zone_of(t).unwrap_or(7), slot[&t.id])) {
+    for n in order.iter().map(|t| (zone_of(t).unwrap_or(6), slot[&t.id])) {
         match zones.last_mut() {
             Some(z) if z.title == ZONES[n.0] => {
                 z.last_slot = n.1;
@@ -334,7 +402,9 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
         nodes,
         edges,
         zones,
+        bands,
         hidden_history,
+        landed_count,
     }
 }
 
@@ -356,6 +426,7 @@ mod tests {
             entered_ms: NOW - H,
             order: 0,
             blockers: vec![],
+            priority: Priority::Normal,
             stuck: None,
             text: String::new(),
             step: String::new(),
@@ -388,9 +459,9 @@ mod tests {
         l0.order = 0;
         let mut l1 = t(6, State::Landing);
         l1.order = 1;
-        let mut ok_old = t(7, State::Landed);
+        let mut ok_old = t(7, State::Failed);
         ok_old.entered_ms = NOW - 10 * H;
-        let mut ok_new = t(8, State::Landed);
+        let mut ok_new = t(8, State::Failed);
         ok_new.entered_ms = NOW - 2 * H;
         let mut bad_old = t(9, State::Failed);
         bad_old.entered_ms = NOW - 9 * H;
@@ -404,9 +475,9 @@ mod tests {
             q1, q2, d_early, d_late, l0, l1, ok_old, ok_new, bad_old, att, ex, te, rv,
         ]);
         // Queued: the task admitted last (order 1) on the far left. Active: earliest entry
-        // furthest right. Landing: the running batch furthest right. Landed and stopped: newest
+        // furthest right. Landing: the running batch furthest right. Stopped: newest
         // first.
-        assert_eq!(ids(&g), vec![2, 1, 11, 4, 3, 12, 13, 6, 5, 8, 7, 10, 9]);
+        assert_eq!(ids(&g), vec![2, 1, 11, 4, 3, 12, 13, 6, 5, 8, 10, 9, 7]);
         let slots: Vec<u32> = g.nodes.iter().map(|n| n.slot).collect();
         assert_eq!(slots, (0..13).collect::<Vec<u32>>());
         let titles: Vec<&str> = g.zones.iter().map(|z| z.title).collect();
@@ -419,7 +490,6 @@ mod tests {
                 "Testing",
                 "Review",
                 "Landing",
-                "Landed",
                 "Stopped"
             ]
         );
@@ -525,7 +595,7 @@ mod tests {
         assert_eq!(s(1), Status::Running);
         assert_eq!(s(2), Status::Waiting);
         assert_eq!(s(3), Status::Waiting);
-        assert_eq!(s(4), Status::Done);
+        assert!(!g.nodes.iter().any(|n| n.id.0 == 4));
         assert_eq!(s(5), Status::Problem);
         assert_eq!(s(6), Status::Problem);
         assert_eq!(s(7), Status::Problem);
@@ -541,9 +611,9 @@ mod tests {
 
     #[test]
     fn history_is_windowed_and_capped_and_blockers_stay() {
-        let mut old = t(1, State::Landed);
+        let mut old = t(1, State::Failed);
         old.entered_ms = NOW - 30 * H;
-        let mut old_blocker = t(2, State::Landed);
+        let mut old_blocker = t(2, State::Failed);
         old_blocker.entered_ms = NOW - 40 * H;
         let waits = blocked(3, State::Queued, &[2]);
         let g = lay(&[old, old_blocker, waits]);
@@ -555,7 +625,7 @@ mod tests {
 
         let many: Vec<GraphTask> = (0..130)
             .map(|i| {
-                let mut x = t(1000 + i, State::Landed);
+                let mut x = t(1000 + i, State::Failed);
                 x.entered_ms = NOW - H - i;
                 x
             })
@@ -566,6 +636,107 @@ mod tests {
         // The newest kept.
         assert!(g.nodes.iter().any(|n| n.id.0 == 1000));
         assert!(!g.nodes.iter().any(|n| n.id.0 == 1129));
+    }
+
+    fn prio(id: u64, state: State, p: Priority) -> GraphTask {
+        let mut x = t(id, state);
+        x.priority = p;
+        x
+    }
+
+    #[test]
+    fn a_landed_task_is_no_node_and_a_landed_blocker_gives_no_edge() {
+        let waits = blocked(3, State::Queued, &[2, 4]);
+        let g = lay(&[
+            t(1, State::Landed),
+            t(2, State::Landed),
+            t(4, State::Failed),
+            waits,
+        ]);
+        assert_eq!(ids(&g).len(), 2);
+        assert!(g.nodes.iter().any(|n| n.id.0 == 4));
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(g.edges[0].from.0, 4);
+        assert_eq!(g.hidden_history, 0);
+    }
+
+    #[test]
+    fn landed_count_counts_the_window_and_the_selected_projects() {
+        let mut old = t(1, State::Landed);
+        old.entered_ms = NOW - 30 * H;
+        let mut other = t(3, State::Landed);
+        other.project = "q".into();
+        let ts = [old, t(2, State::Landed), other];
+        assert_eq!(lay(&ts).landed_count, 2);
+        assert_eq!(layout(&ts, &["p".into()], NOW, WINDOW_MS).landed_count, 1);
+    }
+
+    #[test]
+    fn lanes_run_by_priority_top_to_bottom() {
+        let g = lay(&[
+            prio(1, State::Queued, Priority::Low),
+            prio(2, State::Queued, Priority::Urgent),
+            prio(3, State::Queued, Priority::High),
+        ]);
+        assert!(node(&g, 2).lane < node(&g, 3).lane);
+        assert!(node(&g, 3).lane < node(&g, 1).lane);
+        assert_eq!(node(&g, 2).priority, Priority::Urgent);
+        assert_eq!(g.bands.len(), 3);
+        assert_eq!(g.bands[0].priority, Priority::Urgent);
+        assert_eq!(g.bands[2].priority, Priority::Low);
+    }
+
+    #[test]
+    fn a_high_task_above_its_low_blocker_has_one_straight_edge() {
+        let low = prio(1, State::Developing, Priority::Low);
+        let mut high = prio(2, State::Queued, Priority::High);
+        high.blockers = [TaskId(1)].into();
+        let g = lay(&[low, high]);
+        assert!(node(&g, 2).lane < node(&g, 1).lane);
+        assert_eq!(g.edges.len(), 1);
+        assert!(!g.edges[0].arc);
+    }
+
+    #[test]
+    fn each_band_packs_its_own_groups_and_bands_cover_every_lane_with_a_card() {
+        let mut ts = vec![];
+        for (base, p) in [(10, Priority::High), (20, Priority::Low)] {
+            // Two groups with overlapping spans in each band.
+            for k in 0..2u64 {
+                let mut a = prio(base + k * 2, State::Developing, p);
+                a.entered_ms = NOW - (8 + k) * H;
+                let mut b = prio(base + k * 2 + 1, State::Developing, p);
+                b.entered_ms = NOW - (3 + k) * H;
+                b.blockers = [a.id].into();
+                ts.push(a);
+                ts.push(b);
+            }
+        }
+        let g = lay(&ts);
+        assert_eq!(g.bands.len(), 2);
+        let (hi, lo) = (&g.bands[0], &g.bands[1]);
+        assert_eq!(lo.first_lane, hi.last_lane + 1);
+        for n in &g.nodes {
+            let b = if n.priority == Priority::High { hi } else { lo };
+            assert!(n.lane > b.first_lane && n.lane <= b.last_lane);
+        }
+        for b in &g.bands {
+            let lanes: BTreeSet<u32> = g
+                .nodes
+                .iter()
+                .filter(|n| n.priority == b.priority)
+                .map(|n| n.lane)
+                .collect();
+            assert_eq!(lanes.len(), 2);
+            assert_eq!(b.count, 4);
+        }
+        // Every lane with a card lies in some band.
+        for n in &g.nodes {
+            assert!(g
+                .bands
+                .iter()
+                .any(|b| n.lane >= b.first_lane && n.lane <= b.last_lane));
+        }
     }
 
     #[test]

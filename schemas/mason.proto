@@ -1058,7 +1058,8 @@ message GraphNode {
   // 0-based x position, unique per node, 0 the leftmost (incoming work is on the left,
   // landed, failed and stuck on the right).
   uint32 slot = 6;
-  // 0-based row. Lane 0 holds the tasks with no blocker link in the graph.
+  // 0-based row. Rows run by priority: each band's first lane holds its cards with no blocker
+  // link inside the band, the lanes below hold its linked groups.
   uint32 lane = 7;
   // `running` (green), `waiting` (yellow), `problem` (red) or `done` (landed or canceled: neutral).
   string status = 8;
@@ -1066,6 +1067,8 @@ message GraphNode {
   string status_text = 9;
   // The step it is in; may be empty.
   string step = 10;
+  // `urgent`, `high`, `normal` or `low`: the band this card's lane belongs to.
+  string priority = 11;
 }
 
 // A blocker link: `from` must land before `to` can go.
@@ -1084,6 +1087,16 @@ message GraphZone {
   uint32 count = 4;
 }
 
+// A run of lanes holding the cards of one priority, for a band label and a separator.
+message GraphBand {
+  // `urgent`, `high`, `normal` or `low`; bands run in that order from the top.
+  string priority = 1;
+  uint32 first_lane = 2;
+  uint32 last_lane = 3;
+  // Cards in the band.
+  uint32 count = 4;
+}
+
 // The dependency graph of the selected projects' tasks, laid out by the daemon (#2091).
 message TaskGraphView {
   // The project filter this view was computed for (as `SidebarView.project`).
@@ -1092,8 +1105,13 @@ message TaskGraphView {
   repeated GraphEdge edges = 3;
   // Only the zones that have a card; together they cover every slot.
   repeated GraphZone zones = 4;
-  // Landed and failed tasks left out by the 24-hour window and the cap of 100.
+  // Failed tasks left out by the 24-hour window and the cap of 100.
   uint32 hidden_history = 5;
+  // Tasks of the selected projects that landed within 24 hours (the Landed link's number).
+  // Landed tasks are never nodes.
+  uint32 landed_count = 6;
+  // One band per priority that has a card, Urgent first; together they cover every lane with a card.
+  repeated GraphBand bands = 7;
 }
 
 // One thing an option needs the owner to do on a machine (task 1622). MASON never runs it.
