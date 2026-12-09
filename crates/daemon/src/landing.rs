@@ -1159,6 +1159,17 @@ pub fn dropped_in_branch(
             &format!("{base_ref}..{branch}"),
         ],
     )?;
+    // The newest base commit the branch has merged (the walk is newest first): lines the base
+    // removed up to it are the base's doing even if it restored them since (#2132).
+    let last = revs
+        .lines()
+        .flat_map(|l| {
+            l.split_whitespace()
+                .skip(2)
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .find(|b| git::is_ancestor(repo, b, base_ref));
     let mut found: Vec<audit::Dropped> = vec![];
     for line in revs.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -1170,7 +1181,16 @@ pub fn dropped_in_branch(
                 continue;
             }
             let mb = git::run(repo, &["merge-base", p1, b])?;
-            for d in audit::audit(repo, &mb, b, p1, Some(base_ref), branch, removes)? {
+            for d in audit::audit_since(
+                repo,
+                &mb,
+                b,
+                p1,
+                Some(base_ref),
+                last.as_deref(),
+                branch,
+                removes,
+            )? {
                 if !found.contains(&d) {
                     found.push(d);
                 }

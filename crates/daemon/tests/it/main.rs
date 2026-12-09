@@ -62,6 +62,7 @@ mod disk;
 mod dispatched_units;
 mod downloads_view;
 mod downtime;
+mod dropped_stale_base;
 mod e2e;
 mod editor;
 mod escalate;

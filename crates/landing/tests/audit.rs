@@ -3,7 +3,7 @@
 //! The dropped-line audit against real repositories: a base commit that adds lines, a task
 //! that edits the same file, and a result that keeps or loses what the base added.
 
-use mason_landing::audit::{audit, Dropped, Removal};
+use mason_landing::audit::{audit, audit_since, Dropped, Removal};
 use mason_landing::git;
 use std::path::{Path, PathBuf};
 
@@ -229,4 +229,24 @@ fn a_dropped_line_found_only_in_a_file_the_task_did_not_change_is_still_dropped(
     let r = sh(&p.path, &["rev-parse", "HEAD"]);
     let d = audit(&p.path, &mb, &b, &t, None, &r, &[]).unwrap();
     assert_eq!(lines(&d), ["    audit_me(1, 2);"]);
+}
+
+#[test]
+fn lines_the_base_removed_before_the_last_merged_commit_are_excused() {
+    // The base adds a line (b), removes it (r) and restores it; the task merged b and r only,
+    // so its tip lacks the line while `b..tip` does not show it as removed (#2132).
+    let r = Repo::new();
+    let p = &r.path;
+    let mb = commit(p, "f.rs", START);
+    let with = "fn run() {\n    setup();\n    audit_me(1, 2);\n    finish();\n}\n";
+    let b = commit(p, "f.rs", with);
+    let removed = commit(p, "f.rs", START);
+    let tip = commit(p, "f.rs", with);
+    sh(p, &["checkout", "-q", "-b", "task", &mb]);
+    let t = commit(p, "g.rs", "x\n");
+    let res = commit(p, "f.rs", START);
+    let plain = audit(p, &mb, &b, &t, Some(&tip), &res, &[]).unwrap();
+    assert_eq!(lines(&plain), vec!["    audit_me(1, 2);"]);
+    let since = audit_since(p, &mb, &b, &t, Some(&tip), Some(&removed), &res, &[]).unwrap();
+    assert!(since.is_empty(), "{since:?}");
 }
