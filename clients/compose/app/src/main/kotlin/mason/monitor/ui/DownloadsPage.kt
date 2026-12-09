@@ -17,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
@@ -139,12 +140,12 @@ internal fun downloadsColor(platform: String, theme: Theme): Color = when (platf
  * those buckets). Tapping a bar shows its date and split.
  */
 @Composable
-private fun DownloadsChart(bars: List<DownloadsRules.Bar>) {
+internal fun DownloadsChart(bars: List<DownloadsRules.Bar>, id: String = DownloadsRules.CHART_ID, greyed: Boolean = false) {
     val theme = LocalTheme.current
     var tip by remember(bars) { mutableStateOf<String?>(null) }
     Canvas(
         Modifier.fillMaxWidth().height(theme.cell * 5).background(theme.cpuIdle, RoundedCornerShape(theme.radius))
-            .testTag(DownloadsRules.CHART_ID)
+            .alpha(if (greyed) 0.5f else 1f).testTag(id)
             .pointerInput(bars) {
                 detectTapGestures { p ->
                     if (bars.isEmpty()) return@detectTapGestures
@@ -166,6 +167,11 @@ private fun DownloadsChart(bars: List<DownloadsRules.Bar>) {
                     drawRect(downloadsColor(p, theme), topLeft = Offset(x, y - h), size = Size(w, h))
                     y -= h
                 }
+            }
+            // A bar with no platform split (a build's Day / Week / Month) fills whole.
+            if (y == size.height && b.total > 0) {
+                val h = size.height * b.total.toFloat()
+                drawRect(theme.accent, topLeft = Offset(x, size.height - h), size = Size(w, h))
             }
         }
     }

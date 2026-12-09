@@ -179,6 +179,58 @@ public enum ReleaseBuild {
         }
     }
 
+    // MARK: downloads (D7)
+
+    /// What the Downloads block of the page shows.
+    public enum DownloadsState: Equatable, Sendable {
+        /// No block: no GitHub repo, a failed build, or nothing known.
+        case hidden
+        /// A draft: only the owner's own fetches count, so no counts are shown.
+        case notPublic
+        /// Counts shown; greyed for a superseded or discarded build.
+        case shown(greyed: Bool)
+    }
+
+    public static let notPublicText = "Not public yet"
+
+    public static func downloadsState(visibility: String, hasDownloads: Bool) -> DownloadsState {
+        guard hasDownloads else { return .hidden }
+        switch visibility {
+        case "draft": return .notPublic
+        case "public": return .shown(greyed: false)
+        case "superseded", "discarded": return .shown(greyed: true)
+        default: return .hidden
+        }
+    }
+
+    public static func downloadsState(_ v: Mason_V1_ReleaseView) -> DownloadsState {
+        downloadsState(visibility: v.visibility, hasDownloads: v.hasDownloads)
+    }
+
+    /// "146 downloads", "1 download", "no downloads yet".
+    public static func downloadsLine(_ d: Mason_V1_BuildDownloads) -> String {
+        switch d.total {
+        case 0: return "no downloads yet"
+        case 1: return "1 download"
+        default: return "\(d.total) downloads"
+        }
+    }
+
+    /// "app.pkg · macos · 106".
+    public static func assetLine(_ a: Mason_V1_DownloadAsset) -> String { "\(a.name) · \(a.platform) · \(a.total)" }
+
+    /// The Day / Week / Month bars: no platform split, a build has none per period.
+    public static func downloadBars(_ d: Mason_V1_BuildDownloads) -> [DownloadsRules.Bar] {
+        let rows: [(String, UInt64)] = [("Day", d.dayTotal), ("Week", d.weekTotal), ("Month", d.monthTotal)]
+        let top = Double(rows.map(\.1).max() ?? 0)
+        return rows.map { name, n in
+            DownloadsRules.Bar(start: name, macos: 0, windows: 0, linux: 0, other: 0, total: top > 0 ? Double(n) / top : 0,
+                               tip: "\(name): \(n) \(n == 1 ? "download" : "downloads")")
+        }
+    }
+
+    public static func downloadsLinkText(_ v: Mason_V1_ReleaseView) -> String { "Downloads for \(v.project)" }
+
     public static func id(_ name: String) -> String { "release-build:\(name)" }
 }
 

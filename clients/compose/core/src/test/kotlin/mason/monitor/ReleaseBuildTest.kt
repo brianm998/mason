@@ -101,4 +101,36 @@ class ReleaseBuildTest {
         m.apply(View(release = v))
         assertEquals(2L, m.releaseBuild?.id)
     }
+
+    private fun downloadsView(visibility: String): ReleaseView {
+        val text = File("../../../schemas/golden/downloads/build-assets.json").readText()
+        val parts = Codec.json(text) ?: error("not JSON")
+        @Suppress("UNCHECKED_CAST")
+        val one = Codec.body(parts.getValue("release") as Map<String, Any?>)
+        return Codec.message(one, View::class.java)!!.release!!.copy(visibility = visibility)
+    }
+
+    @Test
+    fun buildDownloadsReadFromTheGolden() {
+        val v = downloadsView("draft")
+        assertEquals(ReleaseBuild.DownloadsState.NotPublic, ReleaseBuild.downloadsState(v))
+        val d = v.downloads!!
+        assertEquals("146 downloads", ReleaseBuild.downloadsLine(d))
+        assertEquals(listOf("app.exe · windows · 40", "app.pkg · macos · 106"), d.assets.map(ReleaseBuild::assetLine))
+        assertEquals(listOf("Day", "Week", "Month"), ReleaseBuild.downloadBars(d).map { it.start })
+        assertEquals(listOf(0.0, 1.0, 1.0), ReleaseBuild.downloadBars(d).map { it.total })
+        assertEquals("Week: 6 downloads", ReleaseBuild.downloadBars(d)[1].tip)
+        assertEquals(ReleaseBuild.DownloadsState.Shown(false), ReleaseBuild.downloadsState(downloadsView("public")))
+        assertEquals(ReleaseBuild.DownloadsState.Shown(true), ReleaseBuild.downloadsState(downloadsView("superseded")))
+        assertEquals(ReleaseBuild.DownloadsState.Shown(true), ReleaseBuild.downloadsState(downloadsView("discarded")))
+    }
+
+    @Test
+    fun downloadsStateHidesWhatHasNoCounts() {
+        assertEquals(ReleaseBuild.DownloadsState.Hidden, ReleaseBuild.downloadsState("failed", true))
+        assertEquals(ReleaseBuild.DownloadsState.Hidden, ReleaseBuild.downloadsState("public", false))
+        assertEquals(ReleaseBuild.DownloadsState.Hidden, ReleaseBuild.downloadsState("draft", false))
+        assertEquals("no downloads yet", ReleaseBuild.downloadsLine(mason.v1.BuildDownloads()))
+        assertEquals("1 download", ReleaseBuild.downloadsLine(mason.v1.BuildDownloads(total = 1)))
+    }
 }
