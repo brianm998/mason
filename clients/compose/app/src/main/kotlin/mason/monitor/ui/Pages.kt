@@ -54,6 +54,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Pipeline -> EditorPage(model)
             Page.Health -> HealthPage(model)
             Page.Settings -> SettingsPage(model)
+            Page.Graph -> TaskGraphPage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
     }
@@ -196,6 +197,7 @@ fun HomePage(model: MonitorModel) {
             }
         }
         if (adding) AddTaskDialog(model) { adding = false }
+        Section("Task graph", open = { model.go(Page.Graph) }) { TaskGraphStripView(model) }
         h?.queue_hold?.let { QueueHoldBanner(model, it) }
         val attention = h?.attention.orEmpty()
         if (attention.isNotEmpty()) {

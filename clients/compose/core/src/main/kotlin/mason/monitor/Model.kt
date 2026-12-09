@@ -36,6 +36,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var cpuSpan by mutableStateOf(CpuSpan.Hour)
     /** The latest disk history for [diskSpan]; null until it arrives (and just after a new span is picked). */
     var diskHistory by mutableStateOf<mason.v1.DiskHistory?>(null)
+    /** The latest task graph (#2093); null until it arrives and after the project selection changes. */
+    var taskGraph by mutableStateOf<mason.v1.TaskGraphView?>(null)
     var diskSpan by mutableStateOf(DiskSpan.Hour)
     /** True once the daemon has sent any disk history; an older daemon never does, which hides the section. */
     var diskSeen by mutableStateOf(false)
@@ -1638,11 +1640,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         home = null
         landing = null
         releases = null
+        taskGraph = null
     }
 
     /** The project a view was computed for, when it is one of the project-scoped views. */
     private fun scopeOf(v: View): String? =
-        v.header_?.project ?: v.sidebar?.project ?: v.home?.project ?: v.landing?.project ?: v.releases?.project
+        v.header_?.project ?: v.sidebar?.project ?: v.home?.project ?: v.landing?.project ?: v.releases?.project ?: v.task_graph?.project
 
     /** Chime once when a task that needs the owner appears that was not there before. */
     internal fun noteAttention(s: SidebarView) {
@@ -1677,6 +1680,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.cpu_history?.let { cpuHistory = it }
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
+        v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.releases?.let { if (releases != it) releases = it }
         // Only the build the page shows; a view for another id is dropped.
         v.release?.let { x -> (page as? Page.Release)?.takeIf { it.id == x.id }?.let { if (releaseBuild != x) releaseBuild = x } }

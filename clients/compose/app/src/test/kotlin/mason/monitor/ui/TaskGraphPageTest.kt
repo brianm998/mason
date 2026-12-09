@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package mason.monitor.ui
+
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.runComposeUiTest
+import mason.monitor.*
+import mason.v1.GraphEdge
+import mason.v1.GraphNode
+import mason.v1.GraphZone
+import mason.v1.TaskGraphView
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.width
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+
+/** Task #2093: the graph page and the home strip, rendered offscreen from a fixed view. */
+@OptIn(ExperimentalTestApi::class)
+class TaskGraphPageTest {
+    private fun node(id: Long, slot: Int, lane: Int, status: String) =
+        GraphNode(id = id, key = "#$id", title = "Task $id", slot = slot, lane = lane, status = status, status_text = "text $id")
+
+    private fun view() = TaskGraphView(
+        nodes = listOf(
+            node(1, 0, 0, "waiting"), node(2, 1, 0, "running"), node(3, 2, 0, "problem"),
+            node(4, 3, 1, "done"), node(5, 4, 0, "running"),
+        ),
+        // The straight edge 1 -> 4 crosses the middle of slots 1 and 2 only when drawn over cards.
+        edges = listOf(GraphEdge(from = 1, to = 4), GraphEdge(from = 1, to = 3, arc = true)),
+        zones = listOf(GraphZone("Queued", 0, 0, 1), GraphZone("Developing", 1, 2, 2), GraphZone("Landed", 3, 4, 2)),
+    )
+
+    private val theme = Theme(dark = false, scale = 1.0)
+
+    private fun ImageBitmap.at(x: Double, y: Double, density: Float): Color =
+        toPixelMap()[(x * density).toInt(), (y * density).toInt()]
+
+    @Test fun cardsCoverTheEdgesThatRunBehindThem() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view()
+        var density = 1f
+        setContent {
+            density = LocalDensity.current.density
+            CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!) { model.go(Page.Task(it)) } }
+        }
+        val img = onNodeWithTag("graph:canvas").captureToImage()
+        val g = TaskGraphGeometry.of(view())
+        // Edge 1 -> 4 runs from card 1's right side to card 4's left side: through cards 2 and 3's column band.
+        val path = g.edges(view())[0]
+        val c2 = g.cardRect(1, 0)
+        // A point of that path that lies inside card 2: sample the line at card 2's centre column.
+        val t = (c2.midX - path.start.x) / (path.end.x - path.start.x)
+        val onPath = GPoint(c2.midX, path.start.y + t * (path.end.y - path.start.y))
+        assertEquals(true, onPath.y >= c2.minY && onPath.y <= c2.maxY, "the edge passes behind card 2")
+        // Card 2 is running: green, not the edge colour.
+        assertEquals(theme.graph(GraphTone.Running).toArgb(), img.at(onPath.x, onPath.y, density).toArgb())
+        assertEquals(theme.graph(GraphTone.Waiting).toArgb(), img.at(g.cardRect(0, 0).minX + 4, g.cardRect(0, 0).maxY - 3, density).toArgb())
+        assertEquals(theme.graph(GraphTone.Problem).toArgb(), img.at(g.cardRect(2, 0).minX + 4, g.cardRect(2, 0).maxY - 3, density).toArgb())
+        assertEquals(theme.graph(GraphTone.Done).toArgb(), img.at(g.cardRect(3, 1).minX + 4, g.cardRect(3, 1).maxY - 3, density).toArgb())
+        // In the gap between cards 1 and 2 the edge is drawn: not the page's blank background.
+        val gapX = (g.cardRect(0, 0).maxX + g.cardRect(1, 0).minX) / 2
+        val gapY = path.start.y + ((gapX - path.start.x) / (path.end.x - path.start.x)) * (path.end.y - path.start.y)
+        assertNotEquals(theme.graph(GraphTone.Running).toArgb(), img.at(gapX, gapY, density).toArgb())
+    }
+
+    @Test fun clickingACardOpensItsTask() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        onNodeWithTag("graph:card:2").performClick()
+        assertEquals(Page.Task(2), model.page)
+    }
+
+    @Test fun theStripDrawsEachStatusAndOpensThePage() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view()
+        var density = 1f
+        setContent {
+            density = LocalDensity.current.density
+            CompositionLocalProvider(LocalTheme provides theme) { androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(300.dp)) { TaskGraphStripView(model) } }
+        }
+        val img = onNodeWithTag("home:graph-strip").captureToImage()
+        val s = TaskGraphStrip.of(view(), 300.0)
+        val r = s.rect(1, 0)
+        assertEquals(theme.graph(GraphTone.Running).toArgb(), img.at(r.midX, r.midY, density).toArgb())
+        val p = s.rect(2, 0)
+        assertEquals(theme.graph(GraphTone.Problem).toArgb(), img.at(p.midX, p.midY, density).toArgb())
+        onNodeWithTag("home:graph-strip").performClick()
+        assertEquals(Page.Graph, model.page)
+    }
+}
