@@ -435,6 +435,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The chat's composer (s1661), the picker's choices, the ended sessions and the task whose Chat button found its step running (it needs the owner's confirm). */
     var chatComposer by mutableStateOf(ChatComposer())
     var chatChoices by mutableStateOf<ChatChoices?>(null)
+
+    /** The wand's Review tab (#2083): null while the popup is closed. */
+    var reviewPopup by mutableStateOf<ReviewPopup?>(null)
     var sessionHistory by mutableStateOf<List<SessionHistoryEntry>?>(null)
     var sessionHistoryOpen by mutableStateOf(false)
     var chatStepRunning by mutableStateOf<Long?>(null)
@@ -976,6 +979,48 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         raw("POST", "/tasks/$task/owner-session", id = "osession-open:$task", json = if (confirm) "{\"confirm\":true}" else "{}")
     }
 
+    // ---- the pipeline review popup (#2083) ----
+
+    /** The wand opened the Review tab: ask for the draft (and the picker's choices). Creates nothing. */
+    fun beginReview() {
+        reviewPopup = ReviewPopup()
+        raw("GET", "/sessions/review/draft", id = "review-draft")
+        if (chatChoices == null) raw("GET", "/sessions/choices", id = "osession-choices")
+    }
+
+    /** Cancel, or close without Start: nothing is sent. */
+    fun cancelReview() { reviewPopup = null }
+
+    /** Start: `POST /sessions/review` with the (edited) prompt and the choice. */
+    fun startReview() {
+        val p = reviewPopup?.takeIf { it.canStart } ?: return
+        reviewPopup = p.copy(starting = true, error = null)
+        raw("POST", "/sessions/review", id = "review-start", json = p.body)
+    }
+
+    /** The Review tab found a review chat already open: show it. */
+    fun openReviewChat() {
+        val id = reviewPopup?.openSession ?: return
+        reviewPopup = null
+        openOwnerSession(id)
+    }
+
+    fun changeReview(f: (ReviewPopup) -> ReviewPopup) { reviewPopup = reviewPopup?.let(f) }
+
+    private fun handleReview(r: CommandResult) {
+        val p = reviewPopup ?: return
+        if (r.id == "review-draft") reviewPopup = if (r.ok) p.applyDraft(r.json) else p.copy(error = r.error, loaded = true)
+        if (r.id == "review-start") {
+            val opened = if (r.ok) OwnerSessionOpened.parse(r.json) else null
+            if (opened != null) {
+                reviewPopup = null
+                openOwnerSession(opened.id)
+            } else {
+                reviewPopup = p.copy(starting = false, error = if (r.ok) "The daemon's answer had no session." else r.error)
+            }
+        }
+    }
+
     /** The Active sessions panel's History entry: the ended sessions. */
     fun showSessionHistory() {
         sessionHistoryOpen = true
@@ -1019,6 +1064,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     private fun handleChat(r: CommandResult) {
         val id = r.id
+        handleReview(r)
         if (id == "osession-choices" && r.ok) chatChoices = ChatChoices.parse(r.json)
         if (id == "osession-history") sessionHistory = if (r.ok) SessionHistoryEntry.ended(r.json) else emptyList()
         if (id.startsWith("osession:") && r.ok) {

@@ -400,6 +400,7 @@ object ChatHeader {
         val parts = ArrayList<String>()
         val t = s.task
         if (s.kind == "health") parts.add("Pipeline health")
+        else if (s.kind == "review") parts.add("Pipeline review")
         else if (t != null) parts.add(if (title.isEmpty()) "#$t" else "#$t $title")
         else parts.add("Session")
         if (s.provider.isNotEmpty()) parts.add(s.provider)
@@ -496,7 +497,7 @@ data class SessionHistoryEntry(
 
     val label: String
         get() {
-            val what = if (kind == "health") "Pipeline health" else (task?.let { "#$it" } ?: "Session")
+            val what = if (kind == "health") "Pipeline health" else if (kind == "review") "Pipeline review" else (task?.let { "#$it" } ?: "Session")
             val via = listOf(provider, model).filter { it.isNotEmpty() }.joinToString(" ")
             return if (via.isEmpty()) what else "$what · $via"
         }
