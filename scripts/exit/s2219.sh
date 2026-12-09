@@ -43,7 +43,8 @@ plan='{"call":{"tool":"submit_plan","args":{"summary":"Add the thing","files":["
 printf '{"turns":[[%s]]}\n' "$plan" > "$root/ok.json"
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 run() {  # ACCOUNT TAG
-  rm -f "$root"/env.*
+  # The fake plays turn N of its script per start (counted in ok.json.count): start each at turn 0.
+  rm -f "$root"/env.* "$root/ok.json.count"
   FAKE_ENV_OUT="$root/env" CLAUDE_CODE_OAUTH_TOKEN=oauth-from-parent m provider test "$1" \
     --env "ANTHROPIC_BASE_URL=http://127.0.0.1:9" --env "FAKE_CLAUDE_SCRIPT=$root/ok.json" \
     --env "FAKE_ENV_OUT=$root/env" >"$root/$2.out" 2>&1 || { cat "$root/$2.out" >&2; echo "FAILED: $1" >&2; exit 1; }
