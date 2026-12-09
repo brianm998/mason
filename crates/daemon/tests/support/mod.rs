@@ -926,7 +926,16 @@ pub fn describe_task(d: &Arc<Daemon>, t: TaskId) -> String {
         runs.join("\n")
     );
     drop(w);
-    format!("{out}\nlogs:\n{}", mason_daemon::http::render_logs(d, t.0))
+    // What the broker holds and who waits for it: a task stuck in a step shows its holder here.
+    let broker = format!(
+        "waiting: {:?}\nbroker: {}",
+        d.broker.explain_task(t),
+        d.broker.snapshot()
+    );
+    format!(
+        "{out}\n{broker}\nlogs:\n{}",
+        mason_daemon::http::render_logs(d, t.0)
+    )
 }
 
 /// As [`wait_for`], and when it gives up the failure also carries `report()`.
