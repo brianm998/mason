@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import MasonProtocol
 
 // The New Project wizard's logic (#2118), with no window: what the daemon's `/newproject`
 // endpoints and the session's notice rows say, the rules for when Create is allowed, and the words
