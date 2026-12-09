@@ -84,6 +84,7 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
     assert_eq!(revert.len(), 1);
     assert!(revert[0].1.contains("0.500"), "{}", revert[0].1);
     assert!(revert[0].1.contains("1.000"), "{}", revert[0].1);
+    assert!(revert[0].1.contains("6 of 6"), "{}", revert[0].1);
     // The verdict is closed: a second cycle files nothing more.
     assert!(introspect::close_loops(d).is_empty());
     let row = d

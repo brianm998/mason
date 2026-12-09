@@ -1075,6 +1075,9 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                     continue;
                 };
                 let mut after_stats = stats_from(d, &rep, Some(&f.project), landed_at, now);
+                // The fix's own landing attempt is stamped in the same millisecond
+                // as the Landed event; it is no evidence about the fix.
+                after_stats.attempts.retain(|a| a.at > landed_at);
                 if f.metric == "correction_recurrence" {
                     after_stats.keys = crate::learning::keys_of(&f);
                     after_stats.corrections =
