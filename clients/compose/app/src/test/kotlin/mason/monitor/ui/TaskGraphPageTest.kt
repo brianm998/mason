@@ -203,16 +203,16 @@ class TaskGraphPageTest {
     @Test fun aCardWithCellsShowsOneSegmentPerStepAndOthersNone() = runComposeUiTest {
         val model = withCells()
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, model = model) { model.go(Page.Task(it)) } } }
-        onNodeWithTag("graph:card:2:bar").assertExists()
-        for (i in 0..2) onNodeWithTag("graph:card:2:bar:$i").assertExists()
-        onNodeWithTag("graph:card:2:bar:3").assertDoesNotExist()
-        onNodeWithTag("graph:card:1:bar").assertDoesNotExist()
-        onNodeWithTag("graph:card:2:count").assertDoesNotExist()
+        onNodeWithTag("graph:card:2:bar", useUnmergedTree = true).assertExists()
+        for (i in 0..2) onNodeWithTag("graph:card:2:bar:$i", useUnmergedTree = true).assertExists()
+        onNodeWithTag("graph:card:2:bar:3", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithTag("graph:card:1:bar", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithTag("graph:card:2:count", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test fun theCountShowsFromScaleOnePointFive() = runComposeUiTest {
         val model = withCells()
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, scale = 1.5, model = model) { model.go(Page.Task(it)) } } }
-        onNodeWithTag("graph:card:2:count").assertExists()
+        onNodeWithTag("graph:card:2:count", useUnmergedTree = true).assertExists()
     }
 }
