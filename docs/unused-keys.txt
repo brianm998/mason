@@ -1,0 +1,44 @@
+# Suite keys (`[suite.*]` in .mason/mason.toml) and landing keys (.mason/landing.toml) that the
+# parsers accept but no .mason/*.toml of this repository uses. One line per key: `key: why`.
+# The unused-keys test (crates/daemon/tests/it/unused_keys.rs) fails when a parsed key is used by
+# no file and is not listed here, so a key whose value is "set later by the owner" cannot be
+# forgotten. A key that a file starts to use may stay listed; delete the line then.
+#
+# Suite keys
+env: used by other projects' suites (a device or environment name), not MASON's own
+artifacts: used by other projects (star, mobile clients) to collect files from a suite
+progress: used by other projects' long suites for a progress parser
+test_paths: used by other projects to say where a suite's tests live
+pty: used by other projects whose tool needs a terminal
+narrow_command: used by other projects' narrowing; MASON narrows by coverage and exit-script maps
+narrow_tests: used by other projects' narrowing
+narrow_root: used by other projects' narrowing
+narrow_split: used by other projects' narrowing
+narrow_each: used by other projects' narrowing
+narrow_never: used by other projects' narrowing
+narrow_smoke: used by other projects' narrowing
+narrow_map: used by other projects' narrowing
+selects: used by other projects to pick a sub-suite
+whole_later: used by star only
+resume_after_loss: used by other projects whose suites can resume after a lost node
+impact_budget: used by other projects to cap an impact selection
+remote: placement is set per project in the registration file; MASON's own suites take the default
+github: placement is set per project in the registration file; MASON's own suites take the default
+needs: used by other projects' suites that hold a resource beyond the default
+# TEMPORARY: each of these is set by an owner edit of a protected file that has not been made.
+# Delete the line when the .mason edit lands, so the test then guards the key (#2155).
+fast_command: PENDING owner edit of .mason/mason.toml (skipped-batch fast unit tier, #500)
+ci_jobs: PENDING owner edit of .mason/mason.toml (CI job to suite mapping, s781)
+keep_on_skip: PENDING owner edit of .mason/mason.toml (#2062)
+#
+# Landing keys
+base: the base branch comes from the registration file; landing.toml may override it
+speculate: off by default; MASON does not stack batches
+resolver: MASON resolves conflicts with agent_resolver and [resolve]
+max_fold: the default is kept
+ci: used by other projects' landing.toml ([ci.local] job to suite mapping)
+floor_where: the default (local floor) is kept
+full_test_max_age: obsolete and ignored, still accepted so old files parse
+verify: the default ("before") is kept
+# TEMPORARY, as above.
+json_union: PENDING star's .mason/landing.toml line for its localisation catalogues (#1550)

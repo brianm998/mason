@@ -1255,6 +1255,9 @@ fn check_dropped(c: &Ctx) -> Option<Verdict> {
 }
 
 fn deliver(d: &Daemon, task: TaskId, v: Verdict) {
+    if matches!(v, Verdict::Landed) {
+        let _ = crate::proposals::file_follow_up(d, task);
+    }
     {
         let mut g = d.landing.lock();
         g.owed.remove(&task);

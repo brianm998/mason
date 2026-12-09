@@ -705,6 +705,90 @@ pub fn file_from_report(
     filed
 }
 
+/// The `source` of a proposal filed from a task's `follow_up` (the protected-file edit a landed
+/// task says is still to be made).
+pub const FOLLOW_UP_SOURCE: &str = "follow_up";
+
+/// When `task` lands: file its submission's `follow_up` (`{project, file, change}`, read from
+/// `change.json`) as a proposed task for the named project, linked to `task`. The owner approves
+/// it with one click. Once per task: a second call (a re-delivery, a reopened batch) files
+/// nothing. A project name this daemon does not know files it in the task's own project, with the
+/// name in the title, so the follow-up is never lost. Returns the filed task.
+pub fn file_follow_up(d: &Daemon, task: TaskId) -> Option<TaskId> {
+    let v: Value = std::fs::read_to_string(d.task_dir(task).join("change.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())?;
+    let fu = v.get("follow_up").filter(|f| f.is_object())?;
+    let get = |k: &str| fu[k].as_str().unwrap_or_default().trim().to_string();
+    let (name, file, change) = (get("project"), get("file"), get("change"));
+    if name.is_empty() || file.is_empty() || change.is_empty() {
+        return None;
+    }
+    let w = d.world().ok()?;
+    let from = w.tasks.get(&task)?;
+    let (pid, label) = match d.project_id_by_name(&name) {
+        Some(p) => (p, String::new()),
+        None => (from.project, format!("[{name}] ")),
+    };
+    let tproj = d.project(pid)?;
+    let already = d
+        .store
+        .proposals_in(&tproj.id)
+        .ok()?
+        .into_iter()
+        .any(|r| r.filed_by == Some(task.0) && r.source == FOLLOW_UP_SOURCE);
+    if already {
+        return None;
+    }
+    let mut title = format!("{label}Edit {file}: {change}");
+    if title.chars().count() > 120 {
+        title = title.chars().take(117).collect::<String>() + "...";
+    }
+    let body = format!(
+        "Task #{} landed code whose setting only takes effect once `{file}` is edited, and that file is protected, so the edit was left as a second task.\n\n**Change**: in `{file}`: {change}\n\n**Trust**: `{file}` may be protected; this needs the owner's approval.",
+        task.0
+    );
+    let appended = d
+        .emit(EventKind::TaskFiled {
+            project: pid,
+            title: title.clone(),
+            body: compose_body(&body, &format!("{file}: {change}"), Some(task)),
+            priority: Priority::Normal,
+            trust: TrustSource::OwnerAgent,
+            explored: true,
+            proposed: true,
+            blockers: vec![],
+            not_before: None,
+        })
+        .ok()?;
+    let new = appended.effects.iter().find_map(|e| match e {
+        Effect::TaskCreated { task } => Some(*task),
+        _ => None,
+    })?;
+    let _ = d.store.put_proposal(&ProposalRow {
+        task: new.0,
+        project: tproj.id.clone(),
+        source: FOLLOW_UP_SOURCE.into(),
+        severity: Severity::Normal.name().into(),
+        route: Dest::Project.name().into(),
+        filed_by: Some(task.0),
+        title,
+        body,
+        evidence: format!("{file}: {change}"),
+        key: normalise(&format!("follow-up {} {file}", task.0)),
+        status: "open".into(),
+        reject_reason: String::new(),
+        publish_state: "local".into(),
+        access: String::new(),
+        branch: String::new(),
+        pr: None,
+        pr_state: String::new(),
+        at: now_ms(),
+        decided_by: "follow_up: the landed task asked for a protected-file edit".into(),
+    });
+    Some(new)
+}
+
 // ---- the owner's actions -------------------------------------------------------------------
 
 /// Record that the owner decided, whichever way they reached the task.
