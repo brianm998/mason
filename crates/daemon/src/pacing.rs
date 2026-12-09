@@ -24,6 +24,11 @@ use mason_engine::World;
 pub const WINDOW_MAX_SECS: u64 = 86_400;
 /// The rate is read over this much of the recent past.
 pub const LOOKBACK_SECS: u64 = 1_800;
+/// No rate is read from two readings closer than this: the provider reports whole percent, so
+/// one step in a short span reads as a huge rate (1% in 49 s was 73%/h on 2026-12-09).
+pub const MIN_SPAN_SECS: u64 = 600;
+/// No rate is read unless utilization rose by at least this much (3 points) between them.
+pub const MIN_RISE: f64 = 0.03;
 /// A reading older than this says nothing about the rate now.
 pub const FRESH_SECS: u64 = 900;
 /// A prompt cache lives about this long after its last use.
@@ -95,7 +100,8 @@ pub fn pace(points: &[(u64, f64)], resets_at: u64, now: u64) -> Option<Pace> {
         return None;
     }
     let rate = (last_u - first_u) / (last_at - first_at) as f64;
-    if rate <= 0.0 {
+    let too_thin = last_at - first_at < MIN_SPAN_SECS || last_u - first_u < MIN_RISE - 1e-9;
+    if rate <= 0.0 || too_thin {
         return Some(Pace {
             utilization: last_u,
             rate_per_h: 0.0,
@@ -374,6 +380,34 @@ mod tests {
             (20 * MIN, 0.35),
             (38 * MIN, 0.47),
         ]
+    }
+
+    fn held(points: &[(u64, f64)], resets_in: u64) -> bool {
+        let now = points.last().unwrap().0;
+        pace(points, now + resets_in, now).unwrap().runs_out()
+    }
+
+    #[test]
+    fn one_whole_percent_step_does_not_hold() {
+        let p = pace(&[(0, 0.0), (49, 0.01)], 4 * 3600, 49).unwrap();
+        assert!(!p.runs_out(), "{p:?}");
+        assert!(p.text("5-hour", 49).contains("not rising"));
+        assert!(!held(&[(0, 0.0), (600, 0.01)], 4 * 3600));
+    }
+
+    #[test]
+    fn a_real_burst_still_holds() {
+        assert!(held(&[(0, 0.04), (300, 0.33), (600, 0.63)], 4 * 3600));
+    }
+
+    #[test]
+    fn a_slow_steady_rise_lasts() {
+        assert!(!held(&[(0, 0.10), (900, 0.14)], 4 * 3600));
+    }
+
+    #[test]
+    fn a_full_window_always_holds() {
+        assert!(held(&[(0, 1.0), (49, 1.0)], 4 * 3600));
     }
 
     #[test]
