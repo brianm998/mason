@@ -172,6 +172,7 @@ mod proxy;
 mod pty;
 mod push_auth;
 mod quiet_alerts;
+mod reask_hold;
 mod recovered_socket;
 mod recovery;
 mod recovery_lost;

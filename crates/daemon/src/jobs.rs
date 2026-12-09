@@ -6408,7 +6408,9 @@ fn agent_job(c: &Ctx) {
             });
         }
     }
-    let decisions = std::fs::read_to_string(dir.join("decisions.txt")).ok();
+    let decisions = std::fs::read_to_string(dir.join("decisions.txt"))
+        .ok()
+        .map(|t| crate::attention::trim_decisions(&t));
     // The pipeline review's task: its facts go into the worktree now, it takes no numbers,
     // and its submission is the result file, with nothing committed.
     let review_task = kind == StepKind::Develop
@@ -8246,10 +8248,18 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
             // `question` is already a decision card that fits (the contract
             // rewrote it if it did not). Asked again about something the owner
             // already answered, it is acknowledged, not asked: no loops.
-            let card = mason_adapter_api::card::Card::from_json(&question)
+            let mut card = mason_adapter_api::card::Card::from_json(&question)
                 .unwrap_or_else(|| mason_adapter_api::card::fallback(&question, &[]));
             c.d.crash.point(&format!("before_event:{:?}", c.state));
-            let earlier = crate::attention::earlier_answer(&c.d, task, &card.key);
+            let mut earlier = crate::attention::earlier_answer(&c.d, task, &card.key);
+            // Asked a second time after being acknowledged once, the agent is not getting
+            // anywhere: the owner is told, and the task waits (task 2170).
+            if let Some(prev) = earlier.as_deref() {
+                if crate::attention::acks_since_answer(&c.d, task, &card.key) >= MAX_ACKS {
+                    card = reasked_card(&card, prev, &dir_feedback(c, task));
+                    earlier = None;
+                }
+            }
             if !c.emit(EventKind::QuestionAsked { task, question: card.to_text() }) {
                 // Refused (a review step may not ask): the step must not stay open with no job.
                 return c.fail(format!(
@@ -8261,7 +8271,7 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 let w = c.d.world().ok();
                 let decision = w.as_ref().and_then(|w| w.tasks.get(&task)).and_then(|t| t.decision);
                 if let Some(decision) = decision {
-                    let answer = format!("(acknowledged, not asked again) {prev}");
+                    let answer = format!("{}{}", crate::attention::ACK_PREFIX, crate::attention::strip_ack(&prev));
                     let step = c.def.first_in(State::Developing).map(|s| s.name.clone()).unwrap_or_default();
                     crate::attention::remember(&c.d, task, &card.ask, &answer);
                     let _ = c.d.emit(EventKind::Answered { task, decision, answer, step });
@@ -10887,5 +10897,55 @@ mod check_view_tests {
         let d = def(&[("full", None)]);
         assert!(check_view(&d, &dev(), "build").is_none());
         assert!(check_view(&d, &dev(), "unit").is_none());
+    }
+}
+
+/// Acknowledgements of one question allowed after the owner's answer; the next one holds the task.
+const MAX_ACKS: u32 = 1;
+
+fn dir_feedback(c: &Ctx, task: TaskId) -> String {
+    std::fs::read_to_string(c.d.cfg.task_dir(task.0).join("feedback.txt")).unwrap_or_default()
+}
+
+/// The card for a question the agent keeps asking after the owner answered it.
+fn reasked_card(
+    card: &mason_adapter_api::card::Card,
+    prev: &str,
+    feedback: &str,
+) -> mason_adapter_api::card::Card {
+    use mason_adapter_api::card::{Card, CardOption, Origin};
+    let answer = crate::attention::strip_ack(prev);
+    let short = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let evidence: Vec<String> = feedback
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(8)
+        .map(|l| short(l, 200))
+        .collect();
+    let option = |label: &str, recommended| CardOption {
+        label: label.into(),
+        recommended,
+        owner_steps: vec![],
+    };
+    Card {
+        ask: short(
+            &format!(
+                "The agent asked '{}' again after your answer '{}'; the answer did not unblock it. What now?",
+                short(&card.ask, 120),
+                short(answer, 120)
+            ),
+            200,
+        ),
+        why: "The agent was sent your answer twice and asked again; the task stops here instead of looping.".into(),
+        options: vec![
+            option("Answer differently, saying what the agent must do", true),
+            option("Let the agent try again with your answer", false),
+        ],
+        evidence,
+        links: vec![],
+        key: "reasked".into(),
+        origin: Origin::Agent,
+        problems: vec![],
+        multi_select: false,
     }
 }
