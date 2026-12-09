@@ -4,16 +4,14 @@
 # (the unit tier of a skipped landing batch, #500) that runs library tests through {project_test}.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-python3 -I - .mason/mason.toml <<'PY'
-import sys, tomllib
-
-d = tomllib.load(open(sys.argv[1], "rb"))
-fast = d["suite"]["cargo-workspace"].get("fast_command", "").strip()
-if not fast:
-    print("FAIL: cargo-workspace has no fast_command", file=sys.stderr)
-    sys.exit(1)
-if "--lib" not in fast or "{project_test}" not in fast:
-    print("FAIL: fast_command does not run the lib tests through {project_test}: " + fast, file=sys.stderr)
-    sys.exit(1)
-print("ok: cargo-workspace fast_command declared")
-PY
+# Text scan (no tomllib: node pythons may be old): the fast_command line inside [suite.cargo-workspace].
+fast=$(awk '/^\[/{in_s = ($0 == "[suite.cargo-workspace]")} in_s && /^fast_command[[:space:]]*=/{print; exit}' .mason/mason.toml)
+if [ -z "$fast" ]; then
+  echo "FAIL: cargo-workspace has no fast_command" >&2
+  exit 1
+fi
+case "$fast" in
+  *"--lib"*"{project_test}"*|*"{project_test}"*"--lib"*) ;;
+  *) echo "FAIL: fast_command does not run the lib tests through {project_test}: $fast" >&2; exit 1 ;;
+esac
+echo "ok: cargo-workspace fast_command declared"
