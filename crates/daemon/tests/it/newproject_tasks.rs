@@ -80,11 +80,15 @@ fn approve_files_the_tasks_in_order_queued_and_explored_and_cancels_the_proof_ta
         let task = &w.tasks[&mason_core::TaskId(*n)];
         assert_eq!(task.project, pid);
         assert_eq!(task.title, format!("Task {}", i + 1));
+        // The first may already be running; the others wait for it.
         assert!(
-            task.explored && task.state == State::Queued,
+            task.explored && task.state != State::Proposed,
             "{:?}",
             task.state
         );
+        if i > 0 {
+            assert_eq!(task.state, State::Queued);
+        }
     }
     assert!(w.tasks[&mason_core::TaskId(ids[0])].needed.is_empty());
     let needs = |i: usize| -> Vec<u64> {
