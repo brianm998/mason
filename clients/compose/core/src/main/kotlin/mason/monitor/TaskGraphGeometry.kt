@@ -78,6 +78,8 @@ data class TaskGraphGeometry(
     val scale: Double = 1.0,
     /** The transpose: slots run down (Queued at the top), lanes run across, headings on the left. */
     val vertical: Boolean = false,
+    /** The text zoom (the theme's scale): the heading icon, text and column grow with it. */
+    val textZoom: Double = 1.0,
 ) {
     companion object {
         const val CARD_WIDTH = 96.0
@@ -87,8 +89,8 @@ data class TaskGraphGeometry(
         const val SLOT_PITCH = CARD_WIDTH + SLOT_GAP
         const val LANE_PITCH = CARD_HEIGHT + LANE_GAP
         const val MARGIN = 8.0
-        /** The line of text in a heading cell. */
-        const val HEADING_TEXT_HEIGHT = 22.0
+        /** The text of a heading cell: room for two lines, so a name wraps and is never cut. */
+        const val HEADING_TEXT_HEIGHT = 34.0
         /** The small state icon above the heading text, and the gap under it. */
         const val HEADING_ICON_HEIGHT = 20.0
         const val HEADING_ICON_GAP = 2.0
@@ -144,12 +146,12 @@ data class TaskGraphGeometry(
         /** The nearest step to a stored value. */
         fun snapScale(s: Double): Double = SCALES[stepIndex(s)]
 
-        fun of(view: TaskGraphView, scale: Double = 1.0, vertical: Boolean = false): TaskGraphGeometry {
+        fun of(view: TaskGraphView, scale: Double = 1.0, vertical: Boolean = false, textZoom: Double = 1.0): TaskGraphGeometry {
             var slots = 0
             var lanes = 0
             for (n in view.nodes) { slots = max(slots, n.slot + 1); lanes = max(lanes, n.lane + 1) }
             for (z in view.zones) slots = max(slots, z.last_slot + 1)
-            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical)
+            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical, textZoom)
         }
 
         private fun arrow(start: GPoint, end: GPoint, control: GPoint?, hx: Double, hy: Double): GraphEdgePath {
@@ -184,12 +186,16 @@ data class TaskGraphGeometry(
             else -> GraphCardText(3, 2, true)
         }
 
+    /** The stacked heading (icon, gap, two text lines) at this text zoom, and the heading column's width. */
+    val headingBlockHeight get() = HEADING_HEIGHT * textZoom
+    val headingColumnWidth get() = HEADING_COLUMN_WIDTH * textZoom
+
     /** The distance between two slots' cards along the slot axis. */
-    private val slotPitch get() = if (vertical) max(cardHeight, HEADING_HEIGHT) + SLOT_GAP else cardWidth + SLOT_GAP
+    private val slotPitch get() = if (vertical) max(cardHeight, headingBlockHeight) + SLOT_GAP else cardWidth + SLOT_GAP
     private val lanePitch get() = if (vertical) cardWidth + LANE_GAP else cardHeight + LANE_GAP
     /** Where the lanes start across the slot axis: under the heading row, or right of the heading column. */
     private val laneOrigin get() =
-        if (vertical) MARGIN + HEADING_COLUMN_WIDTH + ARC_RISE else MARGIN + HEADING_HEIGHT + ARC_RISE
+        if (vertical) MARGIN + headingColumnWidth + ARC_RISE else MARGIN + headingBlockHeight + ARC_RISE
     /** Where the slots start along the slot axis: the margin, or under the band labels when vertical. */
     private val slotOrigin get() = if (vertical) MARGIN + BAND_LABEL_HEIGHT else MARGIN
 
@@ -206,8 +212,8 @@ data class TaskGraphGeometry(
 
     /** The trailing "Landed N >" heading cell: after the last slot (to its right, or below it when vertical). */
     fun landedRect() =
-        if (vertical) GRect(MARGIN, slotOffset(slotCount), HEADING_COLUMN_WIDTH, HEADING_HEIGHT)
-        else GRect(slotOffset(slotCount), MARGIN, cardWidth, HEADING_HEIGHT)
+        if (vertical) GRect(MARGIN, slotOffset(slotCount), headingColumnWidth, headingBlockHeight)
+        else GRect(slotOffset(slotCount), MARGIN, cardWidth, headingBlockHeight)
 
     /** The band's label: above its first lane, in the gap, at the left edge (at the top of its column when vertical). */
     fun bandLabelRect(b: GraphBand): GRect {
@@ -228,7 +234,7 @@ data class TaskGraphGeometry(
         get() {
             val cards = if (slotCount == 0) 0.0 else slotCount * slotPitch - SLOT_GAP
             val landed = if (!hasLanded) 0.0
-            else if (vertical) (if (slotCount == 0) HEADING_HEIGHT else SLOT_GAP + HEADING_HEIGHT)
+            else if (vertical) (if (slotCount == 0) headingBlockHeight else SLOT_GAP + headingBlockHeight)
             else (if (slotCount == 0) cardWidth else slotPitch)
             return cards + landed
         }
@@ -243,8 +249,8 @@ data class TaskGraphGeometry(
     fun zoneRect(first: Int, last: Int): GRect {
         val a = cardRect(first, 0)
         val b = cardRect(last, 0)
-        return if (vertical) GRect(MARGIN, a.minY, HEADING_COLUMN_WIDTH, b.maxY - a.minY)
-        else GRect(a.minX, MARGIN, b.maxX - a.minX, HEADING_HEIGHT)
+        return if (vertical) GRect(MARGIN, a.minY, headingColumnWidth, b.minY + max(cardHeight, headingBlockHeight) - a.minY)
+        else GRect(a.minX, MARGIN, b.maxX - a.minX, headingBlockHeight)
     }
 
     /** The x of the separator between a zone and the slot before it: the middle of the gap. Horizontal only. */

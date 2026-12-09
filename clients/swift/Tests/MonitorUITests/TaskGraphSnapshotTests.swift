@@ -145,6 +145,32 @@ final class TaskGraphSnapshotTests: XCTestCase {
         return (icon(queued), text(queued), text(dev), icon(dev))
     }
 
+    /// Task #2174: the icon is drawn in the top band of the heading, the full title below it, and
+    /// nothing is drawn past the heading's bottom, for short and long titles at two text zooms.
+    func testZoneHeadingsStackTheIconAboveTheFullTitle() throws {
+        XCTAssertEqual(zoneHeadingLabel("Proposed", 128), "Proposed 128")
+        for zoom in [1.0, 1.5] {
+            let t = Theme(dark: false, scale: zoom)
+            let full = TaskGraphGeometry.headingHeight * CGFloat(zoom)
+            let width = TaskGraphGeometry.headingColumnWidth * CGFloat(zoom)
+            for title in ["Developing 3", "Testing 1", "Landing 1", "Landed 10 >", "Proposed 128"] {
+                let view = ZoneHeading(state: "developing", text: title)
+                    .frame(width: width, height: full + 30, alignment: .topLeading).background(Color.white)
+                let r = ImageRenderer(content: view.environment(\.theme, t)); r.scale = 1
+                let rep = try XCTUnwrap(r.cgImage.map { NSBitmapImageRep(cgImage: $0) })
+                func inked(_ y0: CGFloat, _ y1: CGFloat) -> Bool {
+                    for x in 0..<Int(width) { for y in Int(y0)..<Int(y1)
+                        where !close(rgb(rep, CGPoint(x: x, y: y)), [1, 1, 1], tol: 0.1) { return true } }
+                    return false
+                }
+                let icon = t.mascotIconSmall
+                XCTAssertTrue(inked(0, icon), "\(title): icon")
+                XCTAssertTrue(inked(icon + 1, full), "\(title): text under the icon")
+                XCTAssertFalse(inked(full, full + 30), "\(title): nothing below the heading")
+            }
+        }
+    }
+
     func testQueuedZoneDrawsItsIcon() throws { XCTAssertTrue(try headingInk().queuedIcon) }
     func testQueuedZoneDrawsItsText() throws { XCTAssertTrue(try headingInk().queuedText) }
     func testDevelopingZoneKeepsItsTextPlace() throws { XCTAssertTrue(try headingInk().devText) }
