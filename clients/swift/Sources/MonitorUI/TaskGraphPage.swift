@@ -335,6 +335,7 @@ private struct GraphScroller: View {
     let fresh: Bool
     let open: (UInt64) -> Void
     var openLanded: () -> Void = {}
+    @Environment(\.theme) var theme
     @State private var placed = false
     @State private var nearOrigin: String?
 
