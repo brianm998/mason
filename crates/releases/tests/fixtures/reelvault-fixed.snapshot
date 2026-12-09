@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Control: every hand-list item fixed. The rehearsal must find nothing.
+bump.skips: none
+ios.build_number: from-tag
+android.version_code: from-tag
+tag.pattern: v{version}-{build}
+play.red_runs: 0
+play.notified: yes
+workflow.reruns_ci: none
+asset.unsigned: none
+asset.missing: none
+checksums: SHA256SUMS
+asset_check: yes
+draft.privacy_branch: develop
+repo.branches: develop
+dispatch.uploads: testflight
+notes: written
