@@ -45,8 +45,8 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public static let slotPitch: CGFloat = cardWidth + slotGap
     public static let lanePitch: CGFloat = cardHeight + laneGap
     public static let margin: CGFloat = 8
-    /// The line of text ("Queued 4") in a heading cell.
-    public static let headingTextHeight: CGFloat = 22
+    /// The text of a heading cell ("Developing 3"): room for two lines, so a name wraps and is never cut.
+    public static let headingTextHeight: CGFloat = 34
     /// The state icon above the heading text (the 20 pt small mascot icon) and the gap under it.
     public static let headingIconHeight: CGFloat = 20
     public static let headingIconGap: CGFloat = 2
@@ -155,9 +155,12 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public let scale: CGFloat
     /// Slots run top to bottom and lanes left to right (the transpose of the default).
     public let vertical: Bool
+    /// The text zoom (the theme's scale): the heading icon, its text and its column grow with it.
+    public let textZoom: CGFloat
 
     public init(slotCount: Int, laneCount: Int, gutter: CGFloat = 0, landedCell: Bool = false,
-                scale: Double = 1, vertical: Bool = false) {
+                scale: Double = 1, vertical: Bool = false, textZoom: Double = 1) {
+        self.textZoom = CGFloat(max(textZoom, 0.5))
         self.slotCount = max(slotCount, 0)
         self.laneCount = max(laneCount, 0)
         self.gutter = max(gutter, 0)
@@ -166,14 +169,14 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         self.vertical = vertical
     }
 
-    public init(_ view: TaskGraphView, scale: Double = 1, vertical: Bool = false) {
+    public init(_ view: TaskGraphView, scale: Double = 1, vertical: Bool = false, textZoom: Double = 1) {
         var slots = 0, lanes = 0
         for n in view.nodes { slots = max(slots, Int(n.slot) + 1); lanes = max(lanes, Int(n.lane) + 1) }
         for z in view.zones { slots = max(slots, Int(z.lastSlot) + 1) }
         for b in view.bands { lanes = max(lanes, Int(b.lastLane) + 1) }
         self.init(slotCount: slots, laneCount: lanes,
                   gutter: view.bands.isEmpty ? 0 : (vertical ? Self.bandHeaderHeight : Self.bandGutterWidth),
-                  landedCell: view.landedCount > 0, scale: scale, vertical: vertical)
+                  landedCell: view.landedCount > 0, scale: scale, vertical: vertical, textZoom: textZoom)
     }
 
     // The scaled sizes.
@@ -186,15 +189,19 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public var arrowLengthScaled: CGFloat { Self.arrowLength * scale }
     public var arrowHalfWidthScaled: CGFloat { Self.arrowHalfWidth * scale }
 
+    /// The stacked heading (icon, gap, two text lines) at this text zoom, and the heading column's width.
+    public var headingBlockHeight: CGFloat { Self.headingHeight * textZoom }
+    public var headingColumnWidthScaled: CGFloat { Self.headingColumnWidth * textZoom }
+
     /// Distance between slot origins / lane origins, along their own axis.
-    private var slotStep: CGFloat { (vertical ? cardH : cardW) + slotGapScaled }
+    public var slotStep: CGFloat { (vertical ? max(cardH, headingBlockHeight) : cardW) + slotGapScaled }
     private var laneStep: CGFloat { (vertical ? cardW : cardH) + laneGapScaled }
 
     /// Where the cards start across the slot axis' perpendicular: lane 0's origin. Horizontal: under
     /// the heading row, with room for an arc above. Vertical: right of the heading column, with
     /// room for an arc to the left.
     private var laneOrigin: CGFloat {
-        vertical ? Self.margin + Self.headingColumnWidth + arcRiseScaled : Self.margin + Self.headingHeight + arcRiseScaled
+        vertical ? Self.margin + headingColumnWidthScaled + arcRiseScaled : Self.margin + headingBlockHeight + arcRiseScaled
     }
 
     /// Where slot 0 starts: after the band gutter (horizontal) or the band label row (vertical).
@@ -224,18 +231,18 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public func zoneRect(first: Int, last: Int) -> CGRect {
         let a = cardRect(slot: first, lane: 0), b = cardRect(slot: last, lane: 0)
         if vertical {
-            return CGRect(x: Self.margin, y: a.minY, width: Self.headingColumnWidth, height: b.maxY - a.minY)
+            return CGRect(x: Self.margin, y: a.minY, width: headingColumnWidthScaled, height: b.maxY - a.minY)
         }
-        return CGRect(x: a.minX, y: Self.margin, width: b.maxX - a.minX, height: Self.headingHeight)
+        return CGRect(x: a.minX, y: Self.margin, width: b.maxX - a.minX, height: headingBlockHeight)
     }
 
     /// The trailing "Landed N >" heading cell: one slot after the last (to the right, or at the bottom).
     public var landedRect: CGRect {
         let a = cardRect(slot: slotCount, lane: 0)
         if vertical {
-            return CGRect(x: Self.margin, y: a.minY, width: Self.headingColumnWidth, height: Self.headingTextHeight)
+            return CGRect(x: Self.margin, y: a.minY, width: headingColumnWidthScaled, height: headingBlockHeight)
         }
-        return CGRect(x: a.minX, y: Self.margin, width: cardW, height: Self.headingHeight)
+        return CGRect(x: a.minX, y: Self.margin, width: cardW, height: headingBlockHeight)
     }
 
     /// The label cell of a band: the gutter at the left of its first lane, or the row above its column.

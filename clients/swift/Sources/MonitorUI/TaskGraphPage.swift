@@ -153,39 +153,25 @@ struct TaskGraphEdges: View {
     }
 }
 
-/// A zone heading: its state icon above the text, left-aligned. The icon row keeps its height
-/// when the state is unknown or empty, so headings stay level.
+/// A zone heading: the tile's state icon above the full name, left-aligned. The icon frame keeps
+/// its size when the state is unknown, so headings stay level. The name wraps; it is never cut.
 struct ZoneHeading: View {
     @Environment(\.theme) var theme
     let state: String
     let text: String
-    /// In a vertical graph the heading is one row: the icon left of the text.
-    var inRow = false
 
     var body: some View {
-        if inRow {
-            HStack(spacing: TaskGraphGeometry.headingIconGap + 2) {
-                Color.clear.frame(width: TaskGraphGeometry.headingIconHeight, height: TaskGraphGeometry.headingIconHeight)
-                    .overlay(alignment: .leading) { StateIcon(state: state) }
-                Text(text).font(theme.small(.semibold)).foregroundStyle(theme.muted).lineLimit(1)
-            }
-            .frame(height: TaskGraphGeometry.headingTextHeight, alignment: .leading)
-        } else {
-            stacked
-        }
-    }
-
-    private var stacked: some View {
-        VStack(alignment: .leading, spacing: TaskGraphGeometry.headingIconGap) {
-            // A clear row with the icon over it: an unknown state draws no icon, and the row (and
-            // so the text under it) keeps its place.
-            Color.clear.frame(width: TaskGraphGeometry.headingIconHeight, height: TaskGraphGeometry.headingIconHeight)
+        VStack(alignment: .leading, spacing: TaskGraphGeometry.headingIconGap * theme.scale) {
+            Color.clear.frame(width: theme.mascotIconSmall, height: theme.mascotIconSmall)
                 .overlay(alignment: .leading) { StateIcon(state: state) }
-            Text(text).font(theme.small(.semibold)).foregroundStyle(theme.muted).lineLimit(1)
-                .frame(height: TaskGraphGeometry.headingTextHeight, alignment: .leading)
+            Text(text).font(theme.small(.semibold)).foregroundStyle(theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
+
+/// A zone heading's text: the daemon's title and its count, in full.
+func zoneHeadingLabel(_ title: String, _ count: UInt32) -> String { "\(title) \(count)" }
 
 /// A band's label: its priority with a capital.
 func bandTitle(_ priority: String) -> String { priority.prefix(1).uppercased() + priority.dropFirst() }
@@ -202,14 +188,14 @@ struct TaskGraphCanvas: View {
     var openLanded: () -> Void = {}
 
     var body: some View {
-        let g = TaskGraphGeometry(graph, scale: scale, vertical: vertical)
+        let g = TaskGraphGeometry(graph, scale: scale, vertical: vertical, textZoom: theme.scale)
         let size = g.canvasSize
         let showProject = Set(graph.nodes.map(\.project)).count > 1
         let m = TaskGraphGeometry.margin
         ZStack(alignment: .topLeading) {
             ForEach(Array(graph.zones.enumerated()), id: \.offset) { i, z in
                 let r = g.zoneRect(first: Int(z.firstSlot), last: Int(z.lastSlot))
-                ZoneHeading(state: z.state, text: "\(z.title) \(z.count)", inRow: vertical)
+                ZoneHeading(state: z.state, text: zoneHeadingLabel(z.title, z.count))
                     .frame(width: r.width, height: r.height, alignment: .topLeading)
                     .offset(x: r.minX, y: r.minY)
                 if i > 0 {
@@ -222,7 +208,7 @@ struct TaskGraphCanvas: View {
                 separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: g.slotCount), width: size.width - m, height: 1)
                                    : CGRect(x: g.separatorX(beforeSlot: g.slotCount), y: m, width: 1, height: size.height - m))
                 Button(action: openLanded) {
-                    ZoneHeading(state: "landed", text: "Landed \(graph.landedCount) >", inRow: vertical)
+                    ZoneHeading(state: "landed", text: "Landed \(graph.landedCount) >")
                         .frame(width: r.width, height: r.height, alignment: .topLeading)
                 }
                 .buttonStyle(.plain)
@@ -353,7 +339,7 @@ private struct GraphScroller: View {
     @State private var nearOrigin: String?
 
     var body: some View {
-        let g = TaskGraphGeometry(graph, scale: scale, vertical: vertical)
+        let g = TaskGraphGeometry(graph, scale: scale, vertical: vertical, textZoom: theme.scale)
         ScrollViewReader { proxy in
             ScrollView(vertical ? .vertical : .horizontal) {
                 TaskGraphCanvas(model: model, graph: graph, scale: scale, vertical: vertical, open: open, openLanded: openLanded)
@@ -361,11 +347,11 @@ private struct GraphScroller: View {
                         // One anchor per slot, since cards are placed by offset.
                         if vertical {
                             VStack(spacing: 0) {
-                                anchors(g, length: g.cardH + g.slotGapScaled, vertical: true)
+                                anchors(g, length: g.slotStep, vertical: true)
                             }.scrollTargetLayout().padding(.top, TaskGraphGeometry.margin + g.gutter)
                         } else {
                             HStack(spacing: 0) {
-                                anchors(g, length: g.cardW + g.slotGapScaled, vertical: false)
+                                anchors(g, length: g.slotStep, vertical: false)
                             }.scrollTargetLayout().padding(.leading, TaskGraphGeometry.margin + g.gutter)
                         }
                     }

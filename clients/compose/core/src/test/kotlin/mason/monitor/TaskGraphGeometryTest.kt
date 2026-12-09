@@ -260,4 +260,21 @@ class TaskGraphGeometryTest {
             assertTrue(l.titleLines >= 1)
         }
     }
+
+    /** Task #2174: the same cases as the Swift geometry test of the stacked zone headings. */
+    @Test fun verticalHeadingsHoldTheStackedHeadingAtEveryScaleAndZoom() {
+        val view = fixture().copy(landed_count = 10)
+        for (scale in TaskGraphGeometry.SCALES) for (zoom in listOf(1.0, 1.5)) {
+            val g = TaskGraphGeometry.of(view, scale, vertical = true, textZoom = zoom)
+            val full = TaskGraphGeometry.HEADING_HEIGHT * zoom
+            val rects = view.zones.map { g.zoneRect(it.first_slot, it.last_slot) } + g.landedRect()
+            for (r in rects) assertTrue(r.height >= full - 0.001, "scale $scale zoom $zoom")
+            assertEquals(full, g.landedRect().height, 0.001)
+            for (i in rects.indices) for (j in rects.indices) if (i < j) {
+                val a = rects[i]; val b = rects[j]
+                assertFalse(a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY, "scale $scale zoom $zoom: $i meets $j")
+            }
+            assertTrue(g.cardRect(0, 0).minX >= g.zoneRect(0, 0).maxX)
+        }
+    }
 }
