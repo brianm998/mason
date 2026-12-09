@@ -35,7 +35,7 @@
 //! mason remote on | off | status [--json]
 //! mason doctor
 //! mason init [--yes] [--tracker T] [--agent A] [--sessions N] [--workflow W] [--suites accept|skip] [--base B] [--landing L] [--alerts LIST|none] [--no-prove]
-//! mason adopt | mason remove [--yes]
+//! mason new | mason adopt | mason remove [--yes]
 //! mason remote setup --project P [--runs-on L]
 //! ```
 //! Global: `--data-dir D`, `--config-dir C` (or `MASON_DATA_DIR`, `MASON_CONFIG_DIR`).
@@ -50,6 +50,7 @@ mod editcheck;
 mod guard;
 mod hosts;
 mod init;
+mod new;
 mod node;
 mod phases;
 mod progress;
@@ -188,6 +189,8 @@ mason: command-line client for the MASON pipeline
                                       project with a running masond, files the proof task and
                                       opens the monitor; every question has a flag
   mason init --prove-only             file the one harmless first task, once masond knows the project
+  mason new [--root DIR] [--model M] [--account A]   start a project from nothing: an interview in the terminal, then Create
+  mason new --list | --resume ID   open New Project sessions; continue one (see docs/new-project.md)
   mason adopt [--id ID] [--base B] [--test CMD]   register a project that already has .mason/ (never writes it)
   mason remote setup --project P [--runs-on L]   write .github/workflows/mason-run.yml on a mason/setup-remote branch (nothing pushed)
   mason remove [--yes] [--id ID]      delete the project file, .mason/ and the Filing notes (lists first without --yes)
@@ -835,6 +838,9 @@ fn main() {
     }
 
     let d: Daemon = or_die(client::find(&data_dir));
+    if cmd == "new" {
+        exit(new::run_real(std::mem::take(&mut a.rest), &d));
+    }
     if cmd == "run" {
         let mut uses = resources::parse_needs(
             &a.opt("--needs")

@@ -79,7 +79,8 @@ monitors run on macOS (SwiftUI) and on macOS, Linux and Windows (Compose).
 [docs/DESIGN.md](docs/DESIGN.md), decisions in
 [docs/decisions](docs/decisions), per-stage notes in
 [docs/stages](docs/stages), and installation in
-[docs/install.md](docs/install.md).
+[docs/install.md](docs/install.md). To start a project from nothing, see
+[docs/new-project.md](docs/new-project.md) (`mason new`).
 
 ## Licence
 

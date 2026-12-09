@@ -1,0 +1,134 @@
+# Starting a project from nothing
+
+The New Project wizard starts a project that does not exist yet. You describe what you want to
+build; an agent (Opus by default) interviews you, checks whether this Mac and the paired nodes can
+build it, and, when you press Create, MASON makes a git repository set up for MASON and registers
+it. Then it proposes starter tasks, you approve them, and you watch them run.
+
+It works in the monitor (the New Project page) and in a terminal with `mason new`. Both call the
+same daemon endpoints, so a session started in one can be continued in the other.
+
+To adopt a repository that already exists, use Add Project or `mason adopt` instead. See
+[How this differs from Add Project](#how-this-differs-from-add-project).
+
+## The flow
+
+1. **Interview.** The agent asks a few questions at a time, each with its recommended answer: what
+   it is and who it is for, the platforms, the language and stack (or "choose for me"), where the
+   repository lives, a project id, and the folder and root. It keeps the answers in a *brief*,
+   which you can read at any time (`/brief` in the terminal).
+2. **Assessment.** MASON gathers what this Mac and each paired node have (OS, memory, disk, GPU,
+   toolchains, simulator runtimes). The agent judges the stack against that list only and records,
+   per machine, whether it can build and test it, what is missing and how you would get it. If no
+   machine can test the project, Create is blocked until you change the stack or install the tool.
+3. **Setup steps.** What only you can do (a token, a host setting, a toolchain on a node) is
+   listed as steps. Each step may have a check. You do the step, tick it done (or skipped, or
+   changed with a note), and MASON runs the check.
+4. **Create.** When the brief is confirmed and every step with a check has passed or been skipped,
+   Create makes the repository (on the host first, if you chose one), writes the starter files and
+   `.mason/`, and registers the project. A harmless proof task is filed as proposed.
+5. **Starter tasks.** The agent proposes 3 to 8 tasks: a walking skeleton that builds and has one
+   test, CI for the host when there is one, then the first real slice. You can edit or remove
+   some, then approve. Approved tasks are filed and the proof task is canceled. They run like any
+   other task; open the project's page to watch.
+
+## Fully local, or on a host
+
+- **Fully local** needs nothing: a repository in the chosen root on this Mac, no remote, no token.
+  CI is not proposed.
+- **A host** (GitHub today) creates the repository there first, then clones it. This needs a token
+  (see below). Private is the recommended default.
+
+Hosts that can create a repository are those whose adapter supports it; the choices list shows
+exactly the ones this daemon has. A plugin adds one by implementing the repository-creation call
+of the host service (task 2112; see [plugin-protocol.md](plugin-protocol.md) and
+[adapters.md](adapters.md)) and declaring what it needs. The wizard then offers it with no other
+change.
+
+## Where tokens go
+
+Never paste a token into the chat, in the monitor or in the terminal. The agent is told not to ask
+for one, the daemon removes secret-shaped text from your messages, and `mason new` refuses to send
+a line that looks like a token and says where the file goes instead.
+
+For GitHub, put the token in `~/.config/mason/<project id>-github-token` with mode 600
+(`chmod 600 ~/.config/mason/<project id>-github-token`). The brief refers to it as
+`file:/Users/<you>/.config/mason/<project id>-github-token`; the daemon reads the file itself. An
+environment variable also works (`env:NAME`). The fine-grained token page is
+<https://github.com/settings/personal-access-tokens/new>: access to the repository, and the
+permissions Contents, Pull requests, Issues and Actions (read), plus Administration (write) only
+to create the repository. A classic token with the `repo` scope also works.
+
+## The checks, and what MASON does not do
+
+A step's check is one of: `file:<path>` (a file under the config directory that exists and is
+readable only by you; its content is never read by the check), `env:<NAME>`,
+`host_token:<provider>:<token_ref>[:scopes]` (the token works on the host and has the scopes),
+`tool:<machine>:<name>` and `remote:<url>`. Checks only read.
+
+MASON will:
+
+- inspect this Mac and the paired nodes (read-only) and show you the result;
+- create the repository and register the project, only when you press Create (or `/create`);
+- file the starter tasks, only after you approve them.
+
+MASON will not:
+
+- run a setup command itself. It shows the command; you run it. Nothing in this path executes a
+  command on a machine for you;
+- ask for, read into the chat or send a secret to the agent;
+- push, fetch or pull for the agent, or create anything on a host before Create;
+- start, approve or merge anything on its own beyond what you approved.
+
+## `mason new`
+
+```
+mason new [--root DIR] [--model M] [--account A]
+mason new --list
+mason new --resume ID
+```
+
+`mason new` opens a session and starts a chat: the agent's text is printed as it is stored, tool
+calls as one dimmed line, notices dimmed. The brief, assessment and setup steps are printed again
+when they change. Anything you type is a message to the agent. Commands:
+
+| Command | What it does |
+| --- | --- |
+| `/brief` | The brief so far. |
+| `/assess` | Ask MASON to inventory the machines and give it to the agent. |
+| `/steps` | The setup steps with each check's result. |
+| `/done N`, `/skip N` | Tick step N done or skip it; the check runs. |
+| `/changed N <note>` | You did step N another way. |
+| `/create` | Create the repository and register the project. |
+| `/tasks` | The proposed starter tasks. |
+| `/approve [keys]` | File the starter tasks (all, or e.g. `1,3`). |
+| `/stop` | Stop the agent's turn in flight. |
+| `/quit` | Leave. The session stays open: `mason new --resume <id>`. |
+
+`--list` shows the open New Project sessions. `--root` names the root the project goes in.
+`--model` and `--account` override the defaults below.
+
+## `[newproject]` in daemon.toml
+
+```toml
+[newproject]
+model = "opus"                          # default: opus on a Claude account, else the account's default
+effort = "medium"
+account = "default"                     # default: a Claude account that can run it
+github_api = "https://api.github.com"   # only this file sets it; the brief never can
+```
+
+## How this differs from Add Project
+
+| | Add Project (`mason adopt`, `mason init`) | New Project (`mason new`) |
+| --- | --- | --- |
+| Starts from | a repository that exists | nothing |
+| Makes a repository | no | yes, locally or on a host |
+| Asks | paths and a few settings | an interview about the product |
+| Assesses machines | no | yes |
+| Ends with | a registered project and a proof task | a registered project and approved starter tasks |
+
+The wizard needs one registered project already, because its chat borrows that project's agent
+settings.
+
+See also [owner-chat.md](owner-chat.md) for the chat and the Instructions dialog.
