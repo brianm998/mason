@@ -328,6 +328,16 @@ pub(crate) fn stage(d: &Daemon, id: u64, text: &str, meta: Value) {
 
 // ---- the contract --------------------------------------------------------------------------
 
+/// The answer of a tool that a later stage of the series fills in. No tool uses it since the
+/// starter-tasks stage; it stays for a tool added to the surface before its handler.
+#[allow(dead_code)]
+fn not_yet(tool: &str, what: &str) -> Result<String, String> {
+    Err(format!(
+        "{tool} is not available yet: {what} arrives in a later stage of the New Project wizard. \
+         Tell the owner and carry on with the brief."
+    ))
+}
+
 /// The contract of one turn. `None` if its socket could not be made. One row per tool, in
 /// alphabetical order: each stage of the series has its module's handler.
 pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> {
@@ -1173,6 +1183,12 @@ mod tests {
             assert!(read_draft(d, "link.md").is_err());
             assert!(read_draft(d, "linkdir/hosts").is_err());
         }
+    }
+
+    #[test]
+    fn a_tool_of_a_later_stage_says_it_is_not_available_yet() {
+        let e = not_yet("propose_steps", "the setup steps").unwrap_err();
+        assert!(e.contains("not available yet") && e.contains("propose_steps"));
     }
 
     #[test]
