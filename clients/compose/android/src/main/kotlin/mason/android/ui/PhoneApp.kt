@@ -95,6 +95,7 @@ fun pageTitle(p: Page): String = when (p) {
     Page.Landing -> "Landing"
     Page.Releases -> "Releases"
     is Page.Release -> "Release #${p.id}"
+    Page.Downloads -> "Downloads"
     Page.Usage -> "Usage"
     Page.Settings -> "Paired daemon"
     Page.Pipeline -> "Pipeline"

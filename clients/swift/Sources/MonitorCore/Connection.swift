@@ -203,6 +203,13 @@ public final class MonitorConnection {
 
     /// Which views to keep sending, given the page being shown.
     public func sendSubscription() {
+        var m = Mason_V1_ClientMessage()
+        m.subscribe = Self.subscribe(for: model)
+        write(m)
+    }
+
+    /// What to subscribe to, given the model: a pure read, so tests can check what would be sent.
+    public static func subscribe(for model: MonitorModel) -> Mason_V1_Subscribe {
         var views: [Mason_V1_ViewKind] = [.header, .sidebar, .home, .usage]
         var taskId: UInt64 = 0
         var releaseId: UInt64 = 0
@@ -212,6 +219,7 @@ public final class MonitorConnection {
         case .landing: views.append(.landing)
         case .releases: views.append(.releases)
         case .release(let id): views.append(.release); releaseId = id
+        case .downloads: views.append(.downloads)
         case .home, .section("cpu"), .section("disk"): views.append(contentsOf: [.cpuHistory, .diskHistory])
         case .pipeline: views.append(.editor)
         case .health:
@@ -231,9 +239,9 @@ public final class MonitorConnection {
         s.rowBodies = model.search.wantsRowBodies
         s.diskSpanMs = model.disk.span.ms
         s.session = model.ownerSessionDialog ?? 0
-        var m = Mason_V1_ClientMessage()
-        m.subscribe = s
-        write(m)
+        s.downloadsBy = model.downloadsBy
+        s.downloadsOther = model.downloadsOther
+        return s
     }
 
     public func send(command c: Mason_V1_Command) {

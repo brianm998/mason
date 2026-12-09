@@ -68,6 +68,12 @@ public final class MonitorModel {
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     /// The release build page's view (#1702), for the build the page shows.
     public var releaseBuild: Mason_V1_ReleaseView?
+    /// The Downloads page's view (D6), for the bucket width and the other-releases switch below.
+    public var downloads: Mason_V1_Downloads?
+    /// The bucket width the Downloads page asks for: `day`, `week` or `month`.
+    public private(set) var downloadsBy = "day"
+    /// Whether the Downloads page also lists the releases that are no train's or version's.
+    public private(set) var downloadsOther = false
     /// Superseded drafts the daemon listed and the owner has not yet confirmed deleting; nil: no list asked.
     public var releaseCleanupList: [String]?
     /// What the last cleanup said.
@@ -414,6 +420,9 @@ public final class MonitorModel {
         home = nil
         landing = nil
         releases = nil
+        downloads = nil
+        downloadsBy = "day"
+        downloadsOther = false
     }
     /// Called (on the main actor) when something new needs the owner and the monitor is not
     /// muted: a task asked a question, waits for approval, was proposed, or failed. The app
@@ -583,6 +592,16 @@ public final class MonitorModel {
     /// Pick the CPU graph's span and ask the daemon for that range.
     public func setCpuSpan(_ s: CpuSpan) { cpu.setSpan(s); subscribe?() }
     /// Pick the disk graph's span and ask the daemon for that range.
+    /// Pick the Downloads chart's bucket width and ask the daemon for it.
+    public func setDownloadsBy(_ by: String) {
+        guard DownloadsRules.units.contains(by), by != downloadsBy else { return }
+        downloadsBy = by; downloads = nil; subscribe?()
+    }
+    /// Show or hide the releases that are no train's or version's, and ask the daemon.
+    public func setDownloadsOther(_ on: Bool) {
+        guard on != downloadsOther else { return }
+        downloadsOther = on; downloads = nil; subscribe?()
+    }
     public func setDiskSpan(_ s: DiskSpan) { disk.setSpan(s); subscribe?() }
     /// Show or hide a volume's line; remembered.
     public func toggleVolume(_ id: String) { disk.toggleVolume(id) }
@@ -1748,6 +1767,7 @@ public final class MonitorModel {
         case .home(let x)?: return x.project
         case .landing(let x)?: return x.project
         case .releases(let x)?: return x.project
+        case .downloads(let x)?: return x.project
         default: return nil
         }
     }
@@ -1797,6 +1817,9 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .releases(let x)?: if releases != x { releases = x }
+        case .downloads(let x)?:
+            // Only the width and switch the page asked for; a view for another pair is dropped.
+            if x.by == downloadsBy, x.other == downloadsOther, downloads != x { downloads = x }
         case .release(let x)?:
             // Only the build the page shows; a view for another id is dropped.
             if case .release(let id) = page, id == x.id, releaseBuild != x { releaseBuild = x }

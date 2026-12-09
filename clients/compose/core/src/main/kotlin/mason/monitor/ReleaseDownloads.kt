@@ -15,8 +15,8 @@ import mason.v1.TrainReleases
 object ReleaseDownloads {
     /** Tracking shorter than this shows "tracking since", so a short history is not read as low demand. */
     const val TRACKING_DAYS = 30
-    /** The click on the line opens the Downloads page (D6); off until that page exists. */
-    const val DOWNLOADS_OPEN_ENABLED = false
+    /** The click on the line opens the Downloads page (D6). */
+    const val DOWNLOADS_OPEN_ENABLED = true
 
     fun lineId(project: String) = "releases:downloads:$project"
     fun trackingId(project: String) = "releases:downloads-tracking:$project"
