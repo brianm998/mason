@@ -6265,6 +6265,7 @@ fn adapter_logged(
         .project_id_by_name(&project.id)
         .map(|p| d.current_def(p).edit_check.clone())
         .unwrap_or_default();
+    let session_env = acct.map(|a| a.session_env()).unwrap_or_default();
     (crate::adapter_registry::desc(provider).build)(&crate::adapter_registry::Build {
         project,
         account: account_name,
@@ -6276,16 +6277,11 @@ fn adapter_logged(
         egress,
         skills,
         edit_checks,
-        env_file: d
+        env_file: session_env.0,
+        api_key_only: d
             .accounts
             .iter()
-            .find(|a| a.name == account_name)
-            .and_then(|a| a.env_file.clone()),
-        api_key_only: d.accounts.iter().any(|a| {
-            a.name == project.account
-                && a.billing == crate::providers::Billing::Credits
-                && a.adapter == crate::config::Provider::Claude
-        }),
+            .any(|a| a.name == project.account && a.session_env().1),
         local_endpoint: local
             .as_ref()
             .map(|p| crate::localmodel::base_url(&p.endpoint)),
