@@ -238,6 +238,14 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
     wait_state(&d, t, State::Developing, 60);
     wait_for("the explore host to stop", 30, || hosts_stopped(&d));
     let (wt, _) = worktree(&d, t);
+    wait_for("the develop step to wait for its account", 30, || {
+        matches!(
+            d.world().unwrap().tasks[&t].activity,
+            Activity::Waiting(WaitReason::On(_))
+        )
+    });
+    wait_for("the explore job to end", 30, || d.job_count() == 1);
+    wait_for("the worktree to exist", 30, || wt.join(".git").exists());
     let target = plant_target(&wt);
     std::fs::write(wt.join("source.txt"), "kept, though not committed\n").unwrap();
 
