@@ -71,6 +71,9 @@ enum ViewKind {
   // The dependency graph of the selected projects' tasks, laid out left to right (#2091).
   // `Subscribe.project` and `Subscribe.projects` pick the tasks.
   TASK_GRAPH = 13;
+  // The landed tasks per project, grouped by release, newest first.
+  // `Subscribe.project` and `Subscribe.projects` pick the projects.
+  LANDED = 14;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -506,6 +509,7 @@ message View {
     ReleaseView release = 11;
     Downloads downloads = 12;
     TaskGraphView task_graph = 13;
+    LandedView landed = 14;
   }
 }
 
@@ -1112,6 +1116,40 @@ message TaskGraphView {
   uint32 landed_count = 6;
   // One band per priority that has a card, Urgent first; together they cover every lane with a card.
   repeated GraphBand bands = 7;
+}
+
+// The landed tasks, one column per project that has any, grouped by release.
+message LandedView {
+  // The project filter this view was computed for (as `SidebarView.project`).
+  string project = 1;
+  repeated LandedColumn columns = 2;
+}
+
+message LandedColumn {
+  string project = 1;
+  // Newest release first; "Not released yet" leads when something landed after the last tag.
+  repeated LandedGroup groups = 2;
+  // Older landed tasks left out by the cap of 200 cards.
+  uint32 hidden = 3;
+}
+
+message LandedGroup {
+  // Empty when the project has no release trains: draw no heading.
+  string release = 1;
+  string tag = 2;
+  uint64 released_ms = 3;
+  repeated LandedCard cards = 4;
+}
+
+message LandedCard {
+  uint64 id = 1;
+  string key = 2;
+  string title = 3;
+  // When the task entered Landed.
+  uint64 landed_ms = 4;
+  // The landing batch that carried it (0: none recorded).
+  uint64 batch = 5;
+  string priority = 6;
 }
 
 // One thing an option needs the owner to do on a machine (task 1622). MASON never runs it.
