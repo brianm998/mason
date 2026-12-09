@@ -221,7 +221,8 @@ class TaskGraphGeometryTest {
         assertTrue(g.zoneRect(1, 2).minY > queued.maxY)
         val canvas = GRect(0.0, 0.0, g.canvasWidth, g.canvasHeight)
         for (n in fixture().nodes) assertTrue(canvas.contains(g.cardRect(n)), "${n.key} outside the canvas")
-        assertTrue(canvas.contains(g.landedRect()))
+        val withLanded = TaskGraphGeometry(4, 2, hasLanded = true, vertical = true)
+        assertTrue(GRect(0.0, 0.0, withLanded.canvasWidth, withLanded.canvasHeight).contains(withLanded.landedRect()))
         // Band labels sit above their columns.
         val band = GraphBand(priority = "normal", first_lane = 1, count = 1)
         assertEquals(g.cardRect(0, 1).minX, g.bandLabelRect(band).minX)
