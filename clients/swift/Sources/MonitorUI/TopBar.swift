@@ -119,6 +119,7 @@ struct TopBar: View {
                     Button { model.openAddProject() } label: { Image(systemName: "plus") }
                         .buttonStyle(.bordered)
                         .touchTarget().hint("Add a project").accessibilityIdentifier("add-project")
+                    NewProjectPickerMenu(model: model)
                 }
                 #endif
             }
@@ -288,7 +289,7 @@ struct BannersView: View {
             .sheet(isPresented: Binding(get: { model.sshKeyProject != nil }, set: { if !$0 { model.closeSSHKeys() } })) {
                 SSHKeySheet(model: model)
             }
-            .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil && model.instructions == nil }, set: { if !$0 { model.closeOwnerSession() } })) {
+            .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil && model.instructions == nil && model.newProject == nil }, set: { if !$0 { model.closeOwnerSession() } })) {
                 OwnerSessionSheet(model: model)
             }
             .sheet(isPresented: Binding(get: { model.sessionHistoryOpen }, set: { if !$0 { model.sessionHistoryOpen = false } })) {

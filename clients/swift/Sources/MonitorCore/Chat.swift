@@ -61,6 +61,9 @@ public struct ChatMessage: Equatable, Sendable, Identifiable {
     public var status: ChatStatus?
     /// A notice's `what`: `stopped`, `ended`, `retry`, `interrupted`, `failed`, `settings`, `reopened`.
     public var what = ""
+    /// The row's `meta` as JSON text, for the kinds whose fields a feature reads itself (the New
+    /// Project notices).
+    public var metaJSON = ""
 
     public init(id: UInt64, role: String, kind: String? = nil, text: String) {
         self.id = id
@@ -74,13 +77,16 @@ public struct ChatMessage: Equatable, Sendable, Identifiable {
         let kind = (o["kind"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? role
         self.init(id: (o["id"] as? NSNumber)?.uint64Value ?? 0, role: role, kind: kind, text: o["text"] as? String ?? "")
         atMs = (o["at_ms"] as? NSNumber)?.uint64Value ?? 0
-        readMeta(o["meta"] as? [String: Any] ?? [:])
+        let meta = o["meta"] as? [String: Any] ?? [:]
+        if !meta.isEmpty, let d = try? JSONSerialization.data(withJSONObject: meta) { metaJSON = String(decoding: d, as: UTF8.self) }
+        readMeta(meta)
     }
 
     /// From a pushed `OwnerMessage`, whose `meta` is a JSON string.
     public init(proto m: Mason_V1_OwnerMessage) {
         self.init(id: m.id, role: m.role, kind: m.kind.isEmpty ? m.role : m.kind, text: m.text)
         atMs = m.atMs
+        metaJSON = m.meta
         let meta = (m.meta.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
         readMeta(meta)
     }
