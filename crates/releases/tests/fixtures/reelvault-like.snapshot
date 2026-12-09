@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Synthesized: ReelVault's shape before its fixes, for the setup-session rehearsal.
+bump.skips: core/Cargo.lock
+bump.skips: ios/ReelVault/AppVersion.swift
+ios.build_number: fixed 1
+android.version_code: from-version (major*10000+minor*100+patch)
+tag.pattern: v{version}
+play.red_runs: 4
+play.notified: no
+workflow.reruns_ci: .github/workflows/desktop.yml
+workflow.reruns_ci: .github/workflows/ios-testflight.yml
+workflow.reruns_ci: .github/workflows/android-play.yml
+asset.unsigned: ReelVault-mac-0.3.14.zip
+asset.missing: ReelVault-0.3.14.ipa
+asset.missing: ReelVault-0.3.14.aab
+checksums: none
+asset_check: none
+draft.privacy_branch: main
+repo.branches: develop
+dispatch.uploads: testflight
+dispatch.uploads: play
+notes: empty
+# Open tasks in the reelvault project.
+task: reelvault 1680 covers=R1,R2
+task: reelvault 1681 covers=R6

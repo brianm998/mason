@@ -20,6 +20,7 @@ pub mod failure;
 pub mod history;
 pub mod notes;
 pub mod pattern;
+pub mod rehearsal;
 pub mod release_run;
 pub mod secrets;
 pub mod tags;
