@@ -160,7 +160,8 @@ class MonitorConnection(
             Page.Releases -> views += ViewKind.RELEASES
             is Page.Release -> { views += ViewKind.RELEASE; release = p.id }
             Page.Downloads -> views += ViewKind.DOWNLOADS
-            Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY }
+            Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY; views += ViewKind.TASK_GRAPH }
+            Page.Graph -> views += ViewKind.TASK_GRAPH
             Page.Pipeline -> views += ViewKind.EDITOR
             Page.Health -> {
                 model.raw("GET", "/resources", id = "health")

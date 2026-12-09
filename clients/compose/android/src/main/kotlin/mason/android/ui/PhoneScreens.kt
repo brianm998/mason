@@ -107,6 +107,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Usage -> UsagePage(model)
             Page.Settings -> settings()
             is Page.Section -> SectionPage(model, page.name, onOpen)
+            Page.Graph -> GraphPage(model, onOpen)
             Page.Pipeline, Page.Health -> Text("Not on a phone. Use the Mac or desktop monitor.", Modifier.padding(16.dp))
         }
     }
@@ -119,6 +120,7 @@ private fun Heading(text: String) = Text(text, Modifier.padding(start = 16.dp, t
 private fun HomePage(model: MonitorModel, open: (Page) -> Unit) {
     val home = model.home
     Text(home?.status ?: model.header?.status.orEmpty(), Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
+    GraphStrip(model) { open(Page.Graph) }
     if (home == null) return
     home.queue_hold?.let { h ->
         Text(h.summary, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),

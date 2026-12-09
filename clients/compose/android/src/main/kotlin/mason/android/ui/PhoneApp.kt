@@ -100,6 +100,7 @@ fun pageTitle(p: Page): String = when (p) {
     Page.Settings -> "Paired daemon"
     Page.Pipeline -> "Pipeline"
     Page.Health -> "Health"
+    Page.Graph -> "Task graph"
     is Page.Section -> mason.monitor.SectionPages.title(p.name)
 }
 

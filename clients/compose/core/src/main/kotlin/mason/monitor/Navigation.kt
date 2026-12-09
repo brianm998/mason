@@ -18,6 +18,8 @@ sealed class Page {
     data object Pipeline : Page()
     data object Health : Page()
     data object Settings : Page()
+    /** The task dependency graph (#2093). */
+    data object Graph : Page()
     /** A detail page for one section of home: see [sectionNames]. */
     data class Section(val name: String) : Page()
 
@@ -34,6 +36,7 @@ sealed class Page {
             Pipeline -> "mason://pipeline"
             Health -> "mason://health"
             Settings -> "mason://settings"
+            Graph -> "mason://graph"
             is Section -> "mason://section/$name"
         }
 
@@ -66,6 +69,7 @@ sealed class Page {
                 "pipeline" -> if (rest.isEmpty()) Pipeline else null
                 "health" -> if (rest.isEmpty()) Health else null
                 "settings" -> if (rest.isEmpty()) Settings else null
+                "graph" -> if (rest.isEmpty()) Graph else null
                 "section" -> rest.singleOrNull()?.let(::sectionPage)
                 else -> null
             }
