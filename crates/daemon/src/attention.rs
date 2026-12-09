@@ -195,6 +195,57 @@ pub fn answer_as_triage(
     answer_by(d, task, answer, hash, TRIAGE, None, None, Actor::Triage)
 }
 
+/// Is this option label (after `Choose:`) the waiver? `Waive` alone, or `Waive` followed by a
+/// non-letter (`Waive: why`, `Waive - why`, `Waive (why)`), any case. "Do not waive" never is.
+pub fn is_waive_label(label: &str) -> bool {
+    let l = label.trim();
+    let l = l.strip_prefix("Choose:").unwrap_or(l).trim();
+    match l.get(..5) {
+        Some(h) if h.eq_ignore_ascii_case("waive") => {
+            !l[5..].chars().next().is_some_and(char::is_alphabetic)
+        }
+        _ => false,
+    }
+}
+
+/// The owner picked "Waive" and no waiver could be recorded: tell the owner, on the task and in
+/// the alerts, instead of leaving it in stderr.
+fn waiver_failed(d: &Arc<Daemon>, task: TaskId, code: u16, why: &str) {
+    let text = format!(
+        "your Waive on task #{} was not recorded ({code}): {why}",
+        task.0
+    );
+    crate::ownernotes::append_as(
+        &d.task_dir(task),
+        now_ms(),
+        crate::ownernotes::NOTE_STEP,
+        &text,
+        "system",
+        "daemon",
+    );
+    let pid = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&task).map(|t| t.project));
+    if let Some(pid) = pid {
+        d.landing().raise(
+            pid,
+            &format!("weakening-waiver-{}", task.0),
+            "weakening",
+            &text,
+        );
+    }
+    intervene(
+        d,
+        "weakening_waiver_failed",
+        Some(task),
+        "daemon",
+        &text,
+        "",
+    );
+    d.poke();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn answer_by(
     d: &Arc<Daemon>,
@@ -218,7 +269,7 @@ fn answer_by(
                         let l = o.label.trim();
                         // A card made over by the fallback prefixes its labels.
                         let l = l.strip_prefix("Choose:").unwrap_or(l).trim();
-                        l.eq_ignore_ascii_case("Waive")
+                        is_waive_label(l)
                     })
             })
     };
@@ -230,6 +281,7 @@ fn answer_by(
                 "weakening waiver for #{} not recorded ({code}): {why}",
                 task.0
             );
+            waiver_failed(d, task, code, &why);
         }
     }
     if r.is_ok() {
@@ -1781,6 +1833,31 @@ pub fn resume_argv(provider: &str, bin: &str, session: Option<&str>) -> Vec<Stri
 #[cfg(test)]
 mod launch_frozen_tests {
     use super::*;
+
+    #[test]
+    fn waive_labels() {
+        for l in [
+            "Waive",
+            "waive",
+            "Waive: why",
+            "Waive - x",
+            "Waive — x",
+            "Waive (x)",
+            "Choose: Waive: x",
+        ] {
+            assert!(is_waive_label(l), "{l}");
+        }
+        for l in [
+            "Do not waive",
+            "Don't waive",
+            "Waiver",
+            "Waived",
+            "Do not waive; drop the change",
+            "",
+        ] {
+            assert!(!is_waive_label(l), "{l}");
+        }
+    }
     use mason_step_host::launcher::Launching;
 
     fn l(id: &str, since_ms: u64) -> Launching {
