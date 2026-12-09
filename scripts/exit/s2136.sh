@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 grep -q '^\[feature.review-popup\]' clients/features.toml
-grep -A12 '^\[feature.review-popup\]' clients/features.toml | grep -q '^compose = "todo"'
+grep -A12 '^\[feature.review-popup\]' clients/features.toml | grep -q '^compose = "done"'
 # The Swift package's test bundles do not all build on Linux, so run it on macOS only.
 if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_SWIFT:-}" ]; then
   swift test --package-path clients/swift --filter 'ReviewPopupTests|ReviewPopupViewTests'

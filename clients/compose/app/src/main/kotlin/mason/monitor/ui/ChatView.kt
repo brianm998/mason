@@ -72,9 +72,26 @@ private fun ChatHeaderView(model: MonitorModel, session: OwnerSessionTranscript)
 
 @Composable
 private fun ChatPicker(model: MonitorModel, session: OwnerSessionTranscript, c: ChatChoices) {
+    ChoiceMenu(
+        c, session.account, session.model, session.effort, session.access, ChatControls.canChangeSettings(session),
+        onAccount = { model.changeSessionSettings(account = it) }, onModel = { model.changeSessionSettings(model = it) },
+        onEffort = { model.changeSessionSettings(effort = it) }, onAccess = { model.changeSessionSettings(access = it) },
+        tag = "chat-picker",
+    )
+}
+
+/**
+ * The account, model, effort and (when [access] is given) access menu: the chat header's picker and
+ * the Review popup's (#2083). Effort is left out where the account's adapter takes none.
+ */
+@Composable
+internal fun ChoiceMenu(
+    c: ChatChoices, account: String, model: String, effort: String, access: String?, enabled: Boolean,
+    onAccount: (String) -> Unit, onModel: (String) -> Unit, onEffort: (String) -> Unit, onAccess: (String) -> Unit = {},
+    tag: String = "choice-picker",
+) {
     val theme = LocalTheme.current
     var open by remember { mutableStateOf(false) }
-    val enabled = ChatControls.canChangeSettings(session)
     @Composable fun item(title: String, on: Boolean, enabled: Boolean = true, act: () -> Unit) =
         DropdownMenuItem(
             text = { Text(if (on) "✓ $title" else "   $title", style = theme.body()) },
@@ -85,21 +102,23 @@ private fun ChatPicker(model: MonitorModel, session: OwnerSessionTranscript, c: 
     Box {
         Text(
             "Change ▾", style = theme.body(color = if (enabled) theme.link else theme.muted),
-            modifier = Modifier.clickable(enabled = enabled) { open = true }.testTag("chat-picker"),
+            modifier = Modifier.clickable(enabled = enabled) { open = true }.testTag(tag),
         )
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             heading("Account")
-            c.accounts.forEach { a -> item(a.label, a.name == session.account) { model.changeSessionSettings(account = a.name) } }
+            c.accounts.forEach { a -> item(a.label, a.name == account) { onAccount(a.name) } }
             heading("Model")
-            c.models(session.account).forEach { m ->
-                item(ChatChoices.modelLabel(m, c.account(session.account)?.defaultModel ?: ""), m == session.model) { model.changeSessionSettings(model = m) }
+            c.models(account).forEach { m ->
+                item(ChatChoices.modelLabel(m, c.account(account)?.defaultModel ?: ""), m == model) { onModel(m) }
             }
-            if (c.effortLevels(session.account).size > 1) {
+            if (c.effortLevels(account).size > 1) {
                 heading("Effort")
-                c.effortLevels(session.account).forEach { e -> item(e.ifEmpty { "default effort" }, e == session.effort) { model.changeSessionSettings(effort = e) } }
+                c.effortLevels(account).forEach { e -> item(e.ifEmpty { "default effort" }, e == effort) { onEffort(e) } }
             }
-            heading("Access")
-            c.accessOptions(session.account).forEach { o -> item(o.label, o.value == session.access, o.enabled) { model.changeSessionSettings(access = o.value) } }
+            if (access != null) {
+                heading("Access")
+                c.accessOptions(account).forEach { o -> item(o.label, o.value == access, o.enabled) { onAccess(o.value) } }
+            }
         }
     }
 }
