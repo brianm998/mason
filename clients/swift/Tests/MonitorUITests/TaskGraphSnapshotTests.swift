@@ -171,3 +171,104 @@ final class TaskGraphSnapshotTests: XCTestCase {
         XCTAssertNotNil(render(TaskGraphStripContent(graph: nil).frame(width: 300)))
     }
 }
+
+/// Task #2145: card size and orientation, drawn offscreen.
+@MainActor
+final class TaskGraphScaleSnapshotTests: XCTestCase {
+    private let theme = Theme(dark: false, scale: 1)
+
+    private func render<V: View>(_ v: V) -> NSBitmapImageRep? {
+        let r = ImageRenderer(content: v.environment(\.theme, theme))
+        r.scale = 1
+        guard let cg = r.cgImage else { return nil }
+        return NSBitmapImageRep(cgImage: cg)
+    }
+
+    private func fixture() -> TaskGraphView {
+        func node(_ id: UInt64, _ slot: UInt32, _ lane: UInt32, _ status: String) -> Mason_V1_GraphNode {
+            var n = Mason_V1_GraphNode()
+            n.id = id; n.key = "#\(id)"; n.project = "web"; n.slot = slot; n.lane = lane
+            n.title = "a long task title that needs several lines to be read in full"
+            n.status = status; n.statusText = status
+            return n
+        }
+        func e(_ a: UInt64, _ b: UInt64, _ arc: Bool) -> Mason_V1_GraphEdge {
+            var x = Mason_V1_GraphEdge(); x.from = a; x.to = b; x.arc = arc; return x
+        }
+        func z(_ t: String, _ st: String, _ a: UInt32, _ b: UInt32) -> Mason_V1_GraphZone {
+            var x = Mason_V1_GraphZone(); x.title = t; x.state = st; x.firstSlot = a; x.lastSlot = b; x.count = b - a + 1; return x
+        }
+        var v = TaskGraphView()
+        v.nodes = [node(1, 0, 0, "waiting"), node(2, 1, 0, "running"), node(3, 2, 0, "problem"), node(5, 2, 1, "running")]
+        v.edges = [e(1, 5, false), e(1, 3, true)]
+        v.zones = [z("Queued", "queued", 0, 0), z("Developing", "developing", 1, 2)]
+        return v
+    }
+
+    private func isInk(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> Bool {
+        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+        return c.redComponent + c.greenComponent + c.blueComponent < 2.9
+    }
+
+    /// Rows of a card's text area (right of the dot column) that hold the page background colour.
+    private func textRows(scale: Double) throws -> Int {
+        let v = fixture()
+        let g = TaskGraphGeometry(v, scale: scale)
+        let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, scale: scale).background(Color.white)))
+        let r = g.cardRect(slot: 0, lane: 0)
+        var rows = 0
+        for y in Int(r.minY + 20)..<Int(r.maxY - 2) {
+            for x in Int(r.minX + 6)..<Int(r.maxX - 16) {
+                // Text is drawn in the background colour (white here) over the coloured card.
+                if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.redComponent > 0.9, c.greenComponent > 0.9,
+                   c.blueComponent > 0.9 { rows += 1; break }
+            }
+        }
+        return rows
+    }
+
+    func testVerticalGraphIsTallerThanWideWithQueuedAboveDeveloping() throws {
+        var v = fixture()
+        // A longer run of slots, as a real graph has.
+        for i in 3..<9 {
+            var n = v.nodes[0]; n.id = UInt64(10 + i); n.key = "#\(10 + i)"; n.slot = UInt32(i); n.lane = 0
+            v.nodes.append(n)
+        }
+        v.zones[1].lastSlot = 8
+        let g = TaskGraphGeometry(v, vertical: true)
+        let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, vertical: true).background(Color.white)))
+        XCTAssertEqual(CGFloat(rep.pixelsHigh), g.canvasSize.height.rounded(.up), accuracy: 1)
+        XCTAssertGreaterThan(rep.pixelsHigh, rep.pixelsWide)
+        XCTAssertLessThan(g.zoneRect(first: 0, last: 0).minY, g.zoneRect(first: 1, last: 2).minY)
+        // The Queued heading is drawn above the Developing one.
+        func inked(_ r: CGRect) -> Bool {
+            for x in stride(from: Int(r.minX), to: Int(r.maxX), by: 1) {
+                for y in stride(from: Int(r.minY), to: Int(r.maxY), by: 1) where isInk(rep, x, y) { return true }
+            }
+            return false
+        }
+        XCTAssertTrue(inked(g.zoneRect(first: 0, last: 0)))
+        XCTAssertTrue(inked(CGRect(x: g.zoneRect(first: 1, last: 2).minX, y: g.zoneRect(first: 1, last: 2).minY,
+                                   width: 100, height: 22)))
+    }
+
+    func testALargerCardShowsTheTitleOnMoreLines() throws {
+        let one = try textRows(scale: 1), two = try textRows(scale: 2)
+        XCTAssertGreaterThan(two, one + 8, "at scale 2 the title wraps (\(one) rows at 1, \(two) at 2)")
+    }
+
+    func testEdgesStayBehindCardsInBothOrientations() throws {
+        for vertical in [false, true] {
+            let v = fixture()
+            let g = TaskGraphGeometry(v, scale: 1, vertical: vertical)
+            let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, vertical: vertical).background(Color.white)))
+            // The straight edge 1 -> 5 crosses a card: the card's centre keeps its fill.
+            let centre = g.cardRect(slot: 1, lane: 0)
+            let c = try XCTUnwrap(rep.colorAt(x: Int(centre.minX + 3), y: Int(centre.maxY - 3))?.usingColorSpace(.sRGB))
+            let want = try XCTUnwrap(render(Rectangle().fill(theme.graph(.running)).frame(width: 8, height: 8)))
+            let w = try XCTUnwrap(want.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(c.redComponent, w.redComponent, accuracy: 0.06, "vertical \(vertical)")
+            XCTAssertEqual(c.greenComponent, w.greenComponent, accuracy: 0.06)
+        }
+    }
+}

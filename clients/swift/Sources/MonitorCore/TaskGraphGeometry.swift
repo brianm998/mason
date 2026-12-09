@@ -60,100 +60,183 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     /// Width of the column at the left that holds the priority band labels.
     public static let bandGutterWidth: CGFloat = 56
 
+    /// The width of the column at the left of a vertical graph that holds the zone headings.
+    public static let headingColumnWidth: CGFloat = 120
+    /// The height of the row above a vertical graph that holds the band labels.
+    public static let bandHeaderHeight: CGFloat = 22
+
+    /// The card sizes the - and + buttons step through (1 is the original size).
+    public static let scaleSteps: [Double] = [0.75, 1, 1.25, 1.5, 2, 2.5, 3]
+
+    /// The step nearest `s` (1 for a value that is not a number).
+    public static func nearestScale(_ s: Double) -> Double {
+        guard s.isFinite else { return 1 }
+        return scaleSteps.min(by: { abs($0 - s) < abs($1 - s) }) ?? 1
+    }
+
+    /// The next step up (`by: 1`) or down (`by: -1`); the same step at an end.
+    public static func steppedScale(_ s: Double, by d: Int) -> Double {
+        let i = scaleSteps.firstIndex(of: nearestScale(s)) ?? 1
+        return scaleSteps[min(max(i + d, 0), scaleSteps.count - 1)]
+    }
+
     public let slotCount: Int
     public let laneCount: Int
-    /// Room at the left for band labels (0 when the view has no bands).
+    /// Room for band labels: at the left when horizontal, above the columns when vertical
+    /// (0 when the view has no bands).
     public let gutter: CGFloat
     /// Whether a trailing "Landed N >" heading cell follows the last slot.
     public let landedCell: Bool
+    /// Card size, gaps, arc rise and arrowheads are multiplied by this; text sizes are not.
+    public let scale: CGFloat
+    /// Slots run top to bottom and lanes left to right (the transpose of the default).
+    public let vertical: Bool
 
-    public init(slotCount: Int, laneCount: Int, gutter: CGFloat = 0, landedCell: Bool = false) {
+    public init(slotCount: Int, laneCount: Int, gutter: CGFloat = 0, landedCell: Bool = false,
+                scale: Double = 1, vertical: Bool = false) {
         self.slotCount = max(slotCount, 0)
         self.laneCount = max(laneCount, 0)
         self.gutter = max(gutter, 0)
         self.landedCell = landedCell
+        self.scale = CGFloat(Self.nearestScale(scale))
+        self.vertical = vertical
     }
 
-    public init(_ view: TaskGraphView) {
+    public init(_ view: TaskGraphView, scale: Double = 1, vertical: Bool = false) {
         var slots = 0, lanes = 0
         for n in view.nodes { slots = max(slots, Int(n.slot) + 1); lanes = max(lanes, Int(n.lane) + 1) }
         for z in view.zones { slots = max(slots, Int(z.lastSlot) + 1) }
         for b in view.bands { lanes = max(lanes, Int(b.lastLane) + 1) }
-        self.init(slotCount: slots, laneCount: lanes, gutter: view.bands.isEmpty ? 0 : Self.bandGutterWidth,
-                  landedCell: view.landedCount > 0)
+        self.init(slotCount: slots, laneCount: lanes,
+                  gutter: view.bands.isEmpty ? 0 : (vertical ? Self.bandHeaderHeight : Self.bandGutterWidth),
+                  landedCell: view.landedCount > 0, scale: scale, vertical: vertical)
     }
 
-    /// Where lane 0's cards start: under the heading row, with room for an arc above them.
-    private var top: CGFloat { Self.margin + Self.headingHeight + Self.arcRise }
+    // The scaled sizes.
+    public var cardW: CGFloat { Self.cardWidth * scale }
+    public var cardH: CGFloat { Self.cardHeight * scale }
+    public var cardSize: CGSize { CGSize(width: cardW, height: cardH) }
+    public var slotGapScaled: CGFloat { Self.slotGap * scale }
+    public var laneGapScaled: CGFloat { Self.laneGap * scale }
+    public var arcRiseScaled: CGFloat { Self.arcRise * scale }
+    public var arrowLengthScaled: CGFloat { Self.arrowLength * scale }
+    public var arrowHalfWidthScaled: CGFloat { Self.arrowHalfWidth * scale }
+
+    /// Distance between slot origins / lane origins, along their own axis.
+    private var slotStep: CGFloat { (vertical ? cardH : cardW) + slotGapScaled }
+    private var laneStep: CGFloat { (vertical ? cardW : cardH) + laneGapScaled }
+
+    /// Where the cards start across the slot axis' perpendicular: lane 0's origin. Horizontal: under
+    /// the heading row, with room for an arc above. Vertical: right of the heading column, with
+    /// room for an arc to the left.
+    private var laneOrigin: CGFloat {
+        vertical ? Self.margin + Self.headingColumnWidth + arcRiseScaled : Self.margin + Self.headingHeight + arcRiseScaled
+    }
+
+    /// Where slot 0 starts: after the band gutter (horizontal) or the band label row (vertical).
+    private var slotOrigin: CGFloat { Self.margin + gutter }
 
     public func cardRect(slot: Int, lane: Int) -> CGRect {
-        CGRect(x: Self.margin + gutter + CGFloat(slot) * Self.slotPitch, y: top + CGFloat(lane) * Self.lanePitch,
-               width: Self.cardWidth, height: Self.cardHeight)
+        let a = slotOrigin + CGFloat(slot) * slotStep
+        let b = laneOrigin + CGFloat(lane) * laneStep
+        return vertical ? CGRect(x: b, y: a, width: cardW, height: cardH)
+                        : CGRect(x: a, y: b, width: cardW, height: cardH)
     }
 
     public func cardRect(_ n: Mason_V1_GraphNode) -> CGRect { cardRect(slot: Int(n.slot), lane: Int(n.lane)) }
 
     public var canvasSize: CGSize {
         let cols = slotCount + (landedCell ? 1 : 0)
-        let w = cols == 0 ? 0 : CGFloat(cols) * Self.slotPitch - Self.slotGap + gutter
-        let h = laneCount == 0 ? 0 : CGFloat(laneCount) * Self.lanePitch - Self.laneGap
-        return CGSize(width: Self.margin * 2 + w, height: top + h + Self.margin)
+        let slotExtent = cols == 0 ? 0 : CGFloat(cols) * slotStep - slotGapScaled
+        let laneExtent = laneCount == 0 ? 0 : CGFloat(laneCount) * laneStep - laneGapScaled
+        if vertical {
+            return CGSize(width: laneOrigin + laneExtent + Self.margin, height: slotOrigin + slotExtent + Self.margin)
+        }
+        return CGSize(width: slotOrigin + slotExtent + Self.margin, height: laneOrigin + laneExtent + Self.margin)
     }
 
-    /// The heading cell of a zone: its slots' width, in the heading row.
+    /// The heading cell of a zone: its slots' width in the heading row (horizontal), or its slots'
+    /// height in the heading column (vertical).
     public func zoneRect(first: Int, last: Int) -> CGRect {
         let a = cardRect(slot: first, lane: 0), b = cardRect(slot: last, lane: 0)
+        if vertical {
+            return CGRect(x: Self.margin, y: a.minY, width: Self.headingColumnWidth, height: b.maxY - a.minY)
+        }
         return CGRect(x: a.minX, y: Self.margin, width: b.maxX - a.minX, height: Self.headingHeight)
     }
 
-    /// The trailing "Landed N >" heading cell: one slot wide, right after the last slot.
+    /// The trailing "Landed N >" heading cell: one slot after the last (to the right, or at the bottom).
     public var landedRect: CGRect {
         let a = cardRect(slot: slotCount, lane: 0)
-        return CGRect(x: a.minX, y: Self.margin, width: Self.cardWidth, height: Self.headingHeight)
+        if vertical {
+            return CGRect(x: Self.margin, y: a.minY, width: Self.headingColumnWidth, height: Self.headingTextHeight)
+        }
+        return CGRect(x: a.minX, y: Self.margin, width: cardW, height: Self.headingHeight)
     }
 
-    /// The label cell of a band: the gutter at the left of its first lane.
+    /// The label cell of a band: the gutter at the left of its first lane, or the row above its column.
     public func bandLabelRect(firstLane: Int) -> CGRect {
         let r = cardRect(slot: 0, lane: firstLane)
-        return CGRect(x: Self.margin, y: r.minY, width: gutter - Self.slotGap / 2, height: Self.cardHeight)
+        if vertical {
+            return CGRect(x: r.minX, y: Self.margin, width: cardW, height: gutter)
+        }
+        return CGRect(x: Self.margin, y: r.minY, width: gutter - Self.slotGap / 2, height: cardH)
     }
 
-    /// The y of the separator above a band: the middle of the gap above its first lane.
-    public func bandSeparatorY(firstLane: Int) -> CGFloat { cardRect(slot: 0, lane: firstLane).minY - Self.laneGap / 2 }
+    /// Horizontal: the y of the separator above a band, the middle of the gap above its first lane.
+    public func bandSeparatorY(firstLane: Int) -> CGFloat { cardRect(slot: 0, lane: firstLane).minY - laneGapScaled / 2 }
 
-    /// The x of the separator between a zone and the slot before it: the middle of the gap.
-    public func separatorX(beforeSlot slot: Int) -> CGFloat { cardRect(slot: slot, lane: 0).minX - Self.slotGap / 2 }
+    /// Vertical: the x of the separator left of a band's column.
+    public func bandSeparatorX(firstLane: Int) -> CGFloat { cardRect(slot: 0, lane: firstLane).minX - laneGapScaled / 2 }
+
+    /// Horizontal: the x of the separator between a zone and the slot before it.
+    public func separatorX(beforeSlot slot: Int) -> CGFloat { cardRect(slot: slot, lane: 0).minX - slotGapScaled / 2 }
+
+    /// Vertical: the y of that separator.
+    public func separatorY(beforeSlot slot: Int) -> CGFloat { cardRect(slot: slot, lane: 0).minY - slotGapScaled / 2 }
 
     /// The path of an edge between the blocker `from` and the waiting task `to`: it starts at the
     /// waiting task and the arrowhead points into the blocker.
     public func edge(from: CGRect, to: CGRect, arc: Bool) -> GraphEdgePath {
         if arc {
+            if vertical {
+                let s = CGPoint(x: to.minX, y: to.midY), e = CGPoint(x: from.minX, y: from.midY)
+                let c = CGPoint(x: min(s.x, e.x) - arcRiseScaled * 2, y: (s.y + e.y) / 2)
+                return arrow(start: s, end: e, control: c, heading: CGPoint(x: e.x - c.x, y: e.y - c.y))
+            }
             let s = CGPoint(x: to.midX, y: to.minY), e = CGPoint(x: from.midX, y: from.minY)
-            let c = CGPoint(x: (s.x + e.x) / 2, y: min(s.y, e.y) - Self.arcRise * 2)
-            return Self.arrow(start: s, end: e, control: c, heading: CGPoint(x: e.x - c.x, y: e.y - c.y))
+            let c = CGPoint(x: (s.x + e.x) / 2, y: min(s.y, e.y) - arcRiseScaled * 2)
+            return arrow(start: s, end: e, control: c, heading: CGPoint(x: e.x - c.x, y: e.y - c.y))
         }
         let s: CGPoint, e: CGPoint
-        if from.maxX <= to.minX {
+        // The axis the slots run along is tried first, so a facing pair joins its facing sides.
+        let beforeX = from.maxX <= to.minX, afterX = to.maxX <= from.minX
+        let beforeY = from.maxY <= to.minY, afterY = to.maxY <= from.minY
+        if vertical && beforeY {
+            s = CGPoint(x: to.midX, y: to.minY); e = CGPoint(x: from.midX, y: from.maxY)
+        } else if vertical && afterY {
+            s = CGPoint(x: to.midX, y: to.maxY); e = CGPoint(x: from.midX, y: from.minY)
+        } else if beforeX {
             s = CGPoint(x: to.minX, y: to.midY); e = CGPoint(x: from.maxX, y: from.midY)
-        } else if to.maxX <= from.minX {
+        } else if afterX {
             s = CGPoint(x: to.maxX, y: to.midY); e = CGPoint(x: from.minX, y: from.midY)
-        } else if from.maxY <= to.minY {
+        } else if beforeY {
             s = CGPoint(x: to.midX, y: to.minY); e = CGPoint(x: from.midX, y: from.maxY)
         } else {
             s = CGPoint(x: to.midX, y: to.maxY); e = CGPoint(x: from.midX, y: from.minY)
         }
-        return Self.arrow(start: s, end: e, control: nil, heading: CGPoint(x: e.x - s.x, y: e.y - s.y))
+        return arrow(start: s, end: e, control: nil, heading: CGPoint(x: e.x - s.x, y: e.y - s.y))
     }
 
-    private static func arrow(start: CGPoint, end: CGPoint, control: CGPoint?, heading: CGPoint) -> GraphEdgePath {
+    private func arrow(start: CGPoint, end: CGPoint, control: CGPoint?, heading: CGPoint) -> GraphEdgePath {
         let len = max((heading.x * heading.x + heading.y * heading.y).squareRoot(), 0.0001)
         let d = CGPoint(x: heading.x / len, y: heading.y / len)
-        let base = CGPoint(x: end.x - d.x * arrowLength, y: end.y - d.y * arrowLength)
+        let base = CGPoint(x: end.x - d.x * arrowLengthScaled, y: end.y - d.y * arrowLengthScaled)
         let n = CGPoint(x: -d.y, y: d.x)
         return GraphEdgePath(
             start: start, end: end, control: control,
-            wingA: CGPoint(x: base.x + n.x * arrowHalfWidth, y: base.y + n.y * arrowHalfWidth),
-            wingB: CGPoint(x: base.x - n.x * arrowHalfWidth, y: base.y - n.y * arrowHalfWidth))
+            wingA: CGPoint(x: base.x + n.x * arrowHalfWidthScaled, y: base.y + n.y * arrowHalfWidthScaled),
+            wingB: CGPoint(x: base.x - n.x * arrowHalfWidthScaled, y: base.y - n.y * arrowHalfWidthScaled))
     }
 
     /// The edges of a view that have both ends among its nodes, with the card rects they join.
