@@ -47,6 +47,12 @@ final class NewProjectSnapshotTests: XCTestCase {
         draw(NewProjectContent(model: model(s), state: s))
     }
 
+    /// The right column alone: `ImageRenderer` leaves a scroll view's content empty, so pictures
+    /// are compared on this.
+    private func column(_ s: NewProjectState) -> [UInt8]? {
+        draw(NewProjectColumn(model: model(s), state: s).frame(alignment: .topLeading), width: 420, height: 900)
+    }
+
     private var interview: NewProjectState {
         var s = NewProjectState()
         s.apply(show: Self.show.replacingOccurrences(of: "\"ready\":true", with: "\"ready\":false"))
@@ -59,7 +65,8 @@ final class NewProjectSnapshotTests: XCTestCase {
         s.apply(notices: [])
         XCTAssertNotNil(content(s))
         XCTAssertNotNil(content(interview))
-        XCTAssertNotEqual(content(s), content(interview), "the brief changes the picture")
+        XCTAssertNotNil(column(s))
+        XCTAssertNotEqual(column(s), column(interview), "the brief changes the picture")
     }
 
     func testNewProjectAssessmentWithABlockingMachine() {
@@ -71,7 +78,7 @@ final class NewProjectSnapshotTests: XCTestCase {
         XCTAssertTrue(s.blocked)
         XCTAssertFalse(s.canCreate)
         XCTAssertNotNil(content(s))
-        XCTAssertNotEqual(content(s), content(interview))
+        XCTAssertNotEqual(column(s), column(interview))
     }
 
     func testNewProjectInstructionsWithAFailedFileCheck() {
@@ -92,10 +99,9 @@ final class NewProjectSnapshotTests: XCTestCase {
         s.toggleExpanded("a")
         s.toggleSelected("b")
         XCTAssertTrue(s.canApprove)
-        let open = content(s)
-        XCTAssertNotNil(open)
+        XCTAssertNotNil(content(s))
         var closed = s
         closed.toggleExpanded("a")
-        XCTAssertNotEqual(open, content(closed))
+        XCTAssertNotEqual(column(s), column(closed))
     }
 }

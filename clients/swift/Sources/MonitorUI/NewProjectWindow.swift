@@ -99,16 +99,8 @@ struct NewProjectContent: View {
         HStack(alignment: .top, spacing: theme.spacingLarge) {
             ChatView(model: model).frame(minWidth: 420)
             ScrollView {
-                VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                    BriefSection(model: model, brief: state.brief)
-                    MachinesSection(model: model, state: state)
-                    SetupSection(state: state, open: { showSteps = true })
-                    CreateSection(model: model, state: state)
-                    if !state.tasks.tasks.isEmpty {
-                        StarterTasksSection(model: model, state: state, edit: { editing = ($0, $1) })
-                    }
-                }
-                .padding(.trailing, theme.spacing)
+                NewProjectColumn(model: model, state: state, open: { showSteps = true }, edit: { editing = ($0, $1) })
+                    .padding(.trailing, theme.spacing)
             }
             .frame(minWidth: 380, idealWidth: 420, maxWidth: 480)
         }
@@ -117,6 +109,27 @@ struct NewProjectContent: View {
         .sheet(isPresented: $showSteps) { NewProjectInstructions(model: model, close: { showSteps = false }) }
         .sheet(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
             if let e = editing { StarterTaskEditSheet(model: model, n: e.n, task: e.task, close: { editing = nil }) }
+        }
+    }
+}
+
+/// The right-hand column: its own view so a test can draw it without the scroll view.
+struct NewProjectColumn: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let state: NewProjectState
+    var open: () -> Void = {}
+    var edit: (Int, StarterTask) -> Void = { _, _ in }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacingLarge) {
+            BriefSection(model: model, brief: state.brief)
+            MachinesSection(model: model, state: state)
+            SetupSection(state: state, open: open)
+            CreateSection(model: model, state: state)
+            if !state.tasks.tasks.isEmpty {
+                StarterTasksSection(model: model, state: state, edit: edit)
+            }
         }
     }
 }
@@ -281,8 +294,7 @@ struct StarterTasksSection: View {
                 row(i + 1, t)
             }
             if !state.approved.isEmpty {
-                Text("Filed: " + state.approved.map { "#\($0)" }.joined(separator: ", "))
-                    .font(theme.small()).foregroundStyle(theme.ok)
+                LinkedText(model: model, text: "Filed: " + state.approved.map { "#\($0)" }.joined(separator: ", "), font: theme.small(), color: theme.ok)
             }
             HStack {
                 Button(NewProjectWords.approveAll) { model.newProject?.selectedTasks = []; model.approveStarterTasks() }
@@ -315,7 +327,7 @@ struct StarterTasksSection: View {
                 .buttonStyle(.plain)
                 Spacer(minLength: 0)
                 if let f = t.filed {
-                    Text("#\(f)").font(theme.small()).foregroundStyle(theme.ok)
+                    LinkedText(model: model, text: "#\(f)", font: theme.small(), color: theme.ok)
                 } else {
                     Button("Edit") { edit(n, t) }.accessibilityIdentifier("new-project-task:\(n):edit")
                     Button("Remove") { model.removeStarterTask(n) }.accessibilityIdentifier("new-project-task:\(n):remove")
