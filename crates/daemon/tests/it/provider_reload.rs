@@ -61,7 +61,7 @@ fn a_hand_edit_shows_after_the_reload_route() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["reloaded"], 1);
     assert_ne!(before, d.accounts.get()[0].priority);
-    assert_eq!(d.accounts.get()[0].priority, 7);
+    assert_eq!(d.accounts.get()[0].priority, Some(7));
     let (code, v) = call(&d, "GET", "/providers");
     assert_eq!(code, 200);
     assert!(v.to_string().contains("alpha"));
