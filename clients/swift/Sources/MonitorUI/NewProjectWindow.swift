@@ -43,7 +43,7 @@ public struct NewProjectWindow: View {
 /// setup steps, Create and the starter tasks on the right. Desktop only, like Add Project; the
 /// iOS app shares this module and never builds it. The rules and the words are in MonitorCore
 /// (`NewProjectState`, `NewProjectRules`, `NewProjectWords`); this draws them.
-public struct NewProjectRoot: View {
+struct NewProjectRoot: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     @State private var prompt = ""

@@ -463,7 +463,7 @@ extension MonitorModel {
         if ownerSessionDialog != nil { closeOwnerSession() }
     }
 
-    func attachNewProject(_ id: UInt64) {
+    public func attachNewProject(_ id: UInt64) {
         if ownerSessionDialog != id { openOwnerSession(id) }
         refreshNewProject()
     }
