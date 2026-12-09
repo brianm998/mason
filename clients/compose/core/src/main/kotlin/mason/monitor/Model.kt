@@ -361,6 +361,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     var muted by mutableStateOf(prefs.bool(KEY_MUTE) ?: false)
         private set
+    /** The task graph's card size step and orientation; both are kept in the preferences. */
+    var graphScale by mutableStateOf(TaskGraphGeometry.snapScale(prefs.double(KEY_GRAPH_SCALE) ?: 1.0))
+        private set
+    var graphVertical by mutableStateOf(prefs.bool(KEY_GRAPH_VERTICAL) ?: false)
+        private set
     var project: String
         get() = projectState
         set(v) {
@@ -594,6 +599,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun zoomIn() = setScale(min(SCALE_MAX, round1(textScale + SCALE_STEP)))
     fun zoomOut() = setScale(max(SCALE_MIN, round1(textScale - SCALE_STEP)))
     fun zoomReset() = setScale(1.0)
+    fun graphBigger() = storeGraphScale(TaskGraphGeometry.biggerScale(graphScale))
+    fun graphSmaller() = storeGraphScale(TaskGraphGeometry.smallerScale(graphScale))
+    private fun storeGraphScale(v: Double) { graphScale = v; prefs.setDouble(KEY_GRAPH_SCALE, v) }
+    fun toggleGraphOrientation() {
+        graphVertical = !graphVertical
+        prefs.setBool(KEY_GRAPH_VERTICAL, graphVertical)
+    }
     fun toggleMute() {
         muted = !muted
         prefs.setBool(KEY_MUTE, muted)
@@ -1757,6 +1769,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val CLAIM_EVERY_MS = 3_000L
         const val KEY_SCALE = "textScale"
         const val KEY_MUTE = "muted"
+        const val KEY_GRAPH_SCALE = "graphScale"
+        const val KEY_GRAPH_VERTICAL = "graphVertical"
         const val KEY_HIDDEN_VOLUMES = "disk.hidden"
         const val KEY_SIDEBAR = "sidebarWidth"
         /** Text zoom stops scaling the panel here, as before. */

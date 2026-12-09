@@ -13,7 +13,11 @@ import androidx.compose.ui.test.filterToOne
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.onChildren
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.*
 import mason.v1.GraphEdge
@@ -112,5 +116,73 @@ class TaskGraphPageTest {
         assertEquals(theme.graph(GraphTone.Problem).toArgb(), img.at(p.midX, p.midY, density).toArgb())
         onNodeWithTag("home:graph-strip").performClick()
         assertEquals(Page.Graph, model.page)
+    }
+
+    private fun needyView() = view().let { v ->
+        v.copy(nodes = v.nodes.map {
+            if (it.id == 1L) it.copy(summary = "The summary", needs = listOf(
+                mason.v1.GraphNeed(id = 4, key = "#4", title = "Task 4", state = "landed"),
+                mason.v1.GraphNeed(id = 9, key = "#9", title = "Gone", state = "failed"),
+            )) else it
+        })
+    }
+
+    private fun androidx.compose.ui.test.ComposeUiTest.heightOf(tag: String) = onNodeWithTag(tag).fetchSemanticsNode().size.height
+
+    @Test fun plusAndMinusResizeTheCardsAndStopAtTheEnds() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        val h0 = heightOf("graph:card:2")
+        onNodeWithTag("graph:bigger").performClick()
+        assertEquals(1.25, model.graphScale)
+        assertEquals(true, heightOf("graph:card:2") > h0)
+        onNodeWithTag("graph:smaller").performClick()
+        onNodeWithTag("graph:smaller").performClick()
+        assertEquals(0.75, model.graphScale)
+        assertEquals(true, heightOf("graph:card:2") < h0)
+        onNodeWithTag("graph:smaller").assertIsNotEnabled()
+        repeat(6) { onNodeWithTag("graph:bigger").performClick() }
+        assertEquals(3.0, model.graphScale)
+        onNodeWithTag("graph:bigger").assertIsNotEnabled()
+        onNodeWithTag("graph:smaller").assertIsEnabled()
+    }
+
+    @Test fun rotateMakesQueuedSitAboveDeveloping() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        fun top(tag: String) = onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+        assertEquals(true, top("graph:zone:0").left < top("graph:zone:1").left)
+        assertEquals(top("graph:zone:0").top, top("graph:zone:1").top)
+        onNodeWithTag("graph:rotate").performClick()
+        assertEquals(true, model.graphVertical)
+        assertEquals(true, top("graph:zone:0").bottom <= top("graph:zone:1").top, "Queued is above Developing")
+        assertEquals(top("graph:zone:0").left, top("graph:zone:1").left)
+        onNodeWithTag("graph:rotate").performClick()
+        assertEquals(false, model.graphVertical)
+    }
+
+    @Test fun orientationAndScaleAreKept() {
+        val prefs = MemoryPreferences()
+        val a = MonitorModel(prefs)
+        a.graphBigger(); a.toggleGraphOrientation()
+        val b = MonitorModel(prefs)
+        assertEquals(1.25, b.graphScale)
+        assertEquals(true, b.graphVertical)
+    }
+
+    @Test fun hoveringACardShowsThePanelAndANeedLinkOpensThatTask() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = needyView()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        onNodeWithTag("graph:panel").assertDoesNotExist()
+        onNodeWithTag("graph:card:1").performMouseInput { moveTo(center) }
+        onNodeWithTag("graph:panel:status").assertTextEquals("Waiting")
+        onNodeWithTag("graph:panel:summary").assertTextEquals("The summary")
+        onNodeWithTag("graph:panel:need:4").assertExists()
+        onNodeWithTag("graph:panel:need:9").assertExists()
+        onNodeWithTag("graph:panel:need:4").performClick()
+        assertEquals(Page.Task(4), model.page)
     }
 }

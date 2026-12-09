@@ -17,6 +17,14 @@ import kotlin.math.sqrt
 enum class GraphTone {
     Running, Waiting, Problem, Done;
 
+    /** The status as a word, for the hover panel. */
+    val word: String get() = when (this) {
+        Running -> "Running"
+        Waiting -> "Waiting"
+        Problem -> "Problem"
+        Done -> "Done"
+    }
+
     companion object {
         fun of(status: String): GraphTone = when (status) {
             "running" -> Running
@@ -52,7 +60,18 @@ data class GraphEdgePath(
     val wingB: GPoint,
 )
 
-data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int, val hasLanded: Boolean = false) {
+/** How much text a card of a given size holds: title lines, then status text lines, then a project line. */
+data class GraphCardText(val titleLines: Int, val statusLines: Int, val projectLine: Boolean)
+
+data class TaskGraphGeometry(
+    val slotCount: Int,
+    val laneCount: Int,
+    val hasLanded: Boolean = false,
+    /** Card size factor, one of [SCALES]; gaps and heading sizes do not change. */
+    val scale: Double = 1.0,
+    /** The transpose: slots run down (Queued at the top), lanes run across, headings on the left. */
+    val vertical: Boolean = false,
+) {
     companion object {
         const val CARD_WIDTH = 96.0
         const val CARD_HEIGHT = 44.0
@@ -68,18 +87,31 @@ data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int, val hasLand
         const val HEADING_ICON_GAP = 2.0
         /** The heading row: icon, gap, text line. */
         const val HEADING_HEIGHT = HEADING_ICON_HEIGHT + HEADING_ICON_GAP + HEADING_TEXT_HEIGHT
+        /** The width of the heading column when the graph is vertical. */
+        const val HEADING_COLUMN_WIDTH = 120.0
         const val ARC_RISE = 20.0
         const val ARROW_LENGTH = 8.0
         const val ARROW_HALF_WIDTH = 4.0
         const val BAND_LABEL_HEIGHT = 14.0
         const val BAND_LABEL_WIDTH = 120.0
 
-        fun of(view: TaskGraphView): TaskGraphGeometry {
+        /** The card size steps; the default is 1. */
+        val SCALES = listOf(0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
+
+        private fun stepIndex(s: Double) = SCALES.indices.minByOrNull { kotlin.math.abs(SCALES[it] - s) } ?: 1
+        /** The next bigger step; the biggest stays. */
+        fun biggerScale(s: Double): Double = SCALES[min(stepIndex(s) + 1, SCALES.size - 1)]
+        /** The next smaller step; the smallest stays. */
+        fun smallerScale(s: Double): Double = SCALES[max(stepIndex(s) - 1, 0)]
+        /** The nearest step to a stored value. */
+        fun snapScale(s: Double): Double = SCALES[stepIndex(s)]
+
+        fun of(view: TaskGraphView, scale: Double = 1.0, vertical: Boolean = false): TaskGraphGeometry {
             var slots = 0
             var lanes = 0
             for (n in view.nodes) { slots = max(slots, n.slot + 1); lanes = max(lanes, n.lane + 1) }
             for (z in view.zones) slots = max(slots, z.last_slot + 1)
-            return TaskGraphGeometry(slots, lanes, view.landed_count > 0)
+            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical)
         }
 
         private fun arrow(start: GPoint, end: GPoint, control: GPoint?, hx: Double, hy: Double): GraphEdgePath {
@@ -96,51 +128,106 @@ data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int, val hasLand
                 GPoint(bx - nx * ARROW_HALF_WIDTH, by - ny * ARROW_HALF_WIDTH),
             )
         }
+
+        private fun GPoint.flip() = GPoint(y, x)
+        private fun GRect.flip() = GRect(y, x, height, width)
     }
 
-    private val top get() = MARGIN + HEADING_HEIGHT + ARC_RISE
+    val cardWidth get() = CARD_WIDTH * scale
+    val cardHeight get() = CARD_HEIGHT * scale
 
-    fun cardRect(slot: Int, lane: Int) =
-        GRect(MARGIN + slot * SLOT_PITCH, top + lane * LANE_PITCH, CARD_WIDTH, CARD_HEIGHT)
+    /** What a card of this size shows: bigger cards show more title lines, then status text, then the project. */
+    val cardText: GraphCardText
+        get() = when {
+            scale < 1.25 -> GraphCardText(1, 0, false)
+            scale < 1.5 -> GraphCardText(2, 0, false)
+            scale < 2.0 -> GraphCardText(3, 0, false)
+            scale < 2.5 -> GraphCardText(3, 2, false)
+            else -> GraphCardText(3, 2, true)
+        }
+
+    /** The distance between two slots' cards along the slot axis. */
+    private val slotPitch get() = if (vertical) max(cardHeight, HEADING_HEIGHT) + SLOT_GAP else cardWidth + SLOT_GAP
+    private val lanePitch get() = if (vertical) cardWidth + LANE_GAP else cardHeight + LANE_GAP
+    /** Where the lanes start across the slot axis: under the heading row, or right of the heading column. */
+    private val laneOrigin get() =
+        if (vertical) MARGIN + HEADING_COLUMN_WIDTH + ARC_RISE else MARGIN + HEADING_HEIGHT + ARC_RISE
+    /** Where the slots start along the slot axis: the margin, or under the band labels when vertical. */
+    private val slotOrigin get() = if (vertical) MARGIN + BAND_LABEL_HEIGHT else MARGIN
+
+    /** The position along the slot axis of a slot's card (x when horizontal, y when vertical). */
+    fun slotOffset(slot: Int) = slotOrigin + slot * slotPitch
+
+    fun cardRect(slot: Int, lane: Int): GRect {
+        val s = slotOffset(slot)
+        val l = laneOrigin + lane * lanePitch
+        return if (vertical) GRect(l, s, cardWidth, cardHeight) else GRect(s, l, cardWidth, cardHeight)
+    }
 
     fun cardRect(n: GraphNode) = cardRect(n.slot, n.lane)
 
-    /** The trailing "Landed N >" heading cell: one card wide, in the heading row after the last slot. */
-    fun landedRect() = GRect(MARGIN + slotCount * SLOT_PITCH, MARGIN, CARD_WIDTH, HEADING_HEIGHT)
+    /** The trailing "Landed N >" heading cell: after the last slot (to its right, or below it when vertical). */
+    fun landedRect() =
+        if (vertical) GRect(MARGIN, slotOffset(slotCount), HEADING_COLUMN_WIDTH, HEADING_HEIGHT)
+        else GRect(slotOffset(slotCount), MARGIN, cardWidth, HEADING_HEIGHT)
 
-    /** The band's label: above its first lane, in the gap, at the left edge. */
+    /** The band's label: above its first lane, in the gap, at the left edge (at the top of its column when vertical). */
     fun bandLabelRect(b: GraphBand): GRect {
+        if (vertical) return GRect(cardRect(0, b.first_lane).minX, MARGIN, BAND_LABEL_WIDTH, BAND_LABEL_HEIGHT - 1)
         val y = cardRect(0, b.first_lane).minY - BAND_LABEL_HEIGHT
         return GRect(MARGIN, y, BAND_LABEL_WIDTH, BAND_LABEL_HEIGHT - 1)
     }
 
-    /** The y of the separator above a band (drawn for every band but the first). */
+    /** The y of the separator above a band (drawn for every band but the first); horizontal only. */
     fun bandSeparatorY(b: GraphBand): Double = cardRect(0, b.first_lane).minY - LANE_GAP + 2
 
-    val canvasWidth: Double
-        get() {
-            val cards = if (slotCount == 0) 0.0 else slotCount * SLOT_PITCH - SLOT_GAP
-            val landed = if (!hasLanded) 0.0 else if (slotCount == 0) CARD_WIDTH else SLOT_PITCH
-            return MARGIN * 2 + cards + landed
-        }
-    val canvasHeight: Double
-        get() = top + (if (laneCount == 0) 0.0 else laneCount * LANE_PITCH - LANE_GAP) + MARGIN
+    /** The one-pixel rule above (or, vertical, left of) a band, drawn for every band but the first. */
+    fun bandRule(b: GraphBand): GRect =
+        if (vertical) GRect(cardRect(0, b.first_lane).minX - LANE_GAP + 2, MARGIN, 1.0, canvasHeight - 2 * MARGIN)
+        else GRect(MARGIN, bandSeparatorY(b), canvasWidth - 2 * MARGIN, 1.0)
 
-    /** The heading cell of a zone: its slots' width, in the heading row. */
+    private val slotExtent: Double
+        get() {
+            val cards = if (slotCount == 0) 0.0 else slotCount * slotPitch - SLOT_GAP
+            val landed = if (!hasLanded) 0.0
+            else if (vertical) (if (slotCount == 0) HEADING_HEIGHT else SLOT_GAP + HEADING_HEIGHT)
+            else (if (slotCount == 0) cardWidth else slotPitch)
+            return cards + landed
+        }
+    private val laneExtent get() = if (laneCount == 0) 0.0 else laneCount * lanePitch - LANE_GAP
+
+    val canvasWidth: Double
+        get() = if (vertical) laneOrigin + laneExtent + MARGIN else MARGIN * 2 + slotExtent
+    val canvasHeight: Double
+        get() = if (vertical) slotOrigin + slotExtent + MARGIN else laneOrigin + laneExtent + MARGIN
+
+    /** The heading cell of a zone: its slots' extent, in the heading row (the heading column when vertical). */
     fun zoneRect(first: Int, last: Int): GRect {
         val a = cardRect(first, 0)
         val b = cardRect(last, 0)
-        return GRect(a.minX, MARGIN, b.maxX - a.minX, HEADING_HEIGHT)
+        return if (vertical) GRect(MARGIN, a.minY, HEADING_COLUMN_WIDTH, b.maxY - a.minY)
+        else GRect(a.minX, MARGIN, b.maxX - a.minX, HEADING_HEIGHT)
     }
 
-    /** The x of the separator between a zone and the slot before it: the middle of the gap. */
+    /** The x of the separator between a zone and the slot before it: the middle of the gap. Horizontal only. */
     fun separatorX(beforeSlot: Int): Double = cardRect(beforeSlot, 0).minX - SLOT_GAP / 2
+
+    /** The one-pixel rule between a zone and the slot before it (a horizontal rule when vertical). */
+    fun zoneRule(beforeSlot: Int): GRect =
+        if (vertical) GRect(MARGIN, cardRect(beforeSlot, 0).minY - SLOT_GAP / 2, canvasWidth - 2 * MARGIN, 1.0)
+        else GRect(separatorX(beforeSlot), MARGIN, 1.0, canvasHeight - MARGIN)
 
     /**
      * The path of an edge between the blocker [from] and the waiting task [to]: it leaves the
-     * waiting task and the arrowhead's tip is on the blocker's card.
+     * waiting task and the arrowhead's tip is on the blocker's card. Vertical is the transpose.
      */
     fun edge(from: GRect, to: GRect, arc: Boolean): GraphEdgePath {
+        if (!vertical) return edgeAcross(from, to, arc)
+        val e = edgeAcross(from.flip(), to.flip(), arc)
+        return GraphEdgePath(e.start.flip(), e.end.flip(), e.control?.flip(), e.wingA.flip(), e.wingB.flip())
+    }
+
+    private fun edgeAcross(from: GRect, to: GRect, arc: Boolean): GraphEdgePath {
         if (arc) {
             val tip = GPoint(from.midX, from.minY)
             val s = GPoint(to.midX, to.minY)

@@ -4,7 +4,16 @@ package mason.android.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.graphics.drawscope.rotate
+import mason.v1.GraphNeed
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,46 +58,111 @@ private fun tone(status: String): Color = when (GraphTone.of(status)) {
 @Composable
 private fun edgeColor() = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
 
+/** A long press shows this: key and project, title, summary, status word and text, and a link per need. */
 @Composable
-private fun Card(n: GraphNode, showProject: Boolean, onOpen: (Page) -> Unit) {
+internal fun GraphPanel(n: GraphNode, openNeed: (Long) -> Unit, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        modifier = Modifier.testTag("graph:panel"),
+        title = { Text(listOf(n.key, n.project).filter { it.isNotEmpty() }.joinToString("  ")) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(n.title, fontWeight = FontWeight.SemiBold)
+                if (n.summary.isNotEmpty()) Text(n.summary, style = MaterialTheme.typography.bodySmall)
+                Text(GraphTone.of(n.status).word, Modifier.testTag("graph:panel:status"), fontWeight = FontWeight.SemiBold, color = tone(n.status))
+                if (n.status_text.isNotEmpty()) Text(n.status_text, style = MaterialTheme.typography.bodySmall)
+                if (n.needs.isNotEmpty()) {
+                    Text("Needs", fontWeight = FontWeight.SemiBold)
+                    for (need in n.needs) NeedLink(need, openNeed)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("Close") } },
+    )
+}
+
+@Composable
+private fun NeedLink(need: GraphNeed, open: (Long) -> Unit) {
+    val label = listOf(need.key, need.title, need.state.takeIf { it.isNotEmpty() }?.let { "($it)" }).filterNotNull().filter { it.isNotEmpty() }.joinToString(" ")
+    Text(label, Modifier.clickable { open(need.id) }.testTag("graph:panel:need:${need.id}"),
+        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Card(n: GraphNode, showProject: Boolean, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
     val ink = Color.White
+    val text = geo.cardText
+    var panel by remember { mutableStateOf(false) }
     Column(
-        Modifier.size(TaskGraphGeometry.CARD_WIDTH.dp, TaskGraphGeometry.CARD_HEIGHT.dp)
+        Modifier.size(geo.cardWidth.dp, geo.cardHeight.dp)
             .clip(RoundedCornerShape(6.dp)).background(tone(n.status))
-            .clickable { openGraphCard(n.id, onOpen) }
+            .combinedClickable(onLongClick = { panel = true }) { openGraphCard(n.id, onOpen) }
             .padding(start = 6.dp, top = 4.dp, end = 6.dp)
             .testTag("graph:card:${n.id}")
             .semantics { contentDescription = "${n.key} ${n.title}. ${n.status_text}" },
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(n.key, color = ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            if (showProject) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (showProject && !text.projectLine) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(n.title, color = ink, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(n.title, color = ink, fontSize = 10.sp, maxLines = text.titleLines, overflow = TextOverflow.Ellipsis)
+        if (text.statusLines > 0 && n.status_text.isNotEmpty()) Text(n.status_text, color = ink, fontSize = 10.sp, maxLines = text.statusLines, overflow = TextOverflow.Ellipsis)
+        if (text.projectLine && showProject) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (panel) GraphPanel(n, { panel = false; openGraphCard(it, onOpen) }) { panel = false }
+}
+
+/** The size and orientation controls, above the scrolling graph. */
+@Composable
+private fun GraphControls(model: MonitorModel) {
+    val ink = MaterialTheme.colorScheme.onSurface
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        IconButton(model::graphSmaller, Modifier.testTag("graph:smaller"), enabled = model.graphScale > TaskGraphGeometry.SCALES.first()) {
+            Text("\u2212", style = MaterialTheme.typography.titleLarge)
+        }
+        IconButton(model::graphBigger, Modifier.testTag("graph:bigger"), enabled = model.graphScale < TaskGraphGeometry.SCALES.last()) {
+            Text("+", style = MaterialTheme.typography.titleLarge)
+        }
+        IconButton(model::toggleGraphOrientation, Modifier.testTag("graph:rotate").semantics { contentDescription = "Rotate graph" }) {
+            Canvas(Modifier.size(20.dp)) {
+                val w = 2.dp.toPx()
+                rotate(-30f) {
+                    drawRoundRect(ink, Offset(size.width * 0.25f, size.height * 0.33f), Size(size.width * 0.5f, size.height * 0.34f),
+                        CornerRadius(2.dp.toPx()), style = Stroke(w))
+                }
+                drawArc(ink, 200f, 120f, false, style = Stroke(w))
+            }
+        }
     }
 }
 
-/** The full page: sideways scrolling, zone headings, edges in one layer, cards on top. */
+/** The full page: controls, then the graph scrolling sideways (the screen scrolls it down): zone headings, edges in one layer, cards on top. */
 @Composable
 fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
     val g = model.taskGraph
     val density = LocalDensity.current.density
     val scroll = remember { ScrollState(0) }
+    val vertical = model.graphVertical
+    val scale = model.graphScale
     var placed by remember { mutableStateOf(false) }
-    LaunchedEffect(g != null) {
-        if (g == null || placed) return@LaunchedEffect
+    LaunchedEffect(g != null, vertical) {
+        if (g == null) return@LaunchedEffect
+        // Vertical starts at the top (Queued); the page's own scroll handles the rest.
+        if (vertical || placed) return@LaunchedEffect
         placed = true
         val slot = g.openingSlot() ?: return@LaunchedEffect
-        scroll.scrollTo(((TaskGraphGeometry.MARGIN + slot * TaskGraphGeometry.SLOT_PITCH) * density).toInt())
+        scroll.scrollTo((TaskGraphGeometry.of(g, scale, false).slotOffset(slot) * density).toInt())
     }
     if (g == null || g.nodes.isEmpty()) {
         Text("Nothing to show", Modifier.padding(16.dp).testTag("graph:empty"), color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
-    val geo = remember(g) { TaskGraphGeometry.of(g) }
+    val geo = remember(g, scale, vertical) { TaskGraphGeometry.of(g, scale, vertical) }
     val showProject = remember(g) { g.nodes.map { it.project }.toSet().size > 1 }
     val edge = edgeColor()
     val sep = MaterialTheme.colorScheme.outlineVariant
+    GraphControls(model)
     Box(Modifier.horizontalScroll(scroll).size(geo.canvasWidth.dp, geo.canvasHeight.dp).testTag("graph:canvas")) {
         g.zones.forEachIndexed { i, z ->
             val r = geo.zoneRect(z.first_slot, z.last_slot)
@@ -96,8 +170,8 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                 fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (i > 0) {
-                Box(Modifier.offset(geo.separatorX(z.first_slot).dp, TaskGraphGeometry.MARGIN.dp)
-                    .size(1.dp, (geo.canvasHeight - TaskGraphGeometry.MARGIN).dp).background(sep))
+                val rule = geo.zoneRule(z.first_slot)
+                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep))
             }
         }
         Canvas(Modifier.size(geo.canvasWidth.dp, geo.canvasHeight.dp)) {
@@ -121,7 +195,7 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         }
         for (n in g.nodes) {
             val r = geo.cardRect(n)
-            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { Card(n, showProject, onOpen) }
+            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { Card(n, showProject, geo, onOpen) }
         }
     }
     if (g.hidden_history > 0) {
