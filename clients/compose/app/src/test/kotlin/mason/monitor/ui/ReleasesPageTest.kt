@@ -12,6 +12,7 @@ import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.Codec
 import mason.monitor.MonitorModel
 import mason.monitor.Page
+import mason.monitor.ReleaseDownloads
 import mason.monitor.Releases
 import mason.monitor.SidebarEntry
 import mason.monitor.sidebarEntries
@@ -24,8 +25,8 @@ import kotlin.test.assertTrue
 /** s2082: the Releases page and its sidebar row, against #1690's golden views. */
 @OptIn(ExperimentalTestApi::class)
 class ReleasesPageTest {
-    private fun model(name: String): MonitorModel {
-        val text = File("../../../schemas/golden/releases/$name.json").readText()
+    private fun model(name: String, dir: String = "releases"): MonitorModel {
+        val text = File("../../../schemas/golden/$dir/$name.json").readText()
         val parts = Codec.json(text) ?: error("$name: not JSON")
         @Suppress("UNCHECKED_CAST")
         val one = Codec.body(parts.getValue("releases") as Map<String, Any?>)
@@ -73,6 +74,24 @@ class ReleasesPageTest {
         onNodeWithTag(Releases.gearId("app")).performClick()
         onNodeWithTag("releases-setup-yes").performClick()
         assertEquals("setup-start", sent.single().release?.action)
+    }
+
+    @Test
+    fun aTrackedTrainShowsTheDownloadLineSparklineAndTrackingSince() = runComposeUiTest {
+        show(model("build-assets", dir = "downloads"))
+        onNodeWithTag(ReleaseDownloads.lineId("scratch"))
+            .assertTextContains("151 downloads · 11 last 7 days · 11 last 30 days")
+        onNodeWithTag(ReleaseDownloads.lineId("scratch")).assertIsNotEnabled()
+        onNodeWithTag(ReleaseDownloads.trackingId("scratch")).assertTextContains("tracking since 2026-11-30")
+        onNodeWithTag(ReleaseDownloads.sparkId("scratch")).assertExists()
+    }
+
+    @Test
+    fun aTrainWithoutDownloadsDrawsNoLine() = runComposeUiTest {
+        show(model("idle-train"))
+        onNodeWithTag(ReleaseDownloads.lineId("app")).assertDoesNotExist()
+        onNodeWithTag(ReleaseDownloads.sparkId("app")).assertDoesNotExist()
+        onNodeWithTag(ReleaseDownloads.trackingId("app")).assertDoesNotExist()
     }
 
     @Test

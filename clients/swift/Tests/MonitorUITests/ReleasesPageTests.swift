@@ -12,18 +12,18 @@ import XCTest
 /// screen). The pure rules are in MonitorCoreTests/ReleasesTests; this checks the views draw.
 @MainActor
 final class ReleasesPageTests: XCTestCase {
-    private func releases(_ name: String) throws -> Mason_V1_ReleasesView {
+    private func releases(_ name: String, dir: String = "releases") throws -> Mason_V1_ReleasesView {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../../schemas/golden/releases/\(name).json").standardized
+            .appendingPathComponent("../../../../schemas/golden/\(dir)/\(name).json").standardized
         let all = try JSONSerialization.jsonObject(with: Data(contentsOf: root)) as! [String: Any]
         let inner = (all["releases"] as! [String: Any])["releases"]!
         return try Mason_V1_ReleasesView(jsonUTF8Data: JSONSerialization.data(withJSONObject: inner))
     }
 
-    private func model(_ name: String) throws -> MonitorModel {
+    private func model(_ name: String, dir: String = "releases") throws -> MonitorModel {
         let m = MonitorModel()
         m.project = "app"
-        m.releases = try releases(name)
+        m.releases = try releases(name, dir: dir)
         return m
     }
 
@@ -54,5 +54,20 @@ final class ReleasesPageTests: XCTestCase {
         XCTAssertEqual(Releases.countsId("in-flight", "app"), "releases:counts:in-flight:app")
         XCTAssertEqual(Releases.sidebarId("app"), "sidebar:releases:app")
         XCTAssertEqual(t.drafts.count, 2)
+    }
+
+    /// D5: the build-assets golden has tracked history (3 days: "tracking since" shows); idle-train has
+    /// no downloads, so no line is drawn. Offscreen draws only: ids are checked by the rules.
+    func testDownloadsLineAndSparklineDraw() throws {
+        let t = try releases("build-assets", dir: "downloads").trains[0]
+        XCTAssertEqual(ReleaseDownloads.line(t), "151 downloads · 11 last 7 days · 11 last 30 days")
+        XCTAssertEqual(ReleaseDownloads.trackingLine(t.downloads), "tracking since 2026-11-30")
+        XCTAssertEqual(ReleaseDownloads.lineId("app"), "releases:downloads:app")
+        XCTAssertEqual(ReleaseDownloads.sparkId("app"), "releases:downloads-spark:app")
+        XCTAssertEqual(ReleaseDownloads.trackingId("app"), "releases:downloads-tracking:app")
+        XCTAssertTrue(draws(ReleasesPage(model: try model("build-assets", dir: "downloads"))))
+        XCTAssertTrue(draws(ReleasesPage(model: try model("build-assets", dir: "downloads"), readOnly: true)))
+        XCTAssertNil(ReleaseDownloads.line(try releases("idle-train").trains[0]))
+        XCTAssertTrue(draws(ReleasesPage(model: try model("idle-train"))))
     }
 }
