@@ -123,6 +123,12 @@ impl CodexAdapter {
             toml_str(&self.mcp_bin.display().to_string()),
         );
         cfg("mcp_servers.mason.args", "[]".into());
+        // With `approval_policy = "never"` the CLI refuses every MCP tool call of a server not
+        // marked approved ("MCP tool call requires approval"), so no submission would ever land.
+        cfg(
+            "mcp_servers.mason.default_tools_approval_mode",
+            toml_str("approve"),
+        );
         let mut menv = vec![format!("MASON_STEP_KIND={}", toml_str(spec.step.name()))];
         if let Some(t) = &spec.tools {
             menv.push(format!("MASON_TOOLS={}", toml_str(&t.join(","))));
@@ -477,6 +483,22 @@ mod tests {
     }
 
     #[test]
+    fn a_real_capture_parses_its_tool_calls_and_thread() {
+        // codex-cli 0.175.0, before the mason server's tools were pre-approved: each of the
+        // three turns called submit_plan once and the CLI refused it.
+        let (ev, st) = parse("real_approval_refused.jsonl");
+        let submits = ev
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolCall { name, .. } if name == "mcp__mason__submit_plan"))
+            .count();
+        assert_eq!(submits, 3);
+        assert_eq!(
+            st.session_id.as_deref(),
+            Some("01a25d2b-e07d-7c62-a50f-47bfbc1c5b01")
+        );
+    }
+
+    #[test]
     fn a_usage_limit_is_a_hold_with_a_reset_time() {
         let (_, st) = parse("usage_limit.jsonl");
         assert_eq!(
@@ -541,6 +563,7 @@ mod tests {
         assert!(a.contains("-m gpt-5-codex"));
         assert!(a.contains("model_reasoning_effort=\"high\""));
         assert!(a.contains("mcp_servers.mason.command=\"/bin/mason-mcp\""));
+        assert!(a.contains("mcp_servers.mason.default_tools_approval_mode=\"approve\""));
         assert!(a.contains("MASON_STEP_KIND=\"explore\""));
         assert!(a.ends_with(" -"));
         assert!(c.stdin.ends_with("do it"));
