@@ -91,4 +91,44 @@ class ReleaseBuildPageTest {
         buttons(ReleaseBuild.Action.RerunFailedJobs, ReleaseBuild.Action.Watch, ReleaseBuild.Action.ClearFailed)
         onNodeWithTag(ReleaseBuild.id("next-action")).assertTextContains("re-run the failed jobs", substring = true)
     }
+
+    private fun androidx.compose.ui.test.ComposeUiTest.showDownloads(visibility: String) {
+        val text = File("../../../schemas/golden/downloads/build-assets.json").readText()
+        val parts = Codec.json(text) ?: error("not JSON")
+        @Suppress("UNCHECKED_CAST")
+        val one = Codec.body(parts.getValue("release") as Map<String, Any?>)
+        val v = Codec.message(one, View::class.java)!!.release!!.copy(visibility = visibility)
+        val m = MonitorModel()
+        m.project = "scratch"
+        m.releaseBuild = v
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(dark = false, scale = 1.0)) { ReleaseBuildPage(m, v.id) } }
+    }
+
+    @Test
+    fun aPublicBuildShowsEachAssetsCountAndTheTotal() = runComposeUiTest {
+        showDownloads("public")
+        onNodeWithTag(ReleaseBuild.id("downloads-total")).assertTextContains("146 downloads")
+        onNodeWithTag(ReleaseBuild.id("downloads-asset:1")).assertTextContains("106", substring = true)
+        onNodeWithTag(ReleaseBuild.id("downloads-asset:2")).assertTextContains("40", substring = true)
+        onNodeWithTag(ReleaseBuild.id("downloads-chart")).assertExists()
+        onNodeWithTag(ReleaseBuild.id("downloads-link")).assertExists()
+        onNodeWithTag(ReleaseBuild.id("downloads-not-public")).assertDoesNotExist()
+    }
+
+    @Test
+    fun aDraftShowsNotPublicYetAndNoCounts() = runComposeUiTest {
+        showDownloads("draft")
+        onNodeWithTag(ReleaseBuild.id("downloads-not-public")).assertTextContains("Not public yet")
+        onNodeWithTag(ReleaseBuild.id("downloads-total")).assertDoesNotExist()
+        onNodeWithTag(ReleaseBuild.id("downloads-asset:1")).assertDoesNotExist()
+        onNodeWithTag(ReleaseBuild.id("downloads-asset:2")).assertDoesNotExist()
+        onNodeWithTag(ReleaseBuild.id("downloads-chart")).assertDoesNotExist()
+    }
+
+    @Test
+    fun aFailedBuildHasNoDownloadsBlock() = runComposeUiTest {
+        showDownloads("failed")
+        onNodeWithTag(ReleaseBuild.id("downloads-total")).assertDoesNotExist()
+        onNodeWithTag(ReleaseBuild.id("downloads-not-public")).assertDoesNotExist()
+    }
 }

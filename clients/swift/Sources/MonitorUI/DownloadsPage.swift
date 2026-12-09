@@ -149,6 +149,8 @@ func downloadsColor(_ platform: String, _ theme: Theme) -> Color {
 struct DownloadsChart: View {
     @Environment(\.theme) var theme
     let bars: [DownloadsRules.Bar]
+    var id = DownloadsRules.chartId()
+    var greyed = false
     @State private var tip: String?
 
     var body: some View {
@@ -167,6 +169,11 @@ struct DownloadsChart: View {
                         ctx.fill(Path(CGRect(x: x, y: y - h, width: w, height: h)), with: .color(downloadsColor(p, theme)))
                         y -= h
                     }
+                    // A bar with no platform split (a build's Day / Week / Month) fills whole.
+                    if y == size.height, b.total > 0 {
+                        let h = size.height * CGFloat(b.total)
+                        ctx.fill(Path(CGRect(x: x, y: size.height - h, width: w, height: h)), with: .color(theme.accent))
+                    }
                 }
             }
             .frame(height: theme.cell * 5)
@@ -179,7 +186,8 @@ struct DownloadsChart: View {
                     }
                     .gesture(DragGesture(minimumDistance: 0).onEnded { tip = describe(x: $0.location.x, width: g.size.width) })
             })
-            .accessibilityIdentifier(DownloadsRules.chartId())
+            .opacity(greyed ? 0.5 : 1)
+            .accessibilityIdentifier(id)
             if let tip { Text(tip).font(theme.small()).foregroundStyle(theme.text) }
         }
     }

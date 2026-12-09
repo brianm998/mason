@@ -79,6 +79,7 @@ private fun ColumnScope.Content(model: MonitorModel, v: ReleaseView, readOnly: B
         v.artifacts.forEach { Text("${it.name} · ${it.location}", style = theme.body()) }
         if (v.artifacts.isEmpty()) Text("None yet.", style = theme.small(color = theme.muted))
     }
+    Downloads(model, v)
     Notes(model, v, readOnly)
     Section("Draft") {
         Text("Visibility: ${ReleaseBuild.visibilityText(v)}", style = theme.body(), modifier = Modifier.testTag(ReleaseBuild.id("visibility")))
@@ -101,6 +102,29 @@ private fun ColumnScope.Content(model: MonitorModel, v: ReleaseView, readOnly: B
 private fun LogLines(lines: List<String>) {
     val theme = LocalTheme.current
     Column(Modifier.testTag(ReleaseBuild.id("log"))) { lines.forEach { Text(it, style = theme.small(color = theme.muted)) } }
+}
+
+@Composable
+private fun Downloads(model: MonitorModel, v: ReleaseView) {
+    val theme = LocalTheme.current
+    when (val st = ReleaseBuild.downloadsState(v)) {
+        ReleaseBuild.DownloadsState.Hidden -> {}
+        ReleaseBuild.DownloadsState.NotPublic -> Section("Downloads") {
+            Text(ReleaseBuild.NOT_PUBLIC_TEXT, style = theme.body(color = theme.muted), modifier = Modifier.testTag(ReleaseBuild.id("downloads-not-public")))
+        }
+        is ReleaseBuild.DownloadsState.Shown -> {
+            val d = v.downloads ?: return
+            val color = if (st.greyed) theme.muted else theme.text
+            Section("Downloads") {
+                Text(ReleaseBuild.downloadsLine(d), style = theme.body(color = color), modifier = Modifier.testTag(ReleaseBuild.id("downloads-total")))
+                d.assets.forEach {
+                    Text(ReleaseBuild.assetLine(it), style = theme.body(color = color), modifier = Modifier.testTag(ReleaseBuild.id("downloads-asset:${it.id}")))
+                }
+                DownloadsChart(ReleaseBuild.downloadBars(d), ReleaseBuild.id("downloads-chart"), st.greyed)
+                Link(ReleaseBuild.downloadsLinkText(v), modifier = Modifier.testTag(ReleaseBuild.id("downloads-link"))) { model.go(Page.Downloads) }
+            }
+        }
+    }
 }
 
 @Composable
