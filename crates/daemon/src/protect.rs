@@ -608,8 +608,7 @@ fn scan_full(diff: &str) -> (Vec<Finding>, Vec<Finding>, BTreeMap<String, usize>
             let broadened = !is_prose(file)
                 && ((or_true && !f.new)
                     || lower.contains("continue-on-error: true")
-                    || lower.replace(' ', "").contains("skip=true")
-                    || lower.replace(' ', "").contains("skip:true")
+                    || has_skip_true(&lower)
                     || (shell && !f.new && (lower == "exit 0" || lower.starts_with("exit 0 "))));
             if broadened {
                 out.push(Finding::new(
@@ -771,6 +770,20 @@ pub fn inspect_changed(files: &[Changed], diff: &str, extra: &[String]) -> Inspe
 /// The identity of an exact change: an approval is for this diff and no other.
 pub fn diff_hash(diff: &str) -> String {
     hex(&sha256(diff.as_bytes()))
+}
+
+/// Does the line set `skip` to true? Spaces are ignored, but a longer key that merely ends in
+/// `skip` (`keep_on_skip`) is not a skip.
+fn has_skip_true(lower: &str) -> bool {
+    let c: String = lower.chars().filter(|c| *c != ' ').collect();
+    ["skip=true", "skip:true"].iter().any(|pat| {
+        c.match_indices(pat).any(|(i, _)| {
+            !c[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|p| p.is_alphanumeric() || p == '_')
+        })
+    })
 }
 
 #[cfg(test)]
@@ -997,6 +1010,24 @@ mod tests {
             kinds(&diff("ci.yml", &[], &["  run: cargo test @OT@"])),
             ["broadened-skip"]
         );
+    }
+
+    #[test]
+    fn keep_on_skip_is_not_a_broadened_skip() {
+        assert!(kinds(&diff(".mason/mason.toml", &[], &["keep_on_skip = true"])).is_empty());
+        assert!(kinds(&diff(
+            "scripts/exit/x.sh",
+            &[],
+            &["awk '/^keep_on_skip = true$/ {f=1}' file"]
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn skip_true_after_a_space_or_colon_is_flagged() {
+        for l in ["  skip = true", "skip: true", "skip=true"] {
+            assert_eq!(kinds(&diff("d.toml", &[], &[l])), ["broadened-skip"], "{l}");
+        }
     }
 
     #[test]

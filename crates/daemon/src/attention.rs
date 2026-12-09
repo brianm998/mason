@@ -206,7 +206,28 @@ fn answer_by(
     steps_run: Option<&Value>,
     actor: Actor,
 ) -> Result<String, Refusal> {
+    // The card's key and picked label, read before the answer settles it.
+    let waive = actor == Actor::Owner && {
+        let w = d.world().ok();
+        w.as_ref()
+            .and_then(|w| w.tasks.get(&task))
+            .and_then(|t| card_of(d, t))
+            .is_some_and(|(c, _)| {
+                c.key == "weakening"
+                    && c.pick(answer)
+                        .is_some_and(|o| o.label.trim().eq_ignore_ascii_case("Waive"))
+            })
+    };
     let r = answer_inner(d, task, answer, hash, who, context, steps_run, actor);
+    if r.is_ok() && waive {
+        // The owner's "Waive" on a weakening card is the waiver for the diff as it stands.
+        if let Err((code, why)) = crate::selfguard::waive_weakening(d, task, who) {
+            eprintln!(
+                "weakening waiver for #{} not recorded ({code}): {why}",
+                task.0
+            );
+        }
+    }
     if r.is_ok() {
         // The question is settled: a chat about its steps has nothing left to advise on.
         crate::ownersteps::end_for_task(d, task);
