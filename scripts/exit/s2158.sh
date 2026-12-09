@@ -8,8 +8,8 @@ cd "$(dirname "$0")/../.."
 grep -q '^Summary: ' docs/stages/s2158.md
 f=docs/releases/pilots/reelvault.md
 test -f "$f"
-grep -q 'reelvault #1680.*fixed' "$f"
-grep -q 'reelvault #1681.*fixed' "$f"
+grep -q 'fixed (reelvault #1680)' "$f"
+grep -q 'fixed (reelvault #1681)' "$f"
 grep -q 'Live-run steps' "$f"
 cargo test -q -p mason-releases --test rehearsal
 cargo test -q -p mason-releases --test conformance
