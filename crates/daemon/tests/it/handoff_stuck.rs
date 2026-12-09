@@ -108,12 +108,13 @@ fn recovery_decides_again_after_a_no_session_wait_past_the_cooldown() {
             1,
         )
         .unwrap();
+    let before = d.store.recoveries(Some(t.0)).unwrap().len();
     // Within the cooldown the row explains the failure and nothing is tried again.
     recovery::retry_no_session(&d, 2);
-    assert_eq!(d.store.recoveries(Some(t.0)).unwrap().len(), 1);
+    assert_eq!(d.store.recoveries(Some(t.0)).unwrap().len(), before);
     // Past it, the row explains nothing and recovery is decided again (a new row).
     recovery::retry_no_session(&d, 1 + recovery::NO_SESSION_COOLDOWN_MS);
-    assert!(d.store.recoveries(Some(t.0)).unwrap().len() >= 2);
+    assert!(d.store.recoveries(Some(t.0)).unwrap().len() > before);
 }
 
 fn waiting_on(d: &Arc<Daemon>, blocker: TaskId) -> TaskId {
