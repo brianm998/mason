@@ -46,6 +46,63 @@ pub fn wanted(p: &ProjectCfg) -> Wanted {
     }
 }
 
+/// The binary a project supplies for an account, and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pick {
+    pub program: PathBuf,
+    /// For example `claude_bin of project mason`.
+    pub from: String,
+    /// Other projects of the adapter that name a different binary: `project: path`.
+    pub others: Vec<String>,
+}
+
+/// The agent binary `acct`'s sessions use, from the registered projects as a step resolves it
+/// ([`wanted`], a bare name on the project's `agent_env` PATH). Projects of the account's
+/// adapter are tried pinned to it (`account`), then listing it (`accounts`), then the rest, each
+/// group by project name; one whose binary cannot be found is skipped.
+pub fn for_account(projects: &[ProjectCfg], acct: &crate::providers::Account) -> Option<Pick> {
+    let mut found: Vec<(u8, &ProjectCfg, Wanted, PathBuf)> = vec![];
+    for p in projects {
+        let a = p.agent();
+        if a.provider != acct.adapter {
+            continue;
+        }
+        let rank = if a.account.as_deref() == Some(&acct.name) {
+            0
+        } else if a.accounts.contains(&acct.name) {
+            1
+        } else {
+            2
+        };
+        let w = wanted(p);
+        let program = if w.program.is_absolute() || w.program.components().count() > 1 {
+            w.program.clone()
+        } else if let Ok(f) = resolve(&w.program, agent_path(p).as_deref(), &p.path) {
+            f
+        } else {
+            continue;
+        };
+        found.push((rank, p, w, program));
+    }
+    found.sort_by(|a, b| (a.0, &a.1.id).cmp(&(b.0, &b.1.id)));
+    let (_, p, w, program) = found.first()?.clone();
+    let others = found[1..]
+        .iter()
+        .filter(|f| f.3 != program)
+        .map(|f| format!("{}: {}", f.1.id, f.3.display()))
+        .collect();
+    let from = if (crate::adapter_registry::desc(acct.adapter).bin)(p).is_some() {
+        format!("{} of project {}", w.key, p.id)
+    } else {
+        format!("`{}` on the PATH of project {}", w.cli, p.id)
+    };
+    Some(Pick {
+        program,
+        from,
+        others,
+    })
+}
+
 /// The `PATH` the project's agents get: its `agent_env`'s, else this process's.
 fn agent_path(p: &ProjectCfg) -> Option<OsString> {
     p.agent_env
@@ -336,6 +393,39 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    fn proj(id: &str, extra: &str) -> ProjectCfg {
+        let text = format!("path = \"/tmp\"\nbase = \"main\"\ntest = \"true\"\n{extra}\n");
+        crate::config::parse_project(id, &text).unwrap()
+    }
+
+    fn acct(name: &str) -> crate::providers::Account {
+        crate::providers::Account::plain(
+            name,
+            crate::config::Provider::Claude,
+            crate::providers::Billing::Subscription,
+        )
+    }
+
+    #[test]
+    fn a_pinned_project_beats_a_listing_one_beats_any_and_a_disagreement_is_named() {
+        let ps = [
+            proj("a", "claude_bin = \"/x/any\""),
+            proj("b", "claude_bin = \"/x/listed\"\naccounts = [\"work\"]"),
+            proj("c", "claude_bin = \"/x/pinned\"\naccount = \"work\""),
+            proj("d", "claude_bin = \"/x/pinned\"\naccount = \"other\""),
+            proj("e", "provider = \"codex\"\ncodex_bin = \"/x/codex\""),
+        ];
+        let got = for_account(&ps, &acct("work")).unwrap();
+        assert_eq!(got.program, PathBuf::from("/x/pinned"));
+        assert_eq!(got.from, "claude_bin of project c");
+        assert_eq!(got.others, vec!["b: /x/listed", "a: /x/any"]);
+        let one = for_account(&ps[..1], &acct("work")).unwrap();
+        assert_eq!(one.program, PathBuf::from("/x/any"));
+        assert!(one.others.is_empty());
+        assert_eq!(for_account(&ps[4..], &acct("work")), None);
+        assert_eq!(for_account(&[], &acct("work")), None);
+    }
 
     fn file(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
         let p = dir.join(name);

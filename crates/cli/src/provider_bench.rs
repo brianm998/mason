@@ -8,7 +8,7 @@
 
 use crate::provider_test::{build, cli_path, flag, opt, place};
 use mason_adapters::bench as tasks;
-use mason_daemon::{adapter_registry, modelbench, providers};
+use mason_daemon::{modelbench, providers};
 use std::path::Path;
 use std::time::Duration;
 
@@ -82,8 +82,7 @@ pub fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<
         Err(why) => println!("  first token: not measured ({why})"),
     }
     if !server_only {
-        let desc = adapter_registry::desc(acct.adapter);
-        let cli = cli_path(desc.name, bin);
+        let cli = cli_path(acct, bin.clone(), config_dir).path;
         let adapter = build(acct, &cli, Some(&p), config_dir, data_dir)?;
         let done = tasks::run_all(
             adapter.as_ref(),

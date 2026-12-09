@@ -73,6 +73,8 @@ pub(crate) fn build(
     data_dir: &Path,
 ) -> Result<Box<dyn mason_adapter_api::AgentAdapter>, String> {
     let desc = adapter_registry::desc(acct.adapter);
+    // As a real step passes them: a credits account's key, never the plan's login.
+    let (env_file, api_key_only) = acct.session_env();
     let mcp = std::env::current_exe()
         .map(|e| e.with_file_name("mason-mcp"))
         .unwrap_or_else(|_| PathBuf::from("mason-mcp"));
@@ -96,8 +98,8 @@ pub(crate) fn build(
         egress: None,
         skills: None,
         edit_checks: vec![],
-        env_file: None,
-        api_key_only: false,
+        env_file,
+        api_key_only,
         local_endpoint: place.map(|p| mason_daemon::localmodel::base_url(&p.endpoint)),
     }))
 }
@@ -129,12 +131,68 @@ pub fn place(
     mason_daemon::localmodel::place_of(acct, host.as_deref(), llm)
 }
 
-/// The CLI to run: `--bin`, else `<ADAPTER>_BIN` in the environment, else its name on `PATH`.
-pub(crate) fn cli_path(adapter: &str, given: Option<String>) -> PathBuf {
-    given
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os(format!("{}_BIN", adapter.to_uppercase())).map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(adapter))
+/// The CLI to run and where it came from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Cli {
+    pub path: PathBuf,
+    pub from: String,
+    /// A line naming the projects that disagree, when they do.
+    pub note: Option<String>,
+}
+
+/// The CLI to run: `--bin`, else `<ADAPTER>_BIN` in the environment, else the binary the
+/// projects give the account (as a step resolves it), else its name on `PATH`.
+pub(crate) fn choose_cli(
+    acct: &providers::Account,
+    given: Option<String>,
+    env: Option<std::ffi::OsString>,
+    projects: &[config::ProjectCfg],
+) -> Cli {
+    let name = adapter_registry::desc(acct.adapter).name;
+    if let Some(g) = given {
+        return Cli {
+            path: g.into(),
+            from: "--bin".into(),
+            note: None,
+        };
+    }
+    if let Some(e) = env {
+        return Cli {
+            path: e.into(),
+            from: format!("{}_BIN", name.to_uppercase()),
+            note: None,
+        };
+    }
+    if let Some(p) = mason_daemon::agentbin::for_account(projects, acct) {
+        let note = (!p.others.is_empty()).then(|| {
+            format!(
+                "other projects name another binary: {}",
+                p.others.join(", ")
+            )
+        });
+        return Cli {
+            path: p.program,
+            from: p.from,
+            note,
+        };
+    }
+    Cli {
+        path: PathBuf::from(name),
+        from: "PATH".into(),
+        note: None,
+    }
+}
+
+/// [`choose_cli`] with this process's environment and the registered projects.
+pub(crate) fn cli_path(acct: &providers::Account, given: Option<String>, config_dir: &Path) -> Cli {
+    let name = adapter_registry::desc(acct.adapter).name;
+    let projects = config::load_projects(config_dir).unwrap_or_default();
+    choose_cli(
+        acct,
+        given,
+        std::env::var_os(format!("{}_BIN", name.to_uppercase())),
+        &projects,
+    )
 }
 
 fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32, String> {
@@ -171,7 +229,8 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
     let place = place(acct, config_dir, data_dir).transpose()?;
     let model = model.or_else(|| place.as_ref().map(|p| p.model.clone()));
     let desc = adapter_registry::desc(acct.adapter);
-    let cli = cli_path(desc.name, bin);
+    let found = cli_path(acct, bin, config_dir);
+    let cli = found.path.clone();
     let adapter = build(acct, &cli, place.as_ref(), config_dir, data_dir)?;
     let dialect = match desc.name {
         "codex" => Dialect::Codex,
@@ -186,14 +245,57 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
     opts.deadline = Duration::from_secs(deadline);
     opts.keep = keep;
     opts.record = record;
+    println!("CLI {} ({})", cli.display(), found.from);
+    if let Some(n) = &found.note {
+        println!("  {n}");
+    }
     println!(
-        "provider test: account {} ({} adapter, {}), CLI {}",
+        "provider test: account {} ({} adapter, {})",
         acct.name,
         desc.name,
-        acct.billing.name(),
-        cli.display()
+        acct.billing.name()
     );
     let report = smoke::run(adapter.as_ref(), &opts, Path::new("/tmp"))?;
     print!("{}", report.render());
     Ok(if report.accepted { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mason_daemon::config::Provider;
+    use mason_daemon::providers::{Account, Billing};
+
+    fn proj(id: &str, extra: &str) -> config::ProjectCfg {
+        let t = format!("path = \"/tmp\"\nbase = \"main\"\ntest = \"true\"\n{extra}\n");
+        config::parse_project(id, &t).unwrap()
+    }
+
+    #[test]
+    fn the_binary_comes_from_the_flag_then_the_environment_then_projects_then_path() {
+        let a = Account::plain("work", Provider::Claude, Billing::Subscription);
+        let ps = [
+            proj("a", "claude_bin = \"/x/a\"\naccount = \"work\""),
+            proj("b", "claude_bin = \"/x/b\""),
+        ];
+        let c = choose_cli(&a, Some("/f".into()), Some("/e".into()), &ps);
+        assert_eq!((c.path, c.from.as_str()), ("/f".into(), "--bin"));
+        let c = choose_cli(&a, None, Some("/e".into()), &ps);
+        assert_eq!((c.path, c.from.as_str()), ("/e".into(), "CLAUDE_BIN"));
+        let c = choose_cli(&a, None, None, &ps);
+        assert_eq!(c.path, PathBuf::from("/x/a"));
+        assert_eq!(c.from, "claude_bin of project a");
+        assert!(c.note.unwrap().contains("b: /x/b"));
+        let c = choose_cli(&a, None, None, &[]);
+        assert_eq!((c.path, c.from.as_str()), ("claude".into(), "PATH"));
+    }
+
+    #[test]
+    fn only_a_claude_credits_account_gets_the_key_only_rule_and_its_env_file() {
+        let mut credits = Account::plain("c", Provider::Claude, Billing::Credits);
+        credits.env_file = Some("/k/env".into());
+        assert_eq!(credits.session_env(), (Some("/k/env".into()), true));
+        let sub = Account::plain("s", Provider::Claude, Billing::Subscription);
+        assert_eq!(sub.session_env(), (None, false));
+    }
 }
