@@ -391,6 +391,33 @@ pub fn unit_narrow(wt: &Path, paths: &[String]) -> Result<Narrow, String> {
     Ok(Narrow::Targets(groups))
 }
 
+/// The directories whose new files every task adds for itself (stage note, decision record, exit
+/// script). Decision 1978.
+pub const OWN_FILE_DIRS: [&str; 3] = ["docs/stages/", "docs/decisions/", "scripts/exit/"];
+
+/// Whether every one of `paths` is a file under [`OWN_FILE_DIRS`] that `is_new` says the change
+/// adds (not edits). No paths is `false`.
+pub fn only_new_own_files(paths: &[String], is_new: impl Fn(&str) -> bool) -> bool {
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|p| OWN_FILE_DIRS.iter().any(|d| p.starts_with(d)) && is_new(p))
+}
+
+/// [`only_new_own_files`] for the worktree `wt`: a path is new when the merge base with
+/// `origin/develop` does not have it. An unknown base or path is not new.
+pub fn only_new_own_files_in(wt: &Path, paths: &[String]) -> bool {
+    let base = mason_landing::git::run(wt, &["merge-base", "HEAD", "origin/develop"])
+        .ok()
+        .map(|b| b.trim().to_string());
+    only_new_own_files(paths, |p| {
+        matches!(
+            old_text(wt, base.as_deref(), p),
+            crate::affected::Old::Absent
+        )
+    })
+}
+
 /// What `path` held at `base`, the merge base with `origin/develop`: what the selection compares
 /// the worktree's text with to see which functions the change touches (decision 1656). A base or
 /// a path git cannot answer for is `Unknown`, which runs the path's package whole.

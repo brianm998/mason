@@ -4656,9 +4656,20 @@ fn narrow_step(
     }
     if suite.narrow_packages {
         let red_since = since.and(reds);
-        return package_step(red_since, fail_first, || {
-            narrow_packages_for_step(c, suite, since, reds)
+        let mut not_run = None;
+        let step = package_step(red_since, fail_first, || {
+            match narrow_packages_for_step(c, suite, since, reds) {
+                Ok(x) => Some(x),
+                Err(note) => {
+                    not_run = note;
+                    None
+                }
+            }
         });
+        return match (step, not_run) {
+            (StepNarrow::Whole, Some(note)) => StepNarrow::NotRun(note),
+            (step, _) => step,
+        };
     }
     let later = whole_later_holds(c, suite);
     narrow_units_for_step(c, suite, later, since, reds).unwrap_or(StepNarrow::Whole)
@@ -5094,11 +5105,11 @@ fn narrow_packages_for_step(
     suite: &Suite,
     since: Option<&Since>,
     reds: Option<&Vec<String>>,
-) -> Option<(Suite, String, Option<Vec<String>>)> {
-    let dc = suite.dev_command.as_ref()?;
+) -> Result<(Suite, String, Option<Vec<String>>), Option<String>> {
+    let dc = suite.dev_command.as_ref().ok_or(None)?;
     let all = match since {
         Some(s) => s.paths.clone(),
-        None => worktree_paths(&c.wt, &c.project.base_ref())?,
+        None => worktree_paths(&c.wt, &c.project.base_ref()).ok_or(None)?,
     };
     let (paths, dropped) = split_for_suite(&c.def, suite, &all);
     // A `{tests_for_change}` command narrows to test targets and adds the smoke set (decision
@@ -5124,17 +5135,27 @@ fn narrow_packages_for_step(
             .unwrap_or_default(),
         failed: reds.into_iter().flatten().cloned().collect(),
     });
+    // A change whose only cargo-mapped paths are new stage, decision and exit files every task
+    // adds for itself does not add the smoke set (decision 1978).
+    let own_only =
+        crate::scope::wants_tests(dc) && crate::scope::only_new_own_files_in(&c.wt, &paths);
     let n = crate::scope::narrow_with(
         &c.wt,
         &paths,
         crate::scope::wants_tests(dc),
-        true,
+        !own_only,
         &named,
         budget.as_ref(),
         true,
     );
     let (n, deferred, what_drove) = match n {
         Ok((n, notes, deferred)) => (n, deferred, notes.first().cloned()),
+        Err(why) if own_only && why == "no test target reads what changed" => {
+            return Err(Some(format!(
+                "{}: only new stage/exit files changed; smoke set not added, and no test reads them, so it does not run",
+                suite.name
+            )));
+        }
         Err(why) => {
             // A path that reaches every target (a root file) or no cargo: the suite runs whole.
             eprintln!(
@@ -5142,7 +5163,7 @@ fn narrow_packages_for_step(
                 suite.name,
                 paths.len()
             );
-            return None;
+            return Err(None);
         }
     };
     let mut s = suite.clone();
@@ -5186,7 +5207,13 @@ fn narrow_packages_for_step(
         crate::scope::Narrow::Targets(t) => Some(t.clone()),
         crate::scope::Narrow::Packages(_) => None,
     };
-    Some((s, note, groups))
+    if own_only {
+        note = format!(
+            "{note}; {}: only new stage/exit files changed; smoke set not added",
+            suite.name
+        );
+    }
+    Ok((s, note, groups))
 }
 
 /// The log line for impact picks the budget deferred to landing.
