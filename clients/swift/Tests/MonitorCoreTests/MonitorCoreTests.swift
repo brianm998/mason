@@ -346,6 +346,22 @@ final class MonitorCoreTests: XCTestCase {
         XCTAssertEqual(m.page, .landing)
     }
 
+    func testLandedPageUrlSectionAndTileDoubleClick() {
+        XCTAssertEqual(Page.landed.url.absoluteString, "mason://landed")
+        XCTAssertEqual(Page.from(url: Page.landed.url), .landed)
+        XCTAssertEqual(Page.sectionPage("landed"), .landed)
+        for n in 0...2 {
+            let m = model()
+            m.sidebar!.sections.append(section("landed", rows: (0..<n).map { row(UInt64(60 + $0), state: "landed") }))
+            m.tileClicked(state: "landed", clickCount: 2)
+            XCTAssertEqual(m.page, .landed, "\(n) rows")
+        }
+        let off = model(connected: false)
+        off.sidebar!.sections.append(section("landed", rows: [row(60, state: "landed")]))
+        off.tileClicked(state: "landed", clickCount: 2)
+        XCTAssertEqual(off.page, .home)
+    }
+
     func testDoubleClickOnStuckOrProposedWithSeveralTasksOpensTheirPage() {
         for state in ["needs_attention", "proposed"] {
             let m = model()

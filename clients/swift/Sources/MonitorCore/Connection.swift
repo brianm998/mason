@@ -217,6 +217,7 @@ public final class MonitorConnection {
         else { switch model.page {
         case .task(let id): views.append(.taskDetail); taskId = id
         case .landing: views.append(.landing)
+        case .landed: views.append(.landed)
         case .releases: views.append(.releases)
         case .release(let id): views.append(.release); releaseId = id
         case .downloads: views.append(.downloads)

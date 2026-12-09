@@ -84,6 +84,7 @@ func phoneTitle(_ page: Page, model: MonitorModel) -> String {
         if let r = model.taskDetail?.row, r.id == id, !r.key.isEmpty { return r.key }
         return "#\(id)"
     case .landing: return "Landing"
+    case .landed: return "Landed"
     case .releases: return "Releases"
     case .release(let id): return "Release #\(id)"
     case .downloads: return "Downloads"

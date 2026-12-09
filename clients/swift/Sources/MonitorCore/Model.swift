@@ -13,6 +13,7 @@ public typealias HostView = Mason_V1_HostView
 public typealias HostRun = Mason_V1_HostRun
 public typealias TaskDetailView = Mason_V1_TaskDetailView
 public typealias LandingView = Mason_V1_LandingView
+public typealias LandedView = Mason_V1_LandedView
 public typealias ReleasesView = Mason_V1_ReleasesView
 public typealias UsageView = Mason_V1_UsageView
 public typealias EditorView = Mason_V1_EditorView
@@ -64,6 +65,7 @@ public final class MonitorModel {
     public let disk: DiskModel
     public var taskDetail: TaskDetailView? { didSet { linkRevision &+= 1 } }
     public var landing: LandingView?
+    public var landed: LandedView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
     public var taskGraph: TaskGraphView?
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
@@ -421,6 +423,7 @@ public final class MonitorModel {
         heldHeader = nil
         home = nil
         landing = nil
+        landed = nil
         releases = nil
         downloads = nil
         downloadsBy = "day"
@@ -757,6 +760,8 @@ public final class MonitorModel {
     /// (for a state that has one). Nothing while disconnected.
     public func tileDoubleClicked(state: String) {
         guard connected else { return }
+        // Landed is history: the page, even when it holds one task.
+        if state == "landed" { reveal(state: state); go(.landed); return }
         let n = sectionRows(state).count
         if n == 0 && state == "failed" { return }
         if n == 1 { revealAndOpenIfOne(state: state) }
@@ -1768,6 +1773,7 @@ public final class MonitorModel {
         case .sidebar(let x)?: return x.project
         case .home(let x)?: return x.project
         case .landing(let x)?: return x.project
+        case .landed(let x)?: return x.project
         case .releases(let x)?: return x.project
         case .downloads(let x)?: return x.project
         case .taskGraph(let x)?: return x.project
@@ -1819,6 +1825,7 @@ public final class MonitorModel {
             if liveLog != lines { liveLog = lines }
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
+        case .landed(let x)?: if landed != x { landed = x }
         case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
         case .releases(let x)?: if releases != x { releases = x }
         case .downloads(let x)?:
