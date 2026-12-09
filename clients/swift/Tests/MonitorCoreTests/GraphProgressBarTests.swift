@@ -7,8 +7,8 @@ import XCTest
 
 /// Task #2147: the segments of a task graph card's progress bar.
 final class GraphProgressBarTests: XCTestCase {
-    private func cell(_ state: Mason_V1_ProgressCell.State, done: UInt32 = 0, total: UInt32 = 0,
-                      source: Mason_V1_Source = .sourceNone) -> ProgressCell {
+    private func cell(_ state: Mason_V1_CellState, done: UInt32 = 0, total: UInt32 = 0,
+                      source: Mason_V1_ProgressSource = .sourceNone) -> ProgressCell {
         var c = ProgressCell()
         c.step = "develop"; c.state = state; c.done = done; c.total = total; c.totalSource = source
         return c
