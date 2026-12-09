@@ -54,11 +54,12 @@ public struct GraphHoverPanel: Equatable, Sendable {
     }
 
     /// The card's accessibility label: key, title, status word and text, then what it needs.
-    public func accessibilityLabel(key: String) -> String {
+    public func accessibilityLabel(key: String, running: String = "") -> String {
         var s = "\(key) \(title). \(statusWord)"
         if !statusText.isEmpty { s += ", \(statusText)" }
         s += "."
         if !needs.isEmpty { s += " \(needsSpoken)." }
+        if !running.isEmpty { s += " \(running)." }
         return s
     }
 }
