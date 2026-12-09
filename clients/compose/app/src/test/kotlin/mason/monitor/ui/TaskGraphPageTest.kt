@@ -23,6 +23,11 @@ import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.*
 import mason.v1.GraphEdge
+import mason.v1.SidebarSection
+import mason.v1.SidebarView
+import mason.v1.TaskRow
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import mason.v1.GraphNode
 import mason.v1.GraphZone
 import mason.v1.TaskGraphView
