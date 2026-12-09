@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import mason.v1.GraphBand
 import mason.v1.GraphEdge
 import mason.v1.GraphNode
 import mason.v1.GraphZone
@@ -48,12 +49,13 @@ class TaskGraphGeometryTest {
         val b = g.cardRect(1, 0)
         val straight = g.edge(a, c, arc = false)
         assertNull(straight.control)
-        assertEquals(GPoint(a.maxX, a.midY), straight.start)
-        assertEquals(GPoint(c.minX, c.midY), straight.end)
+        // The arrow leaves the waiting task (c) and its tip is on the blocker (a).
+        assertEquals(GPoint(c.minX, c.midY), straight.start)
+        assertEquals(GPoint(a.maxX, a.midY), straight.end)
         val arc = g.edge(a, b, arc = true)
         assertTrue(arc.control!!.y < a.minY, "the arc rises above the lane")
-        assertEquals(a.minY, arc.start.y)
-        assertEquals(GPoint(b.midX, b.minY), arc.end)
+        assertEquals(GPoint(b.midX, b.minY), arc.start)
+        assertEquals(GPoint(a.midX, a.minY), arc.end)
         assertEquals(2, g.edges(fixture()).size)
     }
 
@@ -62,8 +64,60 @@ class TaskGraphGeometryTest {
         val left = g.cardRect(0, 0)
         val right = g.cardRect(3, 0)
         val e = g.edge(right, left, arc = false)
-        assertEquals(right.minX, e.start.x)
-        assertEquals(left.maxX, e.end.x)
+        assertEquals(left.maxX, e.start.x)
+        assertEquals(right.minX, e.end.x)
+    }
+
+    private fun assertOnEdge(r: GRect, p: GPoint) {
+        val onX = p.x == r.minX || p.x == r.maxX
+        val onY = p.y == r.minY || p.y == r.maxY
+        assertTrue((onX && p.y in r.minY..r.maxY) || (onY && p.x in r.minX..r.maxX), "$p is not on the edge of $r")
+    }
+
+    @Test fun arrowTipSitsOnTheBlockersEdge() {
+        val g = TaskGraphGeometry(4, 2)
+        val blocker = g.cardRect(1, 0)
+        // Blocker to the left of the waiting task.
+        val l = g.edge(blocker, g.cardRect(3, 0), arc = false)
+        assertEquals(GPoint(blocker.maxX, blocker.midY), l.end)
+        assertOnEdge(blocker, l.end)
+        // Blocker to the right of the waiting task.
+        val r = g.edge(blocker, g.cardRect(0, 0), arc = false)
+        assertEquals(GPoint(blocker.minX, blocker.midY), r.end)
+        assertOnEdge(blocker, r.end)
+        // An arc ends on the blocker's top, the wings behind the tip.
+        val a = g.edge(blocker, g.cardRect(3, 0), arc = true)
+        assertEquals(GPoint(blocker.midX, blocker.minY), a.end)
+        assertTrue(a.wingA.y < blocker.minY && a.wingB.y < blocker.minY, "arc wings are above the card")
+        // A straight tip's wings lie back along the line, away from the blocker.
+        assertTrue(l.wingA.x > l.end.x && l.wingB.x > l.end.x)
+    }
+
+    @Test fun bandLabelsAndSeparatorsFollowTheBands() {
+        val v = TaskGraphView(
+            nodes = listOf(node(1, 0, 0), node(2, 0, 1), node(3, 1, 2)),
+            bands = listOf(GraphBand("urgent", 0, 0, 1), GraphBand("normal", 1, 2, 2)),
+            landed_count = 2,
+        )
+        val g = TaskGraphGeometry.of(v)
+        assertTrue(g.hasLanded)
+        val l0 = g.bandLabelRect(v.bands[0])
+        val l1 = g.bandLabelRect(v.bands[1])
+        assertTrue(l0.maxY <= g.cardRect(0, 0).minY)
+        assertTrue(l1.maxY <= g.cardRect(0, 1).minY)
+        assertTrue(l1.minY >= g.cardRect(0, 0).maxY, "the label sits in the gap below the previous lane")
+        val sep = g.bandSeparatorY(v.bands[1])
+        assertTrue(sep > g.cardRect(0, 0).maxY && sep < l1.minY)
+    }
+
+    @Test fun landedCellTrailsTheLastSlot() {
+        val v = fixture().copy(landed_count = 3)
+        val g = TaskGraphGeometry.of(v)
+        val cell = g.landedRect()
+        assertTrue(cell.minX > g.cardRect(3, 0).maxX)
+        assertEquals(TaskGraphGeometry.HEADING_HEIGHT, cell.height)
+        assertTrue(GRect(0.0, 0.0, g.canvasWidth, g.canvasHeight).contains(cell))
+        assertFalse(TaskGraphGeometry.of(fixture()).hasLanded)
     }
 
     @Test fun zoneRectsCoverTheirSlots() {

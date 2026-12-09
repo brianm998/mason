@@ -157,6 +157,7 @@ class MonitorConnection(
         when (val p = model.page) {
             is Page.Task -> { views += ViewKind.TASK_DETAIL; task = p.id }
             Page.Landing -> views += ViewKind.LANDING
+            Page.Landed -> views += ViewKind.LANDED
             Page.Releases -> views += ViewKind.RELEASES
             is Page.Release -> { views += ViewKind.RELEASE; release = p.id }
             Page.Downloads -> views += ViewKind.DOWNLOADS

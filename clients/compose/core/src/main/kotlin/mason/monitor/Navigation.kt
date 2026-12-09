@@ -8,6 +8,8 @@ sealed class Page {
     data object Home : Page()
     data class Task(val id: Long) : Page()
     data object Landing : Page()
+    /** The landed tasks, one column per project (LANDED). */
+    data object Landed : Page()
     /** The release trains of the current project (#1691). */
     data object Releases : Page()
     /** One release build (#1702), by its record id. */
@@ -29,6 +31,7 @@ sealed class Page {
             Home -> "mason://home"
             is Task -> "mason://task/$id"
             Landing -> "mason://landing"
+            Landed -> "mason://landed"
             Releases -> "mason://releases"
             is Release -> "mason://release/$id"
             Downloads -> "mason://downloads"
@@ -42,13 +45,14 @@ sealed class Page {
 
     companion object {
         /** The sections that have a page of their own (`mason://section/<name>`). */
-        val sectionNames = listOf("active_models", "landing", "queued", "cpu", "disk", "github", "compilation",
+        val sectionNames = listOf("active_models", "landing", "landed", "queued", "cpu", "disk", "github", "compilation",
             "exploring", "developing", "testing", "review", "needs_attention", "proposed", "failed", "intake")
 
         /** The page for a section of home; `landing` is the existing Landing page. */
         fun sectionPage(name: String): Page? = when {
             name !in sectionNames -> null
             name == "landing" -> Landing
+            name == "landed" -> Landed
             else -> Section(name)
         }
 
@@ -62,6 +66,7 @@ sealed class Page {
                 "home" -> if (rest.isEmpty()) Home else null
                 "task" -> rest.singleOrNull()?.toLongOrNull()?.takeIf { it >= 0 }?.let(::Task)
                 "landing" -> if (rest.isEmpty()) Landing else null
+                "landed" -> if (rest.isEmpty()) Landed else null
                 "releases" -> if (rest.isEmpty()) Releases else null
                 "release" -> rest.singleOrNull()?.toLongOrNull()?.takeIf { it >= 0 }?.let(::Release)
                 "downloads" -> if (rest.isEmpty()) Downloads else null

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import mason.v1.GraphBand
 import mason.v1.GraphNode
 import mason.v1.TaskGraphView
 import kotlin.math.max
@@ -39,7 +40,10 @@ data class GRect(val x: Double, val y: Double, val width: Double, val height: Do
     fun contains(o: GRect) = o.minX >= minX && o.maxX <= maxX && o.minY >= minY && o.maxY <= maxY
 }
 
-/** An edge: a straight line, or a quadratic curve through [control]; the arrowhead tip is [end]. */
+/**
+ * An edge from the waiting task ([start]) to the task it needs: a straight line, or a quadratic
+ * curve through [control]; the arrowhead tip is [end], on the blocker's card.
+ */
 data class GraphEdgePath(
     val start: GPoint,
     val end: GPoint,
@@ -48,7 +52,7 @@ data class GraphEdgePath(
     val wingB: GPoint,
 )
 
-data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int) {
+data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int, val hasLanded: Boolean = false) {
     companion object {
         const val CARD_WIDTH = 96.0
         const val CARD_HEIGHT = 44.0
@@ -61,13 +65,15 @@ data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int) {
         const val ARC_RISE = 20.0
         const val ARROW_LENGTH = 8.0
         const val ARROW_HALF_WIDTH = 4.0
+        const val BAND_LABEL_HEIGHT = 14.0
+        const val BAND_LABEL_WIDTH = 120.0
 
         fun of(view: TaskGraphView): TaskGraphGeometry {
             var slots = 0
             var lanes = 0
             for (n in view.nodes) { slots = max(slots, n.slot + 1); lanes = max(lanes, n.lane + 1) }
             for (z in view.zones) slots = max(slots, z.last_slot + 1)
-            return TaskGraphGeometry(slots, lanes)
+            return TaskGraphGeometry(slots, lanes, view.landed_count > 0)
         }
 
         private fun arrow(start: GPoint, end: GPoint, control: GPoint?, hx: Double, hy: Double): GraphEdgePath {
@@ -93,8 +99,24 @@ data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int) {
 
     fun cardRect(n: GraphNode) = cardRect(n.slot, n.lane)
 
+    /** The trailing "Landed N >" heading cell: one card wide, in the heading row after the last slot. */
+    fun landedRect() = GRect(MARGIN + slotCount * SLOT_PITCH, MARGIN, CARD_WIDTH, HEADING_HEIGHT)
+
+    /** The band's label: above its first lane, in the gap, at the left edge. */
+    fun bandLabelRect(b: GraphBand): GRect {
+        val y = cardRect(0, b.first_lane).minY - BAND_LABEL_HEIGHT
+        return GRect(MARGIN, y, BAND_LABEL_WIDTH, BAND_LABEL_HEIGHT - 1)
+    }
+
+    /** The y of the separator above a band (drawn for every band but the first). */
+    fun bandSeparatorY(b: GraphBand): Double = cardRect(0, b.first_lane).minY - LANE_GAP + 2
+
     val canvasWidth: Double
-        get() = MARGIN * 2 + if (slotCount == 0) 0.0 else slotCount * SLOT_PITCH - SLOT_GAP
+        get() {
+            val cards = if (slotCount == 0) 0.0 else slotCount * SLOT_PITCH - SLOT_GAP
+            val landed = if (!hasLanded) 0.0 else if (slotCount == 0) CARD_WIDTH else SLOT_PITCH
+            return MARGIN * 2 + cards + landed
+        }
     val canvasHeight: Double
         get() = top + (if (laneCount == 0) 0.0 else laneCount * LANE_PITCH - LANE_GAP) + MARGIN
 
@@ -108,26 +130,29 @@ data class TaskGraphGeometry(val slotCount: Int, val laneCount: Int) {
     /** The x of the separator between a zone and the slot before it: the middle of the gap. */
     fun separatorX(beforeSlot: Int): Double = cardRect(beforeSlot, 0).minX - SLOT_GAP / 2
 
-    /** The path of an edge from the blocker [from] to the waiting task [to]. */
+    /**
+     * The path of an edge between the blocker [from] and the waiting task [to]: it leaves the
+     * waiting task and the arrowhead's tip is on the blocker's card.
+     */
     fun edge(from: GRect, to: GRect, arc: Boolean): GraphEdgePath {
         if (arc) {
-            val s = GPoint(from.midX, from.minY)
-            val e = GPoint(to.midX, to.minY)
-            val c = GPoint((s.x + e.x) / 2, min(s.y, e.y) - ARC_RISE * 2)
-            return arrow(s, e, c, e.x - c.x, e.y - c.y)
+            val tip = GPoint(from.midX, from.minY)
+            val s = GPoint(to.midX, to.minY)
+            val c = GPoint((s.x + tip.x) / 2, min(s.y, tip.y) - ARC_RISE * 2)
+            return arrow(s, tip, c, tip.x - c.x, tip.y - c.y)
         }
+        val tip: GPoint
         val s: GPoint
-        val e: GPoint
         if (from.maxX <= to.minX) {
-            s = GPoint(from.maxX, from.midY); e = GPoint(to.minX, to.midY)
+            tip = GPoint(from.maxX, from.midY); s = GPoint(to.minX, to.midY)
         } else if (to.maxX <= from.minX) {
-            s = GPoint(from.minX, from.midY); e = GPoint(to.maxX, to.midY)
+            tip = GPoint(from.minX, from.midY); s = GPoint(to.maxX, to.midY)
         } else if (from.maxY <= to.minY) {
-            s = GPoint(from.midX, from.maxY); e = GPoint(to.midX, to.minY)
+            tip = GPoint(from.midX, from.maxY); s = GPoint(to.midX, to.minY)
         } else {
-            s = GPoint(from.midX, from.minY); e = GPoint(to.midX, to.maxY)
+            tip = GPoint(from.midX, from.minY); s = GPoint(to.midX, to.maxY)
         }
-        return arrow(s, e, null, e.x - s.x, e.y - s.y)
+        return arrow(s, tip, null, tip.x - s.x, tip.y - s.y)
     }
 
     /** The edges of a view that have both ends among its nodes. */

@@ -101,6 +101,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Home -> HomePage(model, onOpen)
             is Page.Task -> TaskPage(model, page.id)
             Page.Landing -> LandingPage(model)
+            Page.Landed -> Text("The landed page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Releases -> ReleasesPage(model)
             is Page.Release -> Text("A release build opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Downloads -> Text("The downloads page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
