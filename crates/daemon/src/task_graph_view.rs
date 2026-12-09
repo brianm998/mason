@@ -6,7 +6,7 @@
 use crate::views::{is_waiting, sort_queued, Ctx};
 use mason_core::task_graph::{self, GraphTask};
 use mason_core::{State, TaskId};
-use mason_protocol::{GraphBand, GraphEdge, GraphNode, GraphZone, TaskGraphView};
+use mason_protocol::{GraphBand, GraphEdge, GraphNeed, GraphNode, GraphZone, TaskGraphView};
 use std::collections::HashMap;
 
 /// The graph of the tasks of `project` (empty: all), within the subscription's `Ctx::projects`.
@@ -133,6 +133,43 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
         })
         .collect();
 
+    let extras: HashMap<TaskId, (Vec<GraphNeed>, String)> = tasks
+        .iter()
+        .filter_map(|gt| {
+            let t = ctx.w.tasks.get(&gt.id)?;
+            let needs = t
+                .blockers
+                .iter()
+                .map(|b| match ctx.w.tasks.get(b) {
+                    None => GraphNeed {
+                        id: b.0,
+                        key: format!("#{}", b.0),
+                        state: "unknown".into(),
+                        ..Default::default()
+                    },
+                    Some(bt) if !in_scope(bt) && !selected.is_empty() => GraphNeed {
+                        id: b.0,
+                        key: format!("#{}", b.0),
+                        state: mason_store::state_name(bt.state).to_string(),
+                        ..Default::default()
+                    },
+                    Some(bt) => GraphNeed {
+                        id: b.0,
+                        key: format!("#{}", b.0),
+                        title: bt.title.clone(),
+                        project: ctx
+                            .w
+                            .projects
+                            .get(&bt.project)
+                            .map_or_else(|| "?".into(), |p| p.name.clone()),
+                        state: mason_store::state_name(bt.state).to_string(),
+                    },
+                })
+                .collect();
+            Some((gt.id, (needs, summary(&t.body))))
+        })
+        .collect();
+
     let g = task_graph::layout(&tasks, &selected, ctx.now, task_graph::WINDOW_MS);
     TaskGraphView {
         project: project.to_string(),
@@ -151,6 +188,8 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 status: n.status.name().to_string(),
                 status_text: n.text.clone(),
                 step: n.step.clone(),
+                needs: extras.get(&n.id).map(|e| e.0.clone()).unwrap_or_default(),
+                summary: extras.get(&n.id).map(|e| e.1.clone()).unwrap_or_default(),
             })
             .collect(),
         edges: g
@@ -190,4 +229,72 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
 /// The first line, for a tooltip.
 fn one_line(s: &str) -> String {
     s.lines().next().unwrap_or_default().trim().to_string()
+}
+
+const SUMMARY_MAX: usize = 400;
+
+/// The first paragraph of a task body for the hover panel: front matter and heading marks
+/// stripped, whitespace collapsed, cut at 400 characters on a word boundary with an ellipsis.
+fn summary(body: &str) -> String {
+    let mut text = body.trim_start();
+    if let Some(rest) = text.strip_prefix("---") {
+        if let Some(end) = rest.find("\n---") {
+            let after = &rest[end + 4..];
+            text = after.split_once('\n').map_or("", |x| x.1);
+        }
+    }
+    let para = text
+        .trim_start()
+        .split("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .unwrap_or("");
+    let lines: Vec<String> = para
+        .lines()
+        .map(|l| l.trim_start().trim_start_matches('#').to_string())
+        .collect();
+    let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+    let flat = words.join(" ");
+    if flat.chars().count() <= SUMMARY_MAX {
+        return flat;
+    }
+    let mut out = String::new();
+    for w in words {
+        let extra = w.chars().count() + usize::from(!out.is_empty());
+        if out.chars().count() + extra > SUMMARY_MAX - 1 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary;
+
+    #[test]
+    fn strips_front_matter_and_heading_marks_and_keeps_first_paragraph() {
+        let b = "---\ntitle: x\n---\n\n## Problem\nthe  card\nis   thin\n\nsecond paragraph";
+        assert_eq!(summary(b), "Problem the card is thin");
+    }
+
+    #[test]
+    fn empty_body_gives_empty_summary() {
+        assert_eq!(summary(""), "");
+        assert_eq!(summary("  \n\n "), "");
+    }
+
+    #[test]
+    fn long_text_is_cut_on_a_word_boundary_with_an_ellipsis() {
+        let b = "word ".repeat(200);
+        let s = summary(&b);
+        assert!(s.ends_with("word…"));
+        assert!(s.chars().count() <= 400);
+        assert!(!s.contains("  "));
+    }
 }
