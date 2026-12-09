@@ -511,6 +511,7 @@ mod credit_tests {
             landed: None,
             explored: false,
             blockers: blockers.iter().map(|b| TaskId(*b)).collect(),
+            needed: blockers.iter().map(|b| TaskId(*b)).collect(),
             not_before: None,
             paused: false,
             failures: 0,

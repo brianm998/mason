@@ -99,7 +99,7 @@ internal fun TaskGraphCard(node: GraphNode, showProject: Boolean, open: (Long) -
 
 /** The whole graph at full size: zone headings and separators, then the edges, then the cards on top. */
 @Composable
-internal fun TaskGraphCanvas(graph: TaskGraphView, open: (Long) -> Unit) {
+internal fun TaskGraphCanvas(graph: TaskGraphView, openLanded: () -> Unit = {}, open: (Long) -> Unit) {
     val theme = LocalTheme.current
     val g = remember(graph) { TaskGraphGeometry.of(graph) }
     val showProject = remember(graph) { graph.nodes.map { it.project }.toSet().size > 1 }
@@ -112,6 +112,20 @@ internal fun TaskGraphCanvas(graph: TaskGraphView, open: (Long) -> Unit) {
                 Box(Modifier.offset(g.separatorX(z.first_slot).dp, TaskGraphGeometry.MARGIN.dp)
                     .size(1.dp, (g.canvasHeight - TaskGraphGeometry.MARGIN).dp).background(theme.border))
             }
+        }
+        graph.bands.forEachIndexed { i, b ->
+            val r = g.bandLabelRect(b)
+            Text("${b.priority.replaceFirstChar { it.uppercase() }} ${b.count}", style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = 1,
+                modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).testTag("graph:band:${b.priority}"))
+            if (i > 0) {
+                Box(Modifier.offset(TaskGraphGeometry.MARGIN.dp, g.bandSeparatorY(b).dp)
+                    .size((g.canvasWidth - 2 * TaskGraphGeometry.MARGIN).dp, 1.dp).background(theme.border).testTag("graph:band-rule:${b.priority}"))
+            }
+        }
+        if (g.hasLanded) {
+            val r = g.landedRect()
+            Text(LandedPageData.cellText(graph.landed_count), style = theme.small(FontWeight.SemiBold), maxLines = 1,
+                modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).clickable(onClick = openLanded).testTag("graph:landed"))
         }
         TaskGraphEdges(graph, g, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))
         for (n in graph.nodes) {
@@ -153,10 +167,10 @@ fun TaskGraphPage(model: MonitorModel) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(theme.spacingLarge),
         verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Text("Task graph", style = theme.title())
-        if (g != null && g.nodes.isNotEmpty()) {
-            Box(Modifier.horizontalScroll(horizontal)) { TaskGraphCanvas(g) { model.go(Page.Task(it)) } }
+        if (g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)) {
+            Box(Modifier.horizontalScroll(horizontal)) { TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }) { model.go(Page.Task(it)) } }
             if (g.hidden_history > 0) {
-                Text("${g.hidden_history} older landed or failed tasks not shown", style = theme.small(),
+                Text("${g.hidden_history} older failed tasks not shown", style = theme.small(),
                     modifier = Modifier.testTag("graph:hidden"))
             }
         } else {

@@ -75,12 +75,16 @@ struct TaskGraphEdges: View {
     }
 }
 
+/// A band's label: its priority with a capital.
+func bandTitle(_ priority: String) -> String { priority.prefix(1).uppercased() + priority.dropFirst() }
+
 /// The whole graph at full size, in the order: zone headings and separators, edges, cards.
 /// Cards come last, so edges are never drawn above one.
 struct TaskGraphCanvas: View {
     @Environment(\.theme) var theme
     let graph: TaskGraphView
     var open: (UInt64) -> Void = { _ in }
+    var openLanded: () -> Void = {}
 
     var body: some View {
         let g = TaskGraphGeometry(graph)
@@ -95,6 +99,29 @@ struct TaskGraphCanvas: View {
                 if i > 0 {
                     Rectangle().fill(theme.border).frame(width: 1, height: size.height - TaskGraphGeometry.margin)
                         .offset(x: g.separatorX(beforeSlot: Int(z.firstSlot)), y: TaskGraphGeometry.margin)
+                }
+            }
+            if graph.landedCount > 0 {
+                let r = g.landedRect
+                Rectangle().fill(theme.border).frame(width: 1, height: size.height - TaskGraphGeometry.margin)
+                    .offset(x: g.separatorX(beforeSlot: g.slotCount), y: TaskGraphGeometry.margin)
+                Button(action: openLanded) {
+                    Text("Landed \(graph.landedCount) >").font(theme.small(.semibold)).foregroundStyle(theme.muted).lineLimit(1)
+                        .frame(width: r.width, height: r.height, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .offset(x: r.minX, y: r.minY)
+                .accessibilityIdentifier("graph:landed")
+            }
+            ForEach(Array(graph.bands.enumerated()), id: \.offset) { i, b in
+                let r = g.bandLabelRect(firstLane: Int(b.firstLane))
+                Text(bandTitle(b.priority)).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
+                    .frame(width: r.width, height: r.height, alignment: .leading)
+                    .offset(x: r.minX, y: r.minY)
+                    .accessibilityIdentifier("graph:band:\(b.priority)")
+                if i > 0 {
+                    Rectangle().fill(theme.border).frame(width: size.width - 2 * TaskGraphGeometry.margin, height: 1)
+                        .offset(x: TaskGraphGeometry.margin, y: g.bandSeparatorY(firstLane: Int(b.firstLane)))
                 }
             }
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
@@ -120,9 +147,10 @@ struct TaskGraphPage: View {
             VStack(alignment: .leading, spacing: theme.spacing) {
                 if !compact { Text("Task graph").font(theme.title()).foregroundStyle(theme.text) }
                 if let g = model.taskGraph, !g.nodes.isEmpty {
-                    GraphScroller(graph: g, fresh: model.history.restore <= 0) { model.go(.task($0)) }
+                    GraphScroller(graph: g, fresh: model.history.restore <= 0, open: { model.go(.task($0)) },
+                                  openLanded: { model.go(.landed) })
                     if g.hiddenHistory > 0 {
-                        Text("\(g.hiddenHistory) older landed or failed tasks not shown")
+                        Text("\(g.hiddenHistory) older failed tasks not shown")
                             .font(theme.small()).foregroundStyle(theme.muted)
                             .accessibilityIdentifier("graph:hidden")
                     }
@@ -141,20 +169,21 @@ private struct GraphScroller: View {
     let graph: TaskGraphView
     let fresh: Bool
     let open: (UInt64) -> Void
+    var openLanded: () -> Void = {}
     @State private var placed = false
 
     var body: some View {
         let g = TaskGraphGeometry(graph)
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                TaskGraphCanvas(graph: graph, open: open)
+                TaskGraphCanvas(graph: graph, open: open, openLanded: openLanded)
                     .background(alignment: .topLeading) {
                         // One anchor per slot, since cards are placed by offset.
                         HStack(spacing: 0) {
                             ForEach(0..<g.slotCount, id: \.self) { i in
                                 Color.clear.frame(width: TaskGraphGeometry.slotPitch, height: 1).id("graph-slot-\(i)")
                             }
-                        }.padding(.leading, TaskGraphGeometry.margin)
+                        }.padding(.leading, TaskGraphGeometry.margin + g.gutter)
                     }
             }
             .task(id: graph.nodes.count) {

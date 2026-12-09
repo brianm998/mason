@@ -32,6 +32,16 @@ carry over for steps whose host, directory and command did not change). **Done**
 with `steps_run`; the waiting agent resumes with a note that names the version the owner followed
 and each step's state and note.
 
+## Setup steps of a New Project session
+
+A New Project session keeps its own steps (task 2115). A step may be a page to open (`url`) and may
+name a `check` the daemon runs when the owner ticks it: `file:<path>` (under the config directory,
+mode 0600 or stricter, content never read), `env:<NAME>`, `host_token:<provider>:<token_ref>[:scopes]`,
+`tool:<machine>:<name>`, `remote:<url>`. `GET /newproject/{id}/steps` lists them;
+`POST /newproject/{id}/steps/{n}` with `done`, `skipped` or `changed` runs the check. Create stays
+refused until every step with a check has passed or been skipped. The owner's messages in the dialog
+go to the same session, with the steps and their last check results as context.
+
 ## What the agent may not do
 
 - It never runs the steps. MASON does not run them either: nothing in this path executes a command

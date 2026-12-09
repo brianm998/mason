@@ -34,9 +34,14 @@ pub const STEP_WHERE_MAX: usize = 200;
 /// Hosts that need no registration: the coordinator, and whichever machine is handy.
 pub const STEP_HOSTS: [&str; 2] = ["coordinator", "any"];
 
+/// The longest `url` or `check` of a step.
+pub const STEP_REF_MAX: usize = 500;
+/// The kinds of `check` a step may name (task 2115). Each is read-only and run by the daemon.
+pub const CHECK_KINDS: [&str; 5] = ["file", "env", "host_token", "tool", "remote"];
+
 /// One thing an option needs the owner to do on one of MASON's machines. MASON never runs it:
 /// the owner does, and reports what happened.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnerStep {
     /// `coordinator`, `any`, or a registered node's name.
     pub host: String,
@@ -48,11 +53,23 @@ pub struct OwnerStep {
     pub why: String,
     /// What the owner should see when it worked; empty: nothing in particular.
     pub expect: String,
+    /// A page to open (task 2115); `run` may then be empty.
+    pub url: String,
+    /// What the daemon verifies when the owner ticks the step done, from a closed list of
+    /// read-only checks (`file:<path>`, `env:<NAME>`, `host_token:...`, `tool:...`,
+    /// `remote:<url>`); empty: nothing to check.
+    pub check: String,
 }
 
 impl OwnerStep {
     pub fn to_json(&self) -> Value {
         let mut v = json!({"host": self.host, "run": self.run, "why": self.why});
+        if !self.url.is_empty() {
+            v["url"] = json!(self.url);
+        }
+        if !self.check.is_empty() {
+            v["check"] = json!(self.check);
+        }
         if !self.dir.is_empty() {
             v["dir"] = json!(self.dir);
         }
@@ -75,6 +92,8 @@ impl OwnerStep {
             run: v.get("run")?.as_str()?.to_string(),
             why: s("why"),
             expect: s("expect"),
+            url: s("url"),
+            check: s("check"),
         })
     }
 }
@@ -134,7 +153,30 @@ pub fn parse_steps(v: Option<&Value>, at: &str, p: &mut Vec<String>) -> Vec<Owne
                 }
             }
         };
-        let host = field("host", STEP_WHERE_MAX, true, p);
+        // A step that is a page to open needs no command and no host.
+        let has_url = x
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| !u.trim().is_empty());
+        let host = match field("host", STEP_WHERE_MAX, !has_url, p) {
+            h if h.is_empty() && has_url => "any".to_string(),
+            h => h,
+        };
+        let url = field("url", STEP_REF_MAX, false, p);
+        if !(url.is_empty() || url.starts_with("https://") || url.starts_with("http://")) {
+            p.push(format!("{at}.url: must start with https:// or http://"));
+        }
+        let check = field("check", STEP_REF_MAX, false, p);
+        if !check.is_empty() {
+            let kind = check.split(':').next().unwrap_or_default();
+            if !CHECK_KINDS.contains(&kind) || check.len() == kind.len() + 1 || !check.contains(':')
+            {
+                p.push(format!(
+                    "{at}.check: one of file:<path>, env:<NAME>, host_token:<provider>:<token_ref>[:scopes], \
+                     tool:<machine>:<name>, remote:<url>"
+                ));
+            }
+        }
         if host.chars().any(char::is_whitespace) {
             p.push(format!(
                 "{at}.host: {host:?} must be `coordinator`, `any` or a node's name, with no spaces"
@@ -143,9 +185,11 @@ pub fn parse_steps(v: Option<&Value>, at: &str, p: &mut Vec<String>) -> Vec<Owne
         out.push(OwnerStep {
             host,
             dir: field("dir", STEP_WHERE_MAX, false, p),
-            run: field("run", STEP_RUN_MAX, true, p),
+            run: field("run", STEP_RUN_MAX, !has_url, p),
             why: field("why", STEP_TEXT_MAX, true, p),
             expect: field("expect", STEP_TEXT_MAX, false, p),
+            url,
+            check,
         });
     }
     out
@@ -228,6 +272,7 @@ fn lenient_steps(v: Option<&Value>) -> Vec<OwnerStep> {
                 run: run.chars().take(STEP_RUN_MAX).collect(),
                 why: or(s("why"), "(the agent gave no reason)"),
                 expect: truncate(s("expect"), STEP_TEXT_MAX),
+                ..Default::default()
             })
         })
         .take(STEPS_MAX)
@@ -1096,5 +1141,43 @@ mod tests {
         let c = fallback(&bad, &[]);
         assert_eq!(c.options[0].owner_steps.len(), 1);
         assert!(parse(&c.to_json()).is_ok(), "{c:?}");
+    }
+
+    #[test]
+    fn a_step_may_be_a_page_to_open_with_a_check_and_old_steps_parse_as_before() {
+        let mut p = vec![];
+        let v = json!([
+            {"url": "https://github.com/settings/personal-access-tokens/new", "why": "make a token",
+             "check": "env:GITHUB_TOKEN"},
+            {"host": "coordinator", "run": "chmod 600 f", "why": "w", "check": "file:/x/y"},
+            {"host": "any", "run": "echo", "why": "w"}]);
+        let steps = parse_steps(Some(&v), "steps", &mut p);
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(steps[0].host, "any");
+        assert!(steps[0].run.is_empty() && steps[0].url.starts_with("https://"));
+        assert_eq!(steps[2].url, "");
+        assert_eq!(steps[2].check, "");
+        for s in &steps {
+            assert_eq!(OwnerStep::from_json(&s.to_json()).as_ref(), Some(s));
+        }
+        // Without url or check the stored JSON is what it was before.
+        assert_eq!(
+            steps[2].to_json(),
+            json!({"host": "any", "run": "echo", "why": "w"})
+        );
+    }
+
+    #[test]
+    fn a_step_with_neither_run_nor_url_or_with_an_unknown_check_is_refused() {
+        for bad in [
+            json!([{"host": "any", "why": "w"}]),
+            json!([{"host": "any", "run": "x", "why": "w", "check": "shell:ls"}]),
+            json!([{"host": "any", "run": "x", "why": "w", "check": "env:"}]),
+            json!([{"host": "any", "why": "w", "url": "ftp://x"}]),
+        ] {
+            let mut p = vec![];
+            parse_steps(Some(&bad), "steps", &mut p);
+            assert!(!p.is_empty(), "{bad}");
+        }
     }
 }

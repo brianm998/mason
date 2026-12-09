@@ -966,3 +966,11 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
+
+[feature.landed-page]
+description = "The Landed page (ViewKind LANDED), opened from the landed tile and the sidebar's Landed section: one column per project side by side, newest task cards on top under a heading per release, a click opens the task"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose Landed page is task #2141 (Compose todo); Android follows it"

@@ -3007,7 +3007,8 @@ public nonisolated struct Mason_V1_GraphNode: Sendable {
   /// landed, failed and stuck on the right).
   public var slot: UInt32 = 0
 
-  /// 0-based row. Lane 0 holds the tasks with no blocker link in the graph.
+  /// 0-based row. Rows run by priority: each band's first lane holds its cards with no blocker
+  /// link inside the band, the lanes below hold its linked groups.
   public var lane: UInt32 = 0
 
   /// `running` (green), `waiting` (yellow), `problem` (red) or `done` (landed or canceled: neutral).
@@ -3018,6 +3019,39 @@ public nonisolated struct Mason_V1_GraphNode: Sendable {
 
   /// The step it is in; may be empty.
   public var step: String = String()
+
+  /// `urgent`, `high`, `normal` or `low`: the band this card's lane belongs to.
+  public var priority: String = String()
+
+  /// Every blocker of the task, shown in the graph or not (landed, failed, canceled and other
+  /// projects' included), in blocker order.
+  public var needs: [Mason_V1_GraphNeed] = []
+
+  /// The first paragraph of the task body, whitespace collapsed, at most 400 characters; empty
+  /// when the body is empty.
+  public var summary: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One task a card depends on. A blocker outside the subscription's projects has only `id`,
+/// `key` and `state`; one that no longer exists has state "unknown" and no title.
+public nonisolated struct Mason_V1_GraphNeed: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var id: UInt64 = 0
+
+  public var key: String = String()
+
+  public var title: String = String()
+
+  public var project: String = String()
+
+  public var state: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -3061,6 +3095,27 @@ public nonisolated struct Mason_V1_GraphZone: Sendable {
   public init() {}
 }
 
+/// A run of lanes holding the cards of one priority, for a band label and a separator.
+public nonisolated struct Mason_V1_GraphBand: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// `urgent`, `high`, `normal` or `low`; bands run in that order from the top.
+  public var priority: String = String()
+
+  public var firstLane: UInt32 = 0
+
+  public var lastLane: UInt32 = 0
+
+  /// Cards in the band.
+  public var count: UInt32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 /// The dependency graph of the selected projects' tasks, laid out by the daemon (#2091).
 public nonisolated struct Mason_V1_TaskGraphView: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -3077,8 +3132,15 @@ public nonisolated struct Mason_V1_TaskGraphView: Sendable {
   /// Only the zones that have a card; together they cover every slot.
   public var zones: [Mason_V1_GraphZone] = []
 
-  /// Landed and failed tasks left out by the 24-hour window and the cap of 100.
+  /// Failed tasks left out by the 24-hour window and the cap of 100.
   public var hiddenHistory: UInt32 = 0
+
+  /// Tasks of the selected projects that landed within 24 hours (the Landed link's number).
+  /// Landed tasks are never nodes.
+  public var landedCount: UInt32 = 0
+
+  /// One band per priority that has a card, Urgent first; together they cover every lane with a card.
+  public var bands: [Mason_V1_GraphBand] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -11858,7 +11920,7 @@ nonisolated extension Mason_V1_SidebarView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_GraphNode: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GraphNode"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}state\0\u{1}slot\0\u{1}lane\0\u{1}status\0\u{3}status_text\0\u{1}step\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}state\0\u{1}slot\0\u{1}lane\0\u{1}status\0\u{3}status_text\0\u{1}step\0\u{1}priority\0\u{1}needs\0\u{1}summary\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -11876,6 +11938,9 @@ nonisolated extension Mason_V1_GraphNode: SwiftProtobuf.Message, SwiftProtobuf._
       case 8: try { try decoder.decodeSingularStringField(value: &self.status) }()
       case 9: try { try decoder.decodeSingularStringField(value: &self.statusText) }()
       case 10: try { try decoder.decodeSingularStringField(value: &self.step) }()
+      case 11: try { try decoder.decodeSingularStringField(value: &self.priority) }()
+      case 12: try { try decoder.decodeRepeatedMessageField(value: &self.needs) }()
+      case 13: try { try decoder.decodeSingularStringField(value: &self.summary) }()
       default: break
       }
     }
@@ -11912,6 +11977,15 @@ nonisolated extension Mason_V1_GraphNode: SwiftProtobuf.Message, SwiftProtobuf._
     if !self.step.isEmpty {
       try visitor.visitSingularStringField(value: self.step, fieldNumber: 10)
     }
+    if !self.priority.isEmpty {
+      try visitor.visitSingularStringField(value: self.priority, fieldNumber: 11)
+    }
+    if !self.needs.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.needs, fieldNumber: 12)
+    }
+    if !self.summary.isEmpty {
+      try visitor.visitSingularStringField(value: self.summary, fieldNumber: 13)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -11926,6 +12000,59 @@ nonisolated extension Mason_V1_GraphNode: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.status != rhs.status {return false}
     if lhs.statusText != rhs.statusText {return false}
     if lhs.step != rhs.step {return false}
+    if lhs.priority != rhs.priority {return false}
+    if lhs.needs != rhs.needs {return false}
+    if lhs.summary != rhs.summary {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_GraphNeed: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".GraphNeed"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}state\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.key) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.title) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.state) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.id != 0 {
+      try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 1)
+    }
+    if !self.key.isEmpty {
+      try visitor.visitSingularStringField(value: self.key, fieldNumber: 2)
+    }
+    if !self.title.isEmpty {
+      try visitor.visitSingularStringField(value: self.title, fieldNumber: 3)
+    }
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 4)
+    }
+    if !self.state.isEmpty {
+      try visitor.visitSingularStringField(value: self.state, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_GraphNeed, rhs: Mason_V1_GraphNeed) -> Bool {
+    if lhs.id != rhs.id {return false}
+    if lhs.key != rhs.key {return false}
+    if lhs.title != rhs.title {return false}
+    if lhs.project != rhs.project {return false}
+    if lhs.state != rhs.state {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -12016,9 +12143,54 @@ nonisolated extension Mason_V1_GraphZone: SwiftProtobuf.Message, SwiftProtobuf._
   }
 }
 
+nonisolated extension Mason_V1_GraphBand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".GraphBand"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}priority\0\u{3}first_lane\0\u{3}last_lane\0\u{1}count\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.priority) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.firstLane) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.lastLane) }()
+      case 4: try { try decoder.decodeSingularUInt32Field(value: &self.count) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.priority.isEmpty {
+      try visitor.visitSingularStringField(value: self.priority, fieldNumber: 1)
+    }
+    if self.firstLane != 0 {
+      try visitor.visitSingularUInt32Field(value: self.firstLane, fieldNumber: 2)
+    }
+    if self.lastLane != 0 {
+      try visitor.visitSingularUInt32Field(value: self.lastLane, fieldNumber: 3)
+    }
+    if self.count != 0 {
+      try visitor.visitSingularUInt32Field(value: self.count, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_GraphBand, rhs: Mason_V1_GraphBand) -> Bool {
+    if lhs.priority != rhs.priority {return false}
+    if lhs.firstLane != rhs.firstLane {return false}
+    if lhs.lastLane != rhs.lastLane {return false}
+    if lhs.count != rhs.count {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Mason_V1_TaskGraphView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskGraphView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}nodes\0\u{1}edges\0\u{1}zones\0\u{3}hidden_history\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}nodes\0\u{1}edges\0\u{1}zones\0\u{3}hidden_history\0\u{3}landed_count\0\u{1}bands\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12031,6 +12203,8 @@ nonisolated extension Mason_V1_TaskGraphView: SwiftProtobuf.Message, SwiftProtob
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.edges) }()
       case 4: try { try decoder.decodeRepeatedMessageField(value: &self.zones) }()
       case 5: try { try decoder.decodeSingularUInt32Field(value: &self.hiddenHistory) }()
+      case 6: try { try decoder.decodeSingularUInt32Field(value: &self.landedCount) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.bands) }()
       default: break
       }
     }
@@ -12052,6 +12226,12 @@ nonisolated extension Mason_V1_TaskGraphView: SwiftProtobuf.Message, SwiftProtob
     if self.hiddenHistory != 0 {
       try visitor.visitSingularUInt32Field(value: self.hiddenHistory, fieldNumber: 5)
     }
+    if self.landedCount != 0 {
+      try visitor.visitSingularUInt32Field(value: self.landedCount, fieldNumber: 6)
+    }
+    if !self.bands.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.bands, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -12061,6 +12241,8 @@ nonisolated extension Mason_V1_TaskGraphView: SwiftProtobuf.Message, SwiftProtob
     if lhs.edges != rhs.edges {return false}
     if lhs.zones != rhs.zones {return false}
     if lhs.hiddenHistory != rhs.hiddenHistory {return false}
+    if lhs.landedCount != rhs.landedCount {return false}
+    if lhs.bands != rhs.bands {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

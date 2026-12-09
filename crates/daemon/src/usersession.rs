@@ -1287,6 +1287,11 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 crate::newproject::seed(d, id)
             );
         }
+        // Every message of the owner carries the setup steps with their states and last checks.
+        let steps = crate::newproject_steps::context(d, id);
+        if !steps.is_empty() {
+            owned_text = format!("{owned_text}\n\n{steps}");
+        }
         crate::newproject::contract(d, id, s.turns)
     } else if setup_chat {
         if s.adapter_session.is_empty() && s.turns == 0 {

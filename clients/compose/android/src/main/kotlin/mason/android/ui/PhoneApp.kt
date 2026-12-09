@@ -93,6 +93,7 @@ fun pageTitle(p: Page): String = when (p) {
     Page.Home -> "Home"
     is Page.Task -> "Task #${p.id}"
     Page.Landing -> "Landing"
+    Page.Landed -> "Landed"
     Page.Releases -> "Releases"
     is Page.Release -> "Release #${p.id}"
     Page.Downloads -> "Downloads"

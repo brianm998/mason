@@ -20,6 +20,7 @@ struct MainPane: View {
             case .home: HomePage(model: model)
             case .task(let id): TaskDetailPage(model: model, id: id)
             case .landing: LandingPage(model: model)
+            case .landed: LandedPage(model: model)
             case .releases: ReleasesPage(model: model)
             case .release(let id): ReleaseBuildPage(model: model, id: id)
             case .downloads: DownloadsPage(model: model)

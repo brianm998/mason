@@ -1073,6 +1073,22 @@ message GraphNode {
   string step = 10;
   // `urgent`, `high`, `normal` or `low`: the band this card's lane belongs to.
   string priority = 11;
+  // Every blocker of the task, shown in the graph or not (landed, failed, canceled and other
+  // projects' included), in blocker order.
+  repeated GraphNeed needs = 12;
+  // The first paragraph of the task body, whitespace collapsed, at most 400 characters; empty
+  // when the body is empty.
+  string summary = 13;
+}
+
+// One task a card depends on. A blocker outside the subscription's projects has only `id`,
+// `key` and `state`; one that no longer exists has state "unknown" and no title.
+message GraphNeed {
+  uint64 id = 1;
+  string key = 2;
+  string title = 3;
+  string project = 4;
+  string state = 5;
 }
 
 // A blocker link: `from` must land before `to` can go.

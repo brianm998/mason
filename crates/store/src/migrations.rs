@@ -1280,6 +1280,27 @@ const STEPS: &[&str] = &[
          ready INTEGER NOT NULL DEFAULT 0,
          updated_ms INTEGER NOT NULL
      );",
+    // The New Project wizard's setup steps (task 2115): the versions the agent proposed, and what
+    // the owner did with each step, keyed by a hash of the step so a revision keeps the ticks of
+    // the steps it did not change.
+    "CREATE TABLE newproject_step_versions (
+         session INTEGER NOT NULL,
+         version INTEGER NOT NULL,
+         steps TEXT NOT NULL,
+         why TEXT NOT NULL DEFAULT '',
+         at_ms INTEGER NOT NULL,
+         PRIMARY KEY (session, version)
+     );
+     CREATE TABLE newproject_step_states (
+         session INTEGER NOT NULL,
+         step_key TEXT NOT NULL,
+         state TEXT NOT NULL,
+         note TEXT NOT NULL DEFAULT '',
+         check_status TEXT NOT NULL DEFAULT '',
+         check_text TEXT NOT NULL DEFAULT '',
+         at_ms INTEGER NOT NULL,
+         PRIMARY KEY (session, step_key)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
