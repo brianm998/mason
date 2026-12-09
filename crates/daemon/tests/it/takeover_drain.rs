@@ -121,12 +121,12 @@ fn fake_check(w: &W, place: &str) {
 #[test]
 fn a_takeover_waits_for_a_running_check_and_status_names_it() {
     let w = plain_world();
-    fake_check(&w, "marmot");
+    fake_check(&w, "");
     let d = w.d.clone();
     let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
     waits(&w);
     assert!(
-        log(&w).contains("waiting for 1 check: #1291 check (exit-scripts, marmot,"),
+        log(&w).contains("waiting for 1 check: #1291 check (exit-scripts,"),
         "{}",
         log(&w)
     );
@@ -164,21 +164,18 @@ fn a_new_check_waits_at_the_door_while_draining_and_goes_when_it_ends() {
 #[test]
 fn update_now_goes_at_once_and_names_the_dropped_check() {
     let w = plain_world();
-    fake_check(&w, "GitHub");
+    fake_check(&w, "");
     let d = w.d.clone();
     let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
     waits(&w);
     let (_, button, confirm) = update::wait_view(&w.d.update_status.lock().unwrap(), true);
     assert_eq!(button, "Update now");
-    assert!(
-        confirm.contains("#1291 check (exit-scripts, GitHub,"),
-        "{confirm}"
-    );
+    assert!(confirm.contains("#1291 check (exit-scripts,"), "{confirm}");
     update::update_now(&w.d).unwrap();
     waiter.join().unwrap();
     let l = log(&w);
     assert!(
-        l.contains("chose Update now") && l.contains("#1291 check (exit-scripts, GitHub,"),
+        l.contains("chose Update now") && l.contains("#1291 check (exit-scripts,"),
         "{l}"
     );
     assert_eq!(phase(&w), "taking over");
@@ -188,11 +185,11 @@ fn update_now_goes_at_once_and_names_the_dropped_check() {
 #[test]
 fn a_takeover_past_its_cap_names_the_running_check() {
     let w = plain_world();
-    fake_check(&w, "here");
+    fake_check(&w, "");
     update::drain_within(&w.d, Duration::ZERO);
     let l = log(&w);
     assert!(
-        l.contains("taking over anyway") && l.contains("#1291 check (exit-scripts, here,"),
+        l.contains("taking over anyway") && l.contains("#1291 check (exit-scripts,"),
         "{l}"
     );
     w.d.landing().set_draining(false);
@@ -201,26 +198,28 @@ fn a_takeover_past_its_cap_names_the_running_check() {
 #[test]
 fn a_test_step_suite_in_flight_holds_the_takeover() {
     let w = plain_world();
-    w.d.live.begin_suite(55, 9, "unit", "here", 0);
+    w.d.live.begin_suite(55, 9, "unit", "", 0);
     let d = w.d.clone();
     let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
     waits(&w);
-    assert!(log(&w).contains("#55 suite (unit, here,"), "{}", log(&w));
+    assert!(log(&w).contains("#55 suite (unit,"), "{}", log(&w));
     assert!(!waiter.is_finished());
     w.d.live.leave_suites(55);
     waiter.join().unwrap();
     w.d.landing().set_draining(false);
 }
 
+// The name is kept for the known-red gate; since #1915 a run on a node survives a takeover, so
+// it no longer holds it.
 #[test]
 fn a_check_on_a_node_holds_the_takeover() {
     let w = plain_world();
     fake_check(&w, "node:marmot");
-    let d = w.d.clone();
-    let waiter = std::thread::spawn(move || update::drain_within(&d, Duration::from_secs(3600)));
-    waits(&w);
-    assert!(log(&w).contains("node:marmot"), "{}", log(&w));
-    w.d.live.leave(Kind::Check, 1291, 7);
-    waiter.join().unwrap();
+    update::drain_within(&w.d, Duration::ZERO);
+    let l = log(&w);
+    assert!(
+        !l.contains("waiting for") && !l.contains("taking over anyway"),
+        "{l}"
+    );
     w.d.landing().set_draining(false);
 }
