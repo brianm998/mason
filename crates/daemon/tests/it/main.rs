@@ -264,6 +264,7 @@ mod update_release;
 mod usage;
 mod version_flag;
 mod waits_snapshot;
+mod weakening_answer;
 mod worktrees;
 mod write_rules;
 mod xcodecache;
