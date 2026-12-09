@@ -273,6 +273,7 @@ fn uses_project_test(s: &Suite) -> bool {
         || s.build.as_deref().is_some_and(uses)
         || s.rerun.as_deref().is_some_and(uses)
         || s.skip.as_deref().is_some_and(uses)
+        || s.fast_command.as_deref().is_some_and(uses)
         || s.shard_command.as_deref().is_some_and(uses)
         || s.dev_shard_command.as_deref().is_some_and(uses)
         || s.dev_command.as_deref().is_some_and(uses)
@@ -298,6 +299,7 @@ pub(crate) fn with_project_test(suite: &Suite, test: Option<&str>) -> Result<Sui
     s.build = s.build.map(|b| b.replace(KEY, t));
     s.rerun = s.rerun.map(|b| b.replace(KEY, t));
     s.skip = s.skip.map(|b| b.replace(KEY, t));
+    s.fast_command = s.fast_command.map(|b| b.replace(KEY, t));
     s.shard_command = s.shard_command.map(|b| b.replace(KEY, t));
     // A development command lists packages itself (`-p a -p b`); `--workspace` would override
     // that list, so the project's test command goes in without it (its prefix, such as the
