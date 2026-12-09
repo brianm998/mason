@@ -11,3 +11,18 @@ fn a_suite_may_declare_a_fast_command() {
     let suite = def.testing.suite("unit").unwrap();
     assert_eq!(suite.fast_command.as_deref(), Some("cargo test --lib"));
 }
+
+// #2152: MASON's own cargo-workspace suite declares the fast tier, so a skipped batch runs unit tests.
+#[test]
+fn masons_own_cargo_workspace_declares_a_fast_command() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.mason/mason.toml"
+    ))
+    .unwrap();
+    let def = parse(&text).unwrap_or_else(|p| panic!("{p:?}"));
+    let suite = def.testing.suite("cargo-workspace").unwrap();
+    let fast = suite.fast_command.as_deref().unwrap_or("");
+    assert!(!fast.trim().is_empty());
+    assert!(fast.contains("--lib"));
+}

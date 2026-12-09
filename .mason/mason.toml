@@ -73,6 +73,13 @@ build ="{project_test} --no-run"
 # most of the workspace (the in-test `cargo build` of tests/support strips it for the same reason).
 command = '''RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 rerun = "{project_test} -- --exact {tests}"
+# The fast unit tier (#500, #2152): a landing batch whose tasks were all skipped by the owner runs this
+# instead of nothing, so two green tasks whose merge breaks a quick test are parked naming it (develop
+# went red twice on codec::tests::every_event_kind_round_trips). The library and binary tests of the
+# whole workspace, the same set and runner as [suite.cargo-unit]; no doc tests, no integration targets.
+# Duration on the node: not measured (no measurement was taken in this session).
+# The full run stays owed under the skip debts.
+fast_command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 # On GitHub the whole suite does not fit one runner's 40 minutes (the `it` binary alone is 553 tests),
 # so it is split `shards` ways, balanced by the per-test times recorded above (#701, decision 0722).
 # Each runner runs `shard_command` instead of `command`: scripts/test-shard.py lists every test

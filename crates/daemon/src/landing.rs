@@ -5279,6 +5279,16 @@ impl Runner {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
             };
+            // `{project_test}` in the fast command becomes the project's test command, as in `command`.
+            let project_test = self.legacy_cmd(def).map(|c| c.test);
+            let suite = match crate::suites::with_project_test(suite, project_test.as_deref()) {
+                Ok(s) => s,
+                Err(e) => {
+                    out.notes.push(format!("{name}: fast tier not run: {e}"));
+                    continue;
+                }
+            };
+            let suite = &suite;
             let Some(cmd) = suite.fast_command.clone() else {
                 continue;
             };
