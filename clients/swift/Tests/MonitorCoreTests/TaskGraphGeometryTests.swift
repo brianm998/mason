@@ -120,6 +120,27 @@ final class TaskGraphGeometryTests: XCTestCase {
         XCTAssertEqual(g.landedRect.height, TaskGraphGeometry.headingHeight)
     }
 
+    /// Task #2174: in a vertical graph every zone is at least as tall as the stacked heading at the
+    /// text zoom, headings never overlap, and the Landed cell has the full heading height.
+    func testVerticalHeadingsHoldTheStackedHeadingAtEveryScaleAndZoom() {
+        var v = fixture()
+        v.landedCount = 10
+        for scale in [0.75, 1, 1.25, 1.5, 2, 2.5, 3] as [Double] {
+            for zoom in [1, 1.5] as [Double] {
+                let g = TaskGraphGeometry(v, scale: scale, vertical: true, textZoom: zoom)
+                let full = TaskGraphGeometry.headingHeight * CGFloat(zoom)
+                var rects = v.zones.map { g.zoneRect(first: Int($0.firstSlot), last: Int($0.lastSlot)) }
+                for r in rects { XCTAssertGreaterThanOrEqual(r.height, full - 0.001, "scale \(scale) zoom \(zoom)") }
+                XCTAssertEqual(g.landedRect.height, full, accuracy: 0.001)
+                rects.append(g.landedRect)
+                for i in rects.indices { for j in rects.indices where i < j {
+                    XCTAssertFalse(rects[i].intersects(rects[j]), "scale \(scale) zoom \(zoom): \(i) meets \(j)")
+                } }
+                XCTAssertGreaterThanOrEqual(g.cardRect(slot: 0, lane: 0).minX, g.zoneRect(first: 0, last: 0).maxX)
+            }
+        }
+    }
+
     func testStripScalesToWidth() {
         let v = fixture()
         for w in [160.0, 600.0] as [CGFloat] {

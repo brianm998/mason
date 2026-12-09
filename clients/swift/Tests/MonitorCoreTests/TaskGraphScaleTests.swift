@@ -62,7 +62,9 @@ final class TaskGraphScaleTests: XCTestCase {
         let g = TaskGraphGeometry(fixture(), vertical: true)
         let z = g.zoneRect(first: 1, last: 2)
         XCTAssertEqual(z.minY, g.cardRect(slot: 1, lane: 0).minY)
-        XCTAssertEqual(z.maxY, g.cardRect(slot: 2, lane: 0).maxY)
+        // The last slot's row: its card or the stacked heading, whichever is taller (#2174).
+        XCTAssertEqual(z.maxY, g.cardRect(slot: 2, lane: 0).minY + max(g.cardH, g.headingBlockHeight))
+        XCTAssertGreaterThanOrEqual(z.maxY, g.cardRect(slot: 2, lane: 0).maxY)
         XCTAssertLessThanOrEqual(z.maxX, g.cardRect(slot: 1, lane: 0).minX)
         XCTAssertLessThan(g.zoneRect(first: 0, last: 0).maxY, z.minY)
         XCTAssertLessThan(g.separatorY(beforeSlot: 1), z.minY)
