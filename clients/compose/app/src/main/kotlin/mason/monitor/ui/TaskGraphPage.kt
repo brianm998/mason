@@ -196,16 +196,15 @@ internal fun GraphProgressBar(segments: List<BarSegment>, color: Color, id: Long
 }
 
 /**
- * A zone heading: the state icon above the text, left-aligned. The icon row keeps its height
- * when the state is unknown or empty, so headings stay level.
+ * A zone heading: the tile's state icon above the full name, left-aligned. The icon frame keeps
+ * its size when the state is unknown, so headings stay level. The name wraps; it is never cut.
  */
 @Composable
 internal fun ZoneHeading(state: String, text: String, modifier: Modifier = Modifier) {
     val theme = LocalTheme.current
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(TaskGraphGeometry.HEADING_ICON_GAP.dp)) {
-        Box(Modifier.height(TaskGraphGeometry.HEADING_ICON_HEIGHT.dp).testTag("graph:zone-icon")) { StateIcon(state) }
-        Text(text, style = theme.small(FontWeight.SemiBold), maxLines = 1,
-            modifier = Modifier.height(TaskGraphGeometry.HEADING_TEXT_HEIGHT.dp).testTag("graph:zone-text"))
+    Column(modifier, verticalArrangement = Arrangement.spacedBy((TaskGraphGeometry.HEADING_ICON_GAP * theme.scale).dp)) {
+        Box(Modifier.size(theme.mascotIconSmall).testTag("graph:zone-icon")) { StateIcon(state) }
+        Text(text, style = theme.small(FontWeight.SemiBold), modifier = Modifier.testTag("graph:zone-text"))
     }
 }
 
@@ -220,7 +219,7 @@ internal fun TaskGraphCanvas(
     open: (Long) -> Unit,
 ) {
     val theme = LocalTheme.current
-    val g = remember(graph, scale, vertical) { TaskGraphGeometry.of(graph, scale, vertical) }
+    val g = remember(graph, scale, vertical, theme.scale) { TaskGraphGeometry.of(graph, scale, vertical, theme.scale) }
     val showProject = remember(graph) { graph.nodes.map { it.project }.toSet().size > 1 }
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:canvas")) {
         graph.zones.forEachIndexed { i, z ->
@@ -306,7 +305,7 @@ fun TaskGraphPage(model: MonitorModel) {
     val scale = model.graphScale
     LaunchedEffect(visit, g != null, vertical) {
         if (g == null) return@LaunchedEffect
-        val geo = TaskGraphGeometry.of(g, scale, vertical)
+        val geo = TaskGraphGeometry.of(g, scale, vertical, theme.scale)
         val slot = g.openingSlot()
         if (vertical) {
             placed = true

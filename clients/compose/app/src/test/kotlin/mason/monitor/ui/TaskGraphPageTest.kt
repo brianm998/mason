@@ -17,6 +17,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.*
@@ -89,6 +90,28 @@ class TaskGraphPageTest {
             val text = zone.onChildren().filterToOne(hasTestTag("graph:zone-text")).fetchSemanticsNode().boundsInRoot
             assertEquals(true, icon.bottom <= text.top, "zone $i: the icon sits above the text")
             assertEquals(icon.left, text.left, "zone $i: left-aligned")
+        }
+    }
+
+    /** Task #2174: the icon is wholly above the text, the text is inside the heading and is the full title. */
+    @Test fun zoneHeadingsKeepTheFullTitleBelowTheIcon() = runComposeUiTest {
+        val titles = listOf("Developing 3", "Testing 1", "Landing 1", "Landed 10 >", "Proposed 128")
+        setContent {
+            CompositionLocalProvider(LocalTheme provides theme) {
+                androidx.compose.foundation.layout.Column {
+                    titles.forEachIndexed { i, t -> ZoneHeading("developing", t, androidx.compose.ui.Modifier.width(120.dp).testTag("h:$i")) }
+                }
+            }
+        }
+        titles.forEachIndexed { i, t ->
+            val zone = onNodeWithTag("h:$i")
+            val box = zone.fetchSemanticsNode().boundsInRoot
+            val icon = zone.onChildren().filterToOne(hasTestTag("graph:zone-icon")).fetchSemanticsNode().boundsInRoot
+            val text = zone.onChildren().filterToOne(hasTestTag("graph:zone-text"))
+            val tb = text.fetchSemanticsNode().boundsInRoot
+            text.assertTextEquals(t)
+            assertEquals(true, icon.bottom <= tb.top, "$t: icon above text")
+            assertEquals(true, tb.top >= box.top && tb.bottom <= box.bottom && tb.right <= box.right, "$t: text inside heading")
         }
     }
 
