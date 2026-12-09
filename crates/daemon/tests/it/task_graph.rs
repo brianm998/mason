@@ -19,12 +19,22 @@ fn file(d: &Arc<Daemon>, title: &str, after: Vec<TaskId>) -> TaskId {
 }
 
 fn file_with(d: &Arc<Daemon>, title: &str, after: Vec<TaskId>, priority: Priority) -> TaskId {
+    file_body(d, title, "", after, priority)
+}
+
+fn file_body(
+    d: &Arc<Daemon>,
+    title: &str,
+    body: &str,
+    after: Vec<TaskId>,
+    priority: Priority,
+) -> TaskId {
     let pid = d.project_id_by_name("scratch").unwrap();
     let a = d
         .emit(EventKind::TaskFiled {
             project: pid,
             title: title.into(),
-            body: String::new(),
+            body: body.into(),
             priority,
             trust: TrustSource::Owner,
             explored: false,
@@ -156,4 +166,42 @@ fn a_landed_task_is_left_out_and_counted_and_lanes_run_by_priority() {
     assert!(lane(urgent) < lane(low));
     assert_eq!(g.bands.len(), 2);
     assert_eq!(g.bands[0].priority, "urgent");
+}
+
+#[test]
+fn a_card_lists_every_blocker_and_a_summary() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let done = file(&d, "done", vec![]);
+    d.emit(EventKind::ClosedNoChange {
+        task: done,
+        reason: "test".into(),
+    })
+    .unwrap();
+    let open = file(&d, "open", vec![]);
+    let blocked = file_body(
+        &d,
+        "blocked",
+        "## Problem\nthe  card is thin\n\nsecond paragraph",
+        vec![done, open],
+        Priority::Normal,
+    );
+    let port = serve(&d);
+
+    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    c.hello(0, false).unwrap();
+    c.subscribe(&[ViewKind::TaskGraph], "scratch", 0).unwrap();
+    let g = graph_with(&mut c, 2);
+    assert!(g.nodes.iter().all(|n| n.id != done.0));
+    let n = g.nodes.iter().find(|n| n.id == blocked.0).unwrap();
+    assert_eq!(n.needs.len(), 2);
+    assert_eq!(n.needs[0].id, done.0);
+    assert_eq!(n.needs[0].state, "landed");
+    assert_eq!(n.needs[0].title, "done");
+    assert_eq!(n.needs[1].id, open.0);
+    assert_eq!(n.needs[1].state, "queued");
+    assert_eq!(n.needs[1].project, "scratch");
+    assert_eq!(n.summary, "Problem the card is thin");
 }

@@ -849,6 +849,7 @@ mod tests {
             landed: None,
             explored: false,
             blockers: Default::default(),
+            needed: Default::default(),
             not_before: None,
             paused: false,
             failures: 0,
