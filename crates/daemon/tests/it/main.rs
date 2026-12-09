@@ -35,6 +35,7 @@ mod cargo_only_reuse;
 mod chat_model;
 mod chat_provider;
 mod ci_cancel;
+mod ci_jobs_pay;
 mod ci_fetch;
 mod ci_infra;
 mod ci_schedule;
