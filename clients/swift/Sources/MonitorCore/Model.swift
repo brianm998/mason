@@ -146,6 +146,8 @@ public final class MonitorModel {
     public var connected = false
     /// The Add Project wizard while it is open (desktop only; see `canAddProject`).
     public var addProject: AddProjectWizard?
+    /// The New Project wizard while its session is open (desktop only; #2118).
+    public var newProject: NewProjectState?
     /// The Providers screen's + dialog while it is open, and the daemon's spend policy.
     public var addProvider: AddProviderForm?
     public var providerPolicy = ""
@@ -1739,6 +1741,7 @@ public final class MonitorModel {
             lastViewSeq = max(lastViewSeq, u.seq)
             apply(u.view)
         case .sessionUpdate(let u)?:
+            newProjectObserve(update: u)
             if u.session == ownerSessionDialog, var t = ownerSession {
                 let was = t.working
                 let contiguous = t.apply(update: u)
@@ -1858,6 +1861,7 @@ public final class MonitorModel {
     func handle(result r: Mason_V1_CommandResult) {
         handleLanding(result: r)
         if r.id.hasPrefix("onb-") { handleOnboarding(r) }
+        if r.id.hasPrefix("np-") { handleNewProject(result: r) }
         if r.id.hasPrefix("release-") { handleReleases(r) }
         if r.id.hasPrefix("prov-") { handleProviders(r) }
         handleReleaseCleanup(result: r)

@@ -353,7 +353,22 @@ struct RowView: View, Equatable {
 /// for the owner. Hidden when there are none. Clicking one opens its dialog.
 struct ActiveSessionsPanel: View {
     @Environment(\.theme) var theme
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     let model: MonitorModel
+
+    /// A New Project session opens the wizard's window; the others their chat dialog.
+    private func openSession(_ s: Mason_V1_ActiveSession) {
+        #if os(macOS)
+        if s.kind == "newproject" || model.newProject?.session == s.id {
+            model.resumeNewProject(s.id)
+            openWindow(id: NewProjectWindowID)
+            return
+        }
+        #endif
+        model.openOwnerSession(s.id)
+    }
 
     var body: some View {
         let sessions = model.header?.activeSessions ?? []
@@ -364,7 +379,7 @@ struct ActiveSessionsPanel: View {
                     .padding(.horizontal, theme.spacing).padding(.top, theme.spacing)
                     .accessibilityIdentifier("active-sessions-title")
                 ForEach(sessions, id: \.id) { s in
-                    Button { model.openOwnerSession(s.id) } label: {
+                    Button { openSession(s) } label: {
                         HStack(spacing: theme.spacing) {
                             Text(s.label).font(theme.body()).lineLimit(1)
                             Spacer(minLength: 0)

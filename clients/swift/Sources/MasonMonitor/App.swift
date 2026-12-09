@@ -184,6 +184,7 @@ struct MasonMonitorApp: App {
                 Button("Add Project…") { session.model.openAddProject() }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
                     .disabled(!session.model.canAddProject)
+                NewProjectMenuItem(model: session.model)
             }
             CommandMenu("View") {
                 Button("Bigger Text") { session.model.zoomIn() }.keyboardShortcut("+", modifiers: .command)
@@ -197,5 +198,20 @@ struct MasonMonitorApp: App {
                 Button("Home") { session.model.goHome() }.keyboardShortcut("h", modifiers: [.command, .shift])
             }
         }
+        Window(NewProjectWords.title, id: NewProjectWindowID) {
+            NewProjectWindow(model: session.model)
+        }
+        .defaultSize(width: 1180, height: 760)
+    }
+}
+
+/// File > New Project…: opens the wizard's window.
+struct NewProjectMenuItem: View {
+    @Environment(\.openWindow) private var openWindow
+    let model: MonitorModel
+
+    var body: some View {
+        Button(NewProjectWords.menuItem) { openWindow(id: NewProjectWindowID) }
+            .disabled(!model.canStartNewProject)
     }
 }
