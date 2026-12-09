@@ -348,19 +348,56 @@ func tileTapped(model: MonitorModel, state: String, clicks: Int) {
 /// Mac: one tap handler, the click count read from the current event. iOS: a double tap
 /// (taking priority) and a single tap.
 struct TileTap: ViewModifier {
-    let model: MonitorModel
-    let state: String
+    let action: @MainActor (Int) -> Void
+
+    init(model: MonitorModel, state: String) {
+        action = { clicks in tileTapped(model: model, state: state, clicks: clicks) }
+    }
+
+    /// The same click-count reading with a different action (a zone heading's).
+    init(action: @escaping @MainActor (Int) -> Void) { self.action = action }
 
     func body(content: Content) -> some View {
         #if canImport(AppKit)
         content.onTapGesture {
-            tileTapped(model: model, state: state, clicks: NSApp.currentEvent?.clickCount ?? 1)
+            action(NSApp.currentEvent?.clickCount ?? 1)
         }
         #else
         content
-            .gesture(TapGesture(count: 2).onEnded { tileTapped(model: model, state: state, clicks: 2) })
-            .simultaneousGesture(TapGesture(count: 1).onEnded { tileTapped(model: model, state: state, clicks: 1) })
+            .gesture(TapGesture(count: 2).onEnded { action(2) })
+            .simultaneousGesture(TapGesture(count: 1).onEnded { action(1) })
         #endif
+    }
+}
+
+/// What a zone heading does with a click or tap that landed `clicks` times in a row: a double
+/// click does what a double click on the state's tile does (the model's rules, not a copy);
+/// a single click does nothing.
+@MainActor
+func zoneHeadingTapped(model: MonitorModel, state: String, clicks: Int) {
+    guard clicks >= 2 else { return }
+    model.tileDoubleClicked(state: state)
+}
+
+/// Makes a zone heading a double-click target for its state's page. Nothing for a state
+/// without a page, or without a model.
+struct ZoneHeadingTap: ViewModifier {
+    let model: MonitorModel?
+    let state: String
+
+    func body(content: Content) -> some View {
+        if let model, Page.sectionPage(state) != nil {
+            content
+                .contentShape(Rectangle())
+                .modifier(TileTap(action: { clicks in zoneHeadingTapped(model: model, state: state, clicks: clicks) }))
+                #if canImport(AppKit)
+                .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                #endif
+                .accessibilityHint("Double-click to open all \(state) tasks")
+                .accessibilityIdentifier("graph:zone:\(state)")
+        } else {
+            content
+        }
     }
 }
 
