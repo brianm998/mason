@@ -121,12 +121,12 @@ struct ReleasesCard: View {
     }
 
     /// The downloads line (D5): text, "tracking since" while the history is short, and a 30-day
-    /// sparkline (not on the phone). The click opens the Downloads page once D6 exists.
+    /// sparkline (not on the phone). The click opens the Downloads page (D6).
     @ViewBuilder private var downloads: some View {
         if let text = ReleaseDownloads.line(train) {
             let d = train.downloads
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                Button { } label: { Text(text).font(theme.body()) }
+                Button { model.go(.downloads) } label: { Text(text).font(theme.body()) }
                     .buttonStyle(.plain).disabled(!ReleaseDownloads.downloadsOpenEnabled)
                     .help(ReleaseDownloads.asOfText(d))
                     .accessibilityIdentifier(ReleaseDownloads.lineId(project))

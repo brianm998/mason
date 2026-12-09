@@ -103,6 +103,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Landing -> LandingPage(model)
             Page.Releases -> ReleasesPage(model)
             is Page.Release -> Text("A release build opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
+            Page.Downloads -> Text("The downloads page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Usage -> UsagePage(model)
             Page.Settings -> settings()
             is Page.Section -> SectionPage(model, page.name, onOpen)

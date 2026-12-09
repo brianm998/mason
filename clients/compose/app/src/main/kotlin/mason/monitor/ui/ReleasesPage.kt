@@ -122,7 +122,7 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             val asOf = ReleaseDownloads.asOfText(d)
             // No TooltipArea here: the as-of time rides on the line's accessibility description instead.
             TextButton(
-                onClick = {}, enabled = ReleaseDownloads.DOWNLOADS_OPEN_ENABLED,
+                onClick = { model.go(Page.Downloads) }, enabled = ReleaseDownloads.DOWNLOADS_OPEN_ENABLED,
                 modifier = Modifier.testTag(ReleaseDownloads.lineId(project)).semantics { contentDescription = "$text, $asOf" },
             ) { Text(text, style = theme.body()) }
             Text(asOf, style = theme.small(color = theme.muted), modifier = Modifier.testTag("releases:downloads-asof:$project"))

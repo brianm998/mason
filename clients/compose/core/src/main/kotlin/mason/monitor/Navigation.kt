@@ -12,6 +12,8 @@ sealed class Page {
     data object Releases : Page()
     /** One release build (#1702), by its record id. */
     data class Release(val id: Long) : Page()
+    /** The downloads of the current project's releases (D6). */
+    data object Downloads : Page()
     data object Usage : Page()
     data object Pipeline : Page()
     data object Health : Page()
@@ -27,6 +29,7 @@ sealed class Page {
             Landing -> "mason://landing"
             Releases -> "mason://releases"
             is Release -> "mason://release/$id"
+            Downloads -> "mason://downloads"
             Usage -> "mason://usage"
             Pipeline -> "mason://pipeline"
             Health -> "mason://health"
@@ -58,6 +61,7 @@ sealed class Page {
                 "landing" -> if (rest.isEmpty()) Landing else null
                 "releases" -> if (rest.isEmpty()) Releases else null
                 "release" -> rest.singleOrNull()?.toLongOrNull()?.takeIf { it >= 0 }?.let(::Release)
+                "downloads" -> if (rest.isEmpty()) Downloads else null
                 "usage" -> if (rest.isEmpty()) Usage else null
                 "pipeline" -> if (rest.isEmpty()) Pipeline else null
                 "health" -> if (rest.isEmpty()) Health else null

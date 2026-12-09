@@ -1,0 +1,519 @@
+{
+  "_about": "Hand-written vectors for the Downloads page rules (D6). Swift DownloadsRules and Compose DownloadsRules both read this file. A case has `golden` (a file in this directory, its `downloads` object) or `view` (a Downloads message in proto JSON), the `other` toggle, and what the rules must return. Bar fractions are of the largest kept bucket total, compared to 1e-5. Written by no test.",
+  "cases": [
+    {
+      "name": "tracked-hidden-other",
+      "golden": "tracked-hidden-other",
+      "other": false,
+      "expect": {
+        "header": "151 downloads · 11 last 7 days · 11 last 30 days",
+        "tracking": "tracking since 2026-11-30",
+        "asOf": "as of 2026-12-03 12:00 UTC",
+        "beforeNote": "140 downloads before tracking began on 2026-11-30 (GitHub keeps no history)",
+        "toggleLabel": "Show 1 other release",
+        "shares": [
+          {
+            "name": "macos",
+            "total": 106,
+            "percent": 70
+          },
+          {
+            "name": "windows",
+            "total": 40,
+            "percent": 26
+          },
+          {
+            "name": "linux",
+            "total": 5,
+            "percent": 3
+          }
+        ],
+        "bars": [
+          {
+            "start": "2026-12-02",
+            "macos": 0.545455,
+            "windows": 0.0,
+            "linux": 0.454545,
+            "other": 0.0,
+            "total": 1.0
+          }
+        ],
+        "groups": [
+          {
+            "heading": "scratch",
+            "rows": [
+              {
+                "tag": "v1.1.0-1",
+                "cells": [
+                  "v1.1.0-1",
+                  "2026-11-10",
+                  "5",
+                  "0",
+                  "5",
+                  "5"
+                ]
+              },
+              {
+                "tag": "v1.0.0-1",
+                "cells": [
+                  "v1.0.0-1",
+                  "2026-11-10",
+                  "146",
+                  "140",
+                  "6",
+                  "6"
+                ]
+              }
+            ]
+          }
+        ],
+        "assetLines": [
+          "app2.deb · linux · 5",
+          "app.pkg · macos · 106",
+          "app.exe · windows · 40"
+        ],
+        "empty": null
+      }
+    },
+    {
+      "name": "one-day",
+      "golden": "one-day",
+      "other": false,
+      "expect": {
+        "header": "13 downloads · 3 last 7 days · 3 last 30 days",
+        "tracking": "tracking since 2026-11-30",
+        "asOf": "as of 2026-11-30 16:00 UTC",
+        "beforeNote": "10 downloads before tracking began on 2026-11-30 (GitHub keeps no history)",
+        "toggleLabel": "Show other releases",
+        "shares": [
+          {
+            "name": "macos",
+            "total": 13,
+            "percent": 100
+          }
+        ],
+        "bars": [
+          {
+            "start": "2026-11-30",
+            "macos": 1.0,
+            "windows": 0.0,
+            "linux": 0.0,
+            "other": 0.0,
+            "total": 1.0
+          }
+        ],
+        "groups": [
+          {
+            "heading": "scratch",
+            "rows": [
+              {
+                "tag": "v1.0.0-1",
+                "cells": [
+                  "v1.0.0-1",
+                  "2026-11-10",
+                  "13",
+                  "10",
+                  "3",
+                  "3"
+                ]
+              }
+            ]
+          }
+        ],
+        "assetLines": [
+          "app.pkg · macos · 13"
+        ],
+        "empty": null
+      }
+    },
+    {
+      "name": "no-repo",
+      "golden": "no-repo",
+      "other": false,
+      "expect": {
+        "header": null,
+        "tracking": null,
+        "asOf": "not polled yet",
+        "beforeNote": null,
+        "toggleLabel": "Show other releases",
+        "shares": [],
+        "bars": [],
+        "groups": [],
+        "assetLines": [],
+        "empty": "This project has no GitHub repo, so there are no downloads to show."
+      }
+    },
+    {
+      "name": "no-releases",
+      "view": {
+        "project": "scratch",
+        "by": "day",
+        "asOfMs": "0",
+        "trackingSince": "",
+        "releases": [],
+        "buckets": [],
+        "platforms": {},
+        "hasRepo": true
+      },
+      "other": false,
+      "expect": {
+        "header": "no downloads yet",
+        "tracking": null,
+        "asOf": "not polled yet",
+        "beforeNote": null,
+        "toggleLabel": "Show other releases",
+        "shares": [],
+        "bars": [],
+        "groups": [],
+        "assetLines": [],
+        "empty": "No releases to show yet."
+      }
+    },
+    {
+      "name": "synthetic-other-shown",
+      "view": {
+        "project": "scratch",
+        "by": "day",
+        "asOfMs": "1796299200000",
+        "trackingSince": "2026-12-01",
+        "releases": [
+          {
+            "id": "1",
+            "repo": "o/r",
+            "tag": "test-data",
+            "class": "other",
+            "published": "2026-11-01",
+            "total": "20",
+            "last7d": "20",
+            "last30d": "20",
+            "assets": []
+          },
+          {
+            "id": "2",
+            "repo": "o/r",
+            "tag": "v0.9.0",
+            "class": "versioned",
+            "published": "2026-11-20",
+            "total": "1",
+            "last7d": "0",
+            "last30d": "0",
+            "beforeTracking": "1",
+            "assets": []
+          },
+          {
+            "id": "3",
+            "repo": "o/r",
+            "tag": "r3",
+            "class": "train",
+            "published": "2026-12-02",
+            "total": "4",
+            "last7d": "4",
+            "last30d": "4",
+            "train": "app",
+            "assets": []
+          }
+        ],
+        "buckets": [
+          {
+            "start": "2026-11-24",
+            "macos": "9",
+            "total": "9"
+          },
+          {
+            "start": "2026-12-01",
+            "macos": "5",
+            "windows": "5",
+            "total": "10"
+          },
+          {
+            "start": "2026-12-02",
+            "linux": "5",
+            "total": "5"
+          }
+        ],
+        "platforms": {},
+        "hasRepo": true,
+        "hiddenOther": 1,
+        "other": true,
+        "beforeTracking": "1"
+      },
+      "other": true,
+      "expect": {
+        "header": "25 downloads · 24 last 7 days · 24 last 30 days",
+        "tracking": "tracking since 2026-12-01",
+        "asOf": "as of 2026-12-03 12:00 UTC",
+        "beforeNote": "1 download before tracking began on 2026-12-01 (GitHub keeps no history)",
+        "toggleLabel": "Hide other releases",
+        "shares": [],
+        "bars": [
+          {
+            "start": "2026-12-01",
+            "macos": 0.5,
+            "windows": 0.5,
+            "linux": 0.0,
+            "other": 0.0,
+            "total": 1.0
+          },
+          {
+            "start": "2026-12-02",
+            "macos": 0.0,
+            "windows": 0.0,
+            "linux": 0.5,
+            "other": 0.0,
+            "total": 0.5
+          }
+        ],
+        "groups": [
+          {
+            "heading": "app",
+            "rows": [
+              {
+                "tag": "r3",
+                "cells": [
+                  "r3",
+                  "2026-12-02",
+                  "4",
+                  "0",
+                  "4",
+                  "4"
+                ]
+              }
+            ]
+          },
+          {
+            "heading": "Versions",
+            "rows": [
+              {
+                "tag": "v0.9.0",
+                "cells": [
+                  "v0.9.0",
+                  "2026-11-20",
+                  "1",
+                  "1",
+                  "0",
+                  "0"
+                ]
+              }
+            ]
+          },
+          {
+            "heading": "Other releases",
+            "rows": [
+              {
+                "tag": "test-data",
+                "cells": [
+                  "test-data",
+                  "2026-11-01",
+                  "20",
+                  "0",
+                  "20",
+                  "20"
+                ]
+              }
+            ]
+          }
+        ],
+        "assetLines": [],
+        "empty": null
+      }
+    },
+    {
+      "name": "synthetic-other-hidden",
+      "view": {
+        "project": "scratch",
+        "by": "day",
+        "asOfMs": "1796299200000",
+        "trackingSince": "2026-12-01",
+        "releases": [
+          {
+            "id": "2",
+            "repo": "o/r",
+            "tag": "v0.9.0",
+            "class": "versioned",
+            "published": "2026-11-20",
+            "total": "1",
+            "last7d": "0",
+            "last30d": "0",
+            "beforeTracking": "1",
+            "assets": []
+          },
+          {
+            "id": "3",
+            "repo": "o/r",
+            "tag": "r3",
+            "class": "train",
+            "published": "2026-12-02",
+            "total": "4",
+            "last7d": "4",
+            "last30d": "4",
+            "train": "app",
+            "assets": []
+          }
+        ],
+        "buckets": [
+          {
+            "start": "2026-11-24",
+            "macos": "9",
+            "total": "9"
+          },
+          {
+            "start": "2026-12-01",
+            "macos": "5",
+            "windows": "5",
+            "total": "10"
+          },
+          {
+            "start": "2026-12-02",
+            "linux": "5",
+            "total": "5"
+          }
+        ],
+        "platforms": {},
+        "hasRepo": true,
+        "hiddenOther": 1,
+        "beforeTracking": "1"
+      },
+      "other": false,
+      "expect": {
+        "header": "5 downloads · 4 last 7 days · 4 last 30 days",
+        "tracking": "tracking since 2026-12-01",
+        "asOf": "as of 2026-12-03 12:00 UTC",
+        "beforeNote": "1 download before tracking began on 2026-12-01 (GitHub keeps no history)",
+        "toggleLabel": "Show 1 other release",
+        "shares": [],
+        "bars": [
+          {
+            "start": "2026-12-01",
+            "macos": 0.5,
+            "windows": 0.5,
+            "linux": 0.0,
+            "other": 0.0,
+            "total": 1.0
+          },
+          {
+            "start": "2026-12-02",
+            "macos": 0.0,
+            "windows": 0.0,
+            "linux": 0.5,
+            "other": 0.0,
+            "total": 0.5
+          }
+        ],
+        "groups": [
+          {
+            "heading": "app",
+            "rows": [
+              {
+                "tag": "r3",
+                "cells": [
+                  "r3",
+                  "2026-12-02",
+                  "4",
+                  "0",
+                  "4",
+                  "4"
+                ]
+              }
+            ]
+          },
+          {
+            "heading": "Versions",
+            "rows": [
+              {
+                "tag": "v0.9.0",
+                "cells": [
+                  "v0.9.0",
+                  "2026-11-20",
+                  "1",
+                  "1",
+                  "0",
+                  "0"
+                ]
+              }
+            ]
+          }
+        ],
+        "assetLines": [],
+        "empty": null
+      }
+    },
+    {
+      "name": "versions-only",
+      "view": {
+        "project": "scratch",
+        "by": "month",
+        "asOfMs": "1796299200000",
+        "trackingSince": "2026-12-01",
+        "releases": [
+          {
+            "id": "2",
+            "repo": "o/r",
+            "tag": "v0.9.0",
+            "class": "versioned",
+            "published": "2026-11-20",
+            "total": "3",
+            "last7d": "3",
+            "last30d": "3",
+            "assets": []
+          }
+        ],
+        "buckets": [
+          {
+            "start": "2026-12-01",
+            "windows": "3",
+            "total": "3"
+          }
+        ],
+        "platforms": {
+          "windows": "3"
+        },
+        "hasRepo": true
+      },
+      "other": false,
+      "expect": {
+        "header": "3 downloads · 3 last 7 days · 3 last 30 days",
+        "tracking": "tracking since 2026-12-01",
+        "asOf": "as of 2026-12-03 12:00 UTC",
+        "beforeNote": null,
+        "toggleLabel": "Show other releases",
+        "shares": [
+          {
+            "name": "windows",
+            "total": 3,
+            "percent": 100
+          }
+        ],
+        "bars": [
+          {
+            "start": "2026-12-01",
+            "macos": 0.0,
+            "windows": 1.0,
+            "linux": 0.0,
+            "other": 0.0,
+            "total": 1.0
+          }
+        ],
+        "groups": [
+          {
+            "heading": null,
+            "rows": [
+              {
+                "tag": "v0.9.0",
+                "cells": [
+                  "v0.9.0",
+                  "2026-11-20",
+                  "3",
+                  "0",
+                  "3",
+                  "3"
+                ]
+              }
+            ]
+          }
+        ],
+        "assetLines": [],
+        "empty": null
+      }
+    }
+  ]
+}
