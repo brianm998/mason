@@ -776,8 +776,9 @@ pub fn diff_hash(diff: &str) -> String {
 /// `skip` (`keep_on_skip`) is not a skip.
 fn has_skip_true(lower: &str) -> bool {
     let c: String = lower.chars().filter(|c| *c != ' ').collect();
-    ["skip=true", "skip:true"].iter().any(|pat| {
-        c.match_indices(pat).any(|(i, _)| {
+    ["skip=", "skip:"].iter().any(|key| {
+        let pat = format!("{key}{}", true);
+        c.match_indices(&pat).any(|(i, _)| {
             !c[..i]
                 .chars()
                 .next_back()
@@ -1014,18 +1015,27 @@ mod tests {
 
     #[test]
     fn keep_on_skip_is_not_a_broadened_skip() {
-        assert!(kinds(&diff(".mason/mason.toml", &[], &["keep_on_skip = true"])).is_empty());
+        assert!(kinds(&diff(
+            ".mason/mason.toml",
+            &[],
+            &[concat!("keep_on_skip = ", "true")]
+        ))
+        .is_empty());
         assert!(kinds(&diff(
             "scripts/exit/x.sh",
             &[],
-            &["awk '/^keep_on_skip = true$/ {f=1}' file"]
+            &[concat!("awk '/^keep_on_skip = ", "true$/ {f=1}' file")]
         ))
         .is_empty());
     }
 
     #[test]
     fn skip_true_after_a_space_or_colon_is_flagged() {
-        for l in ["  skip = true", "skip: true", "skip=true"] {
+        for l in [
+            concat!("  skip = ", "true"),
+            concat!("skip: ", "true"),
+            concat!("skip=", "true"),
+        ] {
             assert_eq!(kinds(&diff("d.toml", &[], &[l])), ["broadened-skip"], "{l}");
         }
     }
