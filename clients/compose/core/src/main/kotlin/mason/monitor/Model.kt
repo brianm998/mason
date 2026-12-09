@@ -599,9 +599,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun zoomIn() = setScale(min(SCALE_MAX, round1(textScale + SCALE_STEP)))
     fun zoomOut() = setScale(max(SCALE_MIN, round1(textScale - SCALE_STEP)))
     fun zoomReset() = setScale(1.0)
-    fun graphBigger() = setGraphScale(TaskGraphGeometry.biggerScale(graphScale))
-    fun graphSmaller() = setGraphScale(TaskGraphGeometry.smallerScale(graphScale))
-    private fun setGraphScale(v: Double) { graphScale = v; prefs.setDouble(KEY_GRAPH_SCALE, v) }
+    fun graphBigger() = storeGraphScale(TaskGraphGeometry.biggerScale(graphScale))
+    fun graphSmaller() = storeGraphScale(TaskGraphGeometry.smallerScale(graphScale))
+    private fun storeGraphScale(v: Double) { graphScale = v; prefs.setDouble(KEY_GRAPH_SCALE, v) }
     fun toggleGraphOrientation() {
         graphVertical = !graphVertical
         prefs.setBool(KEY_GRAPH_VERTICAL, graphVertical)
