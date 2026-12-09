@@ -68,9 +68,9 @@
           }
         ],
         "assetLines": [
+          "app2.deb · linux · 5",
           "app.pkg · macos · 106",
-          "app.exe · windows · 40",
-          "app2.deb · linux · 5"
+          "app.exe · windows · 40"
         ],
         "empty": null
       }

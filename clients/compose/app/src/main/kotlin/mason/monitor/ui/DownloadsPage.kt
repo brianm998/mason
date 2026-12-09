@@ -64,7 +64,7 @@ private fun DownloadsContent(model: MonitorModel, d: Downloads, readOnly: Boolea
     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
         DownloadsRules.UNITS.forEach { u ->
             val on = u == model.downloadsBy
-            TextButton(onClick = { model.setDownloadsBy(u) }, modifier = Modifier.testTag(DownloadsRules.byId(u))) {
+            TextButton(onClick = { model.pickDownloadsBy(u) }, modifier = Modifier.testTag(DownloadsRules.byId(u))) {
                 Text(u.replaceFirstChar { it.uppercase() }, style = theme.body(if (on) FontWeight.Bold else FontWeight.Normal, if (on) theme.text else theme.accent))
             }
         }
@@ -89,7 +89,7 @@ private fun DownloadsContent(model: MonitorModel, d: Downloads, readOnly: Boolea
     }
     DownloadsRules.emptyText(d, other)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("downloads:empty")) }
     DownloadsTable(d, other, readOnly)
-    TextButton(onClick = { model.setDownloadsOther(!other) }, modifier = Modifier.testTag(DownloadsRules.OTHER_TOGGLE_ID)) {
+    TextButton(onClick = { model.pickDownloadsOther(!other) }, modifier = Modifier.testTag(DownloadsRules.OTHER_TOGGLE_ID)) {
         Text(DownloadsRules.toggleLabel(d.hidden_other, other))
     }
 }

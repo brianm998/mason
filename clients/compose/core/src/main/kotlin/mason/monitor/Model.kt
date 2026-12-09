@@ -533,14 +533,14 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         subscribe?.invoke()
     }
     /** Pick the Downloads chart's bucket width and ask the daemon for it. */
-    fun setDownloadsBy(by: String) {
+    fun pickDownloadsBy(by: String) {
         if (by !in DownloadsRules.UNITS || by == downloadsBy) return
         downloadsBy = by
         downloads = null
         subscribe?.invoke()
     }
     /** Show or hide the releases that are no train's or version's, and ask the daemon. */
-    fun setDownloadsOther(on: Boolean) {
+    fun pickDownloadsOther(on: Boolean) {
         if (on == downloadsOther) return
         downloadsOther = on
         downloads = null

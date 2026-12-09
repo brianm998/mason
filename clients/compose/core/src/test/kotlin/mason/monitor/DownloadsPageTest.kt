@@ -86,12 +86,12 @@ class DownloadsPageTest {
         assertTrue(ViewKind.DOWNLOADS in s.views)
         assertEquals("day", s.downloads_by)
         assertFalse(s.downloads_other)
-        m.setDownloadsBy("week")
-        m.setDownloadsOther(true)
+        m.pickDownloadsBy("week")
+        m.pickDownloadsOther(true)
         s = MonitorConnection.subscribeMessage(m).subscribe!!
         assertEquals("week", s.downloads_by)
         assertTrue(s.downloads_other)
-        m.setDownloadsBy("fortnight")
+        m.pickDownloadsBy("fortnight")
         assertEquals("week", m.downloadsBy)
     }
 
@@ -102,14 +102,14 @@ class DownloadsPageTest {
         val d = golden("tracked-hidden-other")
         m.apply(View(downloads = d))
         assertEquals(d, m.downloads)
-        m.setDownloadsBy("week")
+        m.pickDownloadsBy("week")
         assertNull(m.downloads)
         m.apply(View(downloads = d))
         assertNull(m.downloads)
         val w = d.copy(by_ = "week")
         m.apply(View(downloads = w))
         assertEquals(w, m.downloads)
-        m.setDownloadsOther(true)
+        m.pickDownloadsOther(true)
         m.apply(View(downloads = w))
         assertNull(m.downloads)
     }
