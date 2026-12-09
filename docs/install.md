@@ -106,6 +106,10 @@ when the API answers "credit balance is too low", the account is held until the 
 Console workspace spend limit equal to the amount so nothing is charged by accident. `mason doctor`
 reminds you when a Claude subscription account has no credits account.
 
+After any edit of `providers.toml` by hand (a new `env_file` or `cycle_day`, a changed `priority`,
+`warn_at` or `overage`), run `mason provider reload`. It reads the file again and applies it with no
+restart; a file the parser refuses is reported and nothing changes.
+
 ## Reaching the daemon away from home (Tailscale)
 
 A phone paired on the home Wi-Fi finds the daemon as `<host>.local` (mDNS), which works only on that network. To check from elsewhere, put the Mac and the phone on a private overlay network such as Tailscale. Nothing is forwarded from your router and the daemon is never on the internet.

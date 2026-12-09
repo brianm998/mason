@@ -50,7 +50,7 @@ pub fn run(mut rest: Vec<String>, config_dir: &Path, data_dir: &Path) -> i32 {
         };
     }
     if rest.first().map(String::as_str) != Some("test") {
-        eprintln!("error: provider what? test or bench\n\n{COMMANDS}");
+        eprintln!("error: provider what? test, bench, list, adapters, order, add, remove, reload, pause or resume\n\n{COMMANDS}");
         return 1;
     }
     rest.remove(0);

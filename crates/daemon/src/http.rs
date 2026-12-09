@@ -5069,6 +5069,19 @@ async fn providers_add(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> 
     Ok(Json(v))
 }
 
+/// `POST /providers/reload`: read `providers.toml` again after an edit by hand.
+async fn providers_reload(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    let who = account_actor(&d, &Value::Null);
+    let d2 = d.clone();
+    let n = d
+        .pool
+        .run(move || crate::provider_api::reload_as(&d2, &who))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(json!({"reloaded": n})))
+}
+
 async fn providers_remove(
     Shared(d): Shared<Arc<Daemon>>,
     axum::extract::Path(name): axum::extract::Path<String>,
@@ -6647,6 +6660,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/providers", get(providers_list).post(providers_add))
         .route("/providers/adapters", get(providers_adapters))
         .route("/providers/order", post(providers_order))
+        .route("/providers/reload", post(providers_reload))
         .route("/providers/{name}", axum::routing::delete(providers_remove))
         .route(
             "/providers/{name}/test",

@@ -167,6 +167,7 @@ mod provider_api;
 mod provider_fields;
 mod provider_move;
 mod provider_pause;
+mod provider_reload;
 mod provider_stats;
 mod proxy;
 mod pty;

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `mason provider list|order|add|remove|adapters` (task 1647): the Providers screen's API from
+//! `mason provider list|order|add|remove|reload|adapters` (task 1647): the Providers screen's API from
 //! the command line. `provider test`, `pause` and `resume` live elsewhere.
 
 use crate::client::Daemon;
 use serde_json::{json, Map, Value};
 
-pub const COMMANDS: &str = "provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME";
+pub const COMMANDS: &str = "provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload";
 
 /// The settings `add` takes as `--key value` (underscores or hyphens), and how each is typed.
 const KEYS: &[(&str, Kind)] = &[
@@ -139,6 +139,12 @@ fn adapters_text(r: &Value) -> String {
     out
 }
 
+/// `reloaded N accounts`.
+fn reload_text(r: &Value) -> String {
+    let n = r["reloaded"].as_u64().unwrap_or(0);
+    format!("reloaded {n} account{}", if n == 1 { "" } else { "s" })
+}
+
 /// Run one of the subcommands; `rest` is what follows `provider`. Returns the exit code.
 pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, String> {
     let sub = rest.remove(0);
@@ -207,6 +213,17 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 println!("removed {name}");
             }
         }
+        "reload" => {
+            if let Some(x) = rest.first() {
+                return Err(format!("unexpected argument {x:?}"));
+            }
+            let r = call("POST", "/providers/reload", Some(&json!({})))?;
+            if json_out {
+                println!("{r:#}");
+            } else {
+                println!("{}", reload_text(&r));
+            }
+        }
         other => return Err(format!("provider {other}?\n  {COMMANDS}")),
     }
     Ok(0)
@@ -236,6 +253,12 @@ mod tests {
             b,
             json!({"name": "fake", "adapter": "claude", "billing": "free", "sessions": 2, "warn_at": 0.5})
         );
+    }
+
+    #[test]
+    fn reload_reports_the_count_and_takes_no_argument() {
+        assert_eq!(reload_text(&json!({"reloaded": 3})), "reloaded 3 accounts");
+        assert_eq!(reload_text(&json!({"reloaded": 1})), "reloaded 1 account");
     }
 
     #[test]
