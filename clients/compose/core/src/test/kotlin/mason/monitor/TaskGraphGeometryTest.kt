@@ -88,7 +88,8 @@ class TaskGraphGeometryTest {
         // An arc ends on the blocker's top, the wings behind the tip.
         val a = g.edge(blocker, g.cardRect(3, 0), arc = true)
         assertEquals(GPoint(blocker.midX, blocker.minY), a.end)
-        assertTrue(a.wingA.y < blocker.minY && a.wingB.y < blocker.minY, "arc wings are above the card")
+        // The curve arrives from the waiting task's side (right), so the wings trail to the right of the tip.
+        assertTrue(a.wingA.x > a.end.x && a.wingB.x > a.end.x, "arc wings trail behind the tip")
         // A straight tip's wings lie back along the line, away from the blocker.
         assertTrue(l.wingA.x > l.end.x && l.wingB.x > l.end.x)
     }
