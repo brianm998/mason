@@ -166,6 +166,9 @@ pub struct Task {
     pub explored: bool,
     /// Unlanded blockers. A queued task with any is held.
     pub blockers: BTreeSet<TaskId>,
+    /// Every task it was filed or made to wait for, landed ones included (`blockers` drops a
+    /// blocker once it lands). For display only.
+    pub needed: BTreeSet<TaskId>,
     pub not_before: Option<Timestamp>,
     pub paused: bool,
     /// Failures charged to the task. A request to explore again charges none.

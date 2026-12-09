@@ -138,7 +138,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
         .filter_map(|gt| {
             let t = ctx.w.tasks.get(&gt.id)?;
             let needs = t
-                .blockers
+                .needed
                 .iter()
                 .map(|b| match ctx.w.tasks.get(b) {
                     None => GraphNeed {

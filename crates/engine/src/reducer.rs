@@ -96,6 +96,7 @@ fn file_task(
         landed: None,
         explored,
         blockers: blockers.iter().copied().collect(),
+        needed: blockers.iter().copied().collect(),
         not_before,
         paused: false,
         failures: 0,
@@ -1010,6 +1011,11 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 .expect("exists")
                 .blockers
                 .insert(*blocker);
+            w.tasks
+                .get_mut(task)
+                .expect("exists")
+                .needed
+                .insert(*blocker);
         }
         E::BlockerRemoved { task, blocker } => {
             // A task already past queued is not pulled back: its blockers were
@@ -1022,6 +1028,11 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 .get_mut(task)
                 .expect("exists")
                 .blockers
+                .remove(blocker);
+            w.tasks
+                .get_mut(task)
+                .expect("exists")
+                .needed
                 .remove(blocker);
         }
         E::BlockersChanged {
@@ -1043,15 +1054,22 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             }
             // Change in place, and put the blockers back if a cycle refuses part-way.
             let saved = get(w, *task)?.blockers.clone();
+            let saved_needed = get(w, *task)?.needed.clone();
             for r in released {
-                w.tasks.get_mut(task).expect("exists").blockers.remove(r);
+                let t = w.tasks.get_mut(task).expect("exists");
+                t.blockers.remove(r);
+                t.needed.remove(r);
             }
             for a in added {
                 if let Some(path) = would_cycle(w, *task, *a) {
-                    w.tasks.get_mut(task).expect("exists").blockers = saved;
+                    let t = w.tasks.get_mut(task).expect("exists");
+                    t.blockers = saved;
+                    t.needed = saved_needed;
                     return Err(ReduceError::BlockerCycle(path));
                 }
-                w.tasks.get_mut(task).expect("exists").blockers.insert(*a);
+                let t = w.tasks.get_mut(task).expect("exists");
+                t.blockers.insert(*a);
+                t.needed.insert(*a);
             }
         }
         E::Reopened { task, to_step, .. } => {
