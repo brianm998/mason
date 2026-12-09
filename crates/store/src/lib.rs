@@ -5744,6 +5744,38 @@ impl Store {
         })
     }
 
+    /// Every attempt of one task, oldest first.
+    pub fn usage_runs_of_task(&self, task: u64) -> Result<Vec<UsageRun>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT attempt, task, project, step, account, model, input, output, cache_read, \
+                 cache_create, cost_usd, at, adapter, duration_ms FROM usage_runs WHERE task = ?1 ORDER BY at, attempt",
+            )?;
+            let u = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<Option<u64>> {
+                Ok(r.get::<_, Option<i64>>(i)?.map(|x| x as u64))
+            };
+            let rows = st.query_map(params![task as i64], |r| {
+                Ok(UsageRun {
+                    attempt: r.get(0)?,
+                    task: r.get::<_, i64>(1)? as u64,
+                    project: r.get(2)?,
+                    step: r.get(3)?,
+                    account: r.get(4)?,
+                    model: r.get(5)?,
+                    input: u(r, 6)?,
+                    output: u(r, 7)?,
+                    cache_read: u(r, 8)?,
+                    cache_create: u(r, 9)?,
+                    cost_usd: r.get(10)?,
+                    at: r.get::<_, i64>(11)? as u64,
+                    adapter: r.get(12)?,
+                    duration_ms: r.get::<_, i64>(13)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     /// Store one session's context figures. A second write for the same attempt and
     /// session (the journal read again after a restart, or the session resumed) keeps
     /// the larger peak, window and compaction count, so nothing is counted twice.

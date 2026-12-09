@@ -6332,6 +6332,10 @@ fn agent_job(c: &Ctx) {
             c.state
         ));
     };
+    // The task's budget (task 2171): at a limit no further session starts.
+    if crate::task_budget::hold_if_over(c) {
+        return;
+    }
     let conflicts = match prepare(c) {
         Ok(conflicts) => conflicts,
         Err(why) => return c.fail(why),

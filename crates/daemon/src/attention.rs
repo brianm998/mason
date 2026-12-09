@@ -368,6 +368,13 @@ fn answer_inner(
                 .into(),
         ));
     }
+    // The per-task budget card (task 2171) is the owner's: neither triage nor the clock answers.
+    if actor != Actor::Owner && card.key == crate::task_budget::KEY {
+        return Err((
+            403,
+            "the per-task budget card is the owner's to answer".into(),
+        ));
+    }
     if actor == Actor::Triage {
         triage_may_answer(&card, &text, diagnosis.as_ref(), picked)?;
     }
@@ -473,6 +480,30 @@ fn answer_inner(
             }
             intervened(d);
             return Ok(stored);
+        }
+    }
+    // The per-task budget card: "cancel" cancels; any other answer raises the limit and the
+    // task resumes in the category it was held in.
+    if crate::task_budget::pending(d, task, &card.key) {
+        if picked == Some(crate::task_budget::CANCEL_OPTION) {
+            record(d, &card.ask);
+            d.emit(EventKind::Canceled {
+                task,
+                delete_branch: false,
+            })
+            .map_err(|e| match e {
+                StoreError::Rejected(r) => (409, format!("not allowed: {r:?}")),
+                other => (500, other.to_string()),
+            })?;
+            crate::task_budget::released(d, task);
+            intervened(d);
+            return Ok(stored);
+        }
+        if crate::task_budget::raised(d, task).as_deref() == Some("Exploring") {
+            step = def
+                .first_in(State::Exploring)
+                .map(|s| s.name.clone())
+                .unwrap_or(step);
         }
     }
     record(d, &card.ask);

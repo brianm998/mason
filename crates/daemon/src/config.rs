@@ -136,6 +136,8 @@ pub struct DaemonConfig {
     pub idle_end_h: u64,
     /// The pipeline health check (`[health]` in `daemon.toml`, s432).
     pub health: HealthCfg,
+    /// The per-task LLM budget (`[task_budget]` in `daemon.toml`, task 2171).
+    pub task_budget: TaskBudgetCfg,
     /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
     /// second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.
     pub second_stage: bool,
@@ -1456,6 +1458,64 @@ pub fn load_health(config_dir: &std::path::Path) -> Result<Option<HealthCfg>, St
     }
 }
 
+/// `[task_budget]` in `daemon.toml` (task 2171): what one task's sessions may use, all its
+/// steps, accounts and adapters together, before it is held for the owner. 0 turns a limit off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskBudgetCfg {
+    pub max_sessions: u64,
+    /// Input + cache writes + output.
+    pub max_fresh_tokens: u64,
+    /// Fresh tokens and cache reads.
+    pub max_total_tokens: u64,
+}
+
+impl Default for TaskBudgetCfg {
+    fn default() -> TaskBudgetCfg {
+        TaskBudgetCfg {
+            max_sessions: 50,
+            max_fresh_tokens: 5_000_000,
+            max_total_tokens: 120_000_000,
+        }
+    }
+}
+
+/// `[task_budget]`: `max_sessions`, `max_fresh_tokens`, `max_total_tokens`, whole numbers.
+pub fn parse_task_budget(text: &str) -> Result<Option<TaskBudgetCfg>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("task_budget") else {
+        return Ok(None);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [task_budget] must be a table")?;
+    let mut c = TaskBudgetCfg::default();
+    for (k, v) in t.iter() {
+        let n = v
+            .as_integer()
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| format!("daemon.toml: task_budget.{k} must be a whole number"))?;
+        match k {
+            "max_sessions" => c.max_sessions = n,
+            "max_fresh_tokens" => c.max_fresh_tokens = n,
+            "max_total_tokens" => c.max_total_tokens = n,
+            other => {
+                return Err(format!(
+                    "daemon.toml: task_budget.{other} is not a known key"
+                ))
+            }
+        }
+    }
+    Ok(Some(c))
+}
+
+pub fn load_task_budget(config_dir: &std::path::Path) -> Result<Option<TaskBudgetCfg>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_task_budget(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 /// `[recovery] second_stage = true` in `daemon.toml` (task 1713); absent means off.
 pub fn parse_second_stage(text: &str) -> Result<bool, String> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
@@ -1665,6 +1725,7 @@ impl DaemonConfig {
                 .unwrap_or_else(|_| "owner".into())],
             idle_end_h: DEFAULT_IDLE_END_H,
             health: HealthCfg::default(),
+            task_budget: TaskBudgetCfg::default(),
             second_stage: false,
             move_after_ms: None,
             onboarding: OnboardingCfg::default(),
