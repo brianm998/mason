@@ -65,6 +65,7 @@ struct ReleaseBuildPage: View {
             }
             if v.artifacts.isEmpty { Text("None yet.").font(theme.small()).foregroundStyle(theme.muted) }
         }
+        downloads(v)
         notes(v)
         draft(v)
         history(v)
@@ -96,6 +97,32 @@ struct ReleaseBuildPage: View {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, l in Text(l).font(theme.small()).foregroundStyle(theme.muted) }
         }
         .accessibilityIdentifier(ReleaseBuild.id("log"))
+    }
+
+    @ViewBuilder private func downloads(_ v: Mason_V1_ReleaseView) -> some View {
+        switch ReleaseBuild.downloadsState(v) {
+        case .hidden: EmptyView()
+        case .notPublic:
+            block("Downloads") {
+                Text(ReleaseBuild.notPublicText).font(theme.body()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier(ReleaseBuild.id("downloads-not-public"))
+            }
+            .accessibilityIdentifier(ReleaseBuild.id("downloads"))
+        case .shown(let greyed):
+            let d = v.downloads
+            block("Downloads") {
+                Text(ReleaseBuild.downloadsLine(d)).font(theme.body(.semibold)).accessibilityIdentifier(ReleaseBuild.id("downloads-total"))
+                ForEach(d.assets, id: \.id) { a in
+                    Text(ReleaseBuild.assetLine(a)).font(theme.body())
+                        .accessibilityIdentifier(ReleaseBuild.id("downloads-asset:\(a.id)"))
+                }
+                DownloadsChart(bars: ReleaseBuild.downloadBars(d), id: ReleaseBuild.id("downloads-chart"), greyed: greyed)
+                Button(ReleaseBuild.downloadsLinkText(v)) { model.go(.downloads) }.buttonStyle(.plain).font(theme.body())
+                    .accessibilityIdentifier(ReleaseBuild.id("downloads-link"))
+            }
+            .foregroundStyle(greyed ? theme.muted : theme.text)
+            .accessibilityIdentifier(ReleaseBuild.id("downloads"))
+        }
     }
 
     @ViewBuilder private func notes(_ v: Mason_V1_ReleaseView) -> some View {

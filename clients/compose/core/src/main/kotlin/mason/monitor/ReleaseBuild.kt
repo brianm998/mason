@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import mason.v1.BuildDownloads
 import mason.v1.Command
+import mason.v1.DownloadAsset
 import mason.v1.ReleaseCommand
 import mason.v1.ReleaseRunView
 import mason.v1.ReleaseStepView
@@ -133,6 +135,51 @@ object ReleaseBuild {
             "b${(m["build"] as? Number)?.toLong() ?: 0} ${m["tag"] as? String ?: ""}"
         }
     }
+
+    // ---- downloads (D7) ----
+
+    /** What the Downloads block of the page shows. */
+    sealed class DownloadsState {
+        /** No block: no GitHub repo, a failed build, or nothing known. */
+        object Hidden : DownloadsState()
+        /** A draft: only the owner's own fetches count, so no counts are shown. */
+        object NotPublic : DownloadsState()
+        /** Counts shown; greyed for a superseded or discarded build. */
+        data class Shown(val greyed: Boolean) : DownloadsState()
+    }
+
+    const val NOT_PUBLIC_TEXT = "Not public yet"
+
+    fun downloadsState(visibility: String, hasDownloads: Boolean): DownloadsState = when {
+        !hasDownloads -> DownloadsState.Hidden
+        visibility == "draft" -> DownloadsState.NotPublic
+        visibility == "public" -> DownloadsState.Shown(false)
+        visibility == "superseded" || visibility == "discarded" -> DownloadsState.Shown(true)
+        else -> DownloadsState.Hidden
+    }
+
+    fun downloadsState(v: ReleaseView): DownloadsState = downloadsState(v.visibility, v.downloads != null)
+
+    /** "146 downloads", "1 download", "no downloads yet". */
+    fun downloadsLine(d: BuildDownloads): String = when (d.total) {
+        0L -> "no downloads yet"
+        1L -> "1 download"
+        else -> "${d.total} downloads"
+    }
+
+    /** "app.pkg · macos · 106". */
+    fun assetLine(a: DownloadAsset): String = "${a.name} · ${a.platform} · ${a.total}"
+
+    /** The Day / Week / Month bars: no platform split, a build has none per period. */
+    fun downloadBars(d: BuildDownloads): List<DownloadsRules.Bar> {
+        val rows = listOf("Day" to d.day_total, "Week" to d.week_total, "Month" to d.month_total)
+        val top = rows.maxOf { it.second }.toDouble()
+        return rows.map { (name, n) ->
+            DownloadsRules.Bar(name, 0.0, 0.0, 0.0, 0.0, if (top > 0) n / top else 0.0, "$name: $n ${if (n == 1L) "download" else "downloads"}")
+        }
+    }
+
+    fun downloadsLinkText(v: ReleaseView): String = "Downloads for ${v.project}"
 
     fun id(name: String) = "release-build:$name"
 }

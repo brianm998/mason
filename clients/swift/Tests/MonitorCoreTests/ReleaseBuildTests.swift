@@ -97,4 +97,42 @@ final class ReleaseBuildTests: XCTestCase {
         m.apply(v)
         XCTAssertEqual(m.releaseBuild?.id, 2)
     }
+
+    // MARK: downloads (D7), against schemas/golden/downloads/build-assets.json
+
+    static func downloadsView() throws -> Mason_V1_ReleaseView {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../schemas/golden/downloads/build-assets.json").standardized
+        let all = try JSONSerialization.jsonObject(with: Data(contentsOf: root)) as! [String: Any]
+        let v = try Mason_V1_View(jsonUTF8Data: JSONSerialization.data(withJSONObject: all["release"]!))
+        guard case .release(let r)? = v.body else { throw NSError(domain: "golden", code: 1) }
+        return r
+    }
+
+    func testBuildDownloadsReadFromTheGolden() throws {
+        var v = try Self.downloadsView()
+        XCTAssertEqual(ReleaseBuild.downloadsState(v), .notPublic)
+        XCTAssertEqual(ReleaseBuild.downloadsLine(v.downloads), "146 downloads")
+        XCTAssertEqual(v.downloads.assets.map(ReleaseBuild.assetLine), ["app.exe · windows · 40", "app.pkg · macos · 106"])
+        XCTAssertEqual(ReleaseBuild.downloadBars(v.downloads).map(\.start), ["Day", "Week", "Month"])
+        XCTAssertEqual(ReleaseBuild.downloadBars(v.downloads).map(\.total), [0, 1, 1])
+        XCTAssertEqual(ReleaseBuild.downloadBars(v.downloads)[1].tip, "Week: 6 downloads")
+        v.visibility = "public"
+        XCTAssertEqual(ReleaseBuild.downloadsState(v), .shown(greyed: false))
+        v.visibility = "superseded"
+        XCTAssertEqual(ReleaseBuild.downloadsState(v), .shown(greyed: true))
+        v.visibility = "discarded"
+        XCTAssertEqual(ReleaseBuild.downloadsState(v), .shown(greyed: true))
+    }
+
+    func testDownloadsStateHidesWhatHasNoCounts() {
+        XCTAssertEqual(ReleaseBuild.downloadsState(visibility: "failed", hasDownloads: true), .hidden)
+        XCTAssertEqual(ReleaseBuild.downloadsState(visibility: "public", hasDownloads: false), .hidden)
+        XCTAssertEqual(ReleaseBuild.downloadsState(visibility: "draft", hasDownloads: false), .hidden)
+        var d = Mason_V1_BuildDownloads()
+        XCTAssertEqual(ReleaseBuild.downloadsLine(d), "no downloads yet")
+        d.total = 1
+        XCTAssertEqual(ReleaseBuild.downloadsLine(d), "1 download")
+        XCTAssertEqual(ReleaseBuild.downloadBars(d).map(\.total), [0, 0, 0])
+    }
 }

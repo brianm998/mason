@@ -65,4 +65,26 @@ final class ReleaseBuildPageTests: XCTestCase {
         XCTAssertEqual(ReleaseBuild.id("cleanup"), "release-build:cleanup")
         XCTAssertEqual(ReleaseBuild.Action.retry.rawValue, "retry")
     }
+
+    private func downloadsModel(_ visibility: String) throws -> (MonitorModel, UInt64) {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../schemas/golden/downloads/build-assets.json").standardized
+        let all = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        let v = try Mason_V1_View(jsonUTF8Data: JSONSerialization.data(withJSONObject: all["release"]!))
+        guard case .release(var r)? = v.body else { throw NSError(domain: "golden", code: 1) }
+        r.visibility = visibility
+        let m = MonitorModel()
+        m.project = "scratch"
+        m.releaseBuild = r
+        return (m, r.id)
+    }
+
+    func testDownloadsDrawForEveryVisibility() throws {
+        for vis in ["draft", "public", "superseded", "discarded", "failed"] {
+            let (m, id) = try downloadsModel(vis)
+            XCTAssertTrue(draws(ReleaseBuildPage(model: m, id: id)), vis)
+            XCTAssertTrue(draws(ReleaseBuildPage(model: m, id: id, readOnly: true)), vis)
+        }
+        XCTAssertEqual(ReleaseBuild.id("downloads-asset:1"), "release-build:downloads-asset:1")
+    }
 }
