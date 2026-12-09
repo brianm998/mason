@@ -1084,6 +1084,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** A pushed `SessionUpdate`: rows by id, the live text, the turn's state. */
     private fun applySessionUpdate(u: SessionUpdate) {
+        newProjectObserve(u)
         val t = ownerSession ?: return
         if (u.session != ownerSessionDialog) return
         val applied = t.apply(u)
@@ -1249,6 +1250,16 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     fun closeAddProject() { addProject = null }
+
+    // ---- New Project (desktop monitors only; the logic is in NewProject.kt) ----
+
+    /** The New Project wizard's state; null before a session is started. Kept while the window is closed. */
+    var newProject by mutableStateOf<NewProjectState?>(null)
+        internal set
+
+    /** Whether the New Project window is shown. */
+    var newProjectWindow by mutableStateOf(false)
+        internal set
 
     /** Ask the daemon for the plan for the wizard's path and answers. */
     fun addProjectPlan() {
@@ -1666,6 +1677,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             handleReleaseCleanup(r)
             if (r.id.startsWith("publish:") && r.ok) publishPreview = PublishPreview.parse(r.json)
             if (r.id.startsWith("onboard-")) onboardingResult(r)
+            if (r.id.startsWith("np-")) newProjectResult(r)
             if (r.id.startsWith("prov-")) providersResult(r)
             onResult?.invoke(r)
         }

@@ -97,9 +97,26 @@ fun main(args: Array<String>) = application {
                     enabled = model.canAct,
                     onClick = { model.openAddProject() },
                 )
+                Item(
+                    NewProjectWords.menuItem,
+                    enabled = model.canStartNewProject,
+                    onClick = { model.openNewProjectWindow() },
+                )
             }
         }
         RootView(model)
+    }
+    // The New Project wizard is a window of its own; closing it keeps the session open.
+    if (model.newProjectWindow) {
+        Window(
+            onCloseRequest = { model.closeNewProjectWindow() },
+            title = NewProjectWords.title,
+            state = rememberWindowState(width = 1180.dp, height = 780.dp),
+        ) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                mason.monitor.ui.LocalTheme provides mason.monitor.ui.Theme(androidx.compose.foundation.isSystemInDarkTheme(), model.textScale),
+            ) { mason.monitor.ui.NewProjectWindow(model) }
+        }
     }
 }
 
