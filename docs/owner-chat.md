@@ -42,6 +42,11 @@ mode 0600 or stricter, content never read), `env:<NAME>`, `host_token:<provider>
 refused until every step with a check has passed or been skipped. The owner's messages in the dialog
 go to the same session, with the steps and their last check results as context.
 
+## New Project from the terminal
+
+`mason new` runs the whole New Project flow in a terminal, with the same session and endpoints.
+See [new-project.md](new-project.md).
+
 ## What the agent may not do
 
 - It never runs the steps. MASON does not run them either: nothing in this path executes a command
