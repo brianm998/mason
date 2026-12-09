@@ -5471,6 +5471,7 @@ fn run_exit_beside(
     tree: &Tree,
 ) -> SuiteRun {
     let needs = run_needs(&c.def, &c.step, suite);
+    let covered_needs = needs.amounts.clone();
     let mut who = who.clone();
     who.env = held_env(c, &needs);
     who.env.push((TESTS_ALREADY_RAN_ENV.into(), "1".into()));
@@ -5501,6 +5502,9 @@ fn run_exit_beside(
     };
     who.cover.giver = lease.as_ref().map(|l| l.giver());
     who.cover.runners = lease.as_ref().and_then(|l| l.granted_runners());
+    who.cover.covered = lease
+        .as_ref()
+        .is_some_and(|l| l.shortfall(&covered_needs).is_empty());
     let ran = run_suite(
         &who,
         &c.project.path,
@@ -6189,6 +6193,12 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             let held = c.lease.lock().unwrap_or_else(|e| e.into_inner());
             who.cover.giver = held.as_ref().map(|l| l.giver());
             who.cover.runners = held.as_ref().and_then(|l| l.granted_runners());
+            // A step lease that holds the suite's needs covers a fallback run here: it must not
+            // queue for the same slots again (#2163).
+            let wanted = run_needs(&c.def, &c.step, &suite);
+            who.cover.covered = held
+                .as_ref()
+                .is_some_and(|l| l.shortfall(&wanted.amounts).is_empty());
         }
         // The exit scripts leave out the cargo parts that this step's cargo suite ran (#1291).
         // The cargo suite itself also runs the cargo-only scripts' lines when exit scripts run
