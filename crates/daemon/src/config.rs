@@ -3334,11 +3334,52 @@ pub const FIXED_KEYS: &[&str] = &["path", "base", "remote", "self"];
 /// The top-level keys (tables included) whose text differs between two
 /// registration files, sorted. Text that does not parse counts as empty.
 pub fn changed_keys(old: &str, new: &str) -> Vec<String> {
+    fn flat_value(v: &toml_edit::Value, path: &str, out: &mut String) {
+        match v {
+            toml_edit::Value::InlineTable(t) => {
+                out.push_str(&format!("{path}={{}}\n"));
+                for (k, v) in t.iter() {
+                    flat_value(v, &format!("{path}.{k}"), out);
+                }
+            }
+            toml_edit::Value::Array(a) => {
+                out.push_str(&format!("{path}=[{}]\n", a.len()));
+                for (i, v) in a.iter().enumerate() {
+                    flat_value(v, &format!("{path}[{i}]"), out);
+                }
+            }
+            other => out.push_str(&format!("{path}={}\n", other.to_string().trim())),
+        }
+    }
+    fn flat(item: &toml_edit::Item, path: &str, out: &mut String) {
+        match item {
+            toml_edit::Item::Table(t) => {
+                out.push_str(&format!("{path}={{}}\n"));
+                for (k, v) in t.iter() {
+                    flat(v, &format!("{path}.{k}"), out);
+                }
+            }
+            toml_edit::Item::ArrayOfTables(a) => {
+                out.push_str(&format!("{path}=[[{}]]\n", a.len()));
+                for (i, t) in a.iter().enumerate() {
+                    for (k, v) in t.iter() {
+                        flat(v, &format!("{path}[{i}].{k}"), out);
+                    }
+                }
+            }
+            toml_edit::Item::Value(v) => flat_value(v, path, out),
+            toml_edit::Item::None => {}
+        }
+    }
     let map = |t: &str| -> std::collections::BTreeMap<String, String> {
         t.parse::<DocumentMut>()
             .map(|d| {
                 d.iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string().trim().to_string()))
+                    .map(|(k, v)| {
+                        let mut s = String::new();
+                        flat(v, k, &mut s);
+                        (k.to_string(), s)
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -3431,6 +3472,22 @@ mod tests {
     }
 
     use super::*;
+
+    const SCHED: &str = "name = \"p\"\n[schedule.a]\nkind = \"command\"\ncommand = \"one\"\n[provider.claude.light]\nmodel = \"m\"\n[self]\nx = 1\n";
+
+    #[test]
+    fn changed_keys_sees_edits_inside_sub_tables() {
+        assert!(changed_keys(SCHED, SCHED).is_empty());
+        let edit = SCHED.replace("\"one\"", "\"two\"");
+        assert_eq!(changed_keys(SCHED, &edit), vec!["schedule"]);
+        let added = format!("{SCHED}[schedule.b]\ncommand = \"x\"\n");
+        assert_eq!(changed_keys(SCHED, &added), vec!["schedule"]);
+        assert_eq!(changed_keys(&added, SCHED), vec!["schedule"]);
+        let light = SCHED.replace("\"m\"", "\"n\"");
+        assert_eq!(changed_keys(SCHED, &light), vec!["provider"]);
+        let own = SCHED.replace("x = 1", "x = 2");
+        assert_eq!(changed_keys(SCHED, &own), vec!["self"]);
+    }
 
     #[test]
     fn a_minimal_project_parses_with_defaults() {
