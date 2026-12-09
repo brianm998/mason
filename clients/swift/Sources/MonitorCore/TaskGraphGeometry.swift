@@ -231,7 +231,8 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public func zoneRect(first: Int, last: Int) -> CGRect {
         let a = cardRect(slot: first, lane: 0), b = cardRect(slot: last, lane: 0)
         if vertical {
-            return CGRect(x: Self.margin, y: a.minY, width: headingColumnWidthScaled, height: b.maxY - a.minY)
+            return CGRect(x: Self.margin, y: a.minY, width: headingColumnWidthScaled,
+                          height: b.minY + max(cardH, headingBlockHeight) - a.minY)
         }
         return CGRect(x: a.minX, y: Self.margin, width: b.maxX - a.minX, height: headingBlockHeight)
     }

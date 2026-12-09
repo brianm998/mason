@@ -249,7 +249,7 @@ data class TaskGraphGeometry(
     fun zoneRect(first: Int, last: Int): GRect {
         val a = cardRect(first, 0)
         val b = cardRect(last, 0)
-        return if (vertical) GRect(MARGIN, a.minY, headingColumnWidth, b.maxY - a.minY)
+        return if (vertical) GRect(MARGIN, a.minY, headingColumnWidth, b.minY + max(cardHeight, headingBlockHeight) - a.minY)
         else GRect(a.minX, MARGIN, b.maxX - a.minX, headingBlockHeight)
     }
 
