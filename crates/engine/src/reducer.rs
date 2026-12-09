@@ -843,7 +843,18 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 .ok_or(ReduceError::StaleAnswer)?
                 .answer = Some(answer.clone());
             w.tasks.get_mut(task).expect("exists").decision = None;
-            w.enter(*task, S::Developing, step, fx);
+            // A step the task has run as an exploring step is entered as one (the owner
+            // reopened an explorer's close); anything else resumes developing.
+            let target = if !step.is_empty()
+                && w.step_runs
+                    .values()
+                    .any(|r| r.task == *task && r.step == S::Exploring && r.name == *step)
+            {
+                S::Exploring
+            } else {
+                S::Developing
+            };
+            w.enter(*task, target, step, fx);
         }
         E::ReviewCapAccepted {
             task,

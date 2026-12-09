@@ -31,10 +31,19 @@ pub fn dead_blockers(w: &World, t: &Task) -> Vec<(TaskId, State)> {
     }
     t.blockers
         .iter()
-        .filter_map(|b| w.tasks.get(b).map(|x| (*b, x.state)))
-        .filter(|(_, s)| is_dead(*s))
+        .filter_map(|b| w.tasks.get(b).map(|x| (*b, x.state, x.state_entered_at.0)))
+        .filter(|(_, s, since)| {
+            is_dead(*s)
+                || (matches!(s, State::Deferred | State::NeedsAttention)
+                    && w.now.0.saturating_sub(*since) > STUCK_BLOCKER_MS)
+        })
+        .map(|(b, s, _)| (b, s))
         .collect()
 }
+
+/// How long a blocker may sit deferred or waiting for the owner before it counts as one that
+/// will not land by itself.
+pub const STUCK_BLOCKER_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The queued tasks that wait on `id`, directly or through other tasks that are themselves
 /// waiting (`--after` or tracker blockers), ascending. A canceled, failed or finished task
@@ -143,7 +152,7 @@ pub fn alert_text(w: &World, t: &Task) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Task #{} is held: its blocker {} was canceled or failed and will not land by itself. Free it with {}",
+        "Task #{} is held: its blocker {} was canceled, failed, or has waited a day for the owner, and will not land by itself. Free it with {}",
         t.id.0,
         names(&dead),
         fix_commands(t.id, &dead)
