@@ -6,7 +6,7 @@
 use crate::views::{is_waiting, sort_queued, Ctx};
 use mason_core::task_graph::{self, GraphTask};
 use mason_core::{State, TaskId};
-use mason_protocol::{GraphEdge, GraphNode, GraphZone, TaskGraphView};
+use mason_protocol::{GraphBand, GraphEdge, GraphNode, GraphZone, TaskGraphView};
 use std::collections::HashMap;
 
 /// The graph of the tasks of `project` (empty: all), within the subscription's `Ctx::projects`.
@@ -125,6 +125,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                     _ => 0,
                 },
                 blockers: t.blockers.iter().copied().collect(),
+                priority: t.priority,
                 stuck: stuck.get(&t.id.0).cloned(),
                 text,
                 step: t.step.clone(),
@@ -146,6 +147,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 state: mason_store::state_name(n.state).to_string(),
                 slot: n.slot,
                 lane: n.lane,
+                priority: n.priority.graph_name().to_string(),
                 status: n.status.name().to_string(),
                 status_text: n.text.clone(),
                 step: n.step.clone(),
@@ -170,7 +172,18 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 count: z.count,
             })
             .collect(),
+        bands: g
+            .bands
+            .iter()
+            .map(|b| GraphBand {
+                priority: b.priority.graph_name().to_string(),
+                first_lane: b.first_lane,
+                last_lane: b.last_lane,
+                count: b.count,
+            })
+            .collect(),
         hidden_history: g.hidden_history,
+        landed_count: g.landed_count,
     }
 }
 
