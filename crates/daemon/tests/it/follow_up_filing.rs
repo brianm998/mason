@@ -5,7 +5,6 @@
 //! it twice files one.
 
 use crate::support::lw::*;
-use crate::support::*;
 use mason_core::*;
 use mason_daemon::proposals;
 
