@@ -23,6 +23,7 @@ object SectionPages {
         "needs_attention" -> "Needs you"
         "proposed" -> "Proposed"
         "failed" -> "Failed"
+        "intake" -> "Intake"
         else -> LandingPages.title(name)
     }
 

@@ -33,6 +33,8 @@ import mason.monitor.topBarMascot
 import mason.monitor.topBarMascotTooltip
 import mason.monitor.topBarMascotClicked
 import mason.monitor.MonitorModel
+import mason.monitor.Page
+import mason.monitor.intakeCount
 import mason.monitor.NoticeAction
 import mason.monitor.NoticeText
 import kotlinx.coroutines.delay
@@ -147,6 +149,7 @@ private fun TopBarRow(
         val tiles = buildList<@Composable () -> Unit> {
             model.header?.counts?.forEach { c -> add { CountTile(model, c) } }
             model.header?.pending_issues?.size?.takeIf { it > 0 }?.let { n -> add { PendingTile(n) } }
+            model.intakeCount.takeIf { it > 0 }?.let { n -> add { IntakeTile(n) { model.go(Page.Section("intake")) } } }
         }
         if (twoRows && tiles.size > 1) {
             val first = (tiles.size + 1) / 2
@@ -449,6 +452,29 @@ private fun PendingTile(count: Int) {
     ) {
         Text(count.toString(), style = theme.count(theme.attention), maxLines = 1)
         Text("not imported", style = theme.small(), maxLines = 1, softWrap = false)
+    }
+}
+
+/** The Intake tile (#1753): issues from the tracker waiting for the owner. A click opens the page. */
+@Composable
+private fun IntakeTile(count: Int, open: () -> Unit) {
+    val theme = LocalTheme.current
+    val shape = RoundedCornerShape(theme.radius)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .height(theme.tileHeight)
+            .widthIn(min = theme.tileMinWidth)
+            .background(theme.attentionTint, shape)
+            .border(BorderStroke(1.dp, theme.attention), shape)
+            .clickable(onClick = open)
+            .testTag("tile:intake")
+            .semantics { contentDescription = "$count in intake" }
+            .padding(horizontal = theme.spacing),
+    ) {
+        Text(count.toString(), style = theme.count(theme.attention), maxLines = 1)
+        Text("intake", style = theme.small(), maxLines = 1, softWrap = false)
     }
 }
 

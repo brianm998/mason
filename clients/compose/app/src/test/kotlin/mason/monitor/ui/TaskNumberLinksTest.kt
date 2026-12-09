@@ -40,6 +40,7 @@ class TaskNumberLinksTest {
         "Text(\"#\${it.id} \"" to "debt id (the debt's task is drawn by LinkedText beside it)",
         "Event log at #" to "event-log sequence number, not a task",
         "#\${p.number}" to "PR number; the pull request has its own URL link",
+        "Text(\"#\${e.number}\"" to "tracker issue number on the Intake page; the issue has its own URL link",
         "Edit proposal #" to "title of the dialog for the proposal being edited, its own task",
     )
 
