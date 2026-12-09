@@ -4540,7 +4540,7 @@ async fn newproject_assess(
         .await
         .map_err(pool_err)?
         .map(Json)
-        .map_err(|(c, v)| (code(c), Json(v)))
+        .map_err(|(c, e)| fail(code(c), e))
 }
 
 /// `GET /newproject/{id}/steps`: the setup steps with each one's state and last check.

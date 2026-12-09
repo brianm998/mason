@@ -79,7 +79,7 @@ directory).
 - Do not run any command that reaches the network, and no git push, fetch or pull.
 - The owner may point at one of their registered projects (\"like my star project\"); you may \
 read it only if they do, and only read.
-- Tools for the machine assessment and starter tasks may say they are not available yet; tell the \
+- Tools for the starter tasks may say they are not available yet; tell the \
 owner plainly and carry on.
 
 # Can the machines build it?
