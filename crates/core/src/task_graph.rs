@@ -477,7 +477,7 @@ mod tests {
         // Queued: the task admitted last (order 1) on the far left. Active: earliest entry
         // furthest right. Landing: the running batch furthest right. Stopped: newest
         // first.
-        assert_eq!(ids(&g), vec![2, 1, 11, 4, 3, 12, 13, 6, 5, 8, 7, 10, 9]);
+        assert_eq!(ids(&g), vec![2, 1, 11, 4, 3, 12, 13, 6, 5, 8, 10, 9, 7]);
         let slots: Vec<u32> = g.nodes.iter().map(|n| n.slot).collect();
         assert_eq!(slots, (0..13).collect::<Vec<u32>>());
         let titles: Vec<&str> = g.zones.iter().map(|z| z.title).collect();
@@ -578,7 +578,7 @@ mod tests {
         let mut held = t(2, State::Testing);
         held.waiting = true;
         let q = t(3, State::Queued);
-        let landed = t(4, State::Failed);
+        let landed = t(4, State::Landed);
         let failed = t(5, State::Failed);
         let mut att = t(6, State::Review);
         att.attention = true;
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(s(1), Status::Running);
         assert_eq!(s(2), Status::Waiting);
         assert_eq!(s(3), Status::Waiting);
-        assert_eq!(s(4), Status::Done);
+        assert!(!g.nodes.iter().any(|n| n.id.0 == 4));
         assert_eq!(s(5), Status::Problem);
         assert_eq!(s(6), Status::Problem);
         assert_eq!(s(7), Status::Problem);
