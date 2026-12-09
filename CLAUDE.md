@@ -92,3 +92,4 @@ A field added to a struct that several crates build literally (e.g. `AgentCaps` 
 ## Merge conflicts
 
 - A conflict in crates/daemon/src/lib.rs is almost always two `pub mod` lines added at the same place: keep both in alphabetical order, then run `cargo fmt --all` and `cargo check -p mason-daemon` before you submit (#1601, #1611).
+- Add a new `[feature.<name>]` table to `clients/features.toml` right after the related feature's table, never at the end of the file: every client task appends there, so batch-mates conflict (#1649, #1690).
