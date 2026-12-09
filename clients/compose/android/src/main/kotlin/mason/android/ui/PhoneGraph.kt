@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -92,23 +93,24 @@ private fun NeedLink(need: GraphNeed, open: (Long) -> Unit) {
 @Composable
 private fun Card(n: GraphNode, showProject: Boolean, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
     val ink = Color.White
-    val text = geo.cardText
+    val layout = TaskGraphGeometry.cardLayout(geo.scale, 99, n.status_text.isNotEmpty(), showProject, false)
     var panel by remember { mutableStateOf(false) }
     Column(
         Modifier.size(geo.cardWidth.dp, geo.cardHeight.dp)
             .clip(RoundedCornerShape(6.dp)).background(tone(n.status))
             .combinedClickable(onLongClick = { panel = true }) { openGraphCard(n.id, onOpen) }
+            .clipToBounds()
             .padding(start = 6.dp, top = 4.dp, end = 6.dp)
             .testTag("graph:card:${n.id}")
             .semantics { contentDescription = "${n.key} ${n.title}. ${n.status_text}" },
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(n.key, color = ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            if (showProject && !text.projectLine) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (showProject && geo.scale <= 1.0) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(n.title, color = ink, fontSize = 10.sp, maxLines = text.titleLines, overflow = TextOverflow.Ellipsis)
-        if (text.statusLines > 0 && n.status_text.isNotEmpty()) Text(n.status_text, color = ink, fontSize = 10.sp, maxLines = text.statusLines, overflow = TextOverflow.Ellipsis)
-        if (text.projectLine && showProject) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(n.title, color = ink, fontSize = 10.sp, maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
+        if (layout.showStatus) Text(n.status_text, color = ink, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (layout.showProject) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
     if (panel) GraphPanel(n, { panel = false; openGraphCard(it, onOpen) }) { panel = false }
 }

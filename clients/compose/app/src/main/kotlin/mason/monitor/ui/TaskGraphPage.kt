@@ -23,6 +23,7 @@ import mason.v1.GraphNeed
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import kotlinx.coroutines.flow.first
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -127,7 +128,6 @@ internal fun TaskGraphCard(
     open: (Long) -> Unit,
 ) {
     val theme = LocalTheme.current
-    val text = geometry.cardText
     // Read per card, keyed by task id: a progress message recomposes only the card whose cells changed.
     val cells by remember(model, node.id) {
         derivedStateOf {
@@ -136,6 +136,8 @@ internal fun TaskGraphCard(
     }
     val segments = GraphProgress.segments(cells, node.state)
     val countText = if (segments.isEmpty()) "" else GraphProgress.countLabel(cells, geometry.scale)
+    val showCount = countText.isNotEmpty() && segments.isNotEmpty()
+    val layout = TaskGraphGeometry.cardLayout(geometry.scale, 99, node.status_text.isNotEmpty(), showProject, showCount)
     var overCard by remember { mutableStateOf(false) }
     var overPanel by remember { mutableStateOf(false) }
     var shown by remember { mutableStateOf(false) }
@@ -152,24 +154,24 @@ internal fun TaskGraphCard(
                 .testTag("graph:card:${node.id}")
                 .semantics { contentDescription = "${node.key} ${node.title}. ${node.status_text}" },
         ) {
-          Column(Modifier.weight(1f).fillMaxWidth().padding(start = 6.dp, top = 4.dp, end = 6.dp)) {
+          Column(Modifier.weight(1f).fillMaxWidth().clipToBounds().padding(start = 6.dp, top = TaskGraphGeometry.CARD_TOP_PAD.dp, end = 6.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(node.key, style = theme.small(FontWeight.SemiBold, theme.background), maxLines = 1)
-                if (showProject && !text.projectLine) Text(node.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (showProject && geometry.scale <= 1.0) Text(node.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text(node.title, style = theme.small(color = theme.background), maxLines = text.titleLines, overflow = TextOverflow.Ellipsis)
-            if (text.statusLines > 0 && node.status_text.isNotEmpty()) {
-                Text(node.status_text, style = theme.small(color = theme.background), maxLines = text.statusLines, overflow = TextOverflow.Ellipsis)
+            Text(node.title, style = theme.small(color = theme.background), maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
+            if (layout.showStatus) {
+                Text(node.status_text, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (text.projectLine && showProject) {
+            if (layout.showProject) {
                 Text(node.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
           }
-            if (countText.isNotEmpty()) {
+            if (showCount) {
                 Text(countText, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 6.dp).testTag("graph:card:${node.id}:count"))
+                    modifier = Modifier.padding(horizontal = 6.dp).height(TaskGraphGeometry.COUNT_LINE_HEIGHT.dp).testTag("graph:card:${node.id}:count"))
             }
-            if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, node.id)
+            if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, node.id, geometry.scale)
         }
         if (shown) {
             Popup(offset = IntOffset(0, (geometry.cardHeight * density).toInt())) {
@@ -182,8 +184,8 @@ internal fun TaskGraphCard(
 
 /** The progress bar: about 4 dp high in the card's bottom inset, one segment per step, in the card's foreground colour. */
 @Composable
-internal fun GraphProgressBar(segments: List<BarSegment>, color: Color, id: Long) {
-    Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 3.dp).height(4.dp).testTag("graph:card:$id:bar"),
+internal fun GraphProgressBar(segments: List<BarSegment>, color: Color, id: Long, scale: Double = 1.0) {
+    Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = (2.0 * scale).dp).height(TaskGraphGeometry.BAR_HEIGHT.dp * scale.toFloat() + (2.0 * scale).dp).testTag("graph:card:$id:bar"),
         horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for ((i, s) in segments.withIndex()) {
             Box(Modifier.weight(1f).fillMaxHeight().background(color.copy(alpha = 0.25f)).testTag("graph:card:$id:bar:$i")) {

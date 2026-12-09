@@ -157,4 +157,22 @@ final class TaskGraphGeometryTests: XCTestCase {
         m.apply(v)
         XCTAssertEqual(m.taskGraph, fixture())
     }
+
+    /// Task #2173: the text column ends above the bar block at every size and title length.
+    func testCardTextColumnEndsAboveTheBarBlock() {
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            for titleLines in [1, 5] {
+                for hasStatus in [true, false] {
+                    let hasCount = scale >= GraphProgressBar.countFromScale
+                    let l = TaskGraphGeometry.cardLayout(scale: scale, titleLines: titleLines, hasStatus: hasStatus, hasProject: true, hasCount: hasCount)
+                    let cardH = TaskGraphGeometry.cardHeight * CGFloat(scale)
+                    let block = TaskGraphGeometry.barBlockHeight(scale: scale, hasCount: hasCount)
+                    let blockTop = cardH - block
+                    XCTAssertLessThanOrEqual(TaskGraphGeometry.cardTopPad + l.textHeight, blockTop, "scale \(scale) title \(titleLines)")
+                    XCTAssertGreaterThanOrEqual(block, (hasCount ? TaskGraphGeometry.countLineHeight : 0) + GraphProgressBar.height * CGFloat(scale))
+                    XCTAssertGreaterThanOrEqual(l.titleLines, 1)
+                }
+            }
+        }
+    }
 }
