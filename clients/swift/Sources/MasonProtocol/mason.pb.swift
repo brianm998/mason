@@ -3090,6 +3090,9 @@ public nonisolated struct Mason_V1_GraphZone: Sendable {
 
   public var count: UInt32 = 0
 
+  /// The state whose icon heads the zone: `queued`, `exploring`, ..., `needs_attention` for Stopped.
+  public var state: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -12100,7 +12103,7 @@ nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_GraphZone: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GraphZone"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}title\0\u{3}first_slot\0\u{3}last_slot\0\u{1}count\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}title\0\u{3}first_slot\0\u{3}last_slot\0\u{1}count\0\u{1}state\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12112,6 +12115,7 @@ nonisolated extension Mason_V1_GraphZone: SwiftProtobuf.Message, SwiftProtobuf._
       case 2: try { try decoder.decodeSingularUInt32Field(value: &self.firstSlot) }()
       case 3: try { try decoder.decodeSingularUInt32Field(value: &self.lastSlot) }()
       case 4: try { try decoder.decodeSingularUInt32Field(value: &self.count) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.state) }()
       default: break
       }
     }
@@ -12130,6 +12134,9 @@ nonisolated extension Mason_V1_GraphZone: SwiftProtobuf.Message, SwiftProtobuf._
     if self.count != 0 {
       try visitor.visitSingularUInt32Field(value: self.count, fieldNumber: 4)
     }
+    if !self.state.isEmpty {
+      try visitor.visitSingularStringField(value: self.state, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -12138,6 +12145,7 @@ nonisolated extension Mason_V1_GraphZone: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.firstSlot != rhs.firstSlot {return false}
     if lhs.lastSlot != rhs.lastSlot {return false}
     if lhs.count != rhs.count {return false}
+    if lhs.state != rhs.state {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

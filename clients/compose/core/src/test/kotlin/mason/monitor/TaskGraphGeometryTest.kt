@@ -121,6 +121,16 @@ class TaskGraphGeometryTest {
         assertFalse(TaskGraphGeometry.of(fixture()).hasLanded)
     }
 
+    @Test fun headingRowHoldsTheIconAboveTheText() {
+        val g = TaskGraphGeometry.of(fixture())
+        assertEquals(
+            TaskGraphGeometry.HEADING_ICON_HEIGHT + TaskGraphGeometry.HEADING_ICON_GAP + TaskGraphGeometry.HEADING_TEXT_HEIGHT,
+            TaskGraphGeometry.HEADING_HEIGHT,
+        )
+        assertTrue(TaskGraphGeometry.HEADING_HEIGHT > 22.0)
+        assertTrue(g.cardRect(0, 0).minY >= g.zoneRect(0, 0).maxY)
+    }
+
     @Test fun zoneRectsCoverTheirSlots() {
         val g = TaskGraphGeometry.of(fixture())
         val z = g.zoneRect(1, 2)

@@ -45,8 +45,13 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public static let slotPitch: CGFloat = cardWidth + slotGap
     public static let lanePitch: CGFloat = cardHeight + laneGap
     public static let margin: CGFloat = 8
-    /// The row of zone names above the lanes.
-    public static let headingHeight: CGFloat = 22
+    /// The line of text ("Queued 4") in a heading cell.
+    public static let headingTextHeight: CGFloat = 22
+    /// The state icon above the heading text (the 20 pt small mascot icon) and the gap under it.
+    public static let headingIconHeight: CGFloat = 20
+    public static let headingIconGap: CGFloat = 2
+    /// The row of zone headings above the lanes: icon, gap, then the text line.
+    public static let headingHeight: CGFloat = headingIconHeight + headingIconGap + headingTextHeight
     /// How far an arc rises above the top of its lane.
     public static let arcRise: CGFloat = 20
     public static let arrowLength: CGFloat = 8

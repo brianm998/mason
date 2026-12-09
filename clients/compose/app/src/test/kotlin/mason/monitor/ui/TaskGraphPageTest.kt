@@ -9,6 +9,9 @@ import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.filterToOne
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.onChildren
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
@@ -36,7 +39,7 @@ class TaskGraphPageTest {
         ),
         // The straight edge 1 -> 4 crosses the middle of slots 1 and 2 only when drawn over cards.
         edges = listOf(GraphEdge(from = 1, to = 4), GraphEdge(from = 1, to = 3, arc = true)),
-        zones = listOf(GraphZone("Queued", 0, 0, 1), GraphZone("Developing", 1, 2, 2), GraphZone("Landed", 3, 4, 2)),
+        zones = listOf(GraphZone("Queued", 0, 0, 1, "queued"), GraphZone("Developing", 1, 2, 2, "developing"), GraphZone("Landed", 3, 4, 2, "landed")),
     )
 
     private val theme = Theme(dark = false, scale = 1.0)
@@ -70,6 +73,19 @@ class TaskGraphPageTest {
         val gapX = (g.cardRect(0, 0).maxX + g.cardRect(1, 0).minX) / 2
         val gapY = path.start.y + ((gapX - path.start.x) / (path.end.x - path.start.x)) * (path.end.y - path.start.y)
         assertNotEquals(theme.graph(GraphTone.Running).toArgb(), img.at(gapX, gapY, density).toArgb())
+    }
+
+    @Test fun everyZoneHeadingHoldsItsIconAboveTheText() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!) { model.go(Page.Task(it)) } } }
+        for (i in 0..1) {
+            val zone = onNodeWithTag("graph:zone:$i")
+            val icon = zone.onChildren().filterToOne(hasTestTag("graph:zone-icon")).fetchSemanticsNode().boundsInRoot
+            val text = zone.onChildren().filterToOne(hasTestTag("graph:zone-text")).fetchSemanticsNode().boundsInRoot
+            assertEquals(true, icon.bottom <= text.top, "zone $i: the icon sits above the text")
+            assertEquals(icon.left, text.left, "zone $i: left-aligned")
+        }
     }
 
     @Test fun clickingACardOpensItsTask() = runComposeUiTest {

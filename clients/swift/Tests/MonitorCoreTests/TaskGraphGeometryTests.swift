@@ -108,6 +108,18 @@ final class TaskGraphGeometryTests: XCTestCase {
         XCTAssertGreaterThan(g.separatorX(beforeSlot: 1), g.cardRect(slot: 0, lane: 0).maxX)
     }
 
+    /// Task #2142: the heading row holds the icon, a gap and the text line, and the cards start below it.
+    func testHeadingRowHoldsTheIconAboveTheText() {
+        let g = TaskGraphGeometry(fixture())
+        XCTAssertEqual(TaskGraphGeometry.headingHeight,
+                       TaskGraphGeometry.headingIconHeight + TaskGraphGeometry.headingIconGap + TaskGraphGeometry.headingTextHeight)
+        XCTAssertGreaterThan(TaskGraphGeometry.headingHeight, 22)
+        let z = g.zoneRect(first: 0, last: 0)
+        XCTAssertEqual(z.height, TaskGraphGeometry.headingHeight)
+        XCTAssertGreaterThanOrEqual(g.cardRect(slot: 0, lane: 0).minY, z.maxY)
+        XCTAssertEqual(g.landedRect.height, TaskGraphGeometry.headingHeight)
+    }
+
     func testStripScalesToWidth() {
         let v = fixture()
         for w in [160.0, 600.0] as [CGFloat] {

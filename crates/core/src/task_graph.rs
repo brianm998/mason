@@ -81,6 +81,8 @@ pub struct Edge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Zone {
     pub title: &'static str,
+    /// The state whose icon heads the zone.
+    pub state: &'static str,
     pub first_slot: u32,
     pub last_slot: u32,
     pub count: u32,
@@ -129,6 +131,17 @@ const ZONES: [&str; 7] = [
     "Review",
     "Landing",
     "Stopped",
+];
+
+/// The state name whose icon heads each zone, in the order of `ZONES`.
+const ZONE_STATES: [&str; 7] = [
+    "queued",
+    "exploring",
+    "developing",
+    "testing",
+    "review",
+    "landing",
+    "needs_attention",
 ];
 
 fn zone_of(t: &GraphTask) -> Option<usize> {
@@ -392,6 +405,7 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
             }
             _ => zones.push(Zone {
                 title: ZONES[n.0],
+                state: ZONE_STATES[n.0],
                 first_slot: n.1,
                 last_slot: n.1,
                 count: 1,
@@ -491,6 +505,19 @@ mod tests {
                 "Review",
                 "Landing",
                 "Stopped"
+            ]
+        );
+        let states: Vec<&str> = g.zones.iter().map(|z| z.state).collect();
+        assert_eq!(
+            states,
+            [
+                "queued",
+                "exploring",
+                "developing",
+                "testing",
+                "review",
+                "landing",
+                "needs_attention"
             ]
         );
         assert_eq!(g.zones.iter().map(|z| z.count).sum::<u32>(), 13);
