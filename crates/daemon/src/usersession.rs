@@ -1292,6 +1292,10 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         if !steps.is_empty() {
             owned_text = format!("{owned_text}\n\n{steps}");
         }
+        let tasks = crate::newproject_tasks::context(d, id);
+        if !tasks.is_empty() {
+            owned_text = format!("{owned_text}\n\n{tasks}");
+        }
         crate::newproject::contract(d, id, s.turns)
     } else if setup_chat {
         if s.adapter_session.is_empty() && s.turns == 0 {

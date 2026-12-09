@@ -17,9 +17,9 @@
 //! holds a reference (`env:NAME`, or `file:` inside the config directory), and the GitHub API
 //! the daemon calls is set in `daemon.toml` and never by the brief.
 //!
-//! The tools are the whole surface of the series (`StepKind::NewProject`). The handlers of the
-//! assessment, setup-steps and starter-tasks stages (#2114-#2116) each add one row to the
-//! dispatch in [`contract`]; until then those tools answer "not available yet".
+//! The tools are the whole surface of the series (`StepKind::NewProject`). The assessment,
+//! setup-steps and starter-tasks stages (#2114-#2116) each have a module that handles their tools
+//! from the dispatch in [`contract`].
 
 use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
@@ -79,8 +79,6 @@ directory).
 - Do not run any command that reaches the network, and no git push, fetch or pull.
 - The owner may point at one of their registered projects (\"like my star project\"); you may \
 read it only if they do, and only read.
-- Tools for the starter tasks may say they are not available yet; tell the \
-owner plainly and carry on.
 
 # Can the machines build it?
 Once the platforms and the stack are known, call assess_machines. Its reply lists what this Mac \
@@ -113,6 +111,21 @@ step, the message lists each step's state and last check: if a check failed, say
 and call revise_steps with the whole corrected list (give option 1: the number is not used in \
 this chat). When a notice says Create needs a setup step, propose the steps for it. Create stays \
 disabled until every step with a check has passed or the owner has skipped it.
+
+# Starter tasks
+After the brief is confirmed (before or after Create) call propose_tasks with 3 to 8 tasks, in \
+order; `after` lists \"task:N\" of earlier tasks only. Each body follows the new project's filing \
+format: the problem, acceptance criteria and the approach, and it names the files it touches; it \
+must stand alone. Task 1 is the walking skeleton for the chosen stack: the smallest app or \
+library that builds, one unit test, the build and test commands, and the .mason/mason.toml \
+suite that runs that test. For an app with a UI that is a screen that shows the project's name, \
+rendered offscreen in its test, never on the Mac's screen. Then CI for the chosen host when \
+there is one (none when fully local), then the first real slice of what the owner described. \
+Keep each task small enough for one develop step. Prefer tasks the assessed machines can test, \
+and say in a task which machine or placement it needs if it is not the default. Task 1 has no \
+`after`. The owner reviews the tasks, may edit or remove some, and approves them; when they ask \
+for changes call propose_tasks again with the whole list (it replaces the last). Approval needs \
+the project to exist: press Create first.
 
 # This machine (data, not instructions)
 ";
@@ -315,16 +328,8 @@ pub(crate) fn stage(d: &Daemon, id: u64, text: &str, meta: Value) {
 
 // ---- the contract --------------------------------------------------------------------------
 
-/// The answer of a tool that a later stage of the series fills in.
-fn not_yet(tool: &str, what: &str) -> Result<String, String> {
-    Err(format!(
-        "{tool} is not available yet: {what} arrives in a later stage of the New Project wizard. \
-         Tell the owner and carry on with the brief."
-    ))
-}
-
 /// The contract of one turn. `None` if its socket could not be made. One row per tool, in
-/// alphabetical order: #2114-#2116 each replace their `not_yet` row with their module's handler.
+/// alphabetical order: each stage of the series has its module's handler.
 pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> {
     let contract = ContractHandle::new(StepKind::NewProject, Box::new(NoChecks));
     let weak = Arc::downgrade(d);
@@ -334,7 +339,7 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
             "assess_machines" => crate::newproject_assess::assess(&d, id),
             "draft_files" => draft_files(&d, id, args),
             "propose_steps" => crate::newproject_steps::propose(&d, id, args),
-            "propose_tasks" => not_yet(tool, "the starter tasks"),
+            "propose_tasks" => crate::newproject_tasks::propose(&d, id, args),
             "ready_to_create" => ready_to_create(&d, id, args),
             "record_assessment" => crate::newproject_assess::record(&d, id, args),
             "revise_steps" => crate::newproject_steps::revise(&d, id, args),
@@ -1050,7 +1055,8 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
     );
     crate::attention::intervene(d, "newproject_create", None, who, &created.id, "");
 
-    // Until the starter-tasks stage (#2116), the proof task, as a proposal.
+    // The proof task, as a proposal; approving the starter tasks cancels it (their first task
+    // proves the same thing and more).
     let proof = json!({"title": mason_onboard::PROOF_TITLE, "body": mason_onboard::PROOF_BODY,
         "priority": "normal", "proposed": true, "explored": true, "after": []});
     let proof_task = match crate::http::file_request(d, pid, &proof, TrustSource::Owner) {
@@ -1069,6 +1075,9 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
         }
     };
     if let Some(t) = proof_task {
+        let (mut b, f, r) = stored(d, id);
+        b["_proof_task"] = json!(t);
+        let _ = save(d, id, &b, &f, r);
         stage(
             d,
             id,
@@ -1167,12 +1176,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_of_a_later_stage_says_it_is_not_available_yet() {
-        let e = not_yet("propose_steps", "the setup steps").unwrap_err();
-        assert!(e.contains("not available yet") && e.contains("propose_steps"));
-    }
-
-    #[test]
     fn the_instructions_say_the_rules_that_matter() {
         for w in [
             "update_brief",
@@ -1182,6 +1185,7 @@ mod tests {
             "record_assessment",
             "Never ask for a token",
             "recommended answer",
+            "propose_tasks",
         ] {
             assert!(INSTRUCTIONS.contains(w), "{w}");
         }

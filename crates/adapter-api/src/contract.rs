@@ -939,8 +939,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
             &["steps", "why"],
         ),
         "propose_tasks" => s(
-            "Propose the starter tasks for the new project, for the owner to approve. Not \
-             available until the starter-tasks stage lands.",
+            "Propose the starter tasks for the new project, for the owner to approve: 3 to 8 \
+             tasks in order, the first a walking skeleton with no `after`. A new call replaces the \
+             last proposal.",
             json!({
                 "tasks": {"type": "array", "minItems": 1, "maxItems": PROPOSE_TASKS_MAX, "items": {"type": "object", "properties": {
                     "title": {"type": "string", "description": "1 to 120 characters"},
