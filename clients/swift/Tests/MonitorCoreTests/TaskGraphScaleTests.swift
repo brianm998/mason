@@ -7,6 +7,7 @@ import XCTest
 @testable import MonitorCore
 
 /// Task #2145: card size and orientation of the task graph.
+@MainActor
 final class TaskGraphScaleTests: XCTestCase {
     private func node(_ id: UInt64, slot: UInt32, lane: UInt32) -> Mason_V1_GraphNode {
         var n = Mason_V1_GraphNode()
