@@ -38,6 +38,9 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
 - An exit-scripts `FAIL sN (not run: out of time; ...)` is not a failure: run the check again to
   continue (or resubmit unchanged and say so); never rework the change for it, and treat only
   scripts that ran and failed, and are not known red at the base, as yours.
+- `run_check` `build` and `unit` are cargo-only and select nothing for clients/swift or
+  clients/compose: before `submit_change` on a client change, run `run_check` name `tests` with
+  `changed: true` (it runs swift-clients/compose-clients on their node) and get it green.
 
 ## Stage notes and decision records
 
