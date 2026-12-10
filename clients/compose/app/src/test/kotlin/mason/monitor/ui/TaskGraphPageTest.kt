@@ -167,15 +167,15 @@ class TaskGraphPageTest {
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
         val h0 = heightOf("graph:card:2")
         onNodeWithTag("graph:bigger").performClick()
-        assertEquals(1.25, model.graphScale)
+        assertEquals(TaskCardSize.M, model.graphSize)
         assertEquals(true, heightOf("graph:card:2") > h0)
         onNodeWithTag("graph:smaller").performClick()
         onNodeWithTag("graph:smaller").performClick()
-        assertEquals(0.75, model.graphScale)
+        assertEquals(TaskCardSize.XS, model.graphSize)
         assertEquals(true, heightOf("graph:card:2") < h0)
         onNodeWithTag("graph:smaller").assertIsNotEnabled()
-        repeat(6) { onNodeWithTag("graph:bigger").performClick() }
-        assertEquals(3.0, model.graphScale)
+        repeat(5) { onNodeWithTag("graph:bigger").performClick() }
+        assertEquals(TaskCardSize.XXL, model.graphSize)
         onNodeWithTag("graph:bigger").assertIsNotEnabled()
         onNodeWithTag("graph:smaller").assertIsEnabled()
     }
@@ -223,12 +223,12 @@ class TaskGraphPageTest {
         assertEquals(false, model.graphVertical)
     }
 
-    @Test fun orientationAndScaleAreKept() {
+    @Test fun orientationAndSizeAreKept() {
         val prefs = MemoryPreferences()
         val a = MonitorModel(prefs)
-        a.graphBigger(); a.toggleGraphOrientation()
+        a.stepTaskCardSize("graph", true, MonitorModel.KEY_GRAPH_SCALE); a.toggleGraphOrientation()
         val b = MonitorModel(prefs)
-        assertEquals(1.25, b.graphScale)
+        assertEquals(TaskCardSize.M, b.graphSize)
         assertEquals(true, b.graphVertical)
     }
 
@@ -270,9 +270,9 @@ class TaskGraphPageTest {
         onNodeWithTag("graph:card:2:count", useUnmergedTree = true).assertDoesNotExist()
     }
 
-    @Test fun theCountShowsFromScaleOnePointFive() = runComposeUiTest {
+    @Test fun theCountShowsFromSizeM() = runComposeUiTest {
         val model = withCells()
-        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, scale = 1.5, model = model) { model.go(Page.Task(it)) } } }
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, size = TaskCardSize.M, model = model) { model.go(Page.Task(it)) } } }
         onNodeWithTag("graph:card:2:count", useUnmergedTree = true).assertExists()
     }
 
