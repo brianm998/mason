@@ -153,25 +153,26 @@ public struct TaskCardContent: Equatable, Sendable {
     /// From a graph node: its `row` when the daemon sent one, else its own fields (every field
     /// the row would have had is simply absent).
     public init(node n: Mason_V1_GraphNode, canAct: Bool = false, showAccount: Bool = true) {
+        var c = n.hasRow ? TaskCardContent(row: n.row, canAct: canAct, showAccount: showAccount) : TaskCardContent()
         if n.hasRow {
-            self.init(row: n.row, canAct: canAct, showAccount: showAccount)
-            // The row has no status, summary or key of its own that the graph does not set.
-            if !n.status.isEmpty { status = n.status }
-            if id == 0 { id = n.id }
-            if key.isEmpty { key = n.key }
-            if title.isEmpty { title = n.title }
-            if project.isEmpty { project = n.project }
-            if state.isEmpty { state = n.state }
-            if activity.isEmpty { activity = n.statusText }
-            if step.isEmpty { step = n.step }
+            // The row has no status or summary of its own that the graph does not set.
+            if !n.status.isEmpty { c.status = n.status }
+            if c.id == 0 { c.id = n.id }
+            if c.key.isEmpty { c.key = n.key }
+            if c.title.isEmpty { c.title = n.title }
+            if c.project.isEmpty { c.project = n.project }
+            if c.state.isEmpty { c.state = n.state }
+            if c.activity.isEmpty { c.activity = n.statusText }
+            if c.step.isEmpty { c.step = n.step }
         } else {
-            id = n.id; key = n.key; project = n.project; title = n.title; state = n.state
-            status = n.status.isEmpty ? Self.status(forState: n.state) : n.status
-            activity = n.statusText; step = n.step
-            blockers = n.needs.map { TaskCardLink(id: $0.id, state: $0.state) }
+            c.id = n.id; c.key = n.key; c.project = n.project; c.title = n.title; c.state = n.state
+            c.status = n.status.isEmpty ? Self.status(forState: n.state) : n.status
+            c.activity = n.statusText; c.step = n.step
+            c.blockers = n.needs.map { TaskCardLink(id: $0.id, state: $0.state) }
         }
-        summary = n.summary
-        if badge == nil, n.hasBadge { badge = n.badge }
+        c.summary = n.summary
+        if c.badge == nil, n.hasBadge { c.badge = n.badge }
+        self = c
     }
 
     /// From a card of the Landed page.
