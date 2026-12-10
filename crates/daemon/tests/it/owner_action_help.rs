@@ -36,7 +36,15 @@ fn file(d: &Arc<mason_daemon::Daemon>) -> TaskId {
         {"name": "ASC_KEY_ID", "scope": "var", "how": "Copy the key id from App Store Connect"}
     ]))
     .unwrap();
-    owneraction::file(d, pid, "Release secrets for the train", "", list, vec![]).unwrap()
+    owneraction::file(
+        d,
+        pid,
+        "Release secrets for the train",
+        "These secrets let the release workflow sign; only the owner holds them.",
+        list,
+        vec![],
+    )
+    .unwrap()
 }
 
 fn post(d: &Arc<mason_daemon::Daemon>, path: &str, body: Value) -> (u16, Value) {

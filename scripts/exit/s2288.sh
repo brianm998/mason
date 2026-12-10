@@ -48,7 +48,7 @@ cat > "$root/items.json" <<'JSON'
 [{"name": "APPLE_P12", "scope": "env:release", "how": "Export the certificate", "encode": "base64"},
  {"name": "ASC_KEY_ID", "scope": "var", "how": "Copy the key id from App Store Connect"}]
 JSON
-oa=$(m --json task add "Release secrets for the train" --project one --owner-action "$root/items.json" | sed -n 's/.*"task": *\([0-9][0-9]*\).*/\1/p' | head -1)
+oa=$(m --json task add "Release secrets for the train" --project one --body "These secrets let the release workflow sign; only the owner holds them." --owner-action "$root/items.json" | sed -n 's/.*"task": *\([0-9][0-9]*\).*/\1/p' | head -1)
 [ -n "$oa" ] || fail "the owner-action task was not filed"
 code=$(m --json task add "A code task" --project one --body x --proposed | sed -n 's/.*"task": *\([0-9][0-9]*\).*/\1/p' | head -1)
 [ -n "$code" ] || fail "the code task was not filed"
