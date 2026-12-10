@@ -28,6 +28,8 @@ fail() {  # the reason last, so a log tail shows it
 }
 state() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
 export MASON_NO_MDNS=1
+# The CLI acts as the owner: only the owner may tick an owner-action item.
+export MASON_AS=$owner
 unset MASON_NODE
 
 echo "== setup: a repository, a scripted release-setup agent and a daemon"
