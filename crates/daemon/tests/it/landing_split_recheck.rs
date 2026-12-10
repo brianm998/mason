@@ -13,9 +13,10 @@ use crate::support::*;
 use mason_core::*;
 
 /// The batch-tier suite: it writes the words it was run with as `# args:` (a TAP comment) and
-/// is red, naming `redtest`, while a file `red.cargo` is anywhere in the tree. `slow` instead runs
-/// past its time limit while that file is there. A run of the red tests (`rerun`) waits while
-/// `<log>.hold` exists, so a test can move the base during the search.
+/// is red, naming `redtest`, while a file `red.cargo` is anywhere in the tree. A run of `slow`
+/// (its words name it) instead names `slowtest` failed and then runs past its time limit while
+/// that file is there. A run of the red tests (`rerun`) waits while `<log>.hold` exists, so a test
+/// can move the base during the search.
 const NARROW: &str = r##"#!/bin/sh
 log="$1"; shift
 echo "$*" >> "$log"
@@ -24,11 +25,12 @@ case "$1" in
   rerun) i=0; while [ -f "$log.hold" ] && [ "$i" -lt 1500 ]; do sleep 0.2; i=$((i + 1)); done ;;
 esac
 red="$(find . -name red.cargo -not -path "./.git/*" | head -1)"
-if [ "$1" = slow ]; then
-  [ -n "$red" ] && sleep 60
-  echo "1..1"; echo "ok 1 - slowtest"; exit 0
-fi
 echo "1..1"
+case "$*" in
+  *slow*)
+    if [ -n "$red" ]; then echo "not ok 1 - slowtest"; sleep 60; fi
+    echo "ok 1 - slowtest"; exit 0 ;;
+esac
 if [ -n "$red" ]; then echo "not ok 1 - redtest"; exit 1; fi
 echo "ok 1 - redtest"
 "##;
@@ -68,7 +70,7 @@ level = "unit"
             "\"crates/**\" = [\"cargo\", \"slow\"]",
         );
         d.push_str(&format!(
-            "\n[suite.slow]\ncommand = \"sh narrow.sh {log} slow whole\"\ndev_command = \"sh narrow.sh {log} slow {{tests_for_change}}\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\ntimeout = \"3s\"\n",
+            "\n[suite.slow]\ncommand = \"sh narrow.sh {log} slow whole\"\ndev_command = \"sh narrow.sh {log} slow {{tests_for_change}}\"\nrerun = \"sh narrow.sh {log} rerun slow {{tests}}\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\ntimeout = \"3s\"\n",
             log = log.display()
         ));
     }

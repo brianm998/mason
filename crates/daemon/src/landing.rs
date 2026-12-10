@@ -6476,6 +6476,7 @@ impl Runner {
             unfinished: Default::default(),
             // A run the network stopped is never kept (it is a service error).
             network: None,
+            timed_out: strs(&v["timed_out"]).into_iter().collect(),
         };
         self.floor_red.store(
             v["floor"].as_bool().unwrap_or(false),
@@ -6509,6 +6510,7 @@ impl Runner {
             "failed": r.failed,
             "notes": r.notes,
             "failing": r.failing,
+            "timed_out": r.timed_out,
             "floor": self.floor_red.load(std::sync::atomic::Ordering::SeqCst),
             "real_ci": self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst),
             "lint": *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()),
@@ -6568,12 +6570,7 @@ impl Runner {
         active: &[BatchTask],
     ) -> SplitCarry {
         let project_test = self.legacy_cmd(def).map(|t| t.test);
-        let why_not = if !vr.unfinished.is_empty()
-            || vr
-                .notes
-                .iter()
-                .any(|n| n.contains(crate::suites::RAN_OUT_OF_TIME))
-        {
+        let why_not = if !vr.unfinished.is_empty() || !vr.timed_out.is_empty() {
             Some("a suite of the red round ran out of time".to_string())
         } else if self.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
             Some("the red round's build floor was red".to_string())

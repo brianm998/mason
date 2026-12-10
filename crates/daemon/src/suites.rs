@@ -4478,6 +4478,7 @@ pub fn run_alone(
         failing: Default::default(),
         unfinished: Default::default(),
         network: None,
+        timed_out: Default::default(),
     };
     let mut ran_before = false;
     for (name, tests) in failing {
@@ -9672,25 +9673,29 @@ pub fn still_running(output: &str) -> Vec<String> {
     slow
 }
 
-/// The names a timed-out run's feedback lists as still running, when the feedback is a timeout's
-/// (`None` otherwise).
-fn timeout_names(feedback: &str) -> Option<Vec<String>> {
+/// Whether a red suite's feedback is a timeout's: its run was stopped at its time limit.
+fn ran_out_of_time(feedback: &str) -> bool {
     feedback
         .lines()
         .any(|l| l.starts_with('`') && l.contains(&format!("({RAN_OUT_OF_TIME})")))
-        .then(|| {
-            feedback
-                .lines()
-                .find_map(|l| l.strip_prefix(STILL_RUNNING))
-                .map(|r| {
-                    r.trim_end_matches('.')
-                        .split(", ")
-                        .filter(|n| !n.is_empty())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
+}
+
+/// The names a timed-out run's feedback lists as still running, when the feedback is a timeout's
+/// (`None` otherwise).
+fn timeout_names(feedback: &str) -> Option<Vec<String>> {
+    ran_out_of_time(feedback).then(|| {
+        feedback
+            .lines()
+            .find_map(|l| l.strip_prefix(STILL_RUNNING))
+            .map(|r| {
+                r.trim_end_matches('.')
+                    .split(", ")
+                    .filter(|n| !n.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
 }
 
 fn network_reason(suite: &str, line: &str) -> String {
@@ -9719,6 +9724,9 @@ pub struct OverRun {
     /// A suite could not reach the network, after its reruns: the run proves nothing, and the
     /// batch waits (#1185).
     pub network: Option<String>,
+    /// Every suite stopped at its time limit, whether it named failing tests or not: its run
+    /// did not reach the tests after the kill (#2262).
+    pub timed_out: std::collections::BTreeSet<String>,
 }
 
 static LAST_FULL: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
@@ -9864,6 +9872,7 @@ pub fn run_over(
         failing: Default::default(),
         unfinished: Default::default(),
         network: None,
+        timed_out: Default::default(),
     };
     for name in suites {
         let Some(suite) = def.testing.suite(name) else {
@@ -9984,6 +9993,9 @@ pub fn run_over(
             } => {
                 out.green = false;
                 out.failed.insert(name.clone());
+                if ran_out_of_time(&feedback) {
+                    out.timed_out.insert(name.clone());
+                }
                 if failing.is_empty() {
                     if let Some(names) = timeout_names(&feedback) {
                         out.unfinished.insert(name.clone(), names);
