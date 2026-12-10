@@ -1810,6 +1810,7 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
             "mean_abs_error_min": e.mean_abs_error_min, "text": e.sentence(),
         })),
         "shadow_routing": crate::learning::shadow_json(d),
+        "challenges": crate::challenge::report_json(d, from),
         "attempts": stats.attempts.len(),
         "trace": {
             "events_replayed": rep.events,
