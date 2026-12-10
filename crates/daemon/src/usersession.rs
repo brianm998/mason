@@ -312,8 +312,19 @@ fn project_of(d: &Daemon, s: &OwnerSessionRow) -> Option<crate::config::ProjectC
 }
 
 /// Kinds whose chat is read-only by its own step kind (an adapter's read-only mode does not apply).
+/// A release setup is one: its step kind has no tool that edits the tree, and it changes the
+/// project by filing tasks through MASON's tools, which Claude's plan mode refuses.
 fn advises_only(kind: &str) -> bool {
-    kind == crate::ownersteps::KIND || kind == crate::reviewchat::KIND
+    kind == crate::ownersteps::KIND
+        || kind == crate::reviewchat::KIND
+        || kind == crate::release_setup::KIND
+}
+
+/// The access an owner chat's agent is started with: none for a kind that is read-only by its
+/// own step kind, so the adapter starts it in its normal mode and MASON's tools work; otherwise
+/// the session's own, read-only when unset.
+fn chat_access(kind: &str, access: &str) -> Option<Access> {
+    (!advises_only(kind)).then(|| Access::parse(access).unwrap_or(Access::ReadOnly))
 }
 
 /// The provider of a session's account; the project's own when the account is not registered.
@@ -1367,9 +1378,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         .filter(|m| !m.is_empty())
         .or_else(|| acct.and_then(|a| a.model.clone()));
     spec.effort = Some(s.effort.clone()).filter(|e| !e.is_empty());
-    if !steps_chat && !review_chat {
-        spec.access = Some(Access::parse(&s.access).unwrap_or(Access::ReadOnly));
-    }
+    spec.access = chat_access(&s.kind, &s.access);
     rec = rec.with_turn(json!({
         "account": s.account,
         "provider": provider_name,
@@ -1687,6 +1696,17 @@ pub fn message_json(m: &OwnerMessageRow) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_setup_chat_starts_with_no_read_only_mode_so_it_can_file_tasks() {
+        let setup = crate::release_setup::KIND;
+        assert_eq!(chat_access(setup, "read_only"), None);
+        assert_eq!(chat_access(setup, ""), None);
+        assert_eq!(chat_access(crate::reviewchat::KIND, ""), None);
+        assert_eq!(chat_access(crate::ownersteps::KIND, ""), None);
+        assert_eq!(chat_access("chat", ""), Some(Access::ReadOnly));
+        assert_eq!(chat_access("chat", "write"), Some(Access::Write));
+    }
 
     #[test]
     fn the_draft_names_the_task_its_failure_and_what_is_expected() {
