@@ -280,7 +280,8 @@ final class TaskGraphScaleSnapshotTests: XCTestCase {
 
     func testALargerCardShowsTheTitleOnMoreLines() throws {
         let one = try textRows(size: .s), two = try textRows(size: .l)
-        XCTAssertGreaterThan(two, one + 8, "at L the title wraps (\(one) rows at S, \(two) at L)")
+        // A size gives the title at most two lines (task #2216), so one more line of text, not several.
+        XCTAssertGreaterThan(two, one + 4, "at L the title wraps (\(one) rows at S, \(two) at L)")
     }
 
     func testEdgesStayBehindCardsInBothOrientations() throws {

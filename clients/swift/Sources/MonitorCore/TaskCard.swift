@@ -308,15 +308,16 @@ public enum TaskCardLayout {
                 shown.removeAll { $0 == l }
             }
         }
+        let base = used()
         var summaryLines = 0
         if size >= .xxl, !c.summary.isEmpty {
-            summaryLines = min(wrapLines(c.summary, width: w), max(0, Int((room - used()) / textLine)))
+            summaryLines = min(wrapLines(c.summary, width: w), max(0, Int((room - base) / textLine)))
             if summaryLines > 0 { shown.append(.summary) }
         }
         // Display order: the Line order, which is the order of the cases above (title first).
         let order = Line.allCases
         shown.sort { order.firstIndex(of: $0)! < order.firstIndex(of: $1)! }
-        let text = used() + textLine * CGFloat(summaryLines)
+        let text = base + textLine * CGFloat(summaryLines)
         return Fit(lines: shown, titleLines: titleLines, summaryLines: summaryLines, showCount: showCount,
                    height: topPad + keyLine + text + barBlock(hasCount: showCount))
     }
