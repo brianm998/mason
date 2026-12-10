@@ -1268,6 +1268,20 @@ impl Daemon {
         }
     }
 
+    /// Run `f` while no task is admitted (a filing that must be finished before its task may
+    /// start). Admission resumes, and runs once more, when `f` returns.
+    pub fn with_admission_held<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+        while self.admitting.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let r = {
+            let _reset = AdmitReset(&self.admitting);
+            f()
+        };
+        self.poke();
+        r
+    }
+
     /// How many LLM sessions are free to promise to a newly claimed task. A
     /// task that was claimed but has not yet asked for its step's resources
     /// still counts as holding one, so a full pool never produces worktrees
@@ -1898,6 +1912,21 @@ impl Daemon {
     /// skipping possible at all.
     pub fn entry_for(&self, t: &Task) -> Entry {
         let def = self.current_def(t.project);
+        // A submitted branch (`mason task submit`) is finished work: it starts at the test step.
+        if crate::submit::is_submitted(self, t.id.0) {
+            if let Some(step) = def
+                .steps
+                .iter()
+                .find(|s| s.kind == mason_definition::StepType::Test)
+            {
+                return Entry {
+                    def: def.hash.clone(),
+                    step: step.name.clone(),
+                    state: step.category,
+                    route: Route::Flag,
+                };
+            }
+        }
         let route = self.choose_route(t, &def);
         let step = def
             .entry(route.skipped_exploring())

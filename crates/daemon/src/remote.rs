@@ -356,6 +356,9 @@ pub struct Site {
     pub base_ref: String,
     /// The workflow file's name under `.github/workflows/`.
     pub workflow: String,
+    /// The branch's own changes to workflow files run, not the base's (a submitted branch whose
+    /// protected changes the owner approved, decision 2019; see [`snapshot_with`]).
+    pub branch_workflows: bool,
     pub pickup_timeout: Duration,
     pub fallback_local: bool,
     /// `favor-remote` (#833): a run still unpicked after this long comes back here when
@@ -466,6 +469,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         remote,
         base_ref,
         workflow: r.workflow,
+        branch_workflows: task.is_some_and(|t| crate::submit::workflows_from_branch(d, t)),
         pickup_timeout: Duration::from_secs(r.pickup_timeout_s),
         // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
         // task or project sets it or follows the global mode. Plain `remote` does not (#833).
@@ -1003,6 +1007,22 @@ pub fn snapshot(
     run_json: &str,
     message: &str,
 ) -> Result<String, String> {
+    snapshot_with(wt, base_ref, workflow, false, run_json, message)
+}
+
+/// [`snapshot`], and with `branch_workflows` the workflow files the branch itself changed
+/// (added, edited or deleted since its merge base with `base_ref`) are kept as the branch has
+/// them, so a workflow fix is proven by its own run. Every other workflow file is still the base
+/// branch's, and a kept one that runs on `mason/run/**` is refused like a base one. Only for a
+/// submitted branch whose protected changes the owner approved (decision 2019).
+pub fn snapshot_with(
+    wt: &Path,
+    base_ref: &str,
+    workflow: Option<&str>,
+    branch_workflows: bool,
+    run_json: &str,
+    message: &str,
+) -> Result<String, String> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
         "mason-snapshot-{}-{}-{}",
@@ -1018,6 +1038,12 @@ pub fn snapshot(
         // Everything a local run would see: modified, deleted, new and untracked files (not the
         // ignored ones, which a local run's checkout does not carry either).
         g(&["add", "-A"], None)?;
+        // What the branch has of workflows, before the base's replace them.
+        let branch_tree = if branch_workflows && workflow.is_some() {
+            Some(g(&["write-tree"], None)?)
+        } else {
+            None
+        };
         // A run for a node has no workflow: the node runs the command itself and nothing of
         // GitHub's is involved, so the tree is what a local run would see, as it is.
         if let Some(workflow) = workflow {
@@ -1083,6 +1109,64 @@ pub fn snapshot(
                     ) {
                         return Err(format!(
                             "the base branch ({base_ref}) has {name}, which runs on `mason/run/**`; a remote run would start it with the repository's secrets (see `mason doctor`)"
+                        ));
+                    }
+                }
+                g(
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("{mode},{sha},{name}"),
+                    ],
+                    None,
+                )?;
+            }
+        }
+        // The workflows the branch changed come back over the base's (decision 2019).
+        if let Some(tree) = &branch_tree {
+            let mb = g(&["merge-base", base_ref, "HEAD"], None).map_err(|e| {
+                format!(
+                    "no merge base with {base_ref} to tell which workflows the branch changed: {e}"
+                )
+            })?;
+            let changes = g(
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--no-renames",
+                    "--raw",
+                    &mb,
+                    tree,
+                    "--",
+                    ".github/workflows",
+                ],
+                None,
+            )?;
+            for line in changes.lines() {
+                // ":100644 100644 <old> <new> M\t<path>"
+                let Some((meta, name)) = line.split_once('\t') else {
+                    continue;
+                };
+                let f: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+                let (Some(mode), Some(sha), Some(kind)) = (f.get(1), f.get(3), f.get(4)) else {
+                    continue;
+                };
+                if kind.starts_with('D') {
+                    g(
+                        &["rm", "--cached", "-q", "--ignore-unmatch", "--", name],
+                        None,
+                    )?;
+                    continue;
+                }
+                if name.ends_with(".yml") || name.ends_with(".yaml") {
+                    let text = g(&["cat-file", "blob", sha], None)?;
+                    if mason_adapters::runref::fires_on(
+                        &mason_adapters::runref::push_trigger(&text),
+                        "mason/run/x",
+                    ) {
+                        return Err(format!(
+                            "the branch changes {name}, which runs on `mason/run/**`; a remote run would start it with the repository's secrets"
                         ));
                     }
                 }
@@ -1988,10 +2072,11 @@ pub fn execute(
         Some(s) => (s, true),
         None => {
             let name = ref_name(&spec.project, &tagged_id(&site.owner_tag, &spec.id));
-            let sha = snapshot(
+            let sha = snapshot_with(
                 &site.cwd,
                 &site.base_ref,
                 Some(&site.workflow),
+                site.branch_workflows,
                 &run_json(spec),
                 &format!("mason run {} ({})", spec.id, spec.suite),
             )
@@ -5812,6 +5897,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
+            branch_workflows: false,
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: fallback,
             spill_after: None,
@@ -5976,6 +6062,70 @@ mod tests {
             git_ok(&r.wt, &["status", "--porcelain", "--untracked-files=all"])
         );
         assert_eq!(before.2, git_ok(&r.wt, &["diff", "--cached"]));
+    }
+
+    #[test]
+    fn an_approved_branch_runs_the_workflows_it_changed_and_the_bases_for_the_rest() {
+        let r = repo();
+        // The base moves on: its ci.yml changes after the branch was cut.
+        git_ok(&r.wt, &["checkout", "-q", "main"]);
+        std::fs::write(r.wt.join(".github/workflows/other.yml"), "name: other\n").unwrap();
+        git_ok(&r.wt, &["add", "-A"]);
+        git_ok(&r.wt, &["commit", "-qm", "base adds other.yml"]);
+        git_ok(&r.wt, &["push", "-q", "origin", "main"]);
+        git_ok(&r.wt, &["fetch", "-q", "origin"]);
+        git_ok(&r.wt, &["checkout", "-q", "task"]);
+        // The branch's fix of the dispatch workflow (it must not run on the run refs).
+        std::fs::write(
+            r.wt.join(".github/workflows/mason-run.yml"),
+            "name: fixed\non: workflow_dispatch\n",
+        )
+        .unwrap();
+        let json = run_json(&spec("x1"));
+        let sha = snapshot_with(
+            &r.wt,
+            "origin/main",
+            Some("mason-run.yml"),
+            true,
+            &json,
+            "m",
+        )
+        .unwrap();
+        let show = |p: &str| git_ok(&r.wt, &["show", &format!("{sha}:{p}")]);
+        // What the branch changed is the branch's...
+        assert_eq!(
+            show(".github/workflows/mason-run.yml"),
+            "name: fixed\non: workflow_dispatch"
+        );
+        assert_eq!(show(".github/workflows/ci.yml"), "name: ci-changed");
+        assert_eq!(show(".github/workflows/evil.yml"), "name: evil2");
+        // ...and a workflow it never touched is the base's (the branch is older than it).
+        assert_eq!(show(".github/workflows/other.yml"), "name: other");
+        // Without the approval the same branch gets only the base's.
+        let sha = snapshot_with(
+            &r.wt,
+            "origin/main",
+            Some("mason-run.yml"),
+            false,
+            &json,
+            "m",
+        )
+        .unwrap();
+        let base = git_ok(&r.wt, &["show", &format!("{sha}:.github/workflows/ci.yml")]);
+        assert_eq!(base, "name: ci");
+    }
+
+    #[test]
+    fn a_branch_workflow_that_runs_on_run_refs_is_refused_even_when_approved() {
+        let r = repo();
+        std::fs::write(
+            r.wt.join(".github/workflows/ci.yml"),
+            "on:\n  push:\n    branches: [\"**\"]\n",
+        )
+        .unwrap();
+        let e = snapshot_with(&r.wt, "origin/main", Some("mason-run.yml"), true, "{}", "m")
+            .unwrap_err();
+        assert!(e.contains("ci.yml") && e.contains("mason/run/**"), "{e}");
     }
 
     #[test]
@@ -8854,6 +9004,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
+            branch_workflows: false,
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: false,
             spill_after: None,
