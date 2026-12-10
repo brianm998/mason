@@ -2114,6 +2114,15 @@ message ProviderStatus {
   // Task 2179: the tasks holding a live LLM session on this account, then those admitted to it
   // and waiting at its gate (`waiting`); oldest first within each.
   repeated ProviderTask serving = 39;
+  // Task 2186: what the clients call the account: providers.toml's `label`, else `name`.
+  string label = 40;
+  // Task 2186: the card level every client colours the same way: "ok" | "low" | "extra" |
+  // "full" | "waiting" | "paused" | "down" | "not_logged_in" | "unknown". `availability` not
+  // "accepting" gives that word; then no report yet "unknown"; then work billed extra "extra";
+  // then a window or the spend at `warn_at` "low"; else "ok".
+  string level = 41;
+  // One sentence for hover and accessibility: "Running low: 5-hour 82%, resets 1 h 10 m."
+  string level_text = 42;
 }
 
 // One task on an account (task 2179).
@@ -2170,6 +2179,11 @@ message UsageWindow {
   string trend = 10;     // "up 12 points over 6 h 0 m" or ""
   string age = 11;
   string short_text = 12; // top bar: "5-hour 82%, resets 1 h 10 m"
+  // Task 2186: when the window reaches 100% at the rate it has filled this period (epoch
+  // seconds). Unset without a percent or a rising trend, or once it is full.
+  bool has_runs_out_at = 13;
+  uint64 runs_out_at = 14;
+  string runs_out_text = 15; // "at this rate: limit in ~2 h 0 m, before the reset"; "" when unset
 }
 
 message SpendView {
@@ -2180,6 +2194,15 @@ message SpendView {
   bool has_budget = 5;
   double budget_usd = 6;
   string age = 7;
+  // Task 2186: credits accounts: monthly_credit_usd less this cycle's reported spend (never
+  // below 0), and when the next cycle starts (epoch seconds, 00:00 UTC on cycle_day).
+  bool has_credit_left = 8;
+  double credit_left_usd = 9;
+  uint64 cycle_resets_at = 10;
+  // Task 2186: api accounts with a budget: monthly_budget_usd less this month's spend (never
+  // below 0).
+  bool has_budget_left = 11;
+  double budget_left_usd = 12;
 }
 
 // Reported tokens and cost. A has_* flag false means not reported (never 0).
@@ -2217,6 +2240,8 @@ message UsageView {
   repeated ProviderStatus providers = 1;
   string note = 2;
   // The top-bar lines: each main window per account, shortest first (5-hour, then weekly).
+  // Deprecated (task 2186): kept for older clients; new clients draw a card per account from
+  // ProviderStatus.label, level and level_text.
   repeated string top_bar = 3;
 }
 

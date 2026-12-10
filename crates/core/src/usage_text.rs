@@ -30,7 +30,8 @@ pub fn age(now: u64, at: u64) -> String {
     }
 }
 
-fn clock(at: u64) -> String {
+/// "15:00 UTC".
+pub fn clock(at: u64) -> String {
     let m = (at % 86400) / 60;
     format!("{:02}:{:02} UTC", m / 60, m % 60)
 }

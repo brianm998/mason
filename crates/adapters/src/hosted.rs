@@ -335,6 +335,7 @@ pub fn attach_as(
     dialect: Dialect,
 ) -> Box<dyn SessionHandle> {
     let dir = h.root.join(&id);
+    let invocation = id.clone();
     let sock = dir.join("sock");
     let (tx, rx) = channel();
     let session_id = Arc::new(Mutex::new(None));
@@ -455,6 +456,7 @@ pub fn attach_as(
         session_id,
         canceller,
         finished: false,
+        invocation,
     })
 }
 
@@ -717,9 +719,15 @@ struct Session {
     session_id: Arc<Mutex<Option<String>>>,
     canceller: Canceller,
     finished: bool,
+    /// The host's id: what a restarted controller follows again from byte zero.
+    invocation: String,
 }
 
 impl SessionHandle for Session {
+    fn invocation_id(&self) -> Option<String> {
+        Some(self.invocation.clone())
+    }
+
     fn session_id(&self) -> Option<String> {
         self.session_id
             .lock()

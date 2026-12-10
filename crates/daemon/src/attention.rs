@@ -1542,6 +1542,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::downtime::alerts(d));
     out.extend(crate::covmap::alerts(d));
     out.extend(crate::exitcov_job::alerts(d));
+    out.extend(crate::update_plan::alerts(d));
     if let Some(text) = crate::update::Runtimes::new(&d.cfg.data_dir).alert() {
         out.push(("runtime".into(), "runtime".into(), text));
     }

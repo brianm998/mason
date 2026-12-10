@@ -35,7 +35,8 @@ pub fn ci_line(ci: &Value, now_ms: u64) -> String {
             }
         ));
     }
-    let started = ci["startedMs"].as_u64().unwrap_or(0);
+    // A uint64: a string in the protocol's JSON.
+    let started = mason_pipeline::uint(&ci["startedMs"]).unwrap_or(0);
     if started > 0 && now_ms >= started {
         s.push_str(&format!(" ({} min)", (now_ms - started) / 60_000));
     }
