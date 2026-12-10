@@ -268,6 +268,12 @@ impl LandingConfig {
         self.tier("batch").map(|t| t.suites.as_slice())
     }
 
+    /// Suites of the `clients` tier (#2234): run over the batch's union beside the batch tier's,
+    /// each only when the impact map picks it for the union, and always whole.
+    pub fn clients_suites(&self) -> Option<&[String]> {
+        self.tier("clients").map(|t| t.suites.as_slice())
+    }
+
     /// Does the batch tier narrow (s804)?
     pub fn narrows(&self) -> bool {
         self.tier("batch").is_some_and(|t| t.narrow)
