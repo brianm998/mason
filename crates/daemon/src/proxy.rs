@@ -391,10 +391,17 @@ pub fn select(
     req: &Request,
 ) -> Choice {
     let mut skipped: Vec<(String, String)> = vec![];
+    // Position in the walk of each skip, so the answer lists only those before the account used.
+    let mut at: Vec<usize> = vec![];
     let mut usable: Vec<&Account> = vec![];
-    for a in by_priority(accounts) {
+    let mut walk: Vec<&str> = vec![];
+    for (i, a) in by_priority(accounts).into_iter().enumerate() {
+        walk.push(&a.name);
         match skip_reason(a, states, req) {
-            Some(why) => skipped.push((a.name.clone(), why)),
+            Some(why) => {
+                at.push(i);
+                skipped.push((a.name.clone(), why));
+            }
             None => usable.push(a),
         }
     }
@@ -406,6 +413,12 @@ pub fn select(
     } else {
         route(&usable, states, req)
     };
+    let chosen_at = walk.iter().position(|n| *n == chosen.name).unwrap_or(0);
+    let mut i = 0;
+    skipped.retain(|_| {
+        i += 1;
+        at[i - 1] < chosen_at
+    });
     if chosen.name != first.name {
         let why = if why.is_empty() {
             "the preferred account is under pressure".to_string()
