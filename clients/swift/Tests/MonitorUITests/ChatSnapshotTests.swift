@@ -39,7 +39,7 @@ final class ChatSnapshotTests: XCTestCase {
 
     /// The transcript alone (no scroll view, which `ImageRenderer` may leave empty).
     private func renderTranscript(_ m: MonitorModel) -> [UInt8]? {
-        draw(VStack(alignment: .leading) { ChatTranscriptContent(model: m, session: m.ownerSession!, pinned: .constant(true)) }.frame(width: 600, height: 700, alignment: .topLeading))
+        draw(VStack(alignment: .leading) { ChatTranscriptContent(model: m, session: m.ownerSession!) }.frame(width: 600, height: 700, alignment: .topLeading))
     }
 
     private func draw<V: View>(_ view: V) -> [UInt8]? {
@@ -85,5 +85,21 @@ final class ChatSnapshotTests: XCTestCase {
         XCTAssertNotEqual(a, b)
         XCTAssertNotEqual(b, c)
         XCTAssertNotEqual(a, c)
+    }
+
+    /// s2294: scrolled up with new content below, the transcript shows Jump to latest over its
+    /// bottom; pinned, it does not.
+    func testJumpToLatestShowsOnlyWhenScrolledUp() {
+        let m = model(Self.everyKind)
+        var up = ChatFollow()
+        up.scrolled(offset: 1500, content: 2000, viewport: 500)
+        up.scrolled(offset: 600, content: 2000, viewport: 500)
+        XCTAssertEqual(up.contentChanged().showJump, true)
+        XCTAssertTrue(up.showsJump)
+        func transcript(_ f: ChatFollow) -> [UInt8]? {
+            draw(ChatTranscriptView(model: m, session: m.ownerSession!, follow: .constant(f)).environment(\.chatLazy, false).frame(width: 600, height: 400))
+        }
+        guard let jump = transcript(up), let pinned = transcript(ChatFollow()) else { return XCTFail("did not render") }
+        XCTAssertNotEqual(jump, pinned)
     }
 }

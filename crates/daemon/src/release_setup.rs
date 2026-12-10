@@ -341,7 +341,8 @@ pub fn file_task(d: &Arc<Daemon>, id: u64, a: &Value) -> Result<String, String> 
             .and_then(|items| {
                 let after = crate::http::parse_after(&a["after"])?;
                 crate::http::check_after(d, &after)?;
-                crate::owneraction::file(d, pid, &title, items, after)
+                let summary = a["summary"].as_str().unwrap_or_default();
+                crate::owneraction::file(d, pid, &title, summary, items, after)
             })
             .map(|t| format!("filed owner-action task #{}", t.0)),
         o => Err(format!("kind is code or owner_action, not {o:?}")),

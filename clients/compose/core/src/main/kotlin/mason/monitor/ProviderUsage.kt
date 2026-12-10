@@ -47,7 +47,51 @@ object ProviderOrder {
         to < from -> "Increase priority"
         else -> "Reduce priority"
     }
+
+    /**
+     * The place a card dragged from [from] would land (task 2260, as the Swift monitor's task 2259),
+     * found by testing [point] against the cards' [bounds] in 2-D. [bounds] are the card slots in
+     * display order, in one coordinate space with [point]. A point inside a slot lands there; a point
+     * in a gap or past the last card (still within the cards' bounds) lands on the nearest slot; a
+     * point outside all the cards' bounds, or no bounds at all, leaves the card where it was ([from]).
+     */
+    fun dropIndex(bounds: List<CardBounds>, point: CardPoint, from: Int): Int {
+        if (bounds.isEmpty()) return from
+        val left = bounds.minOf { it.left }
+        val top = bounds.minOf { it.top }
+        val right = bounds.maxOf { it.right }
+        val bottom = bounds.maxOf { it.bottom }
+        if (point.x < left || point.x > right || point.y < top || point.y > bottom) return from
+        var best = from
+        var bestDistance = Float.POSITIVE_INFINITY
+        bounds.forEachIndexed { i, f ->
+            val dx = maxOf(f.left - point.x, 0f, point.x - f.right)
+            val dy = maxOf(f.top - point.y, 0f, point.y - f.bottom)
+            val d = dx * dx + dy * dy
+            if (d < bestDistance) { bestDistance = d; best = i }
+        }
+        return best
+    }
+
+    /**
+     * The drop strip above slot [index] while a card is dragged from [from] to [to] (task 2260):
+     * green with no text above the dragged card's own slot while it has not moved, green with the
+     * [dragLabel] above the landing slot once it has, plain everywhere else.
+     */
+    fun stripState(index: Int, from: Int, to: Int): StripState {
+        if (to == from) return StripState(index == from, null)
+        return if (index == to) StripState(true, dragLabel(from, to)) else StripState(false, null)
+    }
 }
+
+/** A card's slot on the page: its left, top, right and bottom edges, in one coordinate space. */
+data class CardBounds(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+/** A pointer position, in the coordinate space of the [CardBounds] it is tested against. */
+data class CardPoint(val x: Float, val y: Float)
+
+/** One drop strip while a card is dragged: green or plain, and the label it shows (white) if any. */
+data class StripState(val highlighted: Boolean, val text: String?)
 
 /** One window of a card: a small bar, the percentages, the reset and the run-out estimate. */
 data class WindowLine(val id: String, val label: String, val fraction: Float?, val used: String, val left: String, val reset: String, val runsOut: String)

@@ -3,8 +3,8 @@
 import MonitorCore
 import SwiftUI
 
-/// Whether the transcript is a lazy stack (it is, so the bottom marker tracks scrolling); the
-/// offscreen snapshot tests turn it off because `ImageRenderer` draws no lazy content.
+/// Whether the transcript is a lazy stack (it is, for long sessions); the offscreen snapshot
+/// tests turn it off because `ImageRenderer` draws no lazy content.
 private struct ChatLazyKey: EnvironmentKey { static let defaultValue = true }
 extension EnvironmentValues {
     var chatLazy: Bool {
@@ -21,15 +21,15 @@ extension EnvironmentValues {
 struct ChatView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
-    /// The view is scrolled to the newest message unless the owner scrolled up.
-    @State private var pinned = true
+    /// Follows new content unless the owner scrolled up (`ChatFollow`, s2294).
+    @State private var follow = ChatFollow()
 
     private var session: OwnerSessionTranscript { model.ownerSession ?? OwnerSessionTranscript() }
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             ChatHeaderView(model: model, session: session)
-            ChatTranscriptView(model: model, session: session, pinned: $pinned)
+            ChatTranscriptView(model: model, session: session, follow: $follow)
             if let e = model.ownerSessionError {
                 Text(e).font(theme.small()).foregroundStyle(theme.attention)
                     .accessibilityIdentifier("chat-error")
@@ -126,7 +126,6 @@ struct ChatTranscriptContent: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let session: OwnerSessionTranscript
-    @Binding var pinned: Bool
 
     static let bottom = "chat-bottom"
 
@@ -146,19 +145,41 @@ struct ChatTranscriptContent: View {
             .accessibilityIdentifier("chat-working")
         }
         Color.clear.frame(height: 1).id(Self.bottom)
-            .onAppear { pinned = true }
-            .onDisappear { pinned = false }
     }
 }
 
+/// What the transcript's scroll view measured: the content's offset from its top and its height.
+private struct ChatScrollMetrics: Equatable {
+    var offset: CGFloat = 0
+    var content: CGFloat = 0
+}
+
+private struct ChatScrollKey: PreferenceKey {
+    static let defaultValue = ChatScrollMetrics()
+    static func reduce(value: inout ChatScrollMetrics, nextValue: () -> ChatScrollMetrics) { value = nextValue() }
+}
+
+private struct ChatViewportKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// The transcript. Whether it follows is `ChatFollow`'s: the scroll view reports its offset and
+/// heights, and every content change (messages, live text, the working indicator, the queue, a
+/// turn starting or ending, a row that grows) scrolls to the bottom while pinned, or offers Jump to
+/// latest when the owner has scrolled up. Sending always goes to the bottom.
 struct ChatTranscriptView: View {
     @Environment(\.theme) var theme
     @Environment(\.chatLazy) var lazy
     let model: MonitorModel
     let session: OwnerSessionTranscript
-    @Binding var pinned: Bool
+    @Binding var follow: ChatFollow
+    @State private var viewport: CGFloat = 0
+    @State private var metrics = ChatScrollMetrics()
 
-    private var content: ChatTranscriptContent { ChatTranscriptContent(model: model, session: session, pinned: $pinned) }
+    private static let space = "chat-scroll"
+
+    private var content: ChatTranscriptContent { ChatTranscriptContent(model: model, session: session) }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -171,12 +192,54 @@ struct ChatTranscriptView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(GeometryReader { g in
+                    Color.clear.preference(
+                        key: ChatScrollKey.self,
+                        value: ChatScrollMetrics(offset: -g.frame(in: .named(Self.space)).minY, content: g.size.height))
+                })
             }
+            .coordinateSpace(name: Self.space)
+            .background(GeometryReader { g in Color.clear.preference(key: ChatViewportKey.self, value: g.size.height) })
             .frame(minHeight: 280)
-            .onChange(of: session.messages) { if pinned { proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom) } }
-            .onChange(of: session.partial) { if pinned { proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom) } }
-            .onAppear { proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom) }
+            .overlay(alignment: .bottom) {
+                if follow.showsJump {
+                    Button {
+                        if follow.jumped() { toBottom(proxy) }
+                    } label: {
+                        Label("Jump to latest", systemImage: "arrow.down")
+                            .font(theme.small(.semibold))
+                            .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacing / 2)
+                            .background(Capsule().fill(theme.surface))
+                            .overlay(Capsule().stroke(theme.border))
+                    }
+                    .buttonStyle(.plain).touchTarget()
+                    .padding(.bottom, theme.spacing)
+                    .accessibilityIdentifier("chat-jump-latest")
+                }
+            }
+            .onPreferenceChange(ChatViewportKey.self) { viewport = $0 }
+            .onPreferenceChange(ChatScrollKey.self) { metrics = $0 }
+            .onChange(of: metrics) { old, m in
+                follow.scrolled(offset: Double(m.offset), content: Double(m.content), viewport: Double(viewport))
+                // A row that grew (a long message, a tool row opening) is new content too.
+                if m.content > old.content { changed(proxy) }
+            }
+            .onChange(of: session.messages) { changed(proxy) }
+            .onChange(of: session.partial) { changed(proxy) }
+            .onChange(of: session.working) { changed(proxy) }
+            .onChange(of: ChatControls.showsWorking(session)) { changed(proxy) }
+            .onChange(of: model.chatComposer.queued) { changed(proxy) }
+            .onChange(of: model.chatComposer.submitted) { if follow.sent() { toBottom(proxy) } }
+            .onAppear { toBottom(proxy) }
         }
+    }
+
+    private func changed(_ proxy: ScrollViewProxy) {
+        if follow.contentChanged().scroll { toBottom(proxy) }
+    }
+
+    private func toBottom(_ proxy: ScrollViewProxy) {
+        proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom)
     }
 }
 
@@ -377,8 +440,9 @@ struct ChatQueuedView: View {
     }
 }
 
-/// Several lines; Return sends, Shift-Return adds a line; Up in an empty field recalls the last
-/// message; Stop (and Esc) while the agent works.
+/// Several lines; Return sends, Shift-Return adds a line; Up/Down walk through earlier messages
+/// (in an empty field, or one still holding an unedited earlier message); Stop (and Esc) while the
+/// agent works.
 struct ChatComposerView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
@@ -410,7 +474,10 @@ struct ChatComposerView: View {
                     return .handled
                 }
                 .onKeyPress(.upArrow, phases: .down) { _ in
-                    model.chatComposer.recall() ? .handled : .ignored
+                    model.chatComposer.historyUp(session.messages) ? .handled : .ignored
+                }
+                .onKeyPress(.downArrow, phases: .down) { _ in
+                    model.chatComposer.historyDown(session.messages) ? .handled : .ignored
                 }
                 .accessibilityIdentifier("session-input")
             HStack(spacing: theme.spacing) {

@@ -937,6 +937,9 @@ const FACTS_README: &str = "Facts for the pipeline review, computed from recorde
 - digest-7d.json: the digest of the last 7 days, per project (trends).
 - digest-window.json: the same since the last completed review.
 - failed-tasks.json: step failures with their reasons and classes.
+- tool-errors.json: agents' failed tool calls of the last 7 days (every project), grouped by
+  signature, the most tasks first: the tasks, the count and a sample line. Normal work (a red
+  run_check, a failing test, a compile error) is left out.
 - diagnoses.json: diagnosis sessions, their verdicts and what became of them.
 - diagnosis-causes.json: the window's diagnoses counted by cause, each with one example task;
   `unlabelled` are those that name no listed cause.
@@ -1013,6 +1016,7 @@ pub fn write_facts(d: &Daemon, task: TaskId, wt: &Path) -> Result<(), String> {
     let log = walk(d, since, now, &mine);
 
     write("failed-tasks.json", &json!(log.failed))?;
+    write("tool-errors.json", &crate::toolerrors::facts(d, now))?;
     let diagnoses: Vec<Value> = d
         .store
         .diagnoses(None)

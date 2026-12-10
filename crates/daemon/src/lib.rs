@@ -216,6 +216,7 @@ pub mod taskedit;
 pub mod telemetry;
 pub mod thermal;
 pub mod tiermap;
+pub mod toolerrors;
 pub mod tracker;
 pub mod triage;
 pub mod triageguard;
