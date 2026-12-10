@@ -103,4 +103,33 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(t?.lines, ["a"])
         XCTAssertNil(ProviderTestResult(json: "{}"))
     }
+
+    // Task 2180: the card's lines for the tasks the account is serving.
+    func testCardServingLines() {
+        var p = status("claude")
+        var run = Mason_V1_ProviderTask()
+        run.task = 12; run.project = "mason"; run.step = "develop"; run.model = "sonnet"
+        run.sinceMs = 1_000_000
+        var wait = Mason_V1_ProviderTask()
+        wait.task = 15; wait.project = "star"; wait.step = "explore"; wait.waiting = true
+        wait.sinceMs = 1_000_000 + 240_000
+        p.serving = [run, wait]
+        let c = ProviderCard(p, timeZone: utc, now: 1_000_000 + 360_000)
+        XCTAssertEqual(c.serving.map(\.text), ["#12 develop · mason · sonnet · 6 min", "#15 explore · star · 2 min · waiting at the gate"])
+        XCTAssertEqual(c.serving.map(\.waiting), [false, true])
+        XCTAssertEqual(c.serving.map(\.task), [12, 15])
+        XCTAssertEqual(ProviderCards.ordered([p], timeZone: utc, now: 1_360_000).first?.serving.count, 2)
+        XCTAssertTrue(ProviderCard(status("idle"), timeZone: utc).serving.isEmpty)
+    }
+
+    // Task 2180: a row names its account only with two or more accounts.
+    func testRowAccountLabelRule() {
+        var r = Mason_V1_TaskRow()
+        r.account = "claude_api_key"
+        XCTAssertNil(ProviderCards.accountLabel(r, accounts: 1))
+        XCTAssertNil(ProviderCards.accountLabel(r, accounts: 0))
+        XCTAssertEqual(ProviderCards.accountLabel(r, accounts: 2), "claude_api_key")
+        r.account = ""
+        XCTAssertNil(ProviderCards.accountLabel(r, accounts: 2))
+    }
 }
