@@ -410,11 +410,14 @@ pub fn only_new_own_files_in(wt: &Path, paths: &[String]) -> bool {
     let base = mason_landing::git::run(wt, &["merge-base", "HEAD", "origin/develop"])
         .ok()
         .map(|b| b.trim().to_string());
+    only_new_own_files_since(wt, base.as_deref(), paths)
+}
+
+/// [`only_new_own_files_in`] with the base given: a path is new when `base` does not have it
+/// (the landing batch's `base..HEAD` union, decision 2056).
+pub fn only_new_own_files_since(wt: &Path, base: Option<&str>, paths: &[String]) -> bool {
     only_new_own_files(paths, |p| {
-        matches!(
-            old_text(wt, base.as_deref(), p),
-            crate::affected::Old::Absent
-        )
+        matches!(old_text(wt, base, p), crate::affected::Old::Absent)
     })
 }
 
