@@ -944,6 +944,9 @@ const FACTS_README: &str = "Facts for the pipeline review, computed from recorde
 - interventions.json: what a person did (overrides, skips), and the debts.
 - health.json: the health log (findings, health sessions), alerts and the stall watch.
 - durations.json: step run times, and slot waits by kind (compile, test-suite, gha).
+- timings.json: the last 14 days of daily timing rollups (task lead time, step, wait, suite,
+  pickup, batch and daemon CPU/memory series: n, median, p90, sum per day and key), and the
+  open `slowdown` findings.
 - tests.json: tests run per successful test step, what each task's last test step selected,
   narrowed or left out, and the suites run whole (full tests).
 - batches.json: landing batches, their phases, rounds (a round above 0 is a rerun or bisect).
@@ -1147,6 +1150,8 @@ pub fn write_facts(d: &Daemon, task: TaskId, wt: &Path) -> Result<(), String> {
             "step_runs": log.runs.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
         }),
     )?;
+    // Task 2268: the daily timing rollups and the open slowdown findings.
+    write("timings.json", &crate::timings::facts(d, now, &about))?;
 
     let steps = d.store.step_history_between(since, now).unwrap_or_default();
     let test_runs: Vec<Value> = steps

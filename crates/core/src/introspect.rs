@@ -126,17 +126,73 @@ pub fn is_no_result(reason: &str) -> bool {
 // ---- metrics ------------------------------------------------------------------------------
 
 /// Every metric a finding may name.
-pub const METRICS: [&str; 9] = [
+pub const METRICS: [&str; 10] = [
     "retry_loop_rate",
     "no_result_rate",
     "repeat_failure_rate",
     "wait_share",
     "force_skip_rate",
     "landing_idle_ms",
+    // The median of a timing series since a fix landed (task 2268): what a `slowdown` names.
+    "duration_median_ms",
     "expired_switches",
     "interventions_per_landed",
     "correction_recurrence",
 ];
+
+/// The timing series kept as daily rollups (task 2268): name, unit of the value, whether its
+/// keys are alternatives whose mix can move (so a pooled rise with no key slower is a mix
+/// change), and what the key is.
+pub const TIMING_SERIES: [(&str, &str, bool, &str); 10] = [
+    ("lead_time", "ms", true, "priority; admitted to landed"),
+    (
+        "step",
+        "ms",
+        false,
+        "step (explore, develop, test, review, land)",
+    ),
+    ("wait", "ms", true, "resource; one ended slot or lease wait"),
+    ("suite_run", "ms", true, "suite@host; one placed run"),
+    ("suite_phase", "ms", false, "suite/phase (build or run)"),
+    ("pickup", "ms", true, "suite; GitHub runner pickup delay"),
+    (
+        "batch",
+        "ms",
+        false,
+        "total; one landing batch, start to finish",
+    ),
+    (
+        "batch_phase",
+        "ms",
+        false,
+        "phase; time a batch spent in it",
+    ),
+    (
+        "daemon_cpu",
+        "permille",
+        false,
+        "masond; one minute's CPU share",
+    ),
+    (
+        "daemon_rss",
+        "kib",
+        false,
+        "masond; resident memory when sampled",
+    ),
+];
+
+/// The unit of a timing series (`ms` for one not listed).
+pub fn series_unit(series: &str) -> &'static str {
+    TIMING_SERIES
+        .iter()
+        .find(|s| s.0 == series)
+        .map_or("ms", |s| s.1)
+}
+
+/// Whether a series' keys are alternatives whose mix can move.
+pub fn series_pooled(series: &str) -> bool {
+    TIMING_SERIES.iter().any(|s| s.0 == series && s.2)
+}
 
 pub fn known_metric(m: &str) -> bool {
     METRICS.contains(&m)
@@ -181,6 +237,8 @@ pub struct Stats {
     pub corrections: Vec<String>,
     /// The source keys of the lesson being judged: what its corrections said.
     pub keys: Vec<String>,
+    /// Task 2268: the values of a timing series in the window, for `duration_median_ms`.
+    pub durations: Vec<u64>,
 }
 
 /// Whether a correction says what a lesson's source key says: the key, lower case and with
@@ -287,6 +345,12 @@ pub fn measure(metric: &str, s: &Stats) -> Option<Measure> {
             den: s.landed as f64,
             n: s.landed,
         }),
+        // A timing series' median over the window; none without values.
+        "duration_median_ms" => median(s.durations.clone()).map(|m| Measure {
+            num: m as f64,
+            den: 1.0,
+            n: s.durations.len() as u64,
+        }),
         _ => None,
     }
 }
@@ -316,6 +380,11 @@ pub struct Thresholds {
     pub same_signature: usize,
     pub force_skips: u64,
     pub landing_idle_ms: u64,
+    /// Task 2268 (decision 2070): a timing series is slower when its median or p90 over the
+    /// last 24 h is above the trailing 7 days' by more than this share...
+    pub slowdown_rise: f64,
+    /// ...and by at least this much (for a series in milliseconds).
+    pub slowdown_min_ms: u64,
 }
 
 impl Default for Thresholds {
@@ -329,6 +398,8 @@ impl Default for Thresholds {
             same_signature: 3,
             force_skips: 3,
             landing_idle_ms: 10 * 60_000,
+            slowdown_rise: 0.3,
+            slowdown_min_ms: 2 * 60_000,
         }
     }
 }
@@ -412,6 +483,7 @@ fn pointer(rule: &str) -> &'static str {
         "wait_share" => "crates/daemon/src/sched.rs",
         "landing_idle" => "crates/daemon/src/landing.rs",
         "force_skips" => "crates/daemon/src/suites.rs",
+        "slowdown" => "crates/daemon/src/timings.rs",
         _ => "crates/daemon/src/sweep.rs",
     }
 }
@@ -1004,6 +1076,431 @@ pub fn agreement_rate(agreed: u64, total: u64) -> Option<f64> {
     (total > 0).then(|| agreed as f64 / total as f64)
 }
 
+// ---- slowdowns (task 2268) ----------------------------------------------------------------
+
+/// An hour and a day in milliseconds.
+pub const HOUR_MS: u64 = 3_600_000;
+const SLOW_DAY_MS: u64 = 24 * HOUR_MS;
+/// The trailing window the last 24 h are compared with, in days.
+pub const BASELINE_DAYS: u64 = 7;
+/// Changes from this long before a slowdown's start hour...
+pub const CAUSE_BEFORE_MS: u64 = 3 * HOUR_MS;
+/// ...to this long after it are listed as candidate causes.
+pub const CAUSE_AFTER_MS: u64 = HOUR_MS;
+/// At most this many candidate causes are listed, the nearest to the start.
+pub const MAX_CAUSES: usize = 12;
+
+/// One recorded value of a timing series: a run time, a wait, a CPU share. `value` is in the
+/// series' unit ([`series_unit`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimingSample {
+    pub at: u64,
+    /// The project's name; empty for the daemon's own series.
+    pub project: String,
+    pub series: String,
+    pub key: String,
+    pub value: u64,
+}
+
+/// One day of one series and key: the daily rollup the store keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimingRollup {
+    /// The day's start, in milliseconds (UTC).
+    pub day: u64,
+    pub project: String,
+    pub series: String,
+    pub key: String,
+    pub n: u64,
+    pub median: u64,
+    pub p90: u64,
+    pub sum: u64,
+}
+
+/// The daily rollups of `samples`, by day, project, series and key.
+pub fn rollups(samples: &[TimingSample]) -> Vec<TimingRollup> {
+    let mut by: BTreeMap<(u64, &str, &str, &str), Vec<u64>> = BTreeMap::new();
+    for s in samples {
+        by.entry((
+            s.at / SLOW_DAY_MS * SLOW_DAY_MS,
+            &s.project,
+            &s.series,
+            &s.key,
+        ))
+        .or_default()
+        .push(s.value);
+    }
+    by.into_iter()
+        .map(|((day, p, series, key), v)| TimingRollup {
+            day,
+            project: p.into(),
+            series: series.into(),
+            key: key.into(),
+            n: v.len() as u64,
+            sum: v.iter().sum(),
+            median: median(v.clone()).unwrap_or(0),
+            p90: p90(v).unwrap_or(0),
+        })
+        .collect()
+}
+
+/// How many values, their median and their 90th percentile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub n: u64,
+    pub median: u64,
+    pub p90: u64,
+}
+
+impl Summary {
+    pub fn of(v: &[u64]) -> Summary {
+        Summary {
+            n: v.len() as u64,
+            median: median(v.to_vec()).unwrap_or(0),
+            p90: p90(v.to_vec()).unwrap_or(0),
+        }
+    }
+}
+
+/// The two shapes of a slowdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// The same work got slower: one key's own values rose.
+    Slower,
+    /// The mix moved: the series as a whole rose while no key with enough samples did (more
+    /// runs of a slow key, more suites picked, more work on the slow host).
+    Mix,
+}
+
+/// One key's figures on both sides: `before` over the trailing days, `after` the last 24 h.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyShift {
+    pub key: String,
+    pub before: Summary,
+    pub after: Summary,
+}
+
+/// A series that got slower, when it started, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slowdown {
+    pub project: String,
+    pub series: String,
+    /// The key that got slower; `*` for a mix change of the whole series.
+    pub key: String,
+    pub shape: Shape,
+    pub before: Summary,
+    pub after: Summary,
+    /// The hour (its start, UTC) where the series moved.
+    pub start: u64,
+    /// The figures of each key: the one key for [`Shape::Slower`], every key for [`Shape::Mix`].
+    pub keys: Vec<KeyShift>,
+}
+
+impl Slowdown {
+    /// The finding's subject: `series:key`.
+    pub fn subject(&self) -> String {
+        format!("{}:{}", self.series, self.key)
+    }
+}
+
+/// The smallest rise that counts, in the unit of the series: durations use
+/// `slowdown_min_ms`; a CPU share 5 points; resident memory 100 MiB.
+pub fn slowdown_floor(unit: &str, th: &Thresholds) -> u64 {
+    match unit {
+        "permille" => 50,
+        "kib" => 100 * 1024,
+        _ => th.slowdown_min_ms,
+    }
+}
+
+fn rose(b: &Summary, a: &Summary, floor: u64, rise: f64) -> bool {
+    let up = |x: u64, y: u64| y as f64 > x as f64 * (1.0 + rise) && y.saturating_sub(x) >= floor;
+    up(b.median, a.median) || up(b.p90, a.p90)
+}
+
+/// The hour where a series moved up: of the hour boundaries with values on both sides, the one
+/// that splits `(at, value)` points into an earlier and a later run with the least squared
+/// error, the later run higher on average. The earliest wins a tie. `None` when no boundary
+/// has a higher run after it.
+pub fn change_hour(points: &[(u64, u64)]) -> Option<u64> {
+    let mut p = points.to_vec();
+    p.sort_unstable();
+    let n = p.len();
+    let mut pre = vec![(0f64, 0f64)];
+    for (_, v) in &p {
+        let (s, q) = pre[pre.len() - 1];
+        let v = *v as f64;
+        pre.push((s + v, q + v * v));
+    }
+    let sse = |i: usize, j: usize| {
+        let c = (j - i) as f64;
+        let s = pre[j].0 - pre[i].0;
+        (pre[j].1 - pre[i].1 - s * s / c).max(0.0)
+    };
+    let mut best: Option<(f64, u64)> = None;
+    for i in 1..n {
+        let h = p[i].0 / HOUR_MS * HOUR_MS;
+        if p[i - 1].0 >= h {
+            continue;
+        }
+        let left = pre[i].0 / i as f64;
+        let right = (pre[n].0 - pre[i].0) / (n - i) as f64;
+        if right <= left {
+            continue;
+        }
+        let cost = sse(0, i) + sse(i, n);
+        if best.is_none_or(|(c, _)| cost < c - 1e-9 * c.abs().max(1.0)) {
+            best = Some((cost, h));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Compare the last 24 h before `now` with the [`BASELINE_DAYS`] before that, per project,
+/// series and key. A key is slower when both sides have `min_samples` values, its median or
+/// p90 rose by more than `slowdown_rise` and at least the floor ([`slowdown_floor`]), and its
+/// last `min_samples` values are still that far up (a slow spell that recovered is not
+/// reported). A series whose keys are alternatives ([`series_pooled`]) and that rose as a
+/// whole with no key slower is a mix change.
+pub fn slowdowns(samples: &[TimingSample], now: u64, th: &Thresholds) -> Vec<Slowdown> {
+    let recent = now.saturating_sub(SLOW_DAY_MS);
+    let base = now.saturating_sub((BASELINE_DAYS + 1) * SLOW_DAY_MS);
+    type Points = Vec<(u64, u64)>;
+    let mut groups: BTreeMap<(&str, &str), BTreeMap<&str, Points>> = BTreeMap::new();
+    for s in samples.iter().filter(|s| s.at >= base && s.at <= now) {
+        groups
+            .entry((&s.project, &s.series))
+            .or_default()
+            .entry(&s.key)
+            .or_default()
+            .push((s.at, s.value));
+    }
+    let min = th.min_samples.max(1) as usize;
+    let split = |pts: &[(u64, u64)]| -> (Vec<(u64, u64)>, Vec<u64>, Vec<u64>) {
+        let mut pts = pts.to_vec();
+        pts.sort_unstable();
+        let before = pts.iter().filter(|p| p.0 < recent).map(|p| p.1).collect();
+        let after = pts.iter().filter(|p| p.0 >= recent).map(|p| p.1).collect();
+        (pts, before, after)
+    };
+    let mut out = vec![];
+    for ((project, series), keys) in &groups {
+        let floor = slowdown_floor(series_unit(series), th);
+        let judge = |pts: &[(u64, u64)]| -> Option<(Summary, Summary, u64)> {
+            let (pts, before, after) = split(pts);
+            if before.len() < min || after.len() < min {
+                return None;
+            }
+            let (b, a) = (Summary::of(&before), Summary::of(&after));
+            let last = Summary::of(&after[after.len() - min..]);
+            if !(rose(&b, &a, floor, th.slowdown_rise) && rose(&b, &last, floor, th.slowdown_rise))
+            {
+                return None;
+            }
+            let start = change_hour(&pts).unwrap_or(recent / HOUR_MS * HOUR_MS);
+            Some((b, a, start))
+        };
+        let shift = |k: &str, pts: &[(u64, u64)]| {
+            let (_, before, after) = split(pts);
+            KeyShift {
+                key: k.to_string(),
+                before: Summary::of(&before),
+                after: Summary::of(&after),
+            }
+        };
+        let mut slower = false;
+        for (k, pts) in keys {
+            if let Some((before, after, start)) = judge(pts) {
+                slower = true;
+                out.push(Slowdown {
+                    project: project.to_string(),
+                    series: series.to_string(),
+                    key: k.to_string(),
+                    shape: Shape::Slower,
+                    before,
+                    after,
+                    start,
+                    keys: vec![shift(k, pts)],
+                });
+            }
+        }
+        if series_pooled(series) && !slower && keys.len() > 1 {
+            let all: Vec<(u64, u64)> = keys.values().flatten().copied().collect();
+            if let Some((before, after, start)) = judge(&all) {
+                out.push(Slowdown {
+                    project: project.to_string(),
+                    series: series.to_string(),
+                    key: "*".into(),
+                    shape: Shape::Mix,
+                    before,
+                    after,
+                    start,
+                    keys: keys.iter().map(|(k, pts)| shift(k, pts)).collect(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Something that changed at a moment: a daemon takeover, a project reload or config edit, a
+/// task of MASON's own landing, a node or placement-mode change, a heat hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub at: u64,
+    pub kind: String,
+    pub what: String,
+}
+
+/// The changes near `start` (from [`CAUSE_BEFORE_MS`] before to [`CAUSE_AFTER_MS`] after),
+/// the [`MAX_CAUSES`] nearest, in time order. Listed, never blamed.
+pub fn candidates(changes: &[Change], start: u64) -> Vec<Change> {
+    let mut v: Vec<Change> = changes
+        .iter()
+        .filter(|c| c.at + CAUSE_BEFORE_MS >= start && c.at <= start + CAUSE_AFTER_MS)
+        .cloned()
+        .collect();
+    v.sort_by_key(|c| (c.at.abs_diff(start), c.at));
+    v.truncate(MAX_CAUSES);
+    v.sort_by_key(|c| c.at);
+    v
+}
+
+/// Days since 1970-01-01 to (year, month, day).
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// `2026-12-10 09:55 UTC`.
+pub fn utc_minute(ms: u64) -> String {
+    let (y, m, d) = civil((ms / SLOW_DAY_MS) as i64);
+    let rem = ms % SLOW_DAY_MS;
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / HOUR_MS,
+        rem % HOUR_MS / 60_000
+    )
+}
+
+/// A value in its series' unit, for a person.
+pub fn fmt_value(v: u64, unit: &str) -> String {
+    match unit {
+        "permille" => format!("{:.1}%", v as f64 / 10.0),
+        "kib" => format!("{:.0} MiB", v as f64 / 1024.0),
+        _ if v >= HOUR_MS => format!("{:.1} h", v as f64 / HOUR_MS as f64),
+        _ if v >= 60_000 => format!("{:.1} min", v as f64 / 60_000.0),
+        _ => format!("{:.1} s", v as f64 / 1000.0),
+    }
+}
+
+/// A slowdown as a finding: rule `slowdown`, subject `series:key`, the metric the median of the
+/// series (as it stood when found), and the candidate causes in the body.
+pub fn slowdown_finding(
+    project: &str,
+    s: &Slowdown,
+    causes: &[Change],
+    th: &Thresholds,
+) -> Finding {
+    let unit = series_unit(&s.series);
+    let f = |v: u64| fmt_value(v, unit);
+    let since = utc_minute(s.start);
+    let mut title = match s.shape {
+        Shape::Slower => format!(
+            "Slower {} `{}`: median {} to {} since {since}",
+            s.series,
+            s.key,
+            f(s.before.median),
+            f(s.after.median)
+        ),
+        Shape::Mix => format!(
+            "The mix of {} moved: median {} to {} since {since}",
+            s.series,
+            f(s.before.median),
+            f(s.after.median)
+        ),
+    };
+    if title.chars().count() > 120 {
+        title = title.chars().take(117).collect::<String>() + "...";
+    }
+    let what = TIMING_SERIES
+        .iter()
+        .find(|x| x.0 == s.series)
+        .map_or("", |x| x.3);
+    let mut body = format!(
+        "Timing series `{}` (key: {what}){}. Over the last 24 h its median was {} (p90 {}, {} values) against {} (p90 {}, {} values) over the {BASELINE_DAYS} days before. The threshold is a rise of more than {:.0}% and at least {}.\n\nIt moved at **{since}**: the hour that best splits the values into a lower and a higher run, not the hour it crossed the threshold.\n\n",
+        s.series,
+        if s.key == "*" { String::new() } else { format!(", key `{}`", s.key) },
+        f(s.after.median),
+        f(s.after.p90),
+        s.after.n,
+        f(s.before.median),
+        f(s.before.p90),
+        s.before.n,
+        th.slowdown_rise * 100.0,
+        f(slowdown_floor(unit, th)),
+    );
+    match s.shape {
+        Shape::Slower => body += &format!(
+            "**Shape: the same work got slower.** The values of `{}` itself rose; a change in how often it runs does not explain it.\n\n",
+            s.key
+        ),
+        Shape::Mix => {
+            body += "**Shape: the mix moved.** No key with enough values got slower on its own, but the series as a whole did: more runs of a slow key, more suites picked, or more work on a slow host. Per key, runs per day over the trailing days and in the last 24 h, and the median before and after:\n\n";
+            for k in &s.keys {
+                body += &format!(
+                    "- `{}`: {:.1}/day to {}/day, median {} to {}\n",
+                    k.key,
+                    k.before.n as f64 / BASELINE_DAYS as f64,
+                    k.after.n,
+                    f(k.before.median),
+                    f(k.after.median)
+                );
+            }
+            body += "\n";
+        }
+    }
+    if causes.is_empty() {
+        body += "No change was recorded from 3 h before the start to 1 h after it (takeovers, reloads and config edits, MASON's own landed tasks, node and placement-mode changes, heat holds).";
+    } else {
+        body += "Changes recorded from 3 h before the start to 1 h after it, listed as candidates; nothing here is blamed:\n\n";
+        for c in causes {
+            body += &format!("- {} {}: {}\n", utc_minute(c.at), c.kind, c.what);
+        }
+    }
+    Finding {
+        rule: "slowdown".into(),
+        subject: s.subject(),
+        project: project.into(),
+        title,
+        body,
+        evidence: format!(
+            "timing_samples rows of {} for project {:?} in the store ({} in the trailing days, {} in the last 24 h) and their daily timing_rollups; look at {}",
+            s.subject(),
+            s.project,
+            s.before.n,
+            s.after.n,
+            pointer("slowdown")
+        ),
+        metric: "duration_median_ms".into(),
+        category: String::new(),
+        before: Some(Measure {
+            num: s.after.median as f64,
+            den: 1.0,
+            n: s.after.n,
+        }),
+        impact: estimate("slowdown").0,
+        cost: estimate("slowdown").1,
+        source_keys: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1499,5 +1996,223 @@ mod tests {
         assert!(sample_for_review(7, 0, true));
         assert!(!sample_for_review(7, 0, false));
         assert!((0..50).all(|i| sample_for_review(i, 100, false)));
+    }
+
+    // ---- slowdowns (task 2268) ----
+
+    const H: u64 = HOUR_MS;
+    const D: u64 = 24 * HOUR_MS;
+    /// 2026-12-01 00:00 UTC.
+    const D0: u64 = 20_788 * D;
+
+    fn ts(at: u64, series: &str, key: &str, value: u64) -> TimingSample {
+        TimingSample {
+            at,
+            project: "p".into(),
+            series: series.into(),
+            key: key.into(),
+            value,
+        }
+    }
+
+    /// One `step:test` value every hour (at :07) from `D0` up to `until`.
+    fn steady(until: u64, value: u64) -> Vec<TimingSample> {
+        (0..)
+            .map(|i| D0 + i * H + 7 * 60_000)
+            .take_while(|at| *at < until)
+            .map(|at| ts(at, "step", "test", value))
+            .collect()
+    }
+
+    #[test]
+    fn a_step_that_doubled_from_a_known_hour_is_found_with_that_hour() {
+        let now = D0 + 8 * D + 22 * H;
+        let start = D0 + 8 * D + 10 * H;
+        let mut s = steady(start, 600_000);
+        // Every 20 minutes from 10:05, twice as long.
+        s.extend(
+            (0..)
+                .map(|i| start + 5 * 60_000 + i * 20 * 60_000)
+                .take_while(|at| *at <= now)
+                .map(|at| ts(at, "step", "test", 1_200_000)),
+        );
+        let th = Thresholds::default();
+        let found = slowdowns(&s, now, &th);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let f = &found[0];
+        assert_eq!((f.shape, f.key.as_str()), (Shape::Slower, "test"));
+        assert_eq!(f.start, start);
+        assert_eq!((f.before.median, f.after.median), (600_000, 1_200_000));
+        assert_eq!(utc_minute(f.start), "2026-12-09 10:00 UTC");
+        let changes = vec![
+            Change {
+                at: start - 5 * 60_000,
+                kind: "takeover".into(),
+                what: "masond aaaa to bbbb".into(),
+            },
+            Change {
+                at: start - 6 * H,
+                kind: "takeover".into(),
+                what: "too early".into(),
+            },
+        ];
+        let causes = candidates(&changes, f.start);
+        assert_eq!(causes.len(), 1);
+        let finding = slowdown_finding("p", f, &causes, &th);
+        assert!(finding.check().is_ok(), "{:?}", finding.check());
+        assert_eq!(
+            (finding.rule.as_str(), finding.subject.as_str()),
+            ("slowdown", "step:test")
+        );
+        assert_eq!(finding.metric, "duration_median_ms");
+        assert!(
+            finding.body.contains("2026-12-09 10:00 UTC"),
+            "{}",
+            finding.body
+        );
+        assert!(
+            finding
+                .body
+                .contains("2026-12-09 09:55 UTC takeover: masond aaaa to bbbb"),
+            "{}",
+            finding.body
+        );
+        assert!(finding.body.contains("the same work got slower"));
+        assert!(!finding.body.contains("too early"));
+    }
+
+    #[test]
+    fn more_runs_of_a_slow_key_is_a_mix_change() {
+        let now = D0 + 8 * D;
+        let mut s = vec![];
+        // Seven days before: four runs a day of each suite.
+        for day in 0..7 {
+            for i in 0..4 {
+                let at = D0 + (day + 1) * D - 20 * H + i * 4 * H;
+                s.push(ts(at, "suite_run", "a@n", 600_000));
+                s.push(ts(at + H, "suite_run", "b@n", 3_600_000));
+            }
+        }
+        // The last 24 h: the same times per run, three times as many runs of the slow suite.
+        for i in 0..4 {
+            let at = now - 20 * H + i * 5 * H;
+            s.push(ts(at, "suite_run", "a@n", 600_000));
+            for j in 1..=3 {
+                s.push(ts(at + j * H, "suite_run", "b@n", 3_600_000));
+            }
+        }
+        let found = slowdowns(&s, now, &Thresholds::default());
+        assert_eq!(found.len(), 1, "{found:?}");
+        let f = &found[0];
+        assert_eq!((f.shape, f.key.as_str()), (Shape::Mix, "*"));
+        let b = f.keys.iter().find(|k| k.key == "b@n").unwrap();
+        assert_eq!((b.before.n, b.after.n), (28, 12));
+        assert_eq!((b.before.median, b.after.median), (3_600_000, 3_600_000));
+        let finding = slowdown_finding("p", f, &[], &Thresholds::default());
+        assert_eq!(finding.subject, "suite_run:*");
+        assert!(finding.body.contains("the mix moved"), "{}", finding.body);
+        assert!(
+            finding.body.contains("`b@n`: 4.0/day to 12/day"),
+            "{}",
+            finding.body
+        );
+        // A series whose keys are not alternatives is never a mix change.
+        let steps: Vec<TimingSample> = s
+            .iter()
+            .map(|x| TimingSample {
+                series: "step".into(),
+                ..x.clone()
+            })
+            .collect();
+        assert!(slowdowns(&steps, now, &Thresholds::default()).is_empty());
+    }
+
+    #[test]
+    fn too_few_samples_find_nothing() {
+        let now = D0 + 8 * D + 22 * H;
+        // Plenty before, three in the last 24 h.
+        let mut s = steady(now - D, 600_000);
+        s.extend((0..3).map(|i| ts(now - 3 * H + i * H, "step", "test", 1_800_000)));
+        assert!(slowdowns(&s, now, &Thresholds::default()).is_empty());
+        // Enough after, too few before.
+        let few: Vec<TimingSample> = (0..3)
+            .map(|i| ts(now - 2 * D + i * H, "step", "test", 600_000))
+            .chain((0..8).map(|i| ts(now - 10 * H + i * H, "step", "test", 1_800_000)))
+            .collect();
+        assert!(slowdowns(&few, now, &Thresholds::default()).is_empty());
+    }
+
+    #[test]
+    fn a_slow_spell_that_recovered_is_not_reported() {
+        let now = D0 + 8 * D + 22 * H;
+        // A slow day three days ago, inside the trailing window.
+        let s: Vec<TimingSample> = steady(now, 600_000)
+            .into_iter()
+            .map(|mut x| {
+                if x.at >= now - 4 * D && x.at < now - 3 * D {
+                    x.value = 1_800_000;
+                }
+                x
+            })
+            .collect();
+        assert!(slowdowns(&s, now, &Thresholds::default()).is_empty());
+        // Slow from 20 h ago to 10 h ago, then back: most of the last 24 h was slow, but the
+        // latest values are not.
+        let s: Vec<TimingSample> = steady(now, 600_000)
+            .into_iter()
+            .map(|mut x| {
+                if x.at >= now - 20 * H && x.at < now - 6 * H {
+                    x.value = 1_800_000;
+                }
+                x
+            })
+            .collect();
+        assert!(slowdowns(&s, now, &Thresholds::default()).is_empty());
+    }
+
+    #[test]
+    fn a_small_absolute_rise_is_not_a_slowdown() {
+        let now = D0 + 8 * D + 22 * H;
+        // 30 s to 60 s doubles, but stays under the 2 minute floor.
+        let s: Vec<TimingSample> = steady(now, 30_000)
+            .into_iter()
+            .map(|mut x| {
+                if x.at >= now - 12 * H {
+                    x.value = 60_000;
+                }
+                x
+            })
+            .collect();
+        assert!(slowdowns(&s, now, &Thresholds::default()).is_empty());
+    }
+
+    #[test]
+    fn rollups_are_per_day_and_key() {
+        let s = vec![
+            ts(D0 + H, "step", "test", 10),
+            ts(D0 + 2 * H, "step", "test", 30),
+            ts(D0 + 3 * H, "step", "test", 20),
+            ts(D0 + D + H, "step", "test", 5),
+            ts(D0 + H, "step", "review", 7),
+        ];
+        let r = rollups(&s);
+        assert_eq!(r.len(), 3);
+        let t = r.iter().find(|x| x.day == D0 && x.key == "test").unwrap();
+        assert_eq!((t.n, t.median, t.p90, t.sum), (3, 20, 30, 60));
+        assert_eq!(series_unit("daemon_cpu"), "permille");
+        assert!(series_pooled("suite_run") && !series_pooled("step"));
+    }
+
+    #[test]
+    fn the_duration_metric_is_the_median_of_the_window() {
+        let s = Stats {
+            durations: vec![5, 1, 9],
+            ..Default::default()
+        };
+        let m = measure("duration_median_ms", &s).unwrap();
+        assert_eq!((m.num, m.den, m.n), (5.0, 1.0, 3));
+        assert!(measure("duration_median_ms", &Stats::default()).is_none());
+        assert!(known_metric("duration_median_ms"));
+        assert_eq!(utc_minute(0), "1970-01-01 00:00 UTC");
     }
 }
