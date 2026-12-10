@@ -52,7 +52,7 @@ final class GraphCardBarTests: XCTestCase {
     func testBarDrawsInTheBottomInsetWithAQuarterFilled() throws {
         let m = model(cellsFor: [1])
         let rep = try XCTUnwrap(render(TaskGraphCard(node: node(1), model: m)))
-        let y = Int(TaskGraphGeometry.cardHeight) - 4
+        let y = Int(TaskGraphGeometry.cardHeight) - 7
         let card = rgb(rep, x: 48, y: 10)
         let filled = rgb(rep, x: 6 + 10, y: y), track = rgb(rep, x: 6 + 60, y: y)
         XCTAssertTrue(differs(filled, card), "filled part")
@@ -67,7 +67,7 @@ final class GraphCardBarTests: XCTestCase {
     func testACardWithoutCellsHasNoBar() throws {
         let m = model(cellsFor: [])
         let rep = try XCTUnwrap(render(TaskGraphCard(node: node(1), model: m)))
-        let y = Int(TaskGraphGeometry.cardHeight) - 4
+        let y = Int(TaskGraphGeometry.cardHeight) - 7
         XCTAssertFalse(differs(rgb(rep, x: 16, y: y), rgb(rep, x: 48, y: 10)))
         XCTAssertFalse(differs(rgb(rep, x: 66, y: y), rgb(rep, x: 48, y: 10)))
     }

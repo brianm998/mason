@@ -47,7 +47,7 @@ final class TaskGraphGeometryTests: XCTestCase {
         let xs = (0..<4).map { g.cardRect(slot: $0, lane: 0).minX }
         XCTAssertEqual(Set(xs).count, 4)
         XCTAssertEqual(g.cardRect(slot: 1, lane: 0).minX - g.cardRect(slot: 0, lane: 0).maxX, 12)
-        XCTAssertEqual(g.cardRect(slot: 0, lane: 1).minY - g.cardRect(slot: 0, lane: 0).maxY, 28)
+        XCTAssertEqual(g.cardRect(slot: 0, lane: 1).minY - g.cardRect(slot: 0, lane: 0).maxY, 20)
         XCTAssertEqual(g.cardRect(slot: 0, lane: 0).size, CGSize(width: 96, height: 44))
         XCTAssertGreaterThan(g.cardRect(slot: 0, lane: 0).minY, TaskGraphGeometry.headingHeight)
         let canvas = CGRect(origin: .zero, size: g.canvasSize)

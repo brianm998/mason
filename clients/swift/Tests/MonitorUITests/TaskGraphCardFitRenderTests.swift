@@ -41,20 +41,19 @@ final class TaskGraphCardFitRenderTests: XCTestCase {
             .frame(width: width, height: height, alignment: .topLeading)
             .background(theme.background)
             .environment(\.theme, theme)
-        let r = ImageRenderer(content: page)
-        r.scale = 1
-        let cg = try XCTUnwrap(r.cgImage)
-        let rep = NSBitmapImageRep(cgImage: cg)
-        XCTAssertEqual(rep.pixelsWide, Int(width))
-        func rgb(_ x: Int, _ y: Int) -> [Double] {
-            let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
-            return [Double(c?.redComponent ?? -1), Double(c?.greenComponent ?? -1), Double(c?.blueComponent ?? -1)]
+        // ImageRenderer does not draw AppKit-backed buttons, so lay the page out in an offscreen
+        // hosting view (never in a window) and read the buttons' frames.
+        let host = NSHostingView(rootView: page)
+        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        host.layoutSubtreeIfNeeded()
+        func buttons(_ v: NSView) -> [NSButton] { (v as? NSButton).map { [$0] } ?? v.subviews.flatMap(buttons) }
+        let found = buttons(host)
+        XCTAssertGreaterThanOrEqual(found.count, 3, "the three buttons exist")
+        let bounds = host.bounds
+        for b in found {
+            let f = host.convert(b.bounds, from: b)
+            XCTAssertTrue(bounds.insetBy(dx: -0.5, dy: -0.5).contains(f), "button at \(f) is outside \(bounds)")
         }
-        let blank = rgb(Int(width) / 2, 20)
-        var inked = 0
-        for x in stride(from: Int(width) - 110, to: Int(width) - 8, by: 1) {
-            for y in 4..<44 where zip(rgb(x, y), blank).contains(where: { abs($0 - $1) > 0.06 }) { inked += 1 }
-        }
-        XCTAssertGreaterThan(inked, 100, "the three buttons are drawn at the top right")
+        XCTAssertLessThanOrEqual(host.fittingSize.width, width + 0.5, "the page is not wider than the window")
     }
 }
