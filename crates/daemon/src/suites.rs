@@ -11212,8 +11212,16 @@ mod narrow_batch_tests {
     fn s2311_a_batch_of_two_of_three_crates_runs_them_in_one_command() {
         let d = repo();
         let b = base(d.path());
-        commit(d.path(), "crates/a/src/lib.rs");
-        commit(d.path(), "crates/b/src/lib.rs");
+        // A crate's manifest runs the crate whole: a plain `-p` group each.
+        for n in ["a", "b"] {
+            put(
+                d.path(),
+                &format!("crates/{n}/Cargo.toml"),
+                &format!("[package]\nname = \"{n}\"\nversion = \"0.2.0\"\nedition = \"2021\"\n"),
+            );
+        }
+        git_in(d.path(), &["add", "-A"]);
+        git_in(d.path(), &["commit", "-q", "-m", "versions"]);
         let (s, note) = narrow_for_batch(&Definition::empty(), &suite(), d.path(), &b).unwrap();
         assert_eq!(s.command, "cargo test -p a -p b", "{}", s.command);
         assert!(note.contains("narrowed to 2 packages in one run"), "{note}");
