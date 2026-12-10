@@ -5,6 +5,7 @@ import mason.v1.PlanProgress
 import mason.v1.ReleasesView
 import mason.v1.SetupState
 import mason.v1.View
+import mason.v1.ViewKind
 import java.io.File
 import kotlin.test.*
 
@@ -134,6 +135,19 @@ class ReleasesCardsTest {
         assertTrue(set.isNull("schedule.release-app.min_gap"))
         assertTrue(EditorJson.parse(ReleaseSettings.body(t, preview = false)).getBoolean("confirm"))
         assertEquals("+at", ReleaseSettings.diff("{\"result\":\"preview\",\"diff\":\"+at\"}"))
+    }
+
+    /** The sidebar's Releases row is the way onto the Releases page, so the monitor asks for the
+     *  selected project's releases from every page, not only from the Releases page. */
+    @Test
+    fun releasesAreAskedForFromEveryPageOnceAProjectIsPicked() {
+        val m = MonitorModel()
+        assertFalse(ViewKind.RELEASES in MonitorConnection.subscribeMessage(m).subscribe!!.views)
+        m.project = "app"
+        for (p in listOf(Page.Home, Page.Landing, Page.Pipeline, Page.Releases)) {
+            m.go(p)
+            assertEquals(1, MonitorConnection.subscribeMessage(m).subscribe!!.views.count { it == ViewKind.RELEASES }, "$p")
+        }
     }
 
     @Test

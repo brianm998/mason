@@ -1301,6 +1301,34 @@ const STEPS: &[&str] = &[
          at_ms INTEGER NOT NULL,
          PRIMARY KEY (session, step_key)
      );",
+    // Each CLI run of a step attempt, apart (task 2182, decision 2000): a resumed or freshly
+    // continued session runs the CLI again under the same attempt key, and `usage_runs`, one
+    // row per attempt, kept only the last run. A part is keyed by the run's own identity (the
+    // step host's id), so a run followed again after a restart replaces only itself.
+    // `usage_runs` stays, as each attempt's sum over its parts. The rows already there are
+    // carried over as one part each (part ''). Additive.
+    "CREATE TABLE usage_run_parts (
+         attempt      TEXT NOT NULL,
+         part         TEXT NOT NULL,
+         task         INTEGER NOT NULL,
+         project      TEXT NOT NULL,
+         step         TEXT NOT NULL,
+         account      TEXT NOT NULL,
+         model        TEXT,
+         input        INTEGER,
+         output       INTEGER,
+         cache_read   INTEGER,
+         cache_create INTEGER,
+         cost_usd     REAL,
+         at           INTEGER NOT NULL,
+         adapter      TEXT NOT NULL DEFAULT '',
+         duration_ms  INTEGER NOT NULL DEFAULT 0,
+         PRIMARY KEY (attempt, part)
+     );
+     INSERT INTO usage_run_parts(attempt, part, task, project, step, account, model, input, output,
+         cache_read, cache_create, cost_usd, at, adapter, duration_ms)
+       SELECT attempt, '', task, project, step, account, model, input, output, cache_read,
+         cache_create, cost_usd, at, adapter, duration_ms FROM usage_runs;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

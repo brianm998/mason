@@ -620,11 +620,36 @@ pub fn monitor_on_node(
     }
 }
 
+/// Get the build's commit to the node and its job started there. A node that already has the
+/// commit is sent no bundle (s2230); one that says it lacks the commit after all gets the whole
+/// history once more.
+pub(crate) fn deliver(
+    c: &dyn crate::node_exec::SnapshotNode,
+    mirror: &Path,
+    project: &str,
+    id: &str,
+    sha: &str,
+    body: &Value,
+) -> Result<(), String> {
+    use crate::node_exec::{send_snapshot_to, Started};
+    let mut full = false;
+    for attempt in 0..2 {
+        send_snapshot_to(c, mirror, project, id, sha, sha, None, full)?;
+        match c.start(body)? {
+            Started::Yes => return Ok(()),
+            Started::NoRoom(w) => return Err(format!("node {} has no room: {w}", c.node_name())),
+            Started::Lacks if attempt == 0 => full = true,
+            Started::Lacks => break,
+        }
+    }
+    Err(format!("node {} still lacks the commit", c.node_name()))
+}
+
 /// The real thing: the node's job machinery. The mirror's commits go as a bundle, the job runs
 /// the build, and its result files come back as the job's artifact.
 pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<BuiltFile>, String> {
     use crate::node_client::block_on;
-    use crate::node_exec::{send_snapshot, start_job, Candidate, Started};
+    use crate::node_exec::Candidate;
     let (row, client, _) = d
         .nodes
         .client_for(d, nid)
@@ -654,27 +679,7 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
         },
         "limit_s": job.limit_s, "lease_s": c.lease_s,
     });
-    let mut full = false;
-    for attempt in 0..2 {
-        send_snapshot(
-            &c,
-            &rt.mirror(),
-            project,
-            &id,
-            &job.sha,
-            &job.sha,
-            None,
-            full,
-        )?;
-        match start_job(&c, &body)? {
-            Started::Yes => break,
-            Started::NoRoom(w) => return Err(format!("node {} has no room: {w}", c.name)),
-            Started::Lacks if attempt == 0 => full = true,
-            Started::Lacks => {
-                return Err(format!("node {} still lacks the commit", c.name));
-            }
-        }
-    }
+    deliver(&c, &rt.mirror(), project, &id, &job.sha, &body)?;
     let poll = crate::node_exec::poll_interval();
     let lost_after = cfg.lost_after_polls.max(1);
     let give_up = Instant::now() + Duration::from_secs(job.limit_s + 120);
@@ -1050,5 +1055,49 @@ mod tests {
         );
         assert!(m.build.contains(crate::monitor_inplace::STAMP_FILE));
         assert!(m.results.iter().any(|r| r.ends_with("*.bundle")));
+    }
+
+    #[test]
+    fn a_node_that_already_has_the_commit_starts_the_build_with_no_bundle() {
+        use crate::node_exec::fake::*;
+        let t = tempfile::tempdir().unwrap();
+        let c = repo(t.path(), 2);
+        let node = FakeNode::having(&[&c[1]]);
+        let body = json!({"id": "b"});
+        assert_eq!(
+            deliver(&node, t.path(), "mason", "s2230-f", &c[1], &body),
+            Ok(())
+        );
+        assert!(node.bundles.borrow().is_empty());
+        assert_eq!(*node.started.borrow(), 1);
+    }
+
+    #[test]
+    fn a_node_whose_mirror_lost_the_commit_gets_the_whole_history_once() {
+        use crate::node_exec::fake::*;
+        use crate::node_exec::Started;
+        let t = tempfile::tempdir().unwrap();
+        let c = repo(t.path(), 2);
+        let node = FakeNode::having(&[&c[1]]);
+        node.starts.borrow_mut().push_back(Started::Lacks);
+        let body = json!({"id": "b"});
+        assert_eq!(
+            deliver(&node, t.path(), "mason", "s2230-g", &c[1], &body),
+            Ok(())
+        );
+        let bundles = node.bundles.borrow();
+        assert_eq!(bundles.len(), 1, "one full bundle after Lacks");
+        assert!(
+            bundle_header(&bundles[0]).0.is_empty(),
+            "a full bundle needs nothing"
+        );
+        assert_eq!(*node.started.borrow(), 2);
+        // A node that still lacks it is an error, which the caller builds here for.
+        let node = FakeNode::having(&[&c[1]]);
+        node.starts
+            .borrow_mut()
+            .extend([Started::Lacks, Started::Lacks]);
+        let e = deliver(&node, t.path(), "mason", "s2230-h", &c[1], &body).unwrap_err();
+        assert!(e.contains("still lacks the commit"), "{e}");
     }
 }

@@ -874,6 +874,62 @@ fn usage_runs_keep_only_reported_figures_and_each_attempt_apart() {
     );
 }
 
+/// Task 2182: every CLI run of one attempt counts, and a run stored again replaces only itself.
+#[test]
+fn usage_parts_of_one_attempt_sum_and_a_replayed_part_does_not_double() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let run = |cost: f64, out: Option<u64>, ms: u64, at: u64| mason_store::UsageRun {
+        attempt: "t9r4".into(),
+        task: 9,
+        project: "demo".into(),
+        step: "develop".into(),
+        account: "prepaid".into(),
+        model: Some("opus".into()),
+        output: out,
+        cost_usd: Some(cost),
+        at,
+        adapter: "claude".into(),
+        duration_ms: ms,
+        ..Default::default()
+    };
+    s.record_usage_part("t9r4-1", run(0.708, Some(18_463), 600_000, 10))
+        .unwrap();
+    s.record_usage_part("t9r4-2", run(0.0696, Some(636), 60_000, 20))
+        .unwrap();
+    // Run 2 followed again from its start after a restart: the same figures, stored again.
+    s.record_usage_part("t9r4-2", run(0.0696, Some(636), 60_000, 30))
+        .unwrap();
+    let rows = s.usage_runs_of_task(9).unwrap();
+    assert_eq!(rows.len(), 1, "one row per attempt: {rows:?}");
+    let r = &rows[0];
+    assert!((r.cost_usd.unwrap() - 0.7776).abs() < 1e-9, "{r:?}");
+    assert_eq!(r.output, Some(19_099));
+    assert_eq!(r.input, None, "no run reported input");
+    assert_eq!(r.duration_ms, 660_000);
+    assert_eq!(r.at, 30);
+    assert_eq!(s.usage_runs_since(0).unwrap(), rows);
+    // A row from before parts existed is carried over as one part and still counts.
+    drop(s);
+    let (_d2, p2) = db();
+    {
+        let mut c = Connection::open(&p2).unwrap();
+        migrations::migrate_to(&mut c, migrations::SCHEMA_VERSION - 1).unwrap();
+        c.execute(
+            "INSERT INTO usage_runs(attempt, task, project, step, account, cost_usd, at) \
+             VALUES ('t9r4', 9, 'demo', 'develop', 'prepaid', 0.5, 5)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&p2).unwrap();
+    s.record_usage_part("t9r4-3", run(0.25, Some(10), 1_000, 40))
+        .unwrap();
+    let rows = s.usage_runs_of_task(9).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!((rows[0].cost_usd.unwrap() - 0.75).abs() < 1e-9);
+}
+
 #[test]
 fn migration_17_applies_to_a_version_16_database() {
     use mason_core::introspect::{signature, Attempt};

@@ -5649,6 +5649,27 @@ public nonisolated struct Mason_V1_ProviderStatus: @unchecked Sendable {
     set {_uniqueStorage()._serving = newValue}
   }
 
+  /// Task 2186: what the clients call the account: providers.toml's `label`, else `name`.
+  public var label: String {
+    get {_storage._label}
+    set {_uniqueStorage()._label = newValue}
+  }
+
+  /// Task 2186: the card level every client colours the same way: "ok" | "low" | "extra" |
+  /// "full" | "waiting" | "paused" | "down" | "not_logged_in" | "unknown". `availability` not
+  /// "accepting" gives that word; then no report yet "unknown"; then work billed extra "extra";
+  /// then a window or the spend at `warn_at` "low"; else "ok".
+  public var level: String {
+    get {_storage._level}
+    set {_uniqueStorage()._level = newValue}
+  }
+
+  /// One sentence for hover and accessibility: "Running low: 5-hour 82%, resets 1 h 10 m."
+  public var levelText: String {
+    get {_storage._levelText}
+    set {_uniqueStorage()._levelText = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -5850,6 +5871,15 @@ public nonisolated struct Mason_V1_UsageWindow: Sendable {
   /// top bar: "5-hour 82%, resets 1 h 10 m"
   public var shortText: String = String()
 
+  /// Task 2186: when the window reaches 100% at the rate it has filled this period (epoch
+  /// seconds). Unset without a percent or a rising trend, or once it is full.
+  public var hasRunsOutAt_p: Bool = false
+
+  public var runsOutAt: UInt64 = 0
+
+  /// "at this rate: limit in ~2 h 0 m, before the reset"; "" when unset
+  public var runsOutText: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -5874,6 +5904,20 @@ public nonisolated struct Mason_V1_SpendView: Sendable {
   public var budgetUsd: Double = 0
 
   public var age: String = String()
+
+  /// Task 2186: credits accounts: monthly_credit_usd less this cycle's reported spend (never
+  /// below 0), and when the next cycle starts (epoch seconds, 00:00 UTC on cycle_day).
+  public var hasCreditLeft_p: Bool = false
+
+  public var creditLeftUsd: Double = 0
+
+  public var cycleResetsAt: UInt64 = 0
+
+  /// Task 2186: api accounts with a budget: monthly_budget_usd less this month's spend (never
+  /// below 0).
+  public var hasBudgetLeft_p: Bool = false
+
+  public var budgetLeftUsd: Double = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -6017,6 +6061,8 @@ public nonisolated struct Mason_V1_UsageView: Sendable {
   public var note: String = String()
 
   /// The top-bar lines: each main window per account, shortest first (5-hour, then weekly).
+  /// Deprecated (task 2186): kept for older clients; new clients draw a card per account from
+  /// ProviderStatus.label, level and level_text.
   public var topBar: [String] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -16492,7 +16538,7 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProviderStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}status\0\u{3}sessions_used\0\u{3}sessions_limit\0\u{1}adapter\0\u{1}billing\0\u{3}warn_at\0\u{1}overage\0\u{3}monthly_budget_usd\0\u{1}windows\0\u{3}overage_text\0\u{3}blocked_text\0\u{3}has_snapshot\0\u{3}as_of\0\u{1}age\0\u{1}spend\0\u{3}tokens_window\0\u{3}tokens_week\0\u{1}doing\0\u{3}adapter_name\0\u{1}model\0\u{1}endpoint\0\u{3}env_file\0\u{3}has_priority\0\u{1}priority\0\u{1}tier\0\u{3}speed_tps\0\u{3}context_tokens\0\u{1}location\0\u{3}monthly_credit_usd\0\u{3}cycle_day\0\u{1}defaulted\0\u{1}availability\0\u{3}has_available_until\0\u{3}available_until_ms\0\u{3}availability_reason\0\u{3}costs_extra_now\0\u{1}measured\0\u{1}serving\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}status\0\u{3}sessions_used\0\u{3}sessions_limit\0\u{1}adapter\0\u{1}billing\0\u{3}warn_at\0\u{1}overage\0\u{3}monthly_budget_usd\0\u{1}windows\0\u{3}overage_text\0\u{3}blocked_text\0\u{3}has_snapshot\0\u{3}as_of\0\u{1}age\0\u{1}spend\0\u{3}tokens_window\0\u{3}tokens_week\0\u{1}doing\0\u{3}adapter_name\0\u{1}model\0\u{1}endpoint\0\u{3}env_file\0\u{3}has_priority\0\u{1}priority\0\u{1}tier\0\u{3}speed_tps\0\u{3}context_tokens\0\u{1}location\0\u{3}monthly_credit_usd\0\u{3}cycle_day\0\u{1}defaulted\0\u{1}availability\0\u{3}has_available_until\0\u{3}available_until_ms\0\u{3}availability_reason\0\u{3}costs_extra_now\0\u{1}measured\0\u{1}serving\0\u{1}label\0\u{1}level\0\u{3}level_text\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -16534,6 +16580,9 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
     var _costsExtraNow: Bool = false
     var _measured: Mason_V1_ProviderMeasured? = nil
     var _serving: [Mason_V1_ProviderTask] = []
+    var _label: String = String()
+    var _level: String = String()
+    var _levelText: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -16583,6 +16632,9 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
       _costsExtraNow = source._costsExtraNow
       _measured = source._measured
       _serving = source._serving
+      _label = source._label
+      _level = source._level
+      _levelText = source._levelText
     }
   }
 
@@ -16640,6 +16692,9 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
         case 37: try { try decoder.decodeSingularBoolField(value: &_storage._costsExtraNow) }()
         case 38: try { try decoder.decodeSingularMessageField(value: &_storage._measured) }()
         case 39: try { try decoder.decodeRepeatedMessageField(value: &_storage._serving) }()
+        case 40: try { try decoder.decodeSingularStringField(value: &_storage._label) }()
+        case 41: try { try decoder.decodeSingularStringField(value: &_storage._level) }()
+        case 42: try { try decoder.decodeSingularStringField(value: &_storage._levelText) }()
         default: break
         }
       }
@@ -16769,6 +16824,15 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
       if !_storage._serving.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._serving, fieldNumber: 39)
       }
+      if !_storage._label.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._label, fieldNumber: 40)
+      }
+      if !_storage._level.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._level, fieldNumber: 41)
+      }
+      if !_storage._levelText.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._levelText, fieldNumber: 42)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -16817,6 +16881,9 @@ nonisolated extension Mason_V1_ProviderStatus: SwiftProtobuf.Message, SwiftProto
         if _storage._costsExtraNow != rhs_storage._costsExtraNow {return false}
         if _storage._measured != rhs_storage._measured {return false}
         if _storage._serving != rhs_storage._serving {return false}
+        if _storage._label != rhs_storage._label {return false}
+        if _storage._level != rhs_storage._level {return false}
+        if _storage._levelText != rhs_storage._levelText {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -17108,7 +17175,7 @@ nonisolated extension Mason_V1_ProviderStats: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".UsageWindow"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}label\0\u{1}reported\0\u{3}has_percent\0\u{1}percent\0\u{3}has_reset\0\u{3}resets_at\0\u{3}resets_text\0\u{1}state\0\u{1}trend\0\u{1}age\0\u{3}short_text\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}label\0\u{1}reported\0\u{3}has_percent\0\u{1}percent\0\u{3}has_reset\0\u{3}resets_at\0\u{3}resets_text\0\u{1}state\0\u{1}trend\0\u{1}age\0\u{3}short_text\0\u{3}has_runs_out_at\0\u{3}runs_out_at\0\u{3}runs_out_text\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -17128,6 +17195,9 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
       case 10: try { try decoder.decodeSingularStringField(value: &self.trend) }()
       case 11: try { try decoder.decodeSingularStringField(value: &self.age) }()
       case 12: try { try decoder.decodeSingularStringField(value: &self.shortText) }()
+      case 13: try { try decoder.decodeSingularBoolField(value: &self.hasRunsOutAt_p) }()
+      case 14: try { try decoder.decodeSingularUInt64Field(value: &self.runsOutAt) }()
+      case 15: try { try decoder.decodeSingularStringField(value: &self.runsOutText) }()
       default: break
       }
     }
@@ -17170,6 +17240,15 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
     if !self.shortText.isEmpty {
       try visitor.visitSingularStringField(value: self.shortText, fieldNumber: 12)
     }
+    if self.hasRunsOutAt_p != false {
+      try visitor.visitSingularBoolField(value: self.hasRunsOutAt_p, fieldNumber: 13)
+    }
+    if self.runsOutAt != 0 {
+      try visitor.visitSingularUInt64Field(value: self.runsOutAt, fieldNumber: 14)
+    }
+    if !self.runsOutText.isEmpty {
+      try visitor.visitSingularStringField(value: self.runsOutText, fieldNumber: 15)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -17186,6 +17265,9 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.trend != rhs.trend {return false}
     if lhs.age != rhs.age {return false}
     if lhs.shortText != rhs.shortText {return false}
+    if lhs.hasRunsOutAt_p != rhs.hasRunsOutAt_p {return false}
+    if lhs.runsOutAt != rhs.runsOutAt {return false}
+    if lhs.runsOutText != rhs.runsOutText {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -17193,7 +17275,7 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_SpendView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SpendView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}has_spend\0\u{3}today_usd\0\u{3}week_usd\0\u{3}month_usd\0\u{3}has_budget\0\u{3}budget_usd\0\u{1}age\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}has_spend\0\u{3}today_usd\0\u{3}week_usd\0\u{3}month_usd\0\u{3}has_budget\0\u{3}budget_usd\0\u{1}age\0\u{3}has_credit_left\0\u{3}credit_left_usd\0\u{3}cycle_resets_at\0\u{3}has_budget_left\0\u{3}budget_left_usd\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -17208,6 +17290,11 @@ nonisolated extension Mason_V1_SpendView: SwiftProtobuf.Message, SwiftProtobuf._
       case 5: try { try decoder.decodeSingularBoolField(value: &self.hasBudget_p) }()
       case 6: try { try decoder.decodeSingularDoubleField(value: &self.budgetUsd) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.age) }()
+      case 8: try { try decoder.decodeSingularBoolField(value: &self.hasCreditLeft_p) }()
+      case 9: try { try decoder.decodeSingularDoubleField(value: &self.creditLeftUsd) }()
+      case 10: try { try decoder.decodeSingularUInt64Field(value: &self.cycleResetsAt) }()
+      case 11: try { try decoder.decodeSingularBoolField(value: &self.hasBudgetLeft_p) }()
+      case 12: try { try decoder.decodeSingularDoubleField(value: &self.budgetLeftUsd) }()
       default: break
       }
     }
@@ -17235,6 +17322,21 @@ nonisolated extension Mason_V1_SpendView: SwiftProtobuf.Message, SwiftProtobuf._
     if !self.age.isEmpty {
       try visitor.visitSingularStringField(value: self.age, fieldNumber: 7)
     }
+    if self.hasCreditLeft_p != false {
+      try visitor.visitSingularBoolField(value: self.hasCreditLeft_p, fieldNumber: 8)
+    }
+    if self.creditLeftUsd.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.creditLeftUsd, fieldNumber: 9)
+    }
+    if self.cycleResetsAt != 0 {
+      try visitor.visitSingularUInt64Field(value: self.cycleResetsAt, fieldNumber: 10)
+    }
+    if self.hasBudgetLeft_p != false {
+      try visitor.visitSingularBoolField(value: self.hasBudgetLeft_p, fieldNumber: 11)
+    }
+    if self.budgetLeftUsd.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.budgetLeftUsd, fieldNumber: 12)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -17246,6 +17348,11 @@ nonisolated extension Mason_V1_SpendView: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.hasBudget_p != rhs.hasBudget_p {return false}
     if lhs.budgetUsd != rhs.budgetUsd {return false}
     if lhs.age != rhs.age {return false}
+    if lhs.hasCreditLeft_p != rhs.hasCreditLeft_p {return false}
+    if lhs.creditLeftUsd != rhs.creditLeftUsd {return false}
+    if lhs.cycleResetsAt != rhs.cycleResetsAt {return false}
+    if lhs.hasBudgetLeft_p != rhs.hasBudgetLeft_p {return false}
+    if lhs.budgetLeftUsd != rhs.budgetLeftUsd {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

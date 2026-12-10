@@ -109,10 +109,7 @@ fn list_text(r: &Value) -> String {
             .flatten()
             .map(|t| {
                 // 64-bit ids are JSON strings in the protocol's mapping.
-                let n = t["task"]
-                    .as_u64()
-                    .or_else(|| t["task"].as_str().and_then(|s| s.parse().ok()))
-                    .unwrap_or(0);
+                let n = mason_pipeline::uint(&t["task"]).unwrap_or(0);
                 let step = t["step"].as_str().unwrap_or("");
                 let wait = if t["waiting"].as_bool().unwrap_or(false) {
                     " (waiting)"

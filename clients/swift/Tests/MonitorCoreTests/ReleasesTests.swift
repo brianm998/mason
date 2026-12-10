@@ -170,6 +170,19 @@ final class ReleasesTests: XCTestCase {
         XCTAssertNotNil(m.releases)
     }
 
+    /// The sidebar's Releases row is the way onto the Releases page, so the monitor asks for the
+    /// selected project's releases from every page, not only from the Releases page.
+    func testReleasesAreAskedForFromEveryPageOnceAProjectIsPicked() {
+        let m = MonitorModel()
+        XCTAssertFalse(MonitorConnection.subscribe(for: m).views.contains(.releases))
+        m.project = "app"
+        for p in [Page.home, .landing, .pipeline, .releases] {
+            m.go(p)
+            let views = MonitorConnection.subscribe(for: m).views
+            XCTAssertEqual(views.filter { $0 == .releases }.count, 1, "\(p)")
+        }
+    }
+
     func testReleasesAddressRoundTrips() {
         XCTAssertEqual(Page.releases.url.absoluteString, "mason://releases")
         XCTAssertEqual(Page.from(url: Page.releases.url), .releases)
