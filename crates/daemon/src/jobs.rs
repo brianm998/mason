@@ -7468,6 +7468,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 crate::skills::record(&task_dir, run.0, name);
             }
             crate::edits::record(&task_dir, run.0, ev);
+            crate::toolerrors::record(&task_dir.join(crate::toolerrors::FILE), run.0, ev);
             if !alt {
                 d.progress_agent_event(run, ev);
                 // What a resume after a long wait wrote and read (#1525).
