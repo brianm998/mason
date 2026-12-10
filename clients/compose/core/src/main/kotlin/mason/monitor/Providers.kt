@@ -100,6 +100,45 @@ data class ProviderCard(
     }
 }
 
+/**
+ * One task an account is serving now (task 2181, from `ProviderStatus.serving`): [link] is the
+ * "#id title" part that opens the task, [detail] the rest; a [waiting] one is drawn muted.
+ */
+data class ServingLine(val task: Long, val link: String, val detail: String, val waiting: Boolean) {
+    val text: String get() = if (detail.isEmpty()) link else "$link · $detail"
+}
+
+object ProviderServing {
+    /** The card's lines: the daemon's order (running first, then waiting; oldest first in each). */
+    fun lines(p: ProviderStatus, nowMs: Long): List<ServingLine> = p.serving.map { t ->
+        val parts = mutableListOf<String>()
+        if (t.project.isNotEmpty()) parts += t.project
+        if (t.waiting) parts += "waiting for a session" else if (t.step.isNotEmpty()) parts += t.step
+        if (!t.waiting && t.model.isNotEmpty()) parts += t.model
+        if (t.since_ms > 0 && nowMs >= t.since_ms) parts += Format.duration(nowMs - t.since_ms)
+        val link = if (t.title.isEmpty()) "#${t.task}" else "#${t.task} ${t.title}"
+        ServingLine(t.task, link, parts.joinToString(" · "), t.waiting)
+    }
+
+    /** The heading over a card's lines; null when it serves nothing (the card then says nothing more). */
+    fun heading(p: ProviderStatus): String? {
+        if (p.serving.isEmpty()) return null
+        val running = p.serving.count { !it.waiting }
+        val waiting = p.serving.size - running
+        return if (waiting == 0) "Serving $running" else "Serving $running, $waiting waiting"
+    }
+
+    /** How many accounts the monitor knows of: the usage view's providers. */
+    fun accounts(ps: List<ProviderStatus>): Int = ps.map { it.name }.distinct().size
+
+    /** The account label on a task row: only when more than one account exists and the row has one. */
+    fun rowLabel(row: TaskRow, accounts: Int): String? =
+        if (accounts > 1 && row.account.isNotEmpty()) row.account else null
+
+    /** The task page's Account line; null before any step needed an LLM. */
+    fun pageLine(row: TaskRow): String? = if (row.account.isEmpty()) null else "Account: ${row.account}"
+}
+
 /** A task waiting at an account's limit. [text] is the daemon's own sentence. */
 data class ProviderWaitRow(val task: Long, val title: String, val account: String, val text: String)
 
