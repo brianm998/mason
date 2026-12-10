@@ -19,7 +19,13 @@ cargo build -q --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-fail() { echo "FAILED: $*" >&2; set +e; m task show 0 >&2 2>&1; tail -30 "$root/masond.log" >&2; exit 1; }
+fail() {  # the reason last, so a log tail shows it
+  set +e
+  tail -15 "$root/masond.log" >&2
+  m task show 0 2>&1 | grep -v '^    |' | head -60 >&2
+  echo "FAILED: $*" >&2
+  exit 1
+}
 state() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
 export MASON_NO_MDNS=1
 unset MASON_NODE
@@ -80,7 +86,6 @@ done
 
 echo "== task show prints both items, both tick commands and 0 of 2 done"
 show=$(m task show 0) || fail "task show"
-echo "$show"
 for want in \
   "1. SIGNING_KEY (repo): not done" \
   "2. Publish the draft (manual): not done" \
@@ -94,8 +99,10 @@ grep -qF 'mason task tick 0 SIGNING_KEY' <<<"$body" || fail "the body has no tic
 grep -qF 'services.secrets' <<<"$body" || fail "the body does not say MASON cannot check the items"
 
 echo "== ticking both closes the task"
-m task tick 0 SIGNING_KEY | grep -qF "1 of 2 done" || fail "the first tick does not say 1 of 2 done"
+out=$(m task tick 0 SIGNING_KEY 2>&1) || fail "tick SIGNING_KEY: $out"
+grep -qF "1 of 2 done" <<<"$out" || fail "the first tick does not say 1 of 2 done: $out"
 [ "$(state 0)" = queued ] || fail "one tick closed the task"
-m task tick 0 "Publish the draft" | grep -qF "is closed" || fail "the last tick did not say the task closed"
+out=$(m task tick 0 "Publish the draft" 2>&1) || fail "tick 'Publish the draft': $out"
+grep -qF "is closed" <<<"$out" || fail "the last tick did not say the task closed: $out"
 [ "$(state 0)" = landed ] || fail "the task is $(state 0), not closed"
 echo "s2289 passed"
