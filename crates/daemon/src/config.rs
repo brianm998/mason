@@ -398,6 +398,8 @@ pub fn parse_llm_policy(text: &str) -> Result<crate::proxy::Policy, String> {
                     .and_then(crate::proxy::Policy::parse)
                     .ok_or("daemon.toml: llm.policy must be \"fiscal-restraint\" or \"speed\"")?
             }
+            // Read by `parse_move_after`.
+            "move_after" => {}
             other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
         }
     }
@@ -1568,6 +1570,8 @@ pub fn parse_move_after(text: &str) -> Result<Option<u64>, String> {
                         .ok_or("daemon.toml: llm.move_after must be a span such as \"30m\"")?,
                 )
             }
+            // Read by `parse_llm_policy`.
+            "policy" => {}
             other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
         }
     }
@@ -3871,6 +3875,12 @@ mod tests {
             parse_llm_policy("[llm]\npolicy = \"speed\"\n"),
             Ok(Policy::Speed)
         );
+        // `[llm]` has two readers; each leaves the other's key alone (before task 2187 each
+        // refused it, so a real masond with `[llm] policy` did not start).
+        let both = "[llm]\npolicy = \"spending\"\nmove_after = \"30m\"\n";
+        assert_eq!(parse_llm_policy(both), Ok(Policy::FiscalRestraint));
+        assert_eq!(parse_move_after(both), Ok(Some(30 * 60 * 1000)));
+        assert!(parse_move_after("[llm]\nbogus = 1\n").is_err());
         let bad = parse_llm_policy("[llm]\npolicy = \"fast\"\n").unwrap_err();
         assert!(bad.contains("fiscal-restraint"), "{bad}");
         // A project file.
