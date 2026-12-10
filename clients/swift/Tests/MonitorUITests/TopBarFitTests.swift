@@ -100,6 +100,37 @@ final class TopBarFitTests: XCTestCase {
         XCTAssertNotNil(png)
         XCTAssertGreaterThan(r.nsImage?.size.height ?? 0, 0)
         try png?.write(to: dir.appendingPathComponent("topbar-providers.png"))
+
+        // Task 2261: the label sits over the cards, so the group is narrower than the label and
+        // the widest card side by side (which is what it was at least when they shared a row).
+        let theme = Theme(dark: false, scale: 1)
+        func width(_ v: some View) -> CGFloat {
+            let r = ImageRenderer(content: v.environment(\.theme, theme))
+            r.scale = 2
+            return r.nsImage?.size.width ?? 0
+        }
+        let widest = try XCTUnwrap(ProviderChip.ordered(u.providers).first { $0.label == "Claude API" })
+        let group = width(TopBarProviders(model: model))
+        let label = width(TopBarProvidersLabel(model: model))
+        let card = width(ProviderChipView(chip: widest) {})
+        XCTAssertGreaterThan(label, 0)
+        XCTAssertGreaterThan(card, 0)
+        XCTAssertLessThan(group, label + card, "group \(group) pt, label \(label) pt, card \(card) pt")
+        print("s2293 widths: group \(group) label \(label) card \(card)")
+    }
+
+    /// Task 2261: how much taller the bar gets for the label line over the cards, printed for
+    /// the stage note (the group is measured against the bar without it; nothing is asserted).
+    func testMeasureTheProvidersGroupAgainstTheBar() {
+        let model = crowdedModel(attention: 3)
+        let with = host(model).sizeThatFits(in: CGSize(width: 1000, height: 10_000))
+        let without = crowdedModel(attention: 3)
+        without.usage = nil
+        let bare = host(without).sizeThatFits(in: CGSize(width: 1000, height: 10_000))
+        let group = NSHostingController(rootView: TopBarProviders(model: model).environment(\.theme, Theme(dark: false, scale: 1)))
+            .sizeThatFits(in: CGSize(width: 1000, height: 10_000))
+        XCTAssertGreaterThan(with.height, 0)
+        print("s2293 heights: bar with providers \(with.height), bar without \(bare.height), group \(group.height)")
     }
 
     func testZeroCountIsMutedAndNonZeroIsNot() {
