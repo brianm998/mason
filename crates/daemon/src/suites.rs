@@ -1093,8 +1093,22 @@ fn run_remote(
     // result (#2108).
     if let (Some(step), Some(w)) = (run, watch) {
         let (dd, name) = (d.clone(), w.name.clone());
+        // Shards done of shards, and the tests of each shard whose job has finished, for the
+        // step's count while the run is out. Display only: the verdict is the full parse below.
+        let tracker = crate::shard_count::Tracker::new(w.plugin_parser.is_none().then_some(w));
+        let gh = site.gh.clone();
         site.on_poll = Some(Arc::new(move |_id, _suite, jobs, every_ms| {
-            crate::batch_progress::task_beat(&dd, step, &name, &rm::job_view(jobs), every_ms);
+            let counts = tracker.poll(jobs, crate::shard_count::quota_allows(), |id| {
+                gh.job_log_text(id, crate::shard_count::LOG_MAX)
+            });
+            crate::batch_progress::task_beat(
+                &dd,
+                step,
+                &name,
+                &rm::job_view(jobs),
+                every_ms,
+                Some(&counts),
+            );
         }));
         let (dd, name) = (d.clone(), w.name.clone());
         site.on_phase = Some(Arc::new(move |t: &str| {

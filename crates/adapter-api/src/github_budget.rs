@@ -483,6 +483,11 @@ pub fn wait_s() -> Option<u64> {
     with(|b| b.wait_s(now_s()))
 }
 
+/// The `core` quota as the last answers said, while its window has not ended.
+pub fn quota() -> Option<Quota> {
+    with(|b| b.quota(now_s()))
+}
+
 /// The epoch second the quota is renewed, while it is used up.
 pub fn exhausted_until() -> Option<u64> {
     let n = now_s();

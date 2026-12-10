@@ -669,12 +669,16 @@ pub fn task_beat(
     suite: &str,
     jobs: &[Job],
     every_ms: u64,
+    counts: Option<&crate::shard_count::Update>,
 ) {
     if let Some(batch) = batch_of_member(d, run) {
-        return batch_beat(d, batch, suite, jobs, every_ms);
+        return batch_beat(d, batch, suite, jobs, every_ms, counts);
     }
     let message = task_beat_message(suite, jobs);
     d.progress_polled(run, |p, now| beat(p, &message, now, every_ms));
+    if let Some(u) = counts {
+        crate::shard_count::apply(d, run, suite, u);
+    }
 }
 
 /// A phase or wait text of a task's run (waiting for runner units, queued on GitHub): shown on
@@ -695,7 +699,14 @@ pub fn task_phase(d: &Arc<Daemon>, run: mason_core::StepRunId, suite: &str, text
 
 /// A poll of the GitHub run `run_id` got an answer. When it is a landing batch's, each member's
 /// landing record says what the run is doing and is heartbeated.
-pub fn github_beat(d: &Arc<Daemon>, run_id: &str, suite: &str, jobs: &[Job], every_ms: u64) {
+pub fn github_beat(
+    d: &Arc<Daemon>,
+    run_id: &str,
+    suite: &str,
+    jobs: &[Job],
+    every_ms: u64,
+    counts: Option<&crate::shard_count::Update>,
+) {
     let Some(batch) = crate::sweep::parse_batch_host_id(run_id) else {
         return;
     };
@@ -704,14 +715,21 @@ pub fn github_beat(d: &Arc<Daemon>, run_id: &str, suite: &str, jobs: &[Job], eve
     } else {
         suite.to_string()
     };
-    batch_beat(d, batch, &suite, jobs, every_ms);
+    batch_beat(d, batch, &suite, jobs, every_ms, counts);
 }
 
 /// An answered poll of batch `batch`'s run of `suite`: every member still in the batch says what
 /// the run is doing (with the promote's sub-step while it re-checks after develop moved,
 /// [`member_message`]), and counts it as the run being alive (`progress_polled`). Nothing when
 /// `batch` is not running.
-fn batch_beat(d: &Daemon, batch: u64, suite: &str, jobs: &[Job], every_ms: u64) {
+fn batch_beat(
+    d: &Daemon,
+    batch: u64,
+    suite: &str,
+    jobs: &[Job],
+    every_ms: u64,
+    counts: Option<&crate::shard_count::Update>,
+) {
     let runs = member_runs(d, batch);
     if runs.is_empty() {
         return;
@@ -724,6 +742,9 @@ fn batch_beat(d: &Daemon, batch: u64, suite: &str, jobs: &[Job], every_ms: u64) 
     };
     for run in runs {
         d.progress_polled(run, |p, now| beat(p, &message, now, every_ms));
+        if let Some(u) = counts {
+            crate::shard_count::apply(d, run, suite, u);
+        }
     }
 }
 

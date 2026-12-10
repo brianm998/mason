@@ -1032,6 +1032,22 @@ fn remote_check(
             d.check_edit(p.run, p.check, |c, _| c.current = t.to_string());
         }
     };
+    // While the run is out the check's count is shards done of shards, then the tests of each
+    // shard whose job has finished (#2207). Display only: the verdict is the finished output.
+    if let Some(p) = progress {
+        let prev = site.on_poll.take();
+        let tracker = crate::shard_count::Tracker::new(p.suite.as_ref());
+        let (gh, dd, p) = (site.gh.clone(), d.clone(), p.clone());
+        site.on_poll = Some(std::sync::Arc::new(move |id, suite, jobs, every_ms| {
+            if let Some(f) = &prev {
+                f(id, suite, jobs, every_ms);
+            }
+            let counts = tracker.poll(jobs, crate::shard_count::quota_allows(), |job| {
+                gh.job_log_text(job, crate::shard_count::LOG_MAX)
+            });
+            crate::shard_count::apply(&dd, p.run, &p.name, &counts);
+        }));
+    }
     Some(
         match rm::run_retrying(&site, &rs, &spec.log_dir, &stop, &said, grant) {
             Ok((None, _)) => return None,
