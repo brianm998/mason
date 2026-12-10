@@ -246,6 +246,7 @@ mason: command-line client for the MASON pipeline
   mason project reload [--project P]      re-read ~/.config/mason/projects/P.toml, no restart
   mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10, the tasks in flight not counting those waiting to land; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
+  mason project show NAME                 the adapters a project runs on and the protections of each
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
   mason intake list [--project P] [--all] [--json]   open issues MASON did not take that you may want to look at, with why (--all adds counts)
   mason intake take <project> <issue#> [--as proposed|queued] [--priority P]   let an issue in (owner only)
@@ -800,6 +801,36 @@ fn main() {
     }
     if cmd == "remove" {
         exit(remove::run(std::mem::take(&mut a.rest), &config_dir));
+    }
+
+    if cmd == "project" && a.rest.first().map(String::as_str) == Some("show") {
+        // The project's file as the daemon would load it (task 2195): the adapters its steps
+        // may run on and the protections each runs under. Read locally, no daemon needed.
+        a.pos();
+        let project = a
+            .opt("--project")
+            .or_else(|| a.pos())
+            .unwrap_or_else(|| die("show which project? mason project show NAME"));
+        finish(&a);
+        let p =
+            mason_daemon::config::load_project(&config_dir, &project).unwrap_or_else(|e| die(&e));
+        let ag = p.agent();
+        if json_out {
+            let names: Vec<&str> = ag.adapters().iter().map(|x| x.name()).collect();
+            println!(
+                "{:#}",
+                json!({"project": p.id, "agents": names, "protections": p.agents_report()})
+            );
+            exit(0);
+        }
+        println!("project {}", p.id);
+        println!("account: {}", p.account);
+        println!("preferred adapter: {}", ag.provider.name());
+        println!("agents:");
+        for line in p.agents_report() {
+            println!("  {line}");
+        }
+        exit(0);
     }
 
     if cmd == "doctor" {

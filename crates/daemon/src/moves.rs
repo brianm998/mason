@@ -351,7 +351,7 @@ mod tests {
             read_only: false,
             min_tier: None,
             resume_on: Some("a".into()),
-            adapter: Provider::Claude,
+            adapters: vec![Provider::Claude],
             pin: None,
             allowed: vec![],
             // Fields added later (the spend policy) keep their defaults.
