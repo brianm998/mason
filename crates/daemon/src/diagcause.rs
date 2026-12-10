@@ -1099,14 +1099,15 @@ pub fn start_cause(
         .map_err(|e| e.to_string())
 }
 
-/// Whether a failure starts a cause diagnosis: any landing failure, and an outside failure that
-/// came a second time with the same signature (`repeated`). A one-off outside failure outside
-/// landing (a lost host, a fetch timeout) is only retried.
+/// Whether a failure starts a cause diagnosis: a landing failure that is not outside, and an
+/// outside failure that came a second time with the same signature (`repeated`). A one-off
+/// outside failure (a lost host, a fetch timeout, a job that never got a runner) is only retried.
 pub fn trigger_for(state: State, class: FailClass, repeated: bool) -> Option<Trigger> {
-    if state == State::Landing {
+    if class == FailClass::Outside {
+        // A first outside failure (a job that never got a runner) is the retry loop's.
+        repeated.then_some(Trigger::Repeat)
+    } else if state == State::Landing {
         Some(Trigger::Landing)
-    } else if class == FailClass::Outside && repeated {
-        Some(Trigger::Repeat)
     } else {
         None
     }
@@ -1119,7 +1120,7 @@ pub fn parse_stuck_key(key: &str) -> Option<(u64, u64)> {
     Some((pid, batch.parse().ok()?))
 }
 
-/// A step of a task failed: a landing failure of any class starts a cause diagnosis, and so does
+/// A step of a task failed: a landing failure that is not outside starts a cause diagnosis, and so does
 /// a second outside failure with the same signature. Anything else is left to the retry loop and
 /// to #1044.
 pub fn on_step_failed(d: &Arc<Daemon>, task: TaskId, run: StepRunId, state: State) {
@@ -2133,8 +2134,13 @@ mod tests {
             trigger_for(State::Landing, Code, false),
             Some(Trigger::Landing)
         );
+        assert_eq!(trigger_for(State::Landing, Outside, false), None);
         assert_eq!(
-            trigger_for(State::Landing, Outside, false),
+            trigger_for(State::Landing, Outside, true),
+            Some(Trigger::Repeat)
+        );
+        assert_eq!(
+            trigger_for(State::Landing, Code, true),
             Some(Trigger::Landing)
         );
         assert_eq!(
