@@ -30,6 +30,7 @@ mod batch_reopen_split;
 mod blockers;
 mod branch_manifest;
 mod bug_alerts;
+mod build_count;
 mod cancel_no_relaunch;
 mod cargo_only_reuse;
 mod chat_model;

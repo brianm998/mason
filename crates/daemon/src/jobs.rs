@@ -2594,6 +2594,27 @@ impl TestChecks {
         suite: Option<mason_testing::Suite>,
         gen: u64,
     ) -> Option<crate::hostedcheck::CheckProgress> {
+        self.check_progress_of(name, suite, gen, None)
+    }
+
+    /// Where the count of a check's build goes: `usual` names the suite whose past builds give
+    /// the usual size.
+    fn build_progress(&self, usual: &str) -> Option<crate::hostedcheck::CheckProgress> {
+        self.check_progress_of(
+            mason_core::buildcount::CHECK_SUB,
+            None,
+            0,
+            Some(usual.to_string()),
+        )
+    }
+
+    fn check_progress_of(
+        &self,
+        name: &str,
+        suite: Option<mason_testing::Suite>,
+        gen: u64,
+        build: Option<String>,
+    ) -> Option<crate::hostedcheck::CheckProgress> {
         let check = (*self.slots.check.lock().unwrap_or_else(|e| e.into_inner()))?;
         Some(crate::hostedcheck::CheckProgress {
             run: StepRunId(self.run),
@@ -2601,6 +2622,7 @@ impl TestChecks {
             name: name.to_string(),
             suite,
             watch: (gen != 0).then(|| (self.slots.watch.clone(), gen)),
+            build,
         })
     }
 
@@ -3687,9 +3709,15 @@ impl TestChecks {
                             self.phase(mason_core::checks::CheckPhase::Building);
                             let grant = grant_of(lease);
                             let began = Instant::now();
+                            let bpr = self.build_progress(&name);
                             // A run that waits again at its place (#822) waits inside this call.
                             let res = self.remote_credited(&bspec, || {
-                                crate::hostedcheck::run(&self.slots.d, &bspec, &grant)
+                                crate::hostedcheck::run_with(
+                                    &self.slots.d,
+                                    &bspec,
+                                    bpr.as_ref(),
+                                    &grant,
+                                )
                             });
                             drop(grant);
                             self.calls
@@ -4960,9 +4988,10 @@ impl TestChecks {
                 };
                 self.phase(mason_core::checks::CheckPhase::Building);
                 let grant = grant_of(lease);
+                let bpr = self.build_progress("tests");
                 // A run that waits again at its place (#822) waits inside this call.
                 let res = self.remote_credited(&bspec, || {
-                    crate::hostedcheck::run(&self.slots.d, &bspec, &grant)
+                    crate::hostedcheck::run_with(&self.slots.d, &bspec, bpr.as_ref(), &grant)
                 });
                 drop(grant);
                 if let Some(t) = ctree.as_deref() {
@@ -8976,6 +9005,7 @@ fn run_placed(
         name: c.step.name.clone(),
         suite: None,
         watch: None,
+        build: None,
     };
     let said = |t: &str| c.d.progress_report(c.run, |p, now| p.set_message(t, now));
     let where_it_ran = crate::hostedcheck::where_ran(&c.d, &spec);

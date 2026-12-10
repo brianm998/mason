@@ -1198,7 +1198,15 @@ fn run_on_node(
     // Live counts, for progress only: the verdict is the full parse at the end.
     let name = watch.map(|w| w.name.clone()).unwrap_or_default();
     let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
+    // The build comes first in the job: its output counts the build (display only).
+    let mut building = build
+        .and(run)
+        .zip(watch)
+        .map(|(r, w)| crate::buildfeed::BuildFeed::of_suite(d, r, &w.name));
     let mut on_output = |_: u64, b: &[u8]| {
+        if let Some(bf) = building.as_mut() {
+            bf.feed(b);
+        }
         if let (Some(run), Some(l)) = (run, live.as_mut()) {
             l.feed(b);
             suite_counts(d, run, &name, l);
@@ -1214,7 +1222,13 @@ fn run_on_node(
         &stop,
         &mut on_output,
     ) {
-        Ok(rm::Outcome::Done(f)) => Ok(Some(remote_ran(f, watch))),
+        Ok(rm::Outcome::Done(f)) => {
+            let ran = remote_ran(f, watch);
+            if let (Some(r), Some(w), true) = (run, watch, build.is_some() && ran.code == 0) {
+                d.progress_build_done(r, &w.name);
+            }
+            Ok(Some(ran))
+        }
         Ok(rm::Outcome::Stopped(why)) => Ok(Some(Ran {
             code: -1,
             signal: 9,
@@ -1484,8 +1498,14 @@ fn run_hosted_once(
             // After a restart the log is read again from its start, so the counts are exact.
             let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
             let name = watch.map(|w| w.name.clone()).unwrap_or_default();
-            if let Some(l) = live.as_mut() {
-                if let Ok(old) = std::fs::read(&log) {
+            // A suite's build run: its output counts units compiled (display only).
+            let mut building = crate::buildfeed::building_now()
+                .map(|suite| crate::buildfeed::BuildFeed::of_suite(d, run, &suite));
+            if let Ok(old) = std::fs::read(&log) {
+                if let Some(bf) = building.as_mut() {
+                    bf.feed(&old);
+                }
+                if let Some(l) = live.as_mut() {
                     l.feed(&old);
                     suite_counts(d, run, &name, l);
                 }
@@ -1496,6 +1516,9 @@ fn run_hosted_once(
             });
             collect_to_file_observed(&dir, &log, &exit, &mut |off, b| {
                 d.progress_observe(run, id, off, b);
+                if let Some(bf) = building.as_mut() {
+                    bf.feed(b);
+                }
                 if let Some(l) = live.as_mut() {
                     l.feed(b);
                     suite_counts(d, run, &name, l);
@@ -5697,6 +5720,7 @@ fn run_build_once(who: &Who, suite: &Suite, build: &str, id: String, cwd: &Path)
             crate::taskcache::prune_task_objects(&who.d, &p, task.0, now_ms());
         }
     }
+    let counting = crate::buildfeed::Building::of(&suite.name);
     let ran = match run_hosted(
         &who.d,
         &who.project,
@@ -5716,6 +5740,7 @@ fn run_build_once(who: &Who, suite: &Suite, build: &str, id: String, cwd: &Path)
         Ok(r) => r,
         Err(e) => return Built::Red(format!("Building `{}` could not run: {e}", suite.name)),
     };
+    drop(counting);
     record_time(who, &suite.name, "build", &ran);
     match ran.stop {
         Stop::Gone => return Built::Gone,
@@ -5741,6 +5766,10 @@ fn run_build_once(who: &Who, suite: &Suite, build: &str, id: String, cwd: &Path)
             Some(line) => Built::Network { line, feedback },
             None => Built::Red(feedback),
         };
+    }
+    // Display only: keep how many units this build compiled, for the usual figure.
+    if let Some(run) = who.run() {
+        who.d.progress_build_done(run, &suite.name);
     }
     Built::Ok
 }

@@ -129,6 +129,10 @@ pub struct CheckProgress {
     pub suite: Option<mason_testing::Suite>,
     /// Where a failure line goes while the run goes on (#1610), and the generation of the run.
     pub watch: Option<(Arc<crate::earlyred::Watch>, u64)>,
+    /// A check's build, not its tests: the output counts units compiled (display only) as the
+    /// sub-count [`mason_core::buildcount::CHECK_SUB`], against the usual build size of this
+    /// suite (the name its past builds were kept under).
+    pub build: Option<String>,
 }
 
 impl CheckProgress {
@@ -138,13 +142,20 @@ impl CheckProgress {
         let mut live = self
             .suite
             .as_ref()
+            .filter(|_| self.build.is_none())
             .and_then(|s| mason_testing::LiveCount::new(s.parser, s))
             .map(|l| (l, Default::default()));
+        let mut building = self.build.as_ref().map(|suite| {
+            crate::buildfeed::BuildFeed::new(d, self.run, mason_core::buildcount::CHECK_SUB, suite)
+        });
         let (d, run, check, name) = (d.clone(), self.run, self.check, self.name.clone());
         let mut partial: Vec<u8> = vec![];
         let mut exe = String::new();
         let watch = self.watch.clone();
         move |b: &[u8]| {
+            if let Some(bf) = building.as_mut() {
+                bf.feed(b);
+            }
             if let Some((l, last)) = live.as_mut() {
                 l.feed(b);
                 let c: mason_testing::Counts = l.counts();
