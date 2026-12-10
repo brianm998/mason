@@ -624,6 +624,16 @@ ios = "done"
 android = "n/a"
 android_reason = "A phone has no side panel to drag wider: the sidebar is its own screen"
 
+[feature.sidebar-task-cards]
+description = "The sidebar's task rows are task cards filled with the status colour, at the panel's width (no size buttons: the divider sets the width), a fixed 6 pt gap between them, an accent ring on the selected one; Approve, the issue link and the blockers sit under the card"
+swift = "done"
+ios = "done"
+compose = "todo"
+compose_reason = "The Compose sidebar's rows become cards in the Compose task that follows task #2218"
+android = "todo"
+android_reason = "The Android sidebar's rows become cards in the same Compose task"
+platform_reason = "Swift and the iPhone/iPad app have it first (task #2218); the Compose desktop monitor gets it in the Compose task that follows, and the Android phone app in the same task"
+
 # The iOS app (one universal app built from clients/swift; iPad landscape, iPhone portrait) is the
 # third column, `ios`. "done" means the feature appears on both the iPad and the iPhone. Where it
 # does not, `ios = "difference"` and `ios_ipad` / `ios_iphone` each say "done" or name a table

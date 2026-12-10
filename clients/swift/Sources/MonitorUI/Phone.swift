@@ -301,11 +301,16 @@ struct PhoneSidebarScreen: View {
                 ForEach(model.sidebar?.sections ?? [], id: \.state) { sec in
                     Section {
                         ForEach(model.filteredRows(sec), id: \.id) { r in
-                            PhoneTaskRow(row: r, model: model)
-                                .contentShape(Rectangle())
-                                .onTapGesture { choose(.task(r.id)) }
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityIdentifier("row:\(r.id)")
+                            // Task #2218: the same card as the Mac sidebar, at the screen's width.
+                            RowView(
+                                row: r, selected: false, canAct: model.canAct, clock: model.live, store: model.progress,
+                                approving: model.pendingLabel(task: r.id, action: "approve"), busy: model.isBusy(task: r.id),
+                                showMarks: true, account: ProviderCards.accountLabel(r, accounts: model.accountCount),
+                                go: { choose($0) }, approve: { [model] id in model.approve(id) }
+                            )
+                            .equatable()
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets())
                         }
                     } header: {
                         HStack(spacing: 4) {
