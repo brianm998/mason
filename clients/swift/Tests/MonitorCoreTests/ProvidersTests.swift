@@ -206,13 +206,11 @@ final class ProvidersTests: XCTestCase {
 
     func testUsageCreditsAndApi() {
         var p = status("idle")
-        p.hasSpend = true
         p.spend.hasCreditLeft_p = true; p.spend.creditLeftUsd = 12.4
         p.spend.cycleResetsAt = 1_765_756_800 // 2025-12-15 00:00 UTC
         XCTAssertEqual(ProviderCard(p, timeZone: utc).usage.credit, "$12.40 left this cycle, resets Dec 15, 2025")
         XCTAssertEqual(ProviderCard(p, timeZone: utc).usage.budget, "")
         var a = status("idle")
-        a.hasSpend = true
         a.spend.hasBudgetLeft_p = true; a.spend.budgetLeftUsd = 30
         XCTAssertEqual(ProviderCard(a, timeZone: utc).usage.budget, "$30.00 of the budget left this month")
         XCTAssertEqual(ProviderCard(a, timeZone: utc).usage.credit, "")
