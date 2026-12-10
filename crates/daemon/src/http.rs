@@ -6014,6 +6014,12 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
     if uses.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "name what it needs"));
     }
+    // Under `[nodes] coordinator_only` a class with limit 0 is never granted on this Mac: say
+    // so now instead of queueing for ever (#2198). A person's, an agent's and another
+    // pipeline's request alike.
+    if let Some(why) = crate::place::lease_refusal(&d, &uses) {
+        return Err(refused(why));
+    }
     let label = b["label"].as_str().unwrap_or("interactive").to_string();
     // On behalf of a task: ranked as that task's pipeline work. An id that is
     // not a live task is treated as no task at all (a person's request).
@@ -6035,6 +6041,7 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
                 let id = d2.broker.lease_open_outside(&label, &uses, &o);
                 d2.broker.lease_set_pid(id, pid);
                 d2.broker.lease_set_origin(id, &shown);
+                remember_uses(&d2, id, uses);
                 id
             })
             .await
@@ -6059,6 +6066,7 @@ async fn lease_open(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res
                 d2.broker
                     .lease_open_from(&label, &uses, standing, expected, origin.as_deref());
             let id = opened.id;
+            remember_uses(&d2, id, uses);
             d2.broker.lease_set_pid(id, pid);
             d2.broker.lease_set_origin(id, &shown);
             if let (Some(t), Some(_)) = (task, standing) {
@@ -6099,14 +6107,65 @@ async fn stall_event(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Re
     Ok(Json(json!({"ok": true})))
 }
 
+/// The HTTP status of a `mason run` this Mac refuses (#2198); `mason run` exits with its own
+/// code for it, without running the command.
+pub const LEASE_REFUSED: StatusCode = StatusCode::CONFLICT;
+
+fn refused(why: String) -> (StatusCode, Json<Value>) {
+    (
+        LEASE_REFUSED,
+        Json(json!({"error": why, "refused": "coordinator_only"})),
+    )
+}
+
+/// Keep what lease `id` asked for while it is open, for the refusal on poll.
+fn remember_uses(d: &Daemon, id: u64, uses: std::collections::BTreeMap<String, u32>) {
+    if let Ok(mut m) = d.lease_uses.lock() {
+        m.insert(id, uses);
+    }
+}
+
+fn forget_uses(d: &Daemon, id: u64) -> Option<std::collections::BTreeMap<String, u32>> {
+    d.lease_uses.lock().ok().and_then(|mut m| m.remove(&id))
+}
+
 async fn lease_poll(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     use crate::sched::LeaseState;
     let d2 = d.clone();
     let s = d
         .pool
-        .run(move || d2.broker.lease_poll(id))
+        .run(move || {
+            let s = d2.broker.lease_poll(id);
+            // A request still waiting when `[nodes] coordinator_only` was switched on, or a
+            // class it needs was set to 0 under it, ends now with the refusal it would get
+            // if it asked again (#2198).
+            let why = match &s {
+                LeaseState::Waiting { .. } => {
+                    let uses = d2.lease_uses.lock().ok().and_then(|m| m.get(&id).cloned());
+                    uses.and_then(|u| crate::place::lease_refusal(&d2, &u))
+                }
+                LeaseState::Gone => {
+                    forget_uses(&d2, id);
+                    None
+                }
+                LeaseState::Granted { .. } => None,
+            };
+            if why.is_some() {
+                d2.broker.lease_close(id);
+                forget_uses(&d2, id);
+            }
+            (s, why)
+        })
         .await
         .map_err(pool_err)?;
+    let s = match s {
+        (_, Some(why)) => {
+            return Ok(Json(
+                json!({"state": "refused", "error": why, "refused": "coordinator_only"}),
+            ))
+        }
+        (s, None) => s,
+    };
     Ok(Json(match s {
         LeaseState::Waiting { explain } => json!({"state": "waiting", "explain": explain}),
         LeaseState::Granted {
@@ -6177,6 +6236,7 @@ async fn lease_release(
             let task = d2.broker.lease_task(id);
             let stopped = d2.broker.take_stopped(id);
             let had = d2.broker.lease_close(id);
+            forget_uses(&d2, id);
             // An agent that gave its session back for the command takes one before the
             // command returns to it (decision 1485).
             let resume = task.filter(|t| d2.resume_after_run(*t)).map(|t| t.0);

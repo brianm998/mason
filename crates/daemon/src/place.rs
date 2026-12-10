@@ -796,6 +796,48 @@ pub fn coordinator_only(d: &Daemon) -> bool {
     d.nodes.cfg(&d.cfg.config_dir).coordinator_only
 }
 
+/// Under `[nodes] coordinator_only`, why a `mason run` that asks for `uses` can never start on
+/// this Mac: it needs a class whose limit is 0 (`test-suite`, `test-small`, `compile`, ...).
+/// `None` when the switch is off (a limit of 0 is then an owner's pause, and the request
+/// waits) or every class it names can be granted. Read live, like the switch (#2198).
+pub fn lease_refusal(d: &Daemon, uses: &BTreeMap<String, u32>) -> Option<String> {
+    if !coordinator_only(d) {
+        return None;
+    }
+    refusal_text(uses, |c| d.broker.limit(c))
+}
+
+/// [`lease_refusal`]'s sentence for the classes of `uses` whose `limit` is 0. Pure.
+pub fn refusal_text(
+    uses: &BTreeMap<String, u32>,
+    limit: impl Fn(&str) -> Option<u32>,
+) -> Option<String> {
+    let zero: Vec<&str> = uses
+        .iter()
+        .filter(|(c, n)| **n > 0 && limit(c) == Some(0))
+        .map(|(c, _)| c.as_str())
+        .collect();
+    if zero.is_empty() {
+        return None;
+    }
+    let (names, whose) = if zero.len() == 1 {
+        (format!("`{}`", zero[0]), "whose limit is")
+    } else {
+        (
+            zero.iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            "whose limits are",
+        )
+    };
+    Some(format!(
+        "refused: this needs {names}, {whose} 0 here, and this Mac only coordinates \
+         ([nodes] coordinator_only), so it can never start here. Run it through the pipeline \
+         (run_check, the test step or landing), which places it on a node or on GitHub."
+    ))
+}
+
 /// What every wait of a run that this Mac must not take says first.
 pub const COORDINATES: &str = "this Mac only coordinates ([nodes] coordinator_only)";
 
@@ -3177,5 +3219,32 @@ mod tests {
             ..Facts::plain(Mode::Remote)
         };
         assert!(matches!(decide(&f), Place::Local { .. }));
+    }
+
+    #[test]
+    fn a_run_needing_a_class_with_limit_0_is_refused_by_name() {
+        let limits = |c: &str| match c {
+            "test-suite" | "test-small" => Some(0),
+            "compile" => Some(4),
+            _ => None,
+        };
+        let uses = |v: &[(&str, u32)]| -> BTreeMap<String, u32> {
+            v.iter().map(|(k, n)| (k.to_string(), *n)).collect()
+        };
+        let one = super::refusal_text(&uses(&[("test-suite", 1)]), limits).unwrap();
+        assert!(one.contains("`test-suite`, whose limit is 0"), "{one}");
+        assert!(one.contains("coordinator_only"), "{one}");
+        let two = super::refusal_text(
+            &uses(&[("compile", 1), ("test-small", 1), ("test-suite", 1)]),
+            limits,
+        )
+        .unwrap();
+        assert!(
+            two.contains("`test-small`, `test-suite`, whose limits are 0"),
+            "{two}"
+        );
+        assert_eq!(super::refusal_text(&uses(&[("compile", 2)]), limits), None);
+        // A class nobody declared is not this refusal (the queue says it is unknown).
+        assert_eq!(super::refusal_text(&uses(&[("gradle", 1)]), limits), None);
     }
 }

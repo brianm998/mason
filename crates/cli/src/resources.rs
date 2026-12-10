@@ -43,6 +43,63 @@ fn say(e: CallError) -> String {
     e.to_string()
 }
 
+/// `mason run`'s exit code when the daemon refuses the request outright: this Mac only
+/// coordinates (`[nodes] coordinator_only`) and a class it needs has limit 0, so it could
+/// never start here (#2198). The command is not run. 78 is sysexits' EX_CONFIG.
+pub const REFUSED_EXIT: i32 = 78;
+
+/// Why a request did not get its resources.
+#[derive(Debug)]
+pub enum Acquire {
+    /// Refused for good (see [`REFUSED_EXIT`]), with the daemon's words.
+    Refused(String),
+    Failed(String),
+}
+
+impl From<String> for Acquire {
+    fn from(e: String) -> Self {
+        Acquire::Failed(e)
+    }
+}
+
+impl From<&str> for Acquire {
+    fn from(e: &str) -> Self {
+        Acquire::Failed(e.to_string())
+    }
+}
+
+impl Acquire {
+    /// An answer to `POST /leases`: the refusal status is [`Acquire::Refused`].
+    fn from_call(e: CallError) -> Self {
+        match e {
+            CallError::Api(409, why) => Acquire::Refused(why),
+            e => Acquire::Failed(say(e)),
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Acquire::Refused(s) | Acquire::Failed(s) => s,
+        }
+    }
+}
+
+/// What `mason run` does with its request's answer: a refusal is said and exits
+/// [`REFUSED_EXIT`] without calling `go`, which runs the command.
+fn after_open<T>(
+    opened: Result<T, Acquire>,
+    go: impl FnOnce(T) -> Result<i32, String>,
+) -> Result<i32, String> {
+    match opened {
+        Ok(t) => go(t),
+        Err(Acquire::Refused(why)) => {
+            eprintln!("mason: {why}");
+            Ok(REFUSED_EXIT)
+        }
+        Err(Acquire::Failed(e)) => Err(e),
+    }
+}
+
 /// Another pipeline's request: ranked as pipeline work, never a person's.
 #[derive(Clone, Debug, Default)]
 pub struct OutsideArgs {
@@ -61,7 +118,7 @@ fn acquire(
     outside: Option<&OutsideArgs>,
     cmd: &[String],
     origin: &str,
-) -> Result<(u64, mason_resources::Held, mason_daemon::watch::Thresholds), String> {
+) -> Result<(u64, mason_resources::Held, mason_daemon::watch::Thresholds), Acquire> {
     let mut body = json!({"uses": uses, "label": label, "task": task, "pid": std::process::id()});
     body["origin"] = json!(origin);
     // The command and where it runs, so the daemon can estimate it from earlier runs (s400).
@@ -72,7 +129,9 @@ fn acquire(
         body["priority"] = json!(o.priority);
         body["progress"] = json!(o.progress);
     }
-    let opened = d.call("POST", "/leases", Some(&body)).map_err(say)?;
+    let opened = d
+        .call("POST", "/leases", Some(&body))
+        .map_err(Acquire::from_call)?;
     if let Some(c) = conversion_line(&opened) {
         eprintln!("{c}");
     }
@@ -99,6 +158,13 @@ fn acquire(
                 std::thread::sleep(Duration::from_millis(150));
             }
             Some("granted") => break s,
+            // Switched to `[nodes] coordinator_only` (or a limit set to 0 under it) while
+            // this waited: it can never start here (#2198).
+            Some("refused") => {
+                return Err(Acquire::Refused(
+                    s["error"].as_str().unwrap_or("refused").to_string(),
+                ))
+            }
             _ => return Err("the daemon dropped the request".into()),
         }
     };
@@ -139,7 +205,7 @@ fn acquire(
             }
             Err(e) => {
                 release(d);
-                return Err(format!("could not take the granted resources: {e}"));
+                return Err(format!("could not take the granted resources: {e}").into());
             }
         }
     }
@@ -302,9 +368,26 @@ pub fn run(
             Err(e) => Err(format!("cannot run `{}`: {e}", cmd[0])),
         };
     }
-    let (id, held, th) = acquire(d, &uses, &label, task, outside, cmd, &origin)?;
+    let opened = acquire(d, &uses, &label, task, outside, cmd, &origin);
+    after_open(opened, |(id, held, th)| {
+        run_granted(d, id, held, th, cmd, task, outer.as_deref(), &uses)
+    })
+}
+
+/// The rest of [`run`] once the resources are ours: run `cmd` and give them back.
+#[allow(clippy::too_many_arguments)]
+fn run_granted(
+    d: &Daemon,
+    id: u64,
+    held: mason_resources::Held,
+    th: mason_daemon::watch::Thresholds,
+    cmd: &[String],
+    task: Option<u64>,
+    outer: Option<&str>,
+    uses: &BTreeMap<String, u32>,
+) -> Result<i32, String> {
     let began = Instant::now();
-    let now_held = held_with(outer.as_deref(), &uses);
+    let now_held = held_with(outer, uses);
     let status = run_watched(d, &cmd[0], &cmd[1..], th, task.is_some(), &now_held);
     drop(held);
     // A command that finished and succeeded tells the daemon how long it took (s400).
@@ -422,7 +505,8 @@ pub fn hold(
     outside: &OutsideArgs,
 ) -> Result<(), String> {
     use std::io::{Read, Write};
-    let (id, held, _) = acquire(d, &uses, label, None, Some(outside), &[], &outside.pipeline)?;
+    let (id, held, _) = acquire(d, &uses, label, None, Some(outside), &[], &outside.pipeline)
+        .map_err(Acquire::text)?;
     println!("granted");
     let _ = std::io::stdout().flush();
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -1073,6 +1157,29 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_open_exits_with_the_refusal_code_and_never_runs_the_command() {
+        let why = "refused: this needs `test-suite`, whose limit is 0 here, and this Mac only \
+                   coordinates ([nodes] coordinator_only)";
+        let mut ran = false;
+        let opened: Result<(), Acquire> =
+            Err(Acquire::from_call(CallError::Api(409, why.to_string())));
+        let code = after_open(opened, |()| {
+            ran = true;
+            Ok(0)
+        });
+        assert_eq!(code, Ok(REFUSED_EXIT));
+        assert!(!ran, "the command must not run");
+        // The refusal is not any other failure, and other failures stay errors.
+        let other = after_open(
+            Err::<(), _>(Acquire::from_call(CallError::Api(400, "bad".into()))),
+            |()| Ok(0),
+        );
+        assert_eq!(other, Err("bad (HTTP 400)".to_string()));
+        // A granted request runs its command and returns its code.
+        assert_eq!(after_open(Ok(()), |()| Ok(3)), Ok(3));
+    }
 
     #[test]
     fn a_class_the_enclosing_run_holds_is_not_queued_for_again() {

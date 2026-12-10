@@ -83,6 +83,24 @@ final class QueueWaitTests: XCTestCase {
         XCTAssertTrue(QueueWait.lease(held, now: 1_000_000 + 60_000).contains("holds exclusive, for 1 min"))
     }
 
+    /// #2198: a request that can never start says why, so it reads differently from a queued one.
+    func testALeaseThatCanNeverStartSaysWhy() {
+        var p = Mason_V1_WaitParty()
+        p.label = "starpipe land"
+        p.lease = true
+        p.origin = "agent in /work/star"
+        p.needs = "test-suite"
+        p.sinceMs = 1_000_000
+        p.reason = "can never start here: test-suite limit is 0"
+        XCTAssertEqual(
+            QueueWait.leaseDetail(p, now: 1_000_000 + 9 * 60_000),
+            "from agent in /work/star, wants test-suite, can never start here: test-suite limit is 0, waiting 9 min")
+        // A holder has no reason to show, and a queued request shows none.
+        p.holding = true
+        XCTAssertFalse(QueueWait.leaseDetail(p, now: 1_000_000).contains("can never"))
+        XCTAssertFalse(QueueWait.leaseDetail(Self.lease(), now: 1_000_000).contains("can never"))
+    }
+
     /// Task 1020: a long hold names a count and three tasks, a short one names them all.
     func testLongBlockerListIsShortenedInTheLine() {
         func row(_ n: Int) -> Mason_V1_TaskRow {

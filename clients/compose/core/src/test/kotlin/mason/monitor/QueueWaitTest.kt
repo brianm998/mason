@@ -57,6 +57,21 @@ class QueueWaitTest {
         assertEquals("holds exclusive, for 1 min", QueueWait.leaseDetail(lease.copy(holding = true), 1_000_000 + 60_000).substringAfter("star, "))
     }
 
+    /** #2198: a request that can never start says why, so it reads differently from a queued one. */
+    @Test
+    fun aLeaseThatCanNeverStartSaysWhy() {
+        val never = WaitParty(
+            label = "starpipe land", lease = true, origin = "agent in /work/star", needs = "test-suite",
+            since_ms = 1_000_000, reason = "can never start here: test-suite limit is 0",
+        )
+        assertEquals(
+            "from agent in /work/star, wants test-suite, can never start here: test-suite limit is 0, waiting 9 min",
+            QueueWait.leaseDetail(never, 1_000_000 + 9 * 60_000),
+        )
+        assertTrue(!QueueWait.leaseDetail(never.copy(holding = true), 1_000_000).contains("can never"))
+        assertTrue(!QueueWait.leaseDetail(lease, 1_000_000).contains("can never"))
+    }
+
     /** Task 1260: a node wait says why, who holds the slot, the place in line and the estimate. */
     @Test
     fun aNodeWaitShowsReasonHoldersPlaceAndEstimate() {

@@ -128,6 +128,10 @@ pub struct Daemon {
     /// The heat shed: what it holds stopped, and why (`shed.rs`).
     pub shed: crate::shed::Shed,
     pub stall_kills: AtomicU64,
+    /// What each `mason run` request asked for, by lease id, while it is open: under
+    /// `[nodes] coordinator_only` a waiting one that needs a class with limit 0 is refused on
+    /// its next poll (#2198).
+    pub lease_uses: Mutex<HashMap<u64, BTreeMap<String, u32>>>,
     /// Readings where a silent tree was spared because a member waits on a lease.
     pub stall_spared: AtomicU64,
     /// Monitor sessions closed because the client stopped reading its socket.
@@ -402,6 +406,7 @@ impl Daemon {
             stall_conts: AtomicU64::new(0),
             shed: Default::default(),
             stall_kills: AtomicU64::new(0),
+            lease_uses: Mutex::default(),
             stall_spared: AtomicU64::new(0),
             ws_slow_closed: AtomicU64::new(0),
             defs: crate::defs::Defs::default(),

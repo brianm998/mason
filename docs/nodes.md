@@ -641,6 +641,15 @@ limits can be set to 0 without stopping anything. What the Mac still does is coo
 agents' sessions, git, the store and the monitors, plus a few commands that are not pipeline runs
 (a project's checkout setup, scheduled commands, the in-place monitor build).
 
+A `mason run --needs` (a person's, an agent's or another pipeline's `--pipeline` request) that
+names a class whose limit is 0 is refused at once under the switch (#2198): `mason run` prints the
+daemon's reason, which names the class and `[nodes] coordinator_only`, and exits 78 without running
+its command. Run such work through the pipeline (`run_check`, the test step, landing), which places
+it on a node or on GitHub. A request already waiting when the switch goes on, or when one of its
+classes is set to 0 under it, is refused the same way on its next poll. With the switch off a
+limit of 0 is an owner's pause: the request waits, and its row under "Commands with no task" on
+the monitor says "can never start here: test-suite limit is 0".
+
 ## 4. Taking a coordinator away
 
 On the Studio: `mason node coordinators remove <name>` (as the node user). On the iMac:
