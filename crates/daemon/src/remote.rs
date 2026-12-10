@@ -510,7 +510,15 @@ pub fn site_for_run(
         // members' progress shows (s1444).
         let d = d.clone();
         site.on_poll = Some(Arc::new(move |id, suite, jobs, every_ms| {
-            crate::batch_progress::github_beat(&d, id, suite, &job_view(jobs), every_ms);
+            let counts = crate::shard_count::shards_only(jobs);
+            crate::batch_progress::github_beat(
+                &d,
+                id,
+                suite,
+                &job_view(jobs),
+                every_ms,
+                Some(&counts),
+            );
         }));
     }
     if site.fallback_local {

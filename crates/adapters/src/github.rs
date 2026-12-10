@@ -1257,6 +1257,17 @@ impl GitHub {
         Some(text.join("\n"))
     }
 
+    /// A finished job's whole log, at most `max` bytes, as text (for counting its tests: no
+    /// verdict comes of it). `None`: it cannot be read or is larger than `max`.
+    pub fn job_log_text(&self, job: u64, max: u64) -> Option<String> {
+        let dest =
+            std::env::temp_dir().join(format!("mason-joblog-{}-{job}.tmp", std::process::id()));
+        let ok = self.job_log_capped(job, &dest, max).ok()?;
+        let text = ok.then(|| std::fs::read(&dest).ok()).flatten();
+        let _ = std::fs::remove_file(&dest);
+        text.map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
     /// The last `lines` lines of a job's log. GitHub answers with a redirect to a signed
     /// address, which is read without the token. Best effort: `None` if it cannot be read.
     pub fn job_log_tail(&self, job: u64, lines: usize) -> Option<String> {
