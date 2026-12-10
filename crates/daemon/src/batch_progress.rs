@@ -85,6 +85,193 @@ pub fn clear_promote(batch: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(b, _)| *b != batch);
+    APPLIED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(b, _)| *b != batch);
+    BEATS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(b, _, _)| *b != batch);
+}
+
+/// The promote state last written on each batch's members' records ([`promote_tick`]).
+static APPLIED: std::sync::Mutex<Vec<(u64, Promote)>> = std::sync::Mutex::new(Vec::new());
+
+/// The last answered GitHub poll of each live batch's runs: what it said
+/// (`cargo-workspace on GitHub: step 4 of 7 (cargo test)`) and when (ms). Kept short.
+static BEATS: std::sync::Mutex<Vec<(u64, String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_beat(batch: u64, text: &str, at_ms: u64) {
+    let mut w = BEATS.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|(b, _, _)| *b != batch);
+    w.push((batch, text.to_string(), at_ms));
+    let over = w.len().saturating_sub(64);
+    w.drain(..over);
+}
+
+fn beat_of(batch: u64) -> Option<(String, u64)> {
+    BEATS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(b, _, _)| *b == batch)
+        .map(|(_, t, at)| (t.clone(), *at))
+}
+
+/// What a promoting batch's members say (#2183): the promote's sub-step, and while it re-checks
+/// after develop moved, what that run is doing (`beat`, as [`task_beat_message`] words it):
+/// `batch: develop moved (2 commits; fold 1); re-checking: cargo-workspace on GitHub: step 4 of
+/// 7 (cargo test)`. `pushing` only once the re-check is over. Outside a promote it is the beat
+/// alone (`batch: cargo-workspace on GitHub: ...`); `None` when there is nothing to say.
+pub fn member_message(promote: Option<&Promote>, beat: Option<&str>) -> Option<String> {
+    match promote {
+        None => beat.map(|b| format!("batch: {b}")),
+        Some(p) if p.step == "pushing" => Some("batch: pushing".into()),
+        Some(p) if p.fold > 0 => {
+            let mut s = format!("batch: {}", p.short());
+            if let Some(b) = beat.filter(|_| p.step == "re-checking") {
+                s.push_str(&format!(": {b}"));
+            }
+            Some(s)
+        }
+        Some(_) => Some(match beat {
+            Some(b) => format!("batch: {b}"),
+            None => "batch: merging onto develop".into(),
+        }),
+    }
+}
+
+/// Why a stall may be a promoting batch's doing, for the stall alert's "Likely:" list (#2183):
+/// `batch #1348 re-checking after develop moved (GitHub run in progress, last answered 40 s
+/// ago)`. `beats` are [`BEATS`]' entries. Pure: the clock is an argument.
+pub fn promote_reasons(
+    promotes: &[(u64, Promote)],
+    beats: &[(u64, String, u64)],
+    now_ms: u64,
+) -> Vec<String> {
+    promotes
+        .iter()
+        .map(|(batch, p)| {
+            let beat = beats
+                .iter()
+                .find(|(b, _, at)| b == batch && *at >= p.at_ms)
+                .map(|(_, _, at)| *at);
+            match (p.step.as_str(), p.fold) {
+                ("re-checking", f) if f > 0 => match beat {
+                    Some(at) => format!(
+                        "batch #{batch} re-checking after develop moved (GitHub run in progress, last answered {} ago)",
+                        ago(now_ms.saturating_sub(at))
+                    ),
+                    None => format!(
+                        "batch #{batch} re-checking after develop moved (for {}; no GitHub poll answered yet)",
+                        ago(now_ms.saturating_sub(p.at_ms))
+                    ),
+                },
+                ("pushing", _) => format!("batch #{batch} pushing"),
+                (_, f) if f > 0 => {
+                    format!("batch #{batch} merging after develop moved (fold {f})")
+                }
+                _ => format!("batch #{batch} merging onto develop"),
+            }
+        })
+        .collect()
+}
+
+fn ago(ms: u64) -> String {
+    if ms < 120_000 {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{} min", ms / 60_000)
+    }
+}
+
+/// [`promote_reasons`] of the batches promoting now.
+pub fn stall_reasons(now_ms: u64) -> Vec<String> {
+    let promotes = PROMOTE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let beats = BEATS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    promote_reasons(&promotes, &beats, now_ms)
+}
+
+/// The live records of batch `batch`'s members still in it (not landed early, not parked); empty
+/// when it is not a running batch.
+fn member_runs(d: &Daemon, batch: u64) -> Vec<mason_core::StepRunId> {
+    let Some(row) = d
+        .store
+        .batches(None, 200)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|b| b.id == batch && b.finished_at.is_none())
+    else {
+        return vec![];
+    };
+    let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+    let out: Vec<u64> = ids(&row.landed)
+        .into_iter()
+        .chain(ids(&row.parked))
+        .collect();
+    ids(&row.tasks)
+        .into_iter()
+        .filter(|t| !out.contains(t))
+        .flat_map(|t| d.progress_of_task(TaskId(t)))
+        .map(|p| mason_core::StepRunId(p.run))
+        .collect()
+}
+
+/// The running batch whose member's landing record `run` is, if it is one. A batch's suite runs
+/// show on its first member's record (the "sink"), which is an open run of that task, so a
+/// suite's run cannot tell by its task alone (#2183).
+fn batch_of_member(d: &Daemon, run: mason_core::StepRunId) -> Option<u64> {
+    // A landing record counts phases; any other step's record is not a batch member's.
+    if d.progress_of(run.0).is_none_or(|p| p.unit != "phases") {
+        return None;
+    }
+    let task = d.progress_task_of(run.0)?.0;
+    let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+    d.store
+        .batches(None, 200)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|b| {
+            b.finished_at.is_none()
+                && ids(&b.tasks).contains(&task)
+                && !ids(&b.landed).contains(&task)
+                && !ids(&b.parked).contains(&task)
+        })
+        .map(|b| b.id)
+}
+
+/// Write each promoting batch's sub-step on its members' records when it changed: `re-checking`
+/// after develop moved (with the latest answer of the re-check's run, once there is one), then
+/// `pushing`. Called from the progress ticker; reads the store only when a promote changed.
+pub fn promote_tick(d: &Daemon) {
+    let due: Vec<(u64, Promote)> = {
+        let promotes = PROMOTE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut applied = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut due = vec![];
+        for (batch, p) in promotes.iter() {
+            if applied.iter().any(|(b, q)| b == batch && q == p) {
+                continue;
+            }
+            applied.retain(|(b, _)| b != batch);
+            applied.push((*batch, p.clone()));
+            due.push((*batch, p.clone()));
+        }
+        let over = applied.len().saturating_sub(64);
+        applied.drain(..over);
+        due
+    };
+    for (batch, p) in due {
+        let beat = beat_of(batch)
+            .filter(|(_, at)| *at >= p.at_ms)
+            .map(|(t, _)| t);
+        let Some(msg) = member_message(Some(&p), beat.as_deref()) else {
+            continue;
+        };
+        for run in member_runs(d, batch) {
+            d.progress_report(run, |r, now| r.set_message(&msg, now));
+        }
+    }
 }
 
 impl Promote {
@@ -110,6 +297,24 @@ impl Promote {
                     s.push_str("; merging");
                 }
                 s
+            }
+            _ => "merging onto develop".into(),
+        }
+    }
+
+    /// The sub-step in a few words, for a member's progress line: "develop moved (2 commits;
+    /// fold 1); re-checking", "pushing", "merging onto develop".
+    pub fn short(&self) -> String {
+        match self.step.as_str() {
+            "pushing" => "pushing".into(),
+            "re-checking" | "merging" if self.fold > 0 => {
+                let n = self.moved.max(self.commits.len() as u32);
+                format!(
+                    "develop moved ({n} commit{}; fold {}); {}",
+                    if n == 1 { "" } else { "s" },
+                    self.fold,
+                    self.step
+                )
             }
             _ => "merging onto develop".into(),
         }
@@ -455,6 +660,9 @@ pub fn task_beat_message(suite: &str, jobs: &[Job]) -> String {
 
 /// A poll of a task's GitHub run answered: the step's row says what the run is doing and counts
 /// the poll as activity, so "no output for" means GitHub showed no change.
+///
+/// A landing batch's suite run shows on its first member's record, an open run of that task: such
+/// a poll goes to every member of the batch, as [`github_beat`] does (#2183).
 pub fn task_beat(
     d: &Arc<Daemon>,
     run: mason_core::StepRunId,
@@ -462,14 +670,26 @@ pub fn task_beat(
     jobs: &[Job],
     every_ms: u64,
 ) {
+    if let Some(batch) = batch_of_member(d, run) {
+        return batch_beat(d, batch, suite, jobs, every_ms);
+    }
     let message = task_beat_message(suite, jobs);
-    d.progress_report(run, |p, now| beat(p, &message, now, every_ms));
+    d.progress_polled(run, |p, now| beat(p, &message, now, every_ms));
 }
 
 /// A phase or wait text of a task's run (waiting for runner units, queued on GitHub): shown on
-/// the step's row, and a change of it is activity.
+/// the step's row, and a change of it is activity. A batch's run shows it on every member.
 pub fn task_phase(d: &Arc<Daemon>, run: mason_core::StepRunId, suite: &str, text: &str) {
     let message = format!("{suite}: {text}");
+    if let Some(batch) = batch_of_member(d, run) {
+        let Some(said) = member_message(promote_of(batch).as_ref(), Some(&message)) else {
+            return;
+        };
+        for r in member_runs(d, batch) {
+            d.progress_report(r, |p, now| p.set_message(&said, now));
+        }
+        return;
+    }
     d.progress_report(run, |p, now| p.set_message(&message, now));
 }
 
@@ -479,32 +699,31 @@ pub fn github_beat(d: &Arc<Daemon>, run_id: &str, suite: &str, jobs: &[Job], eve
     let Some(batch) = crate::sweep::parse_batch_host_id(run_id) else {
         return;
     };
-    let Some(row) = d
-        .store
-        .batches(None, 200)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|b| b.id == batch && b.finished_at.is_none())
-    else {
-        return;
-    };
-    let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
-    let out: Vec<u64> = ids(&row.landed)
-        .into_iter()
-        .chain(ids(&row.parked))
-        .collect();
     let suite = if suite.is_empty() {
         suite_of(run_id)
     } else {
         suite.to_string()
     };
-    let message = beat_message(&suite, jobs);
-    for task in ids(&row.tasks).into_iter().filter(|t| !out.contains(t)) {
-        for p in d.progress_of_task(TaskId(task)) {
-            d.progress_report(mason_core::StepRunId(p.run), |p, now| {
-                beat(p, &message, now, every_ms)
-            });
-        }
+    batch_beat(d, batch, &suite, jobs, every_ms);
+}
+
+/// An answered poll of batch `batch`'s run of `suite`: every member still in the batch says what
+/// the run is doing (with the promote's sub-step while it re-checks after develop moved,
+/// [`member_message`]), and counts it as the run being alive (`progress_polled`). Nothing when
+/// `batch` is not running.
+fn batch_beat(d: &Daemon, batch: u64, suite: &str, jobs: &[Job], every_ms: u64) {
+    let runs = member_runs(d, batch);
+    if runs.is_empty() {
+        return;
+    }
+    let said = task_beat_message(suite, jobs);
+    let now = crate::daemon::now_ms();
+    note_beat(batch, &said, now);
+    let Some(message) = member_message(promote_of(batch).as_ref(), Some(&said)) else {
+        return;
+    };
+    for run in runs {
+        d.progress_polled(run, |p, now| beat(p, &message, now, every_ms));
     }
 }
 
@@ -534,6 +753,71 @@ mod tests {
         assert_ne!(beat(&mut p, &m, 5_000, 10_000), Change::None);
         assert_eq!(p.updated_at_ms, 5_000);
         assert_eq!(p.message, m);
+    }
+
+    fn rechecking(step: &str, at_ms: u64) -> Promote {
+        Promote {
+            step: step.into(),
+            fold: 1,
+            commits: vec!["abc1234 one".into(), "def5678 two".into()],
+            moved: 2,
+            counted: 1,
+            uncounted: 1,
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn a_member_of_a_batch_re_checking_after_develop_moved_says_so_with_the_github_step() {
+        let beat = task_beat_message("cargo-workspace", &[job("running", "cargo test", 4)]);
+        let p = rechecking("re-checking", 1_000);
+        assert_eq!(
+            member_message(Some(&p), Some(&beat)).unwrap(),
+            "batch: develop moved (2 commits; fold 1); re-checking: cargo-workspace on GitHub: step 4 of 7 (cargo test)"
+        );
+        // Before the re-check's run has answered: the sub-step alone.
+        assert_eq!(
+            member_message(Some(&p), None).unwrap(),
+            "batch: develop moved (2 commits; fold 1); re-checking"
+        );
+        // Pushing is said only while it pushes, whatever the last poll said.
+        let p = rechecking("pushing", 2_000);
+        assert_eq!(
+            member_message(Some(&p), Some(&beat)).unwrap(),
+            "batch: pushing"
+        );
+        // Outside a promote a beat is what it was (s1444).
+        assert_eq!(
+            member_message(None, Some(&beat)).unwrap(),
+            beat_message("cargo-workspace", &[job("running", "cargo test", 4)])
+        );
+        assert_eq!(member_message(None, None), None);
+        // Before the base has moved a promote merges onto develop.
+        assert_eq!(
+            member_message(Some(&Promote::default()), None).unwrap(),
+            "batch: merging onto develop"
+        );
+    }
+
+    #[test]
+    fn a_stall_with_a_batch_re_checking_names_it_and_when_its_run_last_answered() {
+        let p = rechecking("re-checking", 10 * MIN);
+        let beats = [(
+            1348,
+            "cargo-workspace on GitHub: step 4 of 7".to_string(),
+            20 * MIN,
+        )];
+        let r = promote_reasons(&[(1348, p.clone())], &beats, 20 * MIN + 40_000);
+        assert_eq!(
+            r,
+            vec!["batch #1348 re-checking after develop moved (GitHub run in progress, last answered 40 s ago)".to_string()]
+        );
+        // A beat from before this re-check (round 1's run) is not this run's answer.
+        let old = [(1348, "x".to_string(), 5 * MIN)];
+        let r = promote_reasons(&[(1348, p)], &old, 13 * MIN);
+        assert!(r[0].contains("no GitHub poll answered yet"), "{r:?}");
+        let r = promote_reasons(&[(7, rechecking("pushing", 0))], &[], MIN);
+        assert_eq!(r, vec!["batch #7 pushing".to_string()]);
     }
 
     #[test]

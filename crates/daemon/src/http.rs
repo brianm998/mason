@@ -3257,6 +3257,10 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
                         "suites": suites.remove(&b.id).unwrap_or_default(),
+                        // What a promoting batch is doing about a moving base (#2183).
+                        "promote": crate::batch_progress::promote_of(b.id)
+                            .filter(|_| b.finished_at.is_none() && b.phase == "promoting")
+                            .map(|p| p.words()),
                     })
                 })
                 .collect();

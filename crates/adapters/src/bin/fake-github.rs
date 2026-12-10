@@ -33,7 +33,9 @@
 //! artifact list, the run itself (`GET .../actions/runs/N`) and the artifact's zip (the file's
 //! bytes) are answered, and
 //! `POST .../actions/runs/9001/cancel` is appended to `cancel.log`. While a file `run-hold`
-//! exists in DIR the run and its job are `queued`, not completed.
+//! exists in DIR the run and its job are `queued`, not completed. While a file `run-running`
+//! exists and its text is part of the run's branch, the run is `in_progress` and its job runs
+//! step 4 of 7 (`cargo test`): a test edits the text to let one run finish and keep another out.
 //!
 //! CI files (task 1466):
 //! - `run-N.json`: run N, answered at `GET .../actions/runs/N`.
@@ -124,6 +126,22 @@ fn artifact_for(dir: &Path, n: &str) -> Option<Vec<u8>> {
         "run-artifact.zip"
     };
     std::fs::read(dir.join(file)).ok()
+}
+
+/// Is the run on `branch` held in progress by `run-running` (its text is part of the branch)?
+fn running(dir: &Path, branch: Option<&str>) -> bool {
+    let Ok(t) = std::fs::read_to_string(dir.join("run-running")) else {
+        return false;
+    };
+    let t = t.trim();
+    !t.is_empty() && branch.is_some_and(|b| b.contains(t))
+}
+
+/// The branch of run `n` (one made by [`run_id`]).
+fn branch_of_run(dir: &Path, n: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(format!("run-{n}.sha")))
+        .ok()
+        .and_then(|sha| run_branch(dir, sha.trim()))
 }
 
 /// Does commit `sha` of the repository in `origin-path` hold `path`?
@@ -361,6 +379,11 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
             let runs: Vec<Value> = run_branch(dir, sha)
                 .map(|branch| {
                     let id = run_id(dir, sha);
+                    let (status, conclusion) = if !held && running(dir, Some(&branch)) {
+                        ("in_progress", Value::Null)
+                    } else {
+                        (status, conclusion.clone())
+                    };
                     json!({"id": id, "status": status, "conclusion": conclusion,
                            "head_branch": branch, "event": "push",
                            "html_url": format!("https://github.com/o/r/actions/runs/{id}"),
@@ -385,9 +408,12 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
             } else {
                 ("completed", json!("success"))
             };
-            let branch = std::fs::read_to_string(dir.join(format!("run-{n}.sha")))
-                .ok()
-                .and_then(|sha| run_branch(dir, sha.trim()));
+            let branch = branch_of_run(dir, n);
+            let (status, conclusion) = if !held && running(dir, branch.as_deref()) {
+                ("in_progress", Value::Null)
+            } else {
+                (status, conclusion)
+            };
             let id = n.parse::<u64>().unwrap_or(9001);
             reply(
                 &mut out,
@@ -488,6 +514,29 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
                 // A held run's job has no runner yet.
                 jobs = if dir.join("run-hold").exists() {
                     json!([{"name": "run", "status": "queued", "started_at": null}])
+                } else if running(dir, branch_of_run(dir, n).as_deref()) {
+                    let steps: Vec<Value> = [
+                        "Set up job",
+                        "Check out",
+                        "Restore cache",
+                        "cargo test",
+                        "Upload",
+                        "Save cache",
+                        "Complete job",
+                    ]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let status = match i {
+                            0..=2 => "completed",
+                            3 => "in_progress",
+                            _ => "queued",
+                        };
+                        json!({"name": name, "status": status, "number": i + 1})
+                    })
+                    .collect();
+                    json!([{"name": "run", "status": "in_progress",
+                            "started_at": "2026-11-20T10:00:06Z", "steps": steps}])
                 } else {
                     json!([{"name": "run", "status": "completed",
                             "started_at": "2026-11-20T10:00:06Z"}])
