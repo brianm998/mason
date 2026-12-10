@@ -1424,7 +1424,8 @@ mod tests {
 
     #[test]
     fn a_resumed_session_stays_on_its_adapter() {
-        let (v, mut r) = two_agents();
+        let (mut v, mut r) = two_agents();
+        v[1].priority = Some(0);
         r.resume_on = Some("x".into());
         let c = select(&v, &blind_states(0.0), &r);
         assert_eq!(c.account(), Some("x"));
