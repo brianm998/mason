@@ -605,6 +605,31 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun graphBigger() = storeGraphScale(TaskGraphGeometry.biggerScale(graphScale))
     fun graphSmaller() = storeGraphScale(TaskGraphGeometry.smallerScale(graphScale))
     private fun storeGraphScale(v: Double) { graphScale = v; prefs.setDouble(KEY_GRAPH_SCALE, v) }
+
+    /** Task #2217: the shared task card's size per view, kept as `taskCard.size.<view>`. */
+    private var cardSizes by mutableStateOf(mapOf<String, TaskCardSize>())
+
+    /** The view's card size: S when none was kept; [legacyScaleKey] names an older scale preference that stands in until the new key is written. */
+    fun taskCardSize(view: String, legacyScaleKey: String? = null): TaskCardSize =
+        cardSizes[view] ?: TaskCardSize.named(prefs.string("taskCard.size.$view"))
+            ?: legacyScaleKey?.let { k -> prefs.double(k)?.let(TaskCardSize::fromLegacyScale) }
+            ?: TaskCardSize.S
+
+    /** Whether "+" ([up]) or "-" has a next size in this view. */
+    fun canStepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null): Boolean {
+        val s = taskCardSize(view, legacyScaleKey)
+        return s.stepped(if (up) 1 else -1) != s
+    }
+
+    /** Steps the view's card size up or down one size; nothing happens at an end. */
+    fun stepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null) {
+        val n = taskCardSize(view, legacyScaleKey).stepped(if (up) 1 else -1)
+        cardSizes = cardSizes + (view to n)
+        prefs.setString("taskCard.size.$view", n.name)
+    }
+
+    /** The task graph's card size (S when none was kept; an old `graphScale` maps to the nearest size). */
+    val graphSize: TaskCardSize get() = taskCardSize("graph", KEY_GRAPH_SCALE)
     fun toggleGraphOrientation() {
         graphVertical = !graphVertical
         prefs.setBool(KEY_GRAPH_VERTICAL, graphVertical)
