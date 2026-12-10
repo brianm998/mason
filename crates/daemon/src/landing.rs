@@ -6675,7 +6675,11 @@ impl Runner {
         let files = git::run(wt, &["diff", "--name-only", "HEAD", &c.tested_head])
             .map(|d| d.lines().filter(|l| !l.is_empty()).count())
             .map_err(|e| e.to_string())?;
-        let red: usize = c.failing.values().map(Vec::len).sum();
+        let red: usize = c
+            .failing
+            .values()
+            .map(|v| v.iter().collect::<BTreeSet<_>>().len())
+            .sum();
         let summary = if groups == 0 {
             format!(
                 "re-check narrowed to the {red} red test(s) alone: no test reads the parked tasks' {files} file(s)"
