@@ -218,6 +218,10 @@ private fun RowView(model: MonitorModel, row: TaskRow) {
                 if (row.display.isNotEmpty() || row.model.isNotEmpty()) {
                     Text(row.display.ifEmpty { row.model }, style = theme.small(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 }
+                // The account serving it, only when there is more than one to tell apart (task 2181).
+                ProviderServing.rowLabel(row, model.accountCount)?.let {
+                    Text(it, style = theme.small(), maxLines = 1, softWrap = false, modifier = Modifier.testTag("row:${row.id}:account"))
+                }
                 Spacer(Modifier.weight(1f))
                 StateIcon(row.state)
             }

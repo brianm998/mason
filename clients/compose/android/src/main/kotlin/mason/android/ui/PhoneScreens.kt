@@ -35,7 +35,7 @@ fun SidebarScreen(model: MonitorModel, push: (Page) -> Unit) {
                         SectionHeader("${s.title.ifEmpty { s.state }} (${model.countText(s)})", open) { model.toggle(s) }
                     }
                     if (model.isExpanded(s)) {
-                        items(model.filteredRows(s), key = { "r:${s.state}:${it.id}" }) { r -> TaskRowItem(r) { push(Page.Task(r.id)) } }
+                        items(model.filteredRows(s), key = { "r:${s.state}:${it.id}" }) { r -> TaskRowItem(r, model.accountCount) { push(Page.Task(r.id)) } }
                     }
                 }
             }
@@ -81,9 +81,13 @@ private fun SectionHeader(text: String, open: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-fun TaskRowItem(r: TaskRow, onClick: () -> Unit) {
+fun TaskRowItem(r: TaskRow, accounts: Int, onClick: () -> Unit) {
     Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 24.dp, vertical = 8.dp)) {
         Text("#${r.id}  ${r.title}", style = MaterialTheme.typography.bodyLarge)
+        // The account serving it, only when there is more than one to tell apart (task 2181).
+        mason.monitor.ProviderServing.rowLabel(r, accounts)?.let {
+            Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         val sub = mason.monitor.QueueWait.line(r)
         if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -105,7 +109,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Releases -> ReleasesPage(model)
             is Page.Release -> Text("A release build opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Downloads -> Text("The downloads page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
-            Page.Usage -> UsagePage(model)
+            Page.Usage -> UsagePage(model, onOpen)
             Page.Settings -> settings()
             is Page.Section -> SectionPage(model, page.name, onOpen)
             Page.Graph -> GraphPage(model, onOpen)
@@ -132,7 +136,7 @@ private fun HomePage(model: MonitorModel, open: (Page) -> Unit) {
     }
     if (home.attention.isNotEmpty()) {
         Heading("Needs you")
-        for (a in home.attention) a.task?.let { TaskRowItem(it) { open(Page.Task(it.id)) } }
+        for (a in home.attention) a.task?.let { TaskRowItem(it, model.accountCount) { open(Page.Task(it.id)) } }
     }
     if (home.active.isNotEmpty()) {
         Heading("Active models")
@@ -182,7 +186,7 @@ private fun SectionPage(model: MonitorModel, name: String, open: (Page) -> Unit)
         }
     }
     for (r in rows) {
-        TaskRowItem(r) { open(Page.Task(r.id)) }
+        TaskRowItem(r, model.accountCount) { open(Page.Task(r.id)) }
         if (name == "landing") LandNowButton(model, LandNowTarget.Task(r.id), model.canAct && "land_now" in r.allowed_actions)
         val progress = SectionPages.suiteProgress(r)
         if (progress.isNotEmpty()) Text(progress, Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
@@ -214,7 +218,7 @@ private fun LandingPage(model: MonitorModel) {
     Heading("Queue (${l.queue.size})")
     if (l.queue.isEmpty()) Text("Nothing is waiting to land.", Modifier.padding(horizontal = 16.dp))
     for (r in l.queue) {
-        TaskRowItem(r) {}
+        TaskRowItem(r, model.accountCount) {}
         if (model.canAct && "land_now" in r.allowed_actions) {
             LandNowButton(model, LandNowTarget.Task(r.id), true)
         }
@@ -255,13 +259,22 @@ private fun ReleasesPage(model: MonitorModel) {
 }
 
 @Composable
-private fun UsagePage(model: MonitorModel) {
+private fun UsagePage(model: MonitorModel, open: (Page) -> Unit) {
     val u = model.usage
     if (u == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     if (u.note.isNotEmpty()) Text(u.note, Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)
     for (p in u.providers) {
         Heading(p.name)
         Text("${p.sessions_used} of ${p.sessions_limit} sessions  ·  ${p.status}", Modifier.padding(horizontal = 16.dp))
+        // The tasks it serves now; each opens its task, those waiting at the gate muted (task 2181).
+        mason.monitor.ProviderServing.heading(p)?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelMedium) }
+        for (l in mason.monitor.ProviderServing.lines(p, model.daemonNow())) {
+            Text(
+                l.text, Modifier.clickable { open(Page.Task(l.task)) }.padding(horizontal = 24.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (l.waiting) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+            )
+        }
         for (w in p.windows) {
             val pct = if (w.has_percent) "${w.percent.toInt()}%" else if (w.reported) "" else "not reported"
             Text("${w.label} $pct  ${w.resets_text}".trim(), Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodyMedium)
@@ -279,6 +292,7 @@ private fun TaskPage(model: MonitorModel, id: Long) {
     var confirmCancel by remember(id) { mutableStateOf(false) }
     Text(row.title, Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
     Text("#${row.id}  ${row.state}  ${row.project}", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+    mason.monitor.ProviderServing.pageLine(row)?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
     val sub = row.why_waiting.ifEmpty { row.activity }
     if (sub.isNotEmpty()) Text(sub, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
     row.wait?.let { w ->
