@@ -42,7 +42,7 @@ final class LandingTaskCardsRenderTests: XCTestCase {
         card.items = [item(1, batch: 3), item(2, batch: 3), item(4), item(5)]
         var b = Mason_V1_BatchLine()
         b.id = 3; b.running = true; b.phase = "running suites"
-        b.members = [1, 2].map { var m = Mason_V1_BatchMember(); m.task = $0; m.standing = "verifying"; return m }
+        b.members = ([1, 2] as [UInt64]).map { var m = Mason_V1_BatchMember(); m.task = $0; m.standing = "verifying"; return m }
         card.batches = [b]
         var g = Mason_V1_PlannedGroup(); g.ordinal = 1; g.tasks = [4]
         card.planned = [g]
