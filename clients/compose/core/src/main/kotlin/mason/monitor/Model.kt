@@ -609,21 +609,21 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** Task #2217: the shared task card's size per view, kept as `taskCard.size.<view>`. */
     private var cardSizes by mutableStateOf(mapOf<String, TaskCardSize>())
 
-    /** The view's card size: S when none was kept; [legacyScaleKey] names an older scale preference that stands in until the new key is written. */
-    fun taskCardSize(view: String, legacyScaleKey: String? = null): TaskCardSize =
+    /** The view's card size: [fallback] (S) when none was kept; [legacyScaleKey] names an older scale preference that stands in until the new key is written. */
+    fun taskCardSize(view: String, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S): TaskCardSize =
         cardSizes[view] ?: TaskCardSize.named(prefs.string("taskCard.size.$view"))
             ?: legacyScaleKey?.let { k -> prefs.double(k)?.let(TaskCardSize::fromLegacyScale) }
-            ?: TaskCardSize.S
+            ?: fallback
 
     /** Whether "+" ([up]) or "-" has a next size in this view. */
-    fun canStepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null): Boolean {
-        val s = taskCardSize(view, legacyScaleKey)
+    fun canStepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S): Boolean {
+        val s = taskCardSize(view, legacyScaleKey, fallback)
         return s.stepped(if (up) 1 else -1) != s
     }
 
     /** Steps the view's card size up or down one size; nothing happens at an end. */
-    fun stepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null) {
-        val n = taskCardSize(view, legacyScaleKey).stepped(if (up) 1 else -1)
+    fun stepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S) {
+        val n = taskCardSize(view, legacyScaleKey, fallback).stepped(if (up) 1 else -1)
         cardSizes = cardSizes + (view to n)
         prefs.setString("taskCard.size.$view", n.name)
     }

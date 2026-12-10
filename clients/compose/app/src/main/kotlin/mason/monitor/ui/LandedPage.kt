@@ -2,7 +2,6 @@
 package mason.monitor.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -21,12 +20,19 @@ import androidx.compose.ui.unit.dp
 import mason.monitor.*
 import mason.v1.LandedColumn
 
-/** The Landed page: one resizable column per project (as on the Landing page), release headings, newest cards first. */
+/**
+ * The Landed page: one resizable column per project (as on the Landing page), release headings, newest cards
+ * first. The cards are the shared [TaskCard] (task #2222), one size for the page (default S) set with '-' and '+'.
+ */
 @Composable
 fun LandedPage(model: MonitorModel) {
     val theme = LocalTheme.current
     Scrolling(model) {
-        Text("Landed", style = theme.title())
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Landed", style = theme.title())
+            Spacer(Modifier.weight(1f))
+            TaskCardSizeControls(model, TaskCardGrid.LANDED_VIEW, idPrefix = "cards:landed", fallback = TaskCardGrid.LANDED_DEFAULT)
+        }
         val v = model.landed
         when {
             v == null -> Text("Loading…", style = theme.body(color = theme.muted), modifier = Modifier.testTag("landed:loading"))
@@ -44,8 +50,14 @@ fun LandedPage(model: MonitorModel) {
 private fun LandedColumnView(model: MonitorModel, c: LandedColumn) {
     val theme = LocalTheme.current
     val density = LocalDensity.current
+    val size = model.taskCardSize(TaskCardGrid.LANDED_VIEW, fallback = TaskCardGrid.LANDED_DEFAULT)
+    val cardWidth = TaskCardGrid.landedCardWidth(size).dp
+    // Read when the view is drawn (each LANDED push redraws it): "5 min ago" needs no ticking clock.
+    val now = model.daemonNow()
     fun drag(left: Boolean) = { px: Float -> model.setCardWidth(c.project, LandingCards.dragged(model.cardWidth(c.project), px / density.density.toDouble(), left)) }
-    Row(Modifier.width(model.cardWidth(c.project).dp).testTag("landed:column:${c.project}")) {
+    // The column is never narrower than its cards: the card width, the padding and the two drag edges.
+    val columnWidth = maxOf(model.cardWidth(c.project).dp, cardWidth + theme.spacingLarge * 2 + 12.dp)
+    Row(Modifier.width(columnWidth).testTag("landed:column:${c.project}")) {
         LandedDragEdge(drag(true), "landed:edge-left:${c.project}")
         Column(
             Modifier.weight(1f).background(theme.surface, RoundedCornerShape(theme.radius)).padding(theme.spacingLarge),
@@ -57,9 +69,9 @@ private fun LandedColumnView(model: MonitorModel, c: LandedColumn) {
                     Text(it, style = theme.body(FontWeight.SemiBold), modifier = Modifier.testTag("landed:heading:${c.project}:$i"))
                 }
                 LandedPageData.cards(g).forEach { card ->
-                    Text(LandedPageData.cardText(card), style = theme.body(color = theme.muted),
-                        modifier = Modifier.fillMaxWidth().clickable { model.go(Page.Task(card.id)) }
-                            .testTag("landed:card:${card.id}"))
+                    Box(Modifier.testTag("landed:card:${card.id}")) {
+                        TaskCard(TaskCardGrid.landedContent(card, now), size, width = cardWidth, model = model, open = { model.go(Page.Task(it)) })
+                    }
                 }
             }
             LandedPageData.olderFooter(c)?.let {
