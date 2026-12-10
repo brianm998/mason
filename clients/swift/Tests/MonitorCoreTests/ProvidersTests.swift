@@ -150,7 +150,7 @@ final class ProvidersTests: XCTestCase {
     }
 
     func testRankLabels() {
-        XCTAssertEqual((0..<4).map(ProviderCards.rankLabel), ["Preferred provider", "2nd", "3rd", "4th"])
+        XCTAssertEqual((0..<4).map { ProviderCards.rankLabel($0) }, ["Preferred provider", "2nd", "3rd", "4th"])
         XCTAssertEqual(ProviderCards.rankLabel(10), "11th")
         XCTAssertEqual(ProviderCards.rankLabel(20), "21st")
         XCTAssertEqual(ProviderCards.rankLabel(11), "12th")
