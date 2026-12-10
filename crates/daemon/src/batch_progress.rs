@@ -681,9 +681,25 @@ pub fn task_beat(
     }
 }
 
+/// A task's GitHub run ended: clear the step's message when it is still the run's own words.
+pub fn end_message(p: &mut Progress, suite: &str, now_ms: u64) -> Change {
+    if p.message.starts_with(suite) {
+        p.set_message("", now_ms)
+    } else {
+        Change::None
+    }
+}
+
 /// A phase or wait text of a task's run (waiting for runner units, queued on GitHub): shown on
 /// the step's row, and a change of it is activity. A batch's run shows it on every member.
 pub fn task_phase(d: &Arc<Daemon>, run: mason_core::StepRunId, suite: &str, text: &str) {
+    if text.is_empty() {
+        // The run ended: drop what it said, if the row still shows it.
+        if batch_of_member(d, run).is_none() {
+            d.progress_report(run, |p, now| end_message(p, suite, now));
+        }
+        return;
+    }
     let message = format!("{suite}: {text}");
     if let Some(batch) = batch_of_member(d, run) {
         let Some(said) = member_message(promote_of(batch).as_ref(), Some(&message)) else {
@@ -764,6 +780,19 @@ mod tests {
             steps_total: 7,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_step_message_goes_when_its_github_run_ends() {
+        let mut p = Progress::default();
+        let m = task_beat_message("cargo-workspace", &[job("running", "cargo test", 4)]);
+        p.set_message(&m, 1);
+        assert_ne!(end_message(&mut p, "cargo-workspace", 2), Change::None);
+        assert!(!p.message.contains("on GitHub: step"));
+        // Another message is left alone.
+        p.set_message("node suite 3 of 9", 3);
+        assert_eq!(end_message(&mut p, "cargo-workspace", 4), Change::None);
+        assert_eq!(p.message, "node suite 3 of 9");
     }
 
     #[test]
