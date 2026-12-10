@@ -97,6 +97,15 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "skipped_exploring": t.route.is_some_and(Route::skipped_exploring),
         "explore_returns": t.explore_returns,
     });
+    if detail {
+        // The task health badge, from the same row every view carries (#2206).
+        if let Some(b) = crate::views::Ctx::new(d, w).row(t).badge {
+            v["badge"] = json!({
+                "kind": b.kind, "level": b.level, "text": b.text, "detail": b.detail,
+                "since_ms": b.since_ms, "also": b.also,
+            });
+        }
+    }
     if let Some(items) = w.owner_actions.get(&t.id) {
         v["owner_action"] = crate::owneraction::view(w, t.id, items);
     }

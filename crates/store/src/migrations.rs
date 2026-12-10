@@ -1329,6 +1329,17 @@ const STEPS: &[&str] = &[
          cache_read, cache_create, cost_usd, at, adapter, duration_ms)
        SELECT attempt, '', task, project, step, account, model, input, output, cache_read,
          cache_create, cost_usd, at, adapter, duration_ms FROM usage_runs;",
+    // How long each scheduler wait lasted (task 2206): the "usual wait" for a resource, from
+    // which a wait far past it is shown on the task's health badge. One row per ended wait.
+    // Additive.
+    "CREATE TABLE wait_history (
+         id        INTEGER PRIMARY KEY AUTOINCREMENT,
+         project   TEXT NOT NULL,
+         resource  TEXT NOT NULL,
+         waited_ms INTEGER NOT NULL,
+         at        INTEGER NOT NULL
+     );
+     CREATE INDEX wait_history_resource ON wait_history(project, resource, id);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

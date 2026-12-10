@@ -254,6 +254,7 @@ mod takeover_cost;
 mod takeover_drain;
 mod takeover_survivors;
 mod targets;
+mod task_badge;
 mod task_budget;
 mod task_graph;
 mod task_priority;
