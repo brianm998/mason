@@ -1840,6 +1840,7 @@ impl<'a> Ctx<'a> {
             definition: t.def.clone(),
             failure: t.failure.clone().unwrap_or_default(),
             body: t.body.clone(),
+            owner_action: crate::owneraction::items_proto(self.d, self.w, t.id),
             route: match t.route {
                 None => String::new(),
                 Some(Route::Explore) => "explored first".into(),

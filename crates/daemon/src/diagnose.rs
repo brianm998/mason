@@ -1536,6 +1536,8 @@ pub fn answer_card(
         ),
     };
     carry_out(d, row, &verdict, args)?;
+    // For the challenger's report (task 2272): did the owner choose the recommendation?
+    crate::challenge::note_answer(d, row, picked);
     d.store
         .set_diagnosis_status(row.id, status, now_ms())
         .map_err(|e| e.to_string())?;

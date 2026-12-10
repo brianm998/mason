@@ -363,6 +363,16 @@ pub enum AgentEvent {
         new: String,
         detail: String,
     },
+    /// A tool call that failed (task 2273): its result was an error, or its command exited
+    /// with a non-zero code. Sent when the result arrives, for the daily scan of tool errors.
+    /// `command` is the program a shell call ran (`gh`, `xcodebuild`), empty for any other
+    /// tool; `line` is the error's first telling line, clipped to 300 characters.
+    ToolError {
+        tool: String,
+        command: String,
+        exit: Option<i64>,
+        line: String,
+    },
     /// The agent's own todo list, whole, each time it changes.
     Plan {
         items: Vec<PlanItem>,

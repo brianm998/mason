@@ -55,6 +55,7 @@ mod hosts;
 mod init;
 mod new;
 mod node;
+mod owner_action;
 mod phases;
 mod progress;
 mod prompts;
@@ -82,6 +83,11 @@ mason: command-line client for the MASON pipeline
   mason task add <title> [--project P] [--body TEXT | --body-file F | --body -]
                          [--priority urgent|high|normal|low] [--proposed] [--explored]
                          [--after ID[,ID...]]   wait for those tasks to land first
+  mason task add <title> --owner-action ITEMS.json --body SUMMARY   an owner-action task
+                         (owner only): a checklist of items {name, scope (repo, var,
+                         env:<name> or manual), how, encode, verify}; the body says what
+                         it unlocks and why only the owner can do it
+  mason task tick <id> <NAME>         mark an owner-action item done (`task show` lists them)
   mason task edit <id> [--title T] [--body TEXT | --body-file F | --body -] [--reason R]
                          rewrite a started or failed task's text (owner only); the next step
                          reads it. Edit when the scope changed, a retry note when a decision
@@ -4075,7 +4081,8 @@ fn main() {
                             )),
                         }
                     });
-                    let mut req = json!({"project": project, "title": title, "after": after});
+                    let mut req = json!({"project": project, "title": title, "after": after,
+                                         "summary": body});
                     if let Some(items) = &owner_action {
                         req["owner_action"] = items.clone();
                     }
@@ -4297,6 +4304,9 @@ fn main() {
                         if let Some(w) = w.as_str() {
                             println!("  waiting   {w}");
                         }
+                    }
+                    for l in owner_action::lines(&t) {
+                        println!("{l}");
                     }
                     if let Some(l) = t["landed"].as_str() {
                         println!("  landed    {l}");
@@ -4555,12 +4565,29 @@ fn main() {
                         .pos()
                         .unwrap_or_else(|| die("which item? mason task tick <task> <name>"));
                     finish(&a);
-                    or_die(d.call(
+                    match d.call(
                         "POST",
                         &format!("/tasks/{id}/tick"),
                         Some(&json!({"item": item})),
-                    ));
+                    ) {
+                        Ok(_) => {}
+                        // The reason as the task page says it, without the HTTP status.
+                        Err(CallError::Api(_, why)) => {
+                            eprintln!("{}", owner_action::refusal(id, &item, &why));
+                            exit(1)
+                        }
+                        Err(e) => die(&e.to_string()),
+                    }
                     println!("Ticked {item} on task #{id}");
+                    if let Ok(t) = d.call("GET", &format!("/tasks/{id}"), None) {
+                        if t["state"].as_str() == Some("queued") {
+                            if let Some(l) = owner_action::lines(&t).last() {
+                                println!("{}", l.trim());
+                            }
+                        } else {
+                            println!("Task #{id} is closed: every item is done");
+                        }
+                    }
                 }
                 "cancel" => {
                     let id = task_id(&mut a);
@@ -5975,7 +6002,29 @@ fn provider_stats_text(r: &Value) -> String {
             None => "Shadow routing: no comparison yet (needs two accounts of the same priority with landed tasks); it routes nothing.\n".to_string(),
         });
     }
+    out.push_str(&challenge_line(&r["challenges"]));
     out
+}
+
+/// The challenger's line of the report (task 2272): how often it agreed with a cause card or a
+/// health verdict, and how often the owner chose otherwise when it refuted one.
+fn challenge_line(c: &Value) -> String {
+    let Some(n) = c["challenged"].as_u64() else {
+        return String::new();
+    };
+    let g = |k: &str| c[k].as_u64().unwrap_or(0);
+    match c["agreement_rate"].as_f64() {
+        Some(rate) => format!(
+            "Challenger: {n} cards challenged; it could not disprove {} and refuted {} ({:.0}% agreement), {} gave no answer; the owner answered {} refuted cards and chose otherwise than the recommendation {} times.\n",
+            g("holds"),
+            g("refuted"),
+            rate * 100.0,
+            g("failed"),
+            g("refuted_answered"),
+            g("refuted_owner_differed"),
+        ),
+        None => format!("Challenger: {n} cards challenged, none answered yet.\n"),
+    }
 }
 
 fn usage_text(r: &Value) -> String {
@@ -6530,4 +6579,25 @@ fn print_budget(id: u64, b: &Value) {
     line("sessions", &b["sessions"], &b["max_sessions"]);
     line("fresh tokens", &b["fresh_tokens"], &b["max_fresh_tokens"]);
     line("total tokens", &b["total_tokens"], &b["max_total_tokens"]);
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::challenge_line;
+    use serde_json::json;
+
+    #[test]
+    fn the_challenger_line_reports_agreement_and_owner_disagreement() {
+        let l = challenge_line(
+            &json!({"challenged": 5, "holds": 3, "refuted": 1, "failed": 1,
+            "agreement_rate": 0.75, "refuted_answered": 1, "refuted_owner_differed": 1}),
+        );
+        assert!(l.contains("5 cards challenged"), "{l}");
+        assert!(l.contains("(75% agreement)"), "{l}");
+        assert!(
+            l.contains("chose otherwise than the recommendation 1 times"),
+            "{l}"
+        );
+        assert!(challenge_line(&json!(null)).is_empty());
+    }
 }

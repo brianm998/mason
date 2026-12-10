@@ -138,6 +138,7 @@ pub const METRICS: [&str; 10] = [
     "expired_switches",
     "interventions_per_landed",
     "correction_recurrence",
+    "tool_error_tasks_per_day",
 ];
 
 /// The timing series kept as daily rollups (task 2268): name, unit of the value, whether its
@@ -239,6 +240,12 @@ pub struct Stats {
     pub keys: Vec<String>,
     /// Task 2268: the values of a timing series in the window, for `duration_median_ms`.
     pub durations: Vec<u64>,
+    /// Task 2273: the failed tool calls recorded in the window, the signature of the finding
+    /// being judged (all signatures when `None`) and the window's length, for
+    /// `tool_error_tasks_per_day`.
+    pub tool_errors: Vec<ToolErr>,
+    pub tool_subject: Option<String>,
+    pub span_ms: u64,
 }
 
 /// Whether a correction says what a lesson's source key says: the key, lower case and with
@@ -351,8 +358,207 @@ pub fn measure(metric: &str, s: &Stats) -> Option<Measure> {
             den: 1.0,
             n: s.durations.len() as u64,
         }),
+        // Tasks (and owner sessions) that hit the tool error, per day of the window; `n` is
+        // the whole days observed, so a fix is judged after `min_samples` days.
+        "tool_error_tasks_per_day" => {
+            let sources: BTreeSet<&str> = s
+                .tool_errors
+                .iter()
+                .filter(|e| !is_normal_work(e))
+                .filter(|e| s.tool_subject.as_ref().is_none_or(|x| *x == e.signature))
+                .map(|e| e.source.as_str())
+                .collect();
+            Some(Measure {
+                num: sources.len() as f64,
+                den: s.span_ms as f64 / DAY_MS as f64,
+                n: s.span_ms / DAY_MS,
+            })
+        }
         _ => None,
     }
+}
+
+const DAY_MS: u64 = 24 * 3600 * 1000;
+
+// ---- tool errors (task 2273) --------------------------------------------------------------
+
+/// One failed tool call an agent made, as recorded in a task's `tool-errors.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolErr {
+    /// Who hit it: `#123` for a task, `owner session 4` for an owner session.
+    pub source: String,
+    pub tool: String,
+    /// The program a shell call ran; empty for any other tool.
+    pub command: String,
+    pub exit: Option<i64>,
+    /// The error's first telling line, as the agent saw it.
+    pub line: String,
+    /// [`tool_signature`] of the above.
+    pub signature: String,
+    pub at: u64,
+}
+
+impl ToolErr {
+    pub fn new(
+        source: &str,
+        tool: &str,
+        command: &str,
+        exit: Option<i64>,
+        line: &str,
+        at: u64,
+    ) -> ToolErr {
+        ToolErr {
+            source: source.into(),
+            tool: tool.into(),
+            command: command.into(),
+            exit,
+            line: line.into(),
+            signature: tool_signature(tool, command, exit, line),
+            at,
+        }
+    }
+}
+
+/// What stays the same between occurrences of one tool error: the program (or the tool, when
+/// the call ran none), the exit code, and the error line through [`signature`], cut to 160
+/// characters. `gh exit 4: you are not logged into any github hosts`.
+pub fn tool_signature(tool: &str, command: &str, exit: Option<i64>, line: &str) -> String {
+    let who = if command.is_empty() { tool } else { command };
+    let code = exit.map_or(String::new(), |n| format!(" exit {n}"));
+    let s = format!("{who}{code}: {}", signature(line));
+    s.chars().take(160).collect::<String>().trim().to_string()
+}
+
+/// Tools whose failure is the agent's work: a red `run_check` is the tests it is fixing, and a
+/// refused submission is review feedback.
+pub const NORMAL_WORK_TOOLS: [&str; 2] = ["mcp__mason__run_check", "mcp__mason__submit_change"];
+
+/// Programs whose exit code 1 is an answer, not an error: no match, files differ, false.
+pub const NORMAL_WORK_EXIT1: [&str; 6] = ["grep", "rg", "diff", "cmp", "test", "["];
+
+/// Error lines of work in progress: a failing test, a compile error, an edit or read of a file
+/// that is not as the agent guessed. Matched lower case anywhere in the line.
+pub const NORMAL_WORK_TEXT: [&str; 13] = [
+    "test result: failed",
+    "tests failed",
+    "failures:",
+    "panicked at",
+    "assertion",
+    "error[e",
+    "could not compile",
+    "aborting due to",
+    "build failed",
+    "string to replace not found",
+    "file has not been read yet",
+    "modified since read",
+    "file does not exist",
+];
+
+/// Whether a tool error is an agent's normal work and stays out of the `tool_error` rule.
+pub fn is_normal_work(e: &ToolErr) -> bool {
+    let low = e.line.to_lowercase();
+    NORMAL_WORK_TOOLS.contains(&e.tool.as_str())
+        || (e.exit == Some(1) && NORMAL_WORK_EXIT1.contains(&e.command.as_str()))
+        || NORMAL_WORK_TEXT.iter().any(|t| low.contains(t))
+}
+
+/// One signature's tool errors in a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolErrGroup {
+    pub signature: String,
+    /// Tasks and owner sessions that hit it.
+    pub sources: BTreeSet<String>,
+    pub count: u64,
+    /// The latest error line seen.
+    pub sample: String,
+    pub tool: String,
+}
+
+/// Tool errors grouped by signature, normal work left out: the most tasks first, then the
+/// most errors, then the signature.
+pub fn group_tool_errors(rows: &[ToolErr]) -> Vec<ToolErrGroup> {
+    let mut by: BTreeMap<&str, ToolErrGroup> = BTreeMap::new();
+    let mut latest: BTreeMap<&str, u64> = BTreeMap::new();
+    for e in rows.iter().filter(|e| !is_normal_work(e)) {
+        let g = by
+            .entry(e.signature.as_str())
+            .or_insert_with(|| ToolErrGroup {
+                signature: e.signature.clone(),
+                sources: BTreeSet::new(),
+                count: 0,
+                sample: e.line.clone(),
+                tool: e.tool.clone(),
+            });
+        g.sources.insert(e.source.clone());
+        g.count += 1;
+        let l = latest.entry(e.signature.as_str()).or_insert(0);
+        if e.at >= *l {
+            *l = e.at;
+            g.sample = e.line.clone();
+        }
+    }
+    let mut out: Vec<ToolErrGroup> = by.into_values().collect();
+    out.sort_by(|a, b| {
+        b.sources
+            .len()
+            .cmp(&a.sources.len())
+            .then(b.count.cmp(&a.count))
+            .then(a.signature.cmp(&b.signature))
+    });
+    out
+}
+
+/// The fewest tasks (or owner sessions) one tool error must reach in the window to be a
+/// finding. Decision 2072 explains it.
+pub const TOOL_ERROR_SOURCES: usize = 3;
+
+/// The `tool_error` rule: a signature seen in at least `min_sources` tasks or owner sessions in
+/// `rows` (a window of `window_ms`) is a finding about `project`, with the tasks, the counts
+/// and one sample line.
+pub fn detect_tool_errors(
+    project: &str,
+    rows: &[ToolErr],
+    min_sources: usize,
+    window_ms: u64,
+) -> Vec<Finding> {
+    let mut out = vec![];
+    for g in group_tool_errors(rows) {
+        if g.sources.len() < min_sources.max(1) || g.signature.is_empty() {
+            continue;
+        }
+        let n = g.sources.len();
+        out.push(Finding {
+            rule: "tool_error".into(),
+            subject: g.signature.clone(),
+            project: project.into(),
+            title: format!("Agents hit the same tool error in {n} tasks: {}", short(&g.signature)),
+            body: format!(
+                "The same failed tool call, `{}`, came back {} time(s) in {n} task(s) or owner session(s): {}. A failed call like this does not fail the step, so no detector saw it; each agent lost time working around it. The last one said: {:?}. Fix the tool, the node or the setting behind it, or tell agents what to do instead.",
+                g.signature,
+                g.count,
+                list(&g.sources, 8),
+                g.sample
+            ),
+            evidence: format!(
+                "tool-errors.jsonl in the task folders of {} ({} error(s), tool {}); look at {}",
+                list(&g.sources, 6),
+                g.count,
+                g.tool,
+                pointer("tool_error")
+            ),
+            metric: "tool_error_tasks_per_day".into(),
+            category: String::new(),
+            before: Some(Measure {
+                num: n as f64,
+                den: window_ms as f64 / DAY_MS as f64,
+                n: (window_ms / DAY_MS).max(1),
+            }),
+            impact: estimate("tool_error").0,
+            cost: estimate("tool_error").1,
+            source_keys: vec![],
+        });
+    }
+    out
 }
 
 /// Failed retries of a permanent error.
@@ -484,6 +690,7 @@ fn pointer(rule: &str) -> &'static str {
         "landing_idle" => "crates/daemon/src/landing.rs",
         "force_skips" => "crates/daemon/src/suites.rs",
         "slowdown" => "crates/daemon/src/timings.rs",
+        "tool_error" => "crates/daemon/src/toolerrors.rs",
         _ => "crates/daemon/src/sweep.rs",
     }
 }
@@ -2214,5 +2421,132 @@ mod tests {
         assert!(measure("duration_median_ms", &Stats::default()).is_none());
         assert!(known_metric("duration_median_ms"));
         assert_eq!(utc_minute(0), "1970-01-01 00:00 UTC");
+    }
+
+    // ---- tool errors (task 2273) ----
+
+    fn gh(task: u64, at: u64) -> ToolErr {
+        ToolErr::new(
+            &format!("#{task}"),
+            "Bash",
+            "gh",
+            Some(4),
+            &format!("You are not logged into any GitHub hosts. Run gh auth login (pid {task})"),
+            at,
+        )
+    }
+
+    #[test]
+    fn a_tool_error_signature_drops_numbers_and_paths() {
+        assert_eq!(gh(1, 0).signature, gh(2, 9).signature);
+        assert_eq!(
+            gh(1, 0).signature,
+            "gh exit 4: you are not logged into any github hosts run gh auth login pid #"
+        );
+        let a = ToolErr::new("#1", "Bash", "ls", Some(2), "ls: /w/t1/x: No such file", 0);
+        let b = ToolErr::new("#2", "Bash", "ls", Some(2), "ls: /w/t9/y: No such file", 0);
+        assert_eq!(a.signature, b.signature);
+        let mcp = ToolErr::new("#1", "mcp__mason__fetch_ci", "", None, "HTTP 403", 0);
+        assert_eq!(mcp.signature, "mcp__mason__fetch_ci: http #");
+    }
+
+    #[test]
+    fn a_tool_error_in_three_tasks_is_a_finding_and_in_two_is_not() {
+        let day = 24 * 3600 * 1000;
+        let two = vec![gh(1, 1), gh(1, 2), gh(2, 3)];
+        assert!(detect_tool_errors("mason", &two, TOOL_ERROR_SOURCES, day).is_empty());
+        let mut three = two.clone();
+        three.push(gh(3, 4));
+        let f = detect_tool_errors("mason", &three, TOOL_ERROR_SOURCES, day);
+        assert_eq!(f.len(), 1);
+        let f = &f[0];
+        assert_eq!(f.rule, "tool_error");
+        assert_eq!(f.subject, gh(1, 0).signature);
+        assert!(f.body.contains("#1, #2, #3"), "{}", f.body);
+        assert!(f.body.contains("4 time(s)"), "{}", f.body);
+        assert_eq!(f.before.unwrap().rate(), 3.0);
+        f.check().unwrap();
+        // An owner session counts as one more source.
+        let mut mixed = two;
+        mixed.push(ToolErr {
+            source: "owner session 7".into(),
+            ..gh(9, 5)
+        });
+        assert_eq!(
+            detect_tool_errors("mason", &mixed, TOOL_ERROR_SOURCES, day).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn normal_work_is_left_out_of_the_tool_error_rule() {
+        let day = 24 * 3600 * 1000;
+        let test = |t: u64| {
+            ToolErr::new(
+                &format!("#{t}"),
+                "Bash",
+                "cargo",
+                Some(101),
+                "test result: FAILED. 3 passed; 1 failed",
+                0,
+            )
+        };
+        let rows: Vec<ToolErr> = (1..=5)
+            .map(test)
+            .chain((1..=5).map(|t| ToolErr::new(&format!("#{t}"), "Bash", "grep", Some(1), "", 0)))
+            .chain((1..=5).map(|t| {
+                ToolErr::new(
+                    &format!("#{t}"),
+                    "mcp__mason__run_check",
+                    "",
+                    None,
+                    "check red: 2 tests failed",
+                    0,
+                )
+            }))
+            .collect();
+        assert!(rows.iter().all(is_normal_work));
+        assert!(detect_tool_errors("mason", &rows, TOOL_ERROR_SOURCES, day).is_empty());
+        // grep with a real error (exit 2) is not normal work.
+        assert!(!is_normal_work(&ToolErr::new(
+            "#1",
+            "Bash",
+            "grep",
+            Some(2),
+            "grep: bad regex",
+            0
+        )));
+        // The xcodebuild shim's refusal is not normal work.
+        assert!(!is_normal_work(&ToolErr::new(
+            "#1",
+            "Bash",
+            "xcodebuild",
+            Some(69),
+            "refusing to run a UI test bundle under MASON_TASK",
+            0
+        )));
+    }
+
+    #[test]
+    fn the_tool_error_rate_is_tasks_per_day_for_the_subject() {
+        let day = 24 * 3600 * 1000;
+        let other = ToolErr::new("#8", "Bash", "xcodebuild", Some(69), "refused", 0);
+        let s = Stats {
+            tool_errors: vec![gh(1, 0), gh(2, 0), gh(2, 1), other],
+            tool_subject: Some(gh(1, 0).signature),
+            span_ms: 2 * day,
+            ..Default::default()
+        };
+        let m = measure("tool_error_tasks_per_day", &s).unwrap();
+        assert_eq!((m.num, m.den, m.n), (2.0, 2.0, 2));
+        assert_eq!(m.rate(), 1.0);
+        // After a fix: none in five days is a worked verdict.
+        let after = Stats {
+            tool_subject: Some(gh(1, 0).signature),
+            span_ms: 5 * day,
+            ..Default::default()
+        };
+        let a = measure("tool_error_tasks_per_day", &after);
+        assert_eq!(verdict(Some(m), a, 5).name(), "worked");
     }
 }
