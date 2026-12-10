@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2287 exit test: a narrowed landing batch keeps no --workspace in its command, build or
 # dev_shard_command once {project_test} is filled, and a narrowed suite that still says
 # --workspace with a -p group is refused.
