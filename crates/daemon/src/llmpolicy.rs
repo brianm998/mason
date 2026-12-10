@@ -9,11 +9,24 @@
 
 use crate::config::DaemonConfig;
 use crate::daemon::Daemon;
-use crate::proxy::Policy;
+use crate::proxy::{Policy, Routing};
 use mason_adapter_api::{OverageState, UsageSnapshot, WindowState};
 
 fn file(cfg: &DaemonConfig) -> std::path::PathBuf {
     cfg.data_dir.join("llm-policy")
+}
+
+fn routing_file(cfg: &DaemonConfig) -> std::path::PathBuf {
+    cfg.data_dir.join("llm-routing")
+}
+
+/// The routing mode at start (task 2192): the one the owner last set at run time, else
+/// `daemon.toml`'s.
+pub fn initial_routing(cfg: &DaemonConfig) -> Routing {
+    std::fs::read_to_string(routing_file(cfg))
+        .ok()
+        .and_then(|t| Routing::parse(t.trim()))
+        .unwrap_or(cfg.llm_routing)
 }
 
 /// The policy at start: the one the owner last set at run time, else `daemon.toml`'s.
@@ -25,6 +38,18 @@ pub fn initial(cfg: &DaemonConfig) -> Policy {
 }
 
 impl Daemon {
+    /// The daemon-wide routing mode now.
+    pub fn llm_routing(&self) -> Routing {
+        *self.llm_routing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The routing mode a project's tasks follow: its own override, else the daemon's.
+    pub fn llm_routing_for(&self, project: mason_core::ProjectId) -> Routing {
+        self.project(project)
+            .and_then(|p| p.agent().llm_routing)
+            .unwrap_or_else(|| self.llm_routing())
+    }
+
     /// The daemon-wide policy now.
     pub fn llm_policy(&self) -> Policy {
         *self.llm_policy.lock().unwrap_or_else(|e| e.into_inner())
@@ -82,6 +107,25 @@ pub fn set(d: &Daemon, who: &str, policy: Policy) -> Result<(), String> {
         None,
         who,
         policy.name(),
+        &format!("from {}", before.name()),
+    );
+    d.poke();
+    Ok(())
+}
+
+/// Change the daemon-wide routing mode (`POST /llm/routing`): recorded, kept across restarts,
+/// and applied to the next admission (task 2192).
+pub fn set_routing(d: &Daemon, who: &str, mode: Routing) -> Result<(), String> {
+    let before = d.llm_routing();
+    std::fs::write(routing_file(&d.cfg), format!("{}\n", mode.name()))
+        .map_err(|e| format!("could not keep the routing mode: {e}"))?;
+    *d.llm_routing.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    crate::attention::intervene(
+        d,
+        "llm_routing",
+        None,
+        who,
+        mode.name(),
         &format!("from {}", before.name()),
     );
     d.poke();

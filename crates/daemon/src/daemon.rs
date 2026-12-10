@@ -35,6 +35,8 @@ pub struct SilentAgent {
 /// provider proxy chose (task 1641). A file, not a store row: no migration, and a task override
 /// would be read as a step setting.
 const CHOSEN_ACCOUNT_DIR: &str = "task-accounts";
+/// How many recent task starts the routing share counts (task 2192).
+const RECENT_STARTS: usize = 20;
 
 const DEFS_FIRST_PASS_WAIT: Duration = Duration::from_secs(30);
 
@@ -95,6 +97,18 @@ pub struct Daemon {
     pub(crate) task_accts: Mutex<std::collections::HashMap<TaskId, Option<String>>>,
     /// The daemon-wide spend policy of the provider proxy (task 1642).
     pub(crate) llm_policy: Mutex<crate::proxy::Policy>,
+    /// The daemon-wide routing mode of the provider proxy (task 2192).
+    pub(crate) llm_routing: Mutex<crate::proxy::Routing>,
+    /// The accounts of the last task starts, oldest first, for the routing share (task 2192);
+    /// rebuilt from the chosen-account files on first use after a restart.
+    pub(crate) recent_starts: Mutex<Option<std::collections::VecDeque<String>>>,
+    /// Open "billing extra while another account is free" alerts (task 2192).
+    pub(crate) routing_alerts: Mutex<crate::proxy::ExtraAlerts>,
+    /// Windows of each account for routing, with the second they were read.
+    pub(crate) routing_windows: Mutex<(
+        u64,
+        std::collections::HashMap<String, Vec<crate::proxy::WindowLoad>>,
+    )>,
     /// Agents coming back from a check wait here to be let in a few at a time (#1526).
     pub(crate) resume_gate: Mutex<crate::pacing::ResumeGate>,
     /// The checks and test-step suites running now, which a takeover waits for (#1329).
@@ -383,6 +397,10 @@ impl Daemon {
             recovered: Mutex::default(),
             task_accts: Mutex::default(),
             llm_policy: Mutex::new(crate::llmpolicy::initial(&cfg)),
+            llm_routing: Mutex::new(crate::llmpolicy::initial_routing(&cfg)),
+            recent_starts: Mutex::new(None),
+            routing_alerts: Mutex::new(Default::default()),
+            routing_windows: Mutex::new((0, Default::default())),
             resume_gate: Mutex::default(),
             live: Default::default(),
             repo_locks: Mutex::default(),
@@ -1381,6 +1399,123 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(task, Some(account.to_string()));
+        self.note_start(account);
+    }
+
+    /// How many of the last [`RECENT_STARTS`] task starts each account took (task 2192).
+    pub(crate) fn recent_start_counts(&self) -> std::collections::BTreeMap<String, u32> {
+        let mut g = self.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(|| self.rebuild_starts());
+        let mut out = std::collections::BTreeMap::new();
+        for a in q.iter() {
+            *out.entry(a.clone()).or_insert(0) += 1;
+        }
+        out
+    }
+
+    fn note_start(&self, account: &str) {
+        let mut g = self.recent_starts.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(|| self.rebuild_starts());
+        q.push_back(account.to_string());
+        while q.len() > RECENT_STARTS {
+            q.pop_front();
+        }
+    }
+
+    /// The last starts, from the chosen-account files' times, oldest first.
+    fn rebuild_starts(&self) -> std::collections::VecDeque<String> {
+        let dir = self.cfg.data_dir.join(CHOSEN_ACCOUNT_DIR);
+        let mut rows: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let at = e.metadata().ok()?.modified().ok()?;
+                let a = std::fs::read_to_string(e.path()).ok()?.trim().to_string();
+                (!a.is_empty()).then_some((at, a))
+            })
+            .collect();
+        rows.sort();
+        let skip = rows.len().saturating_sub(RECENT_STARTS);
+        rows.into_iter().skip(skip).map(|r| r.1).collect()
+    }
+
+    /// An account's limit windows with their trend, for routing; read at most every 15 s.
+    fn routing_windows_of(
+        &self,
+        a: &crate::providers::Account,
+        now: u64,
+    ) -> Vec<crate::proxy::WindowLoad> {
+        let mut g = self
+            .routing_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if now.saturating_sub(g.0) >= 15 || g.0 == 0 {
+            g.0 = now;
+            g.1.clear();
+            let readings = self
+                .store
+                .readings_since(now.saturating_sub(86_400))
+                .unwrap_or_default();
+            for (acct, at, j) in self.store.usage_latest().unwrap_or_default() {
+                let Some(snap) = serde_json::from_str(&j)
+                    .ok()
+                    .and_then(|v| crate::usage::snapshot_from_json(&v))
+                else {
+                    continue;
+                };
+                let rows = snap
+                    .windows
+                    .iter()
+                    .filter_map(|w| {
+                        let used = w.utilization?;
+                        let points: Vec<(u64, f64)> = readings
+                            .iter()
+                            .filter(|r| r.account == acct && r.window == w.id)
+                            .filter_map(|r| r.utilization.map(|u| (r.at, u)))
+                            .collect();
+                        let cur =
+                            crate::pressure::current_period(&points, w.resets_at, w.length_secs);
+                        let out = crate::pressure::runs_out_at((at, used), &cur, now);
+                        Some(crate::proxy::WindowLoad {
+                            label: w.label.clone(),
+                            used,
+                            resets_in: w.resets_at.map(|r| r.saturating_sub(now)),
+                            runs_out_in: out.map(|o| o.saturating_sub(now)),
+                        })
+                    })
+                    .collect();
+                g.1.insert(acct, rows);
+            }
+        }
+        g.1.get(&a.name).cloned().unwrap_or_default()
+    }
+
+    /// Keep the "billing extra while another account is free" alert up to date from what one
+    /// task's request just saw (task 2192).
+    fn note_routing_alert(
+        &self,
+        st: &std::collections::BTreeMap<String, crate::proxy::AccountState>,
+        req: &crate::proxy::Request,
+    ) {
+        let found = crate::proxy::billing_extra_while_free(&self.accounts, st, req);
+        let mut g = self
+            .routing_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match found {
+            Some(f) => {
+                g.update(Some(f));
+            }
+            None => {
+                // The preferred account of this request is no longer billing extra.
+                if let Some(first) = crate::proxy::by_priority(&self.accounts).first() {
+                    if !st.get(&first.name).is_some_and(|s| s.extra) {
+                        g.clear(&first.name);
+                    }
+                }
+            }
+        }
     }
 
     /// What the provider proxy would ask for on behalf of a queued task.
@@ -1408,6 +1543,8 @@ impl Daemon {
             pin: agent.account,
             allowed: agent.accounts,
             policy: self.llm_policy_for(t.project),
+            routing: self.llm_routing_for(t.project),
+            starts: self.recent_start_counts(),
         }
     }
 
@@ -1424,6 +1561,7 @@ impl Daemon {
     ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
         let exempt = t.priority == Priority::Urgent
             && !self.project(t.project).is_some_and(|p| p.pace_urgent);
+        let routed = self.llm_routing_for(t.project) != crate::proxy::Routing::PreferredAlways;
         self.accounts
             .iter()
             .map(|a| {
@@ -1452,6 +1590,11 @@ impl Daemon {
                         free: free.get(a.name.as_str()).copied().unwrap_or(0),
                         extra,
                         free_at,
+                        windows: if routed {
+                            self.routing_windows_of(a, now_s)
+                        } else {
+                            vec![]
+                        },
                     },
                 )
             })
@@ -1620,6 +1763,7 @@ impl Daemon {
                 let st =
                     self.proxy_states(t, &free, &holds, now_s, &mut pace_cache.borrow_mut(), w);
                 let req = self.proxy_request(t);
+                self.note_routing_alert(&st, &req);
                 match crate::proxy::select(&self.accounts, &st, &req) {
                     crate::proxy::Choice::Use { account, .. } => {
                         // Shadow only: logs what measured statistics would have preferred.

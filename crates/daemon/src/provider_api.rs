@@ -163,6 +163,7 @@ pub fn list(d: &Arc<Daemon>) -> Result<Value, ApiError> {
     Ok(json!({
         "providers": rows,
         "policy": d.llm_policy().name(),
+        "routing": d.llm_routing().name(),
         "credits_note": providers::credits_unclaimed(accounts).then_some(providers::CREDITS_NOTE),
     }))
 }

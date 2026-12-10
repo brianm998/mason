@@ -5164,6 +5164,33 @@ async fn llm_policy_set(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) ->
     Ok(Json(json!({"policy": policy.name()})))
 }
 
+/// The daemon-wide LLM routing mode (task 2192).
+async fn llm_routing_get(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    Ok(Json(json!({"routing": d.llm_routing().name()})))
+}
+
+/// Change it (`mason llm routing <mode>`); recorded as an owner intervention.
+async fn llm_routing_set(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let mode = b["routing"]
+        .as_str()
+        .and_then(crate::proxy::Routing::parse)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "routing is preferred-always, preferred-normally, preferred or balanced"
+                    .to_string(),
+            )
+        })?;
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::llmpolicy::set_routing(&d2, &who, mode))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"routing": mode.name()})))
+}
+
 /// Resume a paused provider now.
 async fn provider_resume(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6782,6 +6809,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/account/hold", post(account_hold))
         .route("/account/release", post(account_release))
         .route("/llm/policy", get(llm_policy_get).post(llm_policy_set))
+        .route("/llm/routing", get(llm_routing_get).post(llm_routing_set))
         .route("/providers", get(providers_list).post(providers_add))
         .route("/providers/adapters", get(providers_adapters))
         .route("/providers/order", post(providers_order))
