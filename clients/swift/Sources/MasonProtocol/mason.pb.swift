@@ -3206,6 +3206,10 @@ public nonisolated struct Mason_V1_GraphEdge: Sendable {
   /// Draw as an arc above the lane: another card of the same lane lies between the two ends.
   public var arc: Bool = false
 
+  /// What the edge stands for: empty for a blocker (`--after`), "hold" for a file hold (the
+  /// `to` task waits for `from` because both change a file; it lapses by itself).
+  public var kind: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -12492,7 +12496,7 @@ nonisolated extension Mason_V1_GraphNeed: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GraphEdge"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}from\0\u{1}to\0\u{1}arc\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}from\0\u{1}to\0\u{1}arc\0\u{1}kind\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12503,6 +12507,7 @@ nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._
       case 1: try { try decoder.decodeSingularUInt64Field(value: &self.from) }()
       case 2: try { try decoder.decodeSingularUInt64Field(value: &self.to) }()
       case 3: try { try decoder.decodeSingularBoolField(value: &self.arc) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.kind) }()
       default: break
       }
     }
@@ -12518,6 +12523,9 @@ nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._
     if self.arc != false {
       try visitor.visitSingularBoolField(value: self.arc, fieldNumber: 3)
     }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -12525,6 +12533,7 @@ nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.from != rhs.from {return false}
     if lhs.to != rhs.to {return false}
     if lhs.arc != rhs.arc {return false}
+    if lhs.kind != rhs.kind {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
