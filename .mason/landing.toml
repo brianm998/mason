@@ -30,10 +30,13 @@ request_full_test = false
 # dropped-line audit or is thrown away.
 agent_resolver = true
 
-# What proves a change before it reaches `develop`: the whole workspace suite over the batch's
-# union (the impact map still picks the swift/compose suites for their paths only, and picks
-# `cargo-workspace` for any change that touches a crate). A red is rerun, blamed by impact, then
-# split to find the culprit; a red the base shows too blames nobody (run_over excuses it).
+# What proves a change before it reaches `develop`: the `batch` tier's `cargo-workspace` and the
+# `clients` tier's `swift-clients` and `compose-clients` (below), each over the batch's union and
+# only when the impact map picks it for the union's paths (`cargo-workspace` for a crate, the
+# client suites for clients/swift/**, clients/compose/**, clients/features.toml, schemas/**, ...).
+# A client suite the union does not pick is named in the batch's note ("not selected for this
+# batch"). A red is rerun, blamed by impact, then split to find the culprit; a red the base shows
+# too blames nobody (run_over excuses it).
 [[tier]]
 name   = "batch"
 suites = ["cargo-workspace"]
@@ -46,6 +49,14 @@ suites = ["cargo-workspace"]
 # Off for a while (#938) because the daemon then running predated #785; back on 2026-11-22, owner
 # approved, once masond (323ec5f) parsed the key.
 narrow = true
+
+# The monitor clients (#2234): before this tier no landing compiled them, so two client tasks green
+# in their own test steps, or a client file the conflict resolver rewrote, landed a tree that did not
+# build (develop red 7d6987a05 and e1635c1f2 on 2026-12-09). Run whole (each takes about a minute),
+# only for a batch whose union touches their paths; a red goes down the same ladder.
+[[tier]]
+name   = "clients"
+suites = ["swift-clients", "compose-clients"]
 
 # The exit scripts the batch can have broken, once on the merged tree (s669).
 [[tier]]
