@@ -168,6 +168,44 @@ fn a_filing_selfguard_refuses_is_refused_and_no_task_is_made() {
 }
 
 #[test]
+fn a_setup_filing_is_not_held_to_the_weeks_allowance_for_agents() {
+    let gate = tempfile::tempdir().unwrap();
+    let gate_file = gate.path().join("go");
+    let hold =
+        json!([{"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate_file.display())}]);
+    let s = Scratch::new(
+        "true",
+        json!({"steps": {"release-setup": [[{"say": "ready"}]], "explore": [hold]}}),
+    );
+    s.write_project("scratch", "true", "[self]\nper_week = 1\n");
+    let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
+    // An agent has filed this week's whole allowance.
+    file_task_as(
+        &d,
+        "A self task",
+        "Hold.",
+        false,
+        TrustSource::OwnerAgent,
+        false,
+    );
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let e = mason_daemon::selfguard::check_filing_as(&d, pid, TrustSource::OwnerAgent).unwrap_err();
+    assert!(e.contains("filed this week"), "{e}");
+    let sid = sid_of(&rs::start(&d, "scratch", "brian").unwrap());
+    wait_idle(&d, sid);
+    let before = d.world().unwrap().tasks.len();
+    let code = json!({"kind": "code", "title": "Add a release workflow", "body": "Do it."});
+    let filed = rs::file_task(&d, sid, &code).unwrap();
+    assert!(filed.starts_with("filed task #"), "{filed}");
+    let items = json!({"kind": "owner_action", "title": "Add the secret",
+        "checklist": [{"name": "KEY", "scope": "repo", "how": "Add it"}]});
+    let filed = rs::file_task(&d, sid, &items).unwrap();
+    assert!(filed.starts_with("filed owner-action task #"), "{filed}");
+    assert_eq!(d.world().unwrap().tasks.len(), before + 2);
+    std::fs::write(&gate_file, "").unwrap();
+}
+
+#[test]
 fn only_a_setup_session_of_a_known_project_starts() {
     let (_s, d) = world("", json!([{"say": "ready"}]));
     assert_eq!(rs::start(&d, "nope", "brian").unwrap_err().0, 404);

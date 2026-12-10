@@ -276,6 +276,16 @@ fn refusal((_, j): (axum::http::StatusCode, axum::Json<Value>)) -> String {
         .to_string()
 }
 
+/// Selfguard's check for a setup filing: the open-task and step limits and the rollback cooldown
+/// hold it as they hold any agent's, but the week's count is left out, as for the health
+/// session. The owner opened this session from the Releases page, is in the chat, and asks for
+/// these filings; a setup files a handful of tasks, once. Counting them against the week's
+/// allowance for agents left the setup unable to do its one job once other agents had filed
+/// a busy week's worth.
+fn filing_guard(d: &Daemon, pid: ProjectId) -> Result<(), String> {
+    crate::selfguard::check_filing_health(d, pid)
+}
+
 /// `file_task` from the session's agent: a code task, through the path `mason task add` takes
 /// with every filing rule (selfguard's included), or an owner-action task after selfguard's check.
 /// A refusal is returned to the agent and stored in the chat; no task is made then.
@@ -316,12 +326,12 @@ pub fn file_task(d: &Arc<Daemon>, id: u64, a: &Value) -> Result<String, String> 
         "code" => {
             let b = json!({"title": title, "body": a["body"], "priority": a["priority"],
                            "after": a["after"]});
-            crate::http::file_request(d, pid, &b, TrustSource::OwnerAgent)
+            crate::http::file_request_guarded(d, pid, &b, TrustSource::OwnerAgent, filing_guard)
                 .map_err(refusal)
                 .and_then(|(t, _)| t.ok_or_else(|| "the task was not created".to_string()))
                 .map(|t| format!("filed task #{t}"))
         }
-        "owner_action" => crate::selfguard::check_filing_as(d, pid, TrustSource::OwnerAgent)
+        "owner_action" => filing_guard(d, pid)
             .and_then(|()| crate::owneraction::parse_checklist(&a["checklist"]))
             .and_then(|items| {
                 let after = crate::http::parse_after(&a["after"])?;
