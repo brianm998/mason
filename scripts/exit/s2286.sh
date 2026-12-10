@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2286 exit test (#2258): a narrowed landing batch shows "N of ~M", a count past the whole suite
 # keeps its total and warns, a multi-group command says which group runs, and the batch's
 # expected totals survive a store reopen. Each test runs by its exact name: a missing one fails.
