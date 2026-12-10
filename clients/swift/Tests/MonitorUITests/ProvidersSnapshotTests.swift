@@ -76,4 +76,24 @@ final class ProvidersSnapshotTests: XCTestCase {
         XCTAssertNotNil(plain)
         XCTAssertNotEqual(plain, labelled)
     }
+
+    // Task 2190: the cards sit in a row when wide and stack when narrow; the first says Preferred.
+    func testCardsLayoutWideAndNarrowAndPreferredLabel() {
+        let model = MonitorModel()
+        let cards = ["a", "b", "c"].map { n -> ProviderCard in
+            var p = Mason_V1_ProviderStatus()
+            p.name = n; p.adapterName = "claude"; p.billing = "subscription"; p.availability = "accepting"
+            return ProviderCard(p)
+        }
+        let wide = render(ProviderCardsLayout(model: model, cards: cards).frame(width: 1100, alignment: .topLeading).fixedSize(horizontal: false, vertical: true))
+        let narrow = render(ProviderCardsLayout(model: model, cards: cards).frame(width: 340, alignment: .topLeading).fixedSize(horizontal: false, vertical: true))
+        XCTAssertNotNil(wide)
+        XCTAssertNotNil(narrow)
+        XCTAssertNotEqual(wide, narrow)
+        let first = render(ProviderCardView(model: model, card: cards[0], rank: ProviderCards.rankLabel(0)))
+        let second = render(ProviderCardView(model: model, card: cards[0], rank: ProviderCards.rankLabel(1)))
+        let dragged = render(ProviderCardView(model: model, card: cards[0], rank: "2nd", dragStatus: "Top priority"))
+        XCTAssertNotEqual(first, second)
+        XCTAssertNotEqual(second, dragged)
+    }
 }

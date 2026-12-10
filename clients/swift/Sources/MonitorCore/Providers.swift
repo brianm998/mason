@@ -29,6 +29,13 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
     public var priority: Int?
     /// One line per task on the account now (task 2180): running ones, then those waiting at its gate.
     public var serving: [ProviderServingLine]
+    /// The account's heading: providers.toml's `label`, else the name (task 2186).
+    public var label: String
+    /// The card level the clients all colour the same way (task 2186); "" from an older daemon.
+    public var level: ProviderLevel
+    public var levelText: String
+    /// The account's usage, drawn on the card without a fold (task 2190).
+    public var usage: ProviderUsage
 
     /// `now` is epoch ms (the daemon's clock), for how long each serving task has been on it.
     public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current, now: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) {
@@ -48,6 +55,10 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         paused = a == .paused
         priority = p.hasPriority_p ? Int(p.priority) : nil
         serving = p.serving.map { ProviderServingLine($0, now: now) }
+        label = p.label.isEmpty ? p.name : p.label
+        level = ProviderLevel(rawValue: p.level) ?? .unknown
+        levelText = p.levelText
+        usage = ProviderUsage(p, timeZone: timeZone)
     }
 
     public static func category(billing: String, overage: String) -> String {
@@ -172,6 +183,48 @@ public enum ProviderCards {
     }
 
 
+    /// "Preferred provider" for the first card, then "2nd", "3rd", "4th", "11th"... for `index` 0, 1, 2...
+    public static func rankLabel(_ index: Int) -> String {
+        if index <= 0 { return "Preferred provider" }
+        let n = index + 1
+        let tens = n % 100
+        let suffix: String
+        if (11...13).contains(tens) { suffix = "th" } else {
+            switch n % 10 {
+            case 1: suffix = "st"
+            case 2: suffix = "nd"
+            case 3: suffix = "rd"
+            default: suffix = "th"
+            }
+        }
+        return "\(n)\(suffix)"
+    }
+
+    /// The status label shown at the drop position while a card is dragged from place `from` to
+    /// place `to` (indexes, 0 first): nil when it would not move.
+    public static func dragLabel(from: Int, to: Int) -> String? {
+        if from == to || from < 0 || to < 0 { return nil }
+        if to == 0 { return "Top priority" }
+        return to < from ? "Increase priority" : "Reduce priority"
+    }
+
+    /// The policy as the header names it: "Fiscal restraint" or "Speed". `spending` is the name
+    /// a daemon from before task 2187 uses for fiscal restraint.
+    public static func policyName(_ p: String) -> String {
+        p == "speed" ? "Speed" : "Fiscal restraint"
+    }
+
+    public static func policyHelp(_ p: String) -> String {
+        p == "speed" ? speedHelp : fiscalRestraintHelp
+    }
+
+    public static let fiscalRestraintHelp =
+        "MASON never starts a session that costs extra money: pay-per-use (api) accounts, a subscription past its plan limit with overage allowed, or a credits account past its prepaid amount. Tasks wait for a free account instead."
+    public static let speedHelp =
+        "When work is waiting MASON uses every account, including ones that bill per use or past plan limits. Depending on how your accounts are set up, this can add charges with those LLM providers."
+    public static let policyRoutingHelp =
+        "The policy works together with the routing mode (which account is preferred and when work moves to others)."
+
     /// The policy the switch turns to: `speed` <-> `fiscal-restraint`. A daemon from before task
     /// 2187 says `spending`, the old name of fiscal restraint.
     public static func otherPolicy(_ p: String) -> String {
@@ -262,5 +315,110 @@ public struct AddProviderForm: Equatable, Sendable {
         if billing == "credits", let c = Double(monthlyCredit) { m["monthly_credit_usd"] = c }
         let d = (try? JSONSerialization.data(withJSONObject: m, options: [.sortedKeys])) ?? Data("{}".utf8)
         return String(data: d, encoding: .utf8) ?? "{}"
+    }
+}
+
+
+/// The card level (task 2186): one colour band and symbol, the same on every client.
+public enum ProviderLevel: String, Equatable, Sendable {
+    case ok, low, extra, full, waiting, paused, down
+    case notLoggedIn = "not_logged_in"
+    case unknown
+
+    public enum Tone: Equatable, Sendable { case good, caution, attention, muted }
+
+    public var tone: Tone {
+        switch self {
+        case .ok: return .good
+        case .low, .extra, .waiting: return .caution
+        case .full, .down, .notLoggedIn: return .attention
+        case .paused, .unknown: return .muted
+        }
+    }
+
+    /// An SF Symbol name.
+    public var symbol: String {
+        switch self {
+        case .ok: return "checkmark.circle.fill"
+        case .low: return "exclamationmark.circle.fill"
+        case .extra: return "dollarsign.circle.fill"
+        case .full: return "circle.fill"
+        case .waiting: return "clock.fill"
+        case .paused: return "pause.circle.fill"
+        case .down: return "xmark.octagon.fill"
+        case .notLoggedIn: return "person.crop.circle.badge.exclamationmark"
+        case .unknown: return "questionmark.circle"
+        }
+    }
+}
+
+/// One limit window on a card: a bar with the percent used and left, the reset and the run-out.
+public struct ProviderWindowLine: Equatable, Sendable, Identifiable {
+    public var id: String
+    public var label: String
+    /// 0...100 when the provider reported one; nil draws no bar.
+    public var percent: Double?
+    /// "82% used · 18% left", or "no percentage reported" / "not reported yet".
+    public var text: String
+    /// "resets in 2 h 14 m, at 15:00 UTC", or "".
+    public var reset: String
+    public var runsOut: String
+    public var blocked: Bool
+}
+
+/// What a card says of an account's usage (task 2190), from plain `ProviderStatus` fields.
+public struct ProviderUsage: Equatable, Sendable {
+    public var windows: [ProviderWindowLine]
+    /// "tokens this window: 1.2M", or "".
+    public var tokensWindow: String
+    public var tokensWeek: String
+    /// Credits accounts: "$12.40 left this cycle, resets Dec 15".
+    public var credit: String
+    /// Api accounts with a budget: "$30.00 of the budget left this month".
+    public var budget: String
+    /// "as of 12 min ago", or "nothing reported yet".
+    public var age: String
+
+    public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current) {
+        windows = p.windows.map { w in
+            let pct: Double? = w.reported && w.hasPercent_p ? min(max(w.percent, 0), 100) : nil
+            let text: String
+            if !w.reported { text = "not reported yet" } else if let v = pct {
+                text = "\(Int(v.rounded()))% used · \(100 - Int(v.rounded()))% left"
+            } else { text = "no percentage reported" }
+            return ProviderWindowLine(
+                id: w.id, label: w.label, percent: pct, text: text,
+                reset: w.reported && w.hasReset_p ? w.resetsText : "",
+                runsOut: w.runsOutText, blocked: w.state == "blocked")
+        }
+        tokensWindow = Self.tokens(p.tokensWindow, "this window")
+        tokensWeek = Self.tokens(p.tokensWeek, "this week")
+        credit = ""
+        budget = ""
+        if p.hasSpend {
+            let s = p.spend
+            if s.hasCreditLeft_p {
+                credit = String(format: "$%.2f left this cycle", s.creditLeftUsd)
+                if s.cycleResetsAt > 0 {
+                    var f = Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: timeZone)
+                    f.locale = Locale(identifier: "en_US_POSIX")
+                    credit += ", resets " + Date(timeIntervalSince1970: Double(s.cycleResetsAt)).formatted(f)
+                }
+            }
+            if s.hasBudgetLeft_p { budget = String(format: "$%.2f of the budget left this month", s.budgetLeftUsd) }
+        }
+        age = p.hasSnapshot_p ? p.age : "nothing reported yet"
+    }
+
+    /// Input plus output over the models (the projects when no model split), "" when none reported.
+    static func tokens(_ t: Mason_V1_UsageTokens, _ when: String) -> String {
+        let lines = t.byModel.isEmpty ? t.byProject : t.byModel
+        var total: UInt64 = 0
+        var any = false
+        for l in lines {
+            if l.hasInput_p { total += l.input; any = true }
+            if l.hasOutput_p { total += l.output; any = true }
+        }
+        return any ? "tokens \(when): \(ProviderCard.count(total))" : ""
     }
 }
