@@ -356,6 +356,16 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-task-cards]
+description = "Landing shows tasks as cards; a visible drag edge widens a project's card and its task cards grow"
+swift = "done"
+ios = "done"
+compose = "todo"
+compose_reason = "The Compose task that follows the Swift Landing task cards ports it"
+android = "todo"
+android_reason = "Android takes the Landing cards from Compose in the task that follows"
+platform_reason = "The Compose task that follows this one ports the Landing task cards and the visible drag edge; the Mac and iPad apps have them first"
+
 [feature.tracker-state]
 description = "The landing page shows one tracker line per project: off (with the config path to add [tracker] to), polling with imported, ignored, unchanged and waiting-for-a-slot counts, or stopped with the reason"
 swift = "done"
