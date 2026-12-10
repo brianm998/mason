@@ -295,6 +295,40 @@ pub fn view(w: &World, task: TaskId, items: &[ActionItem]) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// One item of an owner-action task with its live status, for the help chat (task 2250).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemStatus {
+    pub item: ActionItem,
+    /// `present`, `missing` or `cant_verify`.
+    pub status: &'static str,
+    /// Why it cannot be verified; empty otherwise.
+    pub detail: String,
+    pub ticked: bool,
+}
+
+/// Every item of an owner-action task with its status as the token sees it now (names only:
+/// the listing never reads a value). Empty for a task that is not an owner-action task.
+pub fn item_statuses(d: &Daemon, w: &World, task: TaskId) -> Vec<ItemStatus> {
+    let (Some(t), Some(items)) = (w.tasks.get(&task), w.owner_actions.get(&task)) else {
+        return vec![];
+    };
+    let ticks = w.owner_ticks.get(&task);
+    let scopes: Vec<SecretScope> = items.iter().map(|i| rscope(&i.scope)).collect();
+    let seen = presence(d, t.project, &scopes);
+    items
+        .iter()
+        .map(|i| {
+            let (status, detail) = status_json(&secrets::status(&i.name, &rscope(&i.scope), &seen));
+            ItemStatus {
+                item: i.clone(),
+                status,
+                detail,
+                ticked: ticks.is_some_and(|t| t.contains(&i.name)),
+            }
+        })
+        .collect()
+}
+
 fn status_json(s: &Status) -> (&'static str, String) {
     match s {
         Status::Present => ("present", String::new()),

@@ -131,6 +131,7 @@ pub mod onboarding;
 pub mod outside;
 pub mod owner_wait;
 pub mod owneraction;
+pub mod owneraction_help;
 pub mod ownernotes;
 pub mod ownersteps;
 pub mod ownwait;

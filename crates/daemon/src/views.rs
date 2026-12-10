@@ -1046,6 +1046,12 @@ impl<'a> Ctx<'a> {
                     task: s.task.unwrap_or(0),
                     kind: s.kind.clone(),
                     label: match s.task {
+                        Some(t) if s.kind == crate::owneraction_help::KIND => {
+                            self.w.tasks.get(&TaskId(t)).map_or_else(
+                                || format!("Help: #{t}"),
+                                |x| format!("Help: {}", x.title),
+                            )
+                        }
                         Some(t) => self
                             .w
                             .tasks
@@ -3126,6 +3132,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         .to_string();
     let task = match kind {
         EventKind::OwnerActionTicked { task, .. }
+        | EventKind::OwnerActionItemRevised { task, .. }
         | EventKind::Approved { task }
         | EventKind::ApprovedRefined { task }
         | EventKind::RefineMarked { task, .. }
@@ -3165,6 +3172,9 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
             format!("owner action filed: {title} ({} items)", checklist.len())
         }
         EventKind::OwnerActionTicked { item, .. } => format!("owner ticked: {item}"),
+        EventKind::OwnerActionItemRevised { item, .. } => {
+            format!("instructions revised: {item}")
+        }
         EventKind::TaskSplit { parts, .. } => format!("split into {} tasks", parts.len()),
         EventKind::IntakeDecided {
             number,

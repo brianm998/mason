@@ -72,6 +72,7 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
                 crate::release_setup::remove_checkout(d, s.id);
             }
             crate::health::remove_checkout(d, s.id);
+            crate::owneraction_help::remove_checkout(d, s.id);
             crate::newproject::remove_scratch(d, s.id);
             ended.push(s.id);
         }
@@ -316,6 +317,7 @@ fn project_of(d: &Daemon, s: &OwnerSessionRow) -> Option<crate::config::ProjectC
 /// project by filing tasks through MASON's tools, which Claude's plan mode refuses.
 fn advises_only(kind: &str) -> bool {
     kind == crate::ownersteps::KIND
+        || kind == crate::owneraction_help::KIND
         || kind == crate::reviewchat::KIND
         || kind == crate::release_setup::KIND
 }
@@ -453,7 +455,11 @@ pub fn settings(
             .to_string(),
         None => s.access.clone(),
     };
-    if access == "write" && (s.kind == crate::health::KIND || s.kind == crate::reviewchat::KIND) {
+    if access == "write"
+        && (s.kind == crate::health::KIND
+            || s.kind == crate::reviewchat::KIND
+            || s.kind == crate::owneraction_help::KIND)
+    {
         return Err(format!("a {} session is read-only", s.kind));
     }
     if access == "write" && s.kind == crate::release_setup::KIND {
@@ -578,6 +584,16 @@ pub fn reopen(d: &Arc<Daemon>, id: u64, who: &str) -> Result<OwnerSessionRow, St
     } else if s.kind == crate::reviewchat::KIND {
         if let Some(o) = crate::reviewchat::open_session(d) {
             return Err(format!("review session #{} is already open", o.id));
+        }
+    } else if s.kind == crate::owneraction_help::KIND {
+        if let Some(o) = s
+            .task
+            .and_then(|t| crate::owneraction_help::open_of(d, TaskId(t)))
+        {
+            return Err(format!(
+                "help session #{} is already open for this task",
+                o.id
+            ));
         }
     } else if let Some(task) = s.task {
         if let Some(o) = open_of(d, TaskId(task)) {
@@ -1207,6 +1223,17 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     };
     let task = s.task.map(TaskId);
     let found = match task {
+        // A help chat reads a detached checkout of the project's base, never a task worktree
+        // (an owner-action task has none), and has its own agent session.
+        Some(task) if s.kind == crate::owneraction_help::KIND => d.world().ok().and_then(|w| {
+            let p = d.project(w.tasks.get(&task)?.project)?.clone();
+            let wt = crate::owneraction_help::checkout(d, id, &p);
+            Some((
+                p,
+                wt,
+                Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
+            ))
+        }),
         Some(task) => d.world().ok().and_then(|w| {
             let t = w.tasks.get(&task)?;
             let p = d.project(t.project)?.clone();
@@ -1289,6 +1316,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let setup_chat = s.kind == crate::release_setup::KIND;
     let review_chat = s.kind == crate::reviewchat::KIND;
     let new_project_chat = s.kind == crate::newproject::KIND;
+    let help_chat = s.kind == crate::owneraction_help::KIND;
     let mut owned_text = text.to_string();
     let contract = if new_project_chat {
         // Every fresh adapter session needs the instructions, not only the first of the chat.
@@ -1323,6 +1351,13 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             }
         }
         steps_contract(d, id, s.turns)
+    } else if help_chat {
+        if s.adapter_session.is_empty() {
+            if let Some(seed) = crate::owneraction_help::seed_for_session(d, id) {
+                owned_text = format!("{seed}\n\n# The owner writes\n{text}");
+            }
+        }
+        crate::owneraction_help::contract(d, id, s.turns)
     } else if review_chat {
         review_contract(d, id, s.turns)
     } else {
@@ -1341,7 +1376,9 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     if before.is_none() {
         let transcript = render_transcript(&earlier, REPLAY_MAX_CHARS);
         if !transcript.is_empty() {
-            let draft_text = task.filter(|_| !steps_chat).and_then(|t| draft(d, t).ok());
+            let draft_text = task
+                .filter(|_| !steps_chat && !help_chat)
+                .and_then(|t| draft(d, t).ok());
             owned_text = replay_prompt(draft_text.as_deref(), &transcript, &owned_text);
         }
     } else if !s.adapter_session.is_empty() {
@@ -1362,6 +1399,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let mut spec = SessionSpec::new(
         if steps_chat {
             StepKind::Steps
+        } else if help_chat {
+            StepKind::OwnerActionHelp
         } else if setup_chat {
             StepKind::ReleaseSetup
         } else if review_chat {
@@ -1585,6 +1624,7 @@ pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     crate::health::remove_checkout(d, id);
     crate::release_setup::remove_checkout(d, id);
+    crate::owneraction_help::remove_checkout(d, id);
     crate::newproject::remove_scratch(d, id);
     if let Some(c) = d
         .owner_turns
@@ -1704,6 +1744,7 @@ mod tests {
         assert_eq!(chat_access(setup, ""), None);
         assert_eq!(chat_access(crate::reviewchat::KIND, ""), None);
         assert_eq!(chat_access(crate::ownersteps::KIND, ""), None);
+        assert_eq!(chat_access(crate::owneraction_help::KIND, "write"), None);
         assert_eq!(chat_access("chat", ""), Some(Access::ReadOnly));
         assert_eq!(chat_access("chat", "write"), Some(Access::Write));
     }

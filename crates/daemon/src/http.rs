@@ -1563,6 +1563,41 @@ async fn owner_action_tick(
     Ok(Json(json!({"ok": true})))
 }
 
+/// `POST /tasks/{id}/help` `{"item"?: NAME, "print_prompt"?: bool}`: open the help chat of an
+/// owner-action task (task 2250), or return the open one. With `print_prompt` nothing is opened:
+/// the answer is the chat's first prompt. Owner only; a code task or a closed one is refused.
+async fn owner_action_help(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "open an owner-action help chat")?;
+    let item = b["item"].as_str().map(String::from);
+    let dry = b["print_prompt"].as_bool() == Some(true);
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || {
+            if dry {
+                crate::owneraction_help::prompt_for(&d2, TaskId(id), item.as_deref())
+                    .map(|p| json!({"prompt": p}))
+            } else {
+                crate::owneraction_help::open_session(&d2, TaskId(id), item.as_deref(), &who)
+            }
+        })
+        .await
+        .map_err(pool_err)?;
+    match r {
+        Ok(v) => Ok(Json(v)),
+        Err((code, msg)) => Err(fail(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            msg,
+        )),
+    }
+}
+
 /// `?project=NAME`: which secrets of each train exist (names only).
 async fn releases_secrets(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6745,6 +6780,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/cancel", post(cancel))
         .route("/tasks/{id}/move", post(move_task))
         .route("/tasks/{id}/tick", post(owner_action_tick))
+        .route("/tasks/{id}/help", post(owner_action_help))
         .route("/tasks/{id}/edits", get(task_edits))
         .route("/tasks/{id}/owner-notes", get(owner_notes))
         .route("/tasks/{id}/notes", post(owner_note_add))

@@ -130,6 +130,7 @@ fn name(k: &EventKind) -> &'static str {
         TaskFiled { .. } => "TaskFiled",
         OwnerActionFiled { .. } => "OwnerActionFiled",
         OwnerActionTicked { .. } => "OwnerActionTicked",
+        OwnerActionItemRevised { .. } => "OwnerActionItemRevised",
         Approved { .. } => "Approved",
         ApprovedRefined { .. } => "ApprovedRefined",
         RefineMarked { .. } => "RefineMarked",
@@ -307,6 +308,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ReleasePlanBuildStarted { .. }
         | ReleasePlanCancelled { .. } => None,
         OwnerActionTicked { task, .. }
+        | OwnerActionItemRevised { task, .. }
         | Approved { task }
         | TaskSplit { parent: task, .. }
         | Rejected { task }
@@ -609,6 +611,31 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 return Err(ReduceError::UnknownChecklistItem(item.clone()));
             }
             w.owner_ticks.entry(*task).or_default().insert(item.clone());
+        }
+        E::OwnerActionItemRevised {
+            task,
+            item,
+            how,
+            encode,
+            verify,
+        } => {
+            get(w, *task)?;
+            let items = w
+                .owner_actions
+                .get_mut(task)
+                .filter(|c| c.iter().any(|i| i.name == *item))
+                .ok_or_else(|| ReduceError::UnknownChecklistItem(item.clone()))?;
+            for i in items.iter_mut().filter(|i| i.name == *item) {
+                if let Some(h) = how {
+                    i.how = h.clone();
+                }
+                if let Some(e) = encode {
+                    i.encode = e.clone();
+                }
+                if let Some(v) = verify {
+                    i.verify = v.clone();
+                }
+            }
         }
         E::Approved { task } => {
             let from = get(w, *task)?.state;

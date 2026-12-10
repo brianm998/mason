@@ -8,6 +8,7 @@
 //! mason task list [--state S] [--json]
 //! mason task show <id> [--json] [--watch] [--edits [--run N]]
 //! mason task cancel <id> [--delete-branch] [--reason TEXT]
+//! mason task help <id> [--item NAME] [--print-prompt]
 //! mason task move <id> [--to <account>]
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
@@ -95,6 +96,9 @@ mason: command-line client for the MASON pipeline
   mason task show <id> [--json] [--watch]   with --watch, follow the live step progress
   mason task show <id> --edits [--run N]    the agent's file edits as compact diffs, and per file how often and whether undone
   mason task cancel <id> [--delete-branch] [--reason TEXT]
+  mason task help <id> [--item NAME] [--print-prompt]
+                                      the help chat of an owner-action task, knowing its items
+                                      (owner only); --print-prompt shows its first prompt only
   mason task move <id> [--to <account>]   restart a session waiting at a provider limit elsewhere
   mason task retry <id> [--from STEP] [--restart] [--message TEXT]
                                       the message is shown once in the next round's prompt
@@ -4561,6 +4565,39 @@ fn main() {
                         Some(&json!({"item": item})),
                     ));
                     println!("Ticked {item} on task #{id}");
+                }
+                "help" => {
+                    act_as_owner();
+                    let id = task_id(&mut a);
+                    let item = a.opt("--item");
+                    let print = a.flag("--print-prompt");
+                    finish(&a);
+                    let mut b = json!({"print_prompt": print});
+                    if let Some(i) = &item {
+                        b["item"] = json!(i);
+                    }
+                    let r = or_die(d.call("POST", &format!("/tasks/{id}/help"), Some(&b)));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    if print {
+                        return println!("{}", r["prompt"].as_str().unwrap_or(""));
+                    }
+                    let s = &r["session"];
+                    let sid = s["id"].as_u64().unwrap_or(0);
+                    println!(
+                        "{} #{sid}{}{}",
+                        s["title"].as_str().unwrap_or("Help"),
+                        item.as_deref()
+                            .map_or(String::new(), |i| format!(", about {i}")),
+                        if s["created"].as_bool() == Some(true) {
+                            ": started"
+                        } else {
+                            ": already open"
+                        }
+                    );
+                    println!("ask it:  mason session send {sid} \"<what happened>\"");
+                    println!("read it: mason session show {sid}");
                 }
                 "cancel" => {
                     let id = task_id(&mut a);
