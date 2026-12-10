@@ -5397,6 +5397,14 @@ pub fn narrow_for_batch_plus(
             }
         }
     }
+    // A pick whose whole-package groups cover every workspace member is the whole suite: its
+    // own `command` runs the same tests in one build (decision 2086). Running whole never runs
+    // fewer tests than the pick.
+    let whole = crate::scope::whole_packages(&n);
+    if !whole.is_empty() && crate::scope::workspace_members(wt).is_some_and(|m| m.is_subset(&whole))
+    {
+        return Err("the pick covers every package".into());
+    }
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     let (shard, split_note) = dev_shard_noted(suite, &n, medians);
@@ -5421,6 +5429,21 @@ pub fn narrow_for_batch_plus(
     let note = match split_note {
         Some(x) => format!("{note}; {x}"),
         None => note,
+    };
+    // Say when several whole-package groups were folded into one cargo run (decision 2086).
+    let folded = match &n {
+        crate::scope::Narrow::Targets(t) => {
+            t.iter()
+                .filter(|g| crate::scope::plain_packages(g).is_some())
+                .count()
+                > 1
+        }
+        crate::scope::Narrow::Packages(_) => false,
+    };
+    let note = if folded {
+        format!("{note}; narrowed to {} packages in one run", whole.len())
+    } else {
+        note
     };
     Ok((s, note))
 }
@@ -11122,7 +11145,8 @@ mod narrow_batch_tests {
         std::fs::write(f, s).unwrap();
     }
 
-    /// Two crates, `a` and `b`, one commit: the base.
+    /// Three crates, `a`, `b` and `c`, one commit: the base. (A pick of `a` and `b` does not
+    /// cover every package, so it stays narrowed.)
     fn repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
@@ -11131,7 +11155,7 @@ mod narrow_batch_tests {
             "Cargo.toml",
             "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
         );
-        for n in ["a", "b"] {
+        for n in ["a", "b", "c"] {
             put(
                 r,
                 &format!("crates/{n}/Cargo.toml"),
@@ -11295,6 +11319,42 @@ mod narrow_batch_tests {
         s.narrowed = false;
         s.command = "cargo test --workspace -p a".into();
         assert_eq!(workspace_widens_groups(&s), None);
+    }
+
+    #[test]
+    fn s2311_a_batch_touching_every_members_manifest_runs_whole() {
+        let d = repo();
+        let b = base(d.path());
+        for n in ["a", "b", "c"] {
+            put(
+                d.path(),
+                &format!("crates/{n}/Cargo.toml"),
+                &format!("[package]\nname = \"{n}\"\nversion = \"0.2.0\"\nedition = \"2021\"\n"),
+            );
+        }
+        git_in(d.path(), &["add", "-A"]);
+        git_in(d.path(), &["commit", "-q", "-m", "versions"]);
+        let why = narrow_for_batch(&Definition::empty(), &suite(), d.path(), &b).unwrap_err();
+        assert!(why.contains("every package"), "{why}");
+    }
+
+    #[test]
+    fn s2311_a_batch_of_two_of_three_crates_runs_them_in_one_command() {
+        let d = repo();
+        let b = base(d.path());
+        // A crate's manifest runs the crate whole: a plain `-p` group each.
+        for n in ["a", "b"] {
+            put(
+                d.path(),
+                &format!("crates/{n}/Cargo.toml"),
+                &format!("[package]\nname = \"{n}\"\nversion = \"0.2.0\"\nedition = \"2021\"\n"),
+            );
+        }
+        git_in(d.path(), &["add", "-A"]);
+        git_in(d.path(), &["commit", "-q", "-m", "versions"]);
+        let (s, note) = narrow_for_batch(&Definition::empty(), &suite(), d.path(), &b).unwrap();
+        assert_eq!(s.command, "cargo test -p a -p b", "{}", s.command);
+        assert!(note.contains("narrowed to 2 packages in one run"), "{note}");
     }
 
     #[test]
