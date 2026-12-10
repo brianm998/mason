@@ -7,6 +7,7 @@ import XCTest
 @testable import MonitorCore
 
 /// Task #2216: the shared task card's sizes, its content from the three sources, and which lines fit.
+@MainActor
 final class TaskCardTests: XCTestCase {
     typealias L = TaskCardLayout.Line
 
