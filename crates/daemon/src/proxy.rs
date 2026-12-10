@@ -114,6 +114,10 @@ pub struct AccountState {
     /// The account's limit windows with their trend (task 2192); filled only when a routing
     /// mode other than `preferred-always` asks for it.
     pub windows: Vec<WindowLoad>,
+    /// The account's adapter reports no usage figures at all (task 2195), so pressure cannot
+    /// tell whether it is full. Under every routing mode but `preferred-always` it takes only
+    /// overflow.
+    pub no_usage: bool,
 }
 
 /// One limit window of an account, as routing sees it (task 2192).
@@ -186,8 +190,9 @@ pub struct Request {
     pub min_tier: Option<Tier>,
     /// The step resumes a session that lives on this account.
     pub resume_on: Option<String>,
-    /// The project's agent adapter: sessions are built for it.
-    pub adapter: Provider,
+    /// The project's agent adapters (task 2195), preferred first: an account on any of them may
+    /// serve the step. Empty reads as the default adapter.
+    pub adapters: Vec<Provider>,
     /// The project's `account`: the only one to use.
     pub pin: Option<String>,
     /// The project's `accounts`; empty means every account.
@@ -198,6 +203,21 @@ pub struct Request {
     pub routing: Routing,
     /// How many of the last task starts each account took, for the deterministic share.
     pub starts: BTreeMap<String, u32>,
+}
+
+impl Request {
+    /// The adapters the request may run on.
+    pub fn adapter_list(&self) -> Vec<Provider> {
+        if self.adapters.is_empty() {
+            vec![Provider::default()]
+        } else {
+            self.adapters.clone()
+        }
+    }
+
+    pub fn allows(&self, p: Provider) -> bool {
+        (self.adapters.is_empty() && p == Provider::default()) || self.adapters.contains(&p)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,12 +320,21 @@ fn structural_skip(a: &Account, req: &Request) -> Option<String> {
     } else if !req.allowed.is_empty() && !req.allowed.contains(&a.name) {
         return Some("not in the project's accounts".into());
     }
-    if a.adapter != req.adapter {
-        return Some(format!(
-            "its adapter is {}, the project's agent is {}",
-            a.adapter.name(),
-            req.adapter.name()
-        ));
+    if !req.allows(a.adapter) {
+        let want: Vec<&str> = req.adapter_list().iter().map(|p| p.name()).collect();
+        return Some(if want.len() == 1 {
+            format!(
+                "its adapter is {}, the project's agent is {}",
+                a.adapter.name(),
+                want[0]
+            )
+        } else {
+            format!(
+                "its adapter is {}, the project's agents are {}",
+                a.adapter.name(),
+                want.join(", ")
+            )
+        });
     }
     if let Some(on) = &req.resume_on {
         if &a.name != on {
@@ -405,9 +434,39 @@ pub fn select(
             None => usable.push(a),
         }
     }
-    let Some(&first) = usable.first() else {
+    if usable.is_empty() {
         return Choice::Wait { skipped };
-    };
+    }
+    // An account whose adapter reports no usage figures is never chosen by pressure: outside
+    // `preferred-always` it takes only overflow, when the accounts that do report are all past
+    // their threshold (task 2195).
+    if req.routing != Routing::PreferredAlways
+        && usable.iter().any(|a| state_of(states, a).no_usage)
+    {
+        let (blind, seen): (Vec<&Account>, Vec<&Account>) = usable
+            .iter()
+            .copied()
+            .partition(|a| state_of(states, a).no_usage);
+        if !seen.is_empty() {
+            let overflow = seen.iter().all(|a| past_threshold(a, states, req));
+            let (left, kept, why) = if overflow {
+                (
+                    seen,
+                    blind,
+                    "past its threshold, so the overflow goes to accounts without usage figures",
+                )
+            } else {
+                (blind, seen, "no usage figures, so it takes only overflow")
+            };
+            for a in left {
+                let pos = walk.iter().position(|n| *n == a.name).unwrap_or(0);
+                at.push(pos);
+                skipped.push((a.name.clone(), why.to_string()));
+            }
+            usable = kept;
+        }
+    }
+    let first = usable[0];
     let (chosen, why) = if req.routing == Routing::PreferredAlways || usable.len() == 1 {
         (first, String::new())
     } else {
@@ -438,6 +497,18 @@ pub fn select(
         account: chosen.name.clone(),
         skipped,
     }
+}
+
+/// Has the account's worst pressing window reached the routing mode's threshold? (`balanced`
+/// reads `critical_at`, as does `preferred-normally`; `preferred` reads `warn_at`.)
+fn past_threshold(a: &Account, states: &BTreeMap<String, AccountState>, req: &Request) -> bool {
+    let st = state_of(states, a);
+    let thr = if req.routing == Routing::Preferred {
+        a.warn_at
+    } else {
+        a.critical_at
+    };
+    st.worst_pressing().is_some() && st.pressure() >= thr
 }
 
 /// The account's state; one with nothing known when the map has none.
@@ -693,7 +764,7 @@ mod tests {
             read_only: false,
             min_tier: None,
             resume_on: None,
-            adapter: Provider::Claude,
+            adapters: vec![Provider::Claude],
             pin: None,
             allowed: vec![],
             policy: Policy::FiscalRestraint,
@@ -1244,5 +1315,127 @@ mod tests {
             assert_eq!(Routing::parse(m.name()), Some(m));
         }
         assert_eq!(Routing::parse("fast"), None);
+    }
+
+    // ---- Multi-agent projects (task 2195) ----
+
+    fn two_agents() -> (Vec<Account>, Request) {
+        let mut c = acct("c", Some(5), Tier::Frontier);
+        c.warn_at = 0.8;
+        c.critical_at = 0.9;
+        let mut x = Account::plain("x", Provider::Codex, Billing::Subscription);
+        x.priority = Some(9);
+        let mut r = req();
+        r.adapters = vec![Provider::Claude, Provider::Codex];
+        (vec![c, x], r)
+    }
+
+    fn blind_states(c_used: f64) -> BTreeMap<String, AccountState> {
+        let mut st = free(&["c", "x"]);
+        st.get_mut("x").unwrap().no_usage = true;
+        if c_used > 0.0 {
+            st.get_mut("c").unwrap().windows = vec![WindowLoad {
+                label: "5-hour".into(),
+                used: c_used,
+                resets_in: Some(3600),
+                runs_out_in: Some(60),
+            }];
+        }
+        st
+    }
+
+    #[test]
+    fn a_two_agent_project_uses_the_codex_account_when_the_claude_ones_are_skipped() {
+        let (v, r) = two_agents();
+        let mut st = blind_states(0.0);
+        st.get_mut("c").unwrap().held = Some("limit".into());
+        let c = select(&v, &st, &r);
+        assert_eq!(c.account(), Some("x"));
+        assert!(c.skipped()[0].1.starts_with("held"));
+        // The same request for a project of one agent skips it as another adapter.
+        let mut one = r.clone();
+        one.adapters = vec![Provider::Claude];
+        let c = select(&v, &st, &one);
+        assert!(c.account().is_none());
+        assert!(c.skipped().iter().any(
+            |(a, w)| a == "x" && w.contains("adapter is codex, the project's agent is claude")
+        ));
+    }
+
+    #[test]
+    fn the_skip_text_of_a_two_agent_project_names_its_agents() {
+        let (mut v, mut r) = two_agents();
+        v.push(Account::plain(
+            "g",
+            crate::adapter_registry::lookup("opencode").unwrap(),
+            Billing::Free,
+        ));
+        v[2].priority = Some(1);
+        r.routing = Routing::PreferredAlways;
+        let c = select(&v, &free(&["c", "x", "g"]), &r);
+        assert_eq!(c.account(), Some("c"));
+        assert!(c.skipped()[0].1.contains("agents are claude, codex"));
+    }
+
+    #[test]
+    fn an_account_with_no_usage_figures_takes_only_overflow_outside_preferred_always() {
+        let (mut v, mut r) = two_agents();
+        // Even when the codex account is first in priority.
+        v[1].priority = Some(0);
+        for routing in [
+            Routing::PreferredNormally,
+            Routing::Preferred,
+            Routing::Balanced,
+        ] {
+            r.routing = routing;
+            // The claude account is fresh: never the codex one.
+            let c = select(&v, &blind_states(0.0), &r);
+            assert_eq!(c.account(), Some("c"), "{routing:?}");
+            assert!(
+                c.skipped()
+                    .iter()
+                    .any(|(a, w)| a == "x" && w.contains("no usage figures")),
+                "{routing:?}: {:?}",
+                c.skipped()
+            );
+            // Claude is past its threshold: the overflow goes to the codex account.
+            let c = select(&v, &blind_states(0.97), &r);
+            assert_eq!(c.account(), Some("x"), "{routing:?}");
+        }
+        // Held claude is overflow as well.
+        r.routing = Routing::Balanced;
+        let mut st = blind_states(0.0);
+        st.get_mut("c").unwrap().held = Some("limit".into());
+        assert_eq!(select(&v, &st, &r).account(), Some("x"));
+        // `preferred-always` keeps the strict walk.
+        r.routing = Routing::PreferredAlways;
+        assert_eq!(select(&v, &blind_states(0.0), &r).account(), Some("x"));
+    }
+
+    #[test]
+    fn an_account_with_no_usage_figures_alone_is_used_in_every_mode() {
+        let (v, mut r) = two_agents();
+        r.adapters = vec![Provider::Codex];
+        for routing in Routing::ALL {
+            r.routing = routing;
+            assert_eq!(select(&v, &blind_states(0.0), &r).account(), Some("x"));
+        }
+    }
+
+    #[test]
+    fn a_resumed_session_stays_on_its_adapter() {
+        let (mut v, mut r) = two_agents();
+        v[1].priority = Some(0);
+        r.resume_on = Some("x".into());
+        let c = select(&v, &blind_states(0.0), &r);
+        assert_eq!(c.account(), Some("x"));
+        r.resume_on = Some("c".into());
+        r.routing = Routing::Balanced;
+        let c = select(&v, &blind_states(0.0), &r);
+        assert_eq!(c.account(), Some("c"));
+        assert!(c
+            .skipped()
+            .iter()
+            .any(|(a, w)| a == "x" && w.contains("being resumed")));
     }
 }

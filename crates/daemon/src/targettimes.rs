@@ -62,6 +62,7 @@ fn group_keys(group: &str) -> Option<Vec<String>> {
             "-p" => pkg = Some(toks.next()?.replace('-', "_")),
             "--lib" | "--bins" | "--doc" => kinds.push(t),
             "--test" => tests.push(toks.next()?.to_string()),
+            "--bin" => tests.push(toks.next()?.to_string()),
             _ => return None,
         }
     }
@@ -106,7 +107,18 @@ pub fn upper_estimate_ms(groups: &[String], medians: &BTreeMap<String, u64>) -> 
         .iter()
         .map(|g| g.split(" -- ").next().unwrap_or(g).trim().to_string())
         .collect();
-    estimate_ms(&heads, medians)
+    // A group this cannot name counts as the median target time, as long as another group
+    // gives a time (#2235).
+    let (known, unknown): (Vec<String>, Vec<String>) =
+        heads.into_iter().partition(|g| group_keys(g).is_some());
+    let base = estimate_ms(&known, medians)?;
+    if unknown.is_empty() {
+        return Some(base);
+    }
+    let mut all: Vec<u64> = medians.values().copied().collect();
+    all.sort_unstable();
+    let median = *all.get(all.len() / 2)?;
+    Some(base.saturating_add(median.saturating_mul(unknown.len() as u64)))
 }
 
 /// A narrowed run expected to take longer than this is split across runners (#1278).
@@ -143,6 +155,31 @@ mod tests {
         assert_eq!(upper_estimate_ms(&g, &m), Some(900_000));
         assert_eq!(estimate_ms(&g, &m), None);
         assert_eq!(upper_estimate_ms(&["-p c --lib".to_string()], &m), None);
+    }
+
+    #[test]
+    fn a_bin_group_takes_the_binary_median() {
+        let m = med(&[
+            ("masond", 700_000),
+            ("mason_daemon", 100_000),
+            ("it", 50_000),
+        ]);
+        let g = vec!["-p mason-daemon --bin masond -- a b".to_string()];
+        assert_eq!(upper_estimate_ms(&g, &m), Some(700_000));
+        let g = vec![
+            "-p mason-daemon --bin masond -- a".to_string(),
+            "-p mason-daemon --lib".to_string(),
+            "-p mason-daemon --test it".to_string(),
+        ];
+        assert_eq!(upper_estimate_ms(&g, &m), Some(850_000));
+    }
+
+    #[test]
+    fn one_unknown_group_counts_as_the_median_target() {
+        let m = med(&[("a", 100_000), ("b", 300_000), ("c", 200_000)]);
+        let g = vec!["-p a --lib".to_string(), "--workspace".to_string()];
+        assert_eq!(upper_estimate_ms(&g, &m), Some(300_000));
+        assert_eq!(upper_estimate_ms(&["--workspace".to_string()], &m), None);
     }
 
     const LOG: &str = "\

@@ -4136,7 +4136,7 @@ async fn quarantine_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let candidates =
         mason_testing::gates::quarantine_candidates(&flaky, now_ms(), 7 * 86_400_000, 3);
     Ok(Json(json!({
-        "quarantined": rows.iter().map(|(s, t, o, e, r)| json!({"suite": s, "test": t, "owner": o, "expires_at": e, "reason": r})).collect::<Vec<_>>(),
+        "quarantined": rows.iter().map(|(s, t, o, e, r)| json!({"suite": s, "test": t, "owner": o, "expires_at": e, "reason": r, "probation": crate::autoquarantine::probation_of(r), "probation_passes": crate::autoquarantine::PROBATION_PASSES})).collect::<Vec<_>>(),
         "ledger": ledger.iter().filter(|r| r.source != "owner").map(|r| json!({
             "suite": r.suite, "test": r.test, "source": r.source, "fix_task": r.fix_task,
             "first_base": r.first_base, "since": r.at, "last_seen_ms": r.last_seen_ms, "note": r.note,
