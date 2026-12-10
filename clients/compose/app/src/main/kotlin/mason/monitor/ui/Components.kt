@@ -128,28 +128,28 @@ fun rememberDaemonNow(model: MonitorModel): Long {
  * how long ago it last moved. The time counts up on this device's clock between pushes (corrected
  * by the daemon's clock) and turns amber, with "no output for", past the step's usual gap. At a
  * narrow width the message is cut first. The ticking time is cleared from the accessibility tree:
- * it is not announced every second.
+ * it is not announced every second. [tint] (task #2221) is the text colour on a filled card.
  */
 @Composable
-fun ProgressLine(model: MonitorModel, cell: ProgressCell) {
+fun ProgressLine(model: MonitorModel, cell: ProgressCell, tint: androidx.compose.ui.graphics.Color? = null) {
     val theme = LocalTheme.current
     val now = rememberDaemonNow(model)
     val stale = cell.isStale(now)
     val time = cell.timeText(now)
     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("progress-line:${cell.step}")) {
         val count = cell.countText
-        if (count.isNotEmpty()) Text(count, style = theme.small(color = theme.text), maxLines = 1, softWrap = false)
+        if (count.isNotEmpty()) Text(count, style = theme.small(color = tint ?: theme.text), maxLines = 1, softWrap = false)
         val tokens = cell.tokensCompact
         if (tokens.isNotEmpty()) {
-            Text(tokens, style = theme.small(color = theme.muted), maxLines = 1, softWrap = false,
+            Text(tokens, style = theme.small(color = tint ?: theme.muted), maxLines = 1, softWrap = false,
                 modifier = Modifier.testTag("progress-tokens:${cell.step}"))
         }
         if (cell.message.isNotEmpty()) {
-            Text(cell.message, style = theme.small(color = theme.muted), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            Text(cell.message, style = theme.small(color = tint ?: theme.muted), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false))
         }
         if (time.isNotEmpty()) {
-            Text(time, style = theme.small(color = if (stale) theme.slow else theme.muted), maxLines = 1, softWrap = false,
+            Text(time, style = theme.small(color = if (stale) theme.slow else (tint ?: theme.muted)), maxLines = 1, softWrap = false,
                 modifier = Modifier.clearAndSetSemantics { })
         }
     }

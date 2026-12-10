@@ -649,11 +649,10 @@ android_reason = "A phone has no side panel to drag wider: the sidebar is its ow
 description = "The sidebar's task rows are task cards filled with the status colour, at the panel's width (no size buttons: the divider sets the width), a fixed 6 pt gap between them, an accent ring on the selected one; Approve, the issue link and the blockers sit under the card"
 swift = "done"
 ios = "done"
-compose = "todo"
-compose_reason = "The Compose sidebar's rows become cards in the Compose task that follows task #2218"
+compose = "done"
 android = "todo"
-android_reason = "The Android sidebar's rows become cards in the same Compose task"
-platform_reason = "Swift and the iPhone/iPad app have it first (task #2218); the Compose desktop monitor gets it in the Compose task that follows, and the Android phone app in the same task"
+android_reason = "The phone's task list (TaskRowItem in PhoneScreens.kt) does not share the desktop sidebar's composable: the Android module builds on core only, and the shared task card lives in the desktop app module; its rows become cards when the card moves to a module both use"
+platform_reason = "The Android phone's task list keeps its own rows: it does not share the desktop sidebar's composable (the Android module builds on core only)"
 
 # The iOS app (one universal app built from clients/swift; iPad landscape, iPhone portrait) is the
 # third column, `ios`. "done" means the feature appears on both the iPad and the iPhone. Where it
