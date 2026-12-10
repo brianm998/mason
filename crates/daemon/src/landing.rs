@@ -4755,7 +4755,10 @@ impl Runner {
         let mut notes = stopped;
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
         let mut sized: Vec<crate::batch_progress::SuitePlan> = vec![];
-        let narrowed = self.narrowed_def(def, &local, wt, base, &mut notes, &mut sized);
+        let mut not_run = vec![];
+        let narrowed =
+            self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run, &mut sized);
+        let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
         let reuse = narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
         if local.is_empty() {
@@ -4837,6 +4840,7 @@ impl Runner {
     /// (a note says why), or no suite of `local` narrows. A suite whose pick is everything stays
     /// whole, with the reason in a note. Every rung of the red ladder runs through here, so a
     /// bisect step narrows to the union of its own subset.
+    #[allow(clippy::too_many_arguments)]
     fn narrowed_def(
         &self,
         def: &mason_definition::Definition,
@@ -4844,6 +4848,7 @@ impl Runner {
         wt: &Path,
         base: &str,
         notes: &mut Vec<String>,
+        not_run: &mut Vec<String>,
         sized: &mut Vec<crate::batch_progress::SuitePlan>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
@@ -4886,6 +4891,10 @@ impl Runner {
                             ),
                         });
                     }
+                }
+                Err(why) if why.starts_with(crate::suites::BATCH_NOT_RUN) => {
+                    notes.push(why[crate::suites::BATCH_NOT_RUN.len()..].to_string());
+                    not_run.push(name.clone());
                 }
                 Err(why) => notes.push(format!("{name}: the batch runs it whole because {why}")),
             }

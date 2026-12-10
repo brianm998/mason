@@ -55,6 +55,7 @@ mod hosts;
 mod init;
 mod new;
 mod node;
+mod owner_action;
 mod phases;
 mod progress;
 mod prompts;
@@ -82,6 +83,11 @@ mason: command-line client for the MASON pipeline
   mason task add <title> [--project P] [--body TEXT | --body-file F | --body -]
                          [--priority urgent|high|normal|low] [--proposed] [--explored]
                          [--after ID[,ID...]]   wait for those tasks to land first
+  mason task add <title> --owner-action ITEMS.json --body SUMMARY   an owner-action task
+                         (owner only): a checklist of items {name, scope (repo, var,
+                         env:<name> or manual), how, encode, verify}; the body says what
+                         it unlocks and why only the owner can do it
+  mason task tick <id> <NAME>         mark an owner-action item done (`task show` lists them)
   mason task edit <id> [--title T] [--body TEXT | --body-file F | --body -] [--reason R]
                          rewrite a started or failed task's text (owner only); the next step
                          reads it. Edit when the scope changed, a retry note when a decision
@@ -4079,7 +4085,8 @@ fn main() {
                             )),
                         }
                     });
-                    let mut req = json!({"project": project, "title": title, "after": after});
+                    let mut req = json!({"project": project, "title": title, "after": after,
+                                         "summary": body});
                     if let Some(items) = &owner_action {
                         req["owner_action"] = items.clone();
                     }
@@ -4301,6 +4308,9 @@ fn main() {
                         if let Some(w) = w.as_str() {
                             println!("  waiting   {w}");
                         }
+                    }
+                    for l in owner_action::lines(&t) {
+                        println!("{l}");
                     }
                     if let Some(l) = t["landed"].as_str() {
                         println!("  landed    {l}");
@@ -4559,12 +4569,29 @@ fn main() {
                         .pos()
                         .unwrap_or_else(|| die("which item? mason task tick <task> <name>"));
                     finish(&a);
-                    or_die(d.call(
+                    match d.call(
                         "POST",
                         &format!("/tasks/{id}/tick"),
                         Some(&json!({"item": item})),
-                    ));
+                    ) {
+                        Ok(_) => {}
+                        // The reason as the task page says it, without the HTTP status.
+                        Err(CallError::Api(_, why)) => {
+                            eprintln!("{}", owner_action::refusal(id, &item, &why));
+                            exit(1)
+                        }
+                        Err(e) => die(&e.to_string()),
+                    }
                     println!("Ticked {item} on task #{id}");
+                    if let Ok(t) = d.call("GET", &format!("/tasks/{id}"), None) {
+                        if t["state"].as_str() == Some("queued") {
+                            if let Some(l) = owner_action::lines(&t).last() {
+                                println!("{}", l.trim());
+                            }
+                        } else {
+                            println!("Task #{id} is closed: every item is done");
+                        }
+                    }
                 }
                 "cancel" => {
                     let id = task_id(&mut a);

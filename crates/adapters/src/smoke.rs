@@ -119,6 +119,7 @@ pub fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::ToolCall { .. } => "tool_call",
         AgentEvent::FileEdit { .. } => "file_edit",
         AgentEvent::Denied { .. } => "denied",
+        AgentEvent::ToolError { .. } => "tool_error",
         AgentEvent::Plan { .. } => "plan",
         AgentEvent::Skill { .. } => "skill",
         AgentEvent::Tokens(_) => "tokens",

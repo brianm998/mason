@@ -88,6 +88,9 @@ pub struct Daemon {
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
     /// When each agent was last parked on a check, epoch ms (#1526).
     pub(crate) parked_at: Mutex<std::collections::HashMap<TaskId, u64>>,
+    /// What the last owner-action re-check listed per project and scope (names only), so a
+    /// task view never calls GitHub (#2249).
+    pub(crate) secret_presence: crate::owneraction::PresenceCache,
     /// Step runs this process resumed after a restart, with when `recover` started them. An
     /// agent step among them serves its contract socket before it waits for an LLM session
     /// (#2086); the entry ends with the run's job.
@@ -394,6 +397,7 @@ impl Daemon {
             notices: Default::default(),
             parked: Mutex::default(),
             parked_at: Mutex::default(),
+            secret_presence: Default::default(),
             recovered: Mutex::default(),
             task_accts: Mutex::default(),
             llm_policy: Mutex::new(crate::llmpolicy::initial(&cfg)),

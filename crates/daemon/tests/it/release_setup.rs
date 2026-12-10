@@ -19,6 +19,7 @@ fn turn() -> Value {
         {"call": {"tool": "file_task", "args": {"kind": "code", "title": "Add a release workflow",
             "body": "Add the release workflow the setup plan describes."}}},
         {"call": {"tool": "file_task", "args": {"kind": "owner_action", "title": "Add the signing secret",
+            "summary": "Signing the first release needs it; only the owner has the key.",
             "checklist": [{"name": "SIGNING_KEY", "scope": "repo", "how": "Add it as a repository secret"}]}}},
         {"say": "Filed one code task and one owner-action task."}
     ])
@@ -159,6 +160,7 @@ fn a_filing_selfguard_refuses_is_refused_and_no_task_is_made() {
     let e = rs::file_task(&d, sid, &code).unwrap_err();
     assert!(e.contains("self-tasks are open"), "{e}");
     let items = json!({"kind": "owner_action", "title": "Add the secret",
+        "summary": "The release needs it; only the owner has it.",
         "checklist": [{"name": "KEY", "scope": "repo", "how": "Add it"}]});
     assert!(rs::file_task(&d, sid, &items).is_err());
     assert_eq!(d.world().unwrap().tasks.len(), before);
@@ -204,6 +206,7 @@ fn a_setup_filing_is_not_held_to_the_weeks_allowance_or_the_step_limit_for_agent
     let filed = rs::file_task(&d, sid, &code).unwrap();
     assert!(filed.starts_with("filed task #"), "{filed}");
     let items = json!({"kind": "owner_action", "title": "Add the secret",
+        "summary": "The release needs it; only the owner has it.",
         "checklist": [{"name": "KEY", "scope": "repo", "how": "Add it"}]});
     let filed = rs::file_task(&d, sid, &items).unwrap();
     assert!(filed.starts_with("filed owner-action task #"), "{filed}");

@@ -41,6 +41,7 @@ pub(super) fn code(title: &str) -> Value {
 
 pub(super) fn owner(title: &str, name: &str, scope: &str) -> Value {
     json!({"call": {"tool": "file_task", "args": {"kind": "owner_action", "title": title,
+        "summary": "The first release needs it, and only the owner holds the account.",
         "checklist": [{"name": name, "scope": scope,
             "how": "Create it as the setup plan describes",
             "encode": "base64 -i file | pbcopy",

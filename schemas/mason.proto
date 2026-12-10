@@ -1128,6 +1128,9 @@ message GraphEdge {
   uint64 to = 2;
   // Draw as an arc above the lane: another card of the same lane lies between the two ends.
   bool arc = 3;
+  // What the edge stands for: empty for a blocker (`--after`), "hold" for a file hold (the
+  // `to` task waits for `from` because both change a file; it lapses by itself).
+  string kind = 4;
 }
 
 // A heading over a run of slots.
@@ -1719,6 +1722,32 @@ message TaskDetailView {
   // approved in advance), "review" (they land without a wait) or "" (not MASON's own project).
   // Additive (#1714).
   string holds = 30;
+  // An owner-action task's checklist, one entry per item with its status now (#2249). Empty
+  // for any other task. Additive.
+  repeated OwnerActionItem owner_action = 31;
+}
+
+// One item of an owner-action task's checklist (#2249). Names only: an item never carries a
+// secret's value.
+message OwnerActionItem {
+  // The secret or variable name, or a short title for a step by hand.
+  string name = 1;
+  // "repo", "var", "env:<name>" or "manual" (a step by hand, never looked up).
+  string scope = 2;
+  // What to do, in words.
+  string how = 3;
+  // How the value must be encoded; empty when it is plain.
+  string encode = 4;
+  // How the owner can tell it worked.
+  string verify = 5;
+  // The owner ticked it by hand.
+  bool ticked = 6;
+  // "present", "missing", "cant_verify" or "ticked".
+  string status = 7;
+  // The status in words, for the owner.
+  string status_text = 8;
+  // The command that ticks it: "mason task tick <id> <name>".
+  string tick_command = 9;
 }
 
 // One phase of a suite in a test step's run: "wait" (for a slot or runner), "fail-first",
