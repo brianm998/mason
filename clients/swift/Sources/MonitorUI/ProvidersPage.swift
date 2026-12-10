@@ -177,7 +177,7 @@ struct ProviderDrop: DropDelegate {
     }
 }
 
-extension ProviderLevels {
+extension ProviderLevel {
     func color(_ theme: Theme) -> Color {
         switch tone {
         case .ok: return theme.ok

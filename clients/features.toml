@@ -932,8 +932,7 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.llm-routing]
 description = "The routing mode beside the policy on the LLM Providers page: Routing: <mode> with a picker (Preferred always, Preferred normally, Preferred, Fully balanced), hover help on what each mode does and how it combines with the policy, the daemon's refusal shown, and the order label saying it only breaks ties in Fully balanced"
 swift = "done"
-compose = "todo"
-compose_reason = "Task 2194 adds the Compose picker"
+compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
