@@ -3206,6 +3206,10 @@ public nonisolated struct Mason_V1_GraphEdge: Sendable {
   /// Draw as an arc above the lane: another card of the same lane lies between the two ends.
   public var arc: Bool = false
 
+  /// What the edge stands for: empty for a blocker (`--after`), "hold" for a file hold (the
+  /// `to` task waits for `from` because both change a file; it lapses by itself).
+  public var kind: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -4708,11 +4712,57 @@ public nonisolated struct Mason_V1_TaskDetailView: @unchecked Sendable {
     set {_uniqueStorage()._holds = newValue}
   }
 
+  /// An owner-action task's checklist, one entry per item with its status now (#2249). Empty
+  /// for any other task. Additive.
+  public var ownerAction: [Mason_V1_OwnerActionItem] {
+    get {_storage._ownerAction}
+    set {_uniqueStorage()._ownerAction = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// One item of an owner-action task's checklist (#2249). Names only: an item never carries a
+/// secret's value.
+public nonisolated struct Mason_V1_OwnerActionItem: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The secret or variable name, or a short title for a step by hand.
+  public var name: String = String()
+
+  /// "repo", "var", "env:<name>" or "manual" (a step by hand, never looked up).
+  public var scope: String = String()
+
+  /// What to do, in words.
+  public var how: String = String()
+
+  /// How the value must be encoded; empty when it is plain.
+  public var encode: String = String()
+
+  /// How the owner can tell it worked.
+  public var verify: String = String()
+
+  /// The owner ticked it by hand.
+  public var ticked: Bool = false
+
+  /// "present", "missing", "cant_verify" or "ticked".
+  public var status: String = String()
+
+  /// The status in words, for the owner.
+  public var statusText: String = String()
+
+  /// The command that ticks it: "mason task tick <id> <name>".
+  public var tickCommand: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// One phase of a suite in a test step's run: "wait" (for a slot or runner), "fail-first",
@@ -12492,7 +12542,7 @@ nonisolated extension Mason_V1_GraphNeed: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GraphEdge"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}from\0\u{1}to\0\u{1}arc\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}from\0\u{1}to\0\u{1}arc\0\u{1}kind\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12503,6 +12553,7 @@ nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._
       case 1: try { try decoder.decodeSingularUInt64Field(value: &self.from) }()
       case 2: try { try decoder.decodeSingularUInt64Field(value: &self.to) }()
       case 3: try { try decoder.decodeSingularBoolField(value: &self.arc) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.kind) }()
       default: break
       }
     }
@@ -12518,6 +12569,9 @@ nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._
     if self.arc != false {
       try visitor.visitSingularBoolField(value: self.arc, fieldNumber: 3)
     }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -12525,6 +12579,7 @@ nonisolated extension Mason_V1_GraphEdge: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.from != rhs.from {return false}
     if lhs.to != rhs.to {return false}
     if lhs.arc != rhs.arc {return false}
+    if lhs.kind != rhs.kind {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -14972,7 +15027,7 @@ nonisolated extension Mason_V1_DebtList: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskDetailView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0\u{3}protected_approval\0\u{1}holds\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0\u{3}protected_approval\0\u{1}holds\0\u{3}owner_action\0")
 
   fileprivate class _StorageClass {
     var _row: Mason_V1_TaskRow? = nil
@@ -15004,6 +15059,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
     var _stepPhases: [Mason_V1_StepPhase] = []
     var _protectedApproval: Bool = false
     var _holds: String = String()
+    var _ownerAction: [Mason_V1_OwnerActionItem] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -15043,6 +15099,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       _stepPhases = source._stepPhases
       _protectedApproval = source._protectedApproval
       _holds = source._holds
+      _ownerAction = source._ownerAction
     }
   }
 
@@ -15090,6 +15147,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         case 28: try { try decoder.decodeRepeatedMessageField(value: &_storage._stepPhases) }()
         case 29: try { try decoder.decodeSingularBoolField(value: &_storage._protectedApproval) }()
         case 30: try { try decoder.decodeSingularStringField(value: &_storage._holds) }()
+        case 31: try { try decoder.decodeRepeatedMessageField(value: &_storage._ownerAction) }()
         default: break
         }
       }
@@ -15189,6 +15247,9 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       if !_storage._holds.isEmpty {
         try visitor.visitSingularStringField(value: _storage._holds, fieldNumber: 30)
       }
+      if !_storage._ownerAction.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._ownerAction, fieldNumber: 31)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -15227,10 +15288,81 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         if _storage._stepPhases != rhs_storage._stepPhases {return false}
         if _storage._protectedApproval != rhs_storage._protectedApproval {return false}
         if _storage._holds != rhs_storage._holds {return false}
+        if _storage._ownerAction != rhs_storage._ownerAction {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_OwnerActionItem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".OwnerActionItem"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}scope\0\u{1}how\0\u{1}encode\0\u{1}verify\0\u{1}ticked\0\u{1}status\0\u{3}status_text\0\u{3}tick_command\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.scope) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.how) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.encode) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.verify) }()
+      case 6: try { try decoder.decodeSingularBoolField(value: &self.ticked) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.status) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self.statusText) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.tickCommand) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    if !self.scope.isEmpty {
+      try visitor.visitSingularStringField(value: self.scope, fieldNumber: 2)
+    }
+    if !self.how.isEmpty {
+      try visitor.visitSingularStringField(value: self.how, fieldNumber: 3)
+    }
+    if !self.encode.isEmpty {
+      try visitor.visitSingularStringField(value: self.encode, fieldNumber: 4)
+    }
+    if !self.verify.isEmpty {
+      try visitor.visitSingularStringField(value: self.verify, fieldNumber: 5)
+    }
+    if self.ticked != false {
+      try visitor.visitSingularBoolField(value: self.ticked, fieldNumber: 6)
+    }
+    if !self.status.isEmpty {
+      try visitor.visitSingularStringField(value: self.status, fieldNumber: 7)
+    }
+    if !self.statusText.isEmpty {
+      try visitor.visitSingularStringField(value: self.statusText, fieldNumber: 8)
+    }
+    if !self.tickCommand.isEmpty {
+      try visitor.visitSingularStringField(value: self.tickCommand, fieldNumber: 9)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_OwnerActionItem, rhs: Mason_V1_OwnerActionItem) -> Bool {
+    if lhs.name != rhs.name {return false}
+    if lhs.scope != rhs.scope {return false}
+    if lhs.how != rhs.how {return false}
+    if lhs.encode != rhs.encode {return false}
+    if lhs.verify != rhs.verify {return false}
+    if lhs.ticked != rhs.ticked {return false}
+    if lhs.status != rhs.status {return false}
+    if lhs.statusText != rhs.statusText {return false}
+    if lhs.tickCommand != rhs.tickCommand {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

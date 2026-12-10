@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector2D
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -13,50 +20,67 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layoutId
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 import mason.monitor.*
 import mason.v1.ProviderStatus
 
 /**
  * The Providers screen: the spend policy, one card per account in the owner's priority order
- * (drag the handle to reorder), a + to add one, and the tasks waiting at a provider limit.
+ * (drag a card by its handle to reorder), a + to add one, and the tasks waiting at a provider limit.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProvidersPage(model: MonitorModel) {
     val theme = LocalTheme.current
     LaunchedEffect(Unit) { model.refreshProviders() }
     val statuses = model.usage?.providers.orEmpty()
-    val cards = remember(statuses) { ProviderCards.ordered(statuses) }
+    val ordered = remember(statuses) { ProviderCards.ordered(statuses) }
     val waits = ProviderCards.waits(model.sidebar?.sections.orEmpty().flatMap { it.rows })
+    val drag = remember { ProviderDragState() }
+    // An order just sent is shown until the daemon's next list of cards arrives.
+    LaunchedEffect(statuses) { drag.pending = null }
+    val cards = ProviderDragState.shown(ordered, drag.pending)
     Scrolling(model) {
-        ProvidersHeader(model)
+        ProvidersHeader(model, cards.size)
         waits.forEach { ProviderWaitView(model, it, ProviderCards.anyAccepting(cards, it.account)) }
-        val heights = remember { mutableStateMapOf<String, Int>() }
-        val drag = remember { mutableStateOf<ProviderDrag?>(null) }
-        val names = cards.map { it.name }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val wide = maxWidth >= ProviderCardLayout.compactBelowDp.dp
-            val item: @Composable (Int, ProviderCard) -> Unit = { i, c ->
-                ProviderCardView(model, c, i, statuses.firstOrNull { it.name == c.name }, names, heights, drag, wide)
-            }
-            if (wide) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge),
-                    verticalArrangement = Arrangement.spacedBy(theme.spacingLarge),
-                    modifier = Modifier.testTag("providers:cards"),
-                ) { cards.forEachIndexed { i, c -> item(i, c) } }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.testTag("providers:cards")) {
-                    cards.forEachIndexed { i, c -> item(i, c) }
-                }
-            }
+            ProviderCardsFlow(model, cards, statuses, wide, drag)
         }
         if (cards.isEmpty()) Text("No providers yet. Press + to add one.", style = theme.body(color = theme.muted))
         model.providerNotice?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("providers:notice")) }
@@ -66,23 +90,49 @@ fun ProvidersPage(model: MonitorModel) {
     model.addProvider?.let { AddProviderDialog(model, it) }
 }
 
+/** The title, the drag hint and the page's controls; they wrap onto more lines when narrow. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ProvidersHeader(model: MonitorModel) {
+private fun ProvidersHeader(model: MonitorModel, cardCount: Int) {
     val theme = LocalTheme.current
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-        Text("LLM Providers", style = theme.title(), modifier = Modifier.weight(1f))
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(theme.spacing),
+        verticalArrangement = Arrangement.spacedBy(theme.spacingSmall),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("LLM Providers", style = theme.title(), modifier = Modifier.align(Alignment.CenterVertically))
+        if (model.canAct && cardCount >= 2) {
+            Text(
+                "Drag cards to change their priority", style = theme.small(),
+                modifier = Modifier.align(Alignment.CenterVertically).testTag("providers:drag-hint"),
+            )
+        }
+        Spacer(Modifier.weight(1f))
         if (model.providerPolicy.isNotEmpty()) {
-            HoverHelp(ProviderPolicy.help(model.providerPolicy)) {
-                Text(ProviderPolicy.header(model.providerPolicy), style = theme.body(), modifier = Modifier.testTag("providers:policy"))
+            Box(Modifier.align(Alignment.CenterVertically)) {
+                HoverHelp(ProviderPolicy.help(model.providerPolicy)) {
+                    Text(ProviderPolicy.header(model.providerPolicy), style = theme.body(), modifier = Modifier.testTag("providers:policy"))
+                }
             }
-            if (model.canAct) HoverHelp(ProviderPolicy.switchHelp(model.providerPolicy)) {
-                Pill(ProviderPolicy.switchLabel(model.providerPolicy), modifier = Modifier.testTag("providers:policy-switch")) {
-                    model.switchProviderPolicy(ProviderCards.otherPolicy(model.providerPolicy))
+            if (model.canAct) Box(Modifier.align(Alignment.CenterVertically)) {
+                HoverHelp(ProviderPolicy.switchHelp(model.providerPolicy)) {
+                    Pill(ProviderPolicy.switchLabel(model.providerPolicy), modifier = Modifier.testTag("providers:policy-switch")) {
+                        model.switchProviderPolicy(ProviderCards.otherPolicy(model.providerPolicy))
+                    }
                 }
             }
         }
-        if (model.providerRouting.isNotEmpty()) RoutingPicker(model)
-        if (model.canAct) Pill("+", modifier = Modifier.testTag("providers:add")) { model.openAddProvider() }
+        if (model.providerRouting.isNotEmpty()) {
+            Row(
+                Modifier.align(Alignment.CenterVertically),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
+            ) { RoutingPicker(model) }
+        }
+        if (model.canAct) {
+            Box(Modifier.align(Alignment.CenterVertically)) {
+                Pill("+", modifier = Modifier.testTag("providers:add")) { model.openAddProvider() }
+            }
+        }
     }
 }
 
@@ -126,73 +176,289 @@ private fun ProviderWaitView(model: MonitorModel, w: ProviderWaitRow, canMove: B
     }
 }
 
-/** The card being dragged and the place it would drop at. */
-internal data class ProviderDrag(val name: String, val from: Int, val to: Int)
+/**
+ * The card being dragged (task 2260): its place in the order, the slot it would land in, where the
+ * card's top-left and the pointer were (in the cards' coordinates) when the drag began, and how far
+ * the pointer has moved since.
+ */
+internal data class ProviderDrag(
+    val name: String, val from: Int, val to: Int,
+    val origin: Offset, val grab: Offset, val moved: Offset = Offset.Zero,
+) {
+    /** The pointer, in the cards' coordinates. */
+    val pointer: Offset get() = grab + moved
+}
 
-/** One account's card. The handle on its left drags it to a new place in the order. */
+/** A slot of the cards' layout, its strip included: left, top, width and height in pixels. */
+internal data class ProviderSlot(val x: Int, val y: Int, val width: Int, val height: Int) {
+    fun bounds() = CardBounds(x.toFloat(), y.toFloat(), (x + width).toFloat(), (y + height).toFloat())
+}
+
+/**
+ * The slots of cards [heights] tall (in slot order) laid out [columns] to a row, each [width] wide with
+ * a strip [strip] tall above it, [gapX] apart in a row and [gapY] between rows. A row is as tall as
+ * its tallest slot. The wide window gets rows of fixed-width cards, the narrow one a single column.
+ */
+internal fun providerSlots(heights: List<Int>, columns: Int, width: Int, gapX: Int, gapY: Int, strip: Int): List<ProviderSlot> {
+    val n = maxOf(1, columns)
+    val out = ArrayList<ProviderSlot>(heights.size)
+    var y = 0
+    heights.chunked(n).forEach { row ->
+        val rowHeight = row.maxOf { it + strip }
+        row.forEachIndexed { c, _ -> out += ProviderSlot(c * (width + gapX), y, width, rowHeight) }
+        y += rowHeight + gapY
+    }
+    return out
+}
+
+/** The drag of one card on the Providers page, the order just sent, and the frames the drag is tested against. */
+internal class ProviderDragState {
+    var drag by mutableStateOf<ProviderDrag?>(null)
+    var pending by mutableStateOf<List<String>?>(null)
+    /** The slots with the strips shown and the order not yet changed; the layout writes them during a drag. */
+    var slots: List<CardBounds> = emptyList()
+    var container: LayoutCoordinates? = null
+    val cards = HashMap<String, LayoutCoordinates>()
+
+    /** A drag on [name]'s handle began at [at] in [handle]'s coordinates. */
+    fun start(name: String, handle: LayoutCoordinates, at: Offset, names: List<String>) {
+        val box = container ?: return
+        val card = cards[name] ?: return
+        val from = names.indexOf(name)
+        if (from < 0 || !box.isAttached || !card.isAttached || !handle.isAttached) return
+        slots = emptyList()
+        drag = ProviderDrag(name, from, from, box.localPositionOf(card, Offset.Zero), box.localPositionOf(handle, at))
+    }
+
+    /** The pointer moved [by]: the card follows it, and the landing slot comes from the pointer against the slots. */
+    fun move(name: String, by: Offset) {
+        val d = drag?.takeIf { it.name == name } ?: return
+        val moved = d.moved + by
+        val p = d.grab + moved
+        drag = d.copy(moved = moved, to = ProviderOrder.dropIndex(slots, CardPoint(p.x, p.y), d.from))
+    }
+
+    /** The drag on [name] ended: the new order when it changed, else null. */
+    fun end(name: String, names: List<String>): List<String>? {
+        val d = drag?.takeIf { it.name == name } ?: return null
+        drag = null
+        val next = ProviderCards.move(names, d.from, d.to)
+        return next.takeIf { it != names }
+    }
+
+    /** Esc, or a gesture the system cancels: the card goes back and nothing changes. */
+    fun cancel() { drag = null }
+
+    companion object {
+        /** [ordered] in the order just sent while one is [pending] for the same cards. */
+        fun shown(ordered: List<ProviderCard>, pending: List<String>?): List<ProviderCard> {
+            if (pending == null || pending.toSet() != ordered.map { it.name }.toSet()) return ordered
+            val byName = ordered.associateBy { it.name }
+            return pending.mapNotNull { byName[it] }
+        }
+    }
+}
+
+/**
+ * The cards in slot order: rows on a wide window, one column on a narrow one. While a card is dragged
+ * every slot gets a strip above it, the dragged card follows the pointer above the others, a dotted
+ * placeholder of its size holds the slot it would land in, and the other cards slide to open it.
+ */
+@Composable
+private fun ProviderCardsFlow(
+    model: MonitorModel, cards: List<ProviderCard>, statuses: List<ProviderStatus>, wide: Boolean, state: ProviderDragState,
+) {
+    val theme = LocalTheme.current
+    val density = LocalDensity.current
+    val names = cards.map { it.name }
+    val currentNames by rememberUpdatedState(names)
+    val d = state.drag
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(d != null) { if (d != null) runCatching { focus.requestFocus() } }
+    val cardWidth = with(density) { ProviderCardLayout.widthDp.dp.roundToPx() }
+    val gapX = with(density) { (if (wide) theme.spacingLarge else theme.spacing).roundToPx() }
+    val gapY = gapX
+    val stripHeight = with(density) { 24.dp.roundToPx() }
+    Layout(
+        content = {
+            cards.forEachIndexed { i, c ->
+                key(c.name) {
+                    Box(
+                        Modifier.layoutId(c.name).animatePlacement(d?.name != c.name)
+                            .onGloballyPositioned { state.cards[c.name] = it }
+                            .zIndex(if (d?.name == c.name) 1f else 0f),
+                    ) {
+                        ProviderCardView(
+                            model, c, i, statuses.firstOrNull { it.name == c.name },
+                            dragging = d?.name == c.name,
+                            onDragStart = { coords, at -> state.start(c.name, coords, at, currentNames) },
+                            onDrag = { by -> state.move(c.name, by) },
+                            onDragEnd = { state.end(c.name, currentNames)?.let { next -> state.pending = next; model.orderProviders(next) } },
+                            onDragCancel = { state.cancel() },
+                        )
+                    }
+                }
+            }
+            if (d != null) {
+                cards.indices.forEach { i -> key("strip:$i") { DropStrip(i, d, Modifier.layoutId("strip:$i").animatePlacement(true)) } }
+                key("placeholder") { ProviderPlaceholder(Modifier.layoutId("placeholder").animatePlacement(true)) }
+            }
+        },
+        modifier = Modifier.fillMaxWidth().testTag("providers:cards")
+            .onGloballyPositioned { state.container = it }
+            .focusRequester(focus)
+            .onPreviewKeyEvent {
+                if (it.key == Key.Escape && it.type == KeyEventType.KeyDown && state.drag != null) { state.cancel(); true } else false
+            }
+            .focusable(enabled = d != null),
+    ) { measurables, constraints ->
+        val maxW = constraints.maxWidth
+        val w = if (wide) minOf(cardWidth, maxW) else maxW
+        val columns = if (wide) maxOf(1, (maxW + gapX) / (w + gapX)) else 1
+        val byId = measurables.associateBy { it.layoutId }
+        val placed = names.associateWith { n -> byId[n]!!.measure(Constraints.fixedWidth(w)) }
+        val heights = names.map { placed.getValue(it).height }
+        val strip = if (d != null) stripHeight else 0
+        val order = if (d != null) ProviderCards.move(names, d.from, d.to) else names
+        if (d != null) state.slots = providerSlots(heights, columns, w, gapX, gapY, strip).map { it.bounds() }
+        val slots = providerSlots(order.map { placed.getValue(it).height }, columns, w, gapX, gapY, strip)
+        val strips = if (d != null) names.indices.map { i -> byId["strip:$i"]?.measure(Constraints.fixed(w, strip)) } else emptyList()
+        val dragged = d?.let { placed[it.name] }
+        val holder = if (d != null && dragged != null) byId["placeholder"]?.measure(Constraints.fixed(dragged.width, dragged.height)) else null
+        val height = slots.maxOfOrNull { it.y + it.height } ?: 0
+        layout(maxW, height) {
+            order.forEachIndexed { s, n ->
+                val slot = slots[s]
+                if (d != null && n == d.name) holder?.place(slot.x, slot.y + strip) else placed.getValue(n).place(slot.x, slot.y + strip)
+                strips.getOrNull(s)?.place(slot.x, slot.y)
+            }
+            if (d != null && dragged != null) {
+                val at = d.origin + d.moved
+                dragged.place(IntOffset(at.x.roundToInt(), at.y.roundToInt()), zIndex = 1f)
+            }
+        }
+    }
+}
+
+/** The strip above a slot while a card is dragged: green above the landing slot, with the drop's label in white once it moves. */
+@Composable
+private fun DropStrip(index: Int, d: ProviderDrag, modifier: Modifier) {
+    val theme = LocalTheme.current
+    val s = ProviderOrder.stripState(index, d.from, d.to)
+    Box(
+        modifier.testTag("providers:strip:$index").semantics(mergeDescendants = true) {}
+            .background(if (s.highlighted) theme.ok else theme.border.copy(alpha = 0.35f), RoundedCornerShape(theme.radius)),
+        contentAlignment = Alignment.Center,
+    ) {
+        s.text?.let { Text(it, style = theme.small(FontWeight.SemiBold, Color.White)) }
+    }
+}
+
+/** The empty slot the dragged card will land in: a dotted outline of the card's size. */
+@Composable
+private fun ProviderPlaceholder(modifier: Modifier) {
+    val theme = LocalTheme.current
+    Box(
+        modifier.testTag("providers:placeholder").drawBehind {
+            val r = theme.radius.toPx()
+            drawRoundRect(
+                color = theme.muted, cornerRadius = CornerRadius(r, r),
+                style = Stroke(width = 2.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))),
+            )
+        },
+    )
+}
+
+/**
+ * Moves the element to each new place in its parent with a spring instead of a jump. When [enabled]
+ * is false (the dragged card, which follows the pointer) it goes straight there, and slides from
+ * its last place once enabled again.
+ */
+private fun Modifier.animatePlacement(enabled: Boolean): Modifier = composed {
+    val scope = rememberCoroutineScope()
+    val on by rememberUpdatedState(enabled)
+    val holder = remember { PlacementAnimation() }
+    onPlaced { holder.target = it.positionInParent().let { p -> IntOffset(p.x.roundToInt(), p.y.roundToInt()) } }
+        .offset {
+            val t = holder.target ?: return@offset IntOffset.Zero
+            if (!on) {
+                holder.anim = null
+                holder.last = t
+                return@offset IntOffset.Zero
+            }
+            val a = holder.anim ?: Animatable(holder.last ?: t, IntOffset.VectorConverter).also { holder.anim = it }
+            if (a.targetValue != t) scope.launch { a.animateTo(t, spring(stiffness = Spring.StiffnessMediumLow)) }
+            a.value - t
+        }
+}
+
+private class PlacementAnimation {
+    /** The place in the parent, as state so that a new place re-runs the offset. */
+    var target by mutableStateOf<IntOffset?>(null)
+    var last: IntOffset? = null
+    var anim: Animatable<IntOffset, AnimationVector2D>? = null
+}
+
+/**
+ * One account's card. The ≡ handle in its top-left corner is the only place a drag starts; it is
+ * shown only to an owner who can act. Every text wraps; the card grows taller as needed.
+ */
 @Composable
 private fun ProviderCardView(
-    model: MonitorModel, card: ProviderCard, index: Int, status: ProviderStatus?, names: List<String>,
-    heights: MutableMap<String, Int>, dragState: MutableState<ProviderDrag?>, wide: Boolean,
+    model: MonitorModel, card: ProviderCard, index: Int, status: ProviderStatus?, dragging: Boolean,
+    onDragStart: (LayoutCoordinates, Offset) -> Unit, onDrag: (Offset) -> Unit, onDragEnd: () -> Unit, onDragCancel: () -> Unit,
 ) {
     val theme = LocalTheme.current
     var expanded by remember { mutableStateOf(false) }
-    var drag by remember { mutableStateOf(0f) }
-    val currentNames by rememberUpdatedState(names)
     val level = status?.level.orEmpty()
     val band = when (ProviderLevels.tone(level)) {
         LevelTone.OK -> theme.ok
         LevelTone.WARN, LevelTone.BAD -> theme.attention
         LevelTone.MUTED -> theme.muted
     }
-    val sizeMod = if (wide) Modifier.width(ProviderCardLayout.widthDp.dp) else Modifier.fillMaxWidth()
-    val dragging = dragState.value
+    val start by rememberUpdatedState(onDragStart)
+    val step by rememberUpdatedState(onDrag)
+    val end by rememberUpdatedState(onDragEnd)
+    val cancel by rememberUpdatedState(onDragCancel)
+    val shape = RoundedCornerShape(theme.radius)
     Column(
-        sizeMod.background(theme.surface, RoundedCornerShape(theme.radius))
-            .onSizeChanged { heights[card.name] = if (wide) it.width + 16 else it.height }
+        Modifier.fillMaxWidth()
+            .then(if (dragging) Modifier.shadow(8.dp, shape) else Modifier)
+            .background(theme.surface, shape)
             .testTag("provider-card:${card.name}"),
     ) {
         Box(Modifier.fillMaxWidth().height(4.dp).background(band).testTag("providers:band:${card.name}"))
         Column(Modifier.padding(theme.spacing), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-            Text(
-                ProviderOrder.label(index), style = theme.small(FontWeight.SemiBold, theme.accent),
-                modifier = Modifier.testTag("providers:order:${card.name}"),
-            )
-            if (dragging != null && dragging.to == index && dragging.from != index) {
-                ProviderOrder.dragLabel(dragging.from, dragging.to)?.let {
-                    Text(it, style = theme.small(FontWeight.SemiBold, theme.attention), modifier = Modifier.testTag("providers:drag-status"))
-                }
-            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
                 if (model.canAct) {
+                    var handle by remember { mutableStateOf<LayoutCoordinates?>(null) }
                     Text(
-                        "≡", style = theme.body(color = theme.muted),
-                        modifier = Modifier.testTag("providers:handle:${card.name}").pointerInput(card.name) {
-                            detectDragGestures(
-                                onDragStart = { drag = 0f },
-                                onDragEnd = {
-                                    val ns = currentNames
-                                    val from = ns.indexOf(card.name)
-                                    val to = dropIndex(ns, from, drag) { heights[it] ?: 0 }
-                                    drag = 0f
-                                    dragState.value = null
-                                    val next = ProviderCards.move(ns, from, to)
-                                    if (next != ns) model.orderProviders(next)
-                                },
-                                onDragCancel = { drag = 0f; dragState.value = null },
-                            ) { change, amount ->
-                                change.consume()
-                                drag += if (wide) amount.x else amount.y
-                                val ns = currentNames
-                                val from = ns.indexOf(card.name)
-                                dragState.value = ProviderDrag(card.name, from, dropIndex(ns, from, drag) { heights[it] ?: 0 })
-                            }
-                        },
+                        "≡", style = theme.title(color = theme.muted),
+                        modifier = Modifier.testTag("providers:handle:${card.name}")
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .onGloballyPositioned { handle = it }
+                            .pointerInput(card.name) {
+                                detectDragGestures(
+                                    onDragStart = { at -> handle?.let { start(it, at) } },
+                                    onDragEnd = { end() },
+                                    onDragCancel = { cancel() },
+                                ) { change, amount ->
+                                    change.consume()
+                                    step(amount)
+                                }
+                            },
                     )
                 }
                 Text(
+                    ProviderOrder.label(index), style = theme.small(FontWeight.SemiBold, theme.accent),
+                    modifier = Modifier.testTag("providers:order:${card.name}"),
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                Text(
                     (if (status != null) ProviderUsage.heading(status) else card.name),
-                    style = theme.body(), fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+                    style = theme.body(), fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f).testTag("providers:heading:${card.name}"),
                 )
                 Text(ProviderLevels.symbol(level), style = theme.body(color = band), modifier = Modifier.testTag("providers:level:${card.name}"))
                 if (model.canAct) {
@@ -259,7 +525,8 @@ private fun HoverHelp(text: String, content: @Composable () -> Unit) {
     ) { content() }
 }
 
-/** The tasks this account serves now: each opens its task; those waiting at the gate are muted. */
+/** The tasks this account serves now: each opens its task; those waiting at the gate are muted. Their text wraps. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ServingList(model: MonitorModel, name: String, status: ProviderStatus) {
     val theme = LocalTheme.current
@@ -269,24 +536,18 @@ private fun ServingList(model: MonitorModel, name: String, status: ProviderStatu
     ProviderServing.lines(status, now).forEach { l ->
         // A task waiting at the gate is drawn faded: admitted to this account, not running yet.
         val fade = if (l.waiting) Modifier.alpha(0.55f) else Modifier
-        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = fade.testTag("providers:serving:$name:${l.task}")) {
-            Link(l.link, theme.small(), Modifier.weight(1f, fill = false)) { model.go(Page.Task(l.task)) }
-            if (l.detail.isNotEmpty()) Text(l.detail, style = theme.small(color = theme.muted), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = fade.testTag("providers:serving:$name:${l.task}")) {
+            ProviderTaskLink(l.link, theme.small()) { model.go(Page.Task(l.task)) }
+            if (l.detail.isNotEmpty()) Text(l.detail, style = theme.small(color = theme.muted))
         }
     }
 }
 
-/** Where a card at [from], dragged by [dy] pixels, is dropped: the place whose cards it has passed. */
-internal fun dropIndex(names: List<String>, from: Int, dy: Float, height: (String) -> Int): Int {
-    if (from !in names.indices) return from
-    var to = from
-    var left = dy
-    if (dy > 0) {
-        while (to + 1 < names.size && left > height(names[to + 1]) / 2f) { left -= height(names[to + 1]); to++ }
-    } else {
-        while (to > 0 && -left > height(names[to - 1]) / 2f) { left += height(names[to - 1]); to-- }
-    }
-    return to
+/** [Link] for a card: the same look, but the text wraps instead of ending in "…". The shared [Link] is unchanged. */
+@Composable
+private fun ProviderTaskLink(text: String, style: TextStyle, onClick: () -> Unit) {
+    val theme = LocalTheme.current
+    Text(text, style = theme.linked(style), modifier = Modifier.pointingHand().clickable(onClick = onClick))
 }
 
 /** The + dialog. */

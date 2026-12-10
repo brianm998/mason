@@ -148,6 +148,46 @@ min_tests = 1
 level = "check"
 uses = { test-suite = 1 }
 
+# The light checks for client changes (#2237): a change under clients/swift or clients/compose had no
+# `build` or `unit` suite, so `run_check build` selected nothing, the submit gate ran only fmt and
+# clippy, and the first compile of the Swift or Kotlin code was the test step. Same keys as cargo-build
+# and cargo-unit: level "check" is bound to nothing, so no test step or landing runs them.
+[suite.swift-build]
+check = "build"
+command = "cd clients/swift && swift build --build-tests"
+parser = "xctest"
+min_tests = 0
+level = "check"
+runs_on = "macos-latest"
+uses = { compile = 1 }
+
+[suite.swift-unit]
+check = "unit"
+command = "cd clients/swift && swift test --filter MonitorCoreTests"
+parser = "xctest"
+min_tests = 1
+level = "check"
+runs_on = "macos-latest"
+uses = { test-suite = 1 }
+
+[suite.compose-build]
+check = "build"
+command = "cd clients/compose && gradle testClasses --console=plain"
+parser = "junit"
+min_tests = 0
+level = "check"
+uses = { compile = 1 }
+
+# The core module's tests, read from Gradle's JUnit XML as compose-clients reads them.
+[suite.compose-unit]
+check = "unit"
+command = '''cd clients/compose && gradle :core:cleanTest :core:test --console=plain; rc=$?; mkdir -p build; { echo '<testsuites>'; for f in core/build/test-results/test/TEST-*.xml; do [ -f "$f" ] && sed '1{/^<?xml/d;}' "$f"; done; echo '</testsuites>'; } > build/mason-test-results-core.xml; exit $rc'''
+parser = "junit"
+results_file = "clients/compose/build/mason-test-results-core.xml"
+min_tests = 1
+level = "check"
+uses = { test-suite = 1 }
+
 [suite.swift-clients]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
 ci_jobs = ["monitor-swift"]
@@ -297,11 +337,11 @@ when = ["development", "test_step"]
 "Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards"]
-"clients/swift/**" = ["swift-clients", "guards"]
-"clients/compose/**" = ["compose-clients", "guards"]
-"clients/features.toml" = ["cargo-workspace", "swift-clients", "compose-clients"]
-"clients/tokens.toml" = ["cargo-workspace", "swift-clients", "compose-clients"]
-"schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients"]
+"clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit"]
+"clients/compose/**" = ["compose-clients", "guards", "compose-build", "compose-unit"]
+"clients/features.toml" = ["cargo-workspace", "swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
+"clients/tokens.toml" = ["cargo-workspace", "swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
+"schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
 "docs/**" = ["cargo-workspace"]
 "**/*.md" = ["cargo-workspace"]
 # Paths that used to run every suite whole (s685, decision 0678). Each choice follows what reads the

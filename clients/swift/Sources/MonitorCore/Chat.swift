@@ -286,9 +286,65 @@ public enum ChatMarkdown {
     }
 }
 
+// MARK: following the transcript
+
+/// Whether the transcript follows new content (s2294). It follows while the owner is at the
+/// bottom; only a scroll the owner makes up, away from the bottom, stops it, and a change in the
+/// content's size never does. While it does not follow, new content shows a Jump to latest button.
+/// The view reports what it measures; this decides, so the rule needs no screen to test.
+public struct ChatFollow: Equatable, Sendable {
+    /// How near the bottom (pt) still counts as at the bottom.
+    public static let threshold: Double = 24
+
+    public private(set) var pinned = true
+    /// New content arrived while the owner was scrolled up.
+    public private(set) var showsJump = false
+    private var lastOffset: Double?
+    private var lastContent: Double?
+
+    public init() {}
+
+    /// The scroll view measured `offset` (from the content's top), the content's height and the
+    /// viewport's. A report whose content height changed is the content moving, not the owner, so
+    /// it decides nothing; so is one that moved down (a scroll to the bottom). Only moving up out
+    /// of the threshold unpins, and coming back within it pins again.
+    public mutating func scrolled(offset: Double, content: Double, viewport: Double) {
+        defer { lastOffset = offset; lastContent = content }
+        guard let lo = lastOffset, let lc = lastContent, lc == content, lo != offset else { return }
+        let fromBottom = content - viewport - offset
+        if fromBottom <= Self.threshold {
+            pinned = true
+            showsJump = false
+        } else if offset < lo {
+            pinned = false
+        }
+    }
+
+    /// Content changed (messages, live text, the working indicator, the queue, a row that grew).
+    /// `scroll`: go to the bottom now. `showJump`: the owner is scrolled up, offer the button.
+    @discardableResult
+    public mutating func contentChanged() -> (scroll: Bool, showJump: Bool) {
+        if pinned { return (true, false) }
+        showsJump = true
+        return (false, true)
+    }
+
+    /// The owner sent (or queued) a message: always go to the bottom and follow. True: scroll.
+    @discardableResult
+    public mutating func sent() -> Bool {
+        pinned = true
+        showsJump = false
+        return true
+    }
+
+    /// Jump to latest was pressed: the same as sending.
+    @discardableResult
+    public mutating func jumped() -> Bool { sent() }
+}
+
 // MARK: composer
 
-/// The text field's rules: queued messages, the paste-to-fence rule, recall.
+/// The text field's rules: queued messages, the paste-to-fence rule, Up/Down history.
 public struct ChatComposer: Equatable, Sendable {
     public struct Queued: Equatable, Sendable, Identifiable {
         public var id: UInt64
@@ -297,9 +353,14 @@ public struct ChatComposer: Equatable, Sendable {
 
     public var draft = ""
     public private(set) var queued: [Queued] = []
-    public private(set) var lastSent = ""
+    /// How many messages the owner has sent or queued since the dialog opened (the transcript
+    /// jumps to the bottom on each).
+    public private(set) var submitted = 0
     /// The draft as it was before the last paste was fenced, while the owner can undo it.
     public private(set) var unfenced: String?
+    /// Where Up/Down stand in the history, and the entry they put in the draft.
+    private var historyIndex: Int?
+    private var recalled: String?
     private var nextId: UInt64 = 1
 
     public init() {}
@@ -313,7 +374,9 @@ public struct ChatComposer: Equatable, Sendable {
         guard !t.isEmpty else { return nil }
         draft = ""
         unfenced = nil
-        lastSent = t
+        historyIndex = nil
+        recalled = nil
+        submitted += 1
         if working {
             queued.append(Queued(id: nextId, text: t))
             nextId += 1
@@ -330,11 +393,57 @@ public struct ChatComposer: Equatable, Sendable {
     public mutating func removeQueued(_ id: UInt64) { queued.removeAll { $0.id == id } }
     public mutating func clearQueue() { queued = [] }
 
-    /// Up in an empty composer brings back the last message. True when it did.
+    /// What Up walks through, newest first: the session's `owner` messages (from the transcript,
+    /// so a reopened dialog has them) and then the messages still queued, with consecutive
+    /// duplicates removed.
+    public func history(_ messages: [ChatMessage]) -> [String] {
+        let all = messages.filter(\.isOwner).map(\.text) + queued.map(\.text)
+        var out: [String] = []
+        for t in all.reversed() where !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if out.last != t { out.append(t) }
+        }
+        return out
+    }
+
+    /// Whether the draft is an entry Up or Down put there and the owner has not edited.
+    private var onRecalled: Bool { historyIndex != nil && recalled == draft }
+
+    /// Up: in an empty draft, or one still holding an unedited recalled entry, the next older
+    /// entry. True when it moved (the key is handled); false leaves the cursor to move.
     @discardableResult
-    public mutating func recall() -> Bool {
-        guard draft.isEmpty, !lastSent.isEmpty else { return false }
-        draft = lastSent
+    public mutating func historyUp(_ messages: [ChatMessage]) -> Bool {
+        let h = history(messages)
+        let next: Int
+        if onRecalled, let i = historyIndex {
+            next = i + 1
+        } else if draft.isEmpty {
+            next = 0
+        } else {
+            return false
+        }
+        guard next < h.count else { return onRecalled }
+        historyIndex = next
+        recalled = h[next]
+        draft = h[next]
+        return true
+    }
+
+    /// Down: the next newer entry; past the newest, an empty draft. Only on an unedited recalled
+    /// entry; otherwise false, and the cursor moves.
+    @discardableResult
+    public mutating func historyDown(_ messages: [ChatMessage]) -> Bool {
+        guard onRecalled, let i = historyIndex else { return false }
+        let h = history(messages)
+        if i == 0 || h.isEmpty {
+            historyIndex = nil
+            recalled = nil
+            draft = ""
+            return true
+        }
+        let next = min(i - 1, h.count - 1)
+        historyIndex = next
+        recalled = h[next]
+        draft = h[next]
         return true
     }
 

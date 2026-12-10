@@ -2918,24 +2918,52 @@ fn gate_suites(def: &mason_definition::Definition, step: &mason_definition::Step
         .collect()
 }
 
-/// The test step's own suites among `names`, as a view for the gate. `None` when it has none.
-fn gate_view(dev: &DevSuites, names: &[String]) -> Option<DevSuites> {
-    let suites: Vec<String> = dev
+/// The suites the gate runs among `names`, as a view: the test step's own, and the project's
+/// `build` and `unit` check suites (#2237; their level is bound to nothing, so the view binds them
+/// to development under a level of their own, as `check_view` does). `None` when it has none.
+fn gate_view(
+    def: &Arc<mason_definition::Definition>,
+    dev: &DevSuites,
+    names: &[String],
+) -> Option<(Arc<mason_definition::Definition>, DevSuites)> {
+    const LEVEL: &str = "run-check-gate";
+    let mut suites: Vec<String> = dev
         .step
         .suites
         .iter()
         .filter(|s| names.contains(s))
         .cloned()
         .collect();
+    let mut def = def.as_ref().clone();
+    let mut bound = false;
+    for s in def.testing.suites.iter_mut() {
+        if matches!(s.check.as_deref(), Some("build" | "unit"))
+            && names.contains(&s.name)
+            && !suites.contains(&s.name)
+        {
+            s.level = LEVEL.into();
+            suites.push(s.name.clone());
+            bound = true;
+        }
+    }
     if suites.is_empty() {
         return None;
     }
+    if bound {
+        def.testing.bindings.push(mason_testing::Binding {
+            level: LEVEL.into(),
+            when: [mason_testing::When::Development].into_iter().collect(),
+        });
+    }
     let mut step = dev.step.clone();
     step.suites = suites;
-    Some(DevSuites {
-        step,
-        base_ref: dev.base_ref.clone(),
-    })
+    Some((
+        Arc::new(def),
+        DevSuites {
+            step,
+            base_ref: dev.base_ref.clone(),
+        },
+    ))
 }
 
 /// What the submit gate decided about a submitted change.
@@ -3077,8 +3105,8 @@ impl TestChecks {
                 Some((d, v)) => (d, Some(v)),
                 None => return CheckRun::Unknown,
             },
-            (None, Some(names)) => match gate_view(dev_in, names) {
-                Some(v) => (def, Some(v)),
+            (None, Some(names)) => match gate_view(&def, dev_in, names) {
+                Some((d, v)) => (d, Some(v)),
                 None => return CheckRun::Unknown,
             },
             (None, None) => (def, None),
@@ -7468,6 +7496,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 crate::skills::record(&task_dir, run.0, name);
             }
             crate::edits::record(&task_dir, run.0, ev);
+            crate::toolerrors::record(&task_dir.join(crate::toolerrors::FILE), run.0, ev);
             if !alt {
                 d.progress_agent_event(run, ev);
                 // What a resume after a long wait wrote and read (#1525).

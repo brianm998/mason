@@ -295,20 +295,52 @@ pub(crate) fn with_project_test(suite: &Suite, test: Option<&str>) -> Result<Sui
             suite.name
         ));
     };
-    s.command = s.command.replace(KEY, t);
-    s.build = s.build.map(|b| b.replace(KEY, t));
-    s.rerun = s.rerun.map(|b| b.replace(KEY, t));
-    s.skip = s.skip.map(|b| b.replace(KEY, t));
-    s.fast_command = s.fast_command.map(|b| b.replace(KEY, t));
-    s.shard_command = s.shard_command.map(|b| b.replace(KEY, t));
     // A development command lists packages itself (`-p a -p b`); `--workspace` would override
     // that list, so the project's test command goes in without it (its prefix, such as the
     // owner's CARGO_TARGET_DIR, stays).
     let narrow = t.replace(" --workspace", "");
+    // A suite narrowed before this fill (a landing batch's `narrow_for_batch_plus`) carries the
+    // expanded `dev_command`/`dev_build` in `command`/`build`: they get the narrow form too, or
+    // each `-p` group would run the whole workspace (decision 2062). `rerun` names its tests
+    // exactly and keeps the whole form, so it finds them in any package.
+    let whole_or_narrow = if s.narrowed { narrow.as_str() } else { t };
+    s.command = s.command.replace(KEY, whole_or_narrow);
+    s.build = s.build.map(|b| b.replace(KEY, whole_or_narrow));
+    s.rerun = s.rerun.map(|b| b.replace(KEY, t));
+    s.skip = s.skip.map(|b| b.replace(KEY, t));
+    s.fast_command = s.fast_command.map(|b| b.replace(KEY, t));
+    s.shard_command = s.shard_command.map(|b| b.replace(KEY, t));
     s.dev_command = s.dev_command.map(|b| b.replace(KEY, &narrow));
     s.dev_shard_command = s.dev_shard_command.map(|b| b.replace(KEY, &narrow));
     s.dev_build = s.dev_build.map(|b| b.replace(KEY, &narrow));
     Ok(s)
+}
+
+/// Why a narrowed suite must not run as it is: its final `command` or `build` names a `-p`
+/// group and still says `--workspace`, which overrides the group so each one runs the whole
+/// workspace (decision 2062). `None` when it is fine to run.
+pub(crate) fn workspace_widens_groups(s: &Suite) -> Option<String> {
+    if !s.narrowed {
+        return None;
+    }
+    let widens = |c: &str| {
+        let words: Vec<&str> = c.split_whitespace().collect();
+        words.contains(&"--workspace")
+            && words
+                .iter()
+                .any(|w| *w == "-p" || *w == "--package" || w.starts_with("--package="))
+    };
+    let which = if widens(&s.command) {
+        "command"
+    } else if s.build.as_deref().is_some_and(widens) {
+        "build"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{}: refused: the narrowed {which} names -p groups but still says --workspace, which would run the whole workspace once per group",
+        s.name
+    ))
 }
 
 // ---- running commands ------------------------------------------------------
@@ -3438,6 +3470,16 @@ fn run_suite(
     } else {
         suite
     };
+    // A narrowed suite whose `--workspace` would override its `-p` groups is refused, not run
+    // once per group over the whole workspace (decision 2062).
+    if let Some(why) = workspace_widens_groups(suite) {
+        tracing::warn!(suite = %suite.name, "{why}");
+        return SuiteRun::Done {
+            outcome: SuiteOutcome::Failed,
+            results: None,
+            notes: vec![why],
+        };
+    }
     // What an earlier round of this task proved, when nothing since touches the suite (#677).
     let def_hash = suite_def_hash(def, orig_suite);
     let adopted = adopt_earlier_green(who, c_repo, def, orig_suite, tree);
@@ -5281,6 +5323,10 @@ pub fn narrow_for_batch(
     narrow_for_batch_plus(def, suite, wt, base, &[], None)
 }
 
+/// Starts the `Err` of [`narrow_for_batch_plus`] that says the suite has nothing to run for the
+/// batch: the rest of the text is the note to record.
+pub const BATCH_NOT_RUN: &str = "not run: ";
+
 /// [`narrow_for_batch`], running the target groups `extra` too: the red tests of a ticketed
 /// red full test (s1323). A suite whose `dev_command` takes no target groups cannot run them,
 /// so it runs whole.
@@ -5316,7 +5362,28 @@ pub fn narrow_for_batch_plus(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n");
-    let mut n = crate::scope::narrow_for(wt, &paths, crate::scope::wants_tests(dc), true, &named)?;
+    // A union whose only cargo-mapped paths are new stage, decision and exit files adds no smoke
+    // set, and when no test reads them the suite is not run at landing (decision 2056). Red
+    // tests to re-run (`extra`) keep today's behaviour.
+    let own_only = extra.is_empty()
+        && crate::scope::wants_tests(dc)
+        && crate::scope::only_new_own_files_since(wt, Some(base), &paths);
+    let mut n = match crate::scope::narrow_for(
+        wt,
+        &paths,
+        crate::scope::wants_tests(dc),
+        !own_only,
+        &named,
+    ) {
+        Ok(n) => n,
+        Err(why) if own_only && why == "no test target reads what changed" => {
+            return Err(format!(
+                "{BATCH_NOT_RUN}{}: only new stage/exit files and client paths changed; not run at landing; the nightly full test runs it",
+                suite.name
+            ));
+        }
+        Err(why) => return Err(why),
+    };
     if !extra.is_empty() {
         let crate::scope::Narrow::Targets(runs) = &mut n else {
             return Err(
@@ -10986,6 +11053,118 @@ mod narrow_batch_tests {
             "{}",
             s.command
         );
+    }
+
+    /// The cargo-workspace suite with this repository's own templates (.mason/mason.toml).
+    fn real_suite() -> Suite {
+        let run = r#"--config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time"#;
+        let mut s = Suite::new(
+            "cargo-workspace",
+            &format!(r#"RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" {{project_test}} {run}"#),
+            ParserKind::Tap,
+        );
+        s.build = Some("{project_test} --no-run".into());
+        s.rerun = Some("{project_test} -- --exact {tests}".into());
+        s.dev_command = Some(format!(
+            r#": {{packages}}; RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" {{project_test}} {{tests_for_change}} {run}"#
+        ));
+        s.dev_build = Some(": {packages}; {project_test} {tests_for_change} --no-run".into());
+        s.dev_shard_command = Some(format!(
+            r#"RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" python3 -I scripts/test-shard.py -- {{project_test}} {{tests_for_change}} {run}"#
+        ));
+        s
+    }
+
+    const PROJECT_TEST: &str = "cargo test --workspace --no-fail-fast --target-dir X";
+
+    /// `real_suite` narrowed to the batch `base..HEAD` plus `extra`, then filled as `run_suite`
+    /// fills it; asserts no command left carries `--workspace` and each names every group.
+    fn narrowed_then_filled(d: &Path, b: &str, extra: &[String], groups: &[&str]) -> Suite {
+        let (s, _) =
+            narrow_for_batch_plus(&Definition::empty(), &real_suite(), d, b, extra, None).unwrap();
+        let s = with_project_test(&s, Some(PROJECT_TEST)).unwrap();
+        let mut cmds = vec![("command", s.command.clone())];
+        cmds.extend(s.build.clone().map(|b| ("build", b)));
+        cmds.extend(
+            s.dev_shard_command
+                .clone()
+                .map(|c| ("dev_shard_command", c)),
+        );
+        for (what, c) in &cmds {
+            assert!(!c.contains("--workspace"), "{what}: {c}");
+            assert!(c.contains("--target-dir X"), "{what}: {c}");
+            for g in groups {
+                assert!(c.contains(g), "{what} lacks `{g}`: {c}");
+            }
+        }
+        // A rerun names its tests exactly and keeps the whole form.
+        assert!(s.rerun.as_deref().unwrap().contains("--workspace"));
+        assert_eq!(workspace_widens_groups(&s), None);
+        s
+    }
+
+    #[test]
+    fn s2287_a_narrowed_batch_of_two_package_groups_has_no_workspace_after_the_fill() {
+        let d = repo();
+        let b = base(d.path());
+        commit(d.path(), "crates/a/src/lib.rs");
+        commit(d.path(), "crates/b/src/lib.rs");
+        let s = narrowed_then_filled(d.path(), &b, &[], &["-p a", "-p b"]);
+        assert!(s.dev_shard_command.is_some(), "whole packages shard");
+    }
+
+    #[test]
+    fn s2287_a_narrowed_lib_group_has_no_workspace_after_the_fill() {
+        let d = repo();
+        let b = base(d.path());
+        commit(d.path(), "crates/a/src/lib.rs");
+        narrowed_then_filled(d.path(), &b, &["-p b --lib".to_string()], &["-p b --lib"]);
+    }
+
+    #[test]
+    fn s2287_a_narrowed_filtered_test_group_has_no_workspace_after_the_fill() {
+        let d = repo();
+        let b = base(d.path());
+        commit(d.path(), "crates/a/src/lib.rs");
+        let s = narrowed_then_filled(
+            d.path(),
+            &b,
+            &["-p b --test it -- filter::".to_string()],
+            &["-p b --test it"],
+        );
+        // The build builds the target; the command also filters it.
+        assert!(s.command.contains("filter::"), "{}", s.command);
+    }
+
+    #[test]
+    fn s2287_a_whole_suite_keeps_workspace_after_the_fill() {
+        let s = with_project_test(&real_suite(), Some(PROJECT_TEST)).unwrap();
+        assert!(s.command.contains("--workspace"), "{}", s.command);
+        assert!(s.build.unwrap().contains("--workspace"));
+    }
+
+    #[test]
+    fn s2287_a_narrowed_suite_with_workspace_and_a_group_is_refused() {
+        let mut s = Suite::new(
+            "cargo-workspace",
+            "cargo test --workspace -p a",
+            ParserKind::Tap,
+        );
+        s.narrowed = true;
+        let why = workspace_widens_groups(&s).expect("refused");
+        assert!(why.contains("cargo-workspace"), "{why}");
+        assert!(why.contains("--workspace"), "{why}");
+        assert!(why.contains("command"), "{why}");
+        // The build alone is refused too.
+        s.command = "cargo test -p a".into();
+        s.build = Some("cargo test --workspace -p a --no-run".into());
+        assert!(workspace_widens_groups(&s).unwrap().contains("build"));
+        // A whole suite's `--workspace` and a narrowed one without it are fine.
+        s.build = Some("cargo test -p a --no-run".into());
+        assert_eq!(workspace_widens_groups(&s), None);
+        s.narrowed = false;
+        s.command = "cargo test --workspace -p a".into();
+        assert_eq!(workspace_widens_groups(&s), None);
     }
 
     #[test]
