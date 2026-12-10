@@ -13,10 +13,9 @@ import mason.monitor.topBarMascot
 import mason.monitor.topBarMascotTooltip
 import mason.v1.HeaderView
 import mason.v1.StateCount
-import mason.v1.ProviderStatus
-import mason.v1.UsageView
+import mason.monitor.ProviderTone
 
-/** s203: the stacked top bar shows every usage line, and a zero count is gray. */
+/** s203: the stacked top bar; a zero count is gray. Task 2189: account cards take the theme's colours. */
 class TopBarTest {
     @Test
     fun zeroCountIsMutedAndNonZeroIsNot() {
@@ -29,13 +28,12 @@ class TopBarTest {
     }
 
     @Test
-    fun usageLinesAreAllTheAccountsLinesInOrder() {
-        val u = UsageView(top_bar = listOf("claude 5-hour 82%", "claude-second Weekly 9%", "claude Weekly 40%"))
-        assertEquals(listOf("claude 5-hour 82%", "claude Weekly 40%"), topBarUsageLines(u, ProviderStatus(name = "claude")))
-        assertEquals(
-            listOf("codex: 1 of 4 sessions"),
-            topBarUsageLines(u, ProviderStatus(name = "codex", sessions_used = 1, sessions_limit = 4)),
-        )
+    fun eachToneHasItsThemeColour() {
+        val theme = Theme(dark = false, scale = 1.0)
+        assertEquals(theme.ok, providerToneColor(theme, ProviderTone.GREEN))
+        assertEquals(theme.slow, providerToneColor(theme, ProviderTone.YELLOW))
+        assertEquals(theme.attention, providerToneColor(theme, ProviderTone.RED))
+        assertEquals(theme.muted, providerToneColor(theme, ProviderTone.GREY))
     }
 
     private fun model(vararg counts: Pair<String, Int>) = MonitorModel().also { m ->
@@ -60,13 +58,6 @@ class TopBarTest {
         assertEquals(100f, topBarMascotSide(100.dp, 1000.dp).value, 0.01f)
         assertEquals(48f, TOP_BAR_MASCOT_MIN.value, 0.01f)
         assertEquals(50f, topBarMascotSide(96.dp, 50.dp).value, 0.01f)
-    }
-
-    @Test
-    fun usageSplitsAtTheResetAndKeepsLinesWithoutOne() {
-        val lines = listOf("claude 5-hour 14%, resets 4h 1m", "claude Weekly 40%, resets 4d 3h").flatMap { topBarUsageSplit(it) }
-        assertEquals(listOf("claude 5-hour 14%,", " resets 4h 1m", "claude Weekly 40%,", " resets 4d 3h"), lines)
-        assertEquals(listOf("codex: 1 of 4 sessions"), topBarUsageSplit("codex: 1 of 4 sessions"))
     }
 
     @Test

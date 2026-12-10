@@ -421,7 +421,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.usage-top-bar]
-description = "The top bar shows the most constrained window per account (\"claude 5-hour 82%, resets 1 h 10 m\"), else its sessions"
+description = "The top bar shows \"LLM providers:\" over one small card per account (its label and a level symbol, green, yellow, red or grey by whether it can take work); hover explains the level and a click opens the LLM Providers page"
 swift = "done"
 compose = "done"
 ios = "done"

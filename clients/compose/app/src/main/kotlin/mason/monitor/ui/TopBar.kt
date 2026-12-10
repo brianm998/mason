@@ -15,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.platform.testTag
@@ -36,6 +37,8 @@ import mason.monitor.topBarMascotTooltip
 import mason.monitor.topBarMascotClicked
 import mason.monitor.MonitorModel
 import mason.monitor.Page
+import mason.monitor.ProviderTone
+import mason.monitor.TopBarProvider
 import mason.monitor.intakeCount
 import mason.monitor.NoticeAction
 import mason.monitor.NoticeText
@@ -44,7 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 
 /**
  * The top bar, on every page: home over back and forward; the attention indicator (only
- * while something needs a look) over the project filter; LLM usage (5-hour over weekly); one
+ * while something needs a look) over the project filter; "LLM providers:" over one card per account; one
  * count tile per state; a 2x2 grid of add task, improve, mute, voice.
  */
 @Composable
@@ -55,7 +58,7 @@ fun TopBar(model: MonitorModel) {
     var improving by remember { mutableStateOf(false) }
     val side = topBarMascotSide(theme.illustration, theme.tileHeight * 2 + theme.spacingSmall)
     // Width is freed in a defined order: the mascot shrinks toward its minimum, then the count
-    // tiles wrap into two rows, and only then the usage text and the info summary truncate.
+    // tiles wrap into two rows, and only then the account labels and the info summary truncate.
     // Each form is measured at its natural width; the first that fits the window is used.
     SubcomposeLayout(Modifier.fillMaxWidth().background(theme.surface)) { constraints ->
         val natural = Constraints(maxHeight = constraints.maxHeight)
@@ -133,19 +136,10 @@ private fun TopBarRow(
             }
         }
 
-        Column(if (squeeze) Modifier.weight(1f, fill = true) else Modifier) {
-            model.usage?.providers?.forEach { p ->
-                // 5-hour above weekly; the first line keeps the account's tag, the rest add a number.
-                topBarUsageLines(model.usage, p).forEachIndexed { i, line ->
-                    // One tagged element per window, whatever the number of visual lines.
-                    Column(Modifier.testTag(if (i == 0) "topbar-usage:${p.name}" else "topbar-usage:${p.name}:$i").semantics(mergeDescendants = true) {}) {
-                        topBarUsageSplit(line).forEach { part ->
-                            Text(part, style = theme.small(), maxLines = 1, softWrap = false, overflow = if (squeeze) TextOverflow.Ellipsis else TextOverflow.Clip)
-                        }
-                    }
-                }
-            }
-        }
+        TopBarProviders(
+            TopBarProvider.cards(model.usage?.providers.orEmpty()), squeeze,
+            if (squeeze) Modifier.weight(1f, fill = true) else Modifier,
+        ) { model.go(Page.Usage) }
         if (squeeze) Spacer(Modifier.width(0.dp)) else Spacer(Modifier.width(theme.spacing))
 
         // Tiles keep their size: they wrap into two rows, in reading order, before any text truncates.
@@ -186,10 +180,59 @@ val TOP_BAR_MASCOT_MIN: Dp = 48.dp
 /** The illustration size, or the bar's height if that is less (the maximum; the minimum is 48 dp). */
 fun topBarMascotSide(illustration: Dp, bar: Dp): Dp = minOf(illustration, bar)
 
-/** One window's usage text as visual lines: breaks after the comma before " resets ", the second line indented by a space. */
-fun topBarUsageSplit(line: String): List<String> {
-    val i = line.indexOf(", resets ")
-    return if (i < 0) listOf(line) else listOf(line.substring(0, i) + ",", " resets " + line.substring(i + ", resets ".length))
+/** A card tone's colour: the theme's ok, slow, attention and muted colours. */
+fun providerToneColor(theme: Theme, tone: ProviderTone): Color = when (tone) {
+    ProviderTone.GREEN -> theme.ok
+    ProviderTone.YELLOW -> theme.slow
+    ProviderTone.RED -> theme.attention
+    ProviderTone.GREY -> theme.muted
+}
+
+/**
+ * "LLM providers:" over one small card per account (task 2189): its label and the symbol for its
+ * level, coloured by whether it can take work; hover gives the daemon's sentence. A click on the
+ * label or any card opens the LLM Providers page.
+ */
+@Composable
+fun TopBarProviders(cards: List<TopBarProvider>, squeeze: Boolean, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+    val theme = LocalTheme.current
+    val overflow = if (squeeze) TextOverflow.Ellipsis else TextOverflow.Clip
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            "LLM providers:", style = theme.small(), maxLines = 1, softWrap = false, overflow = overflow,
+            modifier = Modifier.clickable { onOpen() }.testTag("topbar-providers"),
+        )
+        cards.forEach { c -> TopBarProviderCard(c, overflow, onOpen) }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TopBarProviderCard(c: TopBarProvider, overflow: TextOverflow, onOpen: () -> Unit) {
+    val theme = LocalTheme.current
+    val color = providerToneColor(theme, c.level.tone)
+    val shape = RoundedCornerShape(theme.radius)
+    TooltipArea(tooltip = {
+        Text(c.text, style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
+    }) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
+            modifier = Modifier
+                .background(color.copy(alpha = 0.18f), shape)
+                .border(BorderStroke(1.dp, color), shape)
+                .clickable { onOpen() }
+                .testTag(c.tag)
+                .clearAndSetSemantics {
+                    contentDescription = c.description
+                    onClick { onOpen(); true }
+                }
+                .padding(horizontal = theme.spacingSmall, vertical = 1.dp),
+        ) {
+            Text(c.level.glyph, style = theme.small(FontWeight.SemiBold, color = color), maxLines = 1, softWrap = false)
+            Text(c.label, style = theme.small(color = theme.text), maxLines = 1, softWrap = false, overflow = overflow)
+        }
+    }
 }
 
 /** The picture for the state holding the most tasks; click reveals its sidebar section. */
@@ -820,11 +863,6 @@ internal fun SshKeyDialog(model: MonitorModel) {
         confirmButton = { TextButton(onClick = { model.closeSshKeys() }) { Text("Close") } },
     )
 }
-
-/** The top-bar lines for an account, in the order received (5-hour, then weekly); its sessions when it has none. */
-fun topBarUsageLines(usage: mason.v1.UsageView?, p: mason.v1.ProviderStatus): List<String> =
-    usage?.top_bar.orEmpty().filter { it.startsWith("${p.name} ") }
-        .ifEmpty { listOf("${p.name}: ${p.sessions_used} of ${p.sessions_limit} sessions") }
 
 /** What the notification bar leaves out, as one short line; a click lists it. */
 @Composable
