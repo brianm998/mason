@@ -19,133 +19,6 @@ extension Theme {
 /// The colour of the arrows behind the cards.
 private func edgeColor(_ theme: Theme) -> Color { theme.text.opacity(0.55) }
 
-/// One card: the key line (key, then the project, cut with an ellipsis when it does not fit), the
-/// title, a status dot. At the original size and below the title is one line (none when it does not
-/// fit between the key line and the bar); at larger sizes the title wraps to as many lines as fit,
-/// then the status text.
-/// The fill is opaque, so an edge behind it never shows through.
-struct TaskGraphCard: View {
-    @Environment(\.theme) var theme
-    let node: Mason_V1_GraphNode
-    var scale: Double = 1
-    var model: MonitorModel?
-    var open: (UInt64) -> Void = { _ in }
-
-    private var style: TaskBadgeStyle? { TaskBadgeStyle(node.hasBadge ? node.badge : nil) }
-
-    var body: some View {
-        let tone = GraphTone(status: node.status)
-        let w = TaskGraphGeometry.cardWidth * CGFloat(scale), h = TaskGraphGeometry.cardHeight * CGFloat(scale)
-        ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone))
-            if let model {
-                LiveProgress(live: model.progress.entry(node.id), fallback: model.restingCells(task: node.id)) { cells in
-                    column(bar: GraphProgressBar(cells: cells, status: node.status))
-                }
-            } else {
-                column(bar: nil)
-            }
-            if style == nil {
-                Circle().fill(theme.background).frame(width: 6, height: 6)
-                    .offset(x: w - 12, y: 6)
-            }
-        }
-        .frame(width: w, height: h)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .overlay(alignment: .topTrailing) {
-            if let style {
-                let d = TaskBadgeStyle.diameter * CGFloat(scale)
-                TaskBadgeView(style: style, diameter: d)
-                    .offset(x: d / 2, y: -d / 2)
-            }
-        }
-        .graphHoverPanel(node: node, model: model, open: open)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(GraphHoverPanel(node).accessibilityLabel(key: node.key, running: spoken)
-            + (style.map { " " + $0.spoken + "." } ?? ""))
-        .accessibilityIdentifier("graph:card:\(node.id)")
-    }
-
-    /// What the running step says, for the accessibility label.
-    private var spoken: String {
-        guard let model else { return "" }
-        return GraphProgressBar(cells: model.restingCells(task: node.id), status: node.status)?.spoken ?? ""
-    }
-
-    private var keyLine: some View {
-        HStack(spacing: 4) {
-            Text(node.key).font(.system(size: 11, weight: .semibold)).lineLimit(1).layoutPriority(1)
-            Text(node.project).font(.system(size: 9)).lineLimit(1).truncationMode(.tail).opacity(0.85)
-        }
-    }
-
-    /// Text on top, the bar block under it: one column, so no two lines share pixels.
-    private func column(bar: GraphProgressBar?) -> some View {
-        let showCount = bar != nil && scale >= GraphProgressBar.countFromScale && !(bar?.countText.isEmpty ?? true)
-        let layout = TaskGraphGeometry.cardLayout(
-            scale: scale, titleLines: TaskGraphGeometry.titleLinesNeeded(node.title, scale: scale), hasStatus: !node.statusText.isEmpty, hasCount: showCount)
-        return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 1) {
-                keyLine
-                if layout.titleLines > 0 {
-                    Text(node.title).font(.system(size: 10)).lineLimit(layout.titleLines).truncationMode(.tail)
-                }
-                if layout.showStatus {
-                    Text(node.statusText).font(.system(size: 9)).lineLimit(1).opacity(0.9)
-                }
-            }
-            .padding(.leading, 6).padding(.top, TaskGraphGeometry.cardTopPad).padding(.trailing, 14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .clipped()
-            .foregroundStyle(theme.background)
-            if let bar {
-                GraphBarView(bar: bar, scale: scale, theme: theme)
-            }
-        }
-    }
-}
-
-/// The bar along the bottom of a card: one segment per cell, the card's own background colour at
-/// full strength for the fill and about 30% for the track. At scale 1.5 and up the running cell's
-/// count is written above it.
-struct GraphBarView: View {
-    let bar: GraphProgressBar
-    let scale: Double
-    let theme: Theme
-
-    var body: some View {
-        let s = CGFloat(scale)
-        VStack(alignment: .leading, spacing: 1) {
-            if scale >= GraphProgressBar.countFromScale && !bar.countText.isEmpty {
-                Text(bar.countText).font(.system(size: 9)).lineLimit(1).foregroundStyle(theme.background)
-            }
-            HStack(spacing: GraphProgressBar.gap) {
-                ForEach(Array(bar.segments.enumerated()), id: \.offset) { _, seg in
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(theme.background.opacity(0.3))
-                            if seg.fraction > 0 {
-                                Rectangle().fill(theme.background.opacity(seg.kind == .typical ? 0.6 : 1))
-                                    .frame(width: geo.size.width * CGFloat(seg.fraction))
-                            }
-                            ForEach(Array(seg.ticks.enumerated()), id: \.offset) { _, t in
-                                Rectangle().fill(theme.background.opacity(0.55)).frame(width: 0.5)
-                                    .offset(x: geo.size.width * CGFloat(t))
-                            }
-                            if let tip = seg.tip {
-                                GraphTipView(tip: tip, width: geo.size.width, theme: theme)
-                            }
-                        }
-                    }
-                }
-            }
-            .frame(height: GraphProgressBar.height * s)
-        }
-        .padding(.horizontal, 6 * s).padding(.bottom, TaskGraphGeometry.cardBottomPad)
-        .accessibilityIdentifier("graph:bar")
-    }
-}
-
 /// The bright 2 pt tip at the edge of a running segment's fill: flashes when the step updates and
 /// fades over its stale-after time. With Reduce Motion it does not flash; its opacity still follows
 /// the fade. Nothing is announced: the view is hidden from accessibility.
@@ -252,13 +125,13 @@ struct TaskGraphCanvas: View {
     @Environment(\.theme) var theme
     var model: MonitorModel?
     let graph: TaskGraphView
-    var scale: Double = 1
+    var size: TaskCardSize = .s
     var vertical = false
     var open: (UInt64) -> Void = { _ in }
     var openLanded: () -> Void = {}
 
     var body: some View {
-        let g = TaskGraphGeometry(graph, scale: scale, vertical: vertical, textZoom: theme.scale)
+        let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: self.size)
         let size = g.canvasSize
         let m = TaskGraphGeometry.margin
         ZStack(alignment: .topLeading) {
@@ -299,8 +172,7 @@ struct TaskGraphCanvas: View {
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
             ForEach(graph.nodes, id: \.id) { n in
                 let r = g.cardRect(n)
-                Button { open(n.id) } label: { TaskGraphCard(node: n, scale: scale, model: model, open: open) }
-                    .buttonStyle(.plain)
+                TaskCard(node: n, size: self.size, model: model, open: open)
                     .offset(x: r.minX, y: r.minY)
             }
         }
@@ -312,20 +184,13 @@ struct TaskGraphCanvas: View {
     }
 }
 
-/// Task #2145: "-" and "+" (card size) and rotate (orientation), small bordered icon buttons in a row.
+/// Task #2145: "-" and "+" (card size, `TaskCardSizeControls`) and rotate (orientation), small bordered icon buttons in a row.
 struct TaskGraphControls: View {
     let model: MonitorModel
 
     var body: some View {
         HStack(spacing: 6) {
-            Button { model.stepTaskGraphScale(up: false) } label: { Image(systemName: "minus") }
-                .disabled(!model.canStepTaskGraphScale(up: false))
-                .help("Smaller cards").accessibilityLabel("Smaller cards")
-                .accessibilityIdentifier("graph:smaller")
-            Button { model.stepTaskGraphScale(up: true) } label: { Image(systemName: "plus") }
-                .disabled(!model.canStepTaskGraphScale(up: true))
-                .help("Larger cards").accessibilityLabel("Larger cards")
-                .accessibilityIdentifier("graph:larger")
+            TaskCardSizeControls(model: model, view: "graph", legacyScaleKey: MonitorModel.GraphKeys.scale, idPrefix: "graph")
             let vertical = model.taskGraphVertical
             Button { model.toggleTaskGraphVertical() } label: {
                 Image(systemName: vertical ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate")
@@ -361,7 +226,7 @@ struct TaskGraphPage: View {
             .frame(maxWidth: .infinity)
             if let g = graph, shown, model.taskGraphVertical {
                 // Vertical: the graph scrolls down and sideways inside the page, never widening it.
-                GraphScroller(model: model, graph: g, scale: model.taskGraphScale, vertical: true,
+                GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: true,
                               fresh: model.history.restore <= 0, open: { model.go(.task($0)) },
                               openLanded: { model.go(.landed) })
                     .padding(.horizontal, pad)
@@ -370,7 +235,7 @@ struct TaskGraphPage: View {
                 RestoringScroll(model: model, ready: graph != nil) {
                     VStack(alignment: .leading, spacing: theme.spacing) {
                         if let g = graph, shown {
-                            GraphScroller(model: model, graph: g, scale: model.taskGraphScale, vertical: false,
+                            GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: false,
                                           fresh: model.history.restore <= 0, open: { model.go(.task($0)) },
                                           openLanded: { model.go(.landed) })
                             hidden(g)
@@ -402,7 +267,7 @@ struct TaskGraphPage: View {
 private struct GraphScroller: View {
     var model: MonitorModel?
     let graph: TaskGraphView
-    let scale: Double
+    let size: TaskCardSize
     let vertical: Bool
     let fresh: Bool
     let open: (UInt64) -> Void
@@ -412,10 +277,10 @@ private struct GraphScroller: View {
     @State private var nearOrigin: String?
 
     var body: some View {
-        let g = TaskGraphGeometry(graph, scale: scale, vertical: vertical, textZoom: theme.scale)
+        let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
         ScrollViewReader { proxy in
             ScrollView([.horizontal, .vertical]) {
-                TaskGraphCanvas(model: model, graph: graph, scale: scale, vertical: vertical, open: open, openLanded: openLanded)
+                TaskGraphCanvas(model: model, graph: graph, size: size, vertical: vertical, open: open, openLanded: openLanded)
                     .background(alignment: .topLeading) {
                         // One anchor per slot, since cards are placed by offset.
                         if vertical {
@@ -435,7 +300,7 @@ private struct GraphScroller: View {
                 placed = true
                 proxy.scrollTo("graph-slot-\(s)", anchor: vertical ? .top : .leading)
             }
-            .onChange(of: scale) { _, _ in keep(proxy) }
+            .onChange(of: size) { _, _ in keep(proxy) }
             .onChange(of: vertical) { _, _ in keep(proxy) }
         }
     }
