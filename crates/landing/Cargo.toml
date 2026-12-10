@@ -11,10 +11,10 @@ publish = false
 workspace = true
 
 [dependencies]
-mason-workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
+mason-workspace-hack = { path = "../workspace-hack" }
 toml_edit = "0.25.18"
 serde_json = "1.0.154"
-mason-platform = { version = "0.1.0", path = "../platform" }
+mason-platform = { path = "../platform" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

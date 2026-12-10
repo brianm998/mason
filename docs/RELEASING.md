@@ -39,8 +39,9 @@ Built by `scripts/package/tarball.sh <target> [--out DIR]`, `deb.sh <target>` an
 
 ## Cutting a release
 
-1. Bump `version` under `[workspace.package]` in `Cargo.toml` (and the path-dependency
-   versions in the crates), update `Cargo.lock`, merge to `develop`.
+1. MASON's release train bumps `version` under `[workspace.package]` in `Cargo.toml`, the only
+   place the version is written (no crate manifest repeats it), updates `Cargo.lock` and merges
+   to `develop`. Until the `.mason/release.toml` train lands, the bump is made by hand.
 2. MASON bumps, creates the draft release `<ver> (build <B>)` on the tag `vX.Y.Z-B` and pushes the
    tag. (By hand: create that draft, then push the tag.)
 3. `.github/workflows/release.yml` runs `check-secrets` first, then `scripts/release-version.sh`
@@ -48,8 +49,8 @@ Built by `scripts/package/tarball.sh <target> [--out DIR]`, `deb.sh <target>` an
    runner (`*-e2e` jobs), and in `upload` drops any asset whose end-to-end job did not succeed
    (an `::error::` names it), writes `SHA256SUMS`, fails if an asset from the table is missing,
    checks the release is still a draft and uploads onto it. It writes no release notes.
-4. Review the draft: all assets present, `SHA256SUMS` matches, installers start.
-5. Publish the release.
+4. The owner reviews the draft: all assets present, `SHA256SUMS` matches, installers start.
+5. The owner publishes the release.
 
 ### Tags
 
