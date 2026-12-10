@@ -388,8 +388,14 @@ fn window_line(
     reported: bool,
     now: u64,
     at: u64,
-    trend: Option<String>,
+    points: &[(u64, f64)],
 ) -> UsageWindow {
+    let trend = words::trend(points);
+    // Task 2186: when it runs out at this period's rate.
+    let runs_out = w.utilization.filter(|_| reported).and_then(|u| {
+        let cur = crate::pressure::current_period(points, w.resets_at, w.length_secs);
+        crate::pressure::runs_out_at((at, u), &cur, now)
+    });
     let pct = w.utilization.filter(|_| reported);
     let resets_text = match w.resets_at {
         Some(r) if reported => words::resets(now, r),
@@ -426,6 +432,11 @@ fn window_line(
             String::new()
         },
         short_text: short,
+        has_runs_out_at: runs_out.is_some(),
+        runs_out_at: runs_out.unwrap_or(0),
+        runs_out_text: runs_out.map_or(String::new(), |r| {
+            crate::pressure::runs_out_text(now, r, w.resets_at)
+        }),
     }
 }
 
@@ -471,10 +482,14 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
         .collect();
     let week_ago = now.saturating_sub(7 * DAY);
     let measured = crate::provider_stats::view(d, now, crate::provider_stats::DEFAULT_DAYS);
-    let runs = d
-        .store
-        .usage_runs_since(week_ago.min(month_start(now)))
-        .unwrap_or_default();
+    // Back far enough for the week, the month and every credits account's cycle.
+    let since = d
+        .accounts
+        .iter()
+        .filter(|a| a.billing == crate::providers::Billing::Credits)
+        .map(|a| cycle_start(now, a.cycle_day.unwrap_or(1)))
+        .fold(week_ago.min(month_start(now)), u64::min);
+    let runs = d.store.usage_runs_since(since).unwrap_or_default();
     let readings = d.store.readings_since(week_ago).unwrap_or_default();
     let holds = d.store.account_holds().unwrap_or_default();
     let mut providers = vec![];
@@ -488,19 +503,18 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
         let mut raw: Vec<Window> = vec![];
         if !api {
             let at = snap.map_or(0, |s| s.0);
-            let trend_of = |id: &str| {
-                let pts: Vec<(u64, f64)> = readings
+            let points_of = |id: &str| -> Vec<(u64, f64)> {
+                readings
                     .iter()
                     .filter(|r| r.account == a.name && r.window == id)
                     .filter_map(|r| r.utilization.map(|u| (r.at, u)))
-                    .collect();
-                words::trend(&pts)
+                    .collect()
             };
             let have = snap.map(|s| s.1.windows.clone()).unwrap_or_default();
             for spec in &model.windows {
                 match have.iter().find(|w| w.id == spec.id) {
                     Some(w) => {
-                        windows.push(window_line(w, true, now, at, trend_of(&w.id)));
+                        windows.push(window_line(w, true, now, at, &points_of(&w.id)));
                         raw.push(w.clone());
                     }
                     // With a snapshot, a window it lacks is simply not there (the Opus
@@ -514,7 +528,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                             length_secs: spec.length_secs,
                             ..Default::default()
                         };
-                        windows.push(window_line(&w, false, now, at, None));
+                        windows.push(window_line(&w, false, now, at, &[]));
                     }
                 }
             }
@@ -522,7 +536,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                 .iter()
                 .filter(|w| !model.windows.iter().any(|s| s.id == w.id))
             {
-                windows.push(window_line(w, true, now, at, trend_of(&w.id)));
+                windows.push(window_line(w, true, now, at, &points_of(&w.id)));
                 raw.push(w.clone());
             }
         }
@@ -547,6 +561,22 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             }
             None => (vec![], String::new()),
         };
+        // Task 2186: what is left of the credit this cycle, and of the budget this month.
+        let credit = match (a.billing, a.monthly_credit_usd) {
+            (crate::providers::Billing::Credits, Some(amount)) => {
+                let costs: Vec<(u64, f64)> = mine
+                    .iter()
+                    .filter_map(|r| r.cost_usd.map(|c| (r.at, c)))
+                    .collect();
+                Some(crate::pressure::credits(
+                    now,
+                    a.cycle_day.unwrap_or(1),
+                    amount,
+                    &costs,
+                ))
+            }
+            _ => None,
+        };
         let spend = api.then(|| {
             let sum = |since: u64| {
                 let c: Vec<f64> = mine
@@ -561,14 +591,26 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                 .filter(|r| r.cost_usd.is_some())
                 .map(|r| r.at)
                 .max();
+            let month_usd = sum(month_start(now)).unwrap_or(0.0);
+            let budget_left = match (a.billing, a.monthly_budget_usd) {
+                (crate::providers::Billing::Api, Some(b)) => {
+                    Some(crate::pressure::left(b, month_usd))
+                }
+                _ => None,
+            };
             SpendView {
                 has_spend: newest.is_some(),
                 today_usd: sum(now / DAY * DAY).unwrap_or(0.0),
                 week_usd: sum(week_ago).unwrap_or(0.0),
-                month_usd: sum(month_start(now)).unwrap_or(0.0),
+                month_usd,
                 has_budget: a.monthly_budget_usd.is_some(),
                 budget_usd: a.monthly_budget_usd.unwrap_or(0.0),
                 age: newest.map_or(String::new(), |n| words::age(now, n)),
+                has_credit_left: credit.is_some(),
+                credit_left_usd: credit.map_or(0.0, |c| c.1),
+                cycle_resets_at: credit.map_or(0, |c| c.2),
+                has_budget_left: budget_left.is_some(),
+                budget_left_usd: budget_left.unwrap_or(0.0),
             }
         });
         // A block whose reset has passed is old news, not a block.
@@ -641,7 +683,59 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             sessions_limit: d.broker.limit(&llm).unwrap_or(0),
             now_ms: now * 1000,
         });
+        // Task 2186: the card level and its hover text.
+        let cycle_spent = credit.map(|c| c.0);
+        let level_facts = crate::provider_level::Facts {
+            availability: avail.state.name().into(),
+            reason: avail.reason.clone(),
+            until_ms: avail.until_ms,
+            costs_extra_now: avail.costs_extra_now,
+            metered_always: a.billing == crate::providers::Billing::Api,
+            // Metered accounts and local models report no windows by nature.
+            reported: snap.is_some()
+                || api
+                || a.server.is_some()
+                || a.node.is_some()
+                || model.windows.is_empty(),
+            warn_at: a.warn_at,
+            windows: windows
+                .iter()
+                .filter(|w| w.reported)
+                .map(|w| crate::provider_level::Win {
+                    label: w.label.clone(),
+                    fraction: w.has_percent.then_some(w.percent / 100.0),
+                    state: w.state.clone(),
+                    resets_at: w.has_reset.then_some(w.resets_at),
+                })
+                .collect(),
+            spend: spend.as_ref().and_then(|s| {
+                if s.has_credit_left {
+                    Some(crate::provider_level::Spend {
+                        spent: cycle_spent.unwrap_or(0.0),
+                        amount: a.monthly_credit_usd.unwrap_or(0.0),
+                        period: "this cycle",
+                    })
+                } else if s.has_budget_left {
+                    Some(crate::provider_level::Spend {
+                        spent: s.month_usd,
+                        amount: s.budget_usd,
+                        period: "this month",
+                    })
+                } else {
+                    None
+                }
+            }),
+            sessions_limit: d.broker.limit(&llm).unwrap_or(0),
+            hold_kind: hold.map_or(String::new(), |h| h.kind.clone()),
+            hold_since_ms: hold.map(|h| h.since_ms),
+            probe_ms: hold.map(|h| h.probe_ms),
+            login: crate::adapter_registry::desc(a.adapter).login.into(),
+        };
+        let (level, level_text) = crate::provider_level::level(&level_facts, now);
         providers.push(ProviderStatus {
+            label: a.shown_label().into(),
+            level: level.into(),
+            level_text,
             measured: measured
                 .as_ref()
                 .and_then(|m| crate::provider_stats::for_status(m, &a.name)),
