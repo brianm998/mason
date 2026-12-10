@@ -114,11 +114,28 @@ fn three(w: &W, culprit: &[(&str, &str)]) -> [TaskId; 3] {
     [t1, t2, t3]
 }
 
-fn settle(w: &W, [t1, t2, t3]: [TaskId; 3]) {
-    wait_for("the innocent two to land", 240, || {
-        w.landed(t1) && w.landed(t3)
-    });
-    wait_for("the culprit to go back", 60, || w.sent_back(t2).is_some());
+fn settle(w: &W, log: &std::path::Path, [t1, t2, t3]: [TaskId; 3]) {
+    let report = || {
+        format!(
+            "notes:\n{}\nsuite runs:\n{}\n{}\n{}",
+            notes(w),
+            std::fs::read_to_string(log).unwrap_or_default(),
+            describe_task(&w.d, t1),
+            describe_task(&w.d, t2)
+        )
+    };
+    wait_for_reporting(
+        "the innocent two to land",
+        240,
+        || w.landed(t1) && w.landed(t3),
+        report,
+    );
+    wait_for_reporting(
+        "the culprit to go back",
+        60,
+        || w.sent_back(t2).is_some(),
+        report,
+    );
     assert!(!w.on_main("crates/b/red.cargo") && !w.on_main("docs/red.cargo"));
 }
 
@@ -178,7 +195,8 @@ fn round_args(w: &W, round: u32) -> (Vec<String>, Vec<String>) {
 #[test]
 fn the_round_after_the_split_runs_the_parked_tasks_pick_and_the_red_test() {
     let dir = tempfile::tempdir().unwrap();
-    let w = world(&dir.path().join("ran"), false);
+    let log = dir.path().join("ran");
+    let w = world(&log, false);
     let ids = three(
         &w,
         &[
@@ -186,7 +204,7 @@ fn the_round_after_the_split_runs_the_parked_tasks_pick_and_the_red_test() {
             ("crates/b/red.cargo", "boom"),
         ],
     );
-    settle(&w, ids);
+    settle(&w, &log, ids);
     let (reruns, picks) = round_args(&w, 2);
     let all = format!("reruns {reruns:?}, picks {picks:?}");
     assert!(reruns.iter().any(|a| a.contains("redtest")), "{all}");
@@ -214,12 +232,22 @@ fn a_base_that_moved_between_the_rounds_gets_the_whole_pick() {
             ("crates/b/red.cargo", "boom"),
         ],
     );
-    wait_for("the red tests to run alone", 180, || {
-        std::fs::read_to_string(&log).is_ok_and(|t| t.lines().any(|l| l.starts_with("rerun")))
-    });
+    wait_for_reporting(
+        "the red tests to run alone",
+        180,
+        || std::fs::read_to_string(&log).is_ok_and(|t| t.lines().any(|l| l.starts_with("rerun"))),
+        || {
+            format!(
+                "notes:\n{}\nsuite runs:\n{}\n{}",
+                notes(&w),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                describe_task(&w.d, ids[0])
+            )
+        },
+    );
     w.s.push_files(&[("shared.txt", "moved\n")], "the base moves");
     std::fs::remove_file(&hold).unwrap();
-    settle(&w, ids);
+    settle(&w, &log, ids);
     let n = notes(&w);
     assert!(n.contains("the base moved since the red round"), "{n}");
     // The round that lands ran the remaining union's whole narrowed pick.
@@ -235,7 +263,8 @@ fn a_base_that_moved_between_the_rounds_gets_the_whole_pick() {
 #[test]
 fn a_red_round_with_a_suite_out_of_time_gets_the_whole_pick() {
     let dir = tempfile::tempdir().unwrap();
-    let w = world(&dir.path().join("ran"), true);
+    let log = dir.path().join("ran");
+    let w = world(&log, true);
     let ids = three(
         &w,
         &[
@@ -243,7 +272,7 @@ fn a_red_round_with_a_suite_out_of_time_gets_the_whole_pick() {
             ("crates/b/red.cargo", "boom"),
         ],
     );
-    settle(&w, ids);
+    settle(&w, &log, ids);
     let n = notes(&w);
     assert!(n.contains("ran out of time"), "{n}");
     assert!(!n.contains("re-check narrowed to"), "{n}");
@@ -255,9 +284,10 @@ fn a_red_round_with_a_suite_out_of_time_gets_the_whole_pick() {
 #[test]
 fn a_parked_task_no_test_reads_leaves_only_the_red_test_to_run() {
     let dir = tempfile::tempdir().unwrap();
-    let w = world(&dir.path().join("ran"), false);
+    let log = dir.path().join("ran");
+    let w = world(&log, false);
     let ids = three(&w, &[("docs/red.cargo", "boom")]);
-    settle(&w, ids);
+    settle(&w, &log, ids);
     let (reruns, picks) = round_args(&w, 2);
     let all = format!("reruns {reruns:?}, picks {picks:?}");
     assert!(reruns.iter().any(|a| a.contains("redtest")), "{all}");
@@ -272,7 +302,8 @@ fn a_parked_task_no_test_reads_leaves_only_the_red_test_to_run() {
 #[test]
 fn a_split_delta_result_is_never_read_as_a_whole_verification() {
     let dir = tempfile::tempdir().unwrap();
-    let w = world(&dir.path().join("ran"), false);
+    let log = dir.path().join("ran");
+    let w = world(&log, false);
     let suites = vec!["cargo".to_string()];
     let failing = std::collections::BTreeMap::from([("cargo".to_string(), vec!["redtest".into()])]);
     let filter = mason_daemon::landing::split_delta_filter(&suites, "abc", &failing, "narrow");
