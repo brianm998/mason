@@ -4071,8 +4071,16 @@ pub fn write_hold(dir: &Path, id: &str, h: &RemoteHold) {
             ("task", h.task.to_string()),
             ("suite", h.suite.clone()),
             ("project", h.project.clone()),
+            ("written_ms", wall_ms().to_string()),
         ],
     );
+}
+
+/// Wall-clock milliseconds, for the time a hold was written.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Forget the hold of run `id`: it has ended.
@@ -4100,8 +4108,15 @@ pub fn record_ended(record: &Path) -> bool {
     State::load(record).is_none_or(|s| s.collected || s.released)
 }
 
-/// The holds of runs whose record says they are still out.
+/// The holds of runs whose record says they are still out. A hold whose record does not exist
+/// yet is a run still being pushed (the hold is written first): it is listed while it is younger
+/// than the orphan window, and never deleted here; [`reap_hold_etag`] removes it once it is older.
 pub fn running_holds(dir: &Path) -> Vec<RemoteHold> {
+    running_holds_at(dir, wall_ms())
+}
+
+/// [`running_holds`] at the time `now_ms`.
+pub fn running_holds_at(dir: &Path, now_ms: u64) -> Vec<RemoteHold> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return vec![];
     };
@@ -4110,9 +4125,22 @@ pub fn running_holds(dir: &Path) -> Vec<RemoteHold> {
         .filter_map(|e| {
             let kv = read_kv(&e.path()).ok()?;
             let record = PathBuf::from(kv.get("record")?);
-            if record_ended(&record) {
-                let _ = std::fs::remove_file(e.path());
-                return None;
+            match State::load(&record) {
+                Some(st) if st.collected || st.released => {
+                    let _ = std::fs::remove_file(e.path());
+                    return None;
+                }
+                Some(_) => {}
+                None => match hold_written_ms(&kv) {
+                    // Being pushed: listed while young, left for the reaper once old.
+                    Some(w) if now_ms.saturating_sub(w) < ORPHAN_WINDOW_MS => {}
+                    Some(_) => return None,
+                    // Written before the time was kept: the old rule.
+                    None => {
+                        let _ = std::fs::remove_file(e.path());
+                        return None;
+                    }
+                },
             }
             let units = kv
                 .get("units")?
@@ -4137,6 +4165,15 @@ pub fn running_holds(dir: &Path) -> Vec<RemoteHold> {
     out.sort_by(|a, b| a.record.cmp(&b.record));
     out
 }
+
+/// When a hold was written, if its file says.
+fn hold_written_ms(kv: &std::collections::HashMap<String, String>) -> Option<u64> {
+    kv.get("written_ms")?.parse().ok()
+}
+
+/// How long a hold with no record is taken for a run still being pushed: the least
+/// [`orphan_after_ms`] allows.
+const ORPHAN_WINDOW_MS: u64 = 30 * 60 * 1000;
 
 /// The id of the run a record belongs to (`<id>.remote`).
 fn record_id(record: &Path) -> Option<String> {
@@ -4163,6 +4200,15 @@ pub fn reap_hold_etag(site: &Site, holds: &Path, record: &Path, etag: &mut Optio
         return false;
     };
     let Some(mut st) = State::load(record) else {
+        // No record yet: a run still being pushed keeps its hold until the orphan window.
+        let written = read_kv(&hold_file(holds, &id))
+            .ok()
+            .and_then(|kv| hold_written_ms(&kv));
+        if let Some(w) = written {
+            if site.clock.now_ms().saturating_sub(w) < orphan_after_ms(site) {
+                return false;
+            }
+        }
         remove_hold(holds, &id);
         return true;
     };
@@ -4972,6 +5018,21 @@ pub fn with_build(mut spec: RunSpec, build: Option<&str>) -> RunSpec {
 /// go remote and the project's `fallback` is `local`), or an error. An environmental failure is
 /// an `Err` made by [`env_err`].
 pub fn run_or_fallback(
+    site: &Site,
+    spec: &RunSpec,
+    dir: &Path,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    grant: &Grant,
+) -> Result<Option<Outcome>, String> {
+    let out = run_or_fallback_inner(site, spec, dir, stop, grant);
+    // The run is over: an empty phase tells the step's row to drop what the run said.
+    if let Some(f) = &site.on_phase {
+        f("");
+    }
+    out
+}
+
+fn run_or_fallback_inner(
     site: &Site,
     spec: &RunSpec,
     dir: &Path,
@@ -6795,6 +6856,88 @@ mod tests {
         assert_eq!(coordinator_tag(d.path()), a);
         assert_eq!(tagged_id(&a, "t1r2-u-x"), format!("{a}-t1r2-u-x"));
         assert_eq!(tagged_id("", "t1r2-u-x"), "t1r2-u-x");
+    }
+
+    #[test]
+    fn a_hold_with_no_record_yet_is_a_run_being_pushed() {
+        let d = tempfile::tempdir().unwrap();
+        let holds = d.path().join("remote-holds");
+        let h = RemoteHold {
+            key: "k".into(),
+            label: "l".into(),
+            units: units_for("ubuntu-latest", 1),
+            record: d.path().join("late.remote"),
+            ..Default::default()
+        };
+        write_hold(&holds, "late", &h);
+        let w = wall_ms();
+        // Young: listed, and a view reading it deletes nothing.
+        assert_eq!(running_holds_at(&holds, w + 1000).len(), 1);
+        assert_eq!(running_holds_at(&holds, w + 1000).len(), 1);
+        assert!(hold_file(&holds, "late").exists());
+        // Older than the window: not listed, but still not deleted by the reader.
+        assert!(running_holds_at(&holds, w + ORPHAN_WINDOW_MS + 1000).is_empty());
+        assert!(hold_file(&holds, "late").exists());
+        // A hold from before the time was kept keeps the old rule.
+        write_kv(
+            &hold_file(&holds, "old"),
+            &[
+                ("key", "o".to_string()),
+                ("units", "ubuntu-latest=1".to_string()),
+                ("record", d.path().join("old.remote").display().to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(running_holds_at(&holds, w).len(), 1);
+        assert!(!hold_file(&holds, "old").exists());
+        // A collected record still removes its hold.
+        let rec = d.path().join("done.remote");
+        State {
+            sha: "abc".into(),
+            collected: true,
+            ..Default::default()
+        }
+        .save(&rec);
+        write_hold(
+            &holds,
+            "done",
+            &RemoteHold {
+                record: rec,
+                key: "d".into(),
+                units: units_for("ubuntu-latest", 1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(running_holds_at(&holds, w).len(), 1);
+        assert!(!hold_file(&holds, "done").exists());
+    }
+
+    #[test]
+    fn reaping_keeps_a_young_recordless_hold_and_frees_an_old_one() {
+        token();
+        let d = tempfile::tempdir().unwrap();
+        let r = repo();
+        let holds = d.path().join("remote-holds");
+        let rec = d.path().join("late.remote");
+        write_hold(
+            &holds,
+            "late",
+            &RemoteHold {
+                key: "k".into(),
+                record: rec.clone(),
+                units: units_for("ubuntu-latest", 1),
+                ..Default::default()
+            },
+        );
+        let gh = FakeGh::new(&r, &r.wt.join("none.zip"), Mode::Normal);
+        let c = clock();
+        c.0.store(wall_ms(), Ordering::SeqCst);
+        let s = site(&r, gh, c.clone(), false);
+        assert!(!reap_hold_etag(&s, &holds, &rec, &mut None));
+        assert!(hold_file(&holds, "late").exists());
+        c.0.fetch_add(orphan_after_ms(&s) + 1000, Ordering::SeqCst);
+        assert!(reap_hold_etag(&s, &holds, &rec, &mut None));
+        assert!(!hold_file(&holds, "late").exists());
     }
 
     /// An adopted run: its ref pushed, its record saying it is out with run 4242, and its hold.
