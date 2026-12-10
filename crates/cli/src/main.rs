@@ -261,6 +261,7 @@ mason: command-line client for the MASON pipeline
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
+  mason llm routing [preferred-always|preferred-normally|preferred|balanced]   show or set how new tasks are spread over accounts
   mason llm policy [speed|fiscal-restraint]   show or set the spend policy: fiscal-restraint never starts a session that costs
                                       extra money, tasks wait for a free account; speed uses every account when work waits,
                                       including ones that bill extra
@@ -2084,8 +2085,37 @@ fn main() {
             println!("Lifted {} pause(s)", r["lifted"]);
         }
         "llm" => {
-            if a.pos().as_deref() != Some("policy") {
-                die("usage: mason llm policy [speed|fiscal-restraint]");
+            let what = a.pos();
+            if what.as_deref() == Some("routing") {
+                let want = a.pos();
+                finish(&a);
+                match want {
+                    None => {
+                        let r = or_die(d.call("GET", "/llm/routing", None));
+                        println!("{}", r["routing"].as_str().unwrap_or("?"));
+                    }
+                    Some(m)
+                        if matches!(
+                            m.as_str(),
+                            "preferred-always" | "preferred-normally" | "preferred" | "balanced"
+                        ) =>
+                    {
+                        let by = std::env::var("MASON_AS")
+                            .or_else(|_| std::env::var("USER"))
+                            .unwrap_or_default();
+                        or_die(d.call(
+                            "POST",
+                            "/llm/routing",
+                            Some(&json!({"routing": m, "by": by})),
+                        ));
+                        println!("LLM routing is now {m}; the next admission uses it.");
+                    }
+                    Some(_) => die("usage: mason llm routing [preferred-always|preferred-normally|preferred|balanced]"),
+                }
+                return;
+            }
+            if what.as_deref() != Some("policy") {
+                die("usage: mason llm policy [speed|fiscal-restraint] | mason llm routing [preferred-always|preferred-normally|preferred|balanced]");
             }
             let want = a.pos();
             finish(&a);

@@ -61,6 +61,10 @@ pub struct DaemonConfig {
     /// `[llm] policy` in `daemon.toml`: `fiscal-restraint` (default; the old name `spending` still
     /// reads) or `speed` (task 1642). Read once at start; `mason llm policy` changes it live and the daemon keeps that choice.
     pub llm_policy: crate::proxy::Policy,
+    /// `[llm] routing` in `daemon.toml` (task 2192): `preferred-always` (default),
+    /// `preferred-normally`, `preferred` or `balanced`. Read once at start;
+    /// `mason llm routing` changes it live and the daemon keeps that choice.
+    pub llm_routing: crate::proxy::Routing,
     pub stall_threshold: Duration,
     /// How long a provider hold waits before the session is resumed.
     pub hold_retry: Duration,
@@ -400,10 +404,38 @@ pub fn parse_llm_policy(text: &str) -> Result<crate::proxy::Policy, String> {
             }
             // Read by `parse_move_after`.
             "move_after" => {}
+            // Read by `parse_llm_routing`.
+            "routing" => {}
             other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
         }
     }
     Ok(out)
+}
+
+/// `[llm] routing = "preferred-always" | "preferred-normally" | "preferred" | "balanced"` of
+/// `daemon.toml`; absent: `preferred-always` (task 2192).
+pub fn parse_llm_routing(text: &str) -> Result<crate::proxy::Routing, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(item) = doc.get("llm") else {
+        return Ok(Default::default());
+    };
+    let t = item
+        .as_table_like()
+        .ok_or("daemon.toml: `llm` must be a table: [llm]")?;
+    match t.get("routing") {
+        None => Ok(Default::default()),
+        Some(v) => v.as_str().and_then(crate::proxy::Routing::parse).ok_or_else(|| {
+            "daemon.toml: llm.routing must be \"preferred-always\", \"preferred-normally\", \"preferred\" or \"balanced\"".to_string()
+        }),
+    }
+}
+
+pub fn load_llm_routing(config_dir: &std::path::Path) -> Result<crate::proxy::Routing, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_llm_routing(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
 }
 
 pub fn load_llm_policy(config_dir: &std::path::Path) -> Result<crate::proxy::Policy, String> {
@@ -1572,6 +1604,8 @@ pub fn parse_move_after(text: &str) -> Result<Option<u64>, String> {
             }
             // Read by `parse_llm_policy`.
             "policy" => {}
+            // Read by `parse_llm_routing`.
+            "routing" => {}
             other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
         }
     }
@@ -1684,6 +1718,7 @@ impl DaemonConfig {
             node: NodeCfg::default(),
             telemetry: TelemetryCfg::default(),
             llm_policy: crate::proxy::Policy::default(),
+            llm_routing: crate::proxy::Routing::default(),
             stall_threshold: Duration::from_millis(500),
             hold_retry: Duration::from_secs(60),
             debug: false,
@@ -1977,6 +2012,8 @@ pub struct AgentCfg {
     pub develop_attempts: bool,
     /// `llm_policy` in the overlay: this project's spend policy over the daemon's (task 1642).
     pub llm_policy: Option<crate::proxy::Policy>,
+    /// `llm_routing` in the overlay: this project's routing mode over the daemon's (task 2192).
+    pub llm_routing: Option<crate::proxy::Routing>,
 }
 
 /// The allowlist of a project that names no `network_hosts`: the model API and GitHub.
@@ -2147,6 +2184,18 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
                 })?,
         ),
     };
+    let llm_routing = match doc.get("llm_routing") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(crate::proxy::Routing::parse)
+                .ok_or_else(|| {
+                    format!(
+                        "{id}: `llm_routing` is \"preferred-always\", \"preferred-normally\", \"preferred\" or \"balanced\""
+                    )
+                })?,
+        ),
+    };
     let sandbox = match s("sandbox") {
         None => Default::default(),
         Some(v) => {
@@ -2156,6 +2205,7 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
     Ok(AgentCfg {
         develop_attempts,
         llm_policy,
+        llm_routing,
         network_allow: parse_network(id, doc, provider, sandbox)?,
         user_skills_off: parse_user_skills_off(id, doc)?,
         provider,
@@ -3857,6 +3907,30 @@ mod tests {
         assert_eq!(m("develop_attempts = false"), Ok(false));
         assert_eq!(m("develop_attempts = true"), Ok(true));
         assert!(m("develop_attempts = 2").is_err());
+    }
+
+    #[test]
+    fn the_routing_mode_reads_from_daemon_toml_and_the_project_file() {
+        use crate::proxy::Routing;
+        assert_eq!(parse_llm_routing(""), Ok(Routing::PreferredAlways));
+        assert_eq!(
+            parse_llm_routing("[llm]\npolicy = \"speed\"\n"),
+            Ok(Routing::PreferredAlways)
+        );
+        for m in Routing::ALL {
+            let t = format!("[llm]\nrouting = \"{}\"\n", m.name());
+            assert_eq!(parse_llm_routing(&t), Ok(m));
+            // The other readers of `[llm]` leave the key alone.
+            assert!(parse_llm_policy(&t).is_ok());
+            assert!(parse_move_after(&t).is_ok());
+        }
+        let bad = parse_llm_routing("[llm]\nrouting = \"fast\"\n").unwrap_err();
+        assert!(bad.contains("preferred-normally"), "{bad}");
+        let m =
+            |t: &str| parse_agent("p", &t.parse::<DocumentMut>().unwrap()).map(|a| a.llm_routing);
+        assert_eq!(m(""), Ok(None));
+        assert_eq!(m("llm_routing = \"balanced\""), Ok(Some(Routing::Balanced)));
+        assert!(m("llm_routing = \"fast\"").is_err());
     }
 
     #[test]

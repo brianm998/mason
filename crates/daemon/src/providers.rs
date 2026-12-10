@@ -13,6 +13,7 @@
 //! billing = "subscription"    # free | subscription | credits | api
 //! sessions = 2                # optional; else --max-concurrent
 //! warn_at = 0.8               # optional, in (0, 1]
+//! critical_at = 0.95          # optional, in [warn_at, 1]: where routing `preferred-normally` starts to shift work
 //! overage = "hold"            # optional, allow | hold; subscription only
 //!
 //! [provider.metered]
@@ -49,6 +50,8 @@ use crate::config::Provider;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WARN_AT: f64 = 0.8;
+/// Where routing `preferred-normally` starts to send new work elsewhere (task 2192).
+pub const DEFAULT_CRITICAL_AT: f64 = 0.95;
 
 /// What a Claude subscription account without a credits account is told: Max, Ultra and
 /// Team plans include monthly API credits that expire each billing cycle (task 1640).
@@ -209,6 +212,8 @@ pub struct Account {
     /// None: the daemon's `--max-concurrent`.
     pub sessions: Option<u32>,
     pub warn_at: f64,
+    /// `critical_at`: a fraction from `warn_at` up to 1 (task 2192).
+    pub critical_at: f64,
     pub monthly_budget_usd: Option<f64>,
     pub overage: Overage,
     /// `credits`: the prepaid amount a month, and the day (1-28) the cycle starts.
@@ -266,6 +271,7 @@ impl Account {
             billing,
             sessions: None,
             warn_at: DEFAULT_WARN_AT,
+            critical_at: DEFAULT_CRITICAL_AT,
             monthly_budget_usd: None,
             overage: Overage::Hold,
             monthly_credit_usd: None,
@@ -397,6 +403,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         | "billing"
                         | "sessions"
                         | "warn_at"
+                        | "critical_at"
                         | "monthly_budget_usd"
                         | "overage"
                         | "monthly_credit_usd"
@@ -416,7 +423,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     return Err(err(
                         name,
                         format!(
-                        "unknown key `{k}` (keys: label, adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
+                        "unknown key `{k}` (keys: label, adapter, billing, sessions, warn_at, critical_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
                     ),
                     ));
                 }
@@ -487,6 +494,15 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 return Err(err(
                     name,
                     format!("`warn_at` is a fraction above 0 and up to 1, not {warn_at}"),
+                ));
+            }
+            let critical_at = num_of("critical_at")?.unwrap_or(DEFAULT_CRITICAL_AT.max(warn_at));
+            if !(critical_at >= warn_at && critical_at <= 1.0) {
+                return Err(err(
+                    name,
+                    format!(
+                        "`critical_at` is a fraction from `warn_at` ({warn_at}) up to 1, not {critical_at}"
+                    ),
                 ));
             }
             let monthly_budget_usd = num_of("monthly_budget_usd")?;
@@ -720,6 +736,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                 billing,
                 sessions,
                 warn_at,
+                critical_at,
                 monthly_budget_usd,
                 overage,
                 monthly_credit_usd,
@@ -824,6 +841,7 @@ const ADD_KEYS: &[&str] = &[
     "billing",
     "sessions",
     "warn_at",
+    "critical_at",
     "overage",
     "monthly_budget_usd",
     "monthly_credit_usd",
@@ -1140,6 +1158,27 @@ mod tests {
             );
         }
         assert!(one(&format!("{base}warn_at=1\n")).is_ok());
+        // Task 2192: `critical_at` defaults to 0.95 and may not be below `warn_at`.
+        assert_eq!(one(base).unwrap().critical_at, 0.95);
+        assert_eq!(one(&format!("{base}warn_at=1\n")).unwrap().critical_at, 1.0);
+        assert_eq!(
+            one(&format!("{base}critical_at=0.9\n"))
+                .unwrap()
+                .critical_at,
+            0.9
+        );
+        for bad in [
+            "critical_at=0.7\n",
+            "critical_at=1.5\n",
+            "warn_at=0.9\ncritical_at=0.85\n",
+        ] {
+            assert!(
+                one(&format!("{base}{bad}"))
+                    .unwrap_err()
+                    .contains("critical_at"),
+                "{bad}"
+            );
+        }
         let e = one(&format!("{base}monthly_budget_usd=5\n")).unwrap_err();
         assert!(e.contains("api"), "{e}");
         assert!(one("adapter=\"claude\"\nbilling=\"api\"\nmonthly_budget_usd=0\n").is_err());

@@ -308,6 +308,19 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
             ));
         }
     }
+    // Task 2192: the preferred account bills extra while another is free (one per stretch).
+    for (preferred, text) in d
+        .routing_alerts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .open()
+    {
+        out.push((
+            format!("routing-extra:{preferred}"),
+            "needs_you".into(),
+            text,
+        ));
+    }
     out
 }
 

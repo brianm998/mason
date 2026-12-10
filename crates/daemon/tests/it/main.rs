@@ -121,6 +121,7 @@ mod lease_refusal;
 mod limits;
 mod live_tokens;
 mod llm_policy;
+mod llm_routing;
 mod local_model;
 mod log_plain;
 mod mason_check;
