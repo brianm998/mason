@@ -14,6 +14,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("billing", Kind::Text),
     ("sessions", Kind::Whole),
     ("warn_at", Kind::Number),
+    ("critical_at", Kind::Number),
     ("overage", Kind::Text),
     ("monthly_budget_usd", Kind::Number),
     ("monthly_credit_usd", Kind::Number),

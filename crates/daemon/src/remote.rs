@@ -356,6 +356,9 @@ pub struct Site {
     pub base_ref: String,
     /// The workflow file's name under `.github/workflows/`.
     pub workflow: String,
+    /// The branch's own changes to workflow files run, not the base's (a submitted branch whose
+    /// protected changes the owner approved, decision 2019; see [`snapshot_with`]).
+    pub branch_workflows: bool,
     pub pickup_timeout: Duration,
     pub fallback_local: bool,
     /// `favor-remote` (#833): a run still unpicked after this long comes back here when
@@ -466,6 +469,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         remote,
         base_ref,
         workflow: r.workflow,
+        branch_workflows: task.is_some_and(|t| crate::submit::workflows_from_branch(d, t)),
         pickup_timeout: Duration::from_secs(r.pickup_timeout_s),
         // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
         // task or project sets it or follows the global mode. Plain `remote` does not (#833).
@@ -1003,6 +1007,22 @@ pub fn snapshot(
     run_json: &str,
     message: &str,
 ) -> Result<String, String> {
+    snapshot_with(wt, base_ref, workflow, false, run_json, message)
+}
+
+/// [`snapshot`], and with `branch_workflows` the workflow files the branch itself changed
+/// (added, edited or deleted since its merge base with `base_ref`) are kept as the branch has
+/// them, so a workflow fix is proven by its own run. Every other workflow file is still the base
+/// branch's, and a kept one that runs on `mason/run/**` is refused like a base one. Only for a
+/// submitted branch whose protected changes the owner approved (decision 2019).
+pub fn snapshot_with(
+    wt: &Path,
+    base_ref: &str,
+    workflow: Option<&str>,
+    branch_workflows: bool,
+    run_json: &str,
+    message: &str,
+) -> Result<String, String> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
         "mason-snapshot-{}-{}-{}",
@@ -1018,6 +1038,12 @@ pub fn snapshot(
         // Everything a local run would see: modified, deleted, new and untracked files (not the
         // ignored ones, which a local run's checkout does not carry either).
         g(&["add", "-A"], None)?;
+        // What the branch has of workflows, before the base's replace them.
+        let branch_tree = if branch_workflows && workflow.is_some() {
+            Some(g(&["write-tree"], None)?)
+        } else {
+            None
+        };
         // A run for a node has no workflow: the node runs the command itself and nothing of
         // GitHub's is involved, so the tree is what a local run would see, as it is.
         if let Some(workflow) = workflow {
@@ -1083,6 +1109,64 @@ pub fn snapshot(
                     ) {
                         return Err(format!(
                             "the base branch ({base_ref}) has {name}, which runs on `mason/run/**`; a remote run would start it with the repository's secrets (see `mason doctor`)"
+                        ));
+                    }
+                }
+                g(
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("{mode},{sha},{name}"),
+                    ],
+                    None,
+                )?;
+            }
+        }
+        // The workflows the branch changed come back over the base's (decision 2019).
+        if let Some(tree) = &branch_tree {
+            let mb = g(&["merge-base", base_ref, "HEAD"], None).map_err(|e| {
+                format!(
+                    "no merge base with {base_ref} to tell which workflows the branch changed: {e}"
+                )
+            })?;
+            let changes = g(
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--no-renames",
+                    "--raw",
+                    &mb,
+                    tree,
+                    "--",
+                    ".github/workflows",
+                ],
+                None,
+            )?;
+            for line in changes.lines() {
+                // ":100644 100644 <old> <new> M\t<path>"
+                let Some((meta, name)) = line.split_once('\t') else {
+                    continue;
+                };
+                let f: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+                let (Some(mode), Some(sha), Some(kind)) = (f.get(1), f.get(3), f.get(4)) else {
+                    continue;
+                };
+                if kind.starts_with('D') {
+                    g(
+                        &["rm", "--cached", "-q", "--ignore-unmatch", "--", name],
+                        None,
+                    )?;
+                    continue;
+                }
+                if name.ends_with(".yml") || name.ends_with(".yaml") {
+                    let text = g(&["cat-file", "blob", sha], None)?;
+                    if mason_adapters::runref::fires_on(
+                        &mason_adapters::runref::push_trigger(&text),
+                        "mason/run/x",
+                    ) {
+                        return Err(format!(
+                            "the branch changes {name}, which runs on `mason/run/**`; a remote run would start it with the repository's secrets"
                         ));
                     }
                 }
@@ -1988,10 +2072,11 @@ pub fn execute(
         Some(s) => (s, true),
         None => {
             let name = ref_name(&spec.project, &tagged_id(&site.owner_tag, &spec.id));
-            let sha = snapshot(
+            let sha = snapshot_with(
                 &site.cwd,
                 &site.base_ref,
                 Some(&site.workflow),
+                site.branch_workflows,
                 &run_json(spec),
                 &format!("mason run {} ({})", spec.id, spec.suite),
             )
@@ -3986,8 +4071,16 @@ pub fn write_hold(dir: &Path, id: &str, h: &RemoteHold) {
             ("task", h.task.to_string()),
             ("suite", h.suite.clone()),
             ("project", h.project.clone()),
+            ("written_ms", wall_ms().to_string()),
         ],
     );
+}
+
+/// Wall-clock milliseconds, for the time a hold was written.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Forget the hold of run `id`: it has ended.
@@ -4015,8 +4108,15 @@ pub fn record_ended(record: &Path) -> bool {
     State::load(record).is_none_or(|s| s.collected || s.released)
 }
 
-/// The holds of runs whose record says they are still out.
+/// The holds of runs whose record says they are still out. A hold whose record does not exist
+/// yet is a run still being pushed (the hold is written first): it is listed while it is younger
+/// than the orphan window, and never deleted here; [`reap_hold_etag`] removes it once it is older.
 pub fn running_holds(dir: &Path) -> Vec<RemoteHold> {
+    running_holds_at(dir, wall_ms())
+}
+
+/// [`running_holds`] at the time `now_ms`.
+pub fn running_holds_at(dir: &Path, now_ms: u64) -> Vec<RemoteHold> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return vec![];
     };
@@ -4025,9 +4125,22 @@ pub fn running_holds(dir: &Path) -> Vec<RemoteHold> {
         .filter_map(|e| {
             let kv = read_kv(&e.path()).ok()?;
             let record = PathBuf::from(kv.get("record")?);
-            if record_ended(&record) {
-                let _ = std::fs::remove_file(e.path());
-                return None;
+            match State::load(&record) {
+                Some(st) if st.collected || st.released => {
+                    let _ = std::fs::remove_file(e.path());
+                    return None;
+                }
+                Some(_) => {}
+                None => match hold_written_ms(&kv) {
+                    // Being pushed: listed while young, left for the reaper once old.
+                    Some(w) if now_ms.saturating_sub(w) < ORPHAN_WINDOW_MS => {}
+                    Some(_) => return None,
+                    // Written before the time was kept: the old rule.
+                    None => {
+                        let _ = std::fs::remove_file(e.path());
+                        return None;
+                    }
+                },
             }
             let units = kv
                 .get("units")?
@@ -4052,6 +4165,15 @@ pub fn running_holds(dir: &Path) -> Vec<RemoteHold> {
     out.sort_by(|a, b| a.record.cmp(&b.record));
     out
 }
+
+/// When a hold was written, if its file says.
+fn hold_written_ms(kv: &std::collections::HashMap<String, String>) -> Option<u64> {
+    kv.get("written_ms")?.parse().ok()
+}
+
+/// How long a hold with no record is taken for a run still being pushed: the least
+/// [`orphan_after_ms`] allows.
+const ORPHAN_WINDOW_MS: u64 = 30 * 60 * 1000;
 
 /// The id of the run a record belongs to (`<id>.remote`).
 fn record_id(record: &Path) -> Option<String> {
@@ -4078,6 +4200,15 @@ pub fn reap_hold_etag(site: &Site, holds: &Path, record: &Path, etag: &mut Optio
         return false;
     };
     let Some(mut st) = State::load(record) else {
+        // No record yet: a run still being pushed keeps its hold until the orphan window.
+        let written = read_kv(&hold_file(holds, &id))
+            .ok()
+            .and_then(|kv| hold_written_ms(&kv));
+        if let Some(w) = written {
+            if site.clock.now_ms().saturating_sub(w) < orphan_after_ms(site) {
+                return false;
+            }
+        }
         remove_hold(holds, &id);
         return true;
     };
@@ -4887,6 +5018,21 @@ pub fn with_build(mut spec: RunSpec, build: Option<&str>) -> RunSpec {
 /// go remote and the project's `fallback` is `local`), or an error. An environmental failure is
 /// an `Err` made by [`env_err`].
 pub fn run_or_fallback(
+    site: &Site,
+    spec: &RunSpec,
+    dir: &Path,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    grant: &Grant,
+) -> Result<Option<Outcome>, String> {
+    let out = run_or_fallback_inner(site, spec, dir, stop, grant);
+    // The run is over: an empty phase tells the step's row to drop what the run said.
+    if let Some(f) = &site.on_phase {
+        f("");
+    }
+    out
+}
+
+fn run_or_fallback_inner(
     site: &Site,
     spec: &RunSpec,
     dir: &Path,
@@ -5812,6 +5958,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
+            branch_workflows: false,
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: fallback,
             spill_after: None,
@@ -5976,6 +6123,70 @@ mod tests {
             git_ok(&r.wt, &["status", "--porcelain", "--untracked-files=all"])
         );
         assert_eq!(before.2, git_ok(&r.wt, &["diff", "--cached"]));
+    }
+
+    #[test]
+    fn an_approved_branch_runs_the_workflows_it_changed_and_the_bases_for_the_rest() {
+        let r = repo();
+        // The base moves on: its ci.yml changes after the branch was cut.
+        git_ok(&r.wt, &["checkout", "-q", "main"]);
+        std::fs::write(r.wt.join(".github/workflows/other.yml"), "name: other\n").unwrap();
+        git_ok(&r.wt, &["add", "-A"]);
+        git_ok(&r.wt, &["commit", "-qm", "base adds other.yml"]);
+        git_ok(&r.wt, &["push", "-q", "origin", "main"]);
+        git_ok(&r.wt, &["fetch", "-q", "origin"]);
+        git_ok(&r.wt, &["checkout", "-q", "task"]);
+        // The branch's fix of the dispatch workflow (it must not run on the run refs).
+        std::fs::write(
+            r.wt.join(".github/workflows/mason-run.yml"),
+            "name: fixed\non: workflow_dispatch\n",
+        )
+        .unwrap();
+        let json = run_json(&spec("x1"));
+        let sha = snapshot_with(
+            &r.wt,
+            "origin/main",
+            Some("mason-run.yml"),
+            true,
+            &json,
+            "m",
+        )
+        .unwrap();
+        let show = |p: &str| git_ok(&r.wt, &["show", &format!("{sha}:{p}")]);
+        // What the branch changed is the branch's...
+        assert_eq!(
+            show(".github/workflows/mason-run.yml"),
+            "name: fixed\non: workflow_dispatch"
+        );
+        assert_eq!(show(".github/workflows/ci.yml"), "name: ci-changed");
+        assert_eq!(show(".github/workflows/evil.yml"), "name: evil2");
+        // ...and a workflow it never touched is the base's (the branch is older than it).
+        assert_eq!(show(".github/workflows/other.yml"), "name: other");
+        // Without the approval the same branch gets only the base's.
+        let sha = snapshot_with(
+            &r.wt,
+            "origin/main",
+            Some("mason-run.yml"),
+            false,
+            &json,
+            "m",
+        )
+        .unwrap();
+        let base = git_ok(&r.wt, &["show", &format!("{sha}:.github/workflows/ci.yml")]);
+        assert_eq!(base, "name: ci");
+    }
+
+    #[test]
+    fn a_branch_workflow_that_runs_on_run_refs_is_refused_even_when_approved() {
+        let r = repo();
+        std::fs::write(
+            r.wt.join(".github/workflows/ci.yml"),
+            "on:\n  push:\n    branches: [\"**\"]\n",
+        )
+        .unwrap();
+        let e = snapshot_with(&r.wt, "origin/main", Some("mason-run.yml"), true, "{}", "m")
+            .unwrap_err();
+        assert!(e.contains("ci.yml") && e.contains("mason/run/**"), "{e}");
     }
 
     #[test]
@@ -6645,6 +6856,88 @@ mod tests {
         assert_eq!(coordinator_tag(d.path()), a);
         assert_eq!(tagged_id(&a, "t1r2-u-x"), format!("{a}-t1r2-u-x"));
         assert_eq!(tagged_id("", "t1r2-u-x"), "t1r2-u-x");
+    }
+
+    #[test]
+    fn a_hold_with_no_record_yet_is_a_run_being_pushed() {
+        let d = tempfile::tempdir().unwrap();
+        let holds = d.path().join("remote-holds");
+        let h = RemoteHold {
+            key: "k".into(),
+            label: "l".into(),
+            units: units_for("ubuntu-latest", 1),
+            record: d.path().join("late.remote"),
+            ..Default::default()
+        };
+        write_hold(&holds, "late", &h);
+        let w = wall_ms();
+        // Young: listed, and a view reading it deletes nothing.
+        assert_eq!(running_holds_at(&holds, w + 1000).len(), 1);
+        assert_eq!(running_holds_at(&holds, w + 1000).len(), 1);
+        assert!(hold_file(&holds, "late").exists());
+        // Older than the window: not listed, but still not deleted by the reader.
+        assert!(running_holds_at(&holds, w + ORPHAN_WINDOW_MS + 1000).is_empty());
+        assert!(hold_file(&holds, "late").exists());
+        // A hold from before the time was kept keeps the old rule.
+        write_kv(
+            &hold_file(&holds, "old"),
+            &[
+                ("key", "o".to_string()),
+                ("units", "ubuntu-latest=1".to_string()),
+                ("record", d.path().join("old.remote").display().to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(running_holds_at(&holds, w).len(), 1);
+        assert!(!hold_file(&holds, "old").exists());
+        // A collected record still removes its hold.
+        let rec = d.path().join("done.remote");
+        State {
+            sha: "abc".into(),
+            collected: true,
+            ..Default::default()
+        }
+        .save(&rec);
+        write_hold(
+            &holds,
+            "done",
+            &RemoteHold {
+                record: rec,
+                key: "d".into(),
+                units: units_for("ubuntu-latest", 1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(running_holds_at(&holds, w).len(), 1);
+        assert!(!hold_file(&holds, "done").exists());
+    }
+
+    #[test]
+    fn reaping_keeps_a_young_recordless_hold_and_frees_an_old_one() {
+        token();
+        let d = tempfile::tempdir().unwrap();
+        let r = repo();
+        let holds = d.path().join("remote-holds");
+        let rec = d.path().join("late.remote");
+        write_hold(
+            &holds,
+            "late",
+            &RemoteHold {
+                key: "k".into(),
+                record: rec.clone(),
+                units: units_for("ubuntu-latest", 1),
+                ..Default::default()
+            },
+        );
+        let gh = FakeGh::new(&r, &r.wt.join("none.zip"), Mode::Normal);
+        let c = clock();
+        c.0.store(wall_ms(), Ordering::SeqCst);
+        let s = site(&r, gh, c.clone(), false);
+        assert!(!reap_hold_etag(&s, &holds, &rec, &mut None));
+        assert!(hold_file(&holds, "late").exists());
+        c.0.fetch_add(orphan_after_ms(&s) + 1000, Ordering::SeqCst);
+        assert!(reap_hold_etag(&s, &holds, &rec, &mut None));
+        assert!(!hold_file(&holds, "late").exists());
     }
 
     /// An adopted run: its ref pushed, its record saying it is out with run 4242, and its hold.
@@ -8854,6 +9147,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
+            branch_workflows: false,
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: false,
             spill_after: None,

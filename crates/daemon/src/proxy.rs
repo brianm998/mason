@@ -46,6 +46,42 @@ impl Policy {
     }
 }
 
+/// How new tasks are spread over accounts (task 2192), chosen alongside the [`Policy`].
+/// `preferred-always` (default) is the strict priority walk; `preferred-normally` starts to
+/// move a rising share of new tasks to the next accounts once the preferred account's worst
+/// window passes its `critical_at`; `preferred` does the same from `warn_at`; `balanced` always
+/// takes the account under the least pressure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Routing {
+    #[default]
+    PreferredAlways,
+    PreferredNormally,
+    Preferred,
+    Balanced,
+}
+
+impl Routing {
+    pub const ALL: [Routing; 4] = [
+        Routing::PreferredAlways,
+        Routing::PreferredNormally,
+        Routing::Preferred,
+        Routing::Balanced,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Routing::PreferredAlways => "preferred-always",
+            Routing::PreferredNormally => "preferred-normally",
+            Routing::Preferred => "preferred",
+            Routing::Balanced => "balanced",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Routing> {
+        Routing::ALL.into_iter().find(|r| r.name() == s)
+    }
+}
+
 /// Does the account's next session cost extra money? An `api` account always does; a
 /// subscription past its plan limit does when `overage = "allow"`; a credits account past its
 /// amount does when the owner declared `purchased = true`. `past_limit` is whether the plan
@@ -63,7 +99,7 @@ const RESTRAINT_SKIP: &str = "fiscal restraint: the next session costs extra";
 const FREE_AT: &str = " | free at ";
 
 /// What the daemon knows of one account right now.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AccountState {
     /// Why the account is held (any hold kind), if it is.
     pub held: Option<String>,
@@ -75,6 +111,69 @@ pub struct AccountState {
     pub extra: bool,
     /// When a held or paused account is free again, as text.
     pub free_at: Option<String>,
+    /// The account's limit windows with their trend (task 2192); filled only when a routing
+    /// mode other than `preferred-always` asks for it.
+    pub windows: Vec<WindowLoad>,
+}
+
+/// One limit window of an account, as routing sees it (task 2192).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowLoad {
+    /// The window's name, such as `5-hour`.
+    pub label: String,
+    /// Used fraction, 0..=1.
+    pub used: f64,
+    /// Seconds until the window resets, if known.
+    pub resets_in: Option<u64>,
+    /// Seconds until it reaches its limit at the rate it is filling (task 2186), if rising.
+    pub runs_out_in: Option<u64>,
+}
+
+impl WindowLoad {
+    /// Does the window press on the account: at its rate it would reach the limit before it
+    /// resets. A window that resets first, or has no rising trend, does not.
+    pub fn pressures(&self) -> bool {
+        match (self.runs_out_in, self.resets_in) {
+            (Some(_), None) => true,
+            (Some(out), Some(reset)) => out < reset,
+            _ => false,
+        }
+    }
+}
+
+impl AccountState {
+    /// The window that presses hardest: the highest used fraction among pressuring windows.
+    pub fn worst_pressing(&self) -> Option<&WindowLoad> {
+        self.windows
+            .iter()
+            .filter(|w| w.pressures())
+            .max_by(|a, b| a.used.total_cmp(&b.used))
+    }
+
+    /// The account's pressure: its worst pressuring window's used fraction, 0 with none.
+    pub fn pressure(&self) -> f64 {
+        self.worst_pressing().map_or(0.0, |w| w.used)
+    }
+
+    /// Seconds to the earliest projected run-out over the pressuring windows; `u64::MAX`
+    /// (infinite) with none.
+    pub fn time_to_limit(&self) -> u64 {
+        self.windows
+            .iter()
+            .filter(|w| w.pressures())
+            .filter_map(|w| w.runs_out_in)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// What `balanced` compares: the worst used fraction over all windows, a window that
+    /// resets before it fills counting half.
+    pub fn load(&self) -> f64 {
+        self.windows
+            .iter()
+            .map(|w| if w.pressures() { w.used } else { w.used * 0.5 })
+            .fold(0.0, f64::max)
+    }
 }
 
 /// What a step asks for.
@@ -95,6 +194,10 @@ pub struct Request {
     pub allowed: Vec<String>,
     /// The spend policy that applies to the task's project.
     pub policy: Policy,
+    /// The routing mode that applies to the task's project (task 2192).
+    pub routing: Routing,
+    /// How many of the last task starts each account took, for the deterministic share.
+    pub starts: BTreeMap<String, u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,18 +391,250 @@ pub fn select(
     req: &Request,
 ) -> Choice {
     let mut skipped: Vec<(String, String)> = vec![];
-    for a in by_priority(accounts) {
+    // Position in the walk of each skip, so the answer lists only those before the account used.
+    let mut at: Vec<usize> = vec![];
+    let mut usable: Vec<&Account> = vec![];
+    let mut walk: Vec<&str> = vec![];
+    for (i, a) in by_priority(accounts).into_iter().enumerate() {
+        walk.push(&a.name);
         match skip_reason(a, states, req) {
-            Some(why) => skipped.push((a.name.clone(), why)),
-            None => {
-                return Choice::Use {
-                    account: a.name.clone(),
-                    skipped,
-                }
+            Some(why) => {
+                at.push(i);
+                skipped.push((a.name.clone(), why));
             }
+            None => usable.push(a),
         }
     }
-    Choice::Wait { skipped }
+    let Some(&first) = usable.first() else {
+        return Choice::Wait { skipped };
+    };
+    let (chosen, why) = if req.routing == Routing::PreferredAlways || usable.len() == 1 {
+        (first, String::new())
+    } else {
+        route(&usable, states, req)
+    };
+    let chosen_at = walk.iter().position(|n| *n == chosen.name).unwrap_or(0);
+    let mut i = 0;
+    skipped.retain(|_| {
+        i += 1;
+        at[i - 1] < chosen_at
+    });
+    if chosen.name != first.name {
+        let why = if why.is_empty() {
+            "the preferred account is under pressure".to_string()
+        } else {
+            why
+        };
+        skipped.push((
+            first.name.clone(),
+            format!(
+                "routing {}: {why}, sent to {}",
+                req.routing.name(),
+                chosen.name
+            ),
+        ));
+    }
+    Choice::Use {
+        account: chosen.name.clone(),
+        skipped,
+    }
+}
+
+/// The account's state; one with nothing known when the map has none.
+fn state_of<'s>(states: &'s BTreeMap<String, AccountState>, a: &Account) -> &'s AccountState {
+    static NONE: std::sync::OnceLock<AccountState> = std::sync::OnceLock::new();
+    states
+        .get(&a.name)
+        .unwrap_or_else(|| NONE.get_or_init(AccountState::default))
+}
+
+/// The used fraction as text: `86%`.
+fn pct(u: f64) -> String {
+    format!("{}%", (u * 100.0).round() as i64)
+}
+
+/// Modes other than `preferred-always`, among two or more usable accounts in priority order.
+/// Returns the account and, when it is not the first, why the first was left.
+fn route<'a>(
+    usable: &[&'a Account],
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+) -> (&'a Account, String) {
+    let st = |a: &Account| state_of(states, a);
+    // Accounts that cost nothing extra come before ones that do, under both policies.
+    let free: Vec<&Account> = usable.iter().copied().filter(|a| !st(a).extra).collect();
+    let candidates = if free.is_empty() {
+        usable.to_vec()
+    } else {
+        free
+    };
+    let first = candidates[0];
+    let left_text = |a: &Account| match st(a).worst_pressing() {
+        Some(w) => format!("{} at {} of {}", a.name, pct(w.used), w.label),
+        None => format!("{} is under pressure", a.name),
+    };
+    // What the first of the walk would have been, for the text.
+    let walk_first = usable[0];
+    if req.routing == Routing::Balanced {
+        let mut best = candidates[0];
+        for a in &candidates[1..] {
+            if st(a).load() < st(best).load() {
+                best = a;
+            }
+        }
+        let why = if best.name == walk_first.name {
+            String::new()
+        } else if st(walk_first).extra {
+            format!("{} would cost extra", walk_first.name)
+        } else {
+            left_text(walk_first)
+        };
+        return (best, why);
+    }
+    let threshold = |a: &Account| {
+        if req.routing == Routing::Preferred {
+            a.warn_at
+        } else {
+            a.critical_at
+        }
+    };
+    let past = |a: &Account| st(a).pressure() >= threshold(a) && st(a).worst_pressing().is_some();
+    let why_first = || {
+        if st(walk_first).extra {
+            format!("{} would cost extra", walk_first.name)
+        } else {
+            left_text(walk_first)
+        }
+    };
+    let others: Vec<&Account> = candidates[1..]
+        .iter()
+        .copied()
+        .filter(|a| !past(a))
+        .collect();
+    if candidates.len() == 1 || !past(first) {
+        if first.name == walk_first.name {
+            return (first, String::new());
+        }
+        // The walk's first account was set aside only because it would cost extra.
+        return (first, why_first());
+    }
+    if others.is_empty() {
+        // Every candidate is past its threshold: equals, the longest time to limit first.
+        let mut best = first;
+        for a in &candidates[1..] {
+            if st(a).time_to_limit() > st(best).time_to_limit() {
+                best = a;
+            }
+        }
+        let why = if best.name == walk_first.name {
+            String::new()
+        } else {
+            why_first()
+        };
+        return (best, why);
+    }
+    let thr = threshold(first);
+    let u = st(first).pressure();
+    let share = if thr >= 1.0 {
+        1.0
+    } else {
+        ((u - thr) / (1.0 - thr)).clamp(0.0, 1.0)
+    };
+    let count = |a: &Account| f64::from(req.starts.get(&a.name).copied().unwrap_or(0));
+    let on_first = count(first);
+    let on_others: f64 = others.iter().map(|a| count(a)).sum();
+    let next = on_first + on_others + 1.0;
+    // Whichever side is further below its target share takes the next task.
+    let to_others = share * next - on_others > (1.0 - share) * next - on_first;
+    if to_others {
+        // Within the others, the one that has taken the fewest of the recent starts.
+        let mut best = others[0];
+        for a in &others[1..] {
+            if count(a) < count(best) {
+                best = a;
+            }
+        }
+        let why = if best.name == walk_first.name {
+            String::new()
+        } else {
+            why_first()
+        };
+        (best, why)
+    } else if first.name == walk_first.name {
+        (first, String::new())
+    } else {
+        (first, why_first())
+    }
+}
+
+/// Under `speed` and `preferred-always` the preferred account is used even when it bills
+/// extra. When another usable account could take the task at no extra cost, this is the pair
+/// `(preferred, other)` the owner is told about (task 2192).
+pub fn billing_extra_while_free(
+    accounts: &[Account],
+    states: &BTreeMap<String, AccountState>,
+    req: &Request,
+) -> Option<(String, String)> {
+    if req.routing != Routing::PreferredAlways || req.policy != Policy::Speed {
+        return None;
+    }
+    let usable: Vec<&Account> = by_priority(accounts)
+        .into_iter()
+        .filter(|a| skip_reason(a, states, req).is_none())
+        .collect();
+    let extra = |a: &Account| states.get(&a.name).is_some_and(|s| s.extra);
+    let first = usable.first()?;
+    if !extra(first) {
+        return None;
+    }
+    let other = usable[1..].iter().find(|a| !extra(a))?;
+    Some((first.name.clone(), other.name.clone()))
+}
+
+/// The open "billing extra while another is free" alerts, one per stretch (task 2192): a
+/// preferred account's alert is raised once when the condition starts and not again until it
+/// has cleared and returned.
+#[derive(Debug, Default)]
+pub struct ExtraAlerts {
+    open: BTreeMap<String, String>,
+}
+
+impl ExtraAlerts {
+    /// Note what the latest evaluation found for one project's request. Returns the text when
+    /// this starts a new stretch for that preferred account.
+    pub fn update(&mut self, found: Option<(String, String)>) -> Option<String> {
+        match found {
+            Some((p, o)) => {
+                if self.open.contains_key(&p) {
+                    return None;
+                }
+                let text = billing_extra_text(&p, &o);
+                self.open.insert(p, text.clone());
+                Some(text)
+            }
+            None => None,
+        }
+    }
+
+    /// The condition no longer holds for `preferred`: its stretch ends.
+    pub fn clear(&mut self, preferred: &str) {
+        self.open.remove(preferred);
+    }
+
+    /// Every open alert: `(preferred, text)`.
+    pub fn open(&self) -> Vec<(String, String)> {
+        self.open
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+/// The owner alert's text for [`billing_extra_while_free`].
+pub fn billing_extra_text(preferred: &str, other: &str) -> String {
+    format!(
+        "{preferred} is billing extra while {other} is free; routing mode Preferred normally or Preferred would use it"
+    )
 }
 
 /// The accounts of the same priority as `chosen` that could also have taken the request, in
@@ -362,6 +697,8 @@ mod tests {
             pin: None,
             allowed: vec![],
             policy: Policy::FiscalRestraint,
+            routing: Routing::PreferredAlways,
+            starts: BTreeMap::new(),
         }
     }
 
@@ -628,5 +965,284 @@ mod tests {
         assert_eq!(equal_priority_peers(&accounts, &st, &req(), "d"), ["d"]);
         assert!(equal_priority_peers(&accounts, &st, &req(), "nope").is_empty());
         assert_eq!(select(&accounts, &st, &req()).account(), before.account());
+    }
+
+    // ---- routing modes (task 2192) ----
+
+    fn pressing(label: &str, used: f64) -> WindowLoad {
+        // Fills in 100 s at its rate, resets in 1000 s: it presses.
+        WindowLoad {
+            label: label.into(),
+            used,
+            resets_in: Some(1000),
+            runs_out_in: Some(100),
+        }
+    }
+
+    fn two() -> Vec<Account> {
+        vec![
+            acct("pref", Some(1), Tier::Frontier),
+            acct("other", Some(2), Tier::Frontier),
+        ]
+    }
+
+    fn with_window(
+        mut s: BTreeMap<String, AccountState>,
+        name: &str,
+        w: WindowLoad,
+    ) -> BTreeMap<String, AccountState> {
+        s.get_mut(name).unwrap().windows.push(w);
+        s
+    }
+
+    /// Start `n` tasks one after the other; how many went to `other`.
+    fn shifted(mode: Routing, policy: Policy, u: f64, n: u32) -> u32 {
+        let states = with_window(free(&["pref", "other"]), "pref", pressing("5-hour", u));
+        let mut r = req();
+        r.routing = mode;
+        r.policy = policy;
+        let mut to_other = 0;
+        for _ in 0..n {
+            let c = select(&two(), &states, &r);
+            let a = c.account().unwrap().to_string();
+            if a == "other" {
+                to_other += 1;
+            }
+            *r.starts.entry(a).or_default() += 1;
+        }
+        to_other
+    }
+
+    #[test]
+    fn the_share_rises_linearly_from_the_start_threshold_to_the_limit() {
+        for policy in [Policy::FiscalRestraint, Policy::Speed] {
+            // preferred-normally: from critical_at (0.95).
+            assert_eq!(shifted(Routing::PreferredNormally, policy, 0.80, 100), 0);
+            assert_eq!(shifted(Routing::PreferredNormally, policy, 0.94, 100), 0);
+            assert_eq!(shifted(Routing::PreferredNormally, policy, 0.95, 100), 0);
+            assert!(shifted(Routing::PreferredNormally, policy, 0.975, 100).abs_diff(50) <= 1);
+            assert_eq!(shifted(Routing::PreferredNormally, policy, 1.0, 100), 100);
+            // preferred: from warn_at (0.8).
+            assert_eq!(shifted(Routing::Preferred, policy, 0.79, 100), 0);
+            assert_eq!(shifted(Routing::Preferred, policy, 0.80, 100), 0);
+            assert!(shifted(Routing::Preferred, policy, 0.90, 100).abs_diff(50) <= 1);
+            assert_eq!(shifted(Routing::Preferred, policy, 1.0, 100), 100);
+            // A quarter of the way.
+            assert!(shifted(Routing::Preferred, policy, 0.85, 100).abs_diff(25) <= 1);
+            // preferred-always never shifts.
+            assert_eq!(shifted(Routing::PreferredAlways, policy, 1.0, 100), 0);
+        }
+    }
+
+    #[test]
+    fn the_shift_is_the_same_every_time_it_is_asked() {
+        assert_eq!(
+            shifted(Routing::Preferred, Policy::Speed, 0.9, 40),
+            shifted(Routing::Preferred, Policy::Speed, 0.9, 40)
+        );
+    }
+
+    #[test]
+    fn an_account_that_costs_extra_is_never_chosen_under_fiscal_restraint_in_any_mode() {
+        for mode in Routing::ALL {
+            let mut s = with_window(free(&["pref", "other"]), "pref", pressing("5-hour", 1.0));
+            s.get_mut("other").unwrap().extra = true;
+            let mut r = req();
+            r.routing = mode;
+            for _ in 0..10 {
+                let c = select(&two(), &s, &r);
+                assert_eq!(c.account(), Some("pref"), "{mode:?}");
+                *r.starts.entry("pref".into()).or_default() += 1;
+            }
+            // And the preferred one costing extra is skipped for the free one.
+            let mut s = free(&["pref", "other"]);
+            s.get_mut("pref").unwrap().extra = true;
+            assert_eq!(select(&two(), &s, &r).account(), Some("other"), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn under_speed_an_account_that_costs_nothing_extra_comes_before_one_that_does() {
+        let mut s = free(&["pref", "other"]);
+        s.get_mut("pref").unwrap().extra = true;
+        let mut r = req();
+        r.policy = Policy::Speed;
+        // preferred-always spends on the preferred account.
+        assert_eq!(select(&two(), &s, &r).account(), Some("pref"));
+        for mode in [
+            Routing::PreferredNormally,
+            Routing::Preferred,
+            Routing::Balanced,
+        ] {
+            r.routing = mode;
+            let c = select(&two(), &s, &r);
+            assert_eq!(c.account(), Some("other"), "{mode:?}");
+            let text = skipped_text(c.skipped());
+            assert!(text.contains(&format!("routing {}", mode.name())), "{text}");
+            assert!(text.contains("sent to other"), "{text}");
+        }
+        // Both costing extra: the policy decides, speed spends, on the first.
+        s.get_mut("other").unwrap().extra = true;
+        r.routing = Routing::PreferredNormally;
+        assert_eq!(select(&two(), &s, &r).account(), Some("pref"));
+    }
+
+    #[test]
+    fn when_every_account_is_past_its_threshold_the_longest_time_to_limit_goes_first() {
+        let mut s = free(&["pref", "other"]);
+        let mut a = pressing("5-hour", 0.97);
+        a.runs_out_in = Some(500);
+        let mut b = pressing("weekly", 0.99);
+        b.runs_out_in = Some(900);
+        s.get_mut("pref").unwrap().windows.push(a);
+        s.get_mut("other").unwrap().windows.push(b);
+        let mut r = req();
+        for mode in [Routing::PreferredNormally, Routing::Preferred] {
+            r.routing = mode;
+            assert_eq!(select(&two(), &s, &r).account(), Some("other"), "{mode:?}");
+        }
+        // Equal time: priority.
+        s.get_mut("other").unwrap().windows[0].runs_out_in = Some(500);
+        assert_eq!(select(&two(), &s, &r).account(), Some("pref"));
+    }
+
+    #[test]
+    fn an_account_past_its_own_threshold_gets_no_shifted_work() {
+        let mut s = with_window(free(&["pref", "other"]), "pref", pressing("5-hour", 0.99));
+        s.get_mut("other")
+            .unwrap()
+            .windows
+            .push(pressing("5-hour", 0.96));
+        let mut r = req();
+        r.routing = Routing::PreferredNormally;
+        // Both are past critical_at: equal treatment, equal run-out, so the preferred one.
+        assert_eq!(select(&two(), &s, &r).account(), Some("pref"));
+        // other is under warn_at in `Preferred` terms only when below 0.8.
+        s.get_mut("other").unwrap().windows[0].used = 0.5;
+        assert_eq!(select(&two(), &s, &r).account(), Some("other"));
+    }
+
+    #[test]
+    fn a_window_that_resets_first_does_not_press() {
+        // 90% resetting in 10 minutes, would fill in 15: it resets first.
+        let resets_first = WindowLoad {
+            label: "5-hour".into(),
+            used: 0.9,
+            resets_in: Some(600),
+            runs_out_in: Some(900),
+        };
+        let mut s = with_window(free(&["pref", "other"]), "pref", resets_first);
+        s.get_mut("other").unwrap().windows.push(WindowLoad {
+            label: "weekly".into(),
+            used: 0.6,
+            resets_in: Some(5 * 86400),
+            runs_out_in: None,
+        });
+        let mut r = req();
+        for mode in [Routing::PreferredNormally, Routing::Preferred] {
+            r.routing = mode;
+            for _ in 0..20 {
+                assert_eq!(select(&two(), &s, &r).account(), Some("pref"), "{mode:?}");
+                *r.starts.entry("pref".into()).or_default() += 1;
+            }
+            r.starts.clear();
+        }
+        assert_eq!(s["pref"].pressure(), 0.0);
+        assert_eq!(s["pref"].time_to_limit(), u64::MAX);
+    }
+
+    #[test]
+    fn balanced_drains_two_accounts_to_equal_pressure() {
+        let mut used = [0.0_f64, 0.0];
+        let names = ["pref", "other"];
+        let mut picks = [0u32; 2];
+        let mut r = req();
+        r.routing = Routing::Balanced;
+        for _ in 0..10 {
+            let mut s = free(&names);
+            for (i, n) in names.iter().enumerate() {
+                s.get_mut(*n)
+                    .unwrap()
+                    .windows
+                    .push(pressing("5-hour", used[i]));
+            }
+            let c = select(&two(), &s, &r);
+            let i = names.iter().position(|n| Some(*n) == c.account()).unwrap();
+            used[i] += 0.05;
+            picks[i] += 1;
+        }
+        assert_eq!(picks, [5, 5]);
+        assert!((used[0] - used[1]).abs() < 1e-9, "{used:?}");
+        // From the start, a tie goes to the preferred account.
+        let s = free(&names);
+        assert_eq!(select(&two(), &s, &r).account(), Some("pref"));
+    }
+
+    #[test]
+    fn a_shifted_task_says_which_mode_moved_it() {
+        let s = with_window(free(&["pref", "other"]), "pref", pressing("5-hour", 0.86));
+        let mut r = req();
+        r.routing = Routing::Preferred;
+        r.starts.insert("pref".into(), 5);
+        let c = select(&two(), &s, &r);
+        assert_eq!(c.account(), Some("other"));
+        assert_eq!(
+            skipped_text(c.skipped()),
+            "pref: routing preferred: pref at 86% of 5-hour, sent to other"
+        );
+    }
+
+    #[test]
+    fn structural_skips_and_holds_apply_before_routing() {
+        let mut s = with_window(free(&["pref", "other"]), "pref", pressing("5-hour", 1.0));
+        s.get_mut("other").unwrap().held = Some("limit".into());
+        let mut r = req();
+        r.routing = Routing::Balanced;
+        assert_eq!(select(&two(), &s, &r).account(), Some("pref"));
+        r.pin = Some("other".into());
+        assert_eq!(select(&two(), &s, &r).account(), None);
+    }
+
+    #[test]
+    fn billing_extra_while_another_is_free_is_found_only_for_speed_and_preferred_always() {
+        let mut s = free(&["pref", "other"]);
+        s.get_mut("pref").unwrap().extra = true;
+        let mut r = req();
+        assert_eq!(billing_extra_while_free(&two(), &s, &r), None);
+        r.policy = Policy::Speed;
+        assert_eq!(
+            billing_extra_while_free(&two(), &s, &r),
+            Some(("pref".into(), "other".into()))
+        );
+        r.routing = Routing::Preferred;
+        assert_eq!(billing_extra_while_free(&two(), &s, &r), None);
+        r.routing = Routing::PreferredAlways;
+        s.get_mut("other").unwrap().extra = true;
+        assert_eq!(billing_extra_while_free(&two(), &s, &r), None);
+    }
+
+    #[test]
+    fn the_extra_alert_is_raised_once_per_stretch() {
+        let mut a = ExtraAlerts::default();
+        let found = || Some(("pref".to_string(), "other".to_string()));
+        let text = a.update(found()).unwrap();
+        assert_eq!(
+            text,
+            "pref is billing extra while other is free; routing mode Preferred normally or Preferred would use it"
+        );
+        assert_eq!(a.update(found()), None);
+        assert_eq!(a.open().len(), 1);
+        a.clear("pref");
+        assert!(a.open().is_empty());
+        assert!(a.update(found()).is_some());
+    }
+
+    #[test]
+    fn routing_names_round_trip_and_the_default_is_preferred_always() {
+        assert_eq!(Routing::default(), Routing::PreferredAlways);
+        for m in Routing::ALL {
+            assert_eq!(Routing::parse(m.name()), Some(m));
+        }
+        assert_eq!(Routing::parse("fast"), None);
     }
 }

@@ -319,39 +319,6 @@ public struct AddProviderForm: Equatable, Sendable {
 }
 
 
-/// The card level (task 2186): one colour band and symbol, the same on every client.
-public enum ProviderLevel: String, Equatable, Sendable {
-    case ok, low, extra, full, waiting, paused, down
-    case notLoggedIn = "not_logged_in"
-    case unknown
-
-    public enum Tone: Equatable, Sendable { case good, caution, attention, muted }
-
-    public var tone: Tone {
-        switch self {
-        case .ok: return .good
-        case .low, .extra, .waiting: return .caution
-        case .full, .down, .notLoggedIn: return .attention
-        case .paused, .unknown: return .muted
-        }
-    }
-
-    /// An SF Symbol name.
-    public var symbol: String {
-        switch self {
-        case .ok: return "checkmark.circle.fill"
-        case .low: return "exclamationmark.circle.fill"
-        case .extra: return "dollarsign.circle.fill"
-        case .full: return "circle.fill"
-        case .waiting: return "clock.fill"
-        case .paused: return "pause.circle.fill"
-        case .down: return "xmark.octagon.fill"
-        case .notLoggedIn: return "person.crop.circle.badge.exclamationmark"
-        case .unknown: return "questionmark.circle"
-        }
-    }
-}
-
 /// One limit window on a card: a bar with the percent used and left, the reset and the run-out.
 public struct ProviderWindowLine: Equatable, Sendable, Identifiable {
     public var id: String

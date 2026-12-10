@@ -256,6 +256,18 @@ Task detail shows why exploring was skipped (flag or clarity) and offers
 The pipeline's definition decides where skipped tasks start (`explored_entry` in
 .mason/mason.toml). Without it, every task explores.
 
+A FINISHED BRANCH
+Work you made by hand goes through the pipeline too. Push the branch, then:
+
+  mason task submit <branch> --project P [--title T] [--body-file F]
+
+It becomes a task that starts at the test step, is reviewed like any other and lands
+by the project's landing mode; it records who submitted it and from which branch.
+`--no-review` is the owner's alone. The branch must be pushed, not yet merged and not
+a task's own. If it changes `.github/workflows/**` (or any other protected path) it
+waits for the owner (`mason task approve-protected <id>`), and then its own checks run
+the workflows it changed. Nothing pushes to a base branch outside the pipeline.
+
 ORDER
 Say a task waits for others:  mason task add --after 3,4 \"Title\"
 On a tracker, GitHub's \"blocked by\" relationship counts, and so does a body line
@@ -366,6 +378,8 @@ mod tests {
         for must in [
             "--explored",
             "explored: true",
+            "mason task submit",
+            "outside the pipeline",
             "mason:explored",
             "file_proposal",
             "explore-anyway",

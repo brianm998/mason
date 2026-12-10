@@ -202,6 +202,7 @@ pub mod stall;
 pub mod statetools;
 pub mod stepcheck;
 pub mod stopsig;
+pub mod submit;
 pub mod suites;
 pub mod sweep;
 pub mod takeover_cost;

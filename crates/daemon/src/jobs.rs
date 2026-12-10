@@ -441,6 +441,12 @@ impl Ctx {
         };
         match after(&self.def, &self.step, outcome, round, rounds) {
             Transition::Next { step, state } => {
+                // The owner's `--no-review` on a submitted branch: no review step on the way.
+                let (step, state) = if crate::submit::skips_review(&self.d, self.task.0) {
+                    skip_review(&self.def, step, state)
+                } else {
+                    (step, state)
+                };
                 self.emit(EventKind::StepSucceeded {
                     task: self.task,
                     next: Some(Next { step, state }),
@@ -927,6 +933,18 @@ fn execute(c: &Ctx, step: State) {
     // lifts or runs out. (A running step finishes.)
     if let Err(()) = wait_while_paused(c) {
         return;
+    }
+    // A branch handed over with `mason task submit` that changes a protected path (a workflow
+    // included) waits for the owner before its tests run, holding nothing while it waits: the
+    // tests then run the workflows the branch changed (decision 2019).
+    if c.step.kind == StepType::Test && crate::submit::is_submitted(&c.d, c.task.0) {
+        match crate::selfguard::gate_submitted(c) {
+            crate::selfguard::Gate::Gone => return,
+            crate::selfguard::Gate::SentBack { reason, feedback } => {
+                return c.conclude(Outcome::Red, reason, Some(feedback))
+            }
+            crate::selfguard::Gate::Go => {}
+        }
     }
     // An agent step does not launch while the owner's session about this task is replying.
     if c.step.kind == StepType::Agent && wait_while_owner_replies(c).is_err() {
@@ -2026,6 +2044,27 @@ pub(crate) fn conflict_note(base: &str, files: &str) -> String {
          `git commit -s`. The conflicting files are:\n{}",
         list.join("\n")
     )
+}
+
+/// The step after `step` that is not a review: `step` itself when it is none, else the first
+/// step on its `next` chain that is not one (the end of the chain keeps the last review).
+pub(crate) fn skip_review(def: &Definition, step: String, state: State) -> (String, State) {
+    let (mut name, mut st) = (step, state);
+    for _ in 0..def.steps.len() {
+        if st != State::Review {
+            break;
+        }
+        let Some(next) = def
+            .step(&name)
+            .and_then(|s| s.next.first())
+            .and_then(|n| def.step(n))
+        else {
+            break;
+        };
+        name = next.name.clone();
+        st = next.category;
+    }
+    (name, st)
 }
 
 pub(crate) fn prepare_worktree_only(c: &Ctx) -> Result<(), String> {
