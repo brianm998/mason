@@ -612,6 +612,14 @@ impl<'a> Ctx<'a> {
             .collect()
     }
 
+    /// `row()` for a graph node or a landing item: the same row the sidebar sends, without the
+    /// body (the sidebar sends it for search; these views do not need it).
+    pub fn card_row(&self, t: &Task) -> TaskRow {
+        let mut r = self.row(t);
+        r.body.clear();
+        r
+    }
+
     pub fn row(&self, t: &Task) -> TaskRow {
         let since = self.state_since(t);
         let in_state = self.now.saturating_sub(since);
@@ -2120,6 +2128,7 @@ impl<'a> Ctx<'a> {
                         standing: member_standing(&b.phase, id, &ids(&b.landed), &ids(&b.parked)),
                         ci_state: ci.clone(),
                         allowed_actions: batch_actions(&b.phase, true),
+                        row: Some(self.card_row(t)),
                         ..Default::default()
                     });
                 }
@@ -2150,6 +2159,7 @@ impl<'a> Ctx<'a> {
                         ),
                         self.d.landing().holds_batch_work(*pid),
                     ),
+                    row: Some(self.card_row(t)),
                     ..Default::default()
                 });
             }
