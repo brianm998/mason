@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package mason.monitor.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import kotlinx.coroutines.delay
+import mason.monitor.*
+import mason.v1.GraphNode
+
+/**
+ * Task #2217 (mirror of the Swift `TaskCard`, #2216): the one task card. Filled with the status colour, text
+ * in the canvas colour, the progress bar along the bottom, the health badge in the corner. The first line is
+ * the key and the project; what else shows is [TaskCardLayout.fit]'s answer for the size and the width.
+ *
+ * Two layouts: fixed ([width] null: exactly the size's box, for the graph) and fluid (a given width, the
+ * height from the lines that fit it, for lists). An optional [accessory] sits under the card for a view's own
+ * controls. A click opens the task page; links inside open their own targets. With a [node] the hover panel
+ * opens below the card.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+internal fun TaskCard(
+    content: TaskCardContent,
+    size: TaskCardSize = TaskCardSize.S,
+    width: Dp? = null,
+    model: MonitorModel? = null,
+    node: GraphNode? = null,
+    open: (Long) -> Unit = {},
+    approve: ((Long) -> Unit)? = null,
+    accessory: (@Composable () -> Unit)? = null,
+) {
+    val theme = LocalTheme.current
+    val id = content.id
+    // Read per card, keyed by task id: a progress message recomposes only the card whose cells changed.
+    val cells by remember(model, id) {
+        derivedStateOf {
+            model?.sidebar?.sections?.firstNotNullOfOrNull { sec -> sec.rows.firstOrNull { it.id == id } }?.progress ?: emptyList()
+        }
+    }
+    val segments = GraphProgress.segments(cells, content.state)
+    val c = content.copy(countText = if (segments.isEmpty()) "" else cells.running?.countText ?: "")
+    val boxWidth = width?.value?.toDouble() ?: size.width
+    val fit = TaskCardLayout.fit(c, size, boxWidth)
+    val badge = TaskBadgeStyle.of(c.badge)
+    var overCard by remember { mutableStateOf(false) }
+    var overPanel by remember { mutableStateOf(false) }
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(overCard, overPanel) {
+        if (overCard || overPanel) shown = true else { delay(150); shown = false }
+    }
+    val density = LocalDensity.current.density
+    val boxHeight = if (width == null) size.height else fit.height
+    Column {
+        Box(Modifier.onPointerEvent(PointerEventType.Enter) { overCard = true }.onPointerEvent(PointerEventType.Exit) { overCard = false }) {
+            Column(
+                (if (width == null) Modifier.size(size.width.dp, size.height.dp) else Modifier.width(width))
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(theme.graph(GraphTone.of(c.status)))
+                    .clickable { open(id) }
+                    .testTag("graph:card:$id")
+                    .semantics { contentDescription = "${c.key} ${c.title}. ${c.activity}" + (badge?.let { " ${it.spoken}." } ?: "") },
+            ) {
+                val textModifier = (if (width == null) Modifier.weight(1f) else Modifier).fillMaxWidth().clipToBounds()
+                    .padding(start = TaskCardLayout.LEFT_PAD.dp, top = TaskCardLayout.TOP_PAD.dp, end = TaskCardLayout.RIGHT_PAD.dp)
+                Column(textModifier) {
+                    KeyLine(c)
+                    for (line in fit.lines) CardLine(line, c, fit, model, open, approve)
+                }
+                if (fit.showCount) {
+                    Text(c.countText, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = TaskCardLayout.LEFT_PAD.dp).height(TaskCardLayout.COUNT_LINE.dp).testTag("graph:card:$id:count"))
+                }
+                if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, id)
+                else Spacer(Modifier.height(TaskCardLayout.barBlock(false).dp))
+            }
+            if (badge != null) {
+                val d = TaskBadgeStyle.DIAMETER.dp
+                TaskBadgeView(badge, d, Modifier.align(Alignment.TopEnd).offset(d / 2, -d / 2), tag = "graph:card:$id:badge")
+            }
+            if (shown && node != null) {
+                Popup(offset = IntOffset(0, (boxHeight * density).toInt())) {
+                    GraphNodePanel(node, open, Modifier.onPointerEvent(PointerEventType.Enter) { overPanel = true }
+                        .onPointerEvent(PointerEventType.Exit) { overPanel = false }, model, cells)
+                }
+            }
+        }
+        if (accessory != null) Box(Modifier.width(boxWidth.dp)) { accessory() }
+    }
+}
+
+@Composable
+private fun KeyLine(c: TaskCardContent) {
+    val theme = LocalTheme.current
+    Row(Modifier.height(TaskCardLayout.KEY_LINE.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(c.key, style = theme.small(FontWeight.SemiBold, theme.background), maxLines = 1)
+        Text(c.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false).testTag("graph:card:${c.id}:project"))
+    }
+}
+
+@Composable
+private fun CardText(text: String, lines: Int = 1, tag: String? = null) {
+    val theme = LocalTheme.current
+    Text(text, style = theme.small(color = theme.background), maxLines = lines, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.fillMaxWidth().height((TaskCardLayout.TEXT_LINE * lines).dp).let { if (tag != null) it.testTag(tag) else it })
+}
+
+@Composable
+private fun CardLine(line: TaskCardLayout.Line, c: TaskCardContent, fit: TaskCardLayout.Fit, model: MonitorModel?, open: (Long) -> Unit, approve: ((Long) -> Unit)?) {
+    val theme = LocalTheme.current
+    val tag = { s: String -> "card:${c.id}:$s" }
+    when (line) {
+        TaskCardLayout.Line.TITLE -> CardText(c.title, fit.titleLines, tag("title"))
+        TaskCardLayout.Line.ACTIVITY -> CardText(c.activity, tag = tag("activity"))
+        TaskCardLayout.Line.TIME -> {
+            val now = if (model != null) rememberDaemonNow(model) else System.currentTimeMillis()
+            CardText(c.timeText(now) ?: "", tag = tag("time"))
+        }
+        TaskCardLayout.Line.MODEL -> CardText(c.model, tag = tag("model"))
+        TaskCardLayout.Line.STEP -> CardText("step: ${c.step}", tag = tag("step"))
+        TaskCardLayout.Line.CHECK -> CardText(c.check, tag = tag("check"))
+        TaskCardLayout.Line.DOING -> CardText(c.doing, tag = tag("doing"))
+        TaskCardLayout.Line.RUN_ON -> CardText(c.runOn, tag = tag("run-on"))
+        TaskCardLayout.Line.ACCOUNT -> CardText(c.account, tag = tag("account"))
+        TaskCardLayout.Line.BLOCKERS -> CardLinks("blocked by", c.blockers, open, tag("blockers"))
+        TaskCardLayout.Line.ISSUE -> {
+            val uri = LocalUriHandler.current
+            val text = "issue #${c.issue}"
+            Text(text, style = theme.small(color = theme.background).let { if (c.issueUrl.isNotEmpty()) it.copy(textDecoration = TextDecoration.Underline) else it },
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().height(TaskCardLayout.TEXT_LINE.dp)
+                    .let { if (c.issueUrl.isNotEmpty()) it.clickable { runCatching { uri.openUri(c.issueUrl) } } else it }
+                    .testTag(tag("issue")))
+        }
+        TaskCardLayout.Line.APPROVE -> {
+            Box(Modifier.height(TaskCardLayout.APPROVE_LINE.dp), contentAlignment = Alignment.CenterStart) {
+                Text("Approve", style = theme.small(FontWeight.SemiBold, theme.background).copy(textDecoration = TextDecoration.Underline),
+                    modifier = Modifier.let { if (approve != null) it.clickable { approve(c.id) } else it }.testTag(tag("approve")))
+            }
+        }
+        TaskCardLayout.Line.SUMMARY -> CardText(c.summary, fit.summaryLines, tag("summary"))
+        TaskCardLayout.Line.BLOCKS -> CardLinks("blocks", c.blocks, open, tag("blocks"))
+        TaskCardLayout.Line.PROPOSAL -> CardText(c.proposal, tag = tag("proposal"))
+        TaskCardLayout.Line.MARKS -> CardText(c.marks ?: "", tag = tag("marks"))
+    }
+}
+
+/** "blocked by #1 (landed) #2": each task a link to its page. */
+@Composable
+private fun CardLinks(label: String, links: List<TaskCardLink>, open: (Long) -> Unit, tag: String) {
+    val theme = LocalTheme.current
+    Row(Modifier.height(TaskCardLayout.TEXT_LINE.dp).clipToBounds().testTag(tag), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, style = theme.small(color = theme.background), maxLines = 1, softWrap = false)
+        for (l in links.take(6)) {
+            Text(l.text, style = theme.small(color = theme.background).copy(textDecoration = TextDecoration.Underline), maxLines = 1, softWrap = false,
+                modifier = Modifier.clickable { open(l.id) }.testTag("card:link:${l.id}"))
+        }
+    }
+}
+
+/**
+ * "-" and "+" (smaller and larger cards) for a view's card size, kept in the preferences under a key per
+ * view. Each is disabled at its end. The buttons are tagged "<idPrefix>:smaller" and "<idPrefix>:bigger".
+ */
+@Composable
+internal fun TaskCardSizeControls(model: MonitorModel, view: String, legacyScaleKey: String? = null, idPrefix: String = "cards") {
+    val theme = LocalTheme.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = { model.stepTaskCardSize(view, false, legacyScaleKey) }, enabled = model.canStepTaskCardSize(view, false, legacyScaleKey),
+            modifier = Modifier.testTag("$idPrefix:smaller").semantics { contentDescription = "Smaller cards" }) {
+            Text("−", style = theme.title())
+        }
+        IconButton(onClick = { model.stepTaskCardSize(view, true, legacyScaleKey) }, enabled = model.canStepTaskCardSize(view, true, legacyScaleKey),
+            modifier = Modifier.testTag("$idPrefix:bigger").semantics { contentDescription = "Larger cards" }) {
+            Text("+", style = theme.title())
+        }
+    }
+}

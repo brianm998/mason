@@ -80,6 +80,8 @@ data class TaskGraphGeometry(
     val vertical: Boolean = false,
     /** The text zoom (the theme's scale): the heading icon, text and column grow with it. */
     val textZoom: Double = 1.0,
+    /** The shared task card's size (#2217); when given, the card's box comes from it and [scale] is ignored for the card. */
+    val size: TaskCardSize? = null,
 ) {
     companion object {
         const val CARD_WIDTH = 96.0
@@ -149,12 +151,12 @@ data class TaskGraphGeometry(
         /** The nearest step to a stored value. */
         fun snapScale(s: Double): Double = SCALES[stepIndex(s)]
 
-        fun of(view: TaskGraphView, scale: Double = 1.0, vertical: Boolean = false, textZoom: Double = 1.0): TaskGraphGeometry {
+        fun of(view: TaskGraphView, scale: Double = 1.0, vertical: Boolean = false, textZoom: Double = 1.0, size: TaskCardSize? = null): TaskGraphGeometry {
             var slots = 0
             var lanes = 0
             for (n in view.nodes) { slots = max(slots, n.slot + 1); lanes = max(lanes, n.lane + 1) }
             for (z in view.zones) slots = max(slots, z.last_slot + 1)
-            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical, textZoom)
+            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical, textZoom, size)
         }
 
         private fun arrow(start: GPoint, end: GPoint, control: GPoint?, hx: Double, hy: Double): GraphEdgePath {
@@ -176,8 +178,8 @@ data class TaskGraphGeometry(
         private fun GRect.flip() = GRect(y, x, height, width)
     }
 
-    val cardWidth get() = CARD_WIDTH * scale
-    val cardHeight get() = CARD_HEIGHT * scale
+    val cardWidth get() = size?.width ?: (CARD_WIDTH * scale)
+    val cardHeight get() = size?.height ?: (CARD_HEIGHT * scale)
 
     /** What a card of this size shows: bigger cards show more title lines, then status text, then the project. */
     val cardText: GraphCardText

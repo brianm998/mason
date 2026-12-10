@@ -131,74 +131,15 @@ private fun GraphNeedLink(n: GraphNeed, open: (Long) -> Unit) {
         modifier = Modifier.clickable { open(n.id) }.testTag("graph:panel:need:${n.id}"))
 }
 
-/**
- * One card: key, title lines, status text and project as the card size allows. The fill is opaque.
- * Hovering the card opens [GraphNodePanel] below it; it stays while the pointer is over the card or the panel.
- */
-@OptIn(ExperimentalComposeUiApi::class)
+/** One graph card: the shared [TaskCard] at [size], fixed box, with the hover panel. */
 @Composable
 internal fun TaskGraphCard(
     node: GraphNode,
-    geometry: TaskGraphGeometry = TaskGraphGeometry(0, 0),
+    size: TaskCardSize = TaskCardSize.S,
     model: MonitorModel? = null,
     open: (Long) -> Unit,
 ) {
-    val theme = LocalTheme.current
-    // Read per card, keyed by task id: a progress message recomposes only the card whose cells changed.
-    val cells by remember(model, node.id) {
-        derivedStateOf {
-            model?.sidebar?.sections?.firstNotNullOfOrNull { sec -> sec.rows.firstOrNull { it.id == node.id } }?.progress ?: emptyList()
-        }
-    }
-    val segments = GraphProgress.segments(cells, node.state)
-    val countText = if (segments.isEmpty()) "" else GraphProgress.countLabel(cells, geometry.scale)
-    val showCount = countText.isNotEmpty() && segments.isNotEmpty()
-    val layout = TaskGraphGeometry.cardLayout(geometry.scale, TaskGraphGeometry.titleLinesNeeded(node.title, geometry.scale), node.status_text.isNotEmpty(), showCount)
-    var overCard by remember { mutableStateOf(false) }
-    var overPanel by remember { mutableStateOf(false) }
-    var shown by remember { mutableStateOf(false) }
-    LaunchedEffect(overCard, overPanel) {
-        if (overCard || overPanel) shown = true else { delay(150); shown = false }
-    }
-    val density = LocalDensity.current.density
-    val badge = TaskBadgeStyle.of(node.badge)
-    Box(Modifier.onPointerEvent(PointerEventType.Enter) { overCard = true }.onPointerEvent(PointerEventType.Exit) { overCard = false }) {
-        Column(
-            Modifier.size(geometry.cardWidth.dp, geometry.cardHeight.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(theme.graph(GraphTone.of(node.status)))
-                .clickable { open(node.id) }
-                .testTag("graph:card:${node.id}")
-                .semantics { contentDescription = "${node.key} ${node.title}. ${node.status_text}" + (badge?.let { " ${it.spoken}." } ?: "") },
-        ) {
-          Column(Modifier.weight(1f).fillMaxWidth().clipToBounds().padding(start = 6.dp, top = TaskGraphGeometry.CARD_TOP_PAD.dp, end = 6.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(node.key, style = theme.small(FontWeight.SemiBold, theme.background), maxLines = 1)
-                Text(node.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false).testTag("graph:card:${node.id}:project"))
-            }
-            if (layout.titleLines > 0) Text(node.title, style = theme.small(color = theme.background), maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
-            if (layout.showStatus) {
-                Text(node.status_text, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-          }
-            if (showCount) {
-                Text(countText, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 6.dp).height(TaskGraphGeometry.COUNT_LINE_HEIGHT.dp).testTag("graph:card:${node.id}:count"))
-            }
-            if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, node.id, geometry.scale)
-        }
-        if (badge != null) {
-            val d = (TaskBadgeStyle.DIAMETER * geometry.scale).dp
-            TaskBadgeView(badge, d, Modifier.align(Alignment.TopEnd).offset(d / 2, -d / 2), tag = "graph:card:${node.id}:badge")
-        }
-        if (shown) {
-            Popup(offset = IntOffset(0, (geometry.cardHeight * density).toInt())) {
-                GraphNodePanel(node, open, Modifier.onPointerEvent(PointerEventType.Enter) { overPanel = true }
-                    .onPointerEvent(PointerEventType.Exit) { overPanel = false }, model, cells)
-            }
-        }
-    }
+    TaskCard(TaskCardContent.of(node), size, model = model, node = node, open = open)
 }
 
 /** The progress bar: about 4 dp high in the card's bottom inset, one segment per step, in the card's foreground colour. */
@@ -270,13 +211,13 @@ internal fun Modifier.zoneHeadingDoubleClick(model: MonitorModel?, state: String
 internal fun TaskGraphCanvas(
     graph: TaskGraphView,
     openLanded: () -> Unit = {},
-    scale: Double = 1.0,
+    size: TaskCardSize = TaskCardSize.S,
     vertical: Boolean = false,
     model: MonitorModel? = null,
     open: (Long) -> Unit,
 ) {
     val theme = LocalTheme.current
-    val g = remember(graph, scale, vertical, theme.scale) { TaskGraphGeometry.of(graph, scale, vertical, theme.scale) }
+    val g = remember(graph, size, vertical, theme.scale) { TaskGraphGeometry.of(graph, 1.0, vertical, theme.scale, size) }
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:canvas")) {
         graph.zones.forEachIndexed { i, z ->
             val r = g.zoneRect(z.first_slot, z.last_slot)
@@ -305,7 +246,7 @@ internal fun TaskGraphCanvas(
         TaskGraphEdges(graph, g, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))
         for (n in graph.nodes) {
             val r = g.cardRect(n)
-            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { TaskGraphCard(n, g, model, open) }
+            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { TaskGraphCard(n, size, model, open) }
         }
     }
 }
@@ -328,14 +269,7 @@ internal fun RotateIcon(color: Color, modifier: Modifier = Modifier) {
 internal fun GraphControls(model: MonitorModel) {
     val theme = LocalTheme.current
     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        IconButton(onClick = model::graphSmaller, enabled = model.graphScale > TaskGraphGeometry.SCALES.first(),
-            modifier = Modifier.testTag("graph:smaller").semantics { contentDescription = "Smaller cards" }) {
-            Text("\u2212", style = theme.title())
-        }
-        IconButton(onClick = model::graphBigger, enabled = model.graphScale < TaskGraphGeometry.SCALES.last(),
-            modifier = Modifier.testTag("graph:bigger").semantics { contentDescription = "Bigger cards" }) {
-            Text("+", style = theme.title())
-        }
+        TaskCardSizeControls(model, "graph", MonitorModel.KEY_GRAPH_SCALE, "graph")
         IconButton(onClick = model::toggleGraphOrientation,
             modifier = Modifier.testTag("graph:rotate").semantics {
                 contentDescription = if (model.graphVertical) "Show the graph horizontally" else "Show the graph vertically"
@@ -360,10 +294,10 @@ fun TaskGraphPage(model: MonitorModel) {
     var placed by remember(visit) { mutableStateOf(false) }
     val density = LocalDensity.current.density
     val vertical = model.graphVertical
-    val scale = model.graphScale
+    val size = model.graphSize
     LaunchedEffect(visit, g != null, vertical) {
         if (g == null) return@LaunchedEffect
-        val geo = TaskGraphGeometry.of(g, scale, vertical, theme.scale)
+        val geo = TaskGraphGeometry.of(g, 1.0, vertical, theme.scale, size)
         val slot = g.openingSlot()
         if (vertical) {
             placed = true
@@ -396,7 +330,7 @@ fun TaskGraphPage(model: MonitorModel) {
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(down), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
             if (g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)) {
                 Box(Modifier.fillMaxWidth().horizontalScroll(horizontal)) {
-                    TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, scale = scale, vertical = vertical, model = model) { model.go(Page.Task(it)) }
+                    TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = size, vertical = vertical, model = model) { model.go(Page.Task(it)) }
                 }
                 if (g.hidden_history > 0) {
                     Text("${g.hidden_history} older failed tasks not shown", style = theme.small(),
