@@ -235,4 +235,43 @@ mod tests {
             [0xca, 0x01, 0x00]
         );
     }
+
+    /// The task health badge (#2206) round-trips through both encodings on a row and a graph
+    /// node, and a client that never heard of it skips it.
+    #[test]
+    fn task_badge_round_trips_on_a_row_and_a_node() {
+        let badge = TaskBadge {
+            kind: "quiet".into(),
+            level: "warn".into(),
+            text: "No output for 14 min".into(),
+            detail: "Usually quiet for at most 5 min (from 8 past runs).".into(),
+            since_ms: 1234,
+            also: vec!["slow".into()],
+        };
+        let node = GraphNode {
+            id: 7,
+            row: Some(TaskRow {
+                id: 7,
+                badge: Some(badge.clone()),
+                ..Default::default()
+            }),
+            badge: Some(badge.clone()),
+            ..Default::default()
+        };
+        let bytes = node.encode_to_vec();
+        assert_eq!(GraphNode::decode(bytes.as_slice()).unwrap(), node);
+        let json = serde_json::to_vec(&node).unwrap();
+        assert_eq!(serde_json::from_slice::<GraphNode>(&json).unwrap(), node);
+        // Without it the messages are what they were.
+        let plain = GraphNode {
+            id: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            GraphNode::decode(plain.encode_to_vec().as_slice())
+                .unwrap()
+                .badge,
+            None
+        );
+    }
 }

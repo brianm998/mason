@@ -176,21 +176,25 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
         nodes: g
             .nodes
             .iter()
-            .map(|n| GraphNode {
-                id: n.id.0,
-                key: format!("#{}", n.id.0),
-                title: n.title.clone(),
-                project: n.project.clone(),
-                state: mason_store::state_name(n.state).to_string(),
-                slot: n.slot,
-                lane: n.lane,
-                priority: n.priority.graph_name().to_string(),
-                status: n.status.name().to_string(),
-                status_text: n.text.clone(),
-                step: n.step.clone(),
-                needs: extras.get(&n.id).map(|e| e.0.clone()).unwrap_or_default(),
-                summary: extras.get(&n.id).map(|e| e.1.clone()).unwrap_or_default(),
-                row: ctx.w.tasks.get(&n.id).map(|t| ctx.card_row(t)),
+            .map(|n| {
+                let row = ctx.w.tasks.get(&n.id).map(|t| ctx.card_row(t));
+                GraphNode {
+                    id: n.id.0,
+                    key: format!("#{}", n.id.0),
+                    title: n.title.clone(),
+                    project: n.project.clone(),
+                    state: mason_store::state_name(n.state).to_string(),
+                    slot: n.slot,
+                    lane: n.lane,
+                    priority: n.priority.graph_name().to_string(),
+                    status: n.status.name().to_string(),
+                    status_text: n.text.clone(),
+                    step: n.step.clone(),
+                    needs: extras.get(&n.id).map(|e| e.0.clone()).unwrap_or_default(),
+                    summary: extras.get(&n.id).map(|e| e.1.clone()).unwrap_or_default(),
+                    row: row.clone(),
+                    badge: row.and_then(|r| r.badge),
+                }
             })
             .collect(),
         edges: g

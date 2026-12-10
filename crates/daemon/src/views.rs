@@ -721,6 +721,17 @@ impl<'a> Ctx<'a> {
             typical: typical.map_or_else(String::new, |(lo, hi)| {
                 format!("usually {} to {} min", lo / 60_000, hi.div_ceil(60_000))
             }),
+            badge: crate::task_badge::of(
+                self.d,
+                self.w,
+                t,
+                self.now,
+                since,
+                typical.is_some_and(|(_, hi)| t.state.is_step() && in_state > hi),
+                &typical.map_or_else(String::new, |(lo, hi)| {
+                    format!("usually {} to {} min", lo / 60_000, hi.div_ceil(60_000))
+                }),
+            ),
             // Past the typical time is amber, never red: slow is not broken.
             slow: typical.is_some_and(|(_, hi)| t.state.is_step() && in_state > hi),
             step: t.step.clone(),

@@ -709,6 +709,26 @@ message TaskRow {
   // The account the task runs (or last ran) on: the proxy's choice, else its project's pin;
   // "" when no step has needed an LLM yet. Additive (#2179).
   string account = 35;
+  // One badge when the task looks wrong (quiet, long wait, slow, circling, needs you, held),
+  // decided by the daemon (#2206). Unset when nothing is wrong. Additive.
+  TaskBadge badge = 36;
+}
+
+// The task health badge (#2206): the one thing that is not right with a task, and what.
+message TaskBadge {
+  // needs_you, circling, quiet, waiting_long, slow or held: the one shown.
+  string kind = 1;
+  // `act` (the owner should look), `warn` or `info` (a deliberate hold, never a warning).
+  string level = 2;
+  // The one line: "No output for 14 min".
+  string text = 3;
+  // The hover text: the usual value and the past runs it comes from, the last action and when
+  // the stall watcher steps in.
+  string detail = 4;
+  // When it began, in daemon time (0: not known).
+  uint64 since_ms = 5;
+  // The other kinds that fire too, in the same order.
+  repeated string also = 6;
 }
 
 // What the refine pass made of one imported issue, for the Intake page.
@@ -1088,6 +1108,8 @@ message GraphNode {
   string summary = 13;
   // The same row the sidebar sends for this task, with `body` empty (#2215).
   TaskRow row = 14;
+  // The task's health badge, the same as `row.badge` (#2206). Additive.
+  TaskBadge badge = 15;
 }
 
 // One task a card depends on. A blocker outside the subscription's projects has only `id`,
