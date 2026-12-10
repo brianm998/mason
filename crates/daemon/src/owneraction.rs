@@ -17,8 +17,13 @@ use mason_engine::World;
 use mason_releases::config::{Secret, SecretScope};
 use mason_releases::secrets::{self, Need, Presence, Status};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// What the last listing of each project's scopes gave (names only): the task views read it,
+/// so building one never calls GitHub.
+pub type PresenceCache = Mutex<HashMap<ProjectId, Vec<(SecretScope, Presence)>>>;
 
 /// The keys an item may carry. Anything else (`value` above all) is refused.
 const KEYS: [&str; 5] = ["name", "scope", "how", "encode", "verify"];
@@ -48,7 +53,8 @@ pub fn parse_checklist(v: &Value) -> Result<Vec<ActionItem>, String> {
         }
         let scope = ActionScope::parse(text("scope")).ok_or_else(|| {
             format!(
-                "item {}: `scope` is `repo`, `var` or `env:<name>`, not {:?}",
+                "item {}: `scope` is `repo`, `var`, `env:<name>` or `manual` (a step by hand \
+                 that is not a secret), not {:?}",
                 n + 1,
                 text("scope")
             )
@@ -67,12 +73,20 @@ pub fn parse_checklist(v: &Value) -> Result<Vec<ActionItem>, String> {
     Ok(out)
 }
 
-fn rscope(s: &ActionScope) -> SecretScope {
+/// The scope MASON can list for an item; `None` for a step by hand, which is never looked up.
+fn rscope(s: &ActionScope) -> Option<SecretScope> {
     match s {
-        ActionScope::Repo => SecretScope::Repo,
-        ActionScope::Var => SecretScope::Var,
-        ActionScope::Env(e) => SecretScope::Env(e.clone()),
+        ActionScope::Repo => Some(SecretScope::Repo),
+        ActionScope::Var => Some(SecretScope::Var),
+        ActionScope::Env(e) => Some(SecretScope::Env(e.clone())),
+        ActionScope::Manual => None,
     }
+}
+
+fn ticked(w: &World, task: TaskId, name: &str) -> bool {
+    w.owner_ticks
+        .get(&task)
+        .is_some_and(|t| t.iter().any(|n| n == name))
 }
 
 /// An open owner-action task: queued, with a checklist.
@@ -87,16 +101,26 @@ fn open_tasks(w: &World, pid: ProjectId) -> impl Iterator<Item = (TaskId, &Vec<A
         .map(|(id, c)| (*id, c))
 }
 
+/// The items MASON can look up, as needs (a step by hand is left out).
 fn needs_of(w: &World, task: TaskId, items: &[ActionItem]) -> Vec<Need> {
-    let ticks = w.owner_ticks.get(&task);
     items
         .iter()
-        .map(|i| Need {
-            name: i.name.clone(),
-            scope: rscope(&i.scope),
-            ticked: ticks.is_some_and(|t| t.contains(&i.name)),
+        .filter_map(|i| {
+            Some(Need {
+                name: i.name.clone(),
+                scope: rscope(&i.scope)?,
+                ticked: ticked(w, task, &i.name),
+            })
         })
         .collect()
+}
+
+/// Every step by hand of the task is ticked.
+fn manual_done(w: &World, task: TaskId, items: &[ActionItem]) -> bool {
+    items
+        .iter()
+        .filter(|i| i.scope == ActionScope::Manual)
+        .all(|i| ticked(w, task, &i.name))
 }
 
 pub fn github_of(c: &SecretsCfg) -> Result<GitHub, String> {
@@ -126,9 +150,51 @@ pub fn list(gh: &GitHub, scope: &SecretScope) -> Presence {
     }
 }
 
+const NO_TOKEN: &str = "no `[services.secrets]` token in the registration";
+
 /// The presence of every scope in `scopes` (each listed once). Without a `[services.secrets]`
-/// nothing can be listed.
+/// nothing can be listed. What it lists goes into the cache the task views read.
 fn presence(d: &Daemon, pid: ProjectId, scopes: &[SecretScope]) -> Vec<(SecretScope, Presence)> {
+    let out = presence_live(d, pid, scopes);
+    let mut c = d.secret_presence.lock().unwrap_or_else(|e| e.into_inner());
+    let known = c.entry(pid).or_default();
+    for (s, p) in &out {
+        known.retain(|(o, _)| o != s);
+        known.push((s.clone(), p.clone()));
+    }
+    out
+}
+
+/// [`presence`] from the cache only: never a request. A project without `[services.secrets]`
+/// needs none to know nothing can be listed; a scope the re-check has not listed yet is absent
+/// (so its items read "can't verify" until it has).
+fn presence_cached(
+    d: &Daemon,
+    pid: ProjectId,
+    scopes: &[SecretScope],
+) -> Vec<(SecretScope, Presence)> {
+    if d.project(pid).is_some_and(|p| p.services.secrets.is_none()) {
+        return scopes
+            .iter()
+            .map(|s| (s.clone(), Presence::Failed(NO_TOKEN.into())))
+            .collect();
+    }
+    let c = d.secret_presence.lock().unwrap_or_else(|e| e.into_inner());
+    c.get(&pid)
+        .map(|l| {
+            l.iter()
+                .filter(|(s, _)| scopes.contains(s))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn presence_live(
+    d: &Daemon,
+    pid: ProjectId,
+    scopes: &[SecretScope],
+) -> Vec<(SecretScope, Presence)> {
     let gh = d
         .project(pid)
         .and_then(|p| p.services.secrets.as_ref())
@@ -141,7 +207,7 @@ fn presence(d: &Daemon, pid: ProjectId, scopes: &[SecretScope]) -> Vec<(SecretSc
         let p = match &gh {
             Some(Ok(g)) => list(g, s),
             Some(Err(e)) => Presence::Failed(e.clone()),
-            None => Presence::Failed("no `[services.secrets]` token in the registration".into()),
+            None => Presence::Failed(NO_TOKEN.into()),
         };
         out.push((s.clone(), p));
     }
@@ -166,7 +232,12 @@ pub fn recheck_project(d: &Arc<Daemon>, pid: ProjectId) -> Vec<TaskId> {
     let seen = presence(d, pid, &scopes);
     let mut closed = vec![];
     for (id, needs) in open {
-        if secrets::evaluate(&needs, &seen).complete
+        let manual = w
+            .owner_actions
+            .get(&id)
+            .is_none_or(|items| manual_done(&w, id, items));
+        if manual
+            && secrets::evaluate(&needs, &seen).complete
             && d.emit(EventKind::ClosedNoChange {
                 task: id,
                 reason: "every item of the checklist is present or ticked".into(),
@@ -188,11 +259,19 @@ pub fn recheck_all(d: &Arc<Daemon>) -> Vec<TaskId> {
     closed
 }
 
-/// File an owner-action task. The caller has checked that the owner asks.
+/// What a filing without a summary is told.
+pub const NO_SUMMARY: &str = "an owner-action task needs a `summary`: one paragraph on what these \
+     items unlock and why only the owner can do them; it opens the task's body, above the \
+     checklist";
+
+/// File an owner-action task. The caller has checked that the owner asks. The body is written
+/// here, once: the `summary`, how to tick each item, whether MASON can check them, and the
+/// items ([`mason_core::owner_action::render_body`]). The live state comes from [`rows`].
 pub fn file(
     d: &Arc<Daemon>,
     pid: ProjectId,
     title: &str,
+    summary: &str,
     checklist: Vec<ActionItem>,
     blockers: Vec<TaskId>,
 ) -> Result<TaskId, String> {
@@ -200,12 +279,18 @@ pub fn file(
     if title.is_empty() {
         return Err("an owner-action task needs a title".into());
     }
+    if summary.trim().is_empty() {
+        return Err(NO_SUMMARY.into());
+    }
+    let can_list = d.project(pid).is_some_and(|p| p.services.secrets.is_some());
+    let body = mason_core::owner_action::render_body(summary, &checklist, can_list);
     let a = d
         .emit(EventKind::OwnerActionFiled {
             project: pid,
             title: title.to_string(),
             checklist,
             blockers,
+            body,
         })
         .map_err(|e| e.to_string())?;
     a.effects
@@ -235,19 +320,14 @@ pub fn tick(d: &Arc<Daemon>, task: TaskId, item: &str) -> Result<(), String> {
     if hits.is_empty() {
         return Err(format!("task #{} has no item {item:?}", task.0));
     }
-    let seen = presence(
-        d,
-        t.project,
-        &hits.iter().map(|i| rscope(&i.scope)).collect::<Vec<_>>(),
-    );
+    let scopes: Vec<SecretScope> = hits.iter().filter_map(|i| rscope(&i.scope)).collect();
+    let seen = presence(d, t.project, &scopes);
     for i in &hits {
-        if matches!(
-            secrets::status(&i.name, &rscope(&i.scope), &seen),
-            Status::Missing
-        ) {
-            return Err(format!(
-                "{item} is missing and the token can read the names: add it, it is checked again on its own"
-            ));
+        let Some(scope) = rscope(&i.scope) else {
+            continue;
+        };
+        if matches!(secrets::status(&i.name, &scope, &seen), Status::Missing) {
+            return Err(missing_text(item));
         }
     }
     let pid = t.project;
@@ -279,20 +359,107 @@ pub fn gate(d: &Arc<Daemon>, pid: ProjectId, names: &[String]) -> Result<(), sec
     Ok(())
 }
 
-/// The checklist of a task for clients: each item and whether the owner ticked it.
-pub fn view(w: &World, task: TaskId, items: &[ActionItem]) -> Value {
-    let ticks = w.owner_ticks.get(&task);
-    json!(items
+fn missing_text(item: &str) -> String {
+    format!(
+        "{item} is missing and the token can read the names: add it, it is checked again on its own"
+    )
+}
+
+/// One checklist item as the clients show it (#2249).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub item: ActionItem,
+    pub ticked: bool,
+    /// `present`, `missing`, `cant_verify` or `ticked`.
+    pub status: &'static str,
+    /// The status in words, for the owner.
+    pub status_text: String,
+}
+
+/// The status of one item from what was listed: the same check [`recheck_project`] uses.
+pub fn item_status(
+    item: &ActionItem,
+    ticked: bool,
+    seen: &[(SecretScope, Presence)],
+) -> (&'static str, String) {
+    let Some(scope) = rscope(&item.scope) else {
+        return if ticked {
+            ("ticked", "you marked it done".into())
+        } else {
+            (
+                "cant_verify",
+                "a step by hand: MASON never looks it up, so tick it once it is done".into(),
+            )
+        };
+    };
+    match secrets::status(&item.name, &scope, seen) {
+        Status::Present => ("present", "MASON found it".into()),
+        Status::Missing => ("missing", missing_text(&item.name)),
+        Status::CantVerify(why) if ticked => ("ticked", format!("you marked it done ({why})")),
+        Status::CantVerify(why) => ("cant_verify", format!("{why}: tick it once it is added")),
+    }
+}
+
+/// The checklist of a task with each item's status, from the presence cache (no request).
+pub fn rows(d: &Daemon, w: &World, task: TaskId, items: &[ActionItem]) -> Vec<Row> {
+    let pid = w.tasks.get(&task).map(|t| t.project);
+    let scopes: Vec<SecretScope> = items.iter().filter_map(|i| rscope(&i.scope)).collect();
+    let seen = match pid {
+        Some(pid) if !scopes.is_empty() => presence_cached(d, pid, &scopes),
+        _ => vec![],
+    };
+    items
         .iter()
-        .map(|i| json!({
-            "name": i.name,
-            "scope": i.scope.text(),
-            "how": i.how,
-            "encode": i.encode,
-            "verify": i.verify,
-            "ticked": ticks.is_some_and(|t| t.contains(&i.name)),
+        .map(|i| {
+            let t = ticked(w, task, &i.name);
+            let (status, status_text) = item_status(i, t, &seen);
+            Row {
+                item: i.clone(),
+                ticked: t,
+                status,
+                status_text,
+            }
+        })
+        .collect()
+}
+
+/// The checklist of a task for clients: each item, whether the owner ticked it, and its status.
+pub fn view(d: &Daemon, w: &World, task: TaskId, items: &[ActionItem]) -> Value {
+    json!(rows(d, w, task, items)
+        .iter()
+        .map(|r| json!({
+            "name": r.item.name,
+            "scope": r.item.scope.text(),
+            "how": r.item.how,
+            "encode": r.item.encode,
+            "verify": r.item.verify,
+            "ticked": r.ticked,
+            "status": r.status,
+            "status_text": r.status_text,
+            "tick": mason_core::owner_action::tick_command(&task.0.to_string(), &r.item.name),
         }))
         .collect::<Vec<_>>())
+}
+
+/// The checklist for the task page (`TaskDetailView.owner_action`).
+pub fn items_proto(d: &Daemon, w: &World, task: TaskId) -> Vec<mason_protocol::OwnerActionItem> {
+    let Some(items) = w.owner_actions.get(&task) else {
+        return vec![];
+    };
+    rows(d, w, task, items)
+        .into_iter()
+        .map(|r| mason_protocol::OwnerActionItem {
+            name: r.item.name.clone(),
+            scope: r.item.scope.text(),
+            how: r.item.how,
+            encode: r.item.encode,
+            verify: r.item.verify,
+            ticked: r.ticked,
+            status: r.status.into(),
+            status_text: r.status_text,
+            tick_command: mason_core::owner_action::tick_command(&task.0.to_string(), &r.item.name),
+        })
+        .collect()
 }
 
 fn status_json(s: &Status) -> (&'static str, String) {
@@ -389,4 +556,58 @@ pub fn spawn(d: &Arc<Daemon>) {
         crate::bg::sleep(Duration::from_secs(1));
         true
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_item_parses_and_a_value_or_unknown_scope_is_refused() {
+        let l = parse_checklist(&json!([
+            {"name": "KEY", "scope": "repo", "how": "add it"},
+            {"name": "Publish the draft", "scope": "manual", "how": "press Publish",
+             "verify": "the release page is public"}
+        ]))
+        .unwrap();
+        assert_eq!(l[1].scope, ActionScope::Manual);
+        assert_eq!(l[1].verify, "the release page is public");
+        let e = parse_checklist(&json!([{"name": "A", "scope": "web", "how": "h"}])).unwrap_err();
+        assert!(e.contains("`manual`"), "{e}");
+        assert!(
+            parse_checklist(&json!([{"name": "A", "scope": "manual", "how": "h",
+                                          "value": "x"}]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn statuses_follow_the_listing_and_the_ticks() {
+        let item = |name: &str, scope: ActionScope| ActionItem {
+            name: name.into(),
+            scope,
+            how: "h".into(),
+            encode: String::new(),
+            verify: String::new(),
+        };
+        let manual = item("Publish", ActionScope::Manual);
+        assert_eq!(item_status(&manual, false, &[]).0, "cant_verify");
+        assert_eq!(item_status(&manual, true, &[]).0, "ticked");
+        let key = item("KEY", ActionScope::Repo);
+        let read = |names: &[&str]| {
+            vec![(
+                SecretScope::Repo,
+                Presence::Read(names.iter().map(|n| n.to_string()).collect()),
+            )]
+        };
+        assert_eq!(item_status(&key, false, &read(&["KEY"])).0, "present");
+        let (s, text) = item_status(&key, true, &read(&[]));
+        assert_eq!(s, "missing");
+        assert!(text.starts_with("KEY is missing and the token can read the names"));
+        let denied = vec![(SecretScope::Repo, Presence::Denied)];
+        assert_eq!(item_status(&key, false, &denied).0, "cant_verify");
+        assert_eq!(item_status(&key, true, &denied).0, "ticked");
+        // Nothing listed yet: can't verify.
+        assert_eq!(item_status(&key, false, &[]).0, "cant_verify");
+    }
 }

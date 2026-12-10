@@ -821,14 +821,18 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
             "File a task for the project this setup chat is about, through the same path as \
              `mason task add`: the same rules apply and a refusal says why. Use kind `code` for \
              work an agent does in the repository, and kind `owner_action` for what only the owner \
-             can do: its checklist names secrets and variables and never carries a value.",
+             can do: its summary says what it unlocks and why only the owner can do it, and its \
+             checklist names secrets, variables and steps by hand and never carries a value. \
+             MASON writes the task's body from the summary and the checklist, with the command \
+             that marks each item done.",
             json!({
                 "kind": {"type": "string", "enum": ["code", "owner_action"]},
                 "title": {"type": "string", "description": "1 to 200 characters"},
                 "body": {"type": "string", "description": "Required for kind code: the task as the owner would write it"},
                 "priority": {"type": "string", "enum": ["urgent", "high", "normal", "low"]},
                 "after": {"type": "array", "items": {"type": "integer"}, "description": "Tasks this one waits for"},
-                "checklist": {"type": "array", "description": "Required for kind owner_action: items with name, scope (repo, var or env:<name>), how, and optionally encode and verify",
+                "summary": {"type": "string", "description": "Required for kind owner_action: one paragraph on what these items unlock and why only the owner can do them; it opens the task's body"},
+                "checklist": {"type": "array", "description": "Required for kind owner_action: items with name, scope (repo, var, env:<name>, or manual for a step by hand that is not a secret), how, and optionally encode and verify (for manual: how the owner can tell it worked)",
                     "items": {"type": "object"}}
             }),
             &["kind", "title"],
@@ -2301,12 +2305,26 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
                 Some("code") => {
                     text(a, "body", 100_000, &mut p);
                 }
-                Some(_) => match a.get("checklist") {
-                    Some(Value::Array(l)) if !l.is_empty() => {}
-                    _ => p.push(
-                        "checklist: required for an owner_action task, a non-empty list".into(),
-                    ),
-                },
+                Some(_) => {
+                    if a.get("summary")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.trim().is_empty())
+                    {
+                        text(a, "summary", 4000, &mut p);
+                    } else {
+                        p.push(
+                            "summary: required for an owner_action task, one paragraph on what \
+                             these items unlock and why only the owner can do them"
+                                .into(),
+                        );
+                    }
+                    match a.get("checklist") {
+                        Some(Value::Array(l)) if !l.is_empty() => {}
+                        _ => p.push(
+                            "checklist: required for an owner_action task, a non-empty list".into(),
+                        ),
+                    }
+                }
                 None => {}
             }
             if let Some(v) = a.get("after") {
@@ -4916,5 +4934,43 @@ mod tests {
         let c = ContractHandle::new(StepKind::Chat, Box::new(NoChecks));
         let r = c.call("update_brief", &json!({"name": "n"}));
         assert!(!r.ok && r.text.contains("not available"), "{}", r.text);
+    }
+
+    /// An owner-action filing needs a summary (#2249); a `manual` item is a checklist item
+    /// like any other here (the daemon parses the scopes).
+    #[test]
+    fn an_owner_action_filing_without_a_summary_is_refused() {
+        let items =
+            json!([{"name": "Publish the draft", "scope": "manual", "how": "Press Publish"}]);
+        let e = validate(
+            "file_task",
+            &json!({"kind": "owner_action", "title": "t", "checklist": items}),
+        )
+        .unwrap_err();
+        assert!(
+            e.iter().any(|p| p.starts_with("summary: required")),
+            "{e:?}"
+        );
+        let e = validate(
+            "file_task",
+            &json!({"kind": "owner_action", "title": "t", "summary": "  ", "checklist": items}),
+        )
+        .unwrap_err();
+        assert!(
+            e.iter().any(|p| p.starts_with("summary: required")),
+            "{e:?}"
+        );
+        assert!(validate(
+            "file_task",
+            &json!({"kind": "owner_action", "title": "t", "summary": "Unlocks the release.",
+                    "checklist": items}),
+        )
+        .is_ok());
+        // A code task needs none.
+        assert!(validate(
+            "file_task",
+            &json!({"kind": "code", "title": "t", "body": "b"})
+        )
+        .is_ok());
     }
 }
