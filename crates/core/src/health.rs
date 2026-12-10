@@ -320,6 +320,9 @@ pub struct Facts {
     pub silent_hosts: Vec<(u64, u64)>,
     /// Slot waits: (task, slot, ms).
     pub slot_waits: Vec<(u64, String, u64)>,
+    /// Urgent tasks holding a GitHub runner pool unit: (task, ms since the run went out). A full
+    /// pool behind them that still moves is saturation, not a fault (s2310).
+    pub pool_urgent: Vec<(u64, u64)>,
     pub load_pct: Option<u32>,
     /// `load_pct` is the sampler's assumed-busy fallback, not a measurement.
     pub load_assumed: bool,
@@ -497,6 +500,28 @@ pub fn family(key: &str) -> &str {
         Some((head, last)) if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) => head,
         _ => key,
     }
+}
+
+/// A slot wait of `task` (`slot` is its wait text) is a wait for a GitHub runner pool unit.
+fn is_pool_wait(x: &Facts, task: u64, slot: &str) -> bool {
+    slot.starts_with("a GitHub runner") || x.tasks.iter().any(|t| t.id == task && t.pool_wait)
+}
+
+/// The slow slot waits are a full GitHub pool that an urgent task holds and that still drains
+/// (s2310, decision 2085): every slow wait is a pool wait, each within the holders' longest run
+/// (the drain time), and the newest holder grant within `wait_ms`. Anything else is a fault.
+fn saturated_pool(x: &Facts, l: &Limits, slow: &[&(u64, String, u64)]) -> bool {
+    !x.pool_urgent.is_empty()
+        && slow.iter().all(|(t, s, ms)| {
+            if is_cpu_cause(s) || !is_pool_wait(x, *t, s) {
+                return false;
+            }
+            x.tasks
+                .iter()
+                .find(|k| k.id == *t)
+                .and_then(|k| k.holders.as_ref())
+                .is_some_and(|h| *ms <= h.run_ms && h.last_grant_ms < l.wait_ms)
+        })
 }
 
 pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
@@ -756,21 +781,50 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
         .collect();
     let cpu_listed = slow.iter().any(|(_, s, _)| is_cpu_cause(s));
     if !slow.is_empty() {
+        let mut evidence: Vec<String> = slow
+            .iter()
+            .map(|(t, s, ms)| {
+                let held = if is_cpu_cause(s) {
+                    "; held by the CPU gate"
+                } else {
+                    ""
+                };
+                format!("#{t} waits {} min for {s}{held}", mins(*ms))
+            })
+            .collect();
+        let pool_waits = slow
+            .iter()
+            .any(|(t, s, _)| !is_cpu_cause(s) && is_pool_wait(x, *t, s));
+        // Name the urgent tasks holding the pool, so the owner sees why the others wait.
+        if pool_waits {
+            evidence.extend(x.pool_urgent.iter().map(|(t, ms)| {
+                format!(
+                    "urgent #{t} holds a GitHub runner, out for {} min",
+                    mins(*ms)
+                )
+            }));
+        }
+        let saturated = saturated_pool(x, l, &slow);
+        let (severity, summary) = if saturated {
+            (
+                Severity::Note,
+                format!(
+                    "{} tasks wait for a full GitHub pool behind an urgent task; it is draining",
+                    slow.len()
+                ),
+            )
+        } else {
+            (
+                Severity::Warn,
+                format!("{} tasks wait long for a slot", slow.len()),
+            )
+        };
         out.push(f(
             "overloaded:slots".into(),
             "overloaded",
-            Severity::Warn,
-            format!("{} tasks wait long for a slot", slow.len()),
-            slow.iter()
-                .map(|(t, s, ms)| {
-                    let held = if is_cpu_cause(s) {
-                        "; held by the CPU gate"
-                    } else {
-                        ""
-                    };
-                    format!("#{t} waits {} min for {s}{held}", mins(*ms))
-                })
-                .collect(),
+            severity,
+            summary,
+            evidence,
         ));
     }
     // An assumed-busy reading is a placeholder, not a measurement: no finding.
@@ -1613,6 +1667,85 @@ mod tests {
         t.pool_wait = true;
         t.waiting = Some(("a GitHub runner".into(), 3 * H));
         assert!(keys(&judge(&x(&t), &l())).contains(&"stuck:wait:11".to_string()));
+    }
+
+    /// #2268 waits `wait` for a full GitHub pool whose holders run `run` (newest grant `grant`
+    /// ago); `urgent` lists urgent pool holders.
+    fn pool_facts(wait: u64, run: u64, grant: u64, urgent: &[(u64, u64)]) -> Facts {
+        let slot = "a GitHub runner: 18 of 18 in use";
+        Facts {
+            tasks: vec![TaskFact {
+                id: 2268,
+                state: "develop".into(),
+                is_step: true,
+                in_state_ms: wait,
+                silent_ms: wait,
+                waiting: Some((slot.into(), wait)),
+                holders: Some(HolderFact {
+                    last_grant_ms: grant,
+                    run_ms: run,
+                    queue_depth: 2,
+                    position: 1,
+                    check: true,
+                }),
+                pool_wait: true,
+                ..Default::default()
+            }],
+            slot_waits: vec![(2268, slot.into(), wait)],
+            pool_urgent: urgent.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn slots(v: &[Finding]) -> Finding {
+        v.iter()
+            .find(|fd| fd.key == "overloaded:slots")
+            .cloned()
+            .expect("overloaded:slots")
+    }
+
+    #[test]
+    fn a_full_pool_draining_behind_an_urgent_task_is_a_note() {
+        let x = pool_facts(36 * MIN, 60 * MIN, MIN, &[(2282, 3 * MIN)]);
+        let v = judge(&x, &l());
+        let s = slots(&v);
+        assert_eq!(s.severity, Severity::Note);
+        assert!(s.evidence.iter().any(|e| e.contains("urgent #2282")
+            && e.contains("3 min")
+            && e.contains("GitHub runner")));
+        assert!(fresh(&[s], &[], 0, l().cooldown_ms).is_empty());
+    }
+
+    #[test]
+    fn a_pool_wait_past_the_drain_time_or_without_grants_is_a_warning() {
+        // Longer than the holders' longest run.
+        let s = slots(&judge(
+            &pool_facts(90 * MIN, 60 * MIN, MIN, &[(2282, 3 * MIN)]),
+            &l(),
+        ));
+        assert_eq!(s.severity, Severity::Warn);
+        assert!(s.evidence.iter().any(|e| e.contains("urgent #2282")));
+        // No grant within wait_ms: the pool does not move.
+        let s = slots(&judge(
+            &pool_facts(36 * MIN, 60 * MIN, l().wait_ms, &[(2282, 3 * MIN)]),
+            &l(),
+        ));
+        assert_eq!(s.severity, Severity::Warn);
+    }
+
+    #[test]
+    fn without_an_urgent_holder_or_with_a_cpu_wait_the_pool_stays_a_warning() {
+        let s = slots(&judge(&pool_facts(36 * MIN, 60 * MIN, MIN, &[]), &l()));
+        assert_eq!(s.severity, Severity::Warn);
+        assert_eq!(s.summary, "1 tasks wait long for a slot");
+        assert_eq!(
+            s.evidence,
+            ["#2268 waits 36 min for a GitHub runner: 18 of 18 in use"]
+        );
+        // A CPU-gate wait beside the pool wait is not saturation.
+        let mut x = pool_facts(36 * MIN, 60 * MIN, MIN, &[(2282, 3 * MIN)]);
+        x.slot_waits.push((439, "cpu gate".into(), 40 * MIN));
+        assert_eq!(slots(&judge(&x, &l())).severity, Severity::Warn);
     }
 
     fn frozen_facts(state: &str, id: u64, listed: &[u64]) -> Facts {
