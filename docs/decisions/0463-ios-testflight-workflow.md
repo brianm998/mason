@@ -1,6 +1,6 @@
 # 0463: iOS TestFlight workflow
 
-Status: accepted
+Status: accepted (trigger and build number superseded by 2047)
 
 - A separate workflow from `ios.yml`. Reason: it needs secrets and a different trigger (push to `develop` only), and `ios.yml` must stay unsigned for pull requests.
 - Signing is automatic through the App Store Connect API key, with no certificates in secrets. Reason: fewer secrets to keep, and `-allowProvisioningUpdates` makes Xcode create them.

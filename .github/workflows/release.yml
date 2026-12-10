@@ -1,13 +1,30 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Release
 
-# A pushed tag vX.Y.Z builds every package, proves each one installs and runs on a fresh
-# runner, and attaches the ones that passed to a DRAFT GitHub release. workflow_dispatch is a
-# dry run: it builds, signs and tests everything and creates no release. See docs/RELEASING.md.
+# MASON starts a release as a `github-actions` train: it bumps, creates the DRAFT release
+# `{version} (build {build})` on tag `v{version}-{build}`, pushes the tag and (or) dispatches this
+# workflow with the inputs below. The workflow builds every package, proves each one installs and
+# runs on a fresh runner, and uploads the ones that passed onto that draft. It never creates,
+# edits or publishes a release. A dry run builds, signs and tests everything and uploads nothing.
+# See docs/RELEASING.md.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: Release version X.Y.Z; must equal the workspace version in Cargo.toml
+        required: true
+        type: string
+      build:
+        description: Build number B; the tag is vX.Y.Z-B
+        required: true
+        type: string
+      dry_run:
+        description: Build and test only; upload nothing, and unsigned packages are allowed
+        required: false
+        type: boolean
+        default: true
 
 # One run per ref, and a release run is never cancelled half way.
 concurrency:
@@ -21,26 +38,92 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Runs first on every run. A real run fails naming each missing secret; a dry run only warns.
+  check-secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every signing secret is set
+        env:
+          EVENT: ${{ github.event_name }}
+          DRY: ${{ inputs.dry_run }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          missing=0
+          for name in APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD \
+                      APPLE_API_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_TEAM_ID \
+                      MINISIGN_SECRET_KEY MINISIGN_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::the secret $name is not set"
+              missing=1
+            fi
+          done
+          if [ "$missing" = 1 ]; then
+            if [ "$EVENT" = workflow_dispatch ] && [ "$DRY" = true ]; then
+              echo "::warning::dry run: continuing with missing secrets (unsigned packages)"
+            else
+              exit 1
+            fi
+          fi
+
   # Fails the whole run early when the tag is malformed or differs from Cargo.toml.
   version:
+    needs: check-secrets
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+      tag: ${{ steps.v.outputs.tag }}
+      dry_run: ${{ steps.v.outputs.dry_run }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: v
         env:
+          EVENT: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_BUILD: ${{ inputs.build }}
+          IN_DRY: ${{ inputs.dry_run }}
         run: |
-          if [ "$REF_TYPE" = tag ]; then
-            ver=$(bash scripts/release-version.sh "$REF_NAME")
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            tag="v$IN_VERSION-$IN_BUILD"
+            dry=false
+            [ "$IN_DRY" != true ] || dry=true
+            if [ "$dry" = false ] && { [ "$REF_TYPE" != tag ] || [ "$REF_NAME" != "$tag" ]; }; then
+              echo "::error::a real run is dispatched on the tag $tag, not on $REF_TYPE $REF_NAME"
+              exit 1
+            fi
           else
-            # Dry run: the workspace version.
-            ver=$(bash -c '. scripts/package/lib.sh; pkg_version')
+            tag="$REF_NAME"
+            dry=false
           fi
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          ver=$(bash scripts/release-version.sh "$tag")
+          build=$(bash scripts/release-version.sh --build "$tag")
+          if [ -z "$build" ]; then
+            echo "::error::$tag has no build number (want vX.Y.Z-B)"
+            exit 1
+          fi
+          if [ "$EVENT" = workflow_dispatch ] && [ "$ver" != "$IN_VERSION" ]; then
+            echo "::error::version input $IN_VERSION does not match $ver"
+            exit 1
+          fi
+          {
+            echo "version=$ver"
+            echo "build=$build"
+            echo "tag=$tag"
+            echo "dry_run=$dry"
+          } >> "$GITHUB_OUTPUT"
 
   # ── Linux CLI + daemon: tarball and .deb, one runner per architecture ──────────
   linux-package:
@@ -123,8 +206,8 @@ jobs:
 
   # ── macOS CLI + daemon (.pkg, per-arch tarballs) and Swift monitor (.dmg), signed ──
   # Developer ID identities go into a throwaway keychain, as in the star repository's
-  # macos-signed-release. Without the secrets (a fork, or before they are added) everything is
-  # built unsigned and the run is marked so `publish` refuses it.
+  # macos-signed-release. Without the secrets (a dry run on a fork) everything is
+  # built unsigned, which only a dry run allows (check-secrets fails a real run first).
   macos-package:
     needs: version
     runs-on: macos-15
@@ -134,6 +217,7 @@ jobs:
     env:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       MASON_BUILD_SHA: ${{ github.sha }}
+      MASON_BUILD_NUMBER: ${{ needs.version.outputs.build }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -142,15 +226,19 @@ jobs:
       - name: Decide signed or unsigned
         id: mode
         env:
+          DRY: ${{ needs.version.outputs.dry_run }}
           HAVE_P12: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           HAVE_API: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
           HAVE_TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -n "$HAVE_P12" ] && [ -n "$HAVE_API" ] && [ -n "$HAVE_TEAM" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$DRY" = true ]; then
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Apple signing secrets are absent: building UNSIGNED packages that cannot be published."
+            echo "::warning::Apple signing secrets are absent: dry run, building UNSIGNED packages."
+          else
+            echo "::error::Apple signing secrets are absent: a real run does not build unsigned packages."
+            exit 1
           fi
       - name: Import Developer ID certificates into a temporary keychain
         if: steps.mode.outputs.signed == 'true'
@@ -516,10 +604,11 @@ jobs:
           if (($userPath -split ';') -contains $root) { throw 'user PATH still lists the install folder' }
           if (Test-Path 'HKCU:\Software\MASON') { throw 'HKCU\Software\MASON left after uninstall' }
 
-  # ── Publish: tags only; drops anything that was not proven, then drafts the release ──
-  publish:
-    if: ${{ !cancelled() && github.ref_type == 'tag' }}
+  # ── Upload: drops anything that was not proven, then fills the draft MASON made for the tag ──
+  upload:
+    if: ${{ !cancelled() && needs.check-secrets.result == 'success' }}
     needs:
+      - check-secrets
       - version
       - linux-package
       - linux-e2e
@@ -538,6 +627,8 @@ jobs:
       contents: write
     env:
       VER: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      DRY: ${{ needs.version.outputs.dry_run }}
       NEEDS: ${{ toJSON(needs) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -562,9 +653,9 @@ jobs:
             fi
             [ -d "artifacts/$art" ] && cp -v artifacts/"$art"/* dist/ || echo "::error::artifact $art is missing"
           done
-          if [ "$(res macos-package | tr -d '\n')" = success ] && \
+          if [ "$DRY" != true ] && [ "$(res macos-package | tr -d '\n')" = success ] && \
              [ "$(echo "$NEEDS" | jq -r '.["macos-package"].outputs.signed')" != true ]; then
-            echo "::error::The macOS packages were built UNSIGNED (secrets absent); removing them."
+            echo "::error::The macOS packages were built UNSIGNED; removing them."
             rm -f dist/*.pkg dist/*.dmg dist/mason-*-apple-darwin.tar.gz
           fi
           # Per-arch Linux tarballs are tested only through install.sh on their own runner; the
@@ -572,17 +663,20 @@ jobs:
           ls -l dist
       - name: Checksums
         run: bash scripts/package/checksums.sh dist
-      # Signs SHA256SUMS with the owner's minisign key (docs/RELEASING.md, "Signing"). Without
-      # the secret the release goes out unsigned, which install.sh and `mason update` refuse
-      # once a public key is pinned in them. A key that does not match the pinned one fails here.
+      # Signs SHA256SUMS with the owner's minisign key (docs/RELEASING.md, "Signing"). A real run
+      # without the key fails (check-secrets says so first). A key that does not match the pinned
+      # one fails here.
       - name: Sign SHA256SUMS with minisign
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "$MINISIGN_SECRET_KEY" ]; then
-            echo "::warning::MINISIGN_SECRET_KEY is not set: SHA256SUMS is NOT signed"
+          if [ -z "$MINISIGN_SECRET_KEY" ] && [ "$DRY" != true ]; then
+            echo "::error::MINISIGN_SECRET_KEY is not set: a real run does not leave SHA256SUMS unsigned"
+            exit 1
+          elif [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::warning::MINISIGN_SECRET_KEY is not set: SHA256SUMS is NOT signed (dry run)"
           else
             sudo apt-get update
             sudo apt-get install -y minisign
@@ -599,16 +693,7 @@ jobs:
               echo "::warning::no public key is pinned in scripts/install.sh yet; the signature was not checked against it"
             fi
           fi
-      - name: Draft the release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          draft: true
-          name: MASON ${{ needs.version.outputs.version }}
-          generate_release_notes: true
-          fail_on_unmatched_files: false
-          files: dist/*
       # The list equals the table in docs/RELEASING.md (scripts/tests/release-assets.sh checks).
-      # The draft exists by now, so a failure here leaves it for the owner to inspect, not publish.
       - name: Fail if any expected asset is missing
         run: |
           set -euo pipefail
@@ -635,3 +720,20 @@ jobs:
             [ -f "dist/$f" ] || { echo "::error::expected asset missing: $f"; missing=1; }
           done
           exit $missing
+      # The draft is MASON's, made before the tag was pushed. Anything else is not ours to touch.
+      - name: Check that the release for the tag is still a draft
+        if: ${{ needs.version.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [ "$is_draft" != true ]; then
+            echo "::error::the release for $TAG is not a draft (isDraft=$is_draft); uploading nothing"
+            exit 1
+          fi
+      - name: Upload onto the draft
+        if: ${{ needs.version.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
