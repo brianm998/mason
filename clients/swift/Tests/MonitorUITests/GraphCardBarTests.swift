@@ -51,7 +51,7 @@ final class GraphCardBarTests: XCTestCase {
 
     func testBarDrawsInTheBottomInsetWithAQuarterFilled() throws {
         let m = model(cellsFor: [1])
-        let rep = try XCTUnwrap(render(TaskGraphCard(node: node(1), model: m)))
+        let rep = try XCTUnwrap(render(TaskCard(node: node(1), model: m)))
         let y = Int(TaskGraphGeometry.cardHeight) - 7
         let card = rgb(rep, x: 48, y: 10)
         let filled = rgb(rep, x: 6 + 10, y: y), track = rgb(rep, x: 6 + 60, y: y)
@@ -66,7 +66,7 @@ final class GraphCardBarTests: XCTestCase {
 
     func testACardWithoutCellsHasNoBar() throws {
         let m = model(cellsFor: [])
-        let rep = try XCTUnwrap(render(TaskGraphCard(node: node(1), model: m)))
+        let rep = try XCTUnwrap(render(TaskCard(node: node(1), model: m)))
         let y = Int(TaskGraphGeometry.cardHeight) - 7
         XCTAssertFalse(differs(rgb(rep, x: 16, y: y), rgb(rep, x: 48, y: 10)))
         XCTAssertFalse(differs(rgb(rep, x: 66, y: y), rgb(rep, x: 48, y: 10)))
@@ -107,8 +107,8 @@ final class GraphCardBarTests: XCTestCase {
             var n = node(id)
             n.title = "Task graph cards: text overlaps above the progress bar; reserve space or drop text"
             n.statusText = "develop"
-            for scale in [1.5, 2.0, 3.0] {
-                XCTAssertNotNil(render(TaskGraphCard(node: n, scale: scale, model: m)))
+            for (size, scale) in [(TaskCardSize.m, 1.5), (.l, 2.0), (.xxl, 3.0)] {
+                XCTAssertNotNil(render(TaskCard(node: n, size: size, model: m)))
                 let l = TaskGraphGeometry.cardLayout(scale: scale, titleLines: 99, hasStatus: true, hasCount: true)
                 let frames = TaskGraphGeometry.textFrames(scale: scale, layout: l, hasCount: true)
                 for (i, a) in frames.enumerated() {

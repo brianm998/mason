@@ -30,11 +30,11 @@ final class TaskGraphCardFitRenderTests: XCTestCase {
     func testControlsStayInsideAWindowNarrowerThanTheCanvas() throws {
         let m = MonitorModel(preferences: MemoryPreferences())
         m.taskGraph = graph()
-        for _ in 0..<10 { m.stepTaskGraphScale(up: true) }
+        for _ in 0..<10 { m.stepTaskCardSize(view: "graph", up: true) }
         m.toggleTaskGraphVertical()
-        XCTAssertEqual(m.taskGraphScale, 3)
+        XCTAssertEqual(m.taskGraphSize, .xxl)
         XCTAssertTrue(m.taskGraphVertical)
-        let canvas = TaskGraphGeometry(graph(), scale: 3, vertical: true, textZoom: 1).canvasSize
+        let canvas = TaskGraphGeometry(graph(), vertical: true, textZoom: 1, size: .xxl).canvasSize
         let width: CGFloat = 400, height: CGFloat = 300
         XCTAssertGreaterThan(canvas.width, width, "the canvas is wider than the window")
         let page = TaskGraphPage(model: m)

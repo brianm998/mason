@@ -156,33 +156,37 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public let scale: CGFloat
     /// Slots run top to bottom and lanes left to right (the transpose of the default).
     public let vertical: Bool
+    /// The card's box: from the card size when one is given, else the original box times `scale`.
+    public let cardBox: CGSize
     /// The text zoom (the theme's scale): the heading icon, its text and its column grow with it.
     public let textZoom: CGFloat
 
     public init(slotCount: Int, laneCount: Int, gutter: CGFloat = 0, landedCell: Bool = false,
-                scale: Double = 1, vertical: Bool = false, textZoom: Double = 1) {
+                scale: Double = 1, vertical: Bool = false, textZoom: Double = 1, size: TaskCardSize? = nil) {
         self.textZoom = CGFloat(max(textZoom, 0.5))
         self.slotCount = max(slotCount, 0)
         self.laneCount = max(laneCount, 0)
         self.gutter = max(gutter, 0)
         self.landedCell = landedCell
-        self.scale = CGFloat(Self.nearestScale(scale))
+        let sc = CGFloat(Self.nearestScale(scale))
+        self.scale = sc
+        self.cardBox = size?.box ?? CGSize(width: Self.cardWidth * sc, height: Self.cardHeight * sc)
         self.vertical = vertical
     }
 
-    public init(_ view: TaskGraphView, scale: Double = 1, vertical: Bool = false, textZoom: Double = 1) {
+    public init(_ view: TaskGraphView, scale: Double = 1, vertical: Bool = false, textZoom: Double = 1, size: TaskCardSize? = nil) {
         var slots = 0, lanes = 0
         for n in view.nodes { slots = max(slots, Int(n.slot) + 1); lanes = max(lanes, Int(n.lane) + 1) }
         for z in view.zones { slots = max(slots, Int(z.lastSlot) + 1) }
         for b in view.bands { lanes = max(lanes, Int(b.lastLane) + 1) }
         self.init(slotCount: slots, laneCount: lanes,
                   gutter: view.bands.isEmpty ? 0 : (vertical ? Self.bandHeaderHeight : Self.bandGutterWidth),
-                  landedCell: view.landedCount > 0, scale: scale, vertical: vertical, textZoom: textZoom)
+                  landedCell: view.landedCount > 0, scale: scale, vertical: vertical, textZoom: textZoom, size: size)
     }
 
     // The scaled sizes.
-    public var cardW: CGFloat { Self.cardWidth * scale }
-    public var cardH: CGFloat { Self.cardHeight * scale }
+    public var cardW: CGFloat { cardBox.width }
+    public var cardH: CGFloat { cardBox.height }
     public var cardSize: CGSize { CGSize(width: cardW, height: cardH) }
 
     /// The stacked heading (icon, gap, two text lines) at this text zoom, and the heading column's width.

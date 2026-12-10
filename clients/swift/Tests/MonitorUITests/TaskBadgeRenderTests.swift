@@ -24,7 +24,7 @@ final class TaskBadgeRenderTests: XCTestCase {
     }
 
     private func render(_ n: Mason_V1_GraphNode) -> NSBitmapImageRep? {
-        let card = TaskGraphCard(node: n).padding(10)
+        let card = TaskCard(node: n).padding(10)
         let r = ImageRenderer(content: card.environment(\.theme, theme))
         r.scale = 1
         guard let cg = r.cgImage else { return nil }

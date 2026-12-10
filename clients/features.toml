@@ -975,6 +975,15 @@ ios = "done"
 compose = "done"
 android = "done"
 
+[feature.task-card-sizes]
+description = "One shared task card with six sizes XS-XXL, larger sizes show more of the task; the task graph uses it"
+swift = "done"
+ios = "done"
+compose = "todo"
+compose_reason = "The Compose task that follows the Swift shared task card ports it"
+android = "todo"
+android_reason = "Android takes the card from Compose in the task that follows the Swift shared task card"
+
 [feature.task-graph-home-strip]
 description = "A condensed task graph strip at the top of Home (one small coloured rect per task, thin edges behind) whose '>' and a tap open the full graph page"
 swift = "done"
