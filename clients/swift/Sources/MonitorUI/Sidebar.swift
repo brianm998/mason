@@ -245,6 +245,8 @@ struct RowView: View, Equatable {
     /// Task #522: what the row's Approve says while its command is pending (nil: nothing pending).
     var approving: String? = nil
     var busy = false
+    /// The phone's list also shows the test-immune and diagnosis marks the Mac sidebar leaves to the task page.
+    var showMarks = false
     /// Task 2180: the account the task runs on, set only when there is more than one account.
     var account: String? = nil
     let go: (Page) -> Void
@@ -252,7 +254,7 @@ struct RowView: View, Equatable {
 
     /// Rows are redrawn only when what they show changes; the closures and the clock do not count.
     static func == (a: RowView, b: RowView) -> Bool {
-        a.row == b.row && a.selected == b.selected && a.canAct == b.canAct && a.approving == b.approving && a.busy == b.busy
+        a.row == b.row && a.selected == b.selected && a.canAct == b.canAct && a.approving == b.approving && a.busy == b.busy && a.showMarks == b.showMarks
             && a.account == b.account
             && a.clock === b.clock && a.store === b.store
     }
@@ -266,68 +268,97 @@ struct RowView: View, Equatable {
         #if DEBUG
         let _ = { Self.evaluations += 1 }()
         #endif
-        VStack(alignment: .leading, spacing: 2) {
+        let status = TaskCardContent.status(forState: row.state)
+        let tone = GraphTone(status: status)
+        let badge = TaskBadgeStyle(row.hasBadge ? row.badge : nil)
+        let shape = RoundedRectangle(cornerRadius: SidebarCardLook.radius)
+        VStack(alignment: .leading, spacing: 0) {
             Button { go(.task(row.id)) } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
-                        Text(row.key).font(theme.body(.semibold)).linkLook().fixedSize()
-                        Text(row.title).font(theme.body()).linkLook().lineLimit(2)
-                        if let b = TaskBadgeStyle(row.hasBadge ? row.badge : nil) {
-                            TaskBadgeView(style: b, diameter: 14)
-                                .accessibilityIdentifier("row:\(row.id):badge")
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
+                            Text(row.key).font(theme.body(.semibold)).underline().fixedSize()
+                            Text(row.title).font(theme.body()).underline().lineLimit(2)
+                        }
+                        Text("\(row.project), \(activity)")
+                            .font(theme.small()).opacity(0.9).lineLimit(2)
+                        if let mark = MonitorModel.runOnMarker(row) {
+                            Text(mark).font(theme.small()).opacity(0.9)
+                                .accessibilityIdentifier("row:\(row.id):run-on")
+                        }
+                        if let account {
+                            Text(account).font(theme.small()).opacity(0.9).lineLimit(1)
+                                .accessibilityIdentifier("row:\(row.id):account")
+                        }
+                        if !row.proposal.isEmpty {
+                            Text(row.proposal).font(theme.small()).opacity(0.9)
+                                .accessibilityIdentifier("row:\(row.id):proposal")
+                        }
+                        if showMarks, let marks = TaskCardContent(row: row).marks {
+                            Text(marks).font(theme.small()).opacity(0.9)
+                                .accessibilityIdentifier("row:\(row.id):marks")
+                        }
+                        metaLine
+                        LiveProgress(live: store.entry(row.id), fallback: row.progress) { cells in
+                            if let c = cells.running { ProgressLine(clock: clock, cell: c, tint: theme.background) }
                         }
                     }
-                    Text("\(row.project), \(activity)")
-                        .font(theme.small()).foregroundStyle(theme.muted).lineLimit(2)
-                    if let mark = MonitorModel.runOnMarker(row) {
-                        Text(mark).font(theme.small()).foregroundStyle(theme.muted)
-                            .accessibilityIdentifier("row:\(row.id):run-on")
-                    }
-                    if let account {
-                        Text(account).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
-                            .accessibilityIdentifier("row:\(row.id):account")
-                    }
-                    if !row.proposal.isEmpty {
-                        Text(row.proposal).font(theme.small()).foregroundStyle(theme.muted)
-                            .accessibilityIdentifier("row:\(row.id):proposal")
-                    }
-                    metaLine
+                    .padding(.leading, TaskCardLayout.leftPad).padding(.top, TaskCardLayout.topPad)
+                    .padding(.trailing, TaskCardLayout.rightPad).padding(.bottom, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     LiveProgress(live: store.entry(row.id), fallback: row.progress) { cells in
-                        if let c = cells.running { ProgressLine(clock: clock, cell: c) }
+                        if let bar = GraphProgressBar(cells: cells, status: status) {
+                            CardBarView(bar: bar, showCount: false, theme: theme)
+                        } else {
+                            Color.clear.frame(height: TaskCardLayout.barBlock(hasCount: false))
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(theme.background)
+                .background(shape.fill(theme.graph(tone)))
+                .clipShape(shape)
+                .overlay(alignment: .topTrailing) {
+                    if let badge {
+                        TaskBadgeView(style: badge, diameter: 14).padding(3)
+                            .accessibilityIdentifier("row:\(row.id):badge")
+                    }
+                }
+                .overlay { if selected { shape.strokeBorder(theme.accent, lineWidth: SidebarCardLook.ring) } }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).touchTarget()
             .pointingHand()
-            if row.issue != 0 {
-                HStack(spacing: theme.spacing) {
-                    if let url = URL(string: row.issueURL), !row.issueURL.isEmpty {
-                        WebLink(title: "issue #\(row.issue)", url: url, font: theme.small())
-                            .accessibilityIdentifier("issue:\(row.id)")
-                    } else {
-                        Text("issue #\(row.issue)").font(theme.small()).foregroundStyle(theme.muted)
+            if row.issue != 0 || !row.blockers.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    if row.issue != 0 {
+                        HStack(spacing: theme.spacing) {
+                            if let url = URL(string: row.issueURL), !row.issueURL.isEmpty {
+                                WebLink(title: "issue #\(row.issue)", url: url, font: theme.small())
+                                    .accessibilityIdentifier("issue:\(row.id)")
+                            } else {
+                                Text("issue #\(row.issue)").font(theme.small()).foregroundStyle(theme.muted)
+                            }
+                            if row.state == "proposed" && canAct && row.allowedActions.contains("approve") {
+                                Button { approve(row.id) } label: { Text(approving ?? "Approve").pill(prominent: true) }
+                                    .buttonStyle(.plain).touchTarget()
+                                    .disabled(busy)
+                                    .accessibilityIdentifier("row:\(row.id):approve")
+                            }
+                        }
                     }
-                    if row.state == "proposed" && canAct && row.allowedActions.contains("approve") {
-                        Button { approve(row.id) } label: { Text(approving ?? "Approve").pill(prominent: true) }
-                            .buttonStyle(.plain).touchTarget()
-                            .disabled(busy)
-                            .accessibilityIdentifier("row:\(row.id):approve")
+                    if !row.blockers.isEmpty {
+                        BlockerLine(label: "blocked by", ids: row.blockers, font: theme.small(), limit: 3,
+                                    moreTask: row.id) { go(.task($0)) }
+                            .accessibilityIdentifier("row:\(row.id):blocked-by")
                     }
                 }
-            }
-            if !row.blockers.isEmpty {
-                BlockerLine(label: "blocked by", ids: row.blockers, font: theme.small(), limit: 3,
-                            moreTask: row.id) { go(.task($0)) }
-                    .accessibilityIdentifier("row:\(row.id):blocked-by")
+                .padding(.horizontal, TaskCardLayout.leftPad).padding(.top, 3)
             }
         }
-        .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacingSmall + 1)
-        .background(selected ? theme.accent.opacity(0.18) : Color.clear)
+        .padding(.horizontal, theme.spacing).padding(.vertical, SidebarCardLook.gap / 2)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(row.key) \(row.title), \(row.project), \(row.state)"
-            + (TaskBadgeStyle(row.hasBadge ? row.badge : nil).map { ", " + $0.spoken } ?? ""))
+            + (badge.map { ", " + $0.spoken } ?? ""))
         .accessibilityIdentifier("row:\(row.state):\(row.id)")
     }
 
@@ -338,15 +369,12 @@ struct RowView: View, Equatable {
         MetaLayout(spacing: theme.spacing, lineSpacing: 2) {
             durationText.metaRole(.duration)
             if !row.typical.isEmpty {
-                Text(row.typical).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
+                Text(row.typical).font(theme.small()).opacity(0.9).lineLimit(1)
                     .droppable().metaRole(.typical)
             }
-            LiveProgress(live: store.entry(row.id), fallback: row.progress) {
-                ProgressCells(clock: clock, cells: $0, slow: row.slow)
-            }.fixedSize().metaRole(.cells)
             if !row.display.isEmpty || !row.model.isEmpty {
                 Text(row.display.isEmpty ? row.model : row.display)
-                    .font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
+                    .font(theme.small()).opacity(0.9).lineLimit(1)
                     .droppable().metaRole(.model)
             }
             StateIcon(state: row.state).metaRole(.icon)
@@ -354,7 +382,7 @@ struct RowView: View, Equatable {
     }
 
     var durationText: some View {
-        RowDuration(row: row, clock: clock, color: row.slow ? theme.slow : theme.muted)
+        RowDuration(row: row, clock: clock, color: theme.background.opacity(0.9), bold: row.slow)
     }
 
     var activity: String { QueueWait.line(row) }
@@ -444,6 +472,15 @@ struct OwnerSessionSheet: View {
     }
 }
 
+/// Task #2218: the sidebar task card's own measures (the rest come from `TaskCardLayout`).
+enum SidebarCardLook {
+    /// The gap between two cards, the same at every width.
+    static let gap: CGFloat = 6
+    /// The selected card's accent ring.
+    static let ring: CGFloat = 2
+    static let radius: CGFloat = 6
+}
+
 /// What the meta line shows at a width: the pieces give way in this order.
 enum MetaFit: Int, Comparable {
     case all, noModel, noTypical, wrapped
@@ -452,7 +489,7 @@ enum MetaFit: Int, Comparable {
     /// The first variant whose pieces fit `available` on one line; `wrapped` when none does.
     /// Widths are ideal widths; a piece that is absent has width nil.
     static func choose(
-        available: CGFloat, spacing: CGFloat, duration: CGFloat, typical: CGFloat?, cells: CGFloat,
+        available: CGFloat, spacing: CGFloat, duration: CGFloat, typical: CGFloat?, cells: CGFloat?,
         model: CGFloat?, icon: CGFloat
     ) -> MetaFit {
         func fits(_ parts: [CGFloat?]) -> Bool {
@@ -498,7 +535,7 @@ struct MetaLayout: Layout {
     func fit(_ c: Cache, width: CGFloat) -> MetaFit {
         MetaFit.choose(
             available: width, spacing: spacing, duration: c.width(.duration) ?? 0, typical: c.width(.typical),
-            cells: c.width(.cells) ?? 0, model: c.width(.model), icon: c.width(.icon) ?? 0)
+            cells: c.width(.cells), model: c.width(.model), icon: c.width(.icon) ?? 0)
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
@@ -514,7 +551,7 @@ struct MetaLayout: Layout {
         func h(_ r: MetaRole) -> CGFloat { c.roles.firstIndex(of: r).map { c.ideal[$0].height } ?? 0 }
         let top = max(h(.duration), h(.icon))
         switch mode {
-        case .wrapped: return top + lineSpacing + h(.cells)
+        case .wrapped: return c.roles.contains(.cells) ? top + lineSpacing + h(.cells) : top
         case .noTypical: return max(top, h(.cells))
         case .noModel: return max(top, h(.cells), h(.typical))
         case .all: return max(top, h(.cells), h(.typical), h(.model))
@@ -561,11 +598,13 @@ struct RowDuration: View {
     let row: TaskRow
     let clock: LiveState
     let color: Color
+    /// A slow task's time is bold (the card's colour is already the status colour).
+    var bold = false
     @ObservedObject private var ticker = SharedTick.shared
 
     var body: some View {
         Text(Format.duration(ms: row.inState(now: clock.daemonNow(ticker.now))))
-            .font(theme.small()).foregroundStyle(color)
+            .font(theme.small(bold ? .bold : .regular)).foregroundStyle(color)
             .lineLimit(1).fixedSize()
             .onAppear { SharedTick.shared.join() }
             .onDisappear { SharedTick.shared.leave() }
