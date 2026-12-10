@@ -41,7 +41,7 @@ struct MainPane: View {
     }
 }
 
-func section<Content: View>(_ title: String, theme: Theme, state: String? = nil, open: (() -> Void)? = nil, @ViewBuilder _ content: () -> Content) -> some View {
+func section<Content: View>(_ title: String, theme: Theme, state: String? = nil, open: (() -> Void)? = nil, trailing: AnyView? = nil, @ViewBuilder _ content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: theme.spacing) {
         HStack(spacing: theme.spacingSmall) {
             if let open {
@@ -59,6 +59,7 @@ func section<Content: View>(_ title: String, theme: Theme, state: String? = nil,
                     .accessibilityLabel("Open \(title)")
                     .accessibilityIdentifier("section-open:\(title)")
             }
+            if let trailing { Spacer(minLength: 0); trailing }
         }
         content()
     }
@@ -1518,10 +1519,15 @@ struct StageRows: View {
     let name: String
     var compact = false
     @State private var askAll = false
+    @State private var pageWidth: CGFloat = 0
 
     var body: some View {
         let rows = model.sectionRows(name)
-        section(MonitorModel.sectionTitle(name), theme: theme, state: name) {
+        let view = TaskCardGrid.sectionView(name)
+        let size = model.taskCardSize(view: view, fallback: TaskCardGrid.sectionDefault)
+        section(MonitorModel.sectionTitle(name), theme: theme, state: name, trailing: AnyView(
+            TaskCardSizeControls(model: model, view: view, idPrefix: "cards:\(name)", fallback: TaskCardGrid.sectionDefault)
+        )) {
             if name == "testing", !rows.isEmpty {
                 Button(model.skipAllLabel(rows) ?? "Skip testing for all") { model.skipAllTests(rows) }
                     .buttonStyle(.bordered).accessibilityIdentifier("testing:skip-all")
@@ -1552,45 +1558,55 @@ struct StageRows: View {
                     .accessibilityIdentifier("section-count:\(name)")
             }
             if rows.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
-            ForEach(rows, id: \.id) { r in row(r) }
+            cards(rows, size: size)
         }
     }
 
-    @ViewBuilder func row(_ r: TaskRow) -> some View {
-        let layout = compact
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacingSmall))
-            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: theme.spacing))
-        layout {
-            LiveProgress(live: model.progress.entry(r.id), fallback: r.progress) {
-                ProgressCells(clock: model.live, cells: $0, slow: r.slow)
+    /// The cards: a grid of the size's width on a Mac, one fluid column of the screen's width on a phone.
+    @ViewBuilder func cards(_ rows: [TaskRow], size: TaskCardSize) -> some View {
+        if compact {
+            VStack(alignment: .leading, spacing: TaskCardGrid.gap) {
+                ForEach(rows, id: \.id) { r in card(r, size: size, width: pageWidth > 0 ? pageWidth : size.box.width) }
             }
-            Button { model.go(.task(r.id)) } label: {
-                Text("\(r.project) \(r.key)  \(r.title)").font(theme.body()).lineLimit(3)
-                    .multilineTextAlignment(.leading).linkStyle()
-            }.buttonStyle(.plain)
-            if !compact { Spacer(minLength: 0) }
-            detail(r)
-            if name == "testing", model.canAct, r.allowedActions.contains("skip_test") {
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GeometryReader { g in
+                Color.clear.onAppear { pageWidth = g.size.width }.onChange(of: g.size.width) { _, w in pageWidth = w }
+            })
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box.width, maximum: size.box.width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
+                      alignment: .leading, spacing: TaskCardGrid.gap) {
+                ForEach(rows, id: \.id) { r in card(r, size: size, width: nil) }
+            }
+        }
+    }
+
+    /// One card; the page's per-card controls sit in its accessory slot.
+    @ViewBuilder func card(_ r: TaskRow, size: TaskCardSize, width: CGFloat?) -> some View {
+        let content = TaskCardContent(row: r, canAct: model.canAct, showAccount: true)
+        TaskCard(content: content, size: size, width: width, model: model, open: { model.go(.task($0)) },
+                 approve: Self.showsApprove(page: name, canAct: model.canAct, row: r) ? { model.approve($0) } : nil,
+                 accessory: accessory(r))
+            .accessibilityIdentifier("stage-row:\(name):\(r.id)")
+    }
+
+    func accessory(_ r: TaskRow) -> AnyView? {
+        let skip = name == "testing" && model.canAct && r.allowedActions.contains("skip_test")
+        let land = name == "landing"
+        guard skip || land else { return nil }
+        return AnyView(VStack(alignment: .leading, spacing: 2) {
+            if skip {
                 Button(model.pendingLabel(task: r.id, action: "skip_test") ?? "Skip testing") { model.skipTest(r.id, step: r.step) }
-                    .buttonStyle(.bordered).accessibilityIdentifier("testing:skip:\(r.id)")
+                    .buttonStyle(.bordered).controlSize(.small).accessibilityIdentifier("testing:skip:\(r.id)")
                     .disabled(model.isBusy(task: r.id))
                 if let e = model.actionError(task: r.id) {
                     Text(e).font(theme.small()).foregroundStyle(theme.attention)
                         .accessibilityIdentifier("testing:skip-error:\(r.id)")
                 }
             }
-            if name == "landing" {
+            if land {
                 LandNowButton(model: model, target: .task(r.id), shown: model.canAct && r.allowedActions.contains("land_now"))
             }
-            if Self.showsApprove(page: name, canAct: model.canAct, row: r) {
-                Button { model.approve(r.id) } label: {
-                    Text(model.pendingLabel(task: r.id, action: "approve") ?? "Approve")
-                }
-                .buttonStyle(.bordered).disabled(model.isBusy(task: r.id))
-                .accessibilityIdentifier("row:\(r.id):approve")
-            }
-        }
-        .accessibilityIdentifier("stage-row:\(name):\(r.id)")
+        })
     }
 
     /// The detail line's text: the step, suite progress, why it waits, time in state and model.
@@ -1606,11 +1622,6 @@ struct StageRows: View {
     /// Approve on a row of the proposed page: the sidebar row's rule.
     static func showsApprove(page: String, canAct: Bool, row: TaskRow) -> Bool {
         page == "proposed" && canAct && row.allowedActions.contains("approve")
-    }
-
-    @ViewBuilder func detail(_ r: TaskRow) -> some View {
-        LinkedText(model: model, text: detailText(r), font: theme.small(),
-                   color: r.slow ? theme.slow : theme.muted).lineLimit(2)
     }
 }
 
