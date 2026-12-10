@@ -129,10 +129,45 @@ object ProviderPolicy {
         "Tasks wait for a free account instead."
     const val SPEED_HELP = "Speed: when work is waiting MASON uses every account, including ones that bill per use or past plan " +
         "limits. Depending on how your accounts are set up, this can add charges with those LLM providers."
-    const val ROUTING_NOTE = "The policy works together with the routing mode (which account is preferred and when work moves to others)."
+    const val ROUTING_NOTE = "The policy works together with the routing mode (Preferred always, Preferred normally, Preferred or Balanced): " +
+        "the mode picks the account, and fiscal restraint still refuses any session that costs extra."
 
     fun help(p: String): String = (if (isSpeed(p)) SPEED_HELP else FISCAL_HELP) + " " + ROUTING_NOTE
     fun switchHelp(p: String): String = help(ProviderCards.otherPolicy(p))
+}
+
+/** The four routing modes (which account new work goes to), their names, hover help and request body. */
+object ProviderRouting {
+    const val DEFAULT = "preferred-always"
+    val modes = listOf("preferred-always", "preferred-normally", "preferred", "balanced")
+
+    fun isKnown(m: String) = m in modes
+    fun title(m: String): String = when (m) {
+        "preferred-always" -> "Preferred always"
+        "preferred-normally" -> "Preferred normally"
+        "preferred" -> "Preferred"
+        "balanced" -> "Balanced"
+        else -> m
+    }
+    fun header(m: String): String = "Routing: ${title(m)}"
+
+    private const val FISCAL = " Under fiscal restraint no mode ever starts a session that costs extra money; " +
+        "under speed the modes only decide the order."
+    fun help(m: String): String = when (m) {
+        "preferred-always" ->
+            "Preferred always: every new task goes to the highest-priority account that can take work, until it is full." + FISCAL
+        "preferred-normally" ->
+            "Preferred normally: like preferred always, but once the preferred account's worst window passes its critical level " +
+                "a rising share of new tasks moves to the next accounts." + FISCAL
+        "preferred" ->
+            "Preferred: like preferred normally, but the shift starts earlier, at the account's warning level." + FISCAL
+        "balanced" ->
+            "Balanced: every new task goes to the account under the least pressure, whatever its priority." + FISCAL
+        else -> m
+    }
+
+    /** The body of the request that sets the mode. */
+    fun body(m: String): String = Codec.body(mapOf("routing" to m))
 }
 
 /** The row layout of the cards: fixed width, wrapping; below [compactBelowDp] one vertical list. */

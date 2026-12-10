@@ -75,6 +75,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The Providers screen's + dialog while it is open, the spend policy, and the last refusal. */
     var addProvider by mutableStateOf<AddProviderForm?>(null)
     var providerPolicy by mutableStateOf("")
+    var providerRouting by mutableStateOf("")
     var providerNotice by mutableStateOf<String?>(null)
     var editor by mutableStateOf<EditorView?>(null)
     var health by mutableStateOf<HealthSnapshot?>(null)
@@ -1314,7 +1315,14 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     // ---- Providers screen (the daemon's /providers endpoints) ----
 
     /** Ask for the policy (the cards themselves come from the usage view). */
-    fun refreshProviders() = raw("GET", "/providers", id = "prov-list")
+    fun refreshProviders() {
+        raw("GET", "/providers", id = "prov-list")
+        raw("GET", "/llm/routing", id = "prov-routing")
+    }
+
+    fun switchProviderRouting(m: String) {
+        if (canAct && ProviderRouting.isKnown(m)) raw("POST", "/llm/routing", id = "prov-routing-set", json = ProviderRouting.body(m))
+    }
 
     fun pauseProvider(name: String) { if (canAct) raw("POST", "/providers/$name/pause", id = "prov-pause", json = "{}") }
     fun resumeProvider(name: String) { if (canAct) raw("POST", "/providers/$name/resume", id = "prov-resume", json = "{}") }
@@ -1379,6 +1387,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 if (r.ok) pollProviderTest() else f.refusal = r.error
             }
             "prov-test" -> if (r.ok) addProvider?.test = ProviderTestResult.parse(r.json)
+            "prov-routing" -> if (r.ok) try {
+                org.json.JSONObject(r.json).optString("routing").takeIf { it.isNotEmpty() }?.let { providerRouting = it }
+            } catch (e: org.json.JSONException) { }
+            "prov-routing-set" -> if (r.ok) refreshProviders() else providerNotice = r.error
             "prov-policy" -> if (r.ok) refreshProviders() else providerNotice = r.error
             else -> if (!r.ok) providerNotice = r.error
         }
