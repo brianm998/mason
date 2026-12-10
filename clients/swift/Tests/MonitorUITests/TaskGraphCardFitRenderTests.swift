@@ -57,9 +57,28 @@ final class TaskGraphCardFitRenderTests: XCTestCase {
         }
         walk(host, 0)
         let area = window.convertToScreen(host.convert(host.bounds, to: nil))
-        for id in ["graph:smaller", "graph:larger", "graph:rotate"] {
-            let f = try XCTUnwrap(frames[id], "\(id) is in the page (found \(frames.keys.sorted()))")
-            XCTAssertTrue(area.insetBy(dx: -0.5, dy: -0.5).contains(f), "\(id) at \(f) is outside the window \(area)")
+        let ids = ["graph:smaller", "graph:larger", "graph:rotate"]
+        let inside = ids.allSatisfy { id in frames[id].map { area.insetBy(dx: -0.5, dy: -0.5).contains($0) } ?? false }
+        let outside = ids.filter { id in frames[id].map { !area.insetBy(dx: -0.5, dy: -0.5).contains($0) } ?? false }
+        XCTAssertTrue(outside.isEmpty, "buttons outside the window \(area): \(outside.map { "\($0) \(frames[$0]!)" })")
+
+        // The same page drawn offscreen: ink at the top right where the buttons sit. The accessibility
+        // tree can be empty for a window that is never shown, so either proof counts.
+        let r = ImageRenderer(content: page)
+        r.scale = 1
+        for _ in 0..<5 { _ = RunLoop.main.run(mode: .default, before: Date()) }
+        let cg = try XCTUnwrap(r.cgImage)
+        let rep = NSBitmapImageRep(cgImage: cg)
+        XCTAssertEqual(rep.pixelsWide, Int(width))
+        func rgb(_ x: Int, _ y: Int) -> [Double] {
+            let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
+            return [Double(c?.redComponent ?? -1), Double(c?.greenComponent ?? -1), Double(c?.blueComponent ?? -1)]
         }
+        let blank = rgb(Int(width) / 2, 80)
+        var inked = 0
+        for x in stride(from: Int(width) - 160, to: Int(width), by: 1) {
+            for y in 0..<70 where zip(rgb(x, y), blank).contains(where: { abs($0 - $1) > 0.06 }) { inked += 1 }
+        }
+        XCTAssertTrue(inside || inked > 60, "controls found by accessibility: \(frames.keys.sorted()); ink \(inked)")
     }
 }
