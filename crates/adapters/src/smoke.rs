@@ -209,7 +209,7 @@ fn verdict(adapter: &str, r: &StepReport, events: u32) -> Verdict {
             };
             v.submitted.detail = "the CLI did not start".into();
             v.advice.push(format!(
-                "install the {adapter} CLI, or give its path (`--bin PATH`, or the account's project setting `{adapter}_bin`)"
+                "install the {adapter} CLI, or give its path (`--bin PATH`, or set `{adapter}_bin` in a project that uses the account)"
             ));
             return v;
         }

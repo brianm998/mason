@@ -3571,6 +3571,36 @@ impl Broker {
             .collect()
     }
 
+    /// The tasks with an `llm:` lease, per resource: `(task, since_ms, waiting)`, running
+    /// sessions first, then those admitted and queued at the gate, oldest first in each.
+    pub fn llm_sessions(&self) -> BTreeMap<String, Vec<(TaskId, u64, bool)>> {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        let task_of: HashMap<u64, TaskId> = st.by_task.iter().map(|(t, id)| (*id, *t)).collect();
+        let mut out: BTreeMap<String, Vec<(TaskId, u64, bool)>> = BTreeMap::new();
+        let rows = snap
+            .holders
+            .iter()
+            .map(|h| (h.id, &h.needs, h.since, false))
+            .chain(snap.waiting.iter().map(|r| (r.id, &r.needs, r.since, true)));
+        for (id, needs, since, waiting) in rows {
+            let Some(task) = task_of.get(&id) else {
+                continue;
+            };
+            for (k, n) in &needs.amounts {
+                if *n > 0 && k.starts_with("llm:") {
+                    out.entry(k.clone())
+                        .or_default()
+                        .push((*task, since, waiting));
+                }
+            }
+        }
+        for v in out.values_mut() {
+            v.sort_by_key(|(t, since, w)| (*w, *since, t.0));
+        }
+        out
+    }
+
     /// What this machine is doing, read only, for placement (#832): per resource the units held
     /// and the limit, each waiting request's resource names and age (ms since it asked, on the
     /// `now` given), and the hold in force, if any ("held for heat (99 °C)"). Changes nothing.

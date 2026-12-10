@@ -665,6 +665,7 @@ impl<'a> Ctx<'a> {
             // Whole minutes, so a sidebar that changed in nothing else hashes the same.
             in_state_ms: in_state / 60_000 * 60_000,
             state_since_ms: since,
+            account: self.d.account_of_task(t),
             run_on_override: self.run_on.get(&t.id.0).cloned().unwrap_or_default(),
             diagnosis: self.diagnosis_state(t),
             refine: self.issues.get(&t.id.0).and_then(|n| {
@@ -2521,7 +2522,31 @@ impl<'a> Ctx<'a> {
                 .get(&TaskId(id))
                 .map_or_else(String::new, |t| t.title.clone())
         };
-        crate::usage::view(self.d, self.now / 1000, &title)
+        let mut v = crate::usage::view(self.d, self.now / 1000, &title);
+        // Task 2179: which tasks each account is serving now, from the broker's leases.
+        let sessions = self.d.broker.llm_sessions();
+        for p in &mut v.providers {
+            let Some(rows) = sessions.get(&crate::sched::llm_resource(&p.name)) else {
+                continue;
+            };
+            p.serving = rows
+                .iter()
+                .filter_map(|(id, since, waiting)| {
+                    let t = self.w.tasks.get(id)?;
+                    Some(mason_protocol::ProviderTask {
+                        task: id.0,
+                        project: self.project_name(t),
+                        title: t.title.clone(),
+                        step: t.step.clone(),
+                        model: crate::launchview::task_use(self.d, self.w, t)
+                            .map_or_else(String::new, |m| m.display),
+                        since_ms: *since,
+                        waiting: *waiting,
+                    })
+                })
+                .collect();
+        }
+        v
     }
 
     pub fn editor(&self, project: &str, step: &str) -> EditorView {

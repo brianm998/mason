@@ -238,6 +238,16 @@ pub struct Account {
 }
 
 impl Account {
+    /// What a session on this account passes the adapter besides its name: the env file, and
+    /// whether only the API key may log in (a Claude `credits` account, never the plan's login).
+    /// The one rule a real step (`jobs.rs`) and `mason provider test` share.
+    pub fn session_env(&self) -> (Option<PathBuf>, bool) {
+        (
+            self.env_file.clone(),
+            self.billing == Billing::Credits && self.adapter == crate::config::Provider::Claude,
+        )
+    }
+
     /// An account with no optional setting; the description comes from the registry.
     pub fn plain(name: &str, adapter: Provider, billing: Billing) -> Account {
         let d = crate::adapter_registry::desc(adapter);
