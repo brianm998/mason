@@ -1166,7 +1166,8 @@ fn models(
         .unwrap_or_default()
         .iter()
         .map(|a| {
-            json!({"name": a.name, "provider": crate::providers::adapter_name(a.adapter),
+            json!({"name": a.name, "label": a.shown_label(),
+                   "provider": crate::providers::adapter_name(a.adapter),
                    "sessions": a.sessions, "monthly_budget_usd": a.monthly_budget_usd,
                    "warn_at": a.warn_at})
         })

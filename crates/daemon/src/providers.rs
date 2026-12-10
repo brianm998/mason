@@ -8,6 +8,7 @@
 //! ```toml
 //! # <config dir>/providers.toml
 //! [provider.work]
+//! label = "Claude Max"        # optional; the name the clients show (one line), else `work`
 //! adapter = "claude"          # claude | codex
 //! billing = "subscription"    # free | subscription | credits | api
 //! sessions = 2                # optional; else --max-concurrent
@@ -201,6 +202,8 @@ pub fn billing_kinds(p: Provider) -> &'static [Billing] {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
     pub name: String,
+    /// `label`: what the clients call the account; `None`: its name (task 2186).
+    pub label: Option<String>,
     pub adapter: Provider,
     pub billing: Billing,
     /// None: the daemon's `--max-concurrent`.
@@ -238,6 +241,11 @@ pub struct Account {
 }
 
 impl Account {
+    /// What the clients call the account: its `label`, or its name without one.
+    pub fn shown_label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.name)
+    }
+
     /// What a session on this account passes the adapter besides its name: the env file, and
     /// whether only the API key may log in (a Claude `credits` account, never the plan's login).
     /// The one rule a real step (`jobs.rs`) and `mason provider test` share.
@@ -253,6 +261,7 @@ impl Account {
         let d = crate::adapter_registry::desc(adapter);
         Account {
             name: name.into(),
+            label: None,
             adapter,
             billing,
             sessions: None,
@@ -383,7 +392,8 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
             for (k, _) in a.iter() {
                 if !matches!(
                     k,
-                    "adapter"
+                    "label"
+                        | "adapter"
                         | "billing"
                         | "sessions"
                         | "warn_at"
@@ -406,7 +416,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                     return Err(err(
                         name,
                         format!(
-                        "unknown key `{k}` (keys: adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
+                        "unknown key `{k}` (keys: label, adapter, billing, sessions, warn_at, monthly_budget_usd, overage, monthly_credit_usd, cycle_day, purchased, model, endpoint, server, node, env_file, priority, tier, speed_tps, context, where; credentials never go in this file)"
                     ),
                     ));
                 }
@@ -430,6 +440,10 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
                         .ok_or_else(|| err(name, format!("`{k}` must be a number"))),
                 }
             };
+            let label = text_of("label")?;
+            if let Some(l) = &label {
+                check_label(l).map_err(|w| err(name, w))?;
+            }
             let names = crate::adapter_registry::names_text();
             let adapter = match text_of("adapter")?.as_deref() {
                 Some(o) => crate::adapter_registry::lookup(o)
@@ -701,6 +715,7 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
             let sessions = sessions.or((server.is_some() || node.is_some()).then_some(1));
             out.push(Account {
                 name: name.to_string(),
+                label,
                 adapter,
                 billing,
                 sessions,
@@ -728,6 +743,20 @@ pub fn parse_providers(text: &str) -> Result<Vec<Account>, String> {
         return Err("providers.toml: no accounts; add `[provider.<name>]` or delete the file for the default `claude` account".into());
     }
     Ok(out)
+}
+
+/// A label is one line of text, not empty, at most 60 characters.
+fn check_label(l: &str) -> Result<(), String> {
+    if l.trim().is_empty() {
+        return Err("`label` must not be empty".into());
+    }
+    if l.contains(['\n', '\r']) || l.chars().any(char::is_control) {
+        return Err("`label` is one line of text".into());
+    }
+    if l.chars().count() > 60 {
+        return Err("`label` is at most 60 characters".into());
+    }
+    Ok(())
 }
 
 /// An endpoint is an http(s) URL with a host and no login in it.
@@ -790,6 +819,7 @@ pub fn load(config_dir: &Path) -> Result<Vec<Account>, String> {
 
 /// The keys `add` takes besides `name`, in the order they are written.
 const ADD_KEYS: &[&str] = &[
+    "label",
     "adapter",
     "billing",
     "sessions",
@@ -1432,6 +1462,36 @@ mod tests {
         assert!(parse_providers(&t)
             .unwrap_err()
             .contains("monthly_credit_usd"));
+    }
+
+    #[test]
+    fn label_parses_round_trips_through_add_and_defaults_to_the_name() {
+        let f = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let t = add_text(
+            TWO,
+            "c",
+            &f(serde_json::json!({"label": "Claude API", "adapter": "claude", "billing": "api"})),
+        )
+        .unwrap();
+        assert!(t.contains("label = \"Claude API\""), "{t}");
+        let v = parse_providers(&t).unwrap();
+        let c = v.iter().find(|a| a.name == "c").unwrap();
+        assert_eq!(c.label.as_deref(), Some("Claude API"));
+        assert_eq!(c.shown_label(), "Claude API");
+        let a = v.iter().find(|a| a.name == "a").unwrap();
+        assert_eq!((a.label.as_deref(), a.shown_label()), (None, "a"));
+        for bad in ["\"\"", "\"  \"", "\"two\\nlines\"", "3"] {
+            let e = parse_providers(&format!(
+                "[provider.x]\nadapter = \"claude\"\nbilling = \"free\"\nlabel = {bad}\n"
+            ))
+            .unwrap_err();
+            assert!(e.contains("label"), "{bad}: {e}");
+        }
+        let long = "x".repeat(61);
+        assert!(parse_providers(&format!(
+            "[provider.x]\nadapter = \"claude\"\nbilling = \"free\"\nlabel = \"{long}\"\n"
+        ))
+        .is_err());
     }
 
     #[test]
