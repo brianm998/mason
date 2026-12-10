@@ -62,10 +62,87 @@ pub fn format_version(r: &Value) -> String {
     o
 }
 
+/// A 64-bit unsigned field of an API answer, whether it came as a JSON number or as a string:
+/// the protocol's JSON mapping (proto3) sends `uint64` fields as strings (`"input": "6"`), so
+/// `as_u64()` alone reads them as nothing (task 2182).
+///
+/// ```
+/// use serde_json::json;
+/// assert_eq!(mason_pipeline::uint(&json!("6")), Some(6));
+/// assert_eq!(mason_pipeline::uint(&json!(6)), Some(6));
+/// assert_eq!(mason_pipeline::uint(&json!(null)), None);
+/// ```
+pub fn uint(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// The "ran on:" lines of `mason task show`: who ran each step (`step_providers`, one
+/// `TokenLine` each), its tokens, cost and minutes. Empty when no step names an account.
+pub fn ran_on_text(lines: &Value) -> String {
+    let who: Vec<&Value> = lines
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["account"].as_str().is_some_and(|a| !a.is_empty()))
+        .collect();
+    if who.is_empty() {
+        return String::new();
+    }
+    let mut o = String::from("\nran on:\n");
+    for l in who {
+        let n = |k: &str| uint(&l[k]).unwrap_or(0);
+        o.push_str(&format!(
+            "  {:<11} {} ({}), model {}, in {} out {}{}, {:.1} min\n",
+            s(&l["name"]),
+            s(&l["account"]),
+            l["adapterName"]
+                .as_str()
+                .filter(|a| !a.is_empty())
+                .unwrap_or("?"),
+            l["model"]
+                .as_str()
+                .filter(|a| !a.is_empty())
+                .unwrap_or("not reported"),
+            n("input"),
+            n("output"),
+            if l["hasCost"].as_bool() == Some(true) {
+                format!(", ${:.2}", l["costUsd"].as_f64().unwrap_or(0.0))
+            } else {
+                String::new()
+            },
+            n("durationMs") as f64 / 60_000.0
+        ));
+    }
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ran_on_reads_the_string_encoded_numbers_of_the_api() {
+        // As the daemon sends a `TokenLine`: uint64 fields as strings, the cost as a number.
+        let lines = json!([{"name": "develop", "hasInput": true, "input": "1234",
+            "hasOutput": true, "output": "19099", "hasCost": true, "costUsd": 0.7776,
+            "attempts": 1, "account": "prepaid", "adapterName": "claude",
+            "model": "claude-opus", "durationMs": "660000"},
+            {"name": "explore", "account": "", "input": "9"}]);
+        let out = ran_on_text(&lines);
+        assert_eq!(
+            out,
+            "\nran on:\n  develop     prepaid (claude), model claude-opus, in 1234 out 19099, \
+             $0.78, 11.0 min\n"
+        );
+        // Plain numbers read the same.
+        let plain = json!([{"name": "develop", "input": 1234, "output": 19099, "hasCost": true,
+            "costUsd": 0.7776, "account": "prepaid", "adapterName": "claude",
+            "model": "claude-opus", "durationMs": 660000}]);
+        assert_eq!(ran_on_text(&plain), out);
+        assert_eq!(ran_on_text(&json!([])), "");
+    }
 
     #[test]
     fn a_version_answer_reads_in_words() {

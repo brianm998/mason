@@ -5683,16 +5683,29 @@ impl Store {
         })
     }
 
-    /// Store one step attempt's reported figures (one row per attempt key).
+    /// Store one step attempt's reported figures as a single run (part `""`): a second call
+    /// for the same attempt replaces the first. See [`Store::record_usage_part`].
     pub fn record_usage_run(&self, u: UsageRun) -> Result<(), StoreError> {
+        self.record_usage_part("", u)
+    }
+
+    /// Store what one CLI run (`part`, e.g. the step host's id) of a step attempt reported, and
+    /// make the attempt's row in `usage_runs` the sum of all its runs (task 2182). The same run
+    /// stored again (followed anew after a restart) replaces only its own figures, so it is
+    /// never counted twice. A sum is `None` when no run reported that figure; the elapsed time
+    /// is summed too, and the newest run gives the time, model and adapter.
+    pub fn record_usage_part(&self, part: &str, u: UsageRun) -> Result<(), StoreError> {
+        let part = part.to_string();
         self.write(move |c| {
             let n = |x: Option<u64>| x.map(|v| v as i64);
-            c.execute(
-                "INSERT OR REPLACE INTO usage_runs(attempt, task, project, step, account, model, \
-                 input, output, cache_read, cache_create, cost_usd, at, adapter, duration_ms) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO usage_run_parts(attempt, part, task, project, step, account, \
+                 model, input, output, cache_read, cache_create, cost_usd, at, adapter, duration_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 params![
                     u.attempt,
+                    part,
                     u.task as i64,
                     u.project,
                     u.step,
@@ -5708,6 +5721,24 @@ impl Store {
                     u.duration_ms as i64
                 ],
             )?;
+            // SUM over only NULLs is NULL: a figure no run reported stays unreported.
+            tx.execute(
+                "INSERT OR REPLACE INTO usage_runs(attempt, task, project, step, account, model, \
+                 input, output, cache_read, cache_create, cost_usd, at, adapter, duration_ms) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, SUM(input), SUM(output), SUM(cache_read), \
+                 SUM(cache_create), SUM(cost_usd), MAX(at), ?7, SUM(duration_ms) \
+                 FROM usage_run_parts WHERE attempt = ?1",
+                params![
+                    u.attempt,
+                    u.task as i64,
+                    u.project,
+                    u.step,
+                    u.account,
+                    u.model,
+                    u.adapter
+                ],
+            )?;
+            tx.commit()?;
             Ok(())
         })
     }

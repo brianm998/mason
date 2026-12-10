@@ -538,6 +538,11 @@ pub trait SessionHandle: Send {
     fn cancel(&mut self) {
         (self.canceller())()
     }
+    /// The identity of this one CLI run, stable when the same run is followed again after a
+    /// restart (a step host's id, `t7r2-3`). `None` when the adapter has no such identity.
+    fn invocation_id(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

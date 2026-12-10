@@ -173,6 +173,35 @@ impl TokenTotals {
     }
 }
 
+/// What one CLI run of a step reported (task 2182). A step's session may run the CLI several
+/// times (a nudge, a resume, a fresh continuation after a long check); each run's figures are
+/// kept apart so the daemon can record every one, and record one again (a run followed anew
+/// after a restart) without counting it twice.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunUsage {
+    /// The run's own identity: the step host's id (`t7r2-3`) when there is one, else one made
+    /// unique in this process.
+    pub id: String,
+    pub tokens: TokenTotals,
+    /// Wall-clock milliseconds this run took.
+    pub elapsed_ms: u64,
+}
+
+/// An identity for a run whose adapter gives none: unique within this process and, with the
+/// clock, across restarts.
+fn local_run_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!(
+        "local-{}-{ms}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
 /// How full the context window got, in tokens, as the stream reported it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextStats {
@@ -230,6 +259,8 @@ pub struct StepReport {
     pub denied: Vec<Value>,
     /// Wall-clock milliseconds the session ran, summed over its turns (task 1646).
     pub elapsed_ms: u64,
+    /// Each CLI run's own figures, oldest first; `tokens` is their sum (task 2182).
+    pub runs: Vec<RunUsage>,
 }
 
 impl StepReport {
@@ -248,6 +279,7 @@ impl StepReport {
             proposals: vec![],
             denied: vec![],
             elapsed_ms: 0,
+            runs: vec![],
         }
     }
 }
@@ -373,6 +405,11 @@ impl<'a> StepRunner<'a> {
     ) -> StepReport {
         loop {
             r.tokens.invocations += 1;
+            let run_started = std::time::Instant::now();
+            let mut run = RunUsage {
+                id: handle.invocation_id().unwrap_or_else(local_run_id),
+                ..Default::default()
+            };
             let mut live = false;
             let mut go_live = |spec: &SessionSpec| {
                 if !live {
@@ -388,7 +425,8 @@ impl<'a> StepRunner<'a> {
                         if t.output.unwrap_or(0) > 0 {
                             go_live(&spec);
                         }
-                        r.tokens.add(&t)
+                        r.tokens.add(&t);
+                        run.tokens.add(&t);
                     }
                     Some(AgentEvent::Model(m)) => {
                         if let Some(f) = &spec.on_model {
@@ -461,6 +499,9 @@ impl<'a> StepRunner<'a> {
                 }
             };
             r.session_id = handle.session_id().or(r.session_id);
+            run.tokens.invocations = 1;
+            run.elapsed_ms = run_started.elapsed().as_millis() as u64;
+            r.runs.push(run);
             let st = contract.state();
             r.rejections = st.rejections;
             r.progress = st.progress.clone();

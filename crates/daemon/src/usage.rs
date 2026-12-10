@@ -171,17 +171,44 @@ pub struct Attempt<'a> {
     pub elapsed_ms: u64,
 }
 
-/// Keep what one step attempt reported, with the adapter and how long it ran (task 1646).
-/// Nothing reported and no time: no row.
+/// Keep what one step attempt reported, with the adapter and how long it ran (task 1646), as
+/// one run: a second call for the same attempt replaces the first. A step's session that ran
+/// the CLI more than once is kept with [`record_runs`]. Nothing reported and no time: no row.
 pub fn record_tokens(d: &Daemon, who: &Attempt, t: &mason_adapters::runner::TokenTotals) {
+    if store_part(d, who, "", t, who.elapsed_ms) {
+        check_spend(d, who.account);
+    }
+}
+
+/// Keep every CLI run of one attempt apart, each under its own identity, so the attempt's
+/// figures are the sum of its runs and a run stored again (followed anew after a restart)
+/// replaces only itself (task 2182). Then look at the account's budget and credits once.
+pub fn record_runs(d: &Daemon, who: &Attempt, runs: &[mason_adapters::runner::RunUsage]) {
+    let mut any = false;
+    for r in runs {
+        any |= store_part(d, who, &r.id, &r.tokens, r.elapsed_ms);
+    }
+    if any {
+        check_spend(d, who.account);
+    }
+}
+
+/// Store one run's figures; false when it reported nothing and took no time.
+fn store_part(
+    d: &Daemon,
+    who: &Attempt,
+    part: &str,
+    t: &mason_adapters::runner::TokenTotals,
+    elapsed_ms: u64,
+) -> bool {
     if t.input.is_none()
         && t.output.is_none()
         && t.cache_read.is_none()
         && t.cache_create.is_none()
         && t.cost_usd.is_none()
-        && who.elapsed_ms == 0
+        && elapsed_ms == 0
     {
-        return;
+        return false;
     }
     let row = UsageRun {
         attempt: who.key.into(),
@@ -197,14 +224,18 @@ pub fn record_tokens(d: &Daemon, who: &Attempt, t: &mason_adapters::runner::Toke
         cost_usd: t.cost_usd,
         at: now_secs(),
         adapter: who.adapter.into(),
-        duration_ms: who.elapsed_ms,
+        duration_ms: elapsed_ms,
     };
-    if let Err(e) = d.store.record_usage_run(row) {
+    if let Err(e) = d.store.record_usage_part(part, row) {
         tracing::warn!(task = who.task, "cannot store the step's tokens: {e}");
     }
-    // An api account's spend may have reached its budget, a credits account's its amount.
-    crate::holds::check_budget(d, who.account);
-    crate::holds::check_credits(d, who.account);
+    true
+}
+
+/// An api account's spend may have reached its budget, a credits account's its amount.
+fn check_spend(d: &Daemon, account: &str) {
+    crate::holds::check_budget(d, account);
+    crate::holds::check_credits(d, account);
 }
 
 // ---- the view ----

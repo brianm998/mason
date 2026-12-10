@@ -7667,7 +7667,13 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
             adapter,
             elapsed_ms: report.elapsed_ms,
         };
-        crate::usage::record_tokens(&c.d, &who, &report.tokens);
+        // Each CLI run apart (task 2182): a session resumed or continued afresh under this
+        // key adds to what it already recorded, and a run followed again replaces itself.
+        if report.runs.is_empty() {
+            crate::usage::record_tokens(&c.d, &who, &report.tokens);
+        } else {
+            crate::usage::record_runs(&c.d, &who, &report.runs);
+        }
         let session = report.session_id.as_deref().unwrap_or_default();
         crate::context::record(&c.d, &who, c.run.0, session, &report.context);
     }

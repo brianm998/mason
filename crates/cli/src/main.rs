@@ -4413,39 +4413,7 @@ fn main() {
                                 .unwrap_or_default()
                         );
                     }
-                    let who: Vec<&Value> = t["step_providers"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|l| l["account"].as_str().is_some_and(|a| !a.is_empty()))
-                        .collect();
-                    if !who.is_empty() {
-                        println!("\nran on:");
-                        for l in who {
-                            let n = |k: &str| l[k].as_u64().unwrap_or(0);
-                            println!(
-                                "  {:<11} {} ({}), model {}, in {} out {}{}, {:.1} min",
-                                l["name"].as_str().unwrap_or("?"),
-                                l["account"].as_str().unwrap_or("?"),
-                                l["adapterName"]
-                                    .as_str()
-                                    .filter(|a| !a.is_empty())
-                                    .unwrap_or("?"),
-                                l["model"]
-                                    .as_str()
-                                    .filter(|a| !a.is_empty())
-                                    .unwrap_or("not reported"),
-                                n("input"),
-                                n("output"),
-                                if l["hasCost"].as_bool() == Some(true) {
-                                    format!(", ${:.2}", l["costUsd"].as_f64().unwrap_or(0.0))
-                                } else {
-                                    String::new()
-                                },
-                                n("durationMs") as f64 / 60_000.0
-                            );
-                        }
-                    }
+                    print!("{}", mason_pipeline::ran_on_text(&t["step_providers"]));
                 }
                 "progress" => {
                     let id = task_id(&mut a);
@@ -5755,11 +5723,7 @@ fn tokens_text(t: &Value, out: &mut String) {
         }
         out.push_str(&format!("    {title}:\n"));
         for l in lines {
-            let n = |k: &str| {
-                l[k].as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or(l[k].as_u64())
-            };
+            let n = |k: &str| mason_pipeline::uint(&l[k]);
             let mut parts = vec![];
             for (label, k) in [
                 ("in", "input"),
@@ -5807,7 +5771,7 @@ fn provider_stats_text(r: &Value) -> String {
     let days = r["days"].as_u64().unwrap_or(0);
     let mut out = format!("Measured on MASON's own steps over the last {days} days:\n");
     for p in r["providers"].as_array().into_iter().flatten() {
-        let n = |k: &str| p[k].as_u64().unwrap_or(0);
+        let n = |k: &str| mason_pipeline::uint(&p[k]).unwrap_or(0);
         let on = |k: &str| p[k].as_bool() == Some(true);
         let speed = p["speedTps"].as_f64().unwrap_or(0.0);
         out.push_str(&format!(
