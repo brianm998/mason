@@ -36,7 +36,7 @@ struct LandedPage: View {
             HStack {
                 Text("Landed").font(theme.title())
                 Spacer(minLength: 0)
-                TaskCardSizeControls(model: model, view: TaskCardGrid.landedView, fallback: TaskCardGrid.landedDefault, idPrefix: "cards:landed")
+                TaskCardSizeControls(model: model, view: TaskCardGrid.landedView, idPrefix: "cards:landed", fallback: TaskCardGrid.landedDefault)
             }
             .padding([.horizontal, .top], theme.spacingLarge)
             if let l = model.landed {

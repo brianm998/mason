@@ -1526,7 +1526,7 @@ struct StageRows: View {
         let view = TaskCardGrid.sectionView(name)
         let size = model.taskCardSize(view: view, fallback: TaskCardGrid.sectionDefault)
         section(MonitorModel.sectionTitle(name), theme: theme, state: name, trailing: AnyView(
-            TaskCardSizeControls(model: model, view: view, fallback: TaskCardGrid.sectionDefault, idPrefix: "cards:\(name)")
+            TaskCardSizeControls(model: model, view: view, idPrefix: "cards:\(name)", fallback: TaskCardGrid.sectionDefault)
         )) {
             if name == "testing", !rows.isEmpty {
                 Button(model.skipAllLabel(rows) ?? "Skip testing for all") { model.skipAllTests(rows) }
