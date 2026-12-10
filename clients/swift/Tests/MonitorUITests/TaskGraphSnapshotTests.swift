@@ -237,10 +237,10 @@ final class TaskGraphScaleSnapshotTests: XCTestCase {
     }
 
     /// Rows of a card's text area (right of the dot column) that hold the page background colour.
-    private func textRows(scale: Double) throws -> Int {
+    private func textRows(size: TaskCardSize) throws -> Int {
         let v = fixture()
-        let g = TaskGraphGeometry(v, scale: scale)
-        let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, scale: scale).background(Color.white)))
+        let g = TaskGraphGeometry(v, size: size)
+        let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, size: size).background(Color.white)))
         let r = g.cardRect(slot: 0, lane: 0)
         var rows = 0
         for y in Int(r.minY + 20)..<Int(r.maxY - 2) {
@@ -279,8 +279,8 @@ final class TaskGraphScaleSnapshotTests: XCTestCase {
     }
 
     func testALargerCardShowsTheTitleOnMoreLines() throws {
-        let one = try textRows(scale: 1), two = try textRows(scale: 2)
-        XCTAssertGreaterThan(two, one + 8, "at scale 2 the title wraps (\(one) rows at 1, \(two) at 2)")
+        let one = try textRows(size: .s), two = try textRows(size: .l)
+        XCTAssertGreaterThan(two, one + 8, "at L the title wraps (\(one) rows at S, \(two) at L)")
     }
 
     func testEdgesStayBehindCardsInBothOrientations() throws {
