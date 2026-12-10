@@ -82,7 +82,15 @@ public final class MonitorModel {
     public var releaseCleanupList: [String]?
     /// What the last cleanup said.
     public var releaseCleanupResult: String?
-    public var usage: UsageView?
+    public var usage: UsageView? {
+        didSet {
+            // Task 2180: kept apart so rows redraw on a change of count, not on every usage update.
+            let n = usage?.providers.count ?? 0
+            if accountCount != n { accountCount = n }
+        }
+    }
+    /// How many LLM accounts the daemon knows; task rows name their account only when it is 2 or more.
+    public private(set) var accountCount = 0
     public var editor: EditorView?
     public var health: HealthSnapshot?
     public var introspection: IntrospectionSnapshot?

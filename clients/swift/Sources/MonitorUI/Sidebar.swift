@@ -70,6 +70,7 @@ struct SidebarPane: View {
             RowView(
                 row: r, selected: model.page == .task(r.id), canAct: model.canAct, clock: model.live, store: model.progress,
                 approving: model.pendingLabel(task: r.id, action: "approve"), busy: model.isBusy(task: r.id),
+                account: ProviderCards.accountLabel(r, accounts: model.accountCount),
                 go: { [model] p in model.go(p) }, approve: { [model] id in model.approve(id) }
             ).equatable()
         case .rule: Divider().padding(.vertical, theme.spacing)
@@ -244,12 +245,15 @@ struct RowView: View, Equatable {
     /// Task #522: what the row's Approve says while its command is pending (nil: nothing pending).
     var approving: String? = nil
     var busy = false
+    /// Task 2180: the account the task runs on, set only when there is more than one account.
+    var account: String? = nil
     let go: (Page) -> Void
     let approve: (UInt64) -> Void
 
     /// Rows are redrawn only when what they show changes; the closures and the clock do not count.
     static func == (a: RowView, b: RowView) -> Bool {
         a.row == b.row && a.selected == b.selected && a.canAct == b.canAct && a.approving == b.approving && a.busy == b.busy
+            && a.account == b.account
             && a.clock === b.clock && a.store === b.store
     }
 
@@ -274,6 +278,10 @@ struct RowView: View, Equatable {
                     if let mark = MonitorModel.runOnMarker(row) {
                         Text(mark).font(theme.small()).foregroundStyle(theme.muted)
                             .accessibilityIdentifier("row:\(row.id):run-on")
+                    }
+                    if let account {
+                        Text(account).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
+                            .accessibilityIdentifier("row:\(row.id):account")
                     }
                     if !row.proposal.isEmpty {
                         Text(row.proposal).font(theme.small()).foregroundStyle(theme.muted)

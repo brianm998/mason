@@ -11,7 +11,7 @@ struct ProvidersPage: View {
     @Bindable var model: MonitorModel
     var compact = false
 
-    var cards: [ProviderCard] { ProviderCards.ordered(model.usage?.providers ?? []) }
+    var cards: [ProviderCard] { ProviderCards.ordered(model.usage?.providers ?? [], now: model.daemonNow()) }
 
     var waits: [ProviderWaitRow] {
         ProviderCards.waits((model.sidebar?.sections ?? []).flatMap(\.rows))
@@ -123,6 +123,12 @@ struct ProviderCardView: View {
                 .foregroundStyle(card.availability == .accepting ? theme.ok : theme.attention)
                 .accessibilityIdentifier("providers:availability:\(card.name)")
             Text(card.sessions).font(theme.small()).foregroundStyle(theme.muted)
+            // Task 2180: the tasks on this account now, outside the disclosure so they show unexpanded.
+            ForEach(card.serving) { s in
+                TaskLink(title: s.text, font: theme.small()) { model.go(.task(s.task)) }
+                    .opacity(s.waiting ? 0.55 : 1)
+                    .accessibilityIdentifier("providers:serving:\(card.name):\(s.task)")
+            }
             if let s = status {
                 DisclosureGroup("Usage details", isExpanded: $expanded) { UsageAccount(p: s) }
             }

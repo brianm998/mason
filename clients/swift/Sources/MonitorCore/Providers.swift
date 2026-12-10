@@ -27,8 +27,11 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
     public var sessions: String
     public var paused: Bool
     public var priority: Int?
+    /// One line per task on the account now (task 2180): running ones, then those waiting at its gate.
+    public var serving: [ProviderServingLine]
 
-    public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current) {
+    /// `now` is epoch ms (the daemon's clock), for how long each serving task has been on it.
+    public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current, now: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) {
         name = p.name
         let adapter = p.adapterName.isEmpty ? p.adapter : p.adapterName
         adapterModel = p.model.isEmpty ? adapter : "\(adapter) · \(p.model)"
@@ -44,6 +47,7 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         sessions = "\(p.sessionsUsed) of \(p.sessionsLimit) sessions"
         paused = a == .paused
         priority = p.hasPriority_p ? Int(p.priority) : nil
+        serving = p.serving.map { ProviderServingLine($0, now: now) }
     }
 
     public static func category(billing: String, overage: String) -> String {
@@ -92,6 +96,26 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
     }
 }
 
+/// One task an account is serving, as its card lists it: "#12 develop · mason · sonnet · 6 min";
+/// a task admitted but not yet past the account's gate ends "· waiting at the gate" and is muted.
+public struct ProviderServingLine: Equatable, Sendable, Identifiable {
+    public var id: UInt64 { task }
+    public var task: UInt64
+    public var text: String
+    public var waiting: Bool
+
+    public init(_ t: Mason_V1_ProviderTask, now: UInt64) {
+        task = t.task
+        waiting = t.waiting
+        var parts = ["#\(t.task)\(t.step.isEmpty ? "" : " \(t.step)")"]
+        if !t.project.isEmpty { parts.append(t.project) }
+        if !t.model.isEmpty { parts.append(t.model) }
+        if t.sinceMs > 0 { parts.append(Format.duration(ms: now > t.sinceMs ? now - t.sinceMs : 0)) }
+        if t.waiting { parts.append("waiting at the gate") }
+        text = parts.joined(separator: " · ")
+    }
+}
+
 /// A task that waits at an account's limit, as the Providers screen lists it.
 public struct ProviderWaitRow: Equatable, Sendable, Identifiable {
     public var id: UInt64 { task }
@@ -104,8 +128,9 @@ public struct ProviderWaitRow: Equatable, Sendable, Identifiable {
 
 public enum ProviderCards {
     /// The cards in the owner's priority order (those with no priority last, in the daemon's order).
-    public static func ordered(_ ps: [Mason_V1_ProviderStatus], timeZone: TimeZone = .current) -> [ProviderCard] {
-        let cards = ps.map { ProviderCard($0, timeZone: timeZone) }
+    public static func ordered(_ ps: [Mason_V1_ProviderStatus], timeZone: TimeZone = .current,
+                               now: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) -> [ProviderCard] {
+        let cards = ps.map { ProviderCard($0, timeZone: timeZone, now: now) }
         let indexed = Array(cards.enumerated())
         return indexed.sorted { a, b in
             switch (a.element.priority, b.element.priority) {
@@ -138,6 +163,12 @@ public enum ProviderCards {
             let account = String(w[w.index(w.startIndex, offsetBy: "waiting for ".count)..<end.lowerBound])
             return ProviderWaitRow(task: r.id, title: r.title, account: account, text: w)
         }
+    }
+
+    /// The account a task row shows (task 2180): its `account`, only when it has one and the
+    /// daemon knows more than one account; with a single account the row stays as it was.
+    public static func accountLabel(_ r: Mason_V1_TaskRow, accounts: Int) -> String? {
+        r.account.isEmpty || accounts < 2 ? nil : r.account
     }
 
     public static func otherPolicy(_ p: String) -> String { p == "speed" ? "spending" : "speed" }

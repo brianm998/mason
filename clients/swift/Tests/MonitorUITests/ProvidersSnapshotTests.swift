@@ -45,4 +45,35 @@ final class ProvidersSnapshotTests: XCTestCase {
         XCTAssertNotNil(empty)
         XCTAssertNotEqual(empty, chosen)
     }
+
+    // Task 2180: the serving lines are drawn on the card without expanding it.
+    func testServingLinesDrawOnTheCard() {
+        let model = MonitorModel()
+        var p = Mason_V1_ProviderStatus()
+        p.name = "claude"; p.adapterName = "claude"; p.billing = "subscription"; p.availability = "accepting"
+        guard let bare = render(ProviderCardView(model: model, card: ProviderCard(p, now: 400_000))) else { return XCTFail("bare card") }
+        var t = Mason_V1_ProviderTask()
+        t.task = 12; t.project = "mason"; t.step = "develop"; t.model = "sonnet"; t.sinceMs = 40_000
+        p.serving = [t]
+        guard let busy = render(ProviderCardView(model: model, card: ProviderCard(p, now: 400_000))) else { return XCTFail("busy card") }
+        XCTAssertNotEqual(bare, busy)
+    }
+
+    // Task 2180: a row with an account label draws differently from one without; the label
+    // takes part in the row's equality so a change redraws it.
+    func testRowAccountLabelDraws() {
+        let model = MonitorModel()
+        var r = TaskRow()
+        r.id = 7; r.key = "#7"; r.title = "Fix"; r.project = "mason"; r.state = "running"; r.account = "claude_api_key"
+        func row(_ account: String?) -> RowView {
+            RowView(row: r, selected: false, canAct: false, clock: model.live, store: model.progress,
+                    account: account, go: { _ in }, approve: { _ in })
+        }
+        XCTAssertFalse(row(nil) == row("claude_api_key"))
+        XCTAssertTrue(row("claude_api_key") == row("claude_api_key"))
+        let plain = render(row(nil).frame(width: 300, height: 120, alignment: .top))
+        let labelled = render(row("claude_api_key").frame(width: 300, height: 120, alignment: .top))
+        XCTAssertNotNil(plain)
+        XCTAssertNotEqual(plain, labelled)
+    }
 }
