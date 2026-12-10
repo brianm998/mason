@@ -696,6 +696,16 @@ mod report_time {
     }
 
     #[test]
+    fn a_doc_test_line_is_not_recorded_under_its_items_path() {
+        // s2308: the doc test keeps its whole name, so it is not mistaken for a test `a::b`.
+        let r = regex_lines("test src/lib.rs - a::b (line 3) ... FAILED\n", &suite()).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].name, "src/lib.rs - a::b (line 3)");
+        assert!(matches!(r[0].status, Status::Fail(_)));
+        assert!(!r.iter().any(|c| c.name == "a::b"));
+    }
+
+    #[test]
     fn a_world_wait_line_is_subtracted_from_that_tests_time_only() {
         let log = "mason-world-wait 600000 a::b\ntest a::b ... ok <600.500s>\n\
                    test a::c ... ok <1.000s>\nmason-world-wait 5 a::zzz\n";

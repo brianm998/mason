@@ -284,7 +284,11 @@ fn other_test_failure(l: &str) -> Option<String> {
 pub fn signatures(log: &str) -> Vec<String> {
     let mut v: BTreeSet<String> = BTreeSet::new();
     let lines: Vec<String> = log.lines().map(clean_line).collect();
+    let mut block = false;
     for (n, l) in lines.iter().enumerate() {
+        if in_captured_block(&mut block, l) {
+            continue;
+        }
         if let Some(i) = l.find("FAILED: scripts/exit/") {
             let rest = &l[i + "FAILED: ".len()..];
             if let Some(w) = rest.split_whitespace().next() {
@@ -330,6 +334,22 @@ pub fn signatures(log: &str) -> Vec<String> {
         }
     }
     v.into_iter().collect()
+}
+
+/// Tracks libtest's `---- NAME stdout ----` blocks, as `CapturedBlock` in mason-testing does:
+/// what a failing test printed is its own output (often fixture text such as
+/// `test a::b ... FAILED`), not a result. A block runs until `failures:`, the next `---- `
+/// header or `test result:`. True when `l` is inside a block or is its header.
+fn in_captured_block(open: &mut bool, l: &str) -> bool {
+    let t = l.trim();
+    if t.starts_with("---- ") && t.ends_with(" stdout ----") {
+        *open = true;
+        return true;
+    }
+    if *open && (t == "failures:" || t.starts_with("---- ") || t.starts_with("test result:")) {
+        *open = false;
+    }
+    *open
 }
 
 /// A signature as a person says it: `scripts/exit/s486.sh` is `s486`.
@@ -2735,6 +2755,34 @@ mod tests {
         assert!(
             signatures("error: could not compile `a` (lib) due to 1 previous error\n").is_empty()
         );
+    }
+
+    #[test]
+    fn signatures_skip_a_failing_tests_captured_output() {
+        // s2308: a test that echoes fixture text `test a::b ... FAILED` must not name `a::b`.
+        let log = "2026-12-03T10:00:00.0000000Z test real::one ... FAILED\n\
+                   test real::two ... ok\n\n\
+                   failures:\n\n\
+                   ---- real::one stdout ----\n\
+                   test a::b ... FAILED\n\
+                   error: test failed, to rerun pass '-p fixture --lib'\n\
+                   thread 'real::one' panicked at x.rs:1:1:\nboom\n\n\
+                   ---- real::three stdout ----\n\
+                   test a::c ... FAILED\n\n\
+                   failures:\n    real::one\n\n\
+                   test result: FAILED. 1 passed; 1 failed\n\
+                   test real::four ... FAILED\n\
+                   error: test failed, to rerun pass '-p mason-core --lib'\n";
+        assert_eq!(
+            signatures(log),
+            vec![
+                "-p mason-core --lib".to_string(),
+                "real::four".to_string(),
+                "real::one".to_string(),
+            ]
+        );
+        // A doc test line has a space in its name and is not taken as `a::b`.
+        assert!(signatures("test src/lib.rs - a::b (line 3) ... FAILED\n").is_empty());
     }
 
     #[test]
