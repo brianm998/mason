@@ -276,14 +276,19 @@ fn refusal((_, j): (axum::http::StatusCode, axum::Json<Value>)) -> String {
         .to_string()
 }
 
-/// Selfguard's check for a setup filing: the open-task and step limits and the rollback cooldown
-/// hold it as they hold any agent's, but the week's count is left out, as for the health
-/// session. The owner opened this session from the Releases page, is in the chat, and asks for
-/// these filings; a setup files a handful of tasks, once. Counting them against the week's
-/// allowance for agents left the setup unable to do its one job once other agents had filed
-/// a busy week's worth.
+/// Selfguard's check for a setup filing: the open-task limit and the rollback cooldown hold it
+/// as they hold any agent's, but the week's count and the period's step count are left out. The
+/// owner opened this session from the Releases page, is in the chat, and asks for these filings;
+/// a setup files a handful of tasks, once. Those two counts measure how much the other agents
+/// have been doing, so on a busy day or week they left the setup unable to do its one job.
 fn filing_guard(d: &Daemon, pid: ProjectId) -> Result<(), String> {
-    crate::selfguard::check_filing_health(d, pid)
+    let Some(cfg) = d.project(pid).and_then(|p| p.self_cfg.clone()) else {
+        return Ok(());
+    };
+    let mut u = crate::selfguard::usage(d, pid, &cfg, now_ms());
+    u.status.week = 0;
+    u.status.steps = 0;
+    crate::selfguard::check_as(&u.status, u.yours, &cfg, TrustSource::OwnerAgent)
 }
 
 /// `file_task` from the session's agent: a code task, through the path `mason task add` takes
