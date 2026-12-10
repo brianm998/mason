@@ -52,8 +52,9 @@ final class TaskGraphCardFitRenderTests: XCTestCase {
         var frames: [String: NSRect] = [:]
         func walk(_ e: Any, _ depth: Int) {
             guard depth < 40, let p = e as? NSAccessibilityProtocol else { return }
-            if let id = p.accessibilityIdentifier?(), id.hasPrefix("graph:"), let f = p.accessibilityFrame?() { frames[id] = f }
-            for c in p.accessibilityChildren?() ?? [] { walk(c, depth + 1) }
+            let id = p.accessibilityIdentifier()
+            if id.hasPrefix("graph:") { frames[id] = p.accessibilityFrame() }
+            for c in p.accessibilityChildren() ?? [] { walk(c, depth + 1) }
         }
         walk(host, 0)
         let area = window.convertToScreen(host.convert(host.bounds, to: nil))
