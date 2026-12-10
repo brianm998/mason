@@ -837,7 +837,7 @@ fun MascotPicture(id: String, size: androidx.compose.ui.unit.Dp, modifier: Modif
     androidx.compose.foundation.Image(bmp, contentDescription = null, modifier = modifier.size(size))
 }
 
-/** "Landing now" (in a batch) above "Queued", one line per task. */
+/** "Landing now" (in a batch) above "Queued", one S task card per task (#2223). */
 @Composable
 internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>, batches: List<mason.v1.BatchLine>) {
     val theme = LocalTheme.current
@@ -855,26 +855,15 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
                 Text(why, style = theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
             }
             grp.members.forEach { i ->
-                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.padding(start = theme.spacingLarge)) {
-                    Link(landingItemText(i)) { model.go(Page.Task(i.task)) }
-                    LandNowButton(model, LandNowTarget.Task(i.task), model.canLandNow(i))
-                }
+                Box(Modifier.padding(start = theme.spacingLarge)) { LandingTaskCard(model, i, TaskCardSize.S) }
             }
         }
-        layout.loose.forEach { i ->
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-                Link(landingItemText(i)) { model.go(Page.Task(i.task)) }
-                LandNowButton(model, LandNowTarget.Task(i.task), model.canLandNow(i))
-            }
-        }
+        layout.loose.forEach { i -> LandingTaskCard(model, i, TaskCardSize.S) }
     }
     if (g.second.isNotEmpty()) {
         Text("Queued", style = theme.body(color = theme.muted))
         g.second.forEach { i ->
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.padding(start = theme.spacingLarge)) {
-                Link(landingItemText(i)) { model.go(Page.Task(i.task)) }
-                LandNowButton(model, LandNowTarget.Task(i.task), model.canLandNow(i))
-            }
+            Box(Modifier.padding(start = theme.spacingLarge)) { LandingTaskCard(model, i, TaskCardSize.S) }
         }
     }
 }
