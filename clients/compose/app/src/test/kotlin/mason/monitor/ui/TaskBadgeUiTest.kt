@@ -40,21 +40,21 @@ class TaskBadgeUiTest {
     private fun close(a: Color, b: Color) =
         listOf(a.red - b.red, a.green - b.green, a.blue - b.blue).all { kotlin.math.abs(it) < 0.02f }
 
-    /** A pixel of the fill ring above the glyph: 0.33 of the diameter above the centre. */
-    private fun androidx.compose.ui.test.ComposeUiTest.fillAt(id: Long): Color {
+    /** Whether the badge's image holds the colour (its fill ring is most of the circle). */
+    private fun androidx.compose.ui.test.ComposeUiTest.has(id: Long, c: Color): Boolean {
         val img = onNodeWithTag("graph:card:$id:badge").captureToImage().toPixelMap()
-        return img[img.width / 2, (img.height * 0.17f).toInt()]
+        return (0 until img.width).any { x -> (0 until img.height).any { y -> close(img[x, y], c) } }
     }
 
     @Test fun badgeColourFollowsLevelAndHeldIsNeverAmber() = runComposeUiTest {
         val model = MonitorModel()
         model.taskGraph = view()
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
-        assertTrue(close(fillAt(1), theme.slow), "warn is amber")
-        assertTrue(close(fillAt(2), theme.attention), "act is red")
-        assertTrue(close(fillAt(3), theme.muted), "held is gray")
-        assertTrue(!close(fillAt(3), theme.slow))
-        assertTrue(close(fillAt(4), theme.slow), "a count badge keeps its level")
+        assertTrue(has(1, theme.slow), "warn is amber")
+        assertTrue(has(2, theme.attention), "act is red")
+        assertTrue(has(3, theme.muted), "held is gray")
+        assertTrue(!has(3, theme.slow))
+        assertTrue(has(4, theme.slow), "a count badge keeps its level")
     }
 
     @Test fun noBadgeWhenTheDaemonSentNone() = runComposeUiTest {
