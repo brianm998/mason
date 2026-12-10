@@ -802,6 +802,7 @@ compose = "todo"
 compose_reason = "The Compose task that follows task 2219 moves the stage pages and the Landed page onto the shared card"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no stage pages yet"
+platform_reason = "Temporary: the Compose task that follows task 2219 moves the Compose stage pages and Landed page onto the shared card"
 
 [feature.queue-hold-banner]
 description = "One line at the top of home when most waiting work is held by one thing: an exclusive request (named, with where it came from and how long it has waited, and what it waits for), one gate (CPU, syspolicyd, the build disk, memory, the disk floor), or a test that is red on the base for many tasks; with the number of tasks behind it (s527)"
