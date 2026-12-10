@@ -98,7 +98,7 @@ pub const HEALTH_ACTIONS: [&str; 5] = [
 /// tree. They have no side effects.
 pub const STATE_TOOLS: [&str; 3] = ["task_state", "batch_state", "node_state"];
 
-pub const ALL_TOOLS: [&str; 32] = [
+pub const ALL_TOOLS: [&str; 33] = [
     "submit_blame",
     "submit_challenge",
     "submit_brief",
