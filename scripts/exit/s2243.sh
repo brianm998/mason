@@ -6,8 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 grep -q '^Summary: ' docs/stages/s2243.md
 cargo build -q -p mason-pipeline
-bin="$PWD/target/debug"
-[ -n "${CARGO_TARGET_DIR:-}" ] && bin="$CARGO_TARGET_DIR/debug"
+bin="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 proj="$root/proj"
@@ -34,9 +33,9 @@ hook() {
   printf '{"tool_name":"Bash","cwd":"%s","tool_input":{"command":"%s"}}' "$proj" "$1" |
     CLAUDE_PROJECT_DIR="$proj" m hook bash
 }
-hook "just build x" | grep -q -- '--needs compile .*signed just build x'
-hook "just test" | grep -q -- '--needs test-suite .*signed just test'
-hook "xcodebuild test -scheme AppUITests" | grep -q '"permissionDecision":"deny"'
-[ -z "$(hook 'ls')" ]
-m doctor 2>&1 | grep -q 'registers a Bash hook other than'
+out=$(hook "just build x"); grep -q -- '--needs compile .*signed just build x' <<<"$out"
+out=$(hook "just test"); grep -q -- '--needs test-suite .*signed just test' <<<"$out"
+out=$(hook "xcodebuild test -scheme AppUITests"); grep -q '"permissionDecision":"deny"' <<<"$out"
+out=$(hook "ls"); [ -z "$out" ]
+out=$(m doctor 2>&1 || true); grep -q 'registers a Bash hook other than' <<<"$out" || { echo "$out"; exit 1; }
 echo "s2243 OK"

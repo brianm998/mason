@@ -1249,7 +1249,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             cmd,
-            "mason run --needs compile --origin hook -- bash -c 'cargo test -p x'"
+            "mason run --needs test-suite --origin hook -- bash -c 'cargo test -p x'"
         );
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");
         let quoted = hook_bash(&input("make it's"), "compile", "mason").unwrap();

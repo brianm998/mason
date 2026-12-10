@@ -349,7 +349,7 @@ pub fn foreign_bash_hooks(settings: &str) -> Vec<String> {
         }
         for h in entry["hooks"].as_array().into_iter().flatten() {
             if let Some(c) = h["command"].as_str() {
-                if !c.contains("mason hook bash") && !c.contains("mason hook guard") {
+                if !c.contains("hook bash") && !c.contains("hook guard") {
                     out.push(c.to_string());
                 }
             }
