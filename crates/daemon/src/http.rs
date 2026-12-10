@@ -5630,6 +5630,49 @@ async fn review_run(Shared(d): Shared<Arc<Daemon>>, headers: axum::http::HeaderM
     ))
 }
 
+/// `mason check --explain` (#2203): the suites the test step selects for a worktree's diff, each
+/// with its reason. Runs nothing.
+async fn check_explain(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let r =
+        crate::checkcmd::Request::from_json(&b).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::checkcmd::resolve(&d2, &r).map(|r| crate::checkcmd::explain_json(&r)))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(v))
+}
+
+/// `mason check` (#2203): start running the selected suites; the run is polled with
+/// `/check/poll`.
+async fn check_run(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let r =
+        crate::checkcmd::Request::from_json(&b).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let d2 = d.clone();
+    let (id, explain) = d
+        .pool
+        .run(move || crate::checkcmd::resolve(&d2, &r).map(|r| crate::checkcmd::start(&d2, r)))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"id": id, "explain": explain})))
+}
+
+/// A `mason check` run's lines from `since` on, its verdicts so far and whether it is over.
+async fn check_poll(Json(b): Json<Value>) -> Res {
+    let id = b["id"].as_u64().unwrap_or(0);
+    let since = b["since"].as_u64().unwrap_or(0) as usize;
+    let job = crate::checkcmd::job(id).ok_or_else(|| {
+        fail(
+            StatusCode::NOT_FOUND,
+            format!("no mason check run {id} in this daemon (it restarted, or the run is old)"),
+        )
+    })?;
+    Ok(Json(job.poll(since)))
+}
+
 /// Run a recurring job now: `introspect`, `review` or `<project>/<schedule>`.
 async fn schedule_run(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6618,6 +6661,9 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/report", get(report))
         .route("/schedules", get(schedules_list))
         .route("/schedules/run", post(schedule_run))
+        .route("/check/explain", post(check_explain))
+        .route("/check/run", post(check_run))
+        .route("/check/poll", post(check_poll))
         .route("/review", get(review_get).post(review_set))
         .route("/review/run", post(review_run))
         .route("/triage", get(triage_list))

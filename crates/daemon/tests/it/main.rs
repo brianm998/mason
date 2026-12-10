@@ -122,6 +122,7 @@ mod live_tokens;
 mod llm_policy;
 mod local_model;
 mod log_plain;
+mod mason_check;
 mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
