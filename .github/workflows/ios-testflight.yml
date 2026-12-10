@@ -1,19 +1,31 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: iOS TestFlight
 
-# Archives the universal iOS app from clients/swift and uploads it to TestFlight.
-# Without the App Store Connect secrets (a fork, or before the owner adds them) it builds
-# unsigned for the simulator, uploads nothing, and says so in a warning.
+# Uploads the universal iOS app from clients/swift to TestFlight once per MASON build: a pushed
+# tag vX.Y.Z-B, or a manual run. The build number B is MASON's, never the run number.
+# dry_run archives and exports without uploading. Nothing goes to App Store review.
 on:
   push:
-    branches: [develop]
-    paths:
-      - "clients/swift/**"
+    tags: ["v*.*.*-*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Marketing version X.Y.Z (must equal Cargo.toml)"
+        required: true
+        type: string
+      build:
+        description: "MASON build number"
+        required: true
+        type: string
+      dry_run:
+        description: "Archive and export only, upload nothing"
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
-  group: testflight
-  cancel-in-progress: true
+  group: testflight-${{ github.ref }}-${{ inputs.build }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -29,7 +41,37 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
     steps:
+      - name: Check the signing inputs
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$ASC_KEY_ID" ] || missing="$missing ASC_KEY_ID"
+          [ -n "$ASC_ISSUER_ID" ] || missing="$missing ASC_ISSUER_ID"
+          [ -n "$ASC_KEY_P8" ] || missing="$missing ASC_KEY_P8"
+          [ -n "$APPLE_TEAM_ID" ] || missing="$missing APPLE_TEAM_ID"
+          [ -n "$IOS_BUNDLE_ID" ] || missing="$missing IOS_BUNDLE_ID"
+          if [ -n "$missing" ]; then
+            for n in $missing; do echo "::error::missing: $n"; done
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Version and build
+        id: ver
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_BUILD: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "push" ]; then tag="$REF_NAME"; else tag="v${IN_VERSION}-${IN_BUILD}"; fi
+          short=$(bash scripts/release-version.sh "$tag")
+          build=$(bash scripts/release-version.sh --build "$tag")
+          test -n "$build" || { echo "::error::tag $tag has no build number" >&2; exit 1; }
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "MARKETING_VERSION=$short CURRENT_PROJECT_VERSION=$build"
       - uses: ./.github/actions/ios-setup
       - name: Decide signed or unsigned
         id: mode
@@ -40,20 +82,12 @@ jobs:
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::App Store Connect secrets or IOS_BUNDLE_ID are absent: building UNSIGNED for the simulator, nothing is uploaded to TestFlight."
+            echo "::warning::Signing inputs are absent: this dry run builds UNSIGNED for the simulator, nothing is uploaded."
           fi
-      - name: Versions
-        id: ver
-        run: |
-          set -euo pipefail
-          v=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p;}' Cargo.toml | head -n1)
-          test -n "$v" || { echo "no workspace version in Cargo.toml" >&2; exit 1; }
-          echo "short=$v" >> "$GITHUB_OUTPUT"
-          echo "MARKETING_VERSION=$v CURRENT_PROJECT_VERSION=${{ github.run_number }}"
-      - name: Unsigned build (no secrets)
+      - name: Unsigned build (dry run without secrets)
         if: steps.mode.outputs.signed != 'true'
         working-directory: clients/swift
-        run: make ios IOS_SETTINGS="MARKETING_VERSION=${{ steps.ver.outputs.short }} CURRENT_PROJECT_VERSION=${{ github.run_number }}"
+        run: make ios IOS_SETTINGS="MARKETING_VERSION=${{ steps.ver.outputs.short }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.build }}"
       - name: Write the API key
         if: steps.mode.outputs.signed == 'true'
         run: |
@@ -81,11 +115,37 @@ jobs:
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             MASON_IOS_BUNDLE_ID="$IOS_BUNDLE_ID" \
             MARKETING_VERSION="${{ steps.ver.outputs.short }}" \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}"
-      - name: Export and upload to TestFlight
-        if: steps.mode.outputs.signed == 'true'
+            CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build }}"
+      - name: Export (dry run, nothing uploaded)
+        if: steps.mode.outputs.signed == 'true' && inputs.dry_run
         run: |
           set -euo pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/MasonIOS.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+      - name: destinations:testflight
+        if: steps.mode.outputs.signed == 'true' && !inputs.dry_run
+        run: |
+          set -euo pipefail
+          echo "::release-step destinations:testflight start"
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -107,6 +167,7 @@ jobs:
             -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          echo "::release-step destinations:testflight done build=${{ steps.ver.outputs.build }}"
       - name: Delete the API key
         if: always()
         run: rm -f "$RUNNER_TEMP/AuthKey.p8"
