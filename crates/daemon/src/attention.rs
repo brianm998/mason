@@ -1778,6 +1778,8 @@ fn stalled_alert(d: &Daemon, w: &mason_engine::World) -> Option<(String, String,
             crate::holds::describe(&h, now)
         ));
     }
+    // A promoting batch re-checking after develop moved is working, on GitHub (#2183).
+    reasons.extend(crate::batch_progress::stall_reasons(now));
     let snap = d.broker.snapshot();
     let mut waits: Vec<String> = snap["waiting"]
         .as_array()
@@ -2096,6 +2098,19 @@ mod tests {
             check(&t, 0, &[], 30 * MIN).is_none(),
             "no log, nothing to compare"
         );
+    }
+
+    #[test]
+    fn an_answered_poll_of_a_remote_run_is_activity_and_an_old_one_is_not() {
+        // A landing record out on GitHub: no output here, started long ago (#2183).
+        let t = [task(1, State::Landing, Activity::Running)];
+        let p = mason_core::progress::Progress::new(7, "land", NOW - 90 * MIN);
+        let polled = |at: u64| [crate::progress::last_activity(&p, at)];
+        assert!(check(&t, NOW - 90 * MIN, &polled(NOW - MIN), 30 * MIN).is_none());
+        let s = check(&t, NOW - 90 * MIN, &polled(NOW - 40 * MIN), 30 * MIN).unwrap();
+        assert_eq!(s.quiet_ms, 40 * MIN);
+        // Never polled: its start is all there is.
+        assert!(check(&t, NOW - 90 * MIN, &polled(0), 30 * MIN).is_some());
     }
 
     #[test]

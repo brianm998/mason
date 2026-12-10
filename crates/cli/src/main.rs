@@ -3507,6 +3507,11 @@ fn main() {
                     b["parked"].as_str().unwrap_or(""),
                     b["note"].as_str().unwrap_or("")
                 );
+                // What a promoting batch is doing: merging, re-checking after develop moved,
+                // pushing (#2183).
+                if let Some(p) = b["promote"].as_str() {
+                    println!("    {p}");
+                }
                 // What its suites are doing now (s1444).
                 for line in b["suites"].as_array().into_iter().flatten() {
                     println!("    {}", line.as_str().unwrap_or(""));
