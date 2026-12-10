@@ -1009,6 +1009,7 @@ pub(crate) const WRAPPED: &[&str] = &[
 /// asking: a prompt for every build stalled long agent sessions until the owner came
 /// back to click it (owner's decision, 2026-11-23). The rewrite is what matters: the
 /// build still waits for a `compile` slot. Anything else is left alone (no output).
+#[cfg(test)]
 pub fn hook_bash(input: &str, needs: &str, mason: &str) -> Option<Value> {
     crate::hookbash::run(input, needs, mason, &crate::hookbash::Ctx::default())
 }
@@ -1033,6 +1034,7 @@ pub(crate) const CARGO_NO_COMPILE: &[&str] = &[
 /// word let `cd dir && cargo test --workspace` straight past the queue. Quoted
 /// text is not split: `grep "a|cargo b"` runs grep, not cargo, and a slot taken
 /// for it is a slot every waiting task goes without.
+#[cfg(test)]
 fn runs_wrapped(command: &str) -> bool {
     split_unquoted(command).iter().any(|part| {
         let all: Vec<&str> = part.split_whitespace().collect();
