@@ -164,6 +164,8 @@ public final class MonitorModel {
     /// The Providers screen's + dialog while it is open, and the daemon's spend policy.
     public var addProvider: AddProviderForm?
     public var providerPolicy = ""
+    /// The LLM routing mode (`GET /llm/routing`), empty until the daemon has said (or if it is older).
+    public var providerRouting = ""
     public var providerNotice: String?
     /// The connection is down and being retried: the daemon is restarting or has
     /// not answered. Shown as "reconnecting", never as a hard error.
@@ -1468,7 +1470,14 @@ public final class MonitorModel {
     // MARK: Providers screen (the daemon's /providers endpoints)
 
     /// Ask for the policy and the last test results (the cards themselves come from the usage view).
-    public func refreshProviders() { raw("GET", "/providers", id: "prov-list") }
+    public func refreshProviders() {
+        raw("GET", "/providers", id: "prov-list")
+        raw("GET", "/llm/routing", id: "prov-routing-get")
+    }
+    public func setProviderRouting(_ m: String) {
+        guard canAct else { return }
+        raw("POST", "/llm/routing", json: ProviderCards.routingBody(m), id: "prov-routing")
+    }
 
     public func pauseProvider(_ name: String) {
         guard canAct else { return }
@@ -1539,6 +1548,11 @@ public final class MonitorModel {
             if r.ok { pollProviderTest() } else { addProvider?.refusal = r.error }
         case "prov-test":
             if r.ok { addProvider?.test = ProviderTestResult(json: r.json) }
+        case "prov-routing-get":
+            if r.ok, let o = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any],
+               let m = o["routing"] as? String { providerRouting = m }
+        case "prov-routing":
+            if r.ok { refreshProviders() } else { providerNotice = r.error }
         case "prov-policy":
             if r.ok { refreshProviders() } else { providerNotice = r.error }
         default:

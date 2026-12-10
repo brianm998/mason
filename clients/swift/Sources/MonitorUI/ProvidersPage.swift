@@ -59,9 +59,30 @@ struct ProvidersHeader: View {
                     }.help(help(for: other)).accessibilityIdentifier("providers:policy-switch")
                 }
             }
+            if !model.providerRouting.isEmpty { ProvidersRoutingControl(model: model) }
             if model.canAct {
                 Button { model.openAddProvider() } label: { Image(systemName: "plus") }
                     .accessibilityLabel("Add provider").accessibilityIdentifier("providers:add")
+            }
+        }
+    }
+}
+
+/// "Routing: <mode>" and, for owners who can act, a picker of the four modes; hover shows the help.
+struct ProvidersRoutingControl: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+
+    var body: some View {
+        HStack(spacing: theme.spacingSmall) {
+            Text("Routing: \(ProviderCards.routingName(model.providerRouting))").font(theme.body())
+                .help(ProviderCards.routingHelp(model.providerRouting)).accessibilityIdentifier("providers:routing")
+            if model.canAct {
+                Picker("Routing", selection: Binding(get: { model.providerRouting }, set: { model.setProviderRouting($0) })) {
+                    ForEach(ProviderCards.routingModes, id: \.id) { m in Text(m.name).tag(m.id) }
+                }
+                .labelsHidden().fixedSize()
+                .help(ProviderCards.routingHelp(model.providerRouting)).accessibilityIdentifier("providers:routing-picker")
             }
         }
     }
@@ -110,7 +131,7 @@ struct ProviderCardsLayout: View {
     @ViewBuilder
     private func cell(_ i: Int, _ c: ProviderCard) -> some View {
         ProviderCardView(
-            model: model, card: c, rank: ProviderCards.rankLabel(i),
+            model: model, card: c, rank: ProviderCards.rankLabel(i, routing: model.providerRouting),
             status: (model.usage?.providers ?? []).first { $0.name == c.name },
             names: names, dragStatus: dragText(for: c.name))
             .onDrag {

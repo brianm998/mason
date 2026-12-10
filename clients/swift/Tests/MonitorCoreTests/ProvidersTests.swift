@@ -215,4 +215,26 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(ProviderCard(a, timeZone: utc).usage.budget, "$30.00 of the budget left this month")
         XCTAssertEqual(ProviderCard(a, timeZone: utc).usage.credit, "")
     }
+
+    // Task 2193: the routing modes' names, help and request body.
+    func testRoutingModesNamesAndHelp() {
+        XCTAssertEqual(ProviderCards.routingModes.map(\.name), ["Preferred always", "Preferred normally", "Preferred", "Fully balanced"])
+        XCTAssertEqual(ProviderCards.routingModes.map(\.id), ["preferred-always", "preferred-normally", "preferred", "balanced"])
+        XCTAssertEqual(ProviderCards.routingName("balanced"), "Fully balanced")
+        XCTAssertTrue(ProviderCards.routingHelp("preferred-always").contains("alerted"))
+        XCTAssertTrue(ProviderCards.routingHelp("preferred-normally").contains("critical_at"))
+        XCTAssertTrue(ProviderCards.routingHelp("preferred").contains("warn_at"))
+        XCTAssertTrue(ProviderCards.routingHelp("balanced").contains("reset time"))
+        for m in ProviderCards.routingModes {
+            XCTAssertTrue(ProviderCards.routingHelp(m.id).contains("respects fiscal restraint"))
+        }
+        XCTAssertTrue(ProviderCards.policyRoutingHelp.contains("routing mode"))
+    }
+
+    func testRoutingBodyAndRankSubtitle() {
+        XCTAssertEqual(ProviderCards.routingBody("balanced"), "{\"routing\":\"balanced\"}")
+        XCTAssertEqual(ProviderCards.rankLabel(0, routing: "preferred"), "Preferred provider")
+        XCTAssertEqual(ProviderCards.rankLabel(0, routing: "balanced"), "Preferred provider (order only breaks ties)")
+        XCTAssertEqual(ProviderCards.rankLabel(1, routing: "balanced"), "2nd (order only breaks ties)")
+    }
 }

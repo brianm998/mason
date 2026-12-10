@@ -96,4 +96,18 @@ final class ProvidersSnapshotTests: XCTestCase {
         XCTAssertNotEqual(first, second)
         XCTAssertNotEqual(second, dragged)
     }
+
+    // Task 2193: the header draws the routing picker and changes with the mode.
+    func testHeaderWithRoutingPickerRenders() {
+        let model = MonitorModel()
+        model.providerPolicy = "fiscal-restraint"
+        let without = render(ProvidersHeader(model: model))
+        model.providerRouting = "preferred"
+        let a = render(ProvidersHeader(model: model))
+        model.providerRouting = "balanced"
+        let b = render(ProvidersHeader(model: model))
+        XCTAssertNotNil(a)
+        XCTAssertNotEqual(without, a)
+        XCTAssertNotEqual(a, b)
+    }
 }

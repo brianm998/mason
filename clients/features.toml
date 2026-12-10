@@ -929,6 +929,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.llm-routing]
+description = "The routing mode beside the policy on the LLM Providers page: Routing: <mode> with a picker (Preferred always, Preferred normally, Preferred, Fully balanced), hover help on what each mode does and how it combines with the policy, the daemon's refusal shown, and the order label saying it only breaks ties in Fully balanced"
+swift = "done"
+compose = "todo"
+compose_reason = "Task 2194 adds the Compose picker"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
 [feature.release-downloads-card]
 description = "The download counts on a train's Releases card: total, last 7 and 30 days and a 30-day sparkline (TrainReleases.downloads)"
 swift = "done"
