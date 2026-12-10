@@ -583,6 +583,65 @@ fn answered(r: Result<Response, ClientError>) -> Result<Response, String> {
     r.map_err(|e| e.to_string())
 }
 
+/// What sending a snapshot and starting a job asks of a node. [`Candidate`] is the real one;
+/// tests stand in for it with a fake node.
+pub(crate) trait SnapshotNode {
+    fn node_name(&self) -> &str;
+    /// Which of `cands` the node's mirror of `project` has.
+    fn has(&self, project: &str, cands: &[String]) -> Result<Vec<String>, String>;
+    /// Put `bundle` into the node's mirror of `project`.
+    fn put_bundle(&self, project: &str, bundle: Vec<u8>) -> Result<(), String>;
+    /// Ask the node to start the job `body` describes.
+    fn start(&self, body: &Value) -> Result<Started, String>;
+}
+
+impl SnapshotNode for Candidate {
+    fn node_name(&self) -> &str {
+        &self.name
+    }
+
+    fn has(&self, project: &str, cands: &[String]) -> Result<Vec<String>, String> {
+        let q: String = cands.iter().map(|s| format!("c={s}&")).collect();
+        let r = answered(block_on(self.client.request(
+            "GET",
+            &format!("/node/mirror/{project}/has?{}", q.trim_end_matches('&')),
+            None,
+        )))?;
+        if r.status != 200 {
+            return Ok(vec![]);
+        }
+        Ok(r.json()["has"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn put_bundle(&self, project: &str, bundle: Vec<u8>) -> Result<(), String> {
+        let r = answered(block_on(self.client.send(
+            "PUT",
+            &format!("/node/mirror/{project}"),
+            Some("application/octet-stream"),
+            bundle,
+        )))?;
+        if r.status == 200 {
+            return Ok(());
+        }
+        Err(format!(
+            "node {} refused the bundle: {}",
+            self.name,
+            r.error_text()
+        ))
+    }
+
+    fn start(&self, body: &Value) -> Result<Started, String> {
+        start_job(self, body)
+    }
+}
+
 /// Send the node what it lacks of the snapshot, as a bundle of the commits it has none of.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_snapshot(
@@ -595,37 +654,45 @@ pub(crate) fn send_snapshot(
     base: Option<&(String, String)>,
     full: bool,
 ) -> Result<(), String> {
+    send_snapshot_to(c, cwd, project, id, sha, base_ref, base, full)
+}
+
+/// [`send_snapshot`] to any [`SnapshotNode`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_snapshot_to(
+    c: &dyn SnapshotNode,
+    cwd: &Path,
+    project: &str,
+    id: &str,
+    sha: &str,
+    base_ref: &str,
+    base: Option<&(String, String)>,
+    full: bool,
+) -> Result<(), String> {
     let mut have: Vec<String> = vec![];
     if !full {
         let cands = base_candidates(cwd, sha, base_ref);
         if !cands.is_empty() {
-            let q: String = cands.iter().map(|s| format!("c={s}&")).collect();
-            let r = answered(block_on(c.client.request(
-                "GET",
-                &format!("/node/mirror/{project}/has?{}", q.trim_end_matches('&')),
-                None,
-            )))?;
-            if r.status == 200 {
-                have = r.json()["has"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            }
+            have = c.has(project, &cands)?;
         }
     }
-    let tag = TempRef::new(cwd, id, sha)?;
     // The base tip goes as a ref of its own when the node lacks it: it need not be an ancestor of
     // the snapshot (a branch that is behind, or a base that moved on), so the snapshot's ref does
     // not carry it. One the node has is excluded, and git would drop its ref with a warning.
-    let base_tag = match base {
-        Some((_, tip)) if !have.contains(tip) && tip != sha => {
-            Some(TempRef::new(cwd, &format!("{id}-base"), tip)?)
-        }
+    let send_base = match base {
+        Some((_, tip)) if !have.contains(tip) && tip != sha => Some(tip.as_str()),
         _ => None,
+    };
+    // A node that has the snapshot itself and needs no base is sent nothing: the bundle would be
+    // `<snapshot> ^<snapshot>`, which git refuses as empty (s2230). A node whose mirror has lost it
+    // after all answers the job with `Lacks`, and the caller sends a full bundle.
+    if send_base.is_none() && have.iter().any(|h| h == sha) {
+        return Ok(());
+    }
+    let tag = TempRef::new(cwd, id, sha)?;
+    let base_tag = match send_base {
+        Some(tip) => Some(TempRef::new(cwd, &format!("{id}-base"), tip)?),
+        None => None,
     };
     let excludes: Vec<String> = have.iter().map(|h| format!("^{h}")).collect();
     let mut args: Vec<&str> = vec!["bundle", "create", "-", &tag.name];
@@ -634,20 +701,7 @@ pub(crate) fn send_snapshot(
     }
     args.extend(excludes.iter().map(String::as_str));
     let bundle = git(cwd, &args)?;
-    let r = answered(block_on(c.client.send(
-        "PUT",
-        &format!("/node/mirror/{project}"),
-        Some("application/octet-stream"),
-        bundle,
-    )))?;
-    if r.status == 200 {
-        return Ok(());
-    }
-    Err(format!(
-        "node {} refused the bundle: {}",
-        c.name,
-        r.error_text()
-    ))
+    c.put_bundle(project, bundle)
 }
 
 pub(crate) fn start_job(c: &Candidate, body: &Value) -> Result<Started, String> {
@@ -1544,6 +1598,99 @@ pub fn node_of_red(task_dir: &Path, run: u64, scope: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// A node for tests of [`send_snapshot_to`] and its callers: it has the commits it is given,
+/// keeps every bundle put to it, and answers job starts from a list.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    pub(crate) struct FakeNode {
+        pub(crate) has: Vec<String>,
+        pub(crate) bundles: RefCell<Vec<Vec<u8>>>,
+        pub(crate) starts: RefCell<VecDeque<Started>>,
+        pub(crate) started: RefCell<u32>,
+    }
+
+    impl FakeNode {
+        pub(crate) fn having(has: &[&str]) -> FakeNode {
+            FakeNode {
+                has: has.iter().map(|s| s.to_string()).collect(),
+                bundles: RefCell::new(vec![]),
+                starts: RefCell::new(VecDeque::new()),
+                started: RefCell::new(0),
+            }
+        }
+    }
+
+    impl SnapshotNode for FakeNode {
+        fn node_name(&self) -> &str {
+            "fake"
+        }
+        fn has(&self, _project: &str, cands: &[String]) -> Result<Vec<String>, String> {
+            Ok(cands
+                .iter()
+                .filter(|c| self.has.contains(c))
+                .cloned()
+                .collect())
+        }
+        fn put_bundle(&self, _project: &str, bundle: Vec<u8>) -> Result<(), String> {
+            self.bundles.borrow_mut().push(bundle);
+            Ok(())
+        }
+        fn start(&self, _body: &Value) -> Result<Started, String> {
+            *self.started.borrow_mut() += 1;
+            Ok(self.starts.borrow_mut().pop_front().unwrap_or(Started::Yes))
+        }
+    }
+
+    /// A repository with `n` commits in a line; their shas, oldest first.
+    pub(crate) fn repo(dir: &Path, n: usize) -> Vec<String> {
+        git(dir, &["init", "-q"]).unwrap();
+        (0..n).map(|i| commit(dir, &format!("c{i}"))).collect()
+    }
+
+    pub(crate) fn commit(dir: &Path, msg: &str) -> String {
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                msg,
+            ],
+        )
+        .unwrap();
+        git_text(dir, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    /// The commits a bundle needs the receiver to have, and the refs it carries.
+    pub(crate) fn bundle_header(b: &[u8]) -> (Vec<String>, Vec<String>) {
+        let end = b
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .expect("a bundle header");
+        let text = String::from_utf8_lossy(&b[..end]);
+        let mut needs = vec![];
+        let mut refs = vec![];
+        for l in text.lines().skip(1) {
+            if let Some(r) = l.strip_prefix('-') {
+                needs.push(r.split(' ').next().unwrap_or_default().to_string());
+            } else if let Some((_, name)) = l.split_once(' ') {
+                refs.push(name.to_string());
+            }
+        }
+        (needs, refs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1677,5 +1824,104 @@ mod tests {
         save(&p, &r);
         assert_eq!(load(&p), Some(r));
         assert!(load(&t.path().join("nope.node")).is_none());
+    }
+
+    #[test]
+    fn a_node_that_has_the_snapshot_and_needs_no_base_is_sent_no_bundle() {
+        use fake::*;
+        let t = tempfile::tempdir().unwrap();
+        let c = repo(t.path(), 2);
+        let sha = &c[1];
+        // As a node build sends it: the snapshot is its own base ref.
+        let node = FakeNode::having(&[sha]);
+        assert_eq!(
+            send_snapshot_to(&node, t.path(), "p", "s2230-a", sha, sha, None, false),
+            Ok(())
+        );
+        assert!(
+            node.bundles.borrow().is_empty(),
+            "no bundle for a node that has it"
+        );
+        // A base tip the node has, or that is the snapshot itself, needs nothing either.
+        let node = FakeNode::having(&[&c[0], sha]);
+        let base = ("develop".to_string(), c[0].clone());
+        assert_eq!(
+            send_snapshot_to(
+                &node,
+                t.path(),
+                "p",
+                "s2230-b",
+                sha,
+                sha,
+                Some(&base),
+                false
+            ),
+            Ok(())
+        );
+        assert!(node.bundles.borrow().is_empty());
+        let base = ("develop".to_string(), sha.clone());
+        let node = FakeNode::having(&[sha]);
+        assert_eq!(
+            send_snapshot_to(
+                &node,
+                t.path(),
+                "p",
+                "s2230-c",
+                sha,
+                sha,
+                Some(&base),
+                false
+            ),
+            Ok(())
+        );
+        assert!(node.bundles.borrow().is_empty());
+        // No temporary ref is left behind.
+        assert_eq!(git_text(t.path(), &["for-each-ref", "refs/mason/"]), None);
+    }
+
+    #[test]
+    fn a_node_that_has_only_the_base_gets_a_bundle_that_excludes_it() {
+        use fake::*;
+        let t = tempfile::tempdir().unwrap();
+        let c = repo(t.path(), 2);
+        let node = FakeNode::having(&[&c[0]]);
+        send_snapshot_to(&node, t.path(), "p", "s2230-d", &c[1], &c[0], None, false).unwrap();
+        let bundles = node.bundles.borrow();
+        assert_eq!(bundles.len(), 1);
+        let (needs, refs) = bundle_header(&bundles[0]);
+        assert_eq!(needs, vec![c[0].clone()]);
+        assert_eq!(refs, vec!["refs/mason/node/s2230-d".to_string()]);
+    }
+
+    #[test]
+    fn a_node_that_has_the_snapshot_but_not_the_base_tip_gets_the_base() {
+        use fake::*;
+        let t = tempfile::tempdir().unwrap();
+        let c = repo(t.path(), 2);
+        // The base moved on from the snapshot's parent; the node has the snapshot only.
+        git(t.path(), &["checkout", "-q", "-b", "other", &c[0]]).unwrap();
+        let tip = commit(t.path(), "base moved");
+        let node = FakeNode::having(&[&c[1]]);
+        let base = ("develop".to_string(), tip.clone());
+        send_snapshot_to(
+            &node,
+            t.path(),
+            "p",
+            "s2230-e",
+            &c[1],
+            &c[1],
+            Some(&base),
+            false,
+        )
+        .unwrap();
+        let bundles = node.bundles.borrow();
+        assert_eq!(bundles.len(), 1);
+        let (needs, refs) = bundle_header(&bundles[0]);
+        // The snapshot and its history are left out: only what the base tip adds goes.
+        assert_eq!(needs, vec![c[0].clone()]);
+        assert!(
+            refs.contains(&"refs/mason/node/s2230-e-base".to_string()),
+            "{refs:?}"
+        );
     }
 }
