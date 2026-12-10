@@ -15,4 +15,4 @@ workspace = true
 tempfile = "3.27.0"
 
 [dependencies]
-mason-workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
+mason-workspace-hack = { path = "../workspace-hack" }
