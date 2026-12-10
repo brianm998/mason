@@ -350,6 +350,12 @@ fn model_of(a: &crate::providers::Account) -> mason_adapter_api::UsageModel {
     (crate::adapter_registry::desc(a.adapter).bare)().usage_model(billing)
 }
 
+/// Does the account's adapter promise no usage windows at all (task 2195)? Then routing has no
+/// pressure figure for it.
+pub fn reports_no_usage(a: &crate::providers::Account) -> bool {
+    model_of(a).windows.is_empty()
+}
+
 pub fn billing_kind(a: &crate::providers::Account) -> BillingKind {
     match a.billing {
         // A free account may be rate limited like a plan; credits are charged per token.

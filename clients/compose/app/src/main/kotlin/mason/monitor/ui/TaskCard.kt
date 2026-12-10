@@ -202,17 +202,17 @@ private fun CardLinks(label: String, links: List<TaskCardLink>, open: (Long) -> 
 
 /**
  * "-" and "+" (smaller and larger cards) for a view's card size, kept in the preferences under a key per
- * view. Each is disabled at its end. The buttons are tagged "<idPrefix>:smaller" and "<idPrefix>:bigger".
+ * view ([fallback] when none was kept). Each is disabled at its end. The buttons are tagged "<idPrefix>:smaller" and "<idPrefix>:bigger".
  */
 @Composable
-internal fun TaskCardSizeControls(model: MonitorModel, view: String, legacyScaleKey: String? = null, idPrefix: String = "cards") {
+internal fun TaskCardSizeControls(model: MonitorModel, view: String, legacyScaleKey: String? = null, idPrefix: String = "cards", fallback: TaskCardSize = TaskCardSize.S) {
     val theme = LocalTheme.current
     Row(verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = { model.stepTaskCardSize(view, false, legacyScaleKey) }, enabled = model.canStepTaskCardSize(view, false, legacyScaleKey),
+        IconButton(onClick = { model.stepTaskCardSize(view, false, legacyScaleKey, fallback) }, enabled = model.canStepTaskCardSize(view, false, legacyScaleKey, fallback),
             modifier = Modifier.testTag("$idPrefix:smaller").semantics { contentDescription = "Smaller cards" }) {
             Text("−", style = theme.title())
         }
-        IconButton(onClick = { model.stepTaskCardSize(view, true, legacyScaleKey) }, enabled = model.canStepTaskCardSize(view, true, legacyScaleKey),
+        IconButton(onClick = { model.stepTaskCardSize(view, true, legacyScaleKey, fallback) }, enabled = model.canStepTaskCardSize(view, true, legacyScaleKey, fallback),
             modifier = Modifier.testTag("$idPrefix:bigger").semantics { contentDescription = "Larger cards" }) {
             Text("+", style = theme.title())
         }

@@ -215,6 +215,17 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// The adapter this step's sessions run on (task 2195): the chosen account's, so a project
+    /// that lists several adapters runs each step on the one its account belongs to; the
+    /// project's preferred adapter when the account is not registered.
+    pub fn provider(&self) -> Provider {
+        self.d
+            .accounts
+            .iter()
+            .find(|a| a.name == self.project.account)
+            .map_or_else(|| self.project.agent().provider, |a| a.adapter)
+    }
+
     /// The project's settings as registered now, for limits that are safe to change
     /// mid-step (`test_timeout`, `test_reruns`, `step_timeout`, `tool_timeout`):
     /// a registration reload reaches a step that is already running. Falls back to
@@ -6192,7 +6203,13 @@ pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
         step: &c.step.name,
         port_file: Some(ports.join(EGRESS_PORT)),
     };
-    adapter_logged(&c.d, &c.project, &c.wt, log, None)
+    adapter_logged(
+        &c.d,
+        &c.project,
+        &c.wt,
+        log,
+        Some((&c.project.account, c.provider())),
+    )
 }
 
 /// The connections the network allowlist refused (s1413): in a task's directory for its
@@ -6458,7 +6475,10 @@ fn agent_job(c: &Ctx) {
     // is shown every earlier round's feedback (s251).
     let escalate_to: Option<String> = if kind == StepKind::Develop {
         let agent = c.project.agent();
-        match (agent.escalate_model, c.test_rounds_done()) {
+        // The escalation model names a model of the preferred adapter: a step on another
+        // adapter's account has none.
+        let own = c.provider() == agent.provider;
+        match (agent.escalate_model.filter(|_| own), c.test_rounds_done()) {
             (Some(m), Some((done, max))) if last_round_ahead(done, max) => Some(m),
             _ => None,
         }
@@ -6772,8 +6792,7 @@ fn agent_job(c: &Ctx) {
         kind,
         StepKind::Develop | StepKind::Review | StepKind::Explore
     ) {
-        let caps =
-            (crate::adapter_registry::desc(c.project.agent().provider).bare)().capabilities();
+        let caps = (crate::adapter_registry::desc(c.provider()).bare)().capabilities();
         let skills = crate::skills::load(&c.project);
         match crate::prompts::foreign_blocks(&c.project, &caps, &skills, &dir.join("skills")) {
             Some(b) => format!("{prompt}\n\n{b}"),
@@ -7189,11 +7208,17 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     let adapter = adapter(c);
     let mut spec = SessionSpec::new(kind, prompt, &c.wt);
     spec.deadline_extra = deadline_extra;
-    let agent = c.project.agent();
+    let mut agent = c.project.agent();
+    // The chosen account's adapter runs the step; the project's ladder names the preferred
+    // adapter's models, so another adapter starts from its own tier mapping alone (task 2195).
+    let step_provider = c.provider();
+    if step_provider != agent.provider {
+        agent.ladder.clear();
+    }
     // Both providers go through the mapping: the requested tier and level
     // become the real model and effort, unless something names them outright.
     let eff =
-        crate::tiermap::effective(&c.d.cfg.config_dir, agent.provider, &c.project.overlay_text);
+        crate::tiermap::effective(&c.d.cfg.config_dir, step_provider, &c.project.overlay_text);
     for p in &eff.problems {
         tracing::warn!(project = %c.project.id, "{p}");
     }
@@ -7203,7 +7228,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     let rec = LaunchRec {
         launched: &launched,
-        provider: crate::tiermap::name(agent.provider),
+        provider: crate::tiermap::name(step_provider),
         max: agent.max_retries,
         tries: std::cell::Cell::new(0),
         moved_from: std::cell::RefCell::new(String::new()),
@@ -7256,7 +7281,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             .find(|a| a.name == c.project.account)
             .and_then(|a| a.endpoint.as_ref())
     {
-        let var = crate::adapter_registry::desc(agent.provider).endpoint_env;
+        let var = crate::adapter_registry::desc(step_provider).endpoint_env;
         spec.env.retain(|(k, _)| k != var);
         spec.env.push((var.to_string(), e.clone()));
     }
@@ -7265,7 +7290,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     }
     // Only when the owner set a collector: the session exports its own spans and token counts
     // into this task's trace (s1417).
-    if agent.provider == Provider::Claude {
+    if step_provider == Provider::Claude {
         let who = crate::telemetry::Session {
             task: c.task,
             run: c.run,

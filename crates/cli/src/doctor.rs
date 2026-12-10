@@ -742,6 +742,9 @@ fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
         p.id,
         providers::name(provider)
     )));
+    for line in p.agents_report() {
+        out.push(ok(format!("project {}: agent {line}", p.id)));
+    }
     for (tier, level, entry, source) in e.mapping.rows() {
         out.push(ok(format!(
             "  {:<5} {:<6} -> model {:<12} effort {:<8} ({})",
