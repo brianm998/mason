@@ -16,7 +16,9 @@ if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v sw
 fi
 root=$(mktemp -d /tmp/mason-s12.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
-trap cleanup EXIT
+# A bundle this test built must not answer mason:// links once it is gone (decision 2008).
+unregister_and_clean() { bash scripts/tests/lsunregister.sh "$root/build/MASON.app"; cleanup; }
+trap unregister_and_clean EXIT
 
 cargo build -q -p mason-daemon -p mason-conformance
 bin=target/debug
@@ -69,7 +71,7 @@ grep -q '<string>mason</string>' "$root/build/MASON.app/Contents/Info.plist"
 if [ -z "${MASON_NO_GUI:-}" ]; then
   echo "== 5. the real app launches and connects to the daemon"
   start_demo
-  clients/swift/.build/debug/MasonMonitor --data-dir "$root/d" >"$root/app.log" 2>&1 &
+  MASON_MONITOR_NO_URL_CLAIM=1 clients/swift/.build/debug/MasonMonitor --data-dir "$root/d" >"$root/app.log" 2>&1 &
   app=$!
   n=0
   for _ in $(seq 1 30); do
@@ -82,5 +84,5 @@ if [ -z "${MASON_NO_GUI:-}" ]; then
   stop_demo
 fi
 
-trap - EXIT; cleanup
+trap - EXIT; unregister_and_clean
 echo "s12 OK"
