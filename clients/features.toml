@@ -974,6 +974,7 @@ swift = "done"
 ios = "done"
 compose = "todo"
 compose_reason = "The Compose task that follows #2213 brings the card fit and the fixed gaps to the Compose graph"
+platform_reason = "The Compose monitor does not have the card fit and fixed gaps yet; the Compose task that follows #2213 brings them to the Compose graph"
 android = "todo"
 android_reason = "The Compose task that follows #2213 brings the card fit and the fixed gaps to the Compose graph"
 
