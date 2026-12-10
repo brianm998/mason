@@ -6,9 +6,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.composed
@@ -20,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -34,6 +32,11 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import mason.monitor.*
 
 /**
@@ -123,28 +126,61 @@ internal fun ChoiceMenu(
     }
 }
 
-/** The rows, the live text and the working indicator; stays at the bottom unless the owner scrolled up. */
+/**
+ * The rows, the live text and the working indicator. It follows new content while the owner is at
+ * the bottom (s2314, `ChatFollow`): any growth (a message, live text, the working indicator, a row
+ * opening, the queue taking room) scrolls to the real end, so a tall last row shows its bottom. Only
+ * the owner scrolling up stops it; Jump to latest and sending go back down.
+ */
 @Composable
 private fun ChatTranscript(model: MonitorModel, session: OwnerSessionTranscript, modifier: Modifier) {
     val theme = LocalTheme.current
     val rows = remember(session.messages) { ChatRows.rows(session.messages) }
     val partial = ChatControls.showsPartial(session)
     val working = ChatControls.showsWorking(session)
-    val count = rows.size + (if (partial) 1 else 0) + (if (working) 1 else 0)
-    val state = rememberLazyListState()
-    var pinned by remember { mutableStateOf(true) }
-    LaunchedEffect(state) {
-        // Only the owner's own scrolling moves the pin.
-        snapshotFlow { state.isScrollInProgress to state.canScrollForward }.collect { (scrolling, more) -> if (scrolling) pinned = !more }
+    val scroll = rememberScrollState()
+    val density = LocalDensity.current
+    var follow by remember { mutableStateOf(ChatFollow()) }
+    val scope = rememberCoroutineScope()
+    fun px(v: Int) = with(density) { v.toDp().value.toDouble() }
+    LaunchedEffect(scroll) {
+        // What the scroll view measures, in dp so the threshold reads the same as Swift's points.
+        snapshotFlow { Triple(scroll.value, scroll.maxValue, scroll.viewportSize) }
+            .filter { it.second != Int.MAX_VALUE }
+            .collect { (offset, max, viewport) -> follow = follow.scrolled(px(offset), px(max + viewport), px(viewport)) }
     }
-    LaunchedEffect(count, session.partial, session.messages) { if (pinned && count > 0) state.scrollToItem(count - 1) }
-    LazyColumn(state = state, modifier = modifier.testTag("chat-transcript"), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
-        items(rows, key = { it.id }) { ChatRowView(model, it) }
-        if (partial) item(key = "partial") { ChatBubble(model, session.partial, owner = false, Modifier.testTag("chat-partial")) }
-        if (working) item(key = "working") {
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("chat-working")) {
-                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                Text("Working…", style = theme.small())
+    LaunchedEffect(scroll) {
+        // The content grew or shrank (whatever the cause): follow it while pinned.
+        snapshotFlow { scroll.maxValue }.filter { it != Int.MAX_VALUE }.distinctUntilChanged().drop(1).collect { max ->
+            val c = follow.contentChanged()
+            follow = c.follow
+            if (c.scroll) scroll.scrollTo(max)
+        }
+    }
+    LaunchedEffect(scroll) {
+        // The first layout opens at the end.
+        snapshotFlow { scroll.maxValue }.filter { it != Int.MAX_VALUE }.first().let { scroll.scrollTo(it) }
+    }
+    val submitted = model.chatComposer.submitted
+    LaunchedEffect(submitted) {
+        // Sending (or queuing) always goes to the bottom and follows.
+        if (submitted > 0) { follow = follow.sent(); scroll.scrollTo(scroll.maxValue) }
+    }
+    Box(modifier.testTag("chat-transcript")) {
+        Column(Modifier.fillMaxSize().verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+            rows.forEach { row -> key(row.id) { ChatRowView(model, row) } }
+            if (partial) ChatBubble(model, session.partial, owner = false, Modifier.testTag("chat-partial"))
+            if (working) {
+                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("chat-working")) {
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Text("Working…", style = theme.small())
+                }
+            }
+        }
+        if (follow.showsJump) {
+            Pill("Jump to latest ↓", prominent = true, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = theme.spacing).testTag("chat-jump-latest")) {
+                follow = follow.jumped()
+                scope.launch { scroll.animateScrollTo(scroll.maxValue) }
             }
         }
     }
@@ -318,7 +354,7 @@ private fun ChatQueued(model: MonitorModel) {
     }
 }
 
-/** Several lines; Return sends, Shift-Return adds a line; Up in an empty field recalls the last message; Stop (and Esc) while the agent works. */
+/** Several lines; Return sends, Shift-Return adds a line; Up/Down in an empty field walk back through earlier messages; Stop (and Esc) while the agent works. */
 @Composable
 private fun ChatComposerView(model: MonitorModel, session: OwnerSessionTranscript) {
     val theme = LocalTheme.current
@@ -350,7 +386,11 @@ private fun ChatComposerView(model: MonitorModel, session: OwnerSessionTranscrip
                             true
                         }
                         e.key == Key.Enter || e.key == Key.NumPadEnter -> { model.submitChat(); true }
-                        e.key == Key.DirectionUp && field.text.isEmpty() -> model.chatComposer.recall()?.let { model.chatComposer = it; true } ?: false
+                        // Up/Down walk the history in an empty draft or an unedited recalled entry; otherwise the cursor moves.
+                        e.key == Key.DirectionUp && !e.isShiftPressed ->
+                            model.chatComposer.historyUp(session.messages)?.let { model.chatComposer = it; true } ?: false
+                        e.key == Key.DirectionDown && !e.isShiftPressed ->
+                            model.chatComposer.historyDown(session.messages)?.let { model.chatComposer = it; true } ?: false
                         else -> false
                     }
                 }

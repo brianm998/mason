@@ -161,11 +161,15 @@ class ChatTest {
 
     @Test
     fun upInAnEmptyComposerRecallsTheLastMessageAndASeedIsNeverOverTypedText() {
-        assertNull(ChatComposer().recall())
+        assertNull(ChatComposer().historyUp(emptyList()))
         var c = ChatComposer(draft = "hello").submit(working = false).composer
-        c = assertNotNull(c.recall())
+        assertEquals(1, c.submitted)
+        // The sent message comes back from the transcript.
+        val sent = listOf(ChatMessage(1, "owner", text = "hello"))
+        c = assertNotNull(c.historyUp(sent))
         assertEquals("hello", c.draft)
-        assertNull(c.recall())
+        // An edited draft is the cursor's.
+        assertNull(c.copy(draft = "hello!").historyUp(sent))
         assertEquals("hello", c.seed("drafted").draft)
         assertEquals("drafted", c.copy(draft = "").seed("drafted").draft)
     }
