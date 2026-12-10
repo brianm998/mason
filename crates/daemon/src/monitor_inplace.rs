@@ -86,10 +86,7 @@ pub struct Progress {
 
 /// Read one line of `swift build` output: `[12/48] Compiling MonitorCore Model.swift`.
 pub fn parse_line(line: &str) -> Option<(u32, u32, &'static str)> {
-    let rest = line.strip_prefix('[')?;
-    let (counts, after) = rest.split_once(']')?;
-    let (a, b) = counts.split_once('/')?;
-    let (a, b) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    let (a, b, after) = mason_core::buildcount::swift_line(line)?;
     let step = if after.trim_start().starts_with("Linking") {
         "linking"
     } else {

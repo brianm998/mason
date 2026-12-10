@@ -104,24 +104,35 @@ pub fn rollup(p: &mut Progress) {
     if p.subs.is_empty() || p.unit == "phases" || p.agent {
         return;
     }
-    let unit = p.subs[0].unit.clone();
-    p.unit = unit;
-    p.done = mason_core::progress::Figure::counted(p.subs.iter().map(|s| s.done.value).sum());
-    if p.subs.iter().all(|s| s.total.is_real()) {
-        let source = if p.subs.iter().any(|s| s.total.source == Source::Minimum) {
+    // A build's count (crates, files) is beside the tests' count, not part of it.
+    let subs: Vec<&SubProgress> = p
+        .subs
+        .iter()
+        .filter(|s| !mason_core::buildcount::is_build_sub(&s.name))
+        .collect();
+    let Some(first) = subs.first() else {
+        return;
+    };
+    let unit = first.unit.clone();
+    let done = mason_core::progress::Figure::counted(subs.iter().map(|s| s.done.value).sum());
+    let total = if subs.iter().all(|s| s.total.is_real()) {
+        let source = if subs.iter().any(|s| s.total.source == Source::Minimum) {
             Source::Minimum
-        } else if p.subs.iter().any(|s| s.total.source == Source::Reported) {
+        } else if subs.iter().any(|s| s.total.source == Source::Reported) {
             Source::Reported
         } else {
             Source::Expected
         };
-        p.total = mason_core::progress::Figure {
-            value: p.subs.iter().map(|s| s.total.value).sum(),
+        Some(mason_core::progress::Figure {
+            value: subs.iter().map(|s| s.total.value).sum(),
             source,
-        };
+        })
     } else {
-        p.total = mason_core::progress::Figure::default();
-    }
+        None
+    };
+    p.unit = unit;
+    p.done = done;
+    p.total = total.unwrap_or_default();
 }
 
 /// What one line of a progress file or `step.progress` says: a JSON object with any of
@@ -712,6 +723,73 @@ impl Daemon {
             .collect();
         v.sort_by_key(|p| p.run);
         v
+    }
+
+    /// The usual number of units a build of `suite` compiles, from the past successful builds of
+    /// this run's project (none under five).
+    pub fn build_history_total(&self, run: StepRunId, suite: &str) -> Option<u64> {
+        let project = {
+            let book = self.progress.lock();
+            self.project(book.get(&run.0)?.project)?.id.clone()
+        };
+        let samples: Vec<u64> = self
+            .store
+            .history_samples(&project, &mason_core::buildcount::history_key(suite))
+            .ok()?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        middle_half(&samples).map(|(_, hi)| hi).filter(|n| *n > 0)
+    }
+
+    /// Drop a sub-count of a run (a build's, before the next one is counted).
+    pub fn progress_drop_sub(&self, run: StepRunId, name: &str) {
+        self.progress_report(run, |p, now| {
+            let before = p.subs.len();
+            p.subs.retain(|s| s.name != name);
+            if p.subs.len() == before {
+                return Change::None;
+            }
+            p.updated_at_ms = now;
+            Change::Urgent
+        });
+    }
+
+    /// A suite's build passed: keep how many units it compiled, for the usual figure the next
+    /// builds are counted against. A build that compiled nothing says nothing.
+    pub fn progress_build_done(&self, run: StepRunId, suite: &str) {
+        let name = mason_core::buildcount::suite_sub(suite);
+        let (task, project, done) = {
+            let book = self.progress.lock();
+            let Some(l) = book.get(&run.0) else { return };
+            let Some(s) = l.p.subs.iter().find(|s| s.name == name) else {
+                return;
+            };
+            (l.task, l.project, s.done.value)
+        };
+        if done == 0 {
+            return;
+        }
+        let Some(project) = self.project(project).map(|c| c.id.clone()) else {
+            return;
+        };
+        // `step_history` keeps one row per run, so the build's own row has a run key of its own.
+        let key = (1u64 << 62)
+            | (run.0 << 8)
+            | suite
+                .bytes()
+                .fold(0u64, |a, b| a.wrapping_add(u64::from(b)))
+                & 0xff;
+        let _ = self.store.record_history(
+            &project,
+            task.0,
+            key,
+            &mason_core::buildcount::history_key(suite),
+            done,
+            0,
+            0,
+            now_ms(),
+        );
     }
 
     /// The job for a run is over. A success keeps its final counts for the

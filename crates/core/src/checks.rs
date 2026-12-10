@@ -174,6 +174,28 @@ impl Progress {
         Some((done, total, first.unit.clone()))
     }
 
+    /// How far the build of the check in hand is: "140 of ~210 crates" (a `~` for a usual
+    /// total from past builds), "140 crates" with none. `None` before a unit is compiled, so a
+    /// fully cached build says nothing.
+    pub fn build_text(&self) -> Option<String> {
+        let s = self
+            .subs
+            .iter()
+            .find(|s| s.name == crate::buildcount::CHECK_SUB)?;
+        if s.done.value == 0 {
+            return None;
+        }
+        Some(match s.total {
+            t if t.is_real() && t.value > 0 => {
+                format!("{} of {} {}", s.done.value, t.value, s.unit)
+            }
+            t if t.source == crate::progress::Source::History && t.value > 0 => {
+                format!("{} of ~{} {}", s.done.value, t.value, s.unit)
+            }
+            _ => format!("{} {}", s.done.value, s.unit),
+        })
+    }
+
     /// The check as one line for the task page, with its times.
     pub fn check_line(&self, i: usize, now: u64) -> String {
         let Some(c) = self.checks.get(i) else {
@@ -189,7 +211,10 @@ impl Progress {
                     format!("{head}: {}, {w}", c.wait)
                 }
             }
-            CheckPhase::Building => format!("{head}: building, {}", dur(c.ran_now(now))),
+            CheckPhase::Building => match self.build_text() {
+                Some(b) => format!("{head}: building {b}, {}", dur(c.ran_now(now))),
+                None => format!("{head}: building, {}", dur(c.ran_now(now))),
+            },
             CheckPhase::Running if c.github => format!(
                 "{head}: waiting on GitHub (a pool unit, a runner, the run), {}",
                 dur(c.ran_now(now))
@@ -240,7 +265,10 @@ impl Progress {
                 };
                 format!("check: {w}")
             }
-            CheckPhase::Building => format!("check: building, {}", dur(c.ran_now(now))),
+            CheckPhase::Building => match self.build_text() {
+                Some(b) => format!("check: building {b}, {}", dur(c.ran_now(now))),
+                None => format!("check: building, {}", dur(c.ran_now(now))),
+            },
             CheckPhase::Running if c.github => {
                 format!("check: waiting on GitHub, {}", dur(c.ran_now(now)))
             }
@@ -373,6 +401,41 @@ mod tests {
         // Done stays done.
         p.checks[i].enter(CheckPhase::Running, 300_000);
         assert_eq!(p.checks[i].phase, CheckPhase::Done);
+    }
+
+    #[test]
+    fn a_building_check_says_how_many_units_are_built() {
+        use crate::progress::Source;
+        let mut p = p();
+        let i = p.check_start("full", 0);
+        p.checks[i].enter(CheckPhase::Building, 0);
+        assert_eq!(p.check_short(360_000), "check: building, 6 min");
+        let mut sub = SubProgress {
+            name: crate::buildcount::CHECK_SUB.into(),
+            unit: "crates".into(),
+            done: Figure::counted(140),
+            total: Figure::history(210),
+            ..SubProgress::default()
+        };
+        p.subs.push(sub.clone());
+        assert_eq!(
+            p.check_short(360_000),
+            "check: building 140 of ~210 crates, 6 min"
+        );
+        assert_eq!(
+            p.check_line(i, 360_000),
+            "check 1: building 140 of ~210 crates, 6 min"
+        );
+        sub.total = Figure {
+            value: 48,
+            source: Source::Reported,
+        };
+        p.subs[0] = sub.clone();
+        assert!(p.check_short(360_000).contains("140 of 48 crates"));
+        p.subs[0].total = Figure::default();
+        assert_eq!(p.check_short(360_000), "check: building 140 crates, 6 min");
+        // The build's count is no part of the check's test count.
+        assert_eq!(p.check_counts(), None);
     }
 
     #[test]
