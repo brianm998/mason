@@ -126,6 +126,7 @@ mod llm_routing;
 mod local_model;
 mod log_plain;
 mod mason_check;
+mod multi_agent;
 mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
