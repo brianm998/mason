@@ -318,7 +318,7 @@ pub fn item_statuses(d: &Daemon, w: &World, task: TaskId) -> Vec<ItemStatus> {
     items
         .iter()
         .map(|i| {
-            let (status, detail) = status_json(&secrets::status(&i.name, &rscope(&i.scope), &seen));
+            let (status, detail) = live_status(i, &seen);
             ItemStatus {
                 item: i.clone(),
                 status,
@@ -327,6 +327,12 @@ pub fn item_statuses(d: &Daemon, w: &World, task: TaskId) -> Vec<ItemStatus> {
             }
         })
         .collect()
+}
+
+/// The status of one item from what was listed, as `status_json` words it.
+fn live_status(i: &ActionItem, seen: &[(SecretScope, Presence)]) -> (&'static str, String) {
+    let scope = rscope(&i.scope);
+    status_json(&secrets::status(&i.name, &scope, seen))
 }
 
 fn status_json(s: &Status) -> (&'static str, String) {
