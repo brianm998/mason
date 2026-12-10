@@ -22,7 +22,8 @@
 //! a session runs or its card is open, later failures with that key join the card instead of
 //! starting another session. The card is stored on one diagnosis row (`args.kind = "cause"`,
 //! `args.tasks` the tasks it speaks for) and acts on every task it lists. At most
-//! [`CAUSE_PER_DAY`] cause-keyed diagnoses per project per day, a session without a verdict counted.
+//! [`CAUSE_PER_DAY`] cause-keyed diagnoses per project per day, a session without a verdict counted,
+//! and each challenge of a card (`crate::challenge`, task 2272) counted with them.
 //!
 //! A `land_now` from a card is the owner's Land now with its debt, applied only after the owner
 //! chose it; nothing here lands anything by itself.
@@ -833,6 +834,14 @@ impl LiveGuard {
             l.ran_on = text.to_string();
         }
     }
+    /// Hold the tasks' automatic retries for another session deadline from now: a challenge
+    /// and a second answer run after the first (task 2272).
+    fn extend(&self) {
+        let now = now_ms();
+        for t in self.tasks() {
+            hold(&self.scope, t, now);
+        }
+    }
     /// Let the automatic retries go now: the session is over.
     fn release(&self) {
         let tasks = self.tasks();
@@ -1051,11 +1060,13 @@ pub fn start_cause(
     if covered(&keyed, &key, first_failed) {
         return Err("this cause has been diagnosed for this failure".into());
     }
+    // A challenge of a cause card (task 2272) counts against the same budget.
     day_budget(
         cause_rows
             .iter()
             .filter(|(_, at, p)| *p == project && now.saturating_sub(*at) < DAY_MS)
-            .count(),
+            .count()
+            + crate::challenge::spent(d, &project, now),
     )?;
     // #1044's per-failure budget still applies to the task the session is for.
     let own = d
@@ -1337,7 +1348,7 @@ fn run_cause(
         .unwrap_or_else(|| c.wt.clone());
     let agent = c.project.agent();
     let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);
-    let (mut spec, ran_on) = crate::diagnose::session_spec(&text, &wt, &c.project, &eff);
+    let (_, ran_on) = crate::diagnose::session_spec(&text, &wt, &c.project, &eff);
     guard.ran_on(&ran_on);
     let adapter = crate::jobs::adapter_for(d, &c.project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
@@ -1369,48 +1380,64 @@ fn run_cause(
         }
         m
     };
-    let validator: mason_adapter_api::contract::Validator =
-        Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
-            ("submit_diagnosis", Some(q)) => {
-                mason_adapter_api::contract::check_quote(q, &materials)
-                    .map_err(|why| vec![format!("quote: {why}")])
-            }
-            _ => Ok(()),
-        });
-    let contract =
-        ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
-    crate::statetools::attach(&contract, d);
-    let sock = format!("t{primary}r{}cause{so_far}", run.0);
-    if contract
-        .serve(&d.cfg.sockets_dir().join(format!("{sock}.sock")))
-        .is_err()
-    {
-        remove_checkout(&c.project, checkout.as_deref());
-        return;
-    }
-    spec.env = c.project.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.env.push(("MASON_TASK".into(), primary.to_string()));
-    spec.tool_timeout = std::time::Duration::from_secs(120);
-    spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
-    spec.run_key = Some(sock);
-    let Ok(slot) = crate::jobs::acquire_llm(&c) else {
+    // One session of the cause; run again (`n` 1) when an active challenge refuted the first
+    // answer. `None`: it could not be started.
+    let session = |text: &str, n: u32| -> Option<StepEnd> {
+        let materials = materials.clone();
+        let validator: mason_adapter_api::contract::Validator =
+            Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
+                ("submit_diagnosis", Some(q)) => {
+                    mason_adapter_api::contract::check_quote(q, &materials)
+                        .map_err(|why| vec![format!("quote: {why}")])
+                }
+                _ => Ok(()),
+            });
+        let contract =
+            ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+        crate::statetools::attach(&contract, d);
+        let again = if n == 0 {
+            String::new()
+        } else {
+            format!("b{n}")
+        };
+        let sock = format!("t{primary}r{}cause{so_far}{again}", run.0);
+        if contract
+            .serve(&d.cfg.sockets_dir().join(format!("{sock}.sock")))
+            .is_err()
+        {
+            return None;
+        }
+        // A spec of its own each time: a spec carries its session's acceptance flag.
+        let (mut spec, _) = crate::diagnose::session_spec(text, &wt, &c.project, &eff);
+        spec.env = c.project.agent_env.clone();
+        spec.env.retain(|(k, _)| k != "MASON_TASK");
+        spec.env.push(("MASON_TASK".into(), primary.to_string()));
+        spec.tool_timeout = std::time::Duration::from_secs(120);
+        spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
+        spec.run_key = Some(sock);
+        let Ok(slot) = crate::jobs::acquire_llm(&c) else {
+            contract.shutdown();
+            return None;
+        };
+        let report = runner.run(spec, &contract);
+        drop(slot);
         contract.shutdown();
+        Some(report.end)
+    };
+    let Some(end) = session(&text, 0) else {
         remove_checkout(&c.project, checkout.as_deref());
         return;
     };
-    let report = runner.run(spec, &contract);
-    drop(slot);
-    contract.shutdown();
-    remove_checkout(&c.project, checkout.as_deref());
-    let tasks = guard.tasks();
     let sees = same_names(&gathered);
     // Never started: no row, so the budget is not spent (s1287).
-    if let Some(said) = crate::agentbin::could_not_start(&report.end) {
+    if let Some(said) = crate::agentbin::could_not_start(&end) {
+        remove_checkout(&c.project, checkout.as_deref());
         crate::agentbin::launch_failed(d, c.project_id, said);
         return;
     }
-    let StepEnd::Accepted { submission, .. } = report.end else {
+    let StepEnd::Accepted { submission, .. } = end else {
+        remove_checkout(&c.project, checkout.as_deref());
+        let tasks = guard.tasks();
         tracing::info!(key, "the cause diagnosis ended without a verdict");
         // Counted all the same; the automatic retries go when `guard` drops.
         let failed_at = failed_at(d, primary).unwrap_or(0);
@@ -1426,21 +1453,105 @@ fn run_cause(
         );
         return;
     };
-    let mut a = submission;
-    if let Some(o) = a.as_object_mut() {
-        o.insert("kind".into(), json!("cause"));
-        o.insert("cause_key".into(), json!(key));
-        o.insert("project".into(), json!(c.project.id));
-        o.insert("tasks".into(), json!(tasks));
-        o.insert("ran_on".into(), json!(ran_on));
-        o.insert("trigger".into(), json!(trigger.text()));
-        o.insert("same_on_base".into(), json!(sees));
-        o.insert(
-            "facts".into(),
-            json!(facts.chars().take(30_000).collect::<String>()),
-        );
+    let finish = |mut a: Value| -> Value {
+        if let Some(o) = a.as_object_mut() {
+            o.insert("kind".into(), json!("cause"));
+            o.insert("cause_key".into(), json!(key));
+            o.insert("project".into(), json!(c.project.id));
+            o.insert("tasks".into(), json!(guard.tasks()));
+            o.insert("ran_on".into(), json!(ran_on));
+            o.insert("trigger".into(), json!(trigger.text()));
+            o.insert("same_on_base".into(), json!(sees));
+            o.insert(
+                "facts".into(),
+                json!(facts.chars().take(30_000).collect::<String>()),
+            );
+        }
+        a
+    };
+    let mut a = finish(submission);
+    // The challenger (task 2272).
+    let mode = c.project.challenge_mode();
+    let budget = crate::challenge::budget(d, &c.project.id, now_ms());
+    if let Err(why) = &budget {
+        if mode != crate::challenge::Mode::Off {
+            tracing::info!(key, "no challenge of the cause card: {why}");
+        }
     }
-    record_cause(d, TaskId(primary), a);
+    match mode {
+        crate::challenge::Mode::Active if budget.is_ok() => {
+            // The tasks stay held while the challenge and a second answer run.
+            guard.extend();
+            let ch = crate::challenge::run(
+                d,
+                &c.project,
+                &wt,
+                Some(TaskId(primary)),
+                &format!("cause{primary}"),
+                &crate::challenge::prompt("a cause several tasks may share", &facts, &a),
+            );
+            let mut first = None;
+            if crate::challenge::next(mode, &ch, false) == crate::challenge::Next::Reask {
+                guard.extend();
+                let again = format!("{text}\n\n{}", crate::challenge::reask_block(&ch));
+                first = Some(a.clone());
+                match session(&again, 1) {
+                    Some(StepEnd::Accepted { submission, .. }) => a = finish(submission),
+                    _ => tracing::info!(
+                        key,
+                        "the re-asked cause session gave no answer; the first is posted"
+                    ),
+                }
+            }
+            crate::challenge::attach(&mut a, &ch, mode, first.as_ref(), now_ms());
+            remove_checkout(&c.project, checkout.as_deref());
+            record_cause(d, TaskId(primary), a);
+        }
+        crate::challenge::Mode::Shadow if budget.is_ok() => {
+            // Posted as it would be, then challenged on its own thread with its own checkout, so
+            // nothing about the card, its holds or its timing changes.
+            remove_checkout(&c.project, checkout.as_deref());
+            let challenged = a.clone();
+            let Some(id) = record_cause(d, TaskId(primary), a) else {
+                return;
+            };
+            shadow_challenge(d, &c.project, primary, single_wt, facts, challenged, id);
+        }
+        _ => {
+            remove_checkout(&c.project, checkout.as_deref());
+            record_cause(d, TaskId(primary), a);
+        }
+    }
+}
+
+/// Challenge a posted cause card in shadow mode and store the challenge on its row.
+fn shadow_challenge(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    primary: u64,
+    wt: Option<std::path::PathBuf>,
+    facts: String,
+    a: Value,
+    id: u64,
+) {
+    let (d, p) = (d.clone(), p.clone());
+    let _ = std::thread::Builder::new()
+        .name(format!("challenge-cause-{primary}"))
+        .spawn(move || {
+            let own = wt.is_none().then(|| make_checkout(&d, primary, &p));
+            let dir = wt.or(own.clone()).unwrap_or_else(|| p.path.clone());
+            let ch = crate::challenge::run(
+                &d,
+                &p,
+                &dir,
+                Some(TaskId(primary)),
+                &format!("cause{primary}"),
+                &crate::challenge::prompt("a cause several tasks may share", &facts, &a),
+            );
+            remove_checkout(&p, own.as_deref());
+            crate::challenge::store_on_row(&d, id, &ch, crate::challenge::Mode::Shadow);
+            d.poke();
+        });
 }
 
 fn same_names(g: &Gathered) -> Vec<String> {
@@ -1493,7 +1604,7 @@ pub(crate) fn remove_checkout(p: &crate::config::ProjectCfg, dir: Option<&std::p
 
 /// Store a submitted cause diagnosis (`a` has `kind`, `cause_key` and `tasks`) and apply its
 /// recommended option or leave the card pending. Only a lone `retry` is applied by itself.
-pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
+pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u64> {
     let (verdict, rec_args) = crate::diagnose::recommended(&a);
     let now = now_ms();
     let tasks: Vec<u64> = a["tasks"]
@@ -1526,7 +1637,9 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
     }
     // A red base: the fix is filed and the task waits for it without asking; `land_now` stays
     // the owner's, as a card of its own (task 1713, behind `[recovery] second_stage`).
-    let plan = if d.cfg.second_stage {
+    // An answer an active challenge refuted goes to the owner as it is (task 2272).
+    let challenged = crate::challenge::keeps_for_owner(&a);
+    let plan = if d.cfg.second_stage && !challenged {
         crate::diagnose::red_base_plan(&a)
     } else {
         crate::diagnose::RedBase::No
@@ -1544,10 +1657,8 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         a = card.clone();
         a["evidence_lines"] = json!(lines);
     }
-    let Ok(w) = d.world() else { return };
-    let Some(t) = w.tasks.get(&primary) else {
-        return;
-    };
+    let Ok(w) = d.world() else { return None };
+    let t = w.tasks.get(&primary)?;
     let failed_at = t.state_entered_at.0;
     let signature = crate::health::signature(t.failure.as_deref().unwrap_or(""));
     let recent = d
@@ -1566,7 +1677,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         no_code_change: rec_args["no_code_change"].as_bool().unwrap_or(false),
         applied_recently: recent,
         auto_retry_pending: crate::autoretry::pending(d, t),
-        card_only: false,
+        card_only: challenged,
         // A cause speaks for several tasks: a repair of one branch is for the task's own session.
         repaired_before: true,
         red_base_safe: plan == crate::diagnose::RedBase::Whole,
@@ -1591,7 +1702,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         (now, failed_at),
         move |id| crate::diagnose::build_card(id, card_task, &card_args).map(|c| c.to_string()),
     ) else {
-        return;
+        return None;
     };
     // A cause card left for the owner is read by triage first (task 2096).
     if action != crate::diagnose::Action::Apply {
@@ -1633,6 +1744,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) {
         }
     }
     d.poke();
+    Some(id)
 }
 
 /// Whether any option of the card holds this action.

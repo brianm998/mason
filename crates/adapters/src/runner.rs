@@ -464,6 +464,7 @@ impl<'a> StepRunner<'a> {
                     Some(
                         ev @ (AgentEvent::Plan { .. }
                         | AgentEvent::Skill { .. }
+                        | AgentEvent::ToolError { .. }
                         | AgentEvent::FileEdit { .. }),
                     ) => {
                         if let Some(f) = &spec.on_agent_event {
