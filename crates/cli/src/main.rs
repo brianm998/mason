@@ -6039,7 +6039,29 @@ fn provider_stats_text(r: &Value) -> String {
             None => "Shadow routing: no comparison yet (needs two accounts of the same priority with landed tasks); it routes nothing.\n".to_string(),
         });
     }
+    out.push_str(&challenge_line(&r["challenges"]));
     out
+}
+
+/// The challenger's line of the report (task 2272): how often it agreed with a cause card or a
+/// health verdict, and how often the owner chose otherwise when it refuted one.
+fn challenge_line(c: &Value) -> String {
+    let Some(n) = c["challenged"].as_u64() else {
+        return String::new();
+    };
+    let g = |k: &str| c[k].as_u64().unwrap_or(0);
+    match c["agreement_rate"].as_f64() {
+        Some(rate) => format!(
+            "Challenger: {n} cards challenged; it could not disprove {} and refuted {} ({:.0}% agreement), {} gave no answer; the owner answered {} refuted cards and chose otherwise than the recommendation {} times.\n",
+            g("holds"),
+            g("refuted"),
+            rate * 100.0,
+            g("failed"),
+            g("refuted_answered"),
+            g("refuted_owner_differed"),
+        ),
+        None => format!("Challenger: {n} cards challenged, none answered yet.\n"),
+    }
 }
 
 fn usage_text(r: &Value) -> String {
@@ -6594,4 +6616,25 @@ fn print_budget(id: u64, b: &Value) {
     line("sessions", &b["sessions"], &b["max_sessions"]);
     line("fresh tokens", &b["fresh_tokens"], &b["max_fresh_tokens"]);
     line("total tokens", &b["total_tokens"], &b["max_total_tokens"]);
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::challenge_line;
+    use serde_json::json;
+
+    #[test]
+    fn the_challenger_line_reports_agreement_and_owner_disagreement() {
+        let l = challenge_line(
+            &json!({"challenged": 5, "holds": 3, "refuted": 1, "failed": 1,
+            "agreement_rate": 0.75, "refuted_answered": 1, "refuted_owner_differed": 1}),
+        );
+        assert!(l.contains("5 cards challenged"), "{l}");
+        assert!(l.contains("(75% agreement)"), "{l}");
+        assert!(
+            l.contains("chose otherwise than the recommendation 1 times"),
+            "{l}"
+        );
+        assert!(challenge_line(&json!(null)).is_empty());
+    }
 }
