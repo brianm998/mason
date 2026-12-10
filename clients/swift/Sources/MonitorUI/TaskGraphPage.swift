@@ -131,7 +131,7 @@ struct TaskGraphCanvas: View {
     var openLanded: () -> Void = {}
 
     var body: some View {
-        let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
+        let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: self.size)
         let size = g.canvasSize
         let m = TaskGraphGeometry.margin
         ZStack(alignment: .topLeading) {
@@ -172,7 +172,7 @@ struct TaskGraphCanvas: View {
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
             ForEach(graph.nodes, id: \.id) { n in
                 let r = g.cardRect(n)
-                TaskCard(node: n, size: size, model: model, open: open)
+                TaskCard(node: n, size: self.size, model: model, open: open)
                     .offset(x: r.minX, y: r.minY)
             }
         }
