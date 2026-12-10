@@ -35,15 +35,14 @@ final class TopBarFitTests: XCTestCase {
         }
         model.header = h
         var u = UsageView()
-        u.providers = ["claude", "claude-second"].map { name -> Mason_V1_ProviderStatus in
+        u.providers = [("claude", "Claude", "ok"), ("claude-second", "Claude API", "low")].map { name, label, level -> Mason_V1_ProviderStatus in
             var p = Mason_V1_ProviderStatus()
             p.name = name
+            p.label = label
+            p.level = level
+            p.levelText = "level \(level)"
             return p
         }
-        u.topBar = [
-            "claude 5-hour 82%, resets 1 h 10 m", "claude Weekly 40%, resets 3 d",
-            "claude-second 5-hour 10%, resets 4 h", "claude-second Weekly 95%, resets 2 d",
-        ]
         model.usage = u
         return model
     }
@@ -66,15 +65,41 @@ final class TopBarFitTests: XCTestCase {
         XCTAssertLessThan(one.width, 1000.5)
     }
 
-    func testUsageLinesAreAllTheAccountsLinesInOrder() {
-        let model = crowdedModel(attention: 0)
-        let p = model.usage!.providers[0]
-        XCTAssertEqual(topBarUsageLines(model.usage, p), ["claude 5-hour 82%, resets 1 h 10 m", "claude Weekly 40%, resets 3 d"])
-        var none = Mason_V1_ProviderStatus()
-        none.name = "codex"
-        none.sessionsUsed = 1
-        none.sessionsLimit = 4
-        XCTAssertEqual(topBarUsageLines(model.usage, none), ["codex: 1 of 4 sessions"])
+    func testProviderCardsAreTheAccountsInOrderWithTheirLevels() {
+        let chips = ProviderChip.ordered(crowdedModel(attention: 0).usage!.providers)
+        XCTAssertEqual(chips.map(\.label), ["Claude", "Claude API"])
+        XCTAssertEqual(chips.map(\.level), [.ok, .low])
+        let theme = Theme(dark: false, scale: 1)
+        XCTAssertEqual(providerToneColor(theme, .ok), theme.ok)
+        XCTAssertEqual(providerToneColor(theme, .caution), theme.slow)
+        XCTAssertEqual(providerToneColor(theme, .error), theme.attention)
+        XCTAssertEqual(providerToneColor(theme, .neutral), theme.muted)
+    }
+
+    /// Task 2188: the providers row with one account per colour (green, yellow, red, grey),
+    /// rendered offscreen for the stage note.
+    func testRenderTheProviderCardsOffscreen() throws {
+        let dir = ProcessInfo.processInfo.environment["MASON_TOPBAR_IMAGES"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("topbar-s2235")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let model = MonitorModel()
+        var u = UsageView()
+        u.providers = [("claude", "Claude", "ok"), ("api", "Claude API", "low"), ("codex", "Codex", "waiting"), ("local", "Local", "")]
+            .map { name, label, level -> Mason_V1_ProviderStatus in
+                var p = Mason_V1_ProviderStatus()
+                p.name = name
+                p.label = label
+                p.level = level
+                return p
+            }
+        model.usage = u
+        XCTAssertEqual(ProviderChip.ordered(u.providers).map(\.level.tone), [.ok, .caution, .error, .neutral])
+        let r = ImageRenderer(content: TopBarProviders(model: model).padding(8).environment(\.theme, Theme(dark: false, scale: 1)))
+        r.scale = 2
+        let png = r.nsImage.flatMap { $0.tiffRepresentation }.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
+        XCTAssertNotNil(png)
+        XCTAssertGreaterThan(r.nsImage?.size.height ?? 0, 0)
+        try png?.write(to: dir.appendingPathComponent("topbar-providers.png"))
     }
 
     func testZeroCountIsMutedAndNonZeroIsNot() {
@@ -134,13 +159,6 @@ final class TopBarFitTests: XCTestCase {
         XCTAssertEqual(side, theme.illustration, accuracy: 0.001)
         XCTAssertEqual(topBarMascotSide(illustration: 96, bar: 50), 50)
         XCTAssertEqual(topBarMascotMinSide, 48)
-    }
-
-    func testUsageSplitsAtTheResetAndKeepsLinesWithoutOne() {
-        let lines = ["claude 5-hour 14%, resets 4h 1m", "claude Weekly 40%, resets 4d 3h"].flatMap(topBarUsageSplit)
-        XCTAssertEqual(lines, ["claude 5-hour 14%,", " resets 4h 1m", "claude Weekly 40%,", " resets 4d 3h"])
-        XCTAssertEqual(topBarUsageSplit("codex: 1 of 4 sessions"), ["codex: 1 of 4 sessions"])
-        XCTAssertEqual(topBarUsageSplit("claude spend $3"), ["claude spend $3"])
     }
 
     // The laid-out frames of the mascot and tiles at a width, from the bar's probe.

@@ -124,7 +124,7 @@ struct TopBar: View {
                 #endif
             }
 
-            TopBarUsage(model: model, squeeze: squeeze)
+            TopBarProviders(model: model)
             .layoutPriority(-1)
 
             Spacer(minLength: theme.spacing)
@@ -216,13 +216,6 @@ let topBarMascotMinSide: CGFloat = 48
 
 /// The illustration size, or the bar's height if that is less (the maximum; the minimum is 48 pt).
 func topBarMascotSide(illustration: CGFloat, bar: CGFloat) -> CGFloat { min(illustration, bar) }
-
-/// One window's usage text as visual lines: "claude 5-hour 14%, resets 4h 1m" breaks after the
-/// comma, the second line indented by a space. A line with no reset stays one line.
-func topBarUsageSplit(_ line: String) -> [String] {
-    guard let r = line.range(of: ", resets ") else { return [line] }
-    return [String(line[..<r.lowerBound]) + ",", " resets " + String(line[r.upperBound...])]
-}
 
 /// The measured heights of the rows (by key) and of the show-hidden button.
 private struct RowHeights: PreferenceKey {
@@ -804,40 +797,71 @@ struct PendingIssueRow: View {
     }
 }
 
-/// The top-bar lines for an account, in the order received (5-hour, then weekly:
-/// "claude 5-hour 82%, resets 1 h 10 m"); its sessions when it has reported none.
-func topBarUsageLines(_ u: Mason_V1_UsageView?, _ p: Mason_V1_ProviderStatus) -> [String] {
-    let lines = (u?.topBar ?? []).filter { $0.hasPrefix("\(p.name) ") }
-    return lines.isEmpty ? ["\(p.name): \(p.sessionsUsed) of \(p.sessionsLimit) sessions"] : lines
+/// The theme's colour for a card tone: green, the slow amber, the attention red, or muted grey.
+func providerToneColor(_ theme: Theme, _ tone: ProviderTone) -> Color {
+    switch tone {
+    case .ok: return theme.ok
+    case .caution: return theme.slow
+    case .error: return theme.attention
+    case .neutral: return theme.muted
+    }
 }
 
-/// The usage lines in the top bar, a view of their own so a new usage view redraws these and not the bar.
-struct TopBarUsage: View {
+/// "LLM providers:" and one small card per account (task 2188), a view of its own so a new
+/// usage view redraws these and not the bar. Any card or the label opens the providers page.
+struct TopBarProviders: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
-    /// The last form of the bar: the text may truncate. Before that it keeps its full width.
-    var squeeze = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(model.usage?.providers ?? [], id: \.name) { p in
-                // 5-hour above weekly; the first line keeps the account's id, the rest add a number.
-                ForEach(Array(topBarUsageLines(model.usage, p).enumerated()), id: \.offset) { i, line in
-                    // One accessibility element per window, whatever the number of visual lines.
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(topBarUsageSplit(line).enumerated()), id: \.offset) { _, part in
-                            Text(part).lineLimit(1).fixedSize(horizontal: !squeeze, vertical: false)
-                        }
-                    }
-                    .font(theme.small()).foregroundStyle(theme.muted)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(line)
-                    .accessibilityIdentifier(i == 0 ? "topbar-usage:\(p.name)" : "topbar-usage:\(p.name):\(i)")
+        let chips = ProviderChip.ordered(model.usage?.providers ?? [])
+        HStack(alignment: .center, spacing: theme.spacingSmall) {
+            if chips.isEmpty {
+                if let note = model.usage?.note {
+                    Text(note).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
+                }
+            } else {
+                Button { model.go(.usage) } label: {
+                    Text("LLM providers:").font(theme.small()).foregroundStyle(theme.muted)
+                        .lineLimit(1).fixedSize()
+                }
+                .buttonStyle(.plain)
+                .hint("Open the LLM Providers page")
+                .accessibilityIdentifier("topbar-providers")
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(chips) { c in ProviderChipView(chip: c) { model.go(.usage) } }
                 }
             }
-            if let note = model.usage?.note, (model.usage?.providers.isEmpty ?? true) {
-                Text(note).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
-            }
         }
+    }
+}
+
+/// One account card: its label and level symbol, filled and stroked in the level's colour.
+struct ProviderChipView: View {
+    @Environment(\.theme) var theme
+    let chip: ProviderChip
+    let open: () -> Void
+
+    var body: some View {
+        let color = providerToneColor(theme, chip.level.tone)
+        Button(action: open) {
+            HStack(spacing: 3) {
+                Text(chip.label).lineLimit(1)
+                Image(systemName: chip.level.symbol).foregroundStyle(color)
+            }
+            .font(theme.small(.medium))
+            .foregroundStyle(theme.text)
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: theme.radius).fill(color.opacity(0.15)))
+            .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(color, lineWidth: 1))
+            .fixedSize()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(chip.levelText)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(chip.accessibilityLabel)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("topbar-provider:\(chip.name)")
     }
 }
