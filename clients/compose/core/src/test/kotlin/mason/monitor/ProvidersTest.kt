@@ -8,6 +8,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import mason.v1.ProviderStatus
+import mason.v1.ProviderTask
 import mason.v1.TaskRow
 import org.json.JSONObject
 
@@ -108,5 +109,50 @@ class ProvidersTest {
         assertEquals(listOf("a"), t?.lines)
         assertNull(ProviderTestResult.parse("{}"))
         assertTrue(AdapterInfo.list("not json").isEmpty())
+    }
+
+    // ---- Task 2181: the tasks an account serves, and the account on rows and pages ----
+
+    @Test fun servingLinesKeepTheDaemonsOrderAndMuteWaiting() {
+        val p = status("credits").copy(
+            serving = listOf(
+                ProviderTask(task = 12, project = "mason", title = "Fix it", step = "develop", model = "opus", since_ms = 1_000, waiting = false),
+                ProviderTask(task = 15, project = "star", title = "Wait", step = "develop", model = "opus", since_ms = 61_000, waiting = true),
+            ),
+        )
+        val lines = ProviderServing.lines(p, nowMs = 181_000)
+        assertEquals(listOf(12L, 15L), lines.map { it.task })
+        assertEquals("#12 Fix it", lines[0].link)
+        assertEquals("mason · develop · opus · 3 min", lines[0].detail)
+        assertFalse(lines[0].waiting)
+        // A waiting task names no step or model: it has not started on this account.
+        assertEquals("#15 Wait · star · waiting for a session · 2 min", lines[1].text)
+        assertTrue(lines[1].waiting)
+        assertEquals("Serving 1, 1 waiting", ProviderServing.heading(p))
+    }
+
+    @Test fun servingLinesLeaveOutWhatIsUnknown() {
+        val p = status("a").copy(serving = listOf(ProviderTask(task = 7)))
+        assertEquals("#7", ProviderServing.lines(p, nowMs = 5_000).single().text)
+        assertEquals("Serving 1", ProviderServing.heading(p))
+        // An account serving nothing draws no list at all.
+        assertNull(ProviderServing.heading(status("a")))
+        assertTrue(ProviderServing.lines(status("a"), nowMs = 5_000).isEmpty())
+    }
+
+    @Test fun rowLabelOnlyWithMoreThanOneAccount() {
+        val row = TaskRow(id = 3, account = "credits")
+        assertNull(ProviderServing.rowLabel(row, accounts = 0))
+        assertNull(ProviderServing.rowLabel(row, accounts = 1))
+        assertEquals("credits", ProviderServing.rowLabel(row, accounts = 2))
+        // A task no LLM step has served yet has no label, whatever the count.
+        assertNull(ProviderServing.rowLabel(TaskRow(id = 4), accounts = 2))
+        assertEquals(1, ProviderServing.accounts(listOf(status("a"), status("a"))))
+        assertEquals(2, ProviderServing.accounts(listOf(status("a"), status("b"))))
+    }
+
+    @Test fun taskPageAccountLine() {
+        assertEquals("Account: claude", ProviderServing.pageLine(TaskRow(id = 3, account = "claude")))
+        assertNull(ProviderServing.pageLine(TaskRow(id = 3)))
     }
 }
