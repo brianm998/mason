@@ -3246,6 +3246,9 @@ impl Runner {
                     self.narrow_tag()
                 ),
             );
+            if !force {
+                vr.notes.extend(self.clients_not_selected(&suites));
+            }
             *self.ci_red_first.lock().unwrap_or_else(|e| e.into_inner()) = if vr.green {
                 vec![]
             } else {
@@ -4621,22 +4624,41 @@ impl Runner {
         }
     }
 
-    /// The suites to run over this assembly's union diff: the batch tier's,
-    /// selected by what changed.
+    /// The suites to run over this assembly's union diff: the batch tier's and the clients
+    /// tier's (#2234), selected by what changed. A clients suite the union does not pick is not
+    /// run (`clients_not_selected` names it in the batch's note).
     fn suites_for(
         &self,
         def: &mason_definition::Definition,
         batch: &Batch,
         a: &Assembled,
     ) -> Vec<String> {
-        let Some(tier) = self.cfg.batch_suites() else {
+        let mut tier: Vec<String> = self.cfg.batch_suites().unwrap_or_default().to_vec();
+        for s in self.cfg.clients_suites().unwrap_or_default() {
+            if !tier.contains(s) {
+                tier.push(s.clone());
+            }
+        }
+        if tier.is_empty() {
             return vec![];
-        };
+        }
         let paths = batch.union_diff(a);
-        match def.testing.impact.select(&paths, tier) {
-            Selection::All => tier.to_vec(),
+        match def.testing.impact.select(&paths, &tier) {
+            Selection::All => tier,
             Selection::Some(v) => v,
         }
+    }
+
+    /// The clients tier's suites (#2234) that `suites` (the batch's selection) leaves out, as
+    /// notes for the batch: "swift-clients: not selected for this batch".
+    fn clients_not_selected(&self, suites: &[String]) -> Vec<String> {
+        self.cfg
+            .clients_suites()
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| !suites.contains(s))
+            .map(|s| format!("{s}: not selected for this batch"))
+            .collect()
     }
 
     /// The local suites that cover every failed CI job (`[ci.local]`), or `None` when any
@@ -8498,10 +8520,11 @@ impl Runner {
     }
 
     /// The suites a post-land run of a `verify = "after"` landing runs: what the landing did
-    /// not run before the push (the `batch` and `exit` tiers) and the `post-land` tier's.
+    /// not run before the push (the `batch`, `clients` and `exit` tiers) and the `post-land`
+    /// tier's.
     fn after_suites(&self, def: &mason_definition::Definition) -> Vec<String> {
         let mut v: Vec<String> = vec![];
-        for t in ["batch", "exit", "post-land"] {
+        for t in ["batch", "clients", "exit", "post-land"] {
             if let Some(t) = self.cfg.tier(t) {
                 for n in &t.suites {
                     if !v.contains(n) && def.testing.suite(n).is_some() {
