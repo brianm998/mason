@@ -56,12 +56,55 @@ fn disk_probe_ms(d: &Daemon) -> u64 {
 /// A failure's signature: its first line without digits, hashes and paths' noise.
 pub fn signature(failure: &str) -> String {
     let line = failure.lines().next().unwrap_or("").to_lowercase();
-    let s: String = line
+    let s: String = mask_hashes(&line)
         .chars()
         .map(|c| if c.is_ascii_digit() { '#' } else { c })
         .collect();
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     s.chars().take(80).collect()
+}
+
+/// `line` with every run of 7 or more hex characters that holds a digit (a commit hash) put as
+/// one `#`: a retried landing pushes a new merge commit, and the same failure must keep its
+/// signature (s2278).
+fn mask_hashes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() >= 7 && run.chars().any(|c| c.is_ascii_digit()) {
+            out.push('#');
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in line.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_hash_does_not_change_a_failures_signature() {
+        let a = signature("git push origin ab3d516306384eb8c609f4036d540c2956b5d415:refs/heads/main failed (Some(1))");
+        let b = signature("git push origin 0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f:refs/heads/main failed (Some(1))");
+        assert_eq!(a, b);
+        assert_eq!(
+            signature("job deadbeef never got a runner"),
+            "job deadbeef never got a runner"
+        );
+        assert_ne!(signature("push failed"), signature("fetch failed"));
+    }
 }
 
 /// The CPU percentage and where it came from: the configured source, else the

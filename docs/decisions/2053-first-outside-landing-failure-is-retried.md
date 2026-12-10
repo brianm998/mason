@@ -11,3 +11,7 @@ Decision: `trigger_for` treats landing like any state: Outside is diagnosed only
 holds for an open card whose cause is `environment` and whose recommended option is only
 `file_task` actions plus one `retry` (the compound `record_verdict` already decides as a retry,
 task 2008): the card stays as information and the loop retries. Any other card still holds.
+
+`health::signature` masks commit hashes (hex runs of 7+ characters holding a digit): a retried
+landing pushes a new merge commit, and without the mask its failure never matched the first one,
+so `repeated` was never true at landing.
