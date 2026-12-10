@@ -4,6 +4,7 @@ package mason.monitor
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import mason.v1.CommandResult
@@ -159,11 +160,18 @@ class ChatTest {
     }
 
     @Test
-    fun aSeedIsNeverOverTypedText() {
-        val c = ChatComposer(draft = "hello").submit(working = false).composer
+    fun upInAnEmptyComposerRecallsTheLastMessageAndASeedIsNeverOverTypedText() {
+        assertNull(ChatComposer().historyUp(emptyList()))
+        var c = ChatComposer(draft = "hello").submit(working = false).composer
         assertEquals(1, c.submitted)
-        assertEquals("hello", c.copy(draft = "hello").seed("drafted").draft)
-        assertEquals("drafted", c.seed("drafted").draft)
+        // The sent message comes back from the transcript.
+        val sent = listOf(ChatMessage(1, "owner", text = "hello"))
+        c = assertNotNull(c.historyUp(sent))
+        assertEquals("hello", c.draft)
+        // An edited draft is the cursor's.
+        assertNull(c.copy(draft = "hello!").historyUp(sent))
+        assertEquals("hello", c.seed("drafted").draft)
+        assertEquals("drafted", c.copy(draft = "").seed("drafted").draft)
     }
 
     @Test
