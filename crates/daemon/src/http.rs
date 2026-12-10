@@ -571,12 +571,26 @@ pub(crate) fn file_request(
     b: &Value,
     trust: TrustSource,
 ) -> Result<(Option<u64>, u64), (StatusCode, Json<Value>)> {
+    file_request_guarded(d, pid, b, trust, |d, pid| {
+        crate::selfguard::check_filing_as(d, pid, trust)
+    })
+}
+
+/// [`file_request`] with `guard` in place of selfguard's check for a filing that is not a
+/// proposal: a caller whose filings selfguard counts differently (a release setup) passes its own.
+pub(crate) fn file_request_guarded(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    b: &Value,
+    trust: TrustSource,
+    guard: impl FnOnce(&Daemon, ProjectId) -> Result<(), String>,
+) -> Result<(Option<u64>, u64), (StatusCode, Json<Value>)> {
     // A proposal spends nothing, so only the cooldown refuses it (decision 0046).
     let proposed = b["proposed"].as_bool().unwrap_or(false);
     if proposed {
         crate::selfguard::check_filing_proposal(d, pid)
     } else {
-        crate::selfguard::check_filing_as(d, pid, trust)
+        guard(d, pid)
     }
     .map_err(|e| fail(StatusCode::TOO_MANY_REQUESTS, e))?;
     let title = b["title"].as_str().unwrap_or_default().trim().to_string();
