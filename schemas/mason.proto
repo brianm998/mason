@@ -1086,6 +1086,8 @@ message GraphNode {
   // The first paragraph of the task body, whitespace collapsed, at most 400 characters; empty
   // when the body is empty.
   string summary = 13;
+  // The same row the sidebar sends for this task, with `body` empty (#2215).
+  TaskRow row = 14;
 }
 
 // One task a card depends on. A blocker outside the subscription's projects has only `id`,
@@ -2062,6 +2064,8 @@ message TaskLanding {
   repeated string allowed_actions = 14;
   // s788: the task's own standing in its batch ("verifying", "integrating", ...).
   string standing = 15;
+  // The same row the sidebar sends for this task, with `body` empty (#2215).
+  TaskRow row = 16;
 }
 
 message ProviderStatus {

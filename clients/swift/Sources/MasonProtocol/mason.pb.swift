@@ -3064,9 +3064,21 @@ public nonisolated struct Mason_V1_GraphNode: Sendable {
   /// when the body is empty.
   public var summary: String = String()
 
+  /// The same row the sidebar sends for this task, with `body` empty (#2215).
+  public var row: Mason_V1_TaskRow {
+    get {_row ?? Mason_V1_TaskRow()}
+    set {_row = newValue}
+  }
+  /// Returns true if `row` has been explicitly set.
+  public var hasRow: Bool {self._row != nil}
+  /// Clears the value of `row`. Subsequent reads from it will return its default value.
+  public mutating func clearRow() {self._row = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _row: Mason_V1_TaskRow? = nil
 }
 
 /// One task a card depends on. A blocker outside the subscription's projects has only `id`,
@@ -5393,9 +5405,21 @@ public nonisolated struct Mason_V1_TaskLanding: Sendable {
   /// s788: the task's own standing in its batch ("verifying", "integrating", ...).
   public var standing: String = String()
 
+  /// The same row the sidebar sends for this task, with `body` empty (#2215).
+  public var row: Mason_V1_TaskRow {
+    get {_row ?? Mason_V1_TaskRow()}
+    set {_row = newValue}
+  }
+  /// Returns true if `row` has been explicitly set.
+  public var hasRow: Bool {self._row != nil}
+  /// Clears the value of `row`. Subsequent reads from it will return its default value.
+  public mutating func clearRow() {self._row = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _row: Mason_V1_TaskRow? = nil
 }
 
 public nonisolated struct Mason_V1_ProviderStatus: @unchecked Sendable {
@@ -12098,7 +12122,7 @@ nonisolated extension Mason_V1_SidebarView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_GraphNode: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GraphNode"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}state\0\u{1}slot\0\u{1}lane\0\u{1}status\0\u{3}status_text\0\u{1}step\0\u{1}priority\0\u{1}needs\0\u{1}summary\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}state\0\u{1}slot\0\u{1}lane\0\u{1}status\0\u{3}status_text\0\u{1}step\0\u{1}priority\0\u{1}needs\0\u{1}summary\0\u{1}row\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12119,12 +12143,17 @@ nonisolated extension Mason_V1_GraphNode: SwiftProtobuf.Message, SwiftProtobuf._
       case 11: try { try decoder.decodeSingularStringField(value: &self.priority) }()
       case 12: try { try decoder.decodeRepeatedMessageField(value: &self.needs) }()
       case 13: try { try decoder.decodeSingularStringField(value: &self.summary) }()
+      case 14: try { try decoder.decodeSingularMessageField(value: &self._row) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.id != 0 {
       try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 1)
     }
@@ -12164,6 +12193,9 @@ nonisolated extension Mason_V1_GraphNode: SwiftProtobuf.Message, SwiftProtobuf._
     if !self.summary.isEmpty {
       try visitor.visitSingularStringField(value: self.summary, fieldNumber: 13)
     }
+    try { if let v = self._row {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -12181,6 +12213,7 @@ nonisolated extension Mason_V1_GraphNode: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.priority != rhs.priority {return false}
     if lhs.needs != rhs.needs {return false}
     if lhs.summary != rhs.summary {return false}
+    if lhs._row != rhs._row {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -16438,7 +16471,7 @@ nonisolated extension Mason_V1_BatchMemberDetail: SwiftProtobuf.Message, SwiftPr
 
 nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}status\0\u{1}position\0\u{1}why\0\u{1}batch\0\u{1}phase\0\u{3}phase_index\0\u{3}phase_total\0\u{3}phase_ms\0\u{3}ci_state\0\u{3}allowed_actions\0\u{1}standing\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}status\0\u{1}position\0\u{1}why\0\u{1}batch\0\u{1}phase\0\u{3}phase_index\0\u{3}phase_total\0\u{3}phase_ms\0\u{3}ci_state\0\u{3}allowed_actions\0\u{1}standing\0\u{1}row\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -16461,12 +16494,17 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
       case 13: try { try decoder.decodeSingularStringField(value: &self.ciState) }()
       case 14: try { try decoder.decodeRepeatedStringField(value: &self.allowedActions) }()
       case 15: try { try decoder.decodeSingularStringField(value: &self.standing) }()
+      case 16: try { try decoder.decodeSingularMessageField(value: &self._row) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.task != 0 {
       try visitor.visitSingularUInt64Field(value: self.task, fieldNumber: 1)
     }
@@ -16512,6 +16550,9 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
     if !self.standing.isEmpty {
       try visitor.visitSingularStringField(value: self.standing, fieldNumber: 15)
     }
+    try { if let v = self._row {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 16)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -16531,6 +16572,7 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.ciState != rhs.ciState {return false}
     if lhs.allowedActions != rhs.allowedActions {return false}
     if lhs.standing != rhs.standing {return false}
+    if lhs._row != rhs._row {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

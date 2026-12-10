@@ -190,6 +190,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 step: n.step.clone(),
                 needs: extras.get(&n.id).map(|e| e.0.clone()).unwrap_or_default(),
                 summary: extras.get(&n.id).map(|e| e.1.clone()).unwrap_or_default(),
+                row: ctx.w.tasks.get(&n.id).map(|t| ctx.card_row(t)),
             })
             .collect(),
         edges: g

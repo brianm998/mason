@@ -32,6 +32,7 @@ mod branch_manifest;
 mod bug_alerts;
 mod build_count;
 mod cancel_no_relaunch;
+mod card_rows;
 mod cargo_only_reuse;
 mod chat_model;
 mod chat_provider;
