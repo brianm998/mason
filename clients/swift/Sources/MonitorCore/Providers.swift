@@ -184,7 +184,8 @@ public enum ProviderCards {
 
 
     /// "Preferred provider" for the first card, then "2nd", "3rd", "4th", "11th"... for `index` 0, 1, 2...
-    public static func rankLabel(_ index: Int) -> String {
+    public static func rankLabel(_ index: Int, routing: String = "") -> String {
+        if routing == "balanced" { return rankLabel(index) + " (order only breaks ties)" }
         if index <= 0 { return "Preferred provider" }
         let n = index + 1
         let tens = n % 100
@@ -223,7 +224,39 @@ public enum ProviderCards {
     public static let speedHelp =
         "When work is waiting MASON uses every account, including ones that bill per use or past plan limits. Depending on how your accounts are set up, this can add charges with those LLM providers."
     public static let policyRoutingHelp =
-        "The policy works together with the routing mode (which account is preferred and when work moves to others)."
+        "The policy works together with the routing mode (Routing, beside the policy): the mode says which account is preferred and when new tasks move to others; the policy decides whether a session that costs extra may start at all. Every routing mode respects fiscal restraint."
+
+    /// The routing modes in the picker's order: wire name and display name.
+    public static let routingModes: [(id: String, name: String)] = [
+        ("preferred-always", "Preferred always"), ("preferred-normally", "Preferred normally"),
+        ("preferred", "Preferred"), ("balanced", "Fully balanced"),
+    ]
+
+    public static func routingName(_ m: String) -> String {
+        routingModes.first { $0.id == m }?.name ?? m
+    }
+
+    public static func routingHelp(_ m: String) -> String {
+        let all = "Every mode respects fiscal restraint: no session that costs extra is started under it."
+        switch m {
+        case "preferred-always":
+            return "Use the preferred provider until it would cost extra (fiscal restraint) or always (speed); you are alerted if it bills extra while another provider is free.\n\n" + all
+        case "preferred-normally":
+            return "Use the preferred provider; once it nears its limit (critical_at, 95% by default) move a growing share of new tasks to other providers that are not near theirs, up to all of them when the preferred one would cost money or is unavailable.\n\n" + all
+        case "preferred":
+            return "The same, but starting earlier, at warn_at (80% by default, when its card turns yellow).\n\n" + all
+        case "balanced":
+            return "Spread new tasks so every provider uses up its capacity at the same rate, taking each limit's reset time into account.\n\n" + all
+        default:
+            return all
+        }
+    }
+
+    /// The body of `POST /llm/routing`.
+    public static func routingBody(_ m: String) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: ["routing": m]) else { return "{}" }
+        return String(data: d, encoding: .utf8) ?? "{}"
+    }
 
     /// The policy the switch turns to: `speed` <-> `fiscal-restraint`. A daemon from before task
     /// 2187 says `spending`, the old name of fiscal restraint.

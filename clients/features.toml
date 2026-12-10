@@ -931,10 +931,9 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 
 [feature.llm-routing]
 description = "The LLM Providers header shows \"Routing: <mode>\" (Preferred always, Preferred normally, Preferred, Balanced) with hover help on how the mode interacts with fiscal restraint, and owners who can act pick another mode from a menu; the policy help names the routing mode"
-swift = "todo"
+swift = "done"
 compose = "done"
-ios = "todo"
-platform_reason = "The Swift and iOS monitors do not show the routing mode header or its Change menu yet; the Compose monitor has both (s2251), and the Swift picker follows it (task H)"
+ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
