@@ -282,6 +282,36 @@ pub fn narrow_with(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
+    narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
+}
+
+/// [`narrow_noted`] with the text each path is compared with taken from `old_rev`, not from the
+/// merge base with `origin/develop`: the pick of what differs between the tree `old_rev` names
+/// and the worktree. The landing batch's re-check after a split (#2262) compares the remaining
+/// union with the tree the red round verified.
+pub fn narrow_against(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+    old_rev: &str,
+) -> Result<(Narrow, Vec<String>), String> {
+    narrow_with_old(wt, paths, tests, smoke, named, None, false, Some(old_rev))
+        .map(|(n, notes, _)| (n, notes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn narrow_with_old(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+    budget: Option<&crate::affected::Budget>,
+    fine: bool,
+    old_rev: Option<&str>,
+) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
     if !tests {
         return changed_packages(wt, paths)
             .map(|p| (Narrow::Packages(p), vec![], vec![]))
@@ -319,9 +349,12 @@ pub fn narrow_with(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let cov = crate::covmap::load_fresh(now);
-    let base = mason_landing::git::run(wt, &["merge-base", "HEAD", "origin/develop"])
-        .ok()
-        .map(|b| b.trim().to_string());
+    let base = match old_rev {
+        Some(r) => Some(r.to_string()),
+        None => mason_landing::git::run(wt, &["merge-base", "HEAD", "origin/develop"])
+            .ok()
+            .map(|b| b.trim().to_string()),
+    };
     let old = |p: &str| old_text(wt, base.as_deref(), p);
     let picked = crate::affected::select_with(
         &pkgs,

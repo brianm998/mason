@@ -5424,6 +5424,124 @@ pub fn narrow_for_batch_plus(
     Ok((s, note))
 }
 
+/// What the re-check after a split (#2262) runs of one batch-tier suite.
+#[derive(Debug)]
+pub enum DeltaPick {
+    /// The suite narrowed to what differs, with its note and the number of test groups (or
+    /// packages) it runs.
+    Run(Box<Suite>, String, usize),
+    /// Nothing the parked tasks changed is read by the suite's tests: it runs only the tests
+    /// that were red. Says why.
+    Nothing(String),
+}
+
+/// Why a [`crate::scope::narrow_against`] pick has nothing to run, as opposed to a reason to run
+/// the suite whole.
+fn picks_nothing(why: &str) -> bool {
+    matches!(
+        why,
+        "no test target reads what changed" | "nothing changed that it reads"
+    )
+}
+
+/// A batch-tier suite narrowed for the re-check after a split (#2262): the tests that may answer
+/// differently in the worktree `wt` (the remaining tasks' union) than in the tree `tested` (the
+/// red round's union, the same base and remaining heads plus the parked tasks). The pick is the
+/// one [`narrow_for_batch_plus`] makes (the changed files and the measured coverage; a file the map
+/// cannot place runs its target or package whole), over the files that differ between the two
+/// trees and with each compared with its text in `tested`, without the smoke set: every test of
+/// the red round's pick that reads none of those files answers the same. `Err` says why the
+/// re-check cannot narrow and runs the batch's whole pick instead.
+pub fn narrow_for_split_delta(
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tested: &str,
+    medians: Option<&std::collections::BTreeMap<String, u64>>,
+) -> Result<DeltaPick, String> {
+    let dc = suite
+        .dev_command
+        .as_ref()
+        .ok_or_else(|| "it has no dev_command".to_string())?;
+    let diff = git::run(wt, &["diff", "--name-only", "HEAD", tested]).map_err(|e| e.to_string())?;
+    let all: Vec<String> = diff
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    if all.is_empty() {
+        return Ok(DeltaPick::Nothing(
+            "the parked tasks change nothing in the remaining tree".into(),
+        ));
+    }
+    let (paths, _) = split_for_suite(def, suite, &all);
+    if paths.is_empty() {
+        return Ok(DeltaPick::Nothing(
+            "the impact map sends the parked tasks' files only to other suites".into(),
+        ));
+    }
+    let named = [
+        Some(suite.command.as_str()),
+        suite.build.as_deref(),
+        suite.dev_command.as_deref(),
+        suite.dev_build.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    let n = match crate::scope::narrow_against(
+        wt,
+        &paths,
+        crate::scope::wants_tests(dc),
+        false,
+        &named,
+        tested,
+    ) {
+        Ok((n, _)) => n,
+        Err(why) if picks_nothing(&why) => return Ok(DeltaPick::Nothing(why)),
+        Err(why) => return Err(why),
+    };
+    let count = match &n {
+        crate::scope::Narrow::Packages(p) => p.len(),
+        crate::scope::Narrow::Targets(t) => t.len(),
+    };
+    let mut s = suite.clone();
+    s.command = crate::scope::expand(dc, &n, false);
+    let (shard, _) = dev_shard_noted(suite, &n, medians);
+    s.dev_shard_command = shard;
+    if let Some(db) = &suite.dev_build {
+        s.build = Some(crate::scope::expand(db, &n, true));
+    }
+    s.min_tests = 1;
+    s.narrowed = true;
+    let note = format!(
+        "{}: re-check narrowed to {} over the parked tasks' {} file(s)",
+        suite.name,
+        n.describe(),
+        all.len()
+    );
+    Ok(DeltaPick::Run(Box::new(s), note, count))
+}
+
+/// Whether `suite`'s run stops at its first failing test binary (a `cargo test` or `cargo
+/// nextest` without `--no-fail-fast`, `project_test` standing for `{project_test}`): a red run of
+/// it did not run every test it picked, so it vouches for none of the rest (#2262).
+pub fn stops_at_first_failure(suite: &Suite, project_test: Option<&str>) -> bool {
+    let text = [
+        Some(suite.command.as_str()),
+        suite.dev_command.as_deref(),
+        suite.dev_shard_command.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|c| c.replace("{project_test}", project_test.unwrap_or("")))
+    .collect::<Vec<_>>()
+    .join("\n");
+    (text.contains("cargo test") || text.contains("cargo nextest"))
+        && !text.contains("--no-fail-fast")
+}
+
 /// Where a suite's `narrow_map` is: `~/` is the home directory, else relative to the worktree.
 fn narrow_map_path(wt: &Path, m: &str) -> PathBuf {
     match (m.strip_prefix("~/"), std::env::var_os("HOME")) {
