@@ -63,11 +63,11 @@ data class GraphEdgePath(
 /** How much text a card of a given size holds: title lines, then status text lines, then a project line. */
 data class GraphCardText(val titleLines: Int, val statusLines: Int, val projectLine: Boolean)
 
-/** What of a card's text fits (#2173): lines are cut in the order project, status text, title lines (down to one); the key stays. */
-data class GraphCardLayout(val titleLines: Int, val showStatus: Boolean, val showProject: Boolean) {
+/** What of a card's text fits: lines are cut in the order status text, title lines (down to none); the key line (key and project) stays. */
+data class GraphCardLayout(val titleLines: Int, val showStatus: Boolean) {
     val textHeight: Double
         get() = TaskGraphGeometry.KEY_LINE_HEIGHT +
-            TaskGraphGeometry.TEXT_LINE_HEIGHT * (titleLines + (if (showStatus) 1 else 0) + (if (showProject) 1 else 0))
+            TaskGraphGeometry.TEXT_LINE_HEIGHT * (titleLines + (if (showStatus) 1 else 0))
 }
 
 data class TaskGraphGeometry(
@@ -85,7 +85,7 @@ data class TaskGraphGeometry(
         const val CARD_WIDTH = 96.0
         const val CARD_HEIGHT = 44.0
         const val SLOT_GAP = 12.0
-        const val LANE_GAP = 28.0
+        const val LANE_GAP = 20.0
         const val SLOT_PITCH = CARD_WIDTH + SLOT_GAP
         const val LANE_PITCH = CARD_HEIGHT + LANE_GAP
         const val MARGIN = 8.0
@@ -98,7 +98,8 @@ data class TaskGraphGeometry(
         const val HEADING_HEIGHT = HEADING_ICON_HEIGHT + HEADING_ICON_GAP + HEADING_TEXT_HEIGHT
         /** The width of the heading column when the graph is vertical. */
         const val HEADING_COLUMN_WIDTH = 120.0
-        const val ARC_RISE = 20.0
+        /** How far an arc's highest point is above the top of its lane; less than [LANE_GAP], so an arc stays in the gap. */
+        const val ARC_RISE = 14.0
         const val ARROW_LENGTH = 8.0
         const val ARROW_HALF_WIDTH = 4.0
         const val BAND_LABEL_HEIGHT = 14.0
@@ -106,15 +107,17 @@ data class TaskGraphGeometry(
 
         /** The card's inner layout (#2173), equal to the Swift TaskGraphGeometry: text column above the bar block. */
         const val CARD_TOP_PAD = 4.0
+        /** The padding under the bar, at every card size. */
+        const val CARD_BOTTOM_PAD = 5.0
         const val KEY_LINE_HEIGHT = 13.0
         const val TEXT_LINE_HEIGHT = 13.0
         const val COUNT_LINE_HEIGHT = 11.0
         const val BAR_HEIGHT = 4.0
         const val COUNT_FROM_SCALE = 1.5
 
-        /** The bar block: the count line when shown, 1 dp, the bar, and the padding under it (all but the count scale). */
+        /** The bar block: the count line when shown, 1 dp, the bar, and the padding under it (fixed). */
         fun barBlockHeight(scale: Double, hasCount: Boolean) =
-            (if (hasCount) COUNT_LINE_HEIGHT + 1 else 0.0) + BAR_HEIGHT * scale + 2 * scale
+            (if (hasCount) COUNT_LINE_HEIGHT + 1 else 0.0) + BAR_HEIGHT * scale + CARD_BOTTOM_PAD
 
         /** The room the text column has: the card, less the top padding and the bar block. */
         fun textColumnHeight(scale: Double, hasCount: Boolean) =
@@ -126,12 +129,12 @@ data class TaskGraphGeometry(
             return maxOf(1, (title.length + perLine - 1) / perLine)
         }
 
-        fun cardLayout(scale: Double, titleLines: Int, hasStatus: Boolean, hasProject: Boolean, hasCount: Boolean): GraphCardLayout {
-            var l = GraphCardLayout(maxOf(1, titleLines), hasStatus && scale > 1, hasProject && scale > 1)
+        fun cardLayout(scale: Double, titleLines: Int, hasStatus: Boolean, hasCount: Boolean): GraphCardLayout {
+            // At scale 1 and below the title is one line; larger cards let it wrap.
+            var l = GraphCardLayout(if (scale > 1) maxOf(1, titleLines) else 1, hasStatus && scale > 1)
             val room = textColumnHeight(scale, hasCount)
-            if (l.textHeight > room) l = l.copy(showProject = false)
             if (l.textHeight > room) l = l.copy(showStatus = false)
-            while (l.titleLines > 1 && l.textHeight > room) l = l.copy(titleLines = l.titleLines - 1)
+            while (l.titleLines > 0 && l.textHeight > room) l = l.copy(titleLines = l.titleLines - 1)
             return l
         }
 

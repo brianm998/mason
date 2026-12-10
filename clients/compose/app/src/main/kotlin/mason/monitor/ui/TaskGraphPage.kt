@@ -129,7 +129,6 @@ private fun GraphNeedLink(n: GraphNeed, open: (Long) -> Unit) {
 @Composable
 internal fun TaskGraphCard(
     node: GraphNode,
-    showProject: Boolean,
     geometry: TaskGraphGeometry = TaskGraphGeometry(0, 0),
     model: MonitorModel? = null,
     open: (Long) -> Unit,
@@ -144,7 +143,7 @@ internal fun TaskGraphCard(
     val segments = GraphProgress.segments(cells, node.state)
     val countText = if (segments.isEmpty()) "" else GraphProgress.countLabel(cells, geometry.scale)
     val showCount = countText.isNotEmpty() && segments.isNotEmpty()
-    val layout = TaskGraphGeometry.cardLayout(geometry.scale, TaskGraphGeometry.titleLinesNeeded(node.title, geometry.scale), node.status_text.isNotEmpty(), showProject, showCount)
+    val layout = TaskGraphGeometry.cardLayout(geometry.scale, TaskGraphGeometry.titleLinesNeeded(node.title, geometry.scale), node.status_text.isNotEmpty(), showCount)
     var overCard by remember { mutableStateOf(false) }
     var overPanel by remember { mutableStateOf(false) }
     var shown by remember { mutableStateOf(false) }
@@ -164,14 +163,12 @@ internal fun TaskGraphCard(
           Column(Modifier.weight(1f).fillMaxWidth().clipToBounds().padding(start = 6.dp, top = TaskGraphGeometry.CARD_TOP_PAD.dp, end = 6.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(node.key, style = theme.small(FontWeight.SemiBold, theme.background), maxLines = 1)
-                if (showProject && geometry.scale <= 1.0) Text(node.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(node.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false).testTag("graph:card:${node.id}:project"))
             }
-            Text(node.title, style = theme.small(color = theme.background), maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
+            if (layout.titleLines > 0) Text(node.title, style = theme.small(color = theme.background), maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
             if (layout.showStatus) {
                 Text(node.status_text, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            if (layout.showProject) {
-                Text(node.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
           }
             if (showCount) {
@@ -192,7 +189,7 @@ internal fun TaskGraphCard(
 /** The progress bar: about 4 dp high in the card's bottom inset, one segment per step, in the card's foreground colour. */
 @Composable
 internal fun GraphProgressBar(segments: List<BarSegment>, color: Color, id: Long, scale: Double = 1.0) {
-    Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = (2.0 * scale).dp).height(TaskGraphGeometry.BAR_HEIGHT.dp * scale.toFloat() + (2.0 * scale).dp).testTag("graph:card:$id:bar"),
+    Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = TaskGraphGeometry.CARD_BOTTOM_PAD.dp).height(TaskGraphGeometry.BAR_HEIGHT.dp * scale.toFloat() + TaskGraphGeometry.CARD_BOTTOM_PAD.dp).testTag("graph:card:$id:bar"),
         horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for ((i, s) in segments.withIndex()) {
             Box(Modifier.weight(1f).fillMaxHeight().background(color.copy(alpha = 0.25f)).testTag("graph:card:$id:bar:$i")) {
@@ -261,7 +258,6 @@ internal fun TaskGraphCanvas(
 ) {
     val theme = LocalTheme.current
     val g = remember(graph, scale, vertical, theme.scale) { TaskGraphGeometry.of(graph, scale, vertical, theme.scale) }
-    val showProject = remember(graph) { graph.nodes.map { it.project }.toSet().size > 1 }
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:canvas")) {
         graph.zones.forEachIndexed { i, z ->
             val r = g.zoneRect(z.first_slot, z.last_slot)
@@ -290,7 +286,7 @@ internal fun TaskGraphCanvas(
         TaskGraphEdges(graph, g, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))
         for (n in graph.nodes) {
             val r = g.cardRect(n)
-            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { TaskGraphCard(n, showProject, g, model, open) }
+            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { TaskGraphCard(n, g, model, open) }
         }
     }
 }
@@ -374,13 +370,13 @@ fun TaskGraphPage(model: MonitorModel) {
         if (!vertical) snapshotFlow { horizontal.value }.collect { if (placed) model.reportScroll(it) }
     }
     Column(Modifier.fillMaxSize().padding(theme.spacingLarge), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text("Task graph", style = theme.title(), modifier = Modifier.weight(1f))
+        Row(Modifier.fillMaxWidth().testTag("graph:title-row"), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("Task graph", style = theme.title(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             GraphControls(model)
         }
-        Column(Modifier.weight(1f).verticalScroll(down), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(down), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
             if (g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)) {
-                Box(Modifier.horizontalScroll(horizontal)) {
+                Box(Modifier.fillMaxWidth().horizontalScroll(horizontal)) {
                     TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, scale = scale, vertical = vertical, model = model) { model.go(Page.Task(it)) }
                 }
                 if (g.hidden_history > 0) {

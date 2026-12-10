@@ -177,6 +177,34 @@ class TaskGraphPageTest {
         onNodeWithTag("graph:smaller").assertIsEnabled()
     }
 
+    @Test fun theProjectIsOnTheKeyLineOfEveryCardEvenWithOneProject() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view().let { v -> v.copy(nodes = v.nodes.map { it.copy(project = "mason") }) }
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        for (n in model.taskGraph!!.nodes) onNodeWithTag("graph:card:${n.id}:project", useUnmergedTree = true).assertExists()
+    }
+
+    @Test fun theControlsStayOnScreenWithACanvasWiderThanTheWindow() = runComposeUiTest {
+        val model = MonitorModel()
+        val wide = view().let { v -> v.copy(nodes = v.nodes + (5..40).map { mason.v1.GraphNode(id = it.toLong(), key = "#$it", slot = it, lane = 0, status = "running") }) }
+        model.taskGraph = wide
+        setContent {
+            CompositionLocalProvider(LocalTheme provides theme) {
+                androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.size(400.dp, 300.dp)) { TaskGraphPage(model) }
+            }
+        }
+        for (vertical in listOf(false, true)) {
+            if (model.graphVertical != vertical) onNodeWithTag("graph:rotate").performClick()
+            val window = androidx.compose.ui.geometry.Rect(0f, 0f, 400f * density(), 300f * density())
+            for (tag in listOf("graph:smaller", "graph:bigger", "graph:rotate")) {
+                val b = onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+                assertEquals(true, b.left >= window.left && b.right <= window.right && b.top >= window.top && b.bottom <= window.bottom, "$tag in window, vertical=$vertical")
+            }
+        }
+    }
+
+    private fun androidx.compose.ui.test.ComposeUiTest.density() = 1f
+
     @Test fun rotateMakesQueuedSitAboveDeveloping() = runComposeUiTest {
         val model = MonitorModel()
         model.taskGraph = view()
