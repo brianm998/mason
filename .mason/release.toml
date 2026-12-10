@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# MASON's own release train: the CLI and daemon packages, both monitors and the iOS monitor
+# on TestFlight, all on the workspace version. Format: docs/releases.md "Release
+# configuration". Triggers (nightly, drained) live in the registration, not here.
+schema = 1
+
+[[train]]
+name = "mason"
+tag = "v{version}-{build}"
+legacy_tags = ["v{version}"]
+annotated = true
+branch_model = "bump-commit"
+provider = "github-actions"
+scope = { paths = ["**"], exclude = [".mason/**", "docs/**", "crates/*/tests/**", "scripts/tests/**"] }
+destinations = [
+  { kind = "github-draft" },
+  { kind = "notarized" },
+  { kind = "testflight" },
+]
+secrets = [
+  { name = "APPLE_CERTIFICATE_P12_BASE64", scope = "repo" },
+  { name = "APPLE_CERTIFICATE_PASSWORD", scope = "repo" },
+  { name = "KEYCHAIN_PASSWORD", scope = "repo" },
+  { name = "APPLE_API_KEY_P8_BASE64", scope = "repo" },
+  { name = "APPLE_API_KEY_ID", scope = "repo" },
+  { name = "APPLE_API_ISSUER_ID", scope = "repo" },
+  { name = "APPLE_TEAM_ID", scope = "repo" },
+  { name = "MINISIGN_SECRET_KEY", scope = "repo" },
+  { name = "MINISIGN_PASSWORD", scope = "repo" },
+  { name = "ASC_KEY_P8", scope = "repo" },
+  { name = "ASC_KEY_ID", scope = "repo" },
+  { name = "ASC_ISSUER_ID", scope = "repo" },
+  { name = "IOS_BUNDLE_ID", scope = "var" },
+]
+
+# The workspace version is the only version source; the writer also updates Cargo.lock.
+[train.version]
+scheme = "semver"
+files = [
+  { path = "Cargo.toml", pattern = '^version = "(\d+\.\d+\.\d+)"$' },
+]
+
+# TestFlight has never seen the iOS monitor app, so numbering starts at 1.
+[train.build]
+input = "build"
+floor = 0
+
+[train.github]
+workflows = [
+  { file = ".github/workflows/release.yml", required = true },
+  { file = ".github/workflows/ios-testflight.yml", required = true },
+]
+version = "version"
+build = "build"
+dry_run = "dry_run"
+
+# The EXPECTED-ASSETS block of release.yml, plus the signature over SHA256SUMS.
+[train.assets]
+patterns = [
+  "mason-{version}-aarch64-apple-darwin.tar.gz",
+  "mason-{version}-x86_64-apple-darwin.tar.gz",
+  "mason-{version}-x86_64-unknown-linux-gnu.tar.gz",
+  "mason-{version}-aarch64-unknown-linux-gnu.tar.gz",
+  "mason-{version}-x86_64-pc-windows-msvc.zip",
+  "mason-{version}-x86_64-windows-setup.msi",
+  "mason_{version}_amd64.deb",
+  "mason_{version}_arm64.deb",
+  "mason-{version}-macos.pkg",
+  "MASON-{version}-macos.dmg",
+  "mason-monitor_{version}_amd64.deb",
+  "MASON-Monitor-{version}-windows.msi",
+  "SHA256SUMS",
+  "SHA256SUMS.minisig",
+]
+
+[train.notes]
+style = "changelog"

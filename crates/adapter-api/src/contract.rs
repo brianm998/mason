@@ -60,6 +60,11 @@ pub enum StepKind {
     /// to (#2100). Not a step of the graph. It ends with `submit_blame`; nothing happens when it
     /// fails.
     Judge,
+    /// A read-only light-tier session that tries to disprove the recommendation of a cause card
+    /// or a health session's verdict by checking counterfactuals before the owner reads it (task
+    /// 2272). Not a step of the graph. It ends with `submit_challenge`; nothing changes when it
+    /// fails.
+    Challenge,
     /// The owner's chat that sets up releases for a project that has none (task 1692). The agent
     /// reads the project, asks decision cards, files code and owner-action tasks and reports its
     /// progress. Read-only, never ends by a submission: it ends when the owner ends it or it idles
@@ -88,8 +93,9 @@ pub const HEALTH_ACTIONS: [&str; 5] = [
 /// tree. They have no side effects.
 pub const STATE_TOOLS: [&str; 3] = ["task_state", "batch_state", "node_state"];
 
-pub const ALL_TOOLS: [&str; 31] = [
+pub const ALL_TOOLS: [&str; 32] = [
     "submit_blame",
+    "submit_challenge",
     "submit_brief",
     "submit_critique",
     "submit_triage",
@@ -138,6 +144,7 @@ impl StepKind {
             StepKind::PipelineReview => "pipeline_review",
             StepKind::Refine => "refine",
             StepKind::Judge => "judge",
+            StepKind::Challenge => "challenge",
             StepKind::ReleaseSetup => "release-setup",
             StepKind::NewProject => "newproject",
         }
@@ -158,6 +165,7 @@ impl StepKind {
             StepKind::PipelineReview,
             StepKind::Refine,
             StepKind::Judge,
+            StepKind::Challenge,
             StepKind::ReleaseSetup,
             StepKind::NewProject,
         ]
@@ -218,6 +226,13 @@ impl StepKind {
             StepKind::PipelineReview => &["file_review_tickets"],
             StepKind::Refine => &["submit_brief", "report_progress"],
             StepKind::Judge => &["submit_blame", "report_progress"],
+            StepKind::Challenge => &[
+                "submit_challenge",
+                "report_progress",
+                "task_state",
+                "batch_state",
+                "node_state",
+            ],
             StepKind::ReleaseSetup => &[
                 "ask",
                 "file_task",
@@ -257,6 +272,7 @@ impl StepKind {
             StepKind::PipelineReview => &[],
             StepKind::Refine => &["submit_brief"],
             StepKind::Judge => &["submit_blame"],
+            StepKind::Challenge => &["submit_challenge"],
             StepKind::ReleaseSetup => &[],
             StepKind::NewProject => &[],
         }
@@ -375,6 +391,10 @@ pub const CRITIQUE_PARTS_MAX: usize = 8;
 
 /// The most parts a brief may split an issue into, and the fewest.
 pub const BRIEF_PARTS_MAX: usize = 8;
+
+/// The most evidence lines a challenge may give, and the most characters in each.
+pub const CHALLENGE_EVIDENCE_MAX: usize = 8;
+pub const CHALLENGE_LINE_MAX: usize = 300;
 
 /// The most acceptance criteria a plan may have.
 pub const CRITERIA_MAX: usize = 8;
@@ -646,6 +666,23 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "reason": {"type": "string", "description": "One short paragraph"}
             }),
             &["verdict", "reason"],
+        ),
+        "submit_challenge" => s(
+            "End your challenge of the recommendation you were given with one verdict. \
+             'refuted': a check you made shows the recommended action rests on a wrong cause or \
+             would not help: the same failure on tasks that do not share the suspected cause, the \
+             same red at the base before the suspected change, a metric that moved before it or \
+             was already recovering. 'holds': you tried to disprove it and could not. Give each \
+             check you made as one `evidence` line naming what you read (a task, a job at the \
+             base, a metric and when it moved). 'holds' is an expected and acceptable answer. You \
+             may not change files.",
+            json!({
+                "verdict": {"type": "string", "enum": ["holds", "refuted"]},
+                "reason": {"type": "string", "description": "One short paragraph: why it holds or what disproves it"},
+                "evidence": {"type": "array", "minItems": 1, "maxItems": CHALLENGE_EVIDENCE_MAX, "items": {"type": "string", "maxLength": CHALLENGE_LINE_MAX},
+                    "description": "The checks you made, one line each, with what each showed"}
+            }),
+            &["verdict", "reason", "evidence"],
         ),
         "submit_brief" => s(
             "End your reading of the issue with a brief. verdict 'needs_owner': nobody can act on \
@@ -2188,6 +2225,30 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
         },
         "submit_critique" => critique_problems(a, &mut p),
         "submit_brief" => brief_problems(a, &mut p),
+        "submit_challenge" => {
+            text(a, "reason", 2000, &mut p);
+            if !matches!(
+                a.get("verdict").and_then(Value::as_str),
+                Some("holds" | "refuted")
+            ) {
+                p.push("verdict: required, 'holds' or 'refuted'".into());
+            }
+            match a.get("evidence").and_then(Value::as_array) {
+                Some(l) if !l.is_empty() && l.len() <= CHALLENGE_EVIDENCE_MAX => {
+                    for (i, e) in l.iter().enumerate() {
+                        match e.as_str().map(str::trim) {
+                            Some(t) if !t.is_empty() && t.chars().count() <= CHALLENGE_LINE_MAX => {}
+                            _ => p.push(format!(
+                                "evidence[{i}]: a line of 1 to {CHALLENGE_LINE_MAX} characters"
+                            )),
+                        }
+                    }
+                }
+                _ => p.push(format!(
+                    "evidence: required, 1 to {CHALLENGE_EVIDENCE_MAX} lines, one per check you made"
+                )),
+            }
+        }
         "submit_blame" => {
             text(a, "reason", 2000, &mut p);
             match a.get("verdict").and_then(Value::as_str) {
@@ -3818,7 +3879,8 @@ mod tests {
                     StepKind::ReleaseSetup,
                     StepKind::NewProject,
                     StepKind::PipelineReview,
-                    StepKind::Judge
+                    StepKind::Judge,
+                    StepKind::Challenge
                 ]
                 .iter()
                 .any(|s| s.tools().contains(&t)),
@@ -4972,5 +5034,29 @@ mod tests {
             &json!({"kind": "code", "title": "t", "body": "b"})
         )
         .is_ok());
+    }
+
+    #[test]
+    fn submit_challenge_needs_a_verdict_a_reason_and_its_checks() {
+        let ok = json!({"verdict": "refuted", "reason": "the job is red at the base too",
+            "evidence": ["job trd (windows-2022) red at base run 200"]});
+        assert!(validate("submit_challenge", &ok).is_ok());
+        let holds = json!({"verdict": "holds", "reason": "r", "evidence": ["checked"]});
+        assert!(validate("submit_challenge", &holds).is_ok());
+        let bad = validate(
+            "submit_challenge",
+            &json!({"verdict": "maybe", "reason": "r", "evidence": []}),
+        )
+        .unwrap_err();
+        assert!(bad.iter().any(|p| p.starts_with("verdict")), "{bad:?}");
+        assert!(bad.iter().any(|p| p.starts_with("evidence")), "{bad:?}");
+        let long = json!({"verdict": "holds", "reason": "r",
+            "evidence": ["x".repeat(CHALLENGE_LINE_MAX + 1)]});
+        assert!(validate("submit_challenge", &long).is_err());
+        assert_eq!(StepKind::Challenge.terminal_tools(), &["submit_challenge"]);
+        assert!(StepKind::Challenge.read_only());
+        assert_eq!(StepKind::from_name("challenge"), Some(StepKind::Challenge));
+        let c = ContractHandle::new(StepKind::Challenge, Box::new(NoChecks));
+        assert!(c.call("submit_challenge", &ok).ok);
     }
 }
