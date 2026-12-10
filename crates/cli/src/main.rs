@@ -65,6 +65,7 @@ mod remote;
 mod remove;
 mod resources;
 mod service;
+mod submit;
 mod testing;
 
 use client::{CallError, Daemon};
@@ -100,6 +101,9 @@ mason: command-line client for the MASON pipeline
   mason task brief <id>               the recovery brief a hand-off left on a failed or stuck task (what failed, what was tried, how to resume)
   mason task diagnosis <id> [apply|dismiss N]   what the diagnosis agent said about a failed task;
                                       apply (its recommended option) or dismiss a pending one
+  mason task submit <branch> --project P [--title T] [--body-file F] [--review|--no-review]
+                                      hand a pushed, finished branch to the pipeline: it starts at the test
+                                      step, is reviewed and lands like any task (--no-review: owner only)
   mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
                                       advance (holds = owner), or stop doing so
   mason task waive-weakening <id>           owner only: accept the branch's weakening findings for
@@ -4888,6 +4892,44 @@ fn main() {
                         Some(&json!({"note": note})),
                     ));
                     println!("Task #{id}: refining; the brief arrives as a note (see `mason task notes {id}`)");
+                }
+                "submit" => {
+                    let parsed =
+                        submit::parse(&std::mem::take(&mut a.rest)).unwrap_or_else(|e| die(&e));
+                    if !parsed.review {
+                        act_as_owner();
+                    }
+                    let body = parsed.body_file.as_ref().map_or_else(String::new, |f| {
+                        std::fs::read_to_string(f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")))
+                    });
+                    let project = parsed.project.clone().unwrap_or_else(|| {
+                        let s = or_die(d.call("GET", "/status", None));
+                        let ps: Vec<String> = s["projects"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect();
+                        match ps.as_slice() {
+                            [one] => one.clone(),
+                            [] => die("no projects are configured (see `mason doctor`)"),
+                            many => die(&format!(
+                                "which project? use --project with one of: {}",
+                                many.join(", ")
+                            )),
+                        }
+                    });
+                    let r = or_die(d.call(
+                        "POST",
+                        "/tasks/submit",
+                        Some(&submit::request(&parsed, &project, &body)),
+                    ));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    println!("{}", submit::done(&r, &project));
                 }
                 "approve-protected" => {
                     let id = task_id(&mut a);

@@ -241,6 +241,7 @@ mod stall_hold;
 mod step_phases;
 mod stop;
 mod stuck;
+mod submit_branch;
 mod submit_gate;
 mod suite_budget;
 mod suite_builds;
