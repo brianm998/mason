@@ -807,32 +807,44 @@ func providerToneColor(_ theme: Theme, _ tone: ProviderTone) -> Color {
     }
 }
 
-/// "LLM providers:" and one small card per account (task 2188), a view of its own so a new
-/// usage view redraws these and not the bar. Any card or the label opens the providers page.
+/// "LLM providers:" on its own line over one small card per account (tasks 2188, 2261),
+/// left-aligned with them so the label's width is not spent beside every card row. A view of
+/// its own so a new usage view redraws these and not the bar. Any card or the label opens the
+/// providers page.
 struct TopBarProviders: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
 
     var body: some View {
         let chips = ProviderChip.ordered(model.usage?.providers ?? [])
-        HStack(alignment: .center, spacing: theme.spacingSmall) {
-            if chips.isEmpty {
+        if chips.isEmpty {
+            HStack(alignment: .center, spacing: theme.spacingSmall) {
                 if let note = model.usage?.note {
                     Text(note).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
                 }
-            } else {
-                Button { model.go(.usage) } label: {
-                    Text("LLM providers:").font(theme.small()).foregroundStyle(theme.muted)
-                        .lineLimit(1).fixedSize()
-                }
-                .buttonStyle(.plain)
-                .hint("Open the LLM Providers page")
-                .accessibilityIdentifier("topbar-providers")
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(chips) { c in ProviderChipView(chip: c) { model.go(.usage) } }
-                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                TopBarProvidersLabel(model: model)
+                ForEach(chips) { c in ProviderChipView(chip: c) { model.go(.usage) } }
             }
         }
+    }
+}
+
+/// The "LLM providers:" label over the cards; a click opens the providers page.
+struct TopBarProvidersLabel: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+
+    var body: some View {
+        Button { model.go(.usage) } label: {
+            Text("LLM providers:").font(theme.small()).foregroundStyle(theme.muted)
+                .lineLimit(1).fixedSize()
+        }
+        .buttonStyle(.plain)
+        .hint("Open the LLM Providers page")
+        .accessibilityIdentifier("topbar-providers")
     }
 }
 
