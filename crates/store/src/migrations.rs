@@ -1377,6 +1377,16 @@ const STEPS: &[&str] = &[
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
 
+/// The index of the first step whose text contains `text`: the version a database has just
+/// before that step runs. For tests that build a database from before one step, wherever later
+/// steps are appended.
+pub fn step_containing(text: &str) -> Option<u32> {
+    STEPS
+        .iter()
+        .position(|s| s.contains(text))
+        .map(|i| i as u32)
+}
+
 /// FNV-1a 64-bit hash of every step's text, in order: what `crates/store/migrations.lock`
 /// records, so a test can tell an edited, reordered or mid-list step from an appended one.
 pub fn step_fingerprints() -> Vec<String> {
