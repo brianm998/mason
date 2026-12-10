@@ -14,6 +14,9 @@ import mason.monitor.topBarMascotTooltip
 import mason.v1.HeaderView
 import mason.v1.StateCount
 import mason.monitor.ProviderTone
+import mason.monitor.TopBarProvider
+import mason.v1.ProviderStatus
+import mason.v1.UsageView
 
 /** s203: the stacked top bar; a zero count is gray. Task 2189: account cards take the theme's colours. */
 class TopBarTest {
@@ -34,6 +37,21 @@ class TopBarTest {
         assertEquals(theme.slow, providerToneColor(theme, ProviderTone.YELLOW))
         assertEquals(theme.attention, providerToneColor(theme, ProviderTone.RED))
         assertEquals(theme.muted, providerToneColor(theme, ProviderTone.GREY))
+    }
+
+    @Test
+    fun theBarHasOneCardPerAccountOfTheUsageViewInPriorityOrder() {
+        val u = UsageView(
+            providers = listOf(
+                ProviderStatus(name = "claude", level = "ok", level_text = "Can take work."),
+                ProviderStatus(name = "codex", label = "Codex Plus", level = "full", level_text = "Full.", has_priority = true, priority = 1),
+            ),
+            top_bar = listOf("claude 5-hour 82%"),
+        )
+        val cards = TopBarProvider.cards(u.providers)
+        assertEquals(listOf("Codex Plus", "claude"), cards.map { it.label })
+        assertEquals(listOf(ProviderTone.RED, ProviderTone.GREEN), cards.map { it.level.tone })
+        assertEquals(listOf("topbar-provider:codex", "topbar-provider:claude"), cards.map { it.tag })
     }
 
     private fun model(vararg counts: Pair<String, Int>) = MonitorModel().also { m ->
