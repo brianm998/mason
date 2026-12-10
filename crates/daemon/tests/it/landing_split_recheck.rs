@@ -88,7 +88,11 @@ fn world(log: &std::path::Path, slow: bool) -> W {
     let (a, b, c) = (manifest("a"), manifest("b"), manifest("c"));
     lw::world_with(
         &landing,
-        &|_| String::new(),
+        // Narrowing needs a full-test schedule behind it.
+        &|_| {
+            "[schedule.nightly]\nkind = \"ci\"\nworkflow = \"full.yml\"\nrun_name = \"Full\"\nwhen_quiet = \"24h\"\n"
+                .to_string()
+        },
         &[
             (".mason/mason.toml", &def),
             ("narrow.sh", NARROW),
