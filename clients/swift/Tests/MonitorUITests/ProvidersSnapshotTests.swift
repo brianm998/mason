@@ -101,11 +101,16 @@ final class ProvidersSnapshotTests: XCTestCase {
     func testHeaderWithRoutingPickerRenders() {
         let model = MonitorModel()
         model.providerPolicy = "fiscal-restraint"
-        let without = render(ProvidersHeader(model: model))
+        // The header is one short row; a fixed frame keeps it above render()'s 50-pixel floor.
+        func header() -> [UInt8]? {
+            render(ProvidersHeader(model: model).frame(width: 900, height: 80, alignment: .topLeading))
+        }
+        let without = header()
         model.providerRouting = "preferred"
-        let a = render(ProvidersHeader(model: model))
+        let a = header()
         model.providerRouting = "balanced"
-        let b = render(ProvidersHeader(model: model))
+        let b = header()
+        XCTAssertNotNil(without)
         XCTAssertNotNil(a)
         XCTAssertNotEqual(without, a)
         XCTAssertNotEqual(a, b)
