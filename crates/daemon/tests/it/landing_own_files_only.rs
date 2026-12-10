@@ -13,12 +13,23 @@ use std::process::Command;
 
 fn git(d: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(args)
         .current_dir(d)
         .output()
         .unwrap();
-    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
@@ -39,7 +50,11 @@ fn commit(d: &Path, files: &[(&str, &str)]) {
 fn repo() -> (tempfile::TempDir, String) {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
-    put(r, "Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n");
+    put(
+        r,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+    );
     for n in ["a", "b"] {
         put(
             r,
@@ -86,7 +101,10 @@ fn a_client_only_batch_with_its_own_new_files_does_not_run_the_cargo_suite() {
     commit(d.path(), &OWN);
     let why = narrow_for_batch_plus(&def(), &suite(), d.path(), &base, &[], None).unwrap_err();
     assert!(why.starts_with(BATCH_NOT_RUN), "{why}");
-    assert!(why.contains("only new stage/exit files and client paths changed"), "{why}");
+    assert!(
+        why.contains("only new stage/exit files and client paths changed"),
+        "{why}"
+    );
     assert!(why.contains("nightly full test runs it"), "{why}");
 }
 
