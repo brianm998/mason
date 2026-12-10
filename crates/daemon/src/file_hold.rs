@@ -243,6 +243,13 @@ impl Daemon {
     /// (the check-queue hold, s256, or the file hold, s398). One sentence for the CLI and every
     /// monitor; `None` when no hold applies, so the task really waits for an LLM session.
     pub fn queued_wait_text(&self, w: &World, t: &Task) -> Option<String> {
+        self.queued_wait(w, t).map(|(text, _)| text)
+    }
+
+    /// [`Self::queued_wait_text`], with the task the file hold holds it for when that sentence
+    /// is the one shown (#2253): the task graph draws the edge from the same answer, so the
+    /// arrow and the words never disagree, and `file_hold` is asked once.
+    pub fn queued_wait(&self, w: &World, t: &Task) -> Option<(String, Option<TaskId>)> {
         use mason_core::{Activity, WaitReason};
         if t.state != State::Queued || !matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
             return None;
@@ -250,19 +257,19 @@ impl Daemon {
         if let Some(why) = crate::agentbin::why(self, t.project)
             .filter(|_| crate::agentbin::holds_claims(self, t.project))
         {
-            return Some(crate::agentbin::wait_sentence(&why));
+            return Some((crate::agentbin::wait_sentence(&why), None));
         }
         if let Some((n, limit)) = self.check_hold(w, t) {
-            return Some(check_hold_sentence(n, limit));
+            return Some((check_hold_sentence(n, limit), None));
         }
         if let Some(cap) = self.in_flight_hold(w, t.project) {
-            return Some(crate::inflight::sentence(cap));
+            return Some((crate::inflight::sentence(cap), None));
         }
         // No account the provider proxy may use is free, held or unpaced (task 1641).
         // Accounts that are only full keep the plain "waiting for a session" text.
         if let crate::proxy::Choice::Wait { skipped } = self.proxy_choice(w, t) {
             if skipped.iter().any(|(_, why)| !why.starts_with("full")) {
-                return Some(crate::proxy::wait_sentence(&skipped));
+                return Some((crate::proxy::wait_sentence(&skipped), None));
             }
         }
         let (other, file) = self.file_hold(w, t)?;
@@ -273,7 +280,7 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .get(&t.id)
             .map(|s| Duration::from_secs(limit).saturating_sub(s.elapsed()));
-        Some(file_hold_sentence(other, &file, limit, left))
+        Some((file_hold_sentence(other, &file, limit, left), Some(other)))
     }
 }
 

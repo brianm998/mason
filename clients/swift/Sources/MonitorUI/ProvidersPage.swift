@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#if canImport(AppKit)
+import AppKit
+#endif
 import MasonProtocol
 import MonitorCore
 import SwiftUI
@@ -20,7 +23,7 @@ struct ProvidersPage: View {
     var body: some View {
         RestoringScroll(model: model) {
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                ProvidersHeader(model: model)
+                ProvidersHeader(model: model, cardCount: cards.count)
                 ForEach(waits) { w in ProviderWaitView(model: model, wait: w, canMove: ProviderCards.anyAccepting(cards, except: w.account)) }
                 ProviderCardsLayout(model: model, cards: cards, compact: compact)
                 if cards.isEmpty { Text("No providers yet. Press + to add one.").font(theme.body()).foregroundStyle(theme.muted) }
@@ -45,13 +48,21 @@ struct ProvidersHeader: View {
         ProviderCards.policyHelp(policy) + "\n\n" + ProviderCards.policyRoutingHelp
     }
 
+    /// How many cards the page shows: the drag hint needs two or more.
+    var cardCount = 0
+
     var body: some View {
-        HStack {
-            Text("LLM Providers").font(theme.title()).accessibilityIdentifier("providers:title")
-            Spacer()
+        HStack(alignment: .firstTextBaseline) {
+            Text("LLM Providers").font(theme.title()).fixedSize().accessibilityIdentifier("providers:title")
+            // Task 2259: say that the cards can be dragged, right after the title.
+            if model.canAct && cardCount >= 2 {
+                Text("Drag cards to change their priority").font(theme.small()).foregroundStyle(theme.muted)
+                    .wraps().accessibilityIdentifier("providers:drag-hint")
+            }
+            Spacer(minLength: theme.spacing)
             if !model.providerPolicy.isEmpty {
                 let other = ProviderCards.otherPolicy(model.providerPolicy)
-                Text("Policy: \(ProviderCards.policyName(model.providerPolicy))").font(theme.body())
+                Text("Policy: \(ProviderCards.policyName(model.providerPolicy))").font(theme.body()).wraps()
                     .help(help(for: model.providerPolicy)).accessibilityIdentifier("providers:policy")
                 if model.canAct {
                     Button("Switch to \(ProviderCards.policyName(other).lowercased())") {
@@ -75,7 +86,7 @@ struct ProvidersRoutingControl: View {
 
     var body: some View {
         HStack(spacing: theme.spacingSmall) {
-            Text("Routing: \(ProviderCards.routingName(model.providerRouting))").font(theme.body())
+            Text("Routing: \(ProviderCards.routingName(model.providerRouting))").font(theme.body()).wraps()
                 .help(ProviderCards.routingHelp(model.providerRouting)).accessibilityIdentifier("providers:routing")
             if model.canAct {
                 Picker("Routing", selection: Binding(get: { model.providerRouting }, set: { model.setProviderRouting($0) })) {
@@ -112,68 +123,315 @@ struct ProviderWaitView: View {
 }
 
 /// The cards: fixed-width in a row, highest priority first, wrapping when the window is narrow;
-/// a vertical list on the phone. Dragging a card shows what dropping it here would do.
+/// a vertical list on the phone. Task 2259: a card is dragged by its handle only. While it is, the
+/// real card follows the pointer, a dotted placeholder holds the slot it will land in, the other
+/// cards move to open that slot, and a strip above every slot marks the landing place in green.
 struct ProviderCardsLayout: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let cards: [ProviderCard]
     var compact = false
-    @State private var dragging: String?
-    @State private var hover: String?
+    /// A drag drawn without a pointer, for offscreen renders: the dragged card's index and the landing slot.
+    var preview: (from: Int, to: Int)? = nil
+    @State private var drag: ProviderCardDrag?
+    @State private var offset: CGSize = .zero
+    /// Each slot's frame (strip and card) in `space`, by slot index.
+    @State private var frames: [Int: CGRect] = [:]
+    /// The slot frames the pointer is tested against: those of the layout with the strips shown and
+    /// the order not yet changed, so cards of other heights moving cannot make the slot swing back.
+    @State private var hitFrames: [CGRect]?
+    /// The order just sent, shown until the cards next change.
+    @State private var pending: [String]?
+    /// Esc pressed during this drag: its release changes nothing.
+    @State private var cancelled = false
+    @GestureState private var pressing = false
+    #if canImport(AppKit)
+    @State private var escape: Any?
+    #endif
+
+    static let space = "providers.cards"
+    static let column: CGFloat = 320
 
     private var names: [String] { cards.map(\.name) }
 
-    private func dragText(for name: String) -> String? {
-        guard hover == name, let d = dragging, let from = names.firstIndex(of: d), let to = names.firstIndex(of: name) else { return nil }
-        return ProviderCards.dragLabel(from: from, to: to)
+    /// The order before any drag: the one just sent while the daemon has not reported it yet.
+    private var base: [String] {
+        if let p = pending, p.sorted() == names.sorted() { return p }
+        return names
     }
 
-    @ViewBuilder
-    private func cell(_ i: Int, _ c: ProviderCard) -> some View {
-        ProviderCardView(
-            model: model, card: c, rank: ProviderCards.rankLabel(i, routing: model.providerRouting),
-            status: (model.usage?.providers ?? []).first { $0.name == c.name },
-            names: names, dragStatus: dragText(for: c.name))
-            .onDrag {
-                dragging = c.name
-                return NSItemProvider(object: c.name as NSString)
-            }
-            .onDrop(of: [.text], delegate: ProviderDrop(
-                model: model, target: c.name, names: names, dragging: $dragging, hover: $hover))
+    /// The drag in progress as indexes: where the card was and the slot it would land in.
+    private var current: (from: Int, to: Int)? {
+        if let p = preview { return p }
+        guard let d = drag, base.indices.contains(d.from), base[d.from] == d.name else { return nil }
+        return (d.from, d.to)
+    }
+
+    private func slots(_ f: [Int: CGRect]) -> [CGRect]? {
+        let s = (0..<cards.count).compactMap { f[$0] }
+        return s.count == cards.count ? s : nil
+    }
+
+    private func status(_ name: String) -> Mason_V1_ProviderStatus? {
+        (model.usage?.providers ?? []).first { $0.name == name }
     }
 
     var body: some View {
-        if compact {
-            VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                ForEach(Array(cards.enumerated()), id: \.element.id) { i, c in cell(i, c) }
+        let order = base
+        let now = current
+        let shown = now.map { ProviderCards.move(order, from: $0.from, to: $0.to) } ?? order
+        ProviderCardsFlow(column: compact ? nil : Self.column, spacing: theme.spacingLarge) {
+            ForEach(cards) { c in
+                let slot = shown.firstIndex(of: c.name) ?? 0
+                cell(c, slot: slot, from: order.firstIndex(of: c.name) ?? 0, now: now, order: order)
+                    .layoutValue(key: ProviderSlot.self, value: slot)
             }
-        } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 320, maximum: 320), spacing: theme.spacingLarge, alignment: .top)],
-                      alignment: .leading, spacing: theme.spacingLarge) {
-                ForEach(Array(cards.enumerated()), id: \.element.id) { i, c in cell(i, c) }
+        }
+        .coordinateSpace(name: Self.space)
+        .onPreferenceChange(ProviderSlotFrames.self) { f in
+            frames = f
+            if let d = drag, d.to == d.from, let s = slots(f) { hitFrames = s }
+        }
+        .overlay(alignment: .topLeading) { lifted(order) }
+        .onChange(of: pressing) { _, down in
+            if down {
+                cancelled = false
+            } else if drag != nil {
+                // A gesture the system cancelled never calls onEnded; one that ended has by now.
+                DispatchQueue.main.async { finish() }
             }
+        }
+        .onChange(of: cards) { _, _ in pending = nil }
+        #if canImport(AppKit)
+        .onChange(of: drag == nil) { _, ended in if ended { stopEscape() } else { startEscape() } }
+        .onDisappear { stopEscape() }
+        #endif
+    }
+
+    @ViewBuilder
+    private func cell(_ c: ProviderCard, slot: Int, from: Int, now: (from: Int, to: Int)?, order: [String]) -> some View {
+        let dragged = now.map { order.indices.contains($0.from) && order[$0.from] == c.name } ?? false
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            if let now {
+                let s = ProviderCards.stripState(index: slot, from: now.from, to: now.to)
+                ProviderDropStrip(highlighted: s.highlighted, text: s.text)
+                    .accessibilityIdentifier("providers:strip:\(slot)")
+            }
+            ProviderCardView(
+                model: model, card: c, rank: ProviderCards.rankLabel(slot, routing: model.providerRouting),
+                status: status(c.name), names: order,
+                handle: model.canAct
+                    ? AnyView(ProviderDragHandle(name: c.name).highPriorityGesture(gesture(c.name, from: from))) : nil)
+                // The dragged card stays here, unseen, so its handle keeps the gesture; the
+                // copy that follows the pointer is `lifted`.
+                .opacity(dragged ? 0 : 1)
+                .overlay { if dragged { ProviderPlaceholder() } }
+        }
+        .background(GeometryReader { g in
+            Color.clear.preference(key: ProviderSlotFrames.self, value: [slot: g.frame(in: .named(Self.space))])
+        })
+    }
+
+    /// The dragged card, where the pointer has taken it.
+    @ViewBuilder
+    private func lifted(_ order: [String]) -> some View {
+        if preview == nil, let d = drag, current != nil, let c = cards.first(where: { $0.name == d.name }) {
+            ProviderCardView(
+                model: model, card: c, rank: ProviderCards.rankLabel(d.to, routing: model.providerRouting),
+                status: status(c.name), names: order, handle: AnyView(ProviderDragHandle(name: nil)))
+                .frame(width: d.start.width)
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                .offset(x: d.start.minX + offset.width, y: d.start.minY + offset.height)
+                .allowsHitTesting(false)
+                .transaction { $0.animation = nil }
+        }
+    }
+
+    private func gesture(_ name: String, from: Int) -> some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .named(Self.space))
+            .updating($pressing) { _, state, _ in state = true }
+            .onChanged { v in moved(name, from: from, value: v) }
+            .onEnded { _ in ended(name, from: from) }
+    }
+
+    private func moved(_ name: String, from: Int, value v: DragGesture.Value) {
+        guard !cancelled, model.canAct, base.indices.contains(from), base[from] == name else { return }
+        offset = v.translation
+        guard drag?.name == name else {
+            hitFrames = nil
+            withAnimation(.easeOut(duration: 0.15)) {
+                drag = ProviderCardDrag(name: name, from: from, to: from, start: frames[from] ?? .zero)
+            }
+            return
+        }
+        let to = ProviderCards.dropIndex(frames: hitFrames ?? slots(frames) ?? [], point: v.location, from: from)
+        if to != drag?.to { withAnimation(.easeInOut(duration: 0.2)) { drag?.to = to } }
+    }
+
+    private func ended(_ name: String, from: Int) {
+        let to = drag?.name == name ? drag?.to : nil
+        let wasCancelled = cancelled
+        cancelled = false
+        finish()
+        guard !wasCancelled, let to, model.canAct else { return }
+        let order = base
+        let next = ProviderCards.move(order, from: from, to: to)
+        if next != order {
+            pending = next
+            model.orderProviders(next)
+        }
+    }
+
+    /// End the drag, dropped or not: the strips and the lifted card go away.
+    private func finish() {
+        drag = nil
+        hitFrames = nil
+        offset = .zero
+    }
+
+    #if canImport(AppKit)
+    /// Esc during a drag puts the card back; the release that follows changes nothing.
+    private func startEscape() {
+        guard escape == nil else { return }
+        escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            guard e.keyCode == 53 else { return e }
+            MainActor.assumeIsolated {
+                cancelled = true
+                finish()
+            }
+            return nil
+        }
+    }
+
+    private func stopEscape() {
+        if let m = escape { NSEvent.removeMonitor(m) }
+        escape = nil
+    }
+    #endif
+}
+
+/// A drag in progress: the card, its index before the drag, the slot it would land in, and its
+/// frame when the drag began (the lifted copy is drawn there, moved by the pointer's travel).
+struct ProviderCardDrag: Equatable {
+    var name: String
+    var from: Int
+    var to: Int
+    var start: CGRect
+}
+
+private struct ProviderSlotFrames: PreferenceKey {
+    static let defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) { value.merge(nextValue()) { $1 } }
+}
+
+/// The slot a card is drawn in (the cards stay in one order in the view tree, so a dragged card's
+/// gesture survives the reflow; the layout places them by slot).
+private struct ProviderSlot: LayoutValueKey {
+    static let defaultValue = 0
+}
+
+/// The cards placed by slot: rows of `column`-wide cards, as many as fit, each row as tall as its
+/// tallest card; or one full-width column when `column` is nil (the phone).
+struct ProviderCardsFlow: Layout {
+    var column: CGFloat?
+    var spacing: CGFloat
+
+    private func arrange(_ subviews: Subviews, width: CGFloat?) -> (frames: [Int: CGRect], size: CGSize) {
+        let order = subviews.indices.sorted { (subviews[$0][ProviderSlot.self], $0) < (subviews[$1][ProviderSlot.self], $1) }
+        let finite = width.flatMap { $0.isFinite ? $0 : nil }
+        let cardWidth = column ?? finite
+        var perRow = 1
+        if let c = column {
+            perRow = finite.map { max(1, Int(($0 + spacing) / (c + spacing))) } ?? max(1, order.count)
+        }
+        var frames: [Int: CGRect] = [:]
+        var y: CGFloat = 0, widest: CGFloat = 0, start = 0
+        while start < order.count {
+            var x: CGFloat = 0, tallest: CGFloat = 0
+            for i in order[start..<min(start + perRow, order.count)] {
+                let s = subviews[i].sizeThatFits(ProposedViewSize(width: cardWidth, height: nil))
+                let w = cardWidth ?? s.width
+                frames[i] = CGRect(x: x, y: y, width: w, height: s.height)
+                x += w + spacing
+                tallest = max(tallest, s.height)
+            }
+            widest = max(widest, x - spacing)
+            y += tallest + spacing
+            start += perRow
+        }
+        return (frames, CGSize(width: widest, height: max(0, y - spacing)))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let r = arrange(subviews, width: proposal.width)
+        let w = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? r.size.width
+        return CGSize(width: w, height: r.size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let r = arrange(subviews, width: bounds.width)
+        for (i, v) in subviews.enumerated() {
+            guard let f = r.frames[i] else { continue }
+            v.place(at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
+                    proposal: ProposedViewSize(width: f.width, height: f.height))
         }
     }
 }
 
-struct ProviderDrop: DropDelegate {
-    let model: MonitorModel
-    let target: String
-    let names: [String]
-    @Binding var dragging: String?
-    @Binding var hover: String?
+/// The strip above a slot while a card is dragged: green above the landing place, with what the
+/// drop would do in white once the card has moved; plain elsewhere.
+struct ProviderDropStrip: View {
+    @Environment(\.theme) var theme
+    let highlighted: Bool
+    let text: String?
+    static let height: CGFloat = 22
 
-    func dropEntered(info: DropInfo) { hover = target }
-    func dropExited(info: DropInfo) { if hover == target { hover = nil } }
-    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
-    func validateDrop(info: DropInfo) -> Bool { model.canAct && dragging != nil }
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4).fill(highlighted ? theme.ok : theme.border.opacity(0.35))
+            if let text {
+                Text(text).font(theme.small(.semibold)).foregroundStyle(Color.white)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: Self.height)
+    }
+}
 
-    func performDrop(info: DropInfo) -> Bool {
-        defer { dragging = nil; hover = nil }
-        guard model.canAct, let d = dragging, let from = names.firstIndex(of: d), let to = names.firstIndex(of: target) else { return false }
-        let next = ProviderCards.move(names, from: from, to: to)
-        if next != names { model.orderProviders(next) }
-        return true
+/// The empty slot the dragged card will land in: its size, a dotted border.
+struct ProviderPlaceholder: View {
+    @Environment(\.theme) var theme
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 6)
+            .strokeBorder(theme.muted, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            .accessibilityIdentifier("providers:placeholder")
+    }
+}
+
+/// The ≡ in a card's top-left corner: the only place a drag starts. `name` nil for the lifted copy.
+struct ProviderDragHandle: View {
+    @Environment(\.theme) var theme
+    let name: String?
+    #if canImport(AppKit)
+    @State private var inside = false
+    #endif
+
+    var body: some View {
+        let icon = Image(systemName: "line.3.horizontal")
+            .font(theme.body(.semibold)).foregroundStyle(theme.muted)
+            .frame(width: 30, height: 26).contentShape(Rectangle())
+            .accessibilityLabel("Drag to change priority")
+            #if canImport(AppKit)
+            .onHover { over in
+                if over && !inside { NSCursor.openHand.push() }
+                if !over && inside { NSCursor.pop() }
+                inside = over
+            }
+            .onDisappear { if inside { NSCursor.pop(); inside = false } }
+            #endif
+        if let name { icon.accessibilityIdentifier("providers:handle:\(name)") } else { icon }
     }
 }
 
@@ -188,6 +446,26 @@ extension ProviderLevel {
     }
 }
 
+private extension View {
+    /// Wrap onto more lines instead of ending in "…" (task 2259).
+    func wraps() -> some View { fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading) }
+}
+
+/// A task link on a provider card that wraps instead of truncating (task 2259).
+struct ProviderTaskLink: View {
+    let title: String
+    var font: Font? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title).linkStyle().wraps().frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .font(font)
+    }
+}
+
 /// One account's card: a colour band and symbol from its level, its rank, its usage, its tasks.
 struct ProviderCardView: View {
     @Environment(\.theme) var theme
@@ -196,47 +474,70 @@ struct ProviderCardView: View {
     var rank = ""
     var status: Mason_V1_ProviderStatus?
     var names: [String] = []
-    /// "Top priority" / "Increase priority" / "Reduce priority" while a card is dragged over this one.
-    var dragStatus: String?
+    /// The drag handle (task 2259), top-left; nil when the owner cannot reorder.
+    var handle: AnyView?
+
+    private var label: some View {
+        Text(card.label).font(theme.body(.semibold))
+    }
+
+    private var extra: some View {
+        Text("costing extra").font(theme.small()).foregroundStyle(theme.attention)
+            .accessibilityIdentifier("providers:extra:\(card.name)")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
-            if let d = dragStatus {
-                Text(d).font(theme.small(.semibold)).foregroundStyle(theme.accent)
-                    .accessibilityIdentifier("providers:drag-status:\(card.name)")
+            if handle != nil || !rank.isEmpty {
+                HStack(alignment: .center, spacing: theme.spacingSmall) {
+                    if let handle { handle }
+                    if !rank.isEmpty {
+                        Text(rank).font(theme.small()).foregroundStyle(theme.muted).wraps()
+                            .accessibilityIdentifier("providers:rank:\(card.name)")
+                    }
+                }
             }
-            if !rank.isEmpty {
-                Text(rank).font(theme.small()).foregroundStyle(theme.muted)
-                    .accessibilityIdentifier("providers:rank:\(card.name)")
-            }
-            HStack {
+            HStack(alignment: .top, spacing: theme.spacingSmall) {
                 Image(systemName: card.level.symbol).foregroundStyle(card.level.color(theme))
                     .accessibilityLabel(card.levelText)
-                Text(card.label).font(theme.body(.semibold))
-                if card.costsExtra {
-                    Text("costing extra").font(theme.small()).foregroundStyle(theme.attention)
-                        .accessibilityIdentifier("providers:extra:\(card.name)")
+                Group {
+                    if card.costsExtra {
+                        // The badge sits beside the label when both fit, else under it.
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
+                                label.fixedSize()
+                                extra.fixedSize()
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                label.wraps()
+                                extra.wraps()
+                            }
+                        }
+                    } else {
+                        label.wraps()
+                    }
                 }
-                Spacer()
+                .layoutPriority(1)
+                Spacer(minLength: 0)
                 if model.canAct {
                     Button(card.paused ? "Resume" : "Pause") {
                         if card.paused { model.resumeProvider(card.name) } else { model.pauseProvider(card.name) }
-                    }.accessibilityIdentifier("providers:pause:\(card.name)")
+                    }.fixedSize().accessibilityIdentifier("providers:pause:\(card.name)")
                 }
             }
-            Text(card.availabilityText).font(theme.body())
+            Text(card.availabilityText).font(theme.body()).wraps()
                 .foregroundStyle(card.availability == .accepting ? theme.ok : theme.attention)
                 .accessibilityIdentifier("providers:availability:\(card.name)")
             ProviderUsageView(name: card.name, usage: card.usage)
-            Text("\(card.adapterModel) · \(card.priceCategory)").font(theme.small())
-            Text(card.tierSpeed).font(theme.small()).foregroundStyle(theme.muted)
+            Text("\(card.adapterModel) · \(card.priceCategory)").font(theme.small()).wraps()
+            Text(card.tierSpeed).font(theme.small()).foregroundStyle(theme.muted).wraps()
             if !card.measured.isEmpty {
-                Text("measured: \(card.measured)").font(theme.small()).foregroundStyle(theme.muted)
+                Text("measured: \(card.measured)").font(theme.small()).foregroundStyle(theme.muted).wraps()
             }
-            Text(card.sessions).font(theme.small()).foregroundStyle(theme.muted)
+            Text(card.sessions).font(theme.small()).foregroundStyle(theme.muted).wraps()
             // Task 2180: the tasks on this account now.
             ForEach(card.serving) { s in
-                TaskLink(title: s.text, font: theme.small()) { model.go(.task(s.task)) }
+                ProviderTaskLink(title: s.text, font: theme.small()) { model.go(.task(s.task)) }
                     .opacity(s.waiting ? 0.55 : 1)
                     .accessibilityIdentifier("providers:serving:\(card.name):\(s.task)")
             }
@@ -260,21 +561,21 @@ struct ProviderUsageView: View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(usage.windows) { w in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(w.label): \(w.text)").font(theme.small())
+                    Text("\(w.label): \(w.text)").font(theme.small()).wraps()
                     if let p = w.percent {
                         ProgressView(value: p / 100).tint(w.blocked ? theme.attention : nil)
                     }
-                    if !w.reset.isEmpty { Text(w.reset).font(theme.small()).foregroundStyle(theme.muted) }
-                    if !w.runsOut.isEmpty { Text(w.runsOut).font(theme.small()).foregroundStyle(theme.attention) }
+                    if !w.reset.isEmpty { Text(w.reset).font(theme.small()).foregroundStyle(theme.muted).wraps() }
+                    if !w.runsOut.isEmpty { Text(w.runsOut).font(theme.small()).foregroundStyle(theme.attention).wraps() }
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("usage-window:\(name):\(w.id)")
             }
-            if !usage.credit.isEmpty { Text(usage.credit).font(theme.small()) }
-            if !usage.budget.isEmpty { Text(usage.budget).font(theme.small()) }
-            if !usage.tokensWindow.isEmpty { Text(usage.tokensWindow).font(theme.small()) }
-            if !usage.tokensWeek.isEmpty { Text(usage.tokensWeek).font(theme.small()) }
-            Text(usage.age).font(theme.small()).foregroundStyle(theme.muted)
+            if !usage.credit.isEmpty { Text(usage.credit).font(theme.small()).wraps() }
+            if !usage.budget.isEmpty { Text(usage.budget).font(theme.small()).wraps() }
+            if !usage.tokensWindow.isEmpty { Text(usage.tokensWindow).font(theme.small()).wraps() }
+            if !usage.tokensWeek.isEmpty { Text(usage.tokensWeek).font(theme.small()).wraps() }
+            Text(usage.age).font(theme.small()).foregroundStyle(theme.muted).wraps()
         }
     }
 }
