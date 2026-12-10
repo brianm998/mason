@@ -28,6 +28,7 @@ pub mod bg;
 pub mod blamejudge;
 pub mod blockers;
 mod cargo_targets;
+pub mod checkcmd;
 pub mod ci_schedule;
 pub mod ci_watch;
 pub mod cifiles;

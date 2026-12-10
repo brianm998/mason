@@ -27,6 +27,7 @@
 //! mason status [--json] [--watch]
 //! mason hosts [--json]
 //! mason run --needs compile[=N],... [--exclusive] [--label L] [--origin O] -- <cmd>...
+//! mason check [--explain] [--base REF] [--paths P...] [--suite S...] [--dir D] [--json]
 //! mason hold --needs R[,R...] [--exclusive] --pipeline NAME --label L [--pid P]
 //! mason disk [--json] | mason disk clean [--dry-run]
 //! mason targets list [--json]
@@ -42,6 +43,7 @@
 
 mod adopt;
 mod batch_ci;
+mod check;
 mod client;
 mod definition;
 mod disk;
@@ -201,6 +203,10 @@ mason: command-line client for the MASON pipeline
                                       coordinator_only) and a class it needs has limit 0
   mason run ... --pipeline NAME [--priority urgent|high|normal|low] [--progress 0-6]
                                       the same for another pipeline's work: ranked with MASON's tasks, behind a person's
+  mason check [--explain] [--base REF] [--paths P...] [--suite S...] [--dir D] [--json]
+                                      the suites the test step would select for this worktree's diff, with
+                                      the reason; without --explain run them where the test step would
+                                      (exit 1 if any is red or did not run)
   mason hold --needs R[,R...] [--exclusive] --pipeline NAME --label L [--pid P]
                                       hold resources for a process's life: prints `granted`, then holds until
                                       stdin closes, --pid exits or it is signalled
@@ -855,6 +861,9 @@ fn main() {
     let d: Daemon = or_die(client::find(&data_dir));
     if cmd == "new" {
         exit(new::run_real(std::mem::take(&mut a.rest), &d));
+    }
+    if cmd == "check" {
+        exit(check::run(std::mem::take(&mut a.rest), &d, json_out));
     }
     if cmd == "run" {
         let mut uses = resources::parse_needs(
