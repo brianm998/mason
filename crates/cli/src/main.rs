@@ -196,7 +196,9 @@ mason: command-line client for the MASON pipeline
   mason remote setup --project P [--runs-on L]   write .github/workflows/mason-run.yml on a mason/setup-remote branch (nothing pushed)
   mason remove [--yes] [--id ID]      delete the project file, .mason/ and the Filing notes (lists first without --yes)
   mason run --needs compile[=N],... [--exclusive] [--label L] [--origin O] -- <cmd>...
-                                      queue for the pipeline's resources, ahead of its work
+                                      queue for the pipeline's resources, ahead of its work; exits 78
+                                      without running <cmd> when this Mac only coordinates ([nodes]
+                                      coordinator_only) and a class it needs has limit 0
   mason run ... --pipeline NAME [--priority urgent|high|normal|low] [--progress 0-6]
                                       the same for another pipeline's work: ranked with MASON's tasks, behind a person's
   mason hold --needs R[,R...] [--exclusive] --pipeline NAME --label L [--pid P]

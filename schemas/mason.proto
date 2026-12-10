@@ -766,6 +766,10 @@ message WaitParty {
   bool exclusive = 8;
   // True: it holds what it asked for. False: it waits.
   bool holding = 9;
+  // Why a waiting request can never start as things stand (a class whose limit is below what
+  // it needs, or a class nobody declared): "can never start here: test-suite limit is 0".
+  // Empty for a holder and for a wait that will end on its own.
+  string reason = 10;
 }
 
 // One link of a chain: who waits, and why.

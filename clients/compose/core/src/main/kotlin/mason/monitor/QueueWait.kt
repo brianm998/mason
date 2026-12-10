@@ -59,12 +59,16 @@ object QueueWait {
         return lines
     }
 
-    /** What follows a lease's label: "from starpipe in /x/star, wants exclusive, waiting 9 min". */
+    /**
+     * What follows a lease's label: "from starpipe in /x/star, wants exclusive, waiting 9 min".
+     * A request that can never start says why before its age (#2198).
+     */
     fun leaseDetail(p: WaitParty, now: Long): String {
         val age = Format.duration(maxOf(0L, now - p.since_ms))
         val parts = mutableListOf<String>()
         if (p.origin.isNotEmpty()) parts += "from ${p.origin}"
         if (p.needs.isNotEmpty()) parts += "${if (p.holding) "holds" else "wants"} ${p.needs}"
+        if (!p.holding && p.reason.isNotEmpty()) parts += p.reason
         parts += if (p.holding) "for $age" else "waiting $age"
         return parts.joinToString(", ")
     }

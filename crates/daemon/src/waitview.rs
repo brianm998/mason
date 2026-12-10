@@ -86,6 +86,11 @@ impl Maker<'_> {
             needs: needs_text(needs),
             exclusive: needs.exclusive,
             holding,
+            reason: if holding {
+                String::new()
+            } else {
+                self.i.waits.get(&id).map(never_reason).unwrap_or_default()
+            },
         }
     }
 
@@ -147,6 +152,25 @@ impl Maker<'_> {
             sentence: explain(w, self.i.now),
             blocked_by,
         }
+    }
+}
+
+/// Why a wait can never end as things stand, for the monitor's row: "can never start here:
+/// test-suite limit is 0". Empty for a wait that ends on its own (#2198).
+pub fn never_reason(w: &Wait) -> String {
+    match &w.cause {
+        WaitCause::TooBig {
+            resource, limit: 0, ..
+        } => format!("can never start here: {resource} limit is 0"),
+        WaitCause::TooBig {
+            resource,
+            need,
+            limit,
+        } => format!("can never start here: needs {need} of {resource}, limit is {limit}"),
+        WaitCause::Unknown { resource } => {
+            format!("can never start here: `{resource}` is not a declared resource")
+        }
+        _ => String::new(),
     }
 }
 

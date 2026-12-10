@@ -2394,6 +2394,11 @@ public nonisolated struct Mason_V1_WaitParty: Sendable {
   /// True: it holds what it asked for. False: it waits.
   public var holding: Bool = false
 
+  /// Why a waiting request can never start as things stand (a class whose limit is below what
+  /// it needs, or a class nobody declared): "can never start here: test-suite limit is 0".
+  /// Empty for a holder and for a wait that will end on its own.
+  public var reason: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2428,49 +2433,70 @@ public nonisolated struct Mason_V1_WaitLink: Sendable {
 }
 
 /// A wait as data.
-public nonisolated struct Mason_V1_WaitInfo: Sendable {
+public nonisolated struct Mason_V1_WaitInfo: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
   /// full, behind, behind-exclusive, exclusive, cpu, settling, disk-stall, syspolicyd, memory,
   /// disk-floor, too-big, unknown.
-  public var cause: String = String()
+  public var cause: String {
+    get {_storage._cause}
+    set {_uniqueStorage()._cause = newValue}
+  }
 
   /// The resource it is for (`compile`, `llm:claude`, `exclusive`), or the gate (`cpu`).
-  public var resource: String = String()
+  public var resource: String {
+    get {_storage._resource}
+    set {_uniqueStorage()._resource = newValue}
+  }
 
   /// 1 is next in line.
-  public var position: UInt32 = 0
+  public var position: UInt32 {
+    get {_storage._position}
+    set {_uniqueStorage()._position = newValue}
+  }
 
   /// What holds the resource now.
-  public var holders: [Mason_V1_WaitParty] = []
+  public var holders: [Mason_V1_WaitParty] {
+    get {_storage._holders}
+    set {_uniqueStorage()._holders = newValue}
+  }
 
   /// The request it may not pass, when that is not a holder.
   public var blocker: Mason_V1_WaitParty {
-    get {_blocker ?? Mason_V1_WaitParty()}
-    set {_blocker = newValue}
+    get {_storage._blocker ?? Mason_V1_WaitParty()}
+    set {_uniqueStorage()._blocker = newValue}
   }
   /// Returns true if `blocker` has been explicitly set.
-  public var hasBlocker: Bool {self._blocker != nil}
+  public var hasBlocker: Bool {_storage._blocker != nil}
   /// Clears the value of `blocker`. Subsequent reads from it will return its default value.
-  public mutating func clearBlocker() {self._blocker = nil}
+  public mutating func clearBlocker() {_uniqueStorage()._blocker = nil}
 
   /// The whole chain: this task waits for X, X waits for Y. The first link is the blocker, or
   /// else the first holder.
-  public var chain: [Mason_V1_WaitLink] = []
+  public var chain: [Mason_V1_WaitLink] {
+    get {_storage._chain}
+    set {_uniqueStorage()._chain = newValue}
+  }
 
   /// The sentence, made from the fields above.
-  public var sentence: String = String()
+  public var sentence: String {
+    get {_storage._sentence}
+    set {_uniqueStorage()._sentence = newValue}
+  }
 
   /// Who holds this one back (blocker, else first holder), for a badge.
-  public var blockedBy: String = String()
+  public var blockedBy: String {
+    get {_storage._blockedBy}
+    set {_uniqueStorage()._blockedBy = newValue}
+  }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
-  fileprivate var _blocker: Mason_V1_WaitParty? = nil
+  fileprivate var _storage = _StorageClass.defaultInstance
 }
 
 /// What most of the waiting work is held by, for one line at the top of the home page.
@@ -10805,7 +10831,7 @@ nonisolated extension Mason_V1_IntakeSplitPart: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension Mason_V1_WaitParty: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WaitParty"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}label\0\u{1}task\0\u{3}since_ms\0\u{1}lease\0\u{1}origin\0\u{1}command\0\u{1}needs\0\u{1}exclusive\0\u{1}holding\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}label\0\u{1}task\0\u{3}since_ms\0\u{1}lease\0\u{1}origin\0\u{1}command\0\u{1}needs\0\u{1}exclusive\0\u{1}holding\0\u{1}reason\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10822,6 +10848,7 @@ nonisolated extension Mason_V1_WaitParty: SwiftProtobuf.Message, SwiftProtobuf._
       case 7: try { try decoder.decodeSingularStringField(value: &self.needs) }()
       case 8: try { try decoder.decodeSingularBoolField(value: &self.exclusive) }()
       case 9: try { try decoder.decodeSingularBoolField(value: &self.holding) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.reason) }()
       default: break
       }
     }
@@ -10855,6 +10882,9 @@ nonisolated extension Mason_V1_WaitParty: SwiftProtobuf.Message, SwiftProtobuf._
     if self.holding != false {
       try visitor.visitSingularBoolField(value: self.holding, fieldNumber: 9)
     }
+    if !self.reason.isEmpty {
+      try visitor.visitSingularStringField(value: self.reason, fieldNumber: 10)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -10868,6 +10898,7 @@ nonisolated extension Mason_V1_WaitParty: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.needs != rhs.needs {return false}
     if lhs.exclusive != rhs.exclusive {return false}
     if lhs.holding != rhs.holding {return false}
+    if lhs.reason != rhs.reason {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -10921,66 +10952,116 @@ nonisolated extension Mason_V1_WaitInfo: SwiftProtobuf.Message, SwiftProtobuf._M
   public static let protoMessageName: String = _protobuf_package + ".WaitInfo"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}cause\0\u{1}resource\0\u{1}position\0\u{1}holders\0\u{1}blocker\0\u{1}chain\0\u{1}sentence\0\u{3}blocked_by\0")
 
+  fileprivate class _StorageClass {
+    var _cause: String = String()
+    var _resource: String = String()
+    var _position: UInt32 = 0
+    var _holders: [Mason_V1_WaitParty] = []
+    var _blocker: Mason_V1_WaitParty? = nil
+    var _chain: [Mason_V1_WaitLink] = []
+    var _sentence: String = String()
+    var _blockedBy: String = String()
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _cause = source._cause
+      _resource = source._resource
+      _position = source._position
+      _holders = source._holders
+      _blocker = source._blocker
+      _chain = source._chain
+      _sentence = source._sentence
+      _blockedBy = source._blockedBy
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
+
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.cause) }()
-      case 2: try { try decoder.decodeSingularStringField(value: &self.resource) }()
-      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.position) }()
-      case 4: try { try decoder.decodeRepeatedMessageField(value: &self.holders) }()
-      case 5: try { try decoder.decodeSingularMessageField(value: &self._blocker) }()
-      case 6: try { try decoder.decodeRepeatedMessageField(value: &self.chain) }()
-      case 7: try { try decoder.decodeSingularStringField(value: &self.sentence) }()
-      case 8: try { try decoder.decodeSingularStringField(value: &self.blockedBy) }()
-      default: break
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._cause) }()
+        case 2: try { try decoder.decodeSingularStringField(value: &_storage._resource) }()
+        case 3: try { try decoder.decodeSingularUInt32Field(value: &_storage._position) }()
+        case 4: try { try decoder.decodeRepeatedMessageField(value: &_storage._holders) }()
+        case 5: try { try decoder.decodeSingularMessageField(value: &_storage._blocker) }()
+        case 6: try { try decoder.decodeRepeatedMessageField(value: &_storage._chain) }()
+        case 7: try { try decoder.decodeSingularStringField(value: &_storage._sentence) }()
+        case 8: try { try decoder.decodeSingularStringField(value: &_storage._blockedBy) }()
+        default: break
+        }
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.cause.isEmpty {
-      try visitor.visitSingularStringField(value: self.cause, fieldNumber: 1)
-    }
-    if !self.resource.isEmpty {
-      try visitor.visitSingularStringField(value: self.resource, fieldNumber: 2)
-    }
-    if self.position != 0 {
-      try visitor.visitSingularUInt32Field(value: self.position, fieldNumber: 3)
-    }
-    if !self.holders.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.holders, fieldNumber: 4)
-    }
-    try { if let v = self._blocker {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
-    } }()
-    if !self.chain.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.chain, fieldNumber: 6)
-    }
-    if !self.sentence.isEmpty {
-      try visitor.visitSingularStringField(value: self.sentence, fieldNumber: 7)
-    }
-    if !self.blockedBy.isEmpty {
-      try visitor.visitSingularStringField(value: self.blockedBy, fieldNumber: 8)
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      if !_storage._cause.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._cause, fieldNumber: 1)
+      }
+      if !_storage._resource.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._resource, fieldNumber: 2)
+      }
+      if _storage._position != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._position, fieldNumber: 3)
+      }
+      if !_storage._holders.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._holders, fieldNumber: 4)
+      }
+      try { if let v = _storage._blocker {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+      } }()
+      if !_storage._chain.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._chain, fieldNumber: 6)
+      }
+      if !_storage._sentence.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._sentence, fieldNumber: 7)
+      }
+      if !_storage._blockedBy.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._blockedBy, fieldNumber: 8)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Mason_V1_WaitInfo, rhs: Mason_V1_WaitInfo) -> Bool {
-    if lhs.cause != rhs.cause {return false}
-    if lhs.resource != rhs.resource {return false}
-    if lhs.position != rhs.position {return false}
-    if lhs.holders != rhs.holders {return false}
-    if lhs._blocker != rhs._blocker {return false}
-    if lhs.chain != rhs.chain {return false}
-    if lhs.sentence != rhs.sentence {return false}
-    if lhs.blockedBy != rhs.blockedBy {return false}
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._cause != rhs_storage._cause {return false}
+        if _storage._resource != rhs_storage._resource {return false}
+        if _storage._position != rhs_storage._position {return false}
+        if _storage._holders != rhs_storage._holders {return false}
+        if _storage._blocker != rhs_storage._blocker {return false}
+        if _storage._chain != rhs_storage._chain {return false}
+        if _storage._sentence != rhs_storage._sentence {return false}
+        if _storage._blockedBy != rhs_storage._blockedBy {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

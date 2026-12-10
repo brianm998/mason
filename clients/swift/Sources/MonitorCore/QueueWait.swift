@@ -65,11 +65,14 @@ public enum QueueWait {
     }
 
     /// What follows a lease's label: "from starpipe in /x/star, wants exclusive, waiting 9 min".
+    /// A request that can never start says why before its age: "wants test-suite, can never
+    /// start here: test-suite limit is 0, waiting 1h18" (#2198).
     public static func leaseDetail(_ p: Mason_V1_WaitParty, now: UInt64) -> String {
         let age = Format.duration(ms: now > p.sinceMs ? now - p.sinceMs : 0)
         var parts: [String] = []
         if !p.origin.isEmpty { parts.append("from \(p.origin)") }
         if !p.needs.isEmpty { parts.append("\(p.holding ? "holds" : "wants") \(p.needs)") }
+        if !p.holding && !p.reason.isEmpty { parts.append(p.reason) }
         parts.append(p.holding ? "for \(age)" : "waiting \(age)")
         return parts.joined(separator: ", ")
     }
