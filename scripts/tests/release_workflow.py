@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Static checks of .github/workflows/release.yml against the release contract (task 2244).
+
+Usage: python3 -I scripts/tests/release_workflow.py [WORKFLOW]
+YAML is converted with ruby (psych ships with macOS). actionlint runs when it is on PATH; it is
+never fetched.
+"""
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SECRETS = ["APPLE_CERTIFICATE_P12_BASE64", "APPLE_CERTIFICATE_PASSWORD", "KEYCHAIN_PASSWORD",
+           "APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID", "APPLE_TEAM_ID",
+           "MINISIGN_SECRET_KEY", "MINISIGN_PASSWORD"]
+FORBIDDEN = [r"action-gh-release", r"generate_release_notes", r"draft:\s*false", r"make_latest",
+             r"--draft=false", r"--latest", r"gh release (create|edit|publish|delete)"]
+
+
+def load_yaml(path):
+    out = subprocess.run(
+        ["ruby", "-ryaml", "-rjson", "-e",
+         "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))", str(path)],
+        capture_output=True, text=True)
+    if out.returncode != 0:
+        raise SystemExit(f"cannot parse {path}: {out.stderr}")
+    return json.loads(out.stdout)
+
+
+def needs_of(job):
+    n = job.get("needs", [])
+    return [n] if isinstance(n, str) else list(n)
+
+
+def reaches(jobs, name, target, seen=None):
+    seen = seen or set()
+    for n in needs_of(jobs[name]):
+        if n == target or (n not in seen and not seen.add(n) and reaches(jobs, n, target, seen)):
+            return True
+    return False
+
+
+def check(path):
+    text = path.read_text()
+    wf = load_yaml(path)
+    jobs = wf["jobs"]
+    p = []
+    on = wf.get("on") or wf.get("true") or {}
+    ins = on["workflow_dispatch"]["inputs"]
+    for k in ("version", "build"):
+        if k not in ins or not ins[k].get("required"):
+            p.append(f"input {k} missing or not required")
+    d = ins.get("dry_run", {})
+    if d.get("type") != "boolean" or d.get("default") is not True:
+        p.append("input dry_run must be a boolean defaulting to true")
+    for pat in FORBIDDEN:
+        if re.search(pat, text):
+            p.append(f"forbidden pattern {pat}")
+    if wf.get("permissions") != {"contents": "read"}:
+        p.append("workflow permissions must be contents: read")
+    writers = [n for n, j in jobs.items() if "write" in json.dumps(j.get("permissions", {}))]
+    if writers != ["upload"]:
+        p.append(f"contents: write only on upload, found {writers}")
+
+    cs = jobs.get("check-secrets")
+    if not cs:
+        p.append("no check-secrets job")
+    else:
+        body = json.dumps(cs)
+        for s in SECRETS:
+            if f"secrets.{s}" not in body:
+                p.append(f"check-secrets does not read {s}")
+        if needs_of(cs) or "if" in cs:
+            p.append("check-secrets must be first and unconditional")
+        for n in jobs:
+            if n != "check-secrets" and not reaches(jobs, n, "check-secrets"):
+                p.append(f"job {n} does not depend on check-secrets")
+
+    v = jobs["version"]["steps"]
+    vs = json.dumps(v)
+    if "release-version.sh --build" not in vs or "has no build number" not in vs:
+        p.append("version job must read --build and fail when it is empty")
+    if "${{ inputs." in "\n".join(s.get("run", "") for j in jobs.values() for s in j.get("steps", [])):
+        p.append("inputs must go through env, not inline in run")
+
+    up = jobs.get("upload")
+    if not up:
+        p.append("no upload job")
+    else:
+        steps = up["steps"]
+        names = [s.get("name", "") for s in steps]
+        runs = [s.get("run", "") for s in steps]
+        i_draft = next((i for i, r in enumerate(runs) if "isDraft" in r), None)
+        i_up = next((i for i, r in enumerate(runs) if "gh release upload" in r and "--clobber" in r), None)
+        i_exp = next((i for i, r in enumerate(runs) if "EXPECTED-ASSETS-BEGIN" in r), None)
+        if None in (i_draft, i_up, i_exp):
+            p.append("upload needs the isDraft check, the expected-assets check and gh release upload --clobber")
+        else:
+            if not i_draft < i_up:
+                p.append("isDraft must be checked before the upload")
+            if not i_exp < i_up:
+                p.append("expected assets must be checked before the upload")
+            for i in (i_draft, i_up):
+                if "dry_run != 'true'" not in steps[i].get("if", ""):
+                    p.append(f"step '{names[i]}' must be skipped on a dry run")
+        if "contents" not in up.get("permissions", {}):
+            p.append("upload lacks permissions")
+
+    bm = (ROOT / "scripts/bundle-monitor.sh").read_text()
+    if "MASON_BUILD_NUMBER" not in bm or "CFBundleVersion" not in bm:
+        p.append("bundle-monitor.sh does not set CFBundleVersion from MASON_BUILD_NUMBER")
+    if "MASON_BUILD_NUMBER" not in json.dumps(jobs["macos-package"]):
+        p.append("macos-package does not pass MASON_BUILD_NUMBER")
+
+    al = shutil.which("actionlint")
+    if al:
+        r = subprocess.run([al, str(path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            p.append("actionlint: " + r.stdout + r.stderr)
+    return p
+
+
+def main(argv):
+    path = Path(argv[1]) if len(argv) > 1 else ROOT / ".github/workflows/release.yml"
+    problems = check(path)
+    for x in problems:
+        print("FAIL:", x)
+    if problems:
+        return 1
+    print("release_workflow: ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
