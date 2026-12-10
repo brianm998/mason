@@ -7,6 +7,8 @@
 #                which is what the in-app update runs)
 # Environment: SIGN_APP=1 signs the app (hardened runtime, secure timestamp) with SIGN_IDENTITY
 #   (default "Developer ID Application"; "-" is an ad-hoc signature, for testing the path).
+#   MASON_BUILD_NUMBER=<digits> sets CFBundleVersion (releases pass the build number); unset
+#   leaves CFBundleVersion out, as before.
 #   ENTITLEMENTS=<file> adds an entitlements file; none is needed today (see docs/RELEASING.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -85,6 +87,12 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 sed -i.bak "s/@VERSION@/$version/" "$app/Contents/Info.plist" && rm "$app/Contents/Info.plist.bak"
 [ -z "$build_sha" ] || plutil -insert MasonBuild -string "$build_sha" "$app/Contents/Info.plist"
+if [ -n "${MASON_BUILD_NUMBER:-}" ]; then
+  case "$MASON_BUILD_NUMBER" in
+    *[!0-9]*) echo "bundle-monitor: MASON_BUILD_NUMBER must be digits" >&2; exit 1 ;;
+  esac
+  plutil -insert CFBundleVersion -string "$MASON_BUILD_NUMBER" "$app/Contents/Info.plist"
+fi
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 if [ -n "${SIGN_APP:-}" ]; then
   identity="${SIGN_IDENTITY:-Developer ID Application}"

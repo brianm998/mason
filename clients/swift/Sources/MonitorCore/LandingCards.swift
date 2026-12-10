@@ -94,6 +94,43 @@ public enum LandingCards {
         return c
     }
 
+    // MARK: task cards (#2220)
+
+    /// The width a task card gets inside a project card: the card's width less its padding twice.
+    public static func innerWidth(cardWidth: Double, padding: Double) -> Double {
+        max(0, cardWidth - 2 * padding)
+    }
+
+    /// The task card size a project card's inner width gives: under 260 pt M, 260-339 L,
+    /// 340-439 XL, 440 and up XXL. Widening the card shows more on each task card.
+    public static func taskCardSize(innerWidth w: Double) -> TaskCardSize {
+        guard w.isFinite else { return .m }
+        if w >= 440 { return .xxl }
+        if w >= 340 { return .xl }
+        if w >= 260 { return .l }
+        return .m
+    }
+
+    /// What a landing item's card says: the daemon's row when it sent one, else the item's own
+    /// key, title and status (queued waits, in a batch runs).
+    public static func taskContent(_ i: Mason_V1_TaskLanding) -> TaskCardContent {
+        var c = i.hasRow ? TaskCardContent(row: i.row) : TaskCardContent()
+        if c.id == 0 { c.id = i.task }
+        if c.key.isEmpty { c.key = i.key }
+        if c.title.isEmpty { c.title = i.title }
+        if c.project.isEmpty { c.project = i.project }
+        if !i.hasRow { c.status = i.status == "in_batch" ? "running" : "waiting" }
+        return c
+    }
+
+    /// The accessory line under a card: its standing in the batch, or its place in the queue and
+    /// why. Empty when the item says neither.
+    public static func extras(_ i: Mason_V1_TaskLanding) -> String {
+        if i.status == "in_batch" { return i.standing }
+        if i.position > 0 { return i.why.isEmpty ? "queued #\(i.position)" : "queued #\(i.position), \(i.why)" }
+        return i.why
+    }
+
     // MARK: planned groups
 
     /// One planned group with its tasks (rows from the project's items; a task the items do not

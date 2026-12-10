@@ -271,15 +271,17 @@ struct TaskCardSizeControls: View {
     var legacyScaleKey: String?
     /// Prefix of the buttons' accessibility identifiers ("graph" gives "graph:smaller").
     var idPrefix = "cards"
+    /// The size when none was kept.
+    var fallback: TaskCardSize = .s
 
     var body: some View {
         HStack(spacing: 6) {
-            Button { model.stepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey) } label: { Image(systemName: "minus") }
-                .disabled(!model.canStepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey))
+            Button { model.stepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey, fallback: fallback) } label: { Image(systemName: "minus") }
+                .disabled(!model.canStepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey, fallback: fallback))
                 .help("Smaller cards").accessibilityLabel("Smaller cards")
                 .accessibilityIdentifier("\(idPrefix):smaller")
-            Button { model.stepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey) } label: { Image(systemName: "plus") }
-                .disabled(!model.canStepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey))
+            Button { model.stepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey, fallback: fallback) } label: { Image(systemName: "plus") }
+                .disabled(!model.canStepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey, fallback: fallback))
                 .help("Larger cards").accessibilityLabel("Larger cards")
                 .accessibilityIdentifier("\(idPrefix):larger")
         }

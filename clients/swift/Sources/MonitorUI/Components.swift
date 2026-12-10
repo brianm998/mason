@@ -81,6 +81,8 @@ struct ProgressLine: View {
     @Environment(\.theme) var theme
     let clock: LiveState
     let cell: Mason_V1_ProgressCell
+    /// Task #2218: the text colour on a filled card (nil: the usual text and muted colours).
+    var tint: Color? = nil
     @ObservedObject private var ticker = SharedTick.shared
 
     var body: some View {
@@ -106,9 +108,9 @@ struct ProgressLine: View {
         let time = cell.timeText(now: now)
         return HStack(spacing: theme.spacingSmall) {
             Text([cell.countText, cell.tokensCompact].filter { !$0.isEmpty }.joined(separator: ", "))
-                .foregroundStyle(theme.text).lineLimit(1).truncationMode(.tail)
+                .foregroundStyle(tint ?? theme.text).lineLimit(1).truncationMode(.tail)
             if !time.isEmpty {
-                Text(time).foregroundStyle(stale ? theme.slow : theme.muted).lineLimit(1).fixedSize()
+                Text(time).foregroundStyle(stale ? theme.slow : (tint ?? theme.muted)).lineLimit(1).fixedSize()
             }
         }
         .font(theme.small())
@@ -117,18 +119,18 @@ struct ProgressLine: View {
     private func parts(now: UInt64, stale: Bool, message: Bool) -> some View {
         HStack(spacing: theme.spacingSmall) {
             let count = cell.countText
-            if !count.isEmpty { Text(count).foregroundStyle(theme.text).lineLimit(1).fixedSize() }
+            if !count.isEmpty { Text(count).foregroundStyle(tint ?? theme.text).lineLimit(1).fixedSize() }
             let tokens = cell.tokensCompact
             if !tokens.isEmpty {
-                Text(tokens).foregroundStyle(theme.muted).lineLimit(1).fixedSize()
+                Text(tokens).foregroundStyle(tint ?? theme.muted).lineLimit(1).fixedSize()
                     .accessibilityIdentifier("progress-tokens:\(cell.step)")
             }
             if message && !cell.message.isEmpty {
-                Text(cell.message).foregroundStyle(theme.muted).lineLimit(1)
+                Text(cell.message).foregroundStyle(tint ?? theme.muted).lineLimit(1)
             }
             let time = cell.timeText(now: now)
             if !time.isEmpty {
-                Text(time).foregroundStyle(stale ? theme.slow : theme.muted).lineLimit(1).fixedSize()
+                Text(time).foregroundStyle(stale ? theme.slow : (tint ?? theme.muted)).lineLimit(1).fixedSize()
             }
         }
         .font(theme.small())
