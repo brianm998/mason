@@ -47,10 +47,17 @@ fn run(
     });
     let j = jobs.list().into_iter().find(|j| j["id"] == id).unwrap();
     assert_eq!(j["state"], "done", "{j}");
-    (
-        j["slot"].as_u64().unwrap(),
-        j["slot_hit"].as_bool().unwrap(),
-    )
+    let slot = j["slot"].as_u64().unwrap();
+    wait_slot_free(jobs, slot);
+    (slot, j["slot_hit"].as_bool().unwrap())
+}
+
+/// Wait until `jobs` gives `slot` back: a job reports done before its leftovers are stopped and
+/// its slot is freed, so the next job could otherwise find the slot still busy.
+fn wait_slot_free(jobs: &Arc<Jobs>, slot: u64) {
+    wait_for("the slot to be given back", 60, || {
+        !jobs.slot_held(COORD, "scratch", slot as u32)
+    });
 }
 
 #[test]
@@ -82,6 +89,8 @@ fn landing_checks_of_one_tier_share_a_slot_and_a_task_keeps_its_slot_across_a_re
     // A task's check, then a restart of the node: the task gets its slot again.
     let task = "/cache/7";
     let (t1, _) = run(&jobs, &d, &sha, "t7r1-check-unit", Some(task));
+    // The first instance has let go of the slot before the "restarted" one starts.
+    wait_slot_free(&jobs, t1);
     let jobs2 = Arc::new(Jobs::new(&data));
     let (t2, hit) = run(&jobs2, &d, &sha, "t7r2-check-unit", Some(task));
     assert_eq!(t1, t2, "the slot map survived the restart");

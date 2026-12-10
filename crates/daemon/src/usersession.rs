@@ -1493,6 +1493,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         if let Some(x) = handle.session_id() {
             sid = Some(x);
         }
+        crate::toolerrors::record(&crate::toolerrors::owner_file(d, id), 0, &ev);
         if let AgentEvent::Finished(o) = ev {
             match o {
                 _ if stop_asked(d, id) => {}

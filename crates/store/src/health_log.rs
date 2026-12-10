@@ -6,7 +6,7 @@
 use crate::{Store, StoreError};
 use rusqlite::params;
 
-/// `start`, `planned` (a takeover is about to exec), `cancelled` (that exec failed), `check`, `handled` (a finding a session took up), `session`, `verdict` or `action`.
+/// `start`, `planned` (a takeover is about to exec), `cancelled` (that exec failed), `check`, `handled` (a finding a session took up), `session`, `verdict`, `action` or `challenge` (a challenger's answer to a verdict, task 2272).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthRow {
     pub id: u64,

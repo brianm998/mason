@@ -849,6 +849,46 @@ pub struct ParseState {
     last_cache_msg: Option<String>,
     /// The `Edit` and `Write` calls not yet answered, by `tool_use` id: what a denial refused.
     writes: std::collections::BTreeMap<String, (String, Value)>,
+    /// Every call not yet answered, by `tool_use` id: its tool and, for `Bash`, the command
+    /// line, so a failed result can say what failed (task 2273).
+    calls: std::collections::BTreeMap<String, (String, Option<String>)>,
+}
+
+/// The text of a tool result: a string, or the text blocks of a list.
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// A failed call's [`AgentEvent::ToolError`] (task 2273). File writes are left out: their
+/// refusals are [`AgentEvent::Denied`], and a failed edit (the text to replace was not found)
+/// is the agent's own work.
+fn failed_call(
+    block: &Value,
+    calls: &mut std::collections::BTreeMap<String, (String, Option<String>)>,
+) -> Option<AgentEvent> {
+    let (tool, cmd) = calls.remove(block["tool_use_id"].as_str()?)?;
+    if block["is_error"].as_bool() != Some(true)
+        || matches!(
+            tool.as_str(),
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
+        )
+    {
+        return None;
+    }
+    Some(crate::tool_error::event(
+        &tool,
+        cmd.as_deref(),
+        None,
+        &result_text(&block["content"]),
+    ))
 }
 
 /// Whether a tool result's text says the harness's permission mode refused the call. Written
@@ -1386,6 +1426,12 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
                             name: name.clone(),
                         });
                         out.extend(file_edits(&name, input, st.turns));
+                        if let Some(id) = block["id"].as_str() {
+                            if st.calls.len() < 256 {
+                                let cmd = input["command"].as_str().map(String::from);
+                                st.calls.insert(id.to_string(), (name.clone(), cmd));
+                            }
+                        }
                         if let (true, Some(id)) = (
                             matches!(name.as_str(), "Edit" | "Write"),
                             block["id"].as_str(),
@@ -1405,6 +1451,7 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
                 if block["type"].as_str() != Some("tool_result") {
                     continue;
                 }
+                out.extend(failed_call(block, &mut st.calls));
                 let Some((tool, input)) = block["tool_use_id"]
                     .as_str()
                     .and_then(|id| st.writes.remove(id))
@@ -2448,6 +2495,7 @@ mod tests {
             StepKind::Critique,
             StepKind::Refine,
             StepKind::Judge,
+            StepKind::Challenge,
         ] {
             let c = a.build_command(&spec(kind), None).unwrap();
             let at = |flag: &str| c.args.iter().position(|x| x == flag).unwrap();
@@ -2707,6 +2755,44 @@ mod tests {
                 if path == "gradle/wrapper/gradle-wrapper.properties"
                     && old.as_deref() == Some("8.5") && new == "8.7")),
             "{evs:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_bash_call_is_a_tool_error_with_its_program_and_exit_code() {
+        let mut st = ParseState::new(Dialect::Claude);
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"cd /w/t1 && gh pr view 12"}}]}}"#;
+        let failed = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b1","is_error":true,"content":"Exit code 4\nTo get started with GitHub CLI, please run:  gh auth login\nYou are not logged into any GitHub hosts."}]}}"#;
+        parse_line(call, &mut st);
+        let evs = parse_line(failed, &mut st);
+        assert_eq!(
+            evs,
+            vec![AgentEvent::ToolError {
+                tool: "Bash".into(),
+                command: "gh".into(),
+                exit: Some(4),
+                line: "You are not logged into any GitHub hosts.".into(),
+            }]
+        );
+        // The answer is used up: the same id again reports nothing.
+        assert!(parse_line(failed, &mut st).is_empty());
+    }
+
+    #[test]
+    fn a_failed_mcp_call_is_a_tool_error_and_a_good_one_is_not() {
+        let mut st = ParseState::new(Dialect::Claude);
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"m1","name":"mcp__mason__fetch_ci","input":{"run":7}},{"type":"tool_use","id":"m2","name":"Read","input":{"file_path":"a"}}]}}"#;
+        let failed = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"m1","is_error":true,"content":[{"type":"text","text":"MCP error -32603: HTTP 403 from the daemon"}]},{"type":"tool_result","tool_use_id":"m2","content":"fine"}]}}"#;
+        parse_line(call, &mut st);
+        let evs = parse_line(failed, &mut st);
+        assert_eq!(
+            evs,
+            vec![AgentEvent::ToolError {
+                tool: "mcp__mason__fetch_ci".into(),
+                command: String::new(),
+                exit: None,
+                line: "MCP error -32603: HTTP 403 from the daemon".into(),
+            }]
         );
     }
 

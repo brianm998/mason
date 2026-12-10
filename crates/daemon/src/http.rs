@@ -107,7 +107,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         }
     }
     if let Some(items) = w.owner_actions.get(&t.id) {
-        v["owner_action"] = crate::owneraction::view(w, t.id, items);
+        v["owner_action"] = crate::owneraction::view(d, w, t.id, items);
     }
     if t.state == State::Failed {
         v["retry_to"] = json!(retry_default(&task_def(d, t), t));
@@ -574,7 +574,12 @@ async fn add_task(
                     .and_then(|ids| check_after(&d2, &ids).map(|()| ids))
                     .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
                 let title = b["title"].as_str().unwrap_or_default();
-                let task = crate::owneraction::file(&d2, pid, title, items, after)
+                // The summary opens the body: `summary`, or `body` as `mason task add` sends it.
+                let summary = b["summary"]
+                    .as_str()
+                    .or_else(|| b["body"].as_str())
+                    .unwrap_or_default();
+                let task = crate::owneraction::file(&d2, pid, title, summary, items, after)
                     .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
                 return Ok(json!({"task": task.0}));
             }
@@ -5327,6 +5332,11 @@ async fn provider_stats(
                 .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             // Task 2102: how often the measured preference agreed with the proxy's choice.
             v["shadowRouting"] = crate::learning::shadow_json(&d2);
+            // Task 2272: how often the challenger agreed with a card, and the owner with it.
+            v["challenges"] = crate::challenge::report_json(
+                &d2,
+                now_ms().saturating_sub(u64::from(days) * 86_400_000),
+            );
             Ok::<_, (StatusCode, Json<Value>)>(v)
         })
         .await

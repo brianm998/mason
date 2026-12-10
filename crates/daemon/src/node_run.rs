@@ -452,6 +452,15 @@ impl Jobs {
             .count() as u32
     }
 
+    /// Whether `slot` of `coord`'s `project` is taken by a job. A finished job gives its slot
+    /// back only after its leftover processes are stopped, a little after it reports done.
+    pub fn slot_held(&self, coord: &str, project: &str, slot: u32) -> bool {
+        self.busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(coord.to_string(), project.to_string(), slot))
+    }
+
     /// Running jobs that are not yet in their step host's hands: still being checked out, or
     /// between one phase's host and the next. A restart now would have to start them over, so a
     /// takeover waits for these (a few seconds) and for nothing else: a job whose command runs

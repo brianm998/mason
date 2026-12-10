@@ -1031,16 +1031,55 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
         .entry(tier, mason_definition::tiers::Level::default());
     let adapter = crate::jobs::adapter_for(d, &project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let contract = crate::statetools::read_only_contract_with(
-        StepKind::Health,
-        Some(crate::statetools::health_evidence_validator()),
-        d,
-    );
-    let key = format!("health{sid}");
-    if contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
-        .is_err()
-    {
+    // One session; run again (`n` 1) when an active challenge refuted its verdict (task 2272).
+    // `None`: the contract socket could not be made.
+    let session = |text: &str, n: u32| -> Option<mason_adapters::runner::StepReport> {
+        let contract = crate::statetools::read_only_contract_with(
+            StepKind::Health,
+            Some(crate::statetools::health_evidence_validator()),
+            d,
+        );
+        let key = if n == 0 {
+            format!("health{sid}")
+        } else {
+            format!("health{sid}b{n}")
+        };
+        if contract
+            .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+            .is_err()
+        {
+            return None;
+        }
+        let mut spec = SessionSpec::new(StepKind::Health, text, &wt);
+        spec.model = mapped.model.clone();
+        spec.effort = mapped.effort.clone();
+        spec.env = project.agent_env.clone();
+        spec.env.retain(|(k, _)| k != "MASON_TASK");
+        spec.tool_timeout = Duration::from_secs(120);
+        spec.deadline = Some(Duration::from_secs(1800));
+        spec.run_key = Some(key);
+        let (dd, id) = (d.clone(), sid);
+        spec.on_agent_event = Some(Arc::new(move |ev: &AgentEvent| match ev {
+            AgentEvent::Text(t) if !t.trim().is_empty() => {
+                let _ = dd.store.add_owner_message(id, "agent", t, now_ms());
+                dd.poke();
+            }
+            AgentEvent::ToolCall { name, summary } => {
+                let _ = dd.store.add_owner_message(
+                    id,
+                    "tool",
+                    &crate::usersession::tool_line(name, summary),
+                    now_ms(),
+                );
+                dd.poke();
+            }
+            _ => {}
+        }));
+        let report = runner.run(spec, &contract);
+        contract.shutdown();
+        Some(report)
+    };
+    let Some(report) = session(text, 0) else {
         let _ = d.store.add_owner_message(
             sid,
             "tool",
@@ -1049,34 +1088,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
         );
         end_session(d, sid);
         return;
-    }
-    let mut spec = SessionSpec::new(StepKind::Health, text, &wt);
-    spec.model = mapped.model;
-    spec.effort = mapped.effort;
-    spec.env = project.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.tool_timeout = Duration::from_secs(120);
-    spec.deadline = Some(Duration::from_secs(1800));
-    spec.run_key = Some(key);
-    let (dd, id) = (d.clone(), sid);
-    spec.on_agent_event = Some(Arc::new(move |ev: &AgentEvent| match ev {
-        AgentEvent::Text(t) if !t.trim().is_empty() => {
-            let _ = dd.store.add_owner_message(id, "agent", t, now_ms());
-            dd.poke();
-        }
-        AgentEvent::ToolCall { name, summary } => {
-            let _ = dd.store.add_owner_message(
-                id,
-                "tool",
-                &crate::usersession::tool_line(name, summary),
-                now_ms(),
-            );
-            dd.poke();
-        }
-        _ => {}
-    }));
-    let report = runner.run(spec, &contract);
-    contract.shutdown();
+    };
     let StepEnd::Accepted { submission, .. } = report.end else {
         let _ =
             d.store
@@ -1087,17 +1099,108 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
         end_session(d, sid);
         return;
     };
-    let _ = d
-        .store
-        .finish_owner_turn(sid, report.session_id.as_deref(), now);
+    let mut session_id = report.session_id.clone();
+    let mut submission = submission;
+    // The challenger (task 2272): only a verdict that acts or files something.
+    let mode = project.challenge_mode();
+    let challenged = mode != crate::challenge::Mode::Off
+        && crate::challenge::health_challengeable(&submission)
+        && match crate::challenge::budget(d, &project.id, now_ms()) {
+            Ok(()) => true,
+            Err(why) => {
+                tracing::info!(sid, "no challenge of the health verdict: {why}");
+                false
+            }
+        };
+    let mut refuted = false;
+    if challenged && mode == crate::challenge::Mode::Active {
+        let ch = crate::challenge::run(
+            d,
+            &project,
+            &wt,
+            None,
+            &format!("health{sid}"),
+            &crate::challenge::prompt("the pipeline's health", text, &submission),
+        );
+        let mut first = None;
+        if crate::challenge::next(mode, &ch, false) == crate::challenge::Next::Reask {
+            refuted = true;
+            let again = format!("{text}\n\n{}", crate::challenge::reask_block(&ch));
+            first = Some(submission.clone());
+            match session(&again, 1) {
+                Some(r) => {
+                    if let StepEnd::Accepted { submission: s2, .. } = r.end {
+                        submission = s2;
+                        session_id = r.session_id.clone().or(session_id);
+                    }
+                }
+                None => tracing::info!(sid, "the re-asked health session could not start"),
+            }
+        }
+        record_challenge(d, sid, &ch, mode, first.as_ref());
+        if ch.verdict != crate::challenge::Verdict::None {
+            let _ = d
+                .store
+                .add_owner_message(sid, "tool", &ch.card_line(), now_ms());
+        }
+    }
+    let _ = d.store.finish_owner_turn(sid, session_id.as_deref(), now);
     let waits = apply(d, sid, pid, &submission, now);
-    if waits {
+    if challenged && mode == crate::challenge::Mode::Shadow {
+        // After the verdict was carried out, on its own thread and checkout: nothing changes.
+        shadow_challenge(d, &project, sid, text, submission);
+    }
+    // A verdict an active challenge refuted goes to the owner, whatever the second one says.
+    if waits || refuted {
         // The session stays open for the owner, who can write in it.
         let _ = d.store.set_owner_session_state(sid, "open", now);
         d.poke();
     } else {
         end_session(d, sid);
     }
+}
+
+/// Store a health session's challenge in the health log (kind `challenge`).
+fn record_challenge(
+    d: &Daemon,
+    sid: u64,
+    ch: &crate::challenge::Challenge,
+    mode: crate::challenge::Mode,
+    first: Option<&Value>,
+) {
+    let mut v = ch.to_json(mode, now_ms());
+    v["reasked"] = json!(first.is_some());
+    if let Some(f) = first {
+        v["first_summary"] = f["summary"].clone();
+    }
+    let _ = d.store.add_health(
+        crate::challenge::HEALTH_KIND,
+        ch.verdict.name(),
+        Some(sid),
+        &v.to_string(),
+        now_ms(),
+    );
+}
+
+/// Challenge a health verdict in shadow mode, on a checkout of its own, and log it.
+fn shadow_challenge(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    sid: u64,
+    text: &str,
+    a: Value,
+) {
+    let (d, p) = (d.clone(), p.clone());
+    let text = crate::challenge::prompt("the pipeline's health", text, &a);
+    let _ = std::thread::Builder::new()
+        .name(format!("challenge-health-{sid}"))
+        .spawn(move || {
+            let dir = crate::diagcause::make_checkout(&d, sid, &p);
+            let ch = crate::challenge::run(&d, &p, &dir, None, &format!("health{sid}"), &text);
+            crate::diagcause::remove_checkout(&p, Some(&dir));
+            record_challenge(&d, sid, &ch, crate::challenge::Mode::Shadow, None);
+            d.poke();
+        });
 }
 
 /// Do what a verdict says. Returns whether the owner is needed (the session stays open).
