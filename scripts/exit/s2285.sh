@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2285 exit test: landing runs the monitor clients' suites (the `clients` tier) for a batch that
 # touches their paths, says when it did not, and builds a file the resolver rewrote.
 set -euo pipefail
