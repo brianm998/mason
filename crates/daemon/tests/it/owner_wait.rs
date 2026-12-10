@@ -142,6 +142,11 @@ fn a_landing_attempt_held_by_a_pause_is_not_requeued_and_the_refusal_is_recorded
     attention::pause(&d, "", "landing", "brian", 3600).unwrap();
     let u = file_it(&d, "Waits to land");
     wait_state(&d, u, State::Landing, 120);
+    // The pause shows as the landing's wait only after the state changes; the guard reads it.
+    wait_for("the pause to show as the landing's wait", 120, || {
+        matches!(&task_of(&d, u).activity,
+            Activity::Waiting(WaitReason::On(s)) if s.starts_with("paused by"))
+    });
     let entered = task_of(&d, u).state_entered_at.0;
     // Too soon: nothing is tried, nothing is recorded.
     assert!(owner_wait::requeue_orphans(&d, entered + 5 * 60_000).is_empty());
