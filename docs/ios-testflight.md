@@ -1,11 +1,13 @@
 # iOS on TestFlight
 
 `.github/workflows/ios-testflight.yml` archives the universal iOS app (`clients/swift/ios`) and
-uploads it to TestFlight on every push to `develop` that touches `clients/swift/**`, or on a
-manual run (Actions, "iOS TestFlight", Run workflow).
+uploads it to TestFlight once per MASON build: a pushed tag `vX.Y.Z-B` (MASON's build tag) or a manual run
+(Actions, "iOS TestFlight", Run workflow, with `version`, `build` and `dry_run`). Pushes to the main branch upload nothing.
 
-- `CFBundleShortVersionString` is the workspace version in `Cargo.toml`; `CFBundleVersion` is the run number.
-- Without every input below the job builds unsigned for the simulator, uploads nothing and prints a `::warning::`.
+- `CFBundleShortVersionString` is the version in the tag (checked against `Cargo.toml`); `CFBundleVersion` is MASON's build number, never the run number.
+- A real run fails at its first step naming each missing input below; there is no unsigned fallback.
+- `dry_run` (the default for a manual run) archives and exports, uploads nothing. Without the inputs it builds unsigned for the simulator.
+- Nothing is submitted for review or released on App Store Connect.
 - The API key is written to `$RUNNER_TEMP` with mode 0600, never echoed, and deleted in a final `always()` step.
 
 ## One-time steps for the owner
@@ -21,4 +23,4 @@ manual run (Actions, "iOS TestFlight", Run workflow).
 5. **Testers.** In App Store Connect, the app's TestFlight tab: add an internal testing group and its testers
    (they must be users of the team). Internal builds need no review.
 
-Then run the workflow once by hand. The first real upload has not happened until these are added.
+Then run the workflow once by hand as a dry run, then once with `dry_run` off. The first real upload has not happened until these are added.

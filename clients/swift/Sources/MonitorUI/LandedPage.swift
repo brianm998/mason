@@ -12,6 +12,14 @@ enum LandedRules {
     static func headingId(_ project: String, _ release: String) -> String { "landed:heading:\(project):\(release)" }
     /// The cards of a column, top to bottom (the daemon's order: newest first).
     static func cardIds(_ c: Mason_V1_LandedColumn) -> [UInt64] { c.groups.flatMap { $0.cards.map(\.id) } }
+    /// The card of a landed task: the shared card's content, `done` tone, the landed time in its activity line.
+    static func content(_ c: Mason_V1_LandedCard, nowMs: UInt64) -> TaskCardContent {
+        var t = TaskCardContent(landed: c)
+        t.activity = DeviceList.lastSeenText(c.landedMs, nowMs: nowMs)
+        return t
+    }
+    /// A column is as wide as its cards need: the size's width, at least 160 points.
+    static func columnWidth(_ size: TaskCardSize) -> CGFloat { max(160, size.box.width) }
     static func hiddenText(_ n: UInt32) -> String? {
         n == 0 ? nil : "\(n) older landed task\(n == 1 ? "" : "s") not shown"
     }
@@ -25,7 +33,12 @@ struct LandedPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Text("Landed").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
+            HStack {
+                Text("Landed").font(theme.title())
+                Spacer(minLength: 0)
+                TaskCardSizeControls(model: model, view: TaskCardGrid.landedView, idPrefix: "cards:landed", fallback: TaskCardGrid.landedDefault)
+            }
+            .padding([.horizontal, .top], theme.spacingLarge)
             if let l = model.landed {
                 if l.columns.isEmpty {
                     VStack(spacing: theme.spacing) {
@@ -58,6 +71,7 @@ struct LandedColumnView: View {
     let nowMs: UInt64
 
     var body: some View {
+        let size = model.taskCardSize(view: TaskCardGrid.landedView, fallback: TaskCardGrid.landedDefault)
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(column.project).font(theme.title())
             ForEach(Array(column.groups.enumerated()), id: \.offset) { _, g in
@@ -66,24 +80,9 @@ struct LandedColumnView: View {
                         .accessibilityIdentifier(LandedRules.headingId(column.project, g.release))
                 }
                 ForEach(g.cards, id: \.id) { card in
-                    Button { model.go(.task(card.id)) } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text(card.key).font(theme.body(.semibold))
-                                Spacer(minLength: 0)
-                                if !card.priority.isEmpty {
-                                    Text(card.priority).font(theme.body()).foregroundStyle(theme.muted)
-                                }
-                            }
-                            Text(card.title).font(theme.body()).lineLimit(1)
-                            Text(DeviceList.lastSeenText(card.landedMs, nowMs: nowMs))
-                                .font(theme.body()).foregroundStyle(theme.muted)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).touchTarget()
-                    .accessibilityIdentifier(LandedRules.cardId(card.id))
+                    TaskCard(content: LandedRules.content(card, nowMs: nowMs), size: size, width: LandedRules.columnWidth(size),
+                             model: model, open: { model.go(.task($0)) })
+                        .accessibilityIdentifier(LandedRules.cardId(card.id))
                 }
             }
             if let h = LandedRules.hiddenText(column.hidden) {

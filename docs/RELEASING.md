@@ -41,12 +41,13 @@ Built by `scripts/package/tarball.sh <target> [--out DIR]`, `deb.sh <target>` an
 
 1. Bump `version` under `[workspace.package]` in `Cargo.toml` (and the path-dependency
    versions in the crates), update `Cargo.lock`, merge to `develop`.
-2. Tag the merge commit `vX.Y.Z` and push the tag.
-3. `.github/workflows/release.yml` runs `scripts/release-version.sh` first, then builds every
-   asset above, installs each one on a fresh runner (`*-e2e` jobs), and in `publish` drops any
-   asset whose end-to-end job did not succeed (an `::error::` names it), writes `SHA256SUMS`,
-   creates a draft release `MASON <ver>` with generated notes, and fails if an asset from the
-   table is missing.
+2. MASON bumps, creates the draft release `<ver> (build <B>)` on the tag `vX.Y.Z-B` and pushes the
+   tag. (By hand: create that draft, then push the tag.)
+3. `.github/workflows/release.yml` runs `check-secrets` first, then `scripts/release-version.sh`
+   (version and build from the tag), builds every asset above, installs each one on a fresh
+   runner (`*-e2e` jobs), and in `upload` drops any asset whose end-to-end job did not succeed
+   (an `::error::` names it), writes `SHA256SUMS`, fails if an asset from the table is missing,
+   checks the release is still a draft and uploads onto it. It writes no release notes.
 4. Review the draft: all assets present, `SHA256SUMS` matches, installers start.
 5. Publish the release.
 
@@ -59,17 +60,17 @@ docs/releases/pilots/mason.md for the first run.
 
 ### Secrets
 
-Repository secrets for the signed macOS builds (copy them from the star repository's settings):
+Repository secrets (copy the Apple ones from the star repository's settings):
 `APPLE_CERTIFICATE_P12_BASE64` (a .p12 holding the Developer ID Application and Installer
 identities), `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `APPLE_API_KEY_P8_BASE64`,
-`APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`, `APPLE_TEAM_ID`. Without them the macOS packages are
-built unsigned and `publish` removes them and reports an error, so an unsigned build is never
-attached to a release.
+`APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`, `APPLE_TEAM_ID`, and for Signing below
+`MINISIGN_SECRET_KEY` and `MINISIGN_PASSWORD`. The `check-secrets` job runs first and fails a real
+run naming each one that is missing, so nothing is built unsigned; a dry run only warns.
 
 ### Signing
 
 `SHA256SUMS` proves a download matches the release, not that the release is yours. The
-`publish` job signs it with minisign and uploads `SHA256SUMS.minisig`. Once your public key
+`upload` job signs it with minisign and uploads `SHA256SUMS.minisig`. Once your public key
 is pinned, `scripts/install.sh` and `mason update` (release channel) refuse a release that is
 unsigned, badly signed, or checked on a machine without `minisign`.
 
@@ -77,7 +78,7 @@ unsigned, badly signed, or checked on a machine without `minisign`.
    `minisign -G -p minisign.pub -s minisign.key` (it asks for a password). Keep `minisign.key`
    and the password out of the repository.
 2. Add two repository secrets: `MINISIGN_SECRET_KEY` (the whole contents of `minisign.key`) and
-   `MINISIGN_PASSWORD`. Without the first, `publish` warns and the release is unsigned.
+   `MINISIGN_PASSWORD`. Without them a real run fails in `check-secrets`.
 3. Pin the public key, the second line of `minisign.pub` (starts `RW`, 56 characters), in two
    places that must match: `PINNED_PUBKEY` in `scripts/install.sh` and `PINNED_PUBKEY` in
    `crates/daemon/src/release.rs`. Both hold the placeholder `REPLACE_WITH_MINISIGN_PUBLIC_KEY`
@@ -87,8 +88,10 @@ unsigned, badly signed, or checked on a machine without `minisign`.
 
 ### Dry run
 
-Actions, Release, Run workflow (`workflow_dispatch`) on any branch. It builds, signs and tests
-everything with the workspace version and creates no release (`publish` runs on tags only).
+Actions, Release, Run workflow (`workflow_dispatch`) with `version` (the workspace version),
+`build` and `dry_run` (default on). A dry run builds, signs and tests everything and uploads
+nothing; it may build unsigned when secrets are missing. A real run (`dry_run` off) is dispatched
+on the tag `vX.Y.Z-B` whose draft exists, and uploads onto that draft.
 Do this once after landing changes to the workflow, before the first real tag.
 The workflow has not been run yet.
 
