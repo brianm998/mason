@@ -69,6 +69,9 @@ pub enum EventKind {
         title: String,
         checklist: Vec<crate::owner_action::ActionItem>,
         blockers: Vec<TaskId>,
+        /// The task's body: the filer's summary and the checklist in words (#2249). Empty in
+        /// events written before it existed.
+        body: String,
     },
     /// The owner ticked one checklist item by hand (an item the token could not verify).
     OwnerActionTicked {
