@@ -10,6 +10,7 @@
 
 use crate::support;
 use mason_core::*;
+use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +25,19 @@ fn hook(s: &Scratch, on: bool) {
     } else {
         let _ = std::fs::remove_file(&p);
     }
+}
+
+/// The agent's script: the task's steps, and a diagnose session that ends in a card (so a cause
+/// diagnosis that starts leaves a row).
+fn script() -> serde_json::Value {
+    let mut script = happy_script();
+    script["steps"]["diagnose"] = json!([json!([{"call": {"tool": "submit_diagnosis", "args": {
+        "summary": "the push was refused by a hook",
+        "cause": "environment",
+        "quote": "Rejected twice",
+        "evidence_lines": ["rejected by the hook"],
+        "options": [{"label": "Retry", "recommended": true, "action": "retry"}]}}}])]);
+    script
 }
 
 fn start(s: &Scratch) -> Arc<mason_daemon::Daemon> {
@@ -47,7 +61,7 @@ fn lands(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {
 
 #[test]
 fn a_first_outside_landing_failure_is_retried_with_no_diagnosis() {
-    let s = Scratch::new("test -f hello.txt", happy_script());
+    let s = Scratch::new("test -f hello.txt", script());
     hook(&s, true);
     let d = start(&s);
     let t = file_task(&d, "Never got a runner");
@@ -61,7 +75,7 @@ fn a_first_outside_landing_failure_is_retried_with_no_diagnosis() {
 
 #[test]
 fn a_second_identical_outside_landing_failure_starts_a_diagnosis() {
-    let s = Scratch::new("test -f hello.txt", happy_script());
+    let s = Scratch::new("test -f hello.txt", script());
     hook(&s, true);
     let d = start(&s);
     let t = file_task(&d, "Rejected twice");
@@ -71,7 +85,16 @@ fn a_second_identical_outside_landing_failure_starts_a_diagnosis() {
     wait_for("the second failure", 180, || {
         failed_outside(&d, t) && lands(&d, t) >= 2
     });
-    wait_for("a diagnosis row", 180, || {
-        !d.store.diagnoses(Some(t.0)).unwrap().is_empty()
-    });
+    wait_for_reporting(
+        "a diagnosis row",
+        180,
+        || !d.store.diagnoses(Some(t.0)).unwrap().is_empty(),
+        || {
+            format!(
+                "{}\nretry reasons: {:?}",
+                describe_task(&d, t),
+                d.store.auto_retry_reasons_since(t.0, 0).unwrap_or_default()
+            )
+        },
+    );
 }
