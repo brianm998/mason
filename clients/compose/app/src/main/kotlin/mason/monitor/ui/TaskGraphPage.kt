@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import mason.v1.GraphNeed
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import kotlinx.coroutines.flow.first
@@ -95,6 +96,15 @@ internal fun GraphNodePanel(node: GraphNode, openNeed: (Long) -> Unit, modifier:
         verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         Text(listOf(node.key, node.project).filter { it.isNotEmpty() }.joinToString("  "), style = theme.small(FontWeight.SemiBold, theme.text),
             modifier = Modifier.testTag("graph:panel:key"))
+        TaskBadgeStyle.of(node.badge)?.let { b ->
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.testTag("graph:panel:badge")) {
+                TaskBadgeView(b, 16.dp)
+                Column {
+                    Text(b.text, style = theme.small(FontWeight.SemiBold, theme.text), modifier = Modifier.testTag("graph:panel:badge-text"))
+                    if (b.detail.isNotEmpty()) Text(b.detail, style = theme.small(color = theme.muted), modifier = Modifier.testTag("graph:panel:badge-detail"))
+                }
+            }
+        }
         Text(node.title, style = theme.small(FontWeight.SemiBold, theme.text), modifier = Modifier.testTag("graph:panel:title"))
         if (node.summary.isNotEmpty()) Text(node.summary, style = theme.small(color = theme.text), modifier = Modifier.testTag("graph:panel:summary"))
         Text(GraphTone.of(node.status).word, style = theme.small(FontWeight.SemiBold, theme.graph(GraphTone.of(node.status))),
@@ -151,6 +161,7 @@ internal fun TaskGraphCard(
         if (overCard || overPanel) shown = true else { delay(150); shown = false }
     }
     val density = LocalDensity.current.density
+    val badge = TaskBadgeStyle.of(node.badge)
     Box(Modifier.onPointerEvent(PointerEventType.Enter) { overCard = true }.onPointerEvent(PointerEventType.Exit) { overCard = false }) {
         Column(
             Modifier.size(geometry.cardWidth.dp, geometry.cardHeight.dp)
@@ -158,7 +169,7 @@ internal fun TaskGraphCard(
                 .background(theme.graph(GraphTone.of(node.status)))
                 .clickable { open(node.id) }
                 .testTag("graph:card:${node.id}")
-                .semantics { contentDescription = "${node.key} ${node.title}. ${node.status_text}" },
+                .semantics { contentDescription = "${node.key} ${node.title}. ${node.status_text}" + (badge?.let { " ${it.spoken}." } ?: "") },
         ) {
           Column(Modifier.weight(1f).fillMaxWidth().clipToBounds().padding(start = 6.dp, top = TaskGraphGeometry.CARD_TOP_PAD.dp, end = 6.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -177,6 +188,10 @@ internal fun TaskGraphCard(
             }
             if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, node.id, geometry.scale)
         }
+        if (badge != null) {
+            val d = (TaskBadgeStyle.DIAMETER * geometry.scale).dp
+            TaskBadgeView(badge, d, Modifier.align(Alignment.TopEnd).offset(d / 2, -d / 2), tag = "graph:card:${node.id}:badge")
+        }
         if (shown) {
             Popup(offset = IntOffset(0, (geometry.cardHeight * density).toInt())) {
                 GraphNodePanel(node, open, Modifier.onPointerEvent(PointerEventType.Enter) { overPanel = true }
@@ -192,8 +207,12 @@ internal fun GraphProgressBar(segments: List<BarSegment>, color: Color, id: Long
     Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = TaskGraphGeometry.CARD_BOTTOM_PAD.dp).height(TaskGraphGeometry.BAR_HEIGHT.dp * scale.toFloat() + TaskGraphGeometry.CARD_BOTTOM_PAD.dp).testTag("graph:card:$id:bar"),
         horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for ((i, s) in segments.withIndex()) {
-            Box(Modifier.weight(1f).fillMaxHeight().background(color.copy(alpha = 0.25f)).testTag("graph:card:$id:bar:$i")) {
+            BoxWithConstraints(Modifier.weight(1f).fillMaxHeight().background(color.copy(alpha = 0.25f)).testTag("graph:card:$id:bar:$i")) {
                 if (s.fraction > 0f) Box(Modifier.fillMaxHeight().fillMaxWidth(s.fraction).background(color.copy(alpha = if (s.typical) 0.5f else 1f)))
+                for ((t, at) in s.ticks.withIndex()) {
+                    Box(Modifier.offset(maxWidth * at).width(0.5.dp).fillMaxHeight().background(color.copy(alpha = 0.55f)).testTag("graph:card:$id:bar:$i:tick:$t"))
+                }
+                s.tip?.let { GraphTipView(it, maxWidth) }
             }
         }
     }
@@ -407,6 +426,8 @@ internal fun TaskGraphStripContent(graph: TaskGraphView?, modifier: Modifier = M
     }
     val edge = theme.edgeColor().copy(alpha = 0.33f)
     val tones = theme
+    val attention = theme.attention
+    val slow = theme.slow
     val d = LocalDensity.current.density
     Canvas(modifier.fillMaxWidth().height(TaskGraphStrip.HEIGHT.dp).testTag("home:graph-strip")
         .semantics { contentDescription = "Task graph, ${graph.nodes.size} tasks" }) {
@@ -416,6 +437,10 @@ internal fun TaskGraphStripContent(graph: TaskGraphView?, modifier: Modifier = M
             val r = s.rect(n)
             drawRoundRect(tones.graph(GraphTone.of(n.status)), Offset(r.x.toFloat() * d, r.y.toFloat() * d),
                 Size(r.width.toFloat() * d, r.height.toFloat() * d), CornerRadius(2f * d))
+            TaskBadgeStyle.of(n.badge)?.takeIf { it.level != TaskBadgeStyle.Level.INFO }?.let { b ->
+                drawRect(if (b.level == TaskBadgeStyle.Level.ACT) attention else slow,
+                    Offset(r.x.toFloat() * d, r.y.toFloat() * d), Size(r.width.toFloat() * d, 2f * d))
+            }
         }
     }
 }

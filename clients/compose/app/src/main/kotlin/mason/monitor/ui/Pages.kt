@@ -444,7 +444,12 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         Image(it, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.size(theme.illustration))
     }
     Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-        Text("${r.key} ${r.title}", style = theme.title(), modifier = Modifier.testTag("detail:${r.id}"))
+        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.CenterVertically) {
+            Text("${r.key} ${r.title}", style = theme.title(), modifier = Modifier.testTag("detail:${r.id}"))
+            TaskBadgeStyle.of(r.badge)?.let { b ->
+                TaskBadgeView(b, 18.dp, tag = "detail:badge", label = b.spoken)
+            }
+        }
         Text("${r.project}, ${r.state.replace('_', ' ')}, ${Format.duration(r.inState(model.daemonNow()))} in this state", style = theme.body(color = theme.muted))
         if (r.why_waiting.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
