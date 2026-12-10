@@ -201,12 +201,13 @@ private fun RowView(model: MonitorModel, row: TaskRow) {
             .background(if (selected) theme.accent.copy(alpha = 0.18f) else androidx.compose.ui.graphics.Color.Transparent)
             .padding(horizontal = theme.spacing, vertical = theme.spacingSmall + 1.dp)
             .testTag("row:${row.state}:${row.id}")
-            .semantics { contentDescription = "${row.key} ${row.title}, ${row.project}, ${row.state}" },
+            .semantics { contentDescription = "${row.key} ${row.title}, ${row.project}, ${row.state}" + (TaskBadgeStyle.of(row.badge)?.let { ", ${it.spoken}" } ?: "") },
     ) {
         Column(Modifier.pointingHand().clickable { model.go(Page.Task(row.id)) }, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 Text(row.key, style = theme.linked(theme.body(FontWeight.SemiBold)), maxLines = 1, softWrap = false)
                 Text(row.title, style = theme.linked(theme.body()), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                TaskBadgeStyle.of(row.badge)?.let { TaskBadgeView(it, 14.dp, tag = "row:${row.id}:badge") }
             }
             runOnMarker(row)?.let { Text(it, style = theme.small(), modifier = Modifier.testTag("row:${row.id}:run-on")) }
             if (row.proposal.isNotEmpty()) Text(row.proposal, style = theme.small(), modifier = Modifier.testTag("row:${row.id}:proposal"))

@@ -985,9 +985,9 @@ android = "done"
 [feature.task-health-badge]
 description = "A badge on a task card's top-right corner (graph card, sidebar row) when the daemon finds the task is not right: needs you, circling, quiet, waiting too long, slow, or held (TaskRow.badge and GraphNode.badge)"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
-android = "todo"
+android = "done"
 platform_reason = "The Swift task is the one filed with #2206 (draws the badge on the graph card and sidebar row); the Compose task is filed after it; iOS and Android follow them"
 
 [feature.landed-page]

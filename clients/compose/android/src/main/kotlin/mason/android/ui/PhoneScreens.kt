@@ -3,6 +3,7 @@ package mason.android.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -83,7 +84,10 @@ private fun SectionHeader(text: String, open: Boolean, onClick: () -> Unit) {
 @Composable
 fun TaskRowItem(r: TaskRow, accounts: Int, onClick: () -> Unit) {
     Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 24.dp, vertical = 8.dp)) {
-        Text("#${r.id}  ${r.title}", style = MaterialTheme.typography.bodyLarge)
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("#${r.id}  ${r.title}", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge)
+            mason.monitor.TaskBadgeStyle.of(r.badge)?.let { PhoneBadge(it, 14.dp, Modifier.testTag("row:${r.id}:badge")) }
+        }
         // The account serving it, only when there is more than one to tell apart (task 2181).
         mason.monitor.ProviderServing.rowLabel(r, accounts)?.let {
             Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -290,7 +294,13 @@ private fun TaskPage(model: MonitorModel, id: Long) {
     if (d == null) { Text("Loading task #$id…", Modifier.padding(16.dp)); return }
     val row = d.row ?: return
     var confirmCancel by remember(id) { mutableStateOf(false) }
-    Text(row.title, Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
+    Row(Modifier.padding(16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(row.title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleLarge)
+        mason.monitor.TaskBadgeStyle.of(row.badge)?.let { b ->
+            PhoneBadge(b, 18.dp, Modifier.testTag("detail:badge"))
+            Text(b.text, Modifier.testTag("detail:badge-text"), style = MaterialTheme.typography.bodySmall)
+        }
+    }
     Text("#${row.id}  ${row.state}  ${row.project}", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
     mason.monitor.ProviderServing.pageLine(row)?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
     val sub = row.why_waiting.ifEmpty { row.activity }

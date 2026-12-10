@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -68,6 +69,15 @@ internal fun GraphPanel(n: GraphNode, openNeed: (Long) -> Unit, dismiss: () -> U
         title = { Text(listOf(n.key, n.project).filter { it.isNotEmpty() }.joinToString("  ")) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                TaskBadgeStyle.of(n.badge)?.let { b ->
+                    Row(Modifier.testTag("graph:panel:badge"), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PhoneBadge(b, 16.dp)
+                        Column {
+                            Text(b.text, Modifier.testTag("graph:panel:badge-text"), fontWeight = FontWeight.SemiBold)
+                            if (b.detail.isNotEmpty()) Text(b.detail, Modifier.testTag("graph:panel:badge-detail"), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
                 Text(n.title, fontWeight = FontWeight.SemiBold)
                 if (n.summary.isNotEmpty()) Text(n.summary, style = MaterialTheme.typography.bodySmall)
                 Text(GraphTone.of(n.status).word, Modifier.testTag("graph:panel:status"), fontWeight = FontWeight.SemiBold, color = tone(n.status))
@@ -95,6 +105,8 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
     val ink = Color.White
     val layout = TaskGraphGeometry.cardLayout(geo.scale, TaskGraphGeometry.titleLinesNeeded(n.title, geo.scale), n.status_text.isNotEmpty(), false)
     var panel by remember { mutableStateOf(false) }
+    val badge = TaskBadgeStyle.of(n.badge)
+    Box {
     Column(
         Modifier.size(geo.cardWidth.dp, geo.cardHeight.dp)
             .clip(RoundedCornerShape(6.dp)).background(tone(n.status))
@@ -102,7 +114,7 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
             .clipToBounds()
             .padding(start = 6.dp, top = 4.dp, end = 6.dp)
             .testTag("graph:card:${n.id}")
-            .semantics { contentDescription = "${n.key} ${n.title}. ${n.status_text}" },
+            .semantics { contentDescription = "${n.key} ${n.title}. ${n.status_text}" + (badge?.let { " ${it.spoken}." } ?: "") },
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(n.key, color = ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -111,7 +123,37 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
         if (layout.titleLines > 0) Text(n.title, color = ink, fontSize = 10.sp, maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
         if (layout.showStatus) Text(n.status_text, color = ink, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
+    if (badge != null) {
+        val d = (TaskBadgeStyle.DIAMETER * geo.scale).dp
+        PhoneBadge(badge, d, Modifier.align(Alignment.TopEnd).offset(d / 2, -d / 2).testTag("graph:card:${n.id}:badge"))
+    }
+    }
     if (panel) GraphPanel(n, { panel = false; openGraphCard(it, onOpen) }) { panel = false }
+}
+
+/** The health badge: a circle ringed in the surface colour; amber warns, red acts, gray informs. Decorative (the card label speaks it). */
+@Composable
+internal fun PhoneBadge(style: TaskBadgeStyle, diameter: androidx.compose.ui.unit.Dp, modifier: Modifier = Modifier) {
+    val fill = when (style.level) {
+        TaskBadgeStyle.Level.WARN -> Waiting
+        TaskBadgeStyle.Level.ACT -> Problem
+        TaskBadgeStyle.Level.INFO -> Done
+    }
+    val mark = style.count?.toString() ?: when (style.icon) {
+        TaskBadgeStyle.Icon.ZZZ -> "z"
+        TaskBadgeStyle.Icon.HOURGLASS -> "\u231B"
+        TaskBadgeStyle.Icon.CLOCK -> "\u23F1"
+        TaskBadgeStyle.Icon.REPEAT -> "\u21BB"
+        TaskBadgeStyle.Icon.QUESTION -> "?"
+        TaskBadgeStyle.Icon.PAUSE -> "\u23F8"
+        TaskBadgeStyle.Icon.EXCLAMATION -> "!"
+    }
+    Box(modifier.size(diameter).clip(androidx.compose.foundation.shape.CircleShape).background(MaterialTheme.colorScheme.surface),
+        contentAlignment = androidx.compose.ui.Alignment.Center) {
+        Box(Modifier.size(diameter * 0.76f).clip(androidx.compose.foundation.shape.CircleShape).background(fill), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            Text(mark, color = Color.White, fontSize = (diameter.value * 0.5f).sp, fontWeight = FontWeight.Bold)
+        }
+    }
 }
 
 /** The size and orientation controls, above the scrolling graph. */
