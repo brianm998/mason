@@ -1281,7 +1281,7 @@ mod tests {
         assert!(abs["hookSpecificOutput"]["updatedInput"]["command"]
             .as_str()
             .unwrap()
-            .starts_with("'/a b/mason' run --needs compile --origin hook -- bash -c"));
+            .starts_with("'/a b/mason' run --needs test-suite --origin hook -- bash -c"));
         assert!(hook_bash(&input("echo cargo"), "compile", "mason").is_none());
         // Quoted text is not a command, and some cargo commands compile nothing.
         for c in [
