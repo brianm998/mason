@@ -47,7 +47,7 @@ fn start(ask: &str, triage: Option<Value>, on: bool) -> (Scratch, Arc<Daemon>) {
     let extra = if on {
         "auto_retry = false\n[triage]\nanswer = true\n"
     } else {
-        "auto_retry = false\n"
+        "auto_retry = false\n[triage]\nanswer = false\n"
     };
     s.write_project("scratch", "test -f hello.txt", extra);
     let d = s.start_with(|c| {
