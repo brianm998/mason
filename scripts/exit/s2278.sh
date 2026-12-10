@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Stage 2278 exit test: a first outside landing failure starts no diagnosis and is retried; the
-# `it` module that proves it exists with both tests, and runs.
+# mason: cargo-only
+# Stage 2278 exit test: a first outside landing failure starts no diagnosis and is retried, a
+# second identical one is diagnosed, and an outside card that files a ticket and retries does not
+# hold the retry. Each line names one test by its full path, so a missing test matches nothing and fails.
+# Cargo-only so the cargo suite answers it from its own build (a cold `it` build alone passed 900 s).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-f=crates/daemon/tests/it/auto_retry_outside_landing.rs
-grep -q '^mod auto_retry_outside_landing;' crates/daemon/tests/it/main.rs
-grep -q 'fn a_first_outside_landing_failure_is_retried_with_no_diagnosis' "$f"
-grep -q 'fn a_second_identical_outside_landing_failure_starts_a_diagnosis' "$f"
-out=$(cargo test -p mason-daemon --test it auto_retry_outside_landing 2>&1) || { echo "$out" | tail -30 >&2; exit 1; }
-echo "$out" | grep -q 'test result: ok. 2 passed' || { echo "FAIL: expected 2 tests to run" >&2; exit 1; }
-echo "s2278: all checks passed"
+cargo test -q -p mason-daemon --test it -- auto_retry_outside_landing::a_first_outside_landing_failure_is_retried_with_no_diagnosis
+cargo test -q -p mason-daemon --test it -- auto_retry_outside_landing::a_second_identical_outside_landing_failure_starts_a_diagnosis
+cargo test -q -p mason-daemon --lib -- diagcause::tests::an_outside_card_that_files_a_ticket_and_retries_does_not_hold_the_retry
+echo "s2278 passed"

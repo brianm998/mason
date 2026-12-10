@@ -935,9 +935,21 @@ pub fn held(d: &Daemon, task: u64) -> bool {
     let ttl = d.cfg.health.cause_hold_ttl_h;
     pending_causes(d).into_iter().any(|(r, a)| {
         tasks_of(&r).contains(&task)
-            && crate::diagnose::recommended(&a).0 != "retry"
+            && holds_retry(&a)
             && crate::owner_wait::cause_holds(r.at_ms, now, ttl)
     })
+}
+
+/// Whether an open cause card holds the automatic retry: it does unless its recommended option is
+/// a `retry`, or the cause is outside (`environment`) and the option files tickets and retries the
+/// failed step (s2278): such a card is left for the owner as information and the loop retries.
+pub fn holds_retry(a: &Value) -> bool {
+    let (verdict, args) = crate::diagnose::recommended(a);
+    if verdict == "retry" {
+        return false;
+    }
+    let outside = a["cause"].as_str() == Some("environment");
+    !(outside && verdict == "compound" && crate::diagnose::file_and_retry(&args).is_some())
 }
 
 // ---- starting -------------------------------------------------------------------------------
@@ -2150,6 +2162,27 @@ mod tests {
         // A one-off lost host outside landing is only retried.
         assert_eq!(trigger_for(State::Developing, Outside, false), None);
         assert_eq!(trigger_for(State::Developing, Code, true), None);
+    }
+
+    #[test]
+    fn an_outside_card_that_files_a_ticket_and_retries_does_not_hold_the_retry() {
+        let card = |cause: &str, actions: Value| {
+            json!({"kind": "cause", "cause": cause,
+                   "options": [{"label": "x", "recommended": true, "actions": actions}]})
+        };
+        let file_retry = json!([{"action": "file_task", "title": "t"}, {"action": "retry"}]);
+        assert!(!holds_retry(&card("environment", file_retry.clone())));
+        // The same option on the task's own cause still waits for the owner.
+        assert!(holds_retry(&card("code_defect", file_retry)));
+        assert!(!holds_retry(&card(
+            "code_defect",
+            json!([{"action": "retry"}])
+        )));
+        // An outside card that does not retry holds.
+        assert!(holds_retry(&card(
+            "environment",
+            json!([{"action": "file_task", "title": "t"}, {"action": "wait_for", "task": 3}])
+        )));
     }
 
     fn base(job: &str, run: u64, sha: &str, state: &str) -> BaseFact {

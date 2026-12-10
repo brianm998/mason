@@ -7,5 +7,7 @@ A landing failure of class Outside was diagnosed whatever its history. The card'
 up to the card TTL, and the diagnosis changed nothing (star #2156 waited 33 minutes).
 
 Decision: `trigger_for` treats landing like any state: Outside is diagnosed only when repeated
-(`Trigger::Repeat`); other landing failures still get `Trigger::Landing`. We did not change
-`held`: a repeated outside failure is where a card is useful and holding the retry is intended.
+(`Trigger::Repeat`); other landing failures still get `Trigger::Landing`. `held` no longer
+holds for an open card whose cause is `environment` and whose recommended option is only
+`file_task` actions plus one `retry` (the compound `record_verdict` already decides as a retry,
+task 2008): the card stays as information and the loop retries. Any other card still holds.
