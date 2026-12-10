@@ -11,9 +11,9 @@ publish = false
 workspace = true
 
 [dependencies]
-mason-workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
-mason-core = { version = "0.1.0", path = "../core" }
-mason-engine = { version = "0.1.0", path = "../engine" }
+mason-workspace-hack = { path = "../workspace-hack" }
+mason-core = { path = "../core" }
+mason-engine = { path = "../engine" }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 
 [dev-dependencies]
