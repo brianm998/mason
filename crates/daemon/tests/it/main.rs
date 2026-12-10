@@ -44,6 +44,7 @@ mod ci_jobs_pay;
 mod ci_schedule;
 mod ci_stuck;
 mod ci_watch;
+mod client_light_checks;
 mod command_schedule;
 mod coordinator_only;
 mod coordinator_schedules;
