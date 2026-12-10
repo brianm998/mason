@@ -3424,6 +3424,10 @@ fn batch_state(f: &BatchFacts) -> BatchState {
             warns.push(why.into());
         }
     }
+    // A count past the whole suite or well past its selection's total (#2258).
+    if let Some(run) = f.run.filter(|_| has_run_to_watch(f.phase)) {
+        warns.extend(run.warnings.iter().cloned());
+    }
     if f.frozen && !matches!(f.phase, "landed" | "parked" | "failed" | "abandoned") {
         stuck.push("the project is frozen".into());
     }
@@ -4200,6 +4204,8 @@ mod batch_state_tests {
             node_waits: &[],
             slot_wait: None,
             expected: &|_| Some(3635),
+            whole: &|_| Some(3635),
+            groups: &[],
         })
     }
 
@@ -4227,6 +4233,30 @@ mod batch_state_tests {
         let info = describe_batch(&b, &h, Some(&live), false, now);
         assert_eq!(info.typical_ms, None);
         assert_eq!(info.last_progress_ms, 2 * MIN);
+    }
+
+    #[test]
+    fn a_count_past_the_whole_suite_raises_the_batch_to_warn() {
+        let now = ENTERED + 40 * MIN;
+        let live = live(
+            run_on(Host::Node("marmot".into())),
+            &records(now - 2 * MIN, 20_158),
+            &[],
+        );
+        let s = batch_state(&BatchFacts {
+            run: Some(&live),
+            now,
+            ..facts("verifying", "", 1, 40 * MIN, None)
+        });
+        assert_eq!(s.severity, "warn");
+        assert_eq!(
+            s.reason,
+            "cargo-workspace: 20,158 tests — more than the whole suite (~3,635): the run repeats tests"
+        );
+        assert_eq!(
+            s.text,
+            "running suites: cargo-workspace on marmot, 20,158 of ~3,635 tests"
+        );
     }
 
     #[test]
@@ -4331,6 +4361,8 @@ mod batch_state_tests {
             node_waits: &[],
             slot_wait: Some("waiting for a compile slot".into()),
             expected: &|_| None,
+            whole: &|_| None,
+            groups: &[],
         });
         let s = batch_state(&BatchFacts {
             run: Some(&live),

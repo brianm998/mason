@@ -6,9 +6,12 @@
 //!
 //! Everything is read from what the runs already leave: the members' progress records, the
 //! in-flight list ([`crate::running`]), the GitHub and node registry ([`crate::remote_runs`]),
-//! node and slot waits. The one thing written is [`github_beat`]: a GitHub-placed batch suite
-//! has no output on this machine, so each answered poll of its run names the step on the members'
-//! progress and restarts their quiet clock. Display only: nothing here decides a verdict.
+//! node and slot waits. What is written: [`github_beat`] (a GitHub-placed batch suite has no
+//! output on this machine, so each answered poll of its run names the step on the members'
+//! progress and restarts their quiet clock), and, in the store's `meta` table, how landing runs
+//! each batch suite with the total it expects ([`note_run`]) and each test executable's size
+//! ([`record_target_counts`]), so a narrowed batch reads "N of ~M" and a count past the whole
+//! suite is warned about (#2258). Display only: nothing here decides a verdict.
 
 use crate::daemon::Daemon;
 use crate::remote_runs::{Job, Seen};
@@ -37,6 +40,9 @@ pub struct Live {
     pub last_seen: String,
     /// What a promoting batch is doing about the moving base; `None` in other phases.
     pub promote: Option<Promote>,
+    /// Counts that look wrong: a run past the whole suite's size or well past what its
+    /// selection should run (#2258). Each raises the batch to `warn`.
+    pub warnings: Vec<String>,
 }
 
 /// Where a promoting batch is: merging the base in, re-checking after it moved, or pushing.
@@ -335,33 +341,245 @@ pub struct Inputs<'a> {
     pub node_waits: &'a [(String, String)],
     /// Why a member's request for a slot waits, if one does.
     pub slot_wait: Option<String>,
-    /// A suite's usual whole size, when the batch runs it whole and one is known.
+    /// What a suite's run is expected to count: the whole suite's size when the batch runs it
+    /// whole, the selection's when it runs narrowed, when one is known.
     pub expected: &'a dyn Fn(&str) -> Option<u64>,
+    /// The whole suite's usual size, however the batch runs it: a count past it repeats tests.
+    pub whole: &'a dyn Fn(&str) -> Option<u64>,
+    /// The group each multi-group run is in: `(run id, k, n)`.
+    pub groups: &'a [(String, u32, u32)],
 }
 
-/// The batches whose latest local suite run was whole (`true`) or narrowed (`false`), newest
-/// last, as landing noted them ([`note_whole`]). Kept short: only live batches are asked.
-static WHOLE: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+/// How landing runs one suite of a batch: whole, or narrowed to a selection of about
+/// `expected` tests (`None`: not known). Kept in the store, so a restart keeps the totals (#2258).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuitePlan {
+    pub suite: String,
+    pub whole: bool,
+    pub expected: Option<u64>,
+}
 
-/// Landing is about to run the suites of the run `run_id` (`b<batch>-…`) whole or narrowed.
-pub fn note_whole(run_id: &str, whole: bool) {
+/// The `meta` key of a batch's [`SuitePlan`]s.
+fn plan_key(batch: u64) -> String {
+    format!("batch_expected:{batch}")
+}
+
+/// The batches more than this far behind the one written are forgotten: only live batches are
+/// asked.
+const PLANS_KEPT: u64 = 500;
+
+fn read_meta(store: &mason_store::Store, key: String) -> Option<String> {
+    store
+        .read(|c| {
+            c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+        })
+        .ok()
+}
+
+/// Landing is about to run the suites of the run `run_id` (`b<batch>-…`) as `plans` say. A suite
+/// this run does not name keeps what an earlier run of the batch said.
+pub fn note_run(store: &mason_store::Store, run_id: &str, plans: &[SuitePlan]) {
     let Some(batch) = crate::sweep::parse_batch_host_id(run_id) else {
         return;
     };
-    let mut w = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-    w.retain(|(b, _)| *b != batch);
-    w.push((batch, whole));
-    let over = w.len().saturating_sub(64);
-    w.drain(..over);
+    let mut all = plans_of(store, batch);
+    all.retain(|p| !plans.iter().any(|n| n.suite == p.suite));
+    all.extend(plans.iter().cloned());
+    let value: String = all
+        .iter()
+        .map(|p| {
+            format!(
+                "{}\t{}\t{}\n",
+                p.suite,
+                u8::from(p.whole),
+                p.expected.map_or("-".to_string(), |n| n.to_string())
+            )
+        })
+        .collect();
+    let (key, floor) = (plan_key(batch), batch.saturating_sub(PLANS_KEPT));
+    let _ = store.write(move |c| {
+        c.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            [key, value],
+        )?;
+        c.execute(
+            "DELETE FROM meta WHERE key LIKE 'batch_expected:%' \
+             AND CAST(substr(key, 16) AS INTEGER) < ?1",
+            [floor as i64],
+        )
+        .map(|_| ())
+    });
 }
 
-/// Did landing say `batch`'s suites run whole? Not known: no.
-pub fn runs_whole(batch: u64) -> bool {
-    WHOLE
+/// What landing said of `batch`'s suites, from the store. Nothing said: empty.
+pub fn plans_of(store: &mason_store::Store, batch: u64) -> Vec<SuitePlan> {
+    let Some(v) = read_meta(store, plan_key(batch)) else {
+        return vec![];
+    };
+    v.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let suite = f.next()?.to_string();
+            let whole = f.next()? == "1";
+            let expected = f.next()?.parse().ok();
+            Some(SuitePlan {
+                suite,
+                whole,
+                expected,
+            })
+        })
+        .collect()
+}
+
+/// The `meta` key of a suite's recorded per-target test counts.
+fn counts_key(project: &str, suite: &str) -> String {
+    format!("target_tests:{project}:{suite}")
+}
+
+/// Record how many tests each executable of a finished cargo run holds (#2258), over what was
+/// recorded before: what a narrowed batch's expected total is summed from.
+pub fn record_target_counts(
+    store: &mason_store::Store,
+    project: &str,
+    suite: &str,
+    counts: &[(String, u64)],
+) {
+    if counts.is_empty() {
+        return;
+    }
+    let mut all = target_counts(store, project, suite);
+    for (k, n) in counts {
+        all.insert(k.clone(), *n);
+    }
+    let value: String = all.iter().map(|(k, n)| format!("{k}\t{n}\n")).collect();
+    let key = counts_key(project, suite);
+    let _ = store.write(move |c| {
+        c.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            [key, value],
+        )
+        .map(|_| ())
+    });
+}
+
+/// The recorded test count of each executable of a suite.
+pub fn target_counts(
+    store: &mason_store::Store,
+    project: &str,
+    suite: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    read_meta(store, counts_key(project, suite))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (k, n) = l.split_once('\t')?;
+            Some((k.to_string(), n.parse().ok()?))
+        })
+        .collect()
+}
+
+/// About how many tests a narrowed batch run of `suite` executes: see
+/// [`crate::targettimes::expected_tests`].
+pub fn narrowed_expected(
+    store: &mason_store::Store,
+    project: &str,
+    suite: &str,
+    groups: &[String],
+) -> Option<u64> {
+    if groups.is_empty() {
+        return None;
+    }
+    let counts = target_counts(store, project, suite);
+    let names: Vec<String> = store
+        .test_medians(project, suite)
+        .map(|m| m.into_keys().collect())
+        .unwrap_or_default();
+    crate::targettimes::expected_tests(groups, &counts, &names)
+}
+
+/// The groups a narrowed command runs one after another (`mason_narrow_rc=0; ( … ) || …`).
+pub fn group_total(cmd: &str) -> u32 {
+    cmd.matches(") || mason_narrow_rc=1;").count() as u32
+}
+
+/// Which group of a multi-group batch command is running, from its output: each group is one
+/// `cargo test`, and each prints one `Finished … target(s) in …` line before it runs. Display
+/// only.
+#[derive(Debug)]
+pub struct GroupFeed {
+    id: String,
+    total: u32,
+    started: u32,
+    tail: Vec<u8>,
+}
+
+/// The group each batch run is in, by run id: `(id, k, n)`. Kept short. A local run reads its
+/// log again from the start after a restart, so this needs no store.
+static GROUPS: std::sync::Mutex<Vec<(String, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+impl GroupFeed {
+    /// A feed for the batch run `id` running `cmd`; `None` for any other run, or a command of
+    /// one group.
+    pub fn new(id: &str, cmd: &str) -> Option<GroupFeed> {
+        crate::sweep::parse_batch_host_id(id)?;
+        let total = group_total(cmd);
+        (total > 1).then(|| GroupFeed {
+            id: id.to_string(),
+            total,
+            started: 0,
+            tail: vec![],
+        })
+    }
+
+    /// Is `line` cargo's line that ends a build and starts the run?
+    fn starts_group(line: &str) -> bool {
+        line.contains("Finished") && line.contains("target(s) in")
+    }
+
+    /// The group running after `bytes` more output: `(k, n)`, `k` 0 before the first.
+    pub fn feed(&mut self, bytes: &[u8]) -> (u32, u32) {
+        self.tail.extend_from_slice(bytes);
+        let before = self.started;
+        while let Some(i) = self.tail.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.tail.drain(..=i).collect();
+            if Self::starts_group(&String::from_utf8_lossy(&line)) {
+                self.started = (self.started + 1).min(self.total);
+            }
+        }
+        // A long line with no newline yet is kept only as far as the check needs.
+        if self.tail.len() > 4096 {
+            let over = self.tail.len() - 4096;
+            self.tail.drain(..over);
+        }
+        if self.started != before {
+            let mut g = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|(id, _, _)| *id != self.id);
+            g.push((self.id.clone(), self.started, self.total));
+            let over = g.len().saturating_sub(64);
+            g.drain(..over);
+        }
+        (self.started, self.total)
+    }
+}
+
+/// The groups of the runs whose id starts with `prefix`.
+fn groups_with_prefix(prefix: &str) -> Vec<(String, u32, u32)> {
+    GROUPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|(b, whole)| *b == batch && *whole)
+        .filter(|(id, _, _)| id.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
+/// A count this far over its expected total (a tenth, and at least this many) is worth saying.
+const OVER_MIN: u64 = 20;
+
+fn over_expected(done: u64, expected: u64) -> bool {
+    done > expected.saturating_add((expected / 10).max(OVER_MIN))
 }
 
 /// `1212` -> `1,212`.
@@ -471,6 +689,7 @@ fn building(id: &str) -> bool {
 /// Put together what a batch's runs say. Pure.
 pub fn assemble(i: &Inputs) -> Live {
     let mut suites: Vec<BatchSuiteProgress> = vec![];
+    let mut warnings: Vec<String> = vec![];
     for run in i.runs {
         let name = if run.name == run.id {
             suite_of(&run.id)
@@ -508,23 +727,48 @@ pub fn assemble(i: &Inputs) -> Live {
                 s.activity = "building".into();
             } else {
                 s.done = sub.map_or(0, |x| x.done.value);
+                let group = i
+                    .groups
+                    .iter()
+                    .find(|(id, k, _)| *id == run.id && *k > 0)
+                    .map(|(_, k, n)| format!("group {k} of {n}"));
                 if s.done == 0 {
-                    s.activity = "running".into();
+                    s.activity = group.unwrap_or_else(|| "running".into());
                 } else {
+                    s.activity = group.unwrap_or_default();
+                    // A total the run reports itself is exact; any other is an expectation, kept
+                    // when the count passes it: that is what the warning below is about.
+                    let reported = sub
+                        .map(|x| x.total)
+                        .filter(|t| t.source == Source::Reported && t.value >= s.done);
                     let own = sub
                         .map(|x| x.total)
-                        .filter(|t| t.is_real() && t.value >= s.done);
-                    match own {
-                        Some(t) => {
-                            s.total = t.value;
-                            s.total_expected = t.source != Source::Reported;
-                        }
+                        .filter(|t| t.is_real() && t.source != Source::Reported);
+                    match reported {
+                        Some(t) => s.total = t.value,
                         None => {
-                            if let Some(n) = (i.expected)(&s.name).filter(|n| *n >= s.done) {
+                            let n = (i.expected)(&s.name).or(own.map(|t| t.value));
+                            if let Some(n) = n.filter(|n| *n > 0) {
                                 s.total = n;
                                 s.total_expected = true;
                             }
                         }
+                    }
+                    let whole = (i.whole)(&s.name).filter(|n| *n > 0);
+                    if let Some(w) = whole.filter(|w| s.done > *w) {
+                        warnings.push(format!(
+                            "{}: {} tests — more than the whole suite (~{}): the run repeats tests",
+                            s.name,
+                            grouped(s.done),
+                            grouped(w)
+                        ));
+                    } else if s.total_expected && over_expected(s.done, s.total) {
+                        warnings.push(format!(
+                            "{}: {} tests — more than the ~{} its selection should run",
+                            s.name,
+                            grouped(s.done),
+                            grouped(s.total)
+                        ));
                     }
                 }
             }
@@ -578,6 +822,7 @@ pub fn assemble(i: &Inputs) -> Live {
         waiting,
         last_seen,
         promote: None,
+        warnings,
     }
 }
 
@@ -605,19 +850,26 @@ pub fn collect(
     let node_waits = crate::nodewait::waits_with_prefix(&prefix);
     let waits = d.broker.waits_snapshot();
     let slot_wait = members.iter().find_map(|t| waits.get(&TaskId(*t)).cloned());
-    // The whole suite's size says nothing about a narrowed run: it is asked only when landing
-    // said this batch runs its suites whole. Building a view runs no git and no gate.
-    let whole = runs_whole(batch);
-    let expected = |suite: &str| -> Option<u64> {
-        if !whole {
-            return None;
-        }
+    // The whole suite's size is the total of a whole run only; a narrowed run's is what landing
+    // worked out for its selection (#2258). Both are read from the store, so a restart keeps
+    // them. Building a view runs no git and no gate.
+    let plans = plans_of(&d.store, batch);
+    let whole = |suite: &str| -> Option<u64> {
         d.store
             .suite_size(project, suite, "")
             .ok()
             .flatten()
             .map(|n| n as u64)
     };
+    let expected = |suite: &str| -> Option<u64> {
+        let p = plans.iter().find(|p| p.suite == suite)?;
+        if p.whole {
+            whole(suite)
+        } else {
+            p.expected
+        }
+    };
+    let groups = groups_with_prefix(&prefix);
     let promote = promote_of(batch);
     let mut live = assemble(&Inputs {
         entered_ms,
@@ -627,6 +879,8 @@ pub fn collect(
         node_waits: &node_waits,
         slot_wait,
         expected: &expected,
+        whole: &whole,
+        groups: &groups,
     });
     if let Some(p) = promote {
         // Each move of the base restarts the quiet clock: the batch is working on it.
@@ -915,14 +1169,162 @@ mod tests {
     }
 
     #[test]
-    fn only_a_batch_landing_said_runs_whole_gets_an_expected_total() {
-        assert!(!runs_whole(990_001));
-        note_whole("b990001-r1-0", false);
-        assert!(!runs_whole(990_001));
-        note_whole("b990001-r2-1", true);
-        assert!(runs_whole(990_001));
-        note_whole("not-a-batch", true);
-        assert!(!runs_whole(990_002));
+    fn a_batch_plan_survives_a_store_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let store = mason_store::Store::open(&path).unwrap();
+            assert_eq!(plans_of(&store, 990_001), vec![]);
+            let narrowed = SuitePlan {
+                suite: "cargo-workspace".into(),
+                whole: false,
+                expected: Some(400),
+            };
+            let swift = SuitePlan {
+                suite: "swift".into(),
+                whole: true,
+                expected: None,
+            };
+            note_run(&store, "b990001-r1-0", &[narrowed, swift.clone()]);
+            // A later run that names one suite keeps what the earlier said of the other.
+            let unknown = SuitePlan {
+                suite: "cargo-workspace".into(),
+                whole: false,
+                expected: None,
+            };
+            note_run(&store, "b990001-r2-1", std::slice::from_ref(&unknown));
+            note_run(&store, "not-a-batch", std::slice::from_ref(&swift));
+            record_target_counts(&store, "mason", "unit", &[("it".into(), 7)]);
+            record_target_counts(&store, "mason", "unit", &[("lib".into(), 3)]);
+        }
+        let store = mason_store::Store::open(&path).unwrap();
+        let plans = plans_of(&store, 990_001);
+        assert_eq!(plans.len(), 2, "{plans:?}");
+        assert!(plans
+            .iter()
+            .any(|p| p.suite == "swift" && p.whole && p.expected.is_none()));
+        assert!(plans
+            .iter()
+            .any(|p| p.suite == "cargo-workspace" && !p.whole && p.expected.is_none()));
+        assert_eq!(plans_of(&store, 990_002), vec![]);
+        let counts = target_counts(&store, "mason", "unit");
+        assert_eq!(counts.get("it"), Some(&7));
+        assert_eq!(counts.get("lib"), Some(&3));
+    }
+
+    fn node_run(id: &str) -> Run {
+        Run {
+            id: id.into(),
+            project: "mason".into(),
+            task: None,
+            kind: crate::running::Kind::Batch,
+            name: "cargo-workspace".into(),
+            host: Host::Node("marmot".into()),
+            since_ms: 0,
+            url: String::new(),
+        }
+    }
+
+    fn counted(done: u64) -> Progress {
+        let mut p = Progress::new(1, "land", 0);
+        p.subs.push(SubProgress {
+            name: "cargo-workspace".into(),
+            done: Figure::counted(done),
+            ..Default::default()
+        });
+        p
+    }
+
+    #[test]
+    fn a_narrowed_run_counts_against_its_selections_expected_total() {
+        let live = assemble(&Inputs {
+            entered_ms: 0,
+            records: &[counted(120)],
+            runs: &[node_run("b9-r2-0-u-cargo-workspace")],
+            remote: &[],
+            node_waits: &[],
+            slot_wait: None,
+            expected: &|_| Some(400),
+            whole: &|_| Some(5354),
+            groups: &[],
+        });
+        assert_eq!(count_text(&live.suites[0]), "120 of ~400 tests");
+        assert_eq!(live.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_count_past_the_whole_suite_keeps_its_total_and_warns() {
+        let live = assemble(&Inputs {
+            entered_ms: 0,
+            records: &[counted(6000)],
+            runs: &[node_run("b9-r2-0-u-cargo-workspace")],
+            remote: &[],
+            node_waits: &[],
+            slot_wait: None,
+            expected: &|_| Some(5354),
+            whole: &|_| Some(5354),
+            groups: &[],
+        });
+        assert_eq!(count_text(&live.suites[0]), "6,000 of ~5,354 tests");
+        assert_eq!(
+            live.warnings,
+            vec!["cargo-workspace: 6,000 tests — more than the whole suite (~5,354): the run repeats tests".to_string()]
+        );
+        // Well past a narrowed selection's total, under the whole suite's: a warning too.
+        let live = assemble(&Inputs {
+            entered_ms: 0,
+            records: &[counted(900)],
+            runs: &[node_run("b9-r2-0-u-cargo-workspace")],
+            remote: &[],
+            node_waits: &[],
+            slot_wait: None,
+            expected: &|_| Some(400),
+            whole: &|_| Some(5354),
+            groups: &[],
+        });
+        assert_eq!(count_text(&live.suites[0]), "900 of ~400 tests");
+        assert_eq!(live.warnings.len(), 1, "{:?}", live.warnings);
+        assert!(
+            live.warnings[0].contains("more than the ~400"),
+            "{:?}",
+            live.warnings
+        );
+    }
+
+    #[test]
+    fn a_two_group_command_says_which_group_runs() {
+        let cmd = "mason_narrow_rc=0; ( cargo test -p a --lib ) || mason_narrow_rc=1; ( cargo test -p b --test it ) || mason_narrow_rc=1; [ $mason_narrow_rc -eq 0 ]";
+        assert_eq!(group_total(cmd), 2);
+        assert!(GroupFeed::new("b990003-r1-0-u-cargo-workspace", "cargo test -p a").is_none());
+        assert!(GroupFeed::new("t5r2-cargo-workspace", cmd).is_none());
+        let id = "b990003-r1-0-u-cargo-workspace";
+        let mut f = GroupFeed::new(id, cmd).unwrap();
+        let finished = "    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.2s\n";
+        assert_eq!(f.feed(b"   Compiling a v0.1.0\n"), (0, 2));
+        assert_eq!(f.feed(finished.as_bytes()), (1, 2));
+        assert_eq!(
+            f.feed(b"test x ... ok\ntest result: ok. 1 passed\n    Fini"),
+            (1, 2)
+        );
+        assert_eq!(f.feed(&finished.as_bytes()[8..]), (2, 2));
+        // A stray third line does not count past the groups there are.
+        assert_eq!(f.feed(finished.as_bytes()), (2, 2));
+        let groups = groups_with_prefix("b990003-");
+        let live = assemble(&Inputs {
+            entered_ms: 0,
+            records: &[counted(120)],
+            runs: &[node_run(id)],
+            remote: &[],
+            node_waits: &[],
+            slot_wait: None,
+            expected: &|_| Some(400),
+            whole: &|_| Some(5354),
+            groups: &groups,
+        });
+        assert_eq!(
+            line(&live.suites[0]),
+            "cargo-workspace on marmot, group 2 of 2, 120 of ~400 tests"
+        );
     }
 
     #[test]
@@ -967,6 +1369,8 @@ mod tests {
             node_waits: &[],
             slot_wait: Some("compile".into()),
             expected: &|_| Some(1100),
+            whole: &|_| Some(1100),
+            groups: &[],
         });
         assert_eq!(
             line(&live.suites[0]),
