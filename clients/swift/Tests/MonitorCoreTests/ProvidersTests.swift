@@ -138,4 +138,81 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(ProviderCards.otherPolicy("fiscal-restraint"), "speed")
         XCTAssertEqual(ProviderCards.otherPolicy("spending"), "speed")
     }
+
+    // Task 2190: the drag status label is a function of (from, to).
+    func testDragLabel() {
+        XCTAssertEqual(ProviderCards.dragLabel(from: 2, to: 0), "Top priority")
+        XCTAssertEqual(ProviderCards.dragLabel(from: 0, to: 2), "Reduce priority")
+        XCTAssertEqual(ProviderCards.dragLabel(from: 3, to: 1), "Increase priority")
+        XCTAssertEqual(ProviderCards.dragLabel(from: 1, to: 2), "Reduce priority")
+        XCTAssertNil(ProviderCards.dragLabel(from: 1, to: 1))
+        XCTAssertNil(ProviderCards.dragLabel(from: -1, to: 0))
+    }
+
+    func testRankLabels() {
+        XCTAssertEqual((0..<4).map(ProviderCards.rankLabel), ["Preferred provider", "2nd", "3rd", "4th"])
+        XCTAssertEqual(ProviderCards.rankLabel(10), "11th")
+        XCTAssertEqual(ProviderCards.rankLabel(20), "21st")
+        XCTAssertEqual(ProviderCards.rankLabel(11), "12th")
+    }
+
+    func testPolicyNamesAndHelp() {
+        XCTAssertEqual(ProviderCards.policyName("speed"), "Speed")
+        XCTAssertEqual(ProviderCards.policyName("fiscal-restraint"), "Fiscal restraint")
+        XCTAssertEqual(ProviderCards.policyName("spending"), "Fiscal restraint")
+        XCTAssertTrue(ProviderCards.policyHelp("speed").contains("every account"))
+        XCTAssertTrue(ProviderCards.policyHelp("spending").contains("never starts a session that costs extra"))
+    }
+
+    func testCardLabelAndLevel() {
+        var p = status("idle")
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).label, p.name)
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).level, .unknown)
+        p.label = "Work Claude"; p.level = "extra"; p.levelText = "Costing extra."
+        let c = ProviderCard(p, timeZone: utc)
+        XCTAssertEqual(c.label, "Work Claude")
+        XCTAssertEqual(c.level, .extra)
+        XCTAssertEqual(c.level.tone, .caution)
+        XCTAssertEqual(ProviderLevel.notLoggedIn.tone, .attention)
+    }
+
+    func testUsageSubscriptionWithAndWithoutPercent() {
+        var p = status("idle")
+        var w = Mason_V1_UsageWindow()
+        w.id = "5h"; w.label = "5-hour"; w.reported = true; w.hasPercent_p = true; w.percent = 82
+        w.hasReset_p = true; w.resetsText = "resets in 1 h 10 m, at 15:00 UTC"; w.runsOutText = "at this rate: limit in ~2 h"
+        var n = Mason_V1_UsageWindow()
+        n.id = "wk"; n.label = "weekly"; n.reported = true
+        var u = Mason_V1_UsageWindow()
+        u.id = "x"; u.label = "other"
+        p.windows = [w, n, u]
+        p.hasSnapshot_p = true; p.age = "as of 2 min ago"
+        var l = Mason_V1_TokenLine()
+        l.hasInput_p = true; l.input = 1000; l.hasOutput_p = true; l.output = 500
+        p.tokensWindow.byModel = [l]
+        let us = ProviderCard(p, timeZone: utc).usage
+        XCTAssertEqual(us.windows[0].text, "82% used · 18% left")
+        XCTAssertEqual(us.windows[0].percent, 82)
+        XCTAssertEqual(us.windows[0].reset, "resets in 1 h 10 m, at 15:00 UTC")
+        XCTAssertEqual(us.windows[0].runsOut, "at this rate: limit in ~2 h")
+        XCTAssertEqual(us.windows[1].text, "no percentage reported")
+        XCTAssertNil(us.windows[1].percent)
+        XCTAssertEqual(us.windows[2].text, "not reported yet")
+        XCTAssertEqual(us.tokensWindow, "tokens this window: 1.5k")
+        XCTAssertEqual(us.tokensWeek, "")
+        XCTAssertEqual(us.age, "as of 2 min ago")
+        XCTAssertEqual(ProviderCard(status("idle"), timeZone: utc).usage.age, "nothing reported yet")
+    }
+
+    func testUsageCreditsAndApi() {
+        var p = status("idle")
+        p.spend.hasCreditLeft_p = true; p.spend.creditLeftUsd = 12.4
+        p.spend.cycleResetsAt = 1_765_756_800 // 2025-12-15 00:00 UTC
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).usage.credit, "$12.40 left this cycle, resets Dec 15, 2025")
+        XCTAssertEqual(ProviderCard(p, timeZone: utc).usage.budget, "")
+        var a = status("idle")
+        a.spend.hasBudgetLeft_p = true; a.spend.budgetLeftUsd = 30
+        XCTAssertEqual(ProviderCard(a, timeZone: utc).usage.budget, "$30.00 of the budget left this month")
+        XCTAssertEqual(ProviderCard(a, timeZone: utc).usage.credit, "")
+    }
 }

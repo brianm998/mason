@@ -68,7 +68,7 @@ extension MonitorModel {
             out.append(.releasesHint)
         }
         out.append(.pageLink(title: "Landing", page: .landing))
-        out.append(.pageLink(title: "Providers", page: .usage))
+        out.append(.pageLink(title: "LLM Providers", page: .usage))
         out.append(.pageLink(title: "Pipeline", page: .pipeline))
         out.append(.pageLink(title: "Health", page: .health))
         out.append(.pageLink(title: "Settings", page: .settings))
