@@ -4732,7 +4732,9 @@ impl Runner {
         let (local, stopped) = self.without_stopped(def, local);
         let mut notes = stopped;
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
-        let narrowed = self.narrowed_def(def, &local, wt, base, &mut notes);
+        let mut not_run = vec![];
+        let narrowed = self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run);
+        let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
         let reuse = narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
         if local.is_empty() {
@@ -4808,6 +4810,7 @@ impl Runner {
         wt: &Path,
         base: &str,
         notes: &mut Vec<String>,
+        not_run: &mut Vec<String>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
         // Narrowing is driven by the changed files and the measured coverage alone; the last
@@ -4838,6 +4841,10 @@ impl Runner {
                         any = true;
                         notes.push(note);
                     }
+                }
+                Err(why) if why.starts_with(crate::suites::BATCH_NOT_RUN) => {
+                    notes.push(why[crate::suites::BATCH_NOT_RUN.len()..].to_string());
+                    not_run.push(name.clone());
                 }
                 Err(why) => notes.push(format!("{name}: the batch runs it whole because {why}")),
             }
