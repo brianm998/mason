@@ -10,6 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
@@ -130,9 +131,27 @@ private fun ProviderCardView(
             modifier = Modifier.testTag("providers:availability:${card.name}"),
         )
         Text(card.sessions, style = theme.small(color = theme.muted))
+        if (status != null) ServingList(model, card.name, status)
         if (status != null) {
             Pill(if (expanded) "Hide usage details" else "Usage details", modifier = Modifier.testTag("providers:details:${card.name}")) { expanded = !expanded }
             if (expanded) UsageAccount(status)
+        }
+    }
+}
+
+/** The tasks this account serves now: each opens its task; those waiting at the gate are muted. */
+@Composable
+private fun ServingList(model: MonitorModel, name: String, status: ProviderStatus) {
+    val theme = LocalTheme.current
+    val heading = ProviderServing.heading(status) ?: return
+    val now = rememberDaemonNow(model)
+    Text(heading, style = theme.small(), fontWeight = FontWeight.SemiBold, modifier = Modifier.testTag("providers:serving:$name"))
+    ProviderServing.lines(status, now).forEach { l ->
+        // A task waiting at the gate is drawn faded: admitted to this account, not running yet.
+        val fade = if (l.waiting) Modifier.alpha(0.55f) else Modifier
+        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = fade.testTag("providers:serving:$name:${l.task}")) {
+            Link(l.link, theme.small(), Modifier.weight(1f, fill = false)) { model.go(Page.Task(l.task)) }
+            if (l.detail.isNotEmpty()) Text(l.detail, style = theme.small(color = theme.muted), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         }
     }
 }

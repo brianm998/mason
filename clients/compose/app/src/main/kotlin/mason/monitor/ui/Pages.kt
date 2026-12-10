@@ -458,6 +458,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
             }
         }
         if (r.issue != 0L || d.ci_links.isNotEmpty()) CiLinksLine(d.ci_links, r.issue, r.issue_url)
+        ProviderServing.pageLine(r)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("detail:account")) }
         Text(cpuTaskLine(d.cpu_permille), style = theme.body(color = theme.muted), modifier = Modifier.testTag("cpu"))
         PlacementControl(model, PlacementScope.Task(r.id))
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge)) {
