@@ -11106,7 +11106,7 @@ mod narrow_batch_tests {
     /// `real_suite` narrowed to the batch `base..HEAD` plus `extra`, then filled as `run_suite`
     /// fills it; asserts no command left carries `--workspace` and each names every group.
     fn narrowed_then_filled(d: &Path, b: &str, extra: &[String], groups: &[&str]) -> Suite {
-        let (s, _) =
+        let (s, _, _) =
             narrow_for_batch_plus(&Definition::empty(), &real_suite(), d, b, extra, None).unwrap();
         let s = with_project_test(&s, Some(PROJECT_TEST)).unwrap();
         let mut cmds = vec![("command", s.command.clone())];
