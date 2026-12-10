@@ -19,6 +19,12 @@ extension Theme {
 /// The colour of the arrows behind the cards.
 private func edgeColor(_ theme: Theme) -> Color { theme.text.opacity(0.55) }
 
+/// The dash of a file-hold edge on the graph page (#2254).
+let holdDash: [CGFloat] = [5, 3]
+
+/// The dash of a file-hold segment on the Home strip: short, so it still reads at 1 pt.
+let stripHoldDash: [CGFloat] = [2, 2]
+
 /// The bright 2 pt tip at the edge of a running segment's fill: flashes when the step updates and
 /// fades over its stale-after time. With Reduce Motion it does not flash; its opacity still follows
 /// the fade. Nothing is announced: the view is hidden from accessibility.
@@ -86,7 +92,11 @@ struct TaskGraphEdges: View {
                 var line = Path()
                 line.move(to: e.start)
                 if let c = e.control { line.addQuadCurve(to: e.end, control: c) } else { line.addLine(to: e.end) }
-                ctx.stroke(line, with: .color(color), lineWidth: 1.5)
+                // A file hold is dashed: same colour, width and arrowhead as a blocker, but it is
+                // a wait that lapses by itself, not a dependency.
+                let style = e.isHold
+                    ? StrokeStyle(lineWidth: 1.5, dash: holdDash) : StrokeStyle(lineWidth: 1.5)
+                ctx.stroke(line, with: .color(color), style: style)
                 var head = Path()
                 head.move(to: e.end); head.addLine(to: e.wingA); head.addLine(to: e.wingB); head.closeSubpath()
                 ctx.fill(head, with: .color(color))
@@ -339,9 +349,17 @@ struct TaskGraphStripContent: View {
         if let graph, !graph.nodes.isEmpty {
             Canvas { ctx, size in
                 let s = TaskGraphStrip(graph, width: size.width)
-                var edges = Path()
-                for (a, b) in s.segments(of: graph) { edges.move(to: a); edges.addLine(to: b) }
-                ctx.stroke(edges, with: .color(edgeColor(theme).opacity(0.6)), lineWidth: 1)
+                var edges = Path(), holds = Path()
+                for seg in s.segments(of: graph) {
+                    if seg.isHold {
+                        holds.move(to: seg.from); holds.addLine(to: seg.to)
+                    } else {
+                        edges.move(to: seg.from); edges.addLine(to: seg.to)
+                    }
+                }
+                let stripColor = edgeColor(theme).opacity(0.6)
+                ctx.stroke(edges, with: .color(stripColor), lineWidth: 1)
+                ctx.stroke(holds, with: .color(stripColor), style: StrokeStyle(lineWidth: 1, dash: stripHoldDash))
                 for n in graph.nodes {
                     let r = s.rect(n)
                     ctx.fill(Path(roundedRect: r, cornerRadius: 2), with: .color(theme.graph(GraphTone(status: n.status))))

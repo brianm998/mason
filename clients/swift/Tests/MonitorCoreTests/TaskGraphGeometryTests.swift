@@ -196,4 +196,21 @@ final class TaskGraphGeometryTests: XCTestCase {
             }
         }
     }
+
+    /// Task #2254: a blocker edge and a file-hold edge keep their kinds through the geometry, on
+    /// the page and on the Home strip.
+    func testEdgesCarryTheirKind() {
+        var v = TaskGraphView()
+        v.nodes = [node(1, slot: 0, lane: 0), node(2, slot: 1, lane: 0), node(3, slot: 2, lane: 0)]
+        var hold = edge(3, 1)
+        hold.kind = "hold"
+        v.edges = [edge(2, 1), hold]
+        let paths = TaskGraphGeometry(v).edges(of: v)
+        XCTAssertEqual(paths.count, 2)
+        XCTAssertEqual(paths.map(\.kind), ["", "hold"])
+        XCTAssertEqual(paths.map(\.isHold), [false, true])
+        let segments = TaskGraphStrip(v, width: 300).segments(of: v)
+        XCTAssertEqual(segments.map(\.kind), ["", "hold"])
+        XCTAssertEqual(segments.map(\.isHold), [false, true])
+    }
 }
