@@ -159,10 +159,10 @@ struct ProviderDrop: DropDelegate {
 extension ProviderLevel {
     func color(_ theme: Theme) -> Color {
         switch tone {
-        case .good: return theme.ok
+        case .ok: return theme.ok
         case .caution: return theme.accent
-        case .attention: return theme.attention
-        case .muted: return theme.muted
+        case .error: return theme.attention
+        case .neutral: return theme.muted
         }
     }
 }
