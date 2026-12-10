@@ -421,8 +421,17 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
         rebuild!();
     }
 
+    // A badge can appear with nothing else changing (time passes): re-evaluate the lists
+    // every `BADGE_EVERY`. The views are hashed, so only a changed view is sent (#2206).
+    let mut badge_tick = tokio::time::interval(BADGE_EVERY);
+    badge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    badge_tick.reset();
     loop {
         tokio::select! {
+            _ = badge_tick.tick(), if sub.views.iter().any(|v| matches!(
+                v, ViewKind::Sidebar | ViewKind::Home | ViewKind::TaskGraph | ViewKind::TaskDetail)) => {
+                rebuild!();
+            }
             // Views are owed (the pool was busy): try again shortly, no event needed.
             _ = tokio::time::sleep(VIEW_RETRY), if owed => {
                 rebuild!();
@@ -627,6 +636,9 @@ fn wants_progress(d: &Daemon, sub: &Sub, u: &crate::progress::Update) -> bool {
             || d.project(ProjectId(u.project))
                 .is_some_and(|p| p.id == sub.project))
 }
+
+/// How often the task lists are re-evaluated for a health badge that time alone brings.
+const BADGE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How soon to try again when the view pool was full.
 const VIEW_RETRY: std::time::Duration = std::time::Duration::from_millis(100);

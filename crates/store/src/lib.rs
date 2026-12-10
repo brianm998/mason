@@ -5485,6 +5485,46 @@ impl Store {
         })
     }
 
+    /// A scheduler wait for `resource` ended after `waited_ms` (task 2206).
+    pub fn record_wait(
+        &self,
+        project: &str,
+        resource: &str,
+        waited_ms: u64,
+        at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (project, resource) = (project.to_string(), resource.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO wait_history(project, resource, waited_ms, at) VALUES (?1,?2,?3,?4)",
+                params![project, resource, waited_ms as i64, at_ms as i64],
+            )?;
+            // Keep the newest 200 per resource: the usual wait follows recent conditions.
+            c.execute(
+                "DELETE FROM wait_history WHERE project = ?1 AND resource = ?2 AND id NOT IN \
+                 (SELECT id FROM wait_history WHERE project = ?1 AND resource = ?2 \
+                  ORDER BY id DESC LIMIT 200)",
+                params![project, resource],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The newest 200 ended waits of a project for a resource, in ms, oldest first.
+    pub fn wait_history(&self, project: &str, resource: &str) -> Result<Vec<u64>, StoreError> {
+        let (project, resource) = (project.to_string(), resource.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT waited_ms FROM wait_history WHERE project = ?1 AND resource = ?2 \
+                 ORDER BY id",
+            )?;
+            let rows = st.query_map(params![project, resource], |r| {
+                Ok(r.get::<_, i64>(0)? as u64)
+            })?;
+            rows.collect()
+        })
+    }
+
     /// The longest quiet gap of this project's successful runs of a step.
     pub fn history_gaps(&self, project: &str, step: &str) -> Result<Vec<u64>, StoreError> {
         let (project, step) = (project.to_string(), step.to_string());

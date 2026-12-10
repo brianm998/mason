@@ -4118,6 +4118,21 @@ fn main() {
                         );
                     }
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
+                    if let Some(b) = t["badge"]["text"].as_str() {
+                        let also = t["badge"]["also"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        println!(
+                            "  badge     [{}] {b}{}",
+                            t["badge"]["level"].as_str().unwrap_or("?"),
+                            if also.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (also: {})", also.join(", "))
+                            }
+                        );
+                    }
                     if let Some(w) = t["waiting_for_provider"]["text"].as_str() {
                         println!("  provider  {w}");
                         match t["waiting_for_provider"]["move_to"].as_str() {

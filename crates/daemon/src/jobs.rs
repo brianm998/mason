@@ -1451,6 +1451,7 @@ fn acquire_needs_as(
             task: Some(c.task),
             suite: Arc::new(s.clone()),
         });
+    let wait_began = std::time::Instant::now();
     let lease = match hop {
         Some(h) => d.broker.acquire_hopping(
             c.task,
@@ -1476,6 +1477,17 @@ fn acquire_needs_as(
     };
     if waited {
         c.emit(EventKind::WaitEnded { task: c.task });
+        // How long a wait for this resource usually lasts, for the task health badge (#2206).
+        // A gate's wait (heat, CPU, disk) is a deliberate hold, not a queue: not kept.
+        let class = crate::targets::wait_class(d, &asked, c.task);
+        if !crate::task_badge::is_gate(&class) {
+            let _ = d.store.record_wait(
+                &c.project.id,
+                &class,
+                wait_began.elapsed().as_millis() as u64,
+                now_ms(),
+            );
+        }
     }
     Ok(lease)
 }

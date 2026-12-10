@@ -967,6 +967,14 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.task-health-badge]
+description = "A badge on a task card's top-right corner (graph card, sidebar row) when the daemon finds the task is not right: needs you, circling, quiet, waiting too long, slow, or held (TaskRow.badge and GraphNode.badge)"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+platform_reason = "The Swift task is the one filed with #2206 (draws the badge on the graph card and sidebar row); the Compose task is filed after it; iOS and Android follow them"
+
 [feature.landed-page]
 description = "The Landed page (ViewKind LANDED), opened from the landed tile and the sidebar's Landed section: one column per project side by side, newest task cards on top under a heading per release, a click opens the task"
 swift = "done"
