@@ -70,6 +70,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** What the last cleanup said. */
     var releaseCleanupResult by mutableStateOf<String?>(null)
     var usage by mutableStateOf<UsageView?>(null)
+    /** How many LLM accounts exist; task rows name their account only when this is above one. */
+    val accountCount: Int get() = ProviderServing.accounts(usage?.providers.orEmpty())
     /** The Providers screen's + dialog while it is open, the spend policy, and the last refusal. */
     var addProvider by mutableStateOf<AddProviderForm?>(null)
     var providerPolicy by mutableStateOf("")

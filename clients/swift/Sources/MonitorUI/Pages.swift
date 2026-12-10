@@ -648,6 +648,11 @@ struct TaskDetailPage: View {
                     .accessibilityIdentifier("detail:failure")
             }
 
+            if !r.account.isEmpty {
+                // Task 2180: the account, before any step has reported tokens.
+                Text("Account: \(r.account)").font(theme.body()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("detail:account")
+            }
             if !d.stepTokens.isEmpty {
                 section("Tokens", theme: theme) {
                     ForEach(Array(d.stepTokens.enumerated()), id: \.offset) { _, l in
