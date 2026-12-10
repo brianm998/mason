@@ -268,8 +268,11 @@ class TaskGraphGeometryTest {
             val a = g.cardRect(0, 0)
             val slotGap = if (vertical) g.cardRect(1, 0).minY - a.maxY else g.cardRect(1, 0).minX - a.maxX
             val laneGap = if (vertical) g.cardRect(0, 1).minX - a.maxX else g.cardRect(0, 1).minY - a.maxY
-            assertEquals(12.0, slotGap, 0.001, "scale $scale")
-            assertEquals(20.0, laneGap, 0.001, "scale $scale")
+            // A vertical row is at least as tall as the stacked zone heading (#2174), as in the Swift
+            // test: there the slot gap is 12 only when the card is the taller of the two.
+            if (!vertical || g.cardHeight >= g.headingBlockHeight) assertEquals(12.0, slotGap, 0.001, "scale $scale vertical $vertical")
+            else assertEquals(g.headingBlockHeight - g.cardHeight + 12.0, slotGap, 0.001, "scale $scale vertical $vertical")
+            assertEquals(20.0, laneGap, 0.001, "scale $scale vertical $vertical")
             val arc = g.edge(g.cardRect(0, 0), g.cardRect(1, 0), arc = true)
             val c = arc.control!!
             // A quadratic's top is halfway to the control point from the ends, which lie on the lane's edge.
