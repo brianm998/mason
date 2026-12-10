@@ -50,7 +50,7 @@ class SidebarCardUiTest {
         val m = model()
         // The row's time ticks every second for ever: with the clock advancing on its own the test never idles.
         mainClock.autoAdvance = false
-        setContent { CompositionLocalProvider(LocalTheme provides theme) { SidebarPane(m, 400.dp) } }
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { SidebarPane(m, 600.dp) } }
         mainClock.advanceTimeByFrame()
         onNodeWithTag("row:proposed:4321").assertExists()
         for (t in listOf("row:4321", "row:4321:wait", "row:4321:run-on", "row:4321:proposal", "row:4321:meta",
@@ -120,14 +120,12 @@ class SidebarCardUiTest {
         mainClock.autoAdvance = false
         setContent { CompositionLocalProvider(LocalTheme provides theme) { SidebarPane(m, 300.dp) } }
         mainClock.advanceTimeByFrame()
+        // The row's tag sits inside its 3 dp padding: from the end of row A (its card and what sits under it)
+        // to row B is the fixed gap, and each card starts at its row's top.
         val a = onNodeWithTag("row:proposed:4321").fetchSemanticsNode().boundsInRoot
         val b = onNodeWithTag("row:proposed:4322").fetchSemanticsNode().boundsInRoot
-        assertEquals(a.bottom, b.top, "the rows touch; each holds half the gap")
-        val cardA = onNodeWithTag("row:4321").fetchSemanticsNode().boundsInRoot
-        val cardB = onNodeWithTag("row:4322").fetchSemanticsNode().boundsInRoot
-        val half = (SidebarCard.GAP / 2).toFloat()
-        assertEquals(half, cardA.top - a.top, 0.5f)
-        // Under card A sit its issue link and blockers; from there to card B is the fixed gap's other half and this one.
-        assertEquals(half, cardB.top - b.top, 0.5f)
+        assertEquals(SidebarCard.GAP.toFloat(), b.top - a.bottom, 0.5f)
+        assertEquals(a.top, onNodeWithTag("row:4321").fetchSemanticsNode().boundsInRoot.top, 0.5f)
+        assertEquals(b.top, onNodeWithTag("row:4322").fetchSemanticsNode().boundsInRoot.top, 0.5f)
     }
 }
