@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 import Foundation
 import MasonProtocol
 
@@ -207,6 +210,34 @@ public enum ProviderCards {
         if from == to || from < 0 || to < 0 { return nil }
         if to == 0 { return "Top priority" }
         return to < from ? "Increase priority" : "Reduce priority"
+    }
+
+    /// The place a card dragged from `from` would land (task 2259), found by testing `point`
+    /// against the cards' frames in 2-D. `frames` are the card slots in display order, in one
+    /// coordinate space with `point`. A point inside a slot lands there; a point in a gap or past the
+    /// last card (still within the cards' bounds) lands on the nearest slot; a point outside all the
+    /// cards' bounds, or no frames at all, leaves the card where it was (`from`).
+    public static func dropIndex(frames: [CGRect], point: CGPoint, from: Int) -> Int {
+        guard let first = frames.first else { return from }
+        let bounds = frames.dropFirst().reduce(first) { $0.union($1) }
+        guard point.x >= bounds.minX, point.x <= bounds.maxX, point.y >= bounds.minY, point.y <= bounds.maxY else { return from }
+        var best = from
+        var bestDistance = CGFloat.infinity
+        for (i, f) in frames.enumerated() {
+            let dx = max(f.minX - point.x, 0, point.x - f.maxX)
+            let dy = max(f.minY - point.y, 0, point.y - f.maxY)
+            let d = dx * dx + dy * dy
+            if d < bestDistance { bestDistance = d; best = i }
+        }
+        return best
+    }
+
+    /// The drop strip above slot `index` while a card is dragged from `from` to `to` (task 2259):
+    /// green with no text above the dragged card's own slot while it has not moved, green with the
+    /// `dragLabel` above the landing slot once it has, plain everywhere else.
+    public static func stripState(index: Int, from: Int, to: Int) -> (highlighted: Bool, text: String?) {
+        if to == from { return (index == from, nil) }
+        return index == to ? (true, dragLabel(from: from, to: to)) : (false, nil)
     }
 
     /// The policy as the header names it: "Fiscal restraint" or "Speed". `spending` is the name

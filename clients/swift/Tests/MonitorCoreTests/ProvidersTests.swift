@@ -149,6 +149,64 @@ final class ProvidersTests: XCTestCase {
         XCTAssertNil(ProviderCards.dragLabel(from: -1, to: 0))
     }
 
+    // Task 2259: two rows of 100x100 cards, 20 apart: 0 1 2 on top, 3 4 below.
+    private let grid: [CGRect] = [
+        CGRect(x: 0, y: 0, width: 100, height: 100), CGRect(x: 120, y: 0, width: 100, height: 100),
+        CGRect(x: 240, y: 0, width: 100, height: 100),
+        CGRect(x: 0, y: 120, width: 100, height: 100), CGRect(x: 120, y: 120, width: 100, height: 100),
+    ]
+
+    func testDropIndexSameRowLeftAndRight() {
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 250, y: 50), from: 1), 2)
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 10, y: 50), from: 1), 0)
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 150, y: 50), from: 1), 1)
+    }
+
+    func testDropIndexNextRow() {
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 50, y: 150), from: 1), 3)
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 150, y: 210), from: 0), 4)
+        // In the gap between rows, nearer the lower one.
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 50, y: 115), from: 2), 3)
+    }
+
+    func testDropIndexBeforeFirstAndPastLast() {
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 0, y: 0), from: 3), 0)
+        // Right of the last card, in the empty end of the second row: the nearest slot is the last.
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 240, y: 210), from: 0), 4)
+        // A one-column list: the gap between two cards resolves to the nearer one.
+        let list = [CGRect(x: 0, y: 0, width: 300, height: 80), CGRect(x: 0, y: 100, width: 300, height: 200)]
+        XCTAssertEqual(ProviderCards.dropIndex(frames: list, point: CGPoint(x: 150, y: 95), from: 0), 1)
+        XCTAssertEqual(ProviderCards.dropIndex(frames: list, point: CGPoint(x: 150, y: 299), from: 0), 1)
+    }
+
+    func testDropIndexOutsideStaysAtFrom() {
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 500, y: 50), from: 1), 1)
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 50, y: -10), from: 2), 2)
+        XCTAssertEqual(ProviderCards.dropIndex(frames: grid, point: CGPoint(x: 50, y: 400), from: 4), 4)
+        XCTAssertEqual(ProviderCards.dropIndex(frames: [], point: CGPoint(x: 1, y: 1), from: 3), 3)
+    }
+
+    func testStripState() {
+        // Not moved yet: green with no text above the dragged card's own slot, plain elsewhere.
+        for i in 0..<4 {
+            let s = ProviderCards.stripState(index: i, from: 2, to: 2)
+            XCTAssertEqual(s.highlighted, i == 2)
+            XCTAssertNil(s.text)
+        }
+        XCTAssertTrue(ProviderCards.stripState(index: 0, from: 2, to: 0).highlighted)
+        XCTAssertEqual(ProviderCards.stripState(index: 0, from: 2, to: 0).text, "Top priority")
+        XCTAssertEqual(ProviderCards.stripState(index: 1, from: 3, to: 1).text, "Increase priority")
+        XCTAssertEqual(ProviderCards.stripState(index: 3, from: 1, to: 3).text, "Reduce priority")
+        XCTAssertTrue(ProviderCards.stripState(index: 3, from: 1, to: 3).highlighted)
+        for (from, to) in [(2, 0), (3, 1), (1, 3)] {
+            for i in 0..<5 where i != to {
+                let s = ProviderCards.stripState(index: i, from: from, to: to)
+                XCTAssertFalse(s.highlighted, "\(from)->\(to) strip \(i)")
+                XCTAssertNil(s.text)
+            }
+        }
+    }
+
     func testRankLabels() {
         XCTAssertEqual((0..<4).map { ProviderCards.rankLabel($0) }, ["Preferred provider", "2nd", "3rd", "4th"])
         XCTAssertEqual(ProviderCards.rankLabel(10), "11th")
