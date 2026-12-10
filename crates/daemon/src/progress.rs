@@ -55,6 +55,22 @@ struct Live {
     th: Throttle,
     persisted_ms: u64,
     dirty: bool,
+    /// When a poll of this run's remote job (GitHub) last got an answer: the run has no output
+    /// here, and that answer is what says it is alive (#2183). 0: never.
+    polled_ms: u64,
+}
+
+/// When a running step last showed it is alive: its last output (before any, its start), or the
+/// last answered poll of its remote run (`polled_ms`), whichever is later. What the pipeline-wide
+/// stall alarm reads (#2183): a run out on GitHub has no output here, and each answered poll
+/// shows it is still going. A run whose polls stop being answered goes quiet again.
+pub fn last_activity(p: &Progress, polled_ms: u64) -> u64 {
+    let out = if p.output.last_output_ms > 0 {
+        p.output.last_output_ms
+    } else {
+        p.started_ms
+    };
+    out.max(polled_ms)
 }
 
 /// The records of the runs in progress.
@@ -362,6 +378,7 @@ impl Daemon {
             th: Throttle::new(now),
             persisted_ms: if resumed { now } else { 0 },
             dirty: !resumed,
+            polled_ms: 0,
         };
         self.progress.lock().insert(run.0, l);
     }
@@ -376,6 +393,7 @@ impl Daemon {
             th: Throttle::new(now_ms()),
             persisted_ms: now_ms(),
             dirty: false,
+            polled_ms: 0,
         };
         self.progress.lock().insert(l.p.run, l);
     }
@@ -659,19 +677,28 @@ impl Daemon {
         self.progress.lock().get(&run).map(|l| l.p.clone())
     }
 
-    /// When each running step last produced output (or, if it has not yet, when it started).
+    /// When each running step last showed it is alive: its last output (or, if it has not yet,
+    /// when it started), or the last answered poll of its remote run ([`last_activity`]).
     pub fn progress_last_outputs(&self) -> Vec<u64> {
         self.progress
             .lock()
             .values()
-            .map(|l| {
-                if l.p.output.last_output_ms > 0 {
-                    l.p.output.last_output_ms
-                } else {
-                    l.p.started_ms
-                }
-            })
+            .map(|l| last_activity(&l.p, l.polled_ms))
             .collect()
+    }
+
+    /// A poll of run `run`'s remote job got an answer: it counts as the run being alive
+    /// ([`last_activity`]), and `f` writes what the answer said on its record.
+    pub fn progress_polled(&self, run: StepRunId, f: impl FnOnce(&mut Progress, u64) -> Change) {
+        if let Some(l) = self.progress.lock().get_mut(&run.0) {
+            l.polled_ms = now_ms();
+        }
+        self.progress_report(run, f);
+    }
+
+    /// The task whose run `run` is, while it has a live record.
+    pub fn progress_task_of(&self, run: u64) -> Option<TaskId> {
+        self.progress.lock().get(&run).map(|l| l.task)
     }
 
     /// The live records of a task's runs.
@@ -757,6 +784,8 @@ impl Daemon {
         for (task, p) in writes {
             let _ = self.store.put_progress(task, &p);
         }
+        // A promoting batch's sub-step (re-checking, pushing) reaches its members' records.
+        crate::batch_progress::promote_tick(self);
     }
 
     /// Drop stored records of runs that are not open (a crash can leave them).
