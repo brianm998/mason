@@ -325,6 +325,8 @@ when = ["development", "test_step"]
 # The seed rules (s1152) are read by the daemon's rules tests (include_str!).
 ".mason/rules/**" = ["cargo-workspace"]
 ".mason/serial-tests.txt" = ["cargo-workspace"]
+# The releases crate's repo_release_toml test reads the mason train (include_str!, s2291).
+".mason/release.toml" = ["cargo-workspace"]
 # The conformance crate reads the mascot art list.
 "clients/mascot.toml" = ["cargo-workspace", "swift-clients", "compose-clients"]
 "scripts/*.sh" = ["exit-scripts", "guards"]
