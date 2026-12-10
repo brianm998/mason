@@ -582,16 +582,19 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             title,
             checklist,
             blockers,
+            body,
         } => {
             if checklist.is_empty() {
                 return Err(ReduceError::EmptyChecklist);
             }
+            // The body names the task's own id (its tick commands); it is the next id.
+            let body = mason_core::owner_action::fill_task_id(body, w.next_task);
             let id = file_task(
                 w,
                 fx,
                 *project,
                 title,
-                "",
+                &body,
                 Priority::Normal,
                 TrustSource::Owner,
                 true,

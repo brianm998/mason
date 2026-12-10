@@ -36,7 +36,7 @@ fn file(d: &Arc<mason_daemon::Daemon>) -> TaskId {
         {"name": "ASC_KEY_ID", "scope": "var", "how": "Copy the key id from App Store Connect"}
     ]))
     .unwrap();
-    owneraction::file(d, pid, "Release secrets for the train", list, vec![]).unwrap()
+    owneraction::file(d, pid, "Release secrets for the train", "", list, vec![]).unwrap()
 }
 
 fn post(d: &Arc<mason_daemon::Daemon>, path: &str, body: Value) -> (u16, Value) {
@@ -72,7 +72,7 @@ fn post(d: &Arc<mason_daemon::Daemon>, path: &str, body: Value) -> (u16, Value) 
 
 fn item_how(d: &Arc<mason_daemon::Daemon>, t: TaskId, name: &str) -> (String, String, String) {
     let w = d.world().unwrap();
-    let v = owneraction::view(&w, t, &w.owner_actions[&t]);
+    let v = owneraction::view(d, &w, t, &w.owner_actions[&t]);
     let i = v
         .as_array()
         .unwrap()

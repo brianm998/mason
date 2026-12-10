@@ -90,6 +90,18 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.chat-follow-history]
+description = "The chat transcript follows new content while at the bottom, with a Jump to latest button when scrolled up (a long message, an edit card or a row opening never stops it following; only the owner scrolling up does; sending always goes to the bottom); in the composer Up/Down walk through earlier messages (the session's owner messages and the queue, newest first, so it works after a reopen; an edited recalled message gets normal cursor movement)"
+platform_reason = "The phone and iPad apps have no agent sessions (ipad.agent-sessions, phone.agent-sessions); Compose gets it in the task that follows task #2264"
+swift = "done"
+compose = "todo"
+compose_reason = "Compose gets follow-at-bottom, Jump to latest and Up/Down history in task #2265, which follows task #2264"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "difference"
+android_phone = "phone.agent-sessions"
+
 [feature.task-page-chat]
 description = "Every task page has a Chat button for the owner: it opens (or creates) the task's session in the chat dialog with the drafted first message in the composer for the owner to edit, not sent; if the task's step is running it asks before opening; the terminal launcher stays as Open in terminal"
 platform_reason = "The phone and iPad apps have no agent sessions"

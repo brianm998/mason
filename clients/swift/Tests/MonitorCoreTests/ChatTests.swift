@@ -156,19 +156,135 @@ final class ChatTests: XCTestCase {
         XCTAssertFalse(c.canSend)
     }
 
-    func testUpInAnEmptyComposerRecallsTheLastMessageAndASeedIsNeverOverTypedText() {
+    func testASeedIsNeverOverTypedText() {
         var c = ChatComposer()
-        XCTAssertFalse(c.recall())
         c.draft = "hello"
-        _ = c.submit(working: false)
-        XCTAssertTrue(c.recall())
-        XCTAssertEqual(c.draft, "hello")
-        XCTAssertFalse(c.recall())
         c.seed("drafted")
         XCTAssertEqual(c.draft, "hello")
         c.draft = ""
         c.seed("drafted")
         XCTAssertEqual(c.draft, "drafted")
+    }
+
+    // MARK: composer history (s2294)
+
+    private func owners(_ texts: [String]) -> [ChatMessage] {
+        var out: [ChatMessage] = []
+        for (i, t) in texts.enumerated() {
+            out.append(ChatMessage(id: UInt64(2 * i + 1), role: "owner", text: t))
+            out.append(ChatMessage(id: UInt64(2 * i + 2), role: "agent", text: "reply \(i)"))
+        }
+        return out
+    }
+
+    func testHistoryUpWalksBackNewestFirstAndDownReturnsToAnEmptyDraft() {
+        let msgs = owners(["one", "two", "three"])
+        var c = ChatComposer()
+        XCTAssertTrue(c.historyUp(msgs)); XCTAssertEqual(c.draft, "three")
+        XCTAssertTrue(c.historyUp(msgs)); XCTAssertEqual(c.draft, "two")
+        XCTAssertTrue(c.historyUp(msgs)); XCTAssertEqual(c.draft, "one")
+        // At the oldest, Up stays there.
+        XCTAssertTrue(c.historyUp(msgs)); XCTAssertEqual(c.draft, "one")
+        XCTAssertTrue(c.historyDown(msgs)); XCTAssertEqual(c.draft, "two")
+        XCTAssertTrue(c.historyDown(msgs)); XCTAssertEqual(c.draft, "three")
+        XCTAssertTrue(c.historyDown(msgs)); XCTAssertEqual(c.draft, "")
+        // Past the newest, Down is the cursor's again.
+        XCTAssertFalse(c.historyDown(msgs))
+    }
+
+    func testAnEditedRecalledDraftIgnoresUpAndDown() {
+        let msgs = owners(["one", "two"])
+        var c = ChatComposer()
+        XCTAssertTrue(c.historyUp(msgs))
+        c.draftChanged(old: c.draft, new: c.draft + " more")
+        XCTAssertFalse(c.historyUp(msgs))
+        XCTAssertFalse(c.historyDown(msgs))
+        XCTAssertEqual(c.draft, "two more")
+        // Typed text is never replaced either.
+        var d = ChatComposer()
+        d.draft = "typing"
+        XCTAssertFalse(d.historyUp(msgs))
+        XCTAssertEqual(d.draft, "typing")
+    }
+
+    func testHistoryComesFromTheTranscriptSoItWorksAfterAReopen() {
+        // A fresh composer (the dialog reopened) with nothing sent: the transcript's owner messages.
+        var c = ChatComposer()
+        XCTAssertFalse(c.historyUp([]))
+        XCTAssertTrue(c.historyUp(owners(["earlier"])))
+        XCTAssertEqual(c.draft, "earlier")
+    }
+
+    func testHistoryCollapsesConsecutiveDuplicatesAndIncludesTheQueue() {
+        var c = ChatComposer()
+        c.draft = "queued one"
+        XCTAssertNil(c.submit(working: true))
+        let msgs = owners(["a", "b", "b", "c", "c"])
+        XCTAssertEqual(c.history(msgs), ["queued one", "c", "b", "a"])
+        XCTAssertTrue(c.historyUp(msgs)); XCTAssertEqual(c.draft, "queued one")
+        XCTAssertTrue(c.historyUp(msgs)); XCTAssertEqual(c.draft, "c")
+        XCTAssertTrue(c.historyUp(msgs)); XCTAssertEqual(c.draft, "b")
+    }
+
+    // MARK: following the transcript (s2294)
+
+    func testChatFollowScrollsOnAChangeWhilePinned() {
+        var f = ChatFollow()
+        f.scrolled(offset: 0, content: 800, viewport: 500)
+        f.scrolled(offset: 300, content: 800, viewport: 500)
+        let r = f.contentChanged()
+        XCTAssertTrue(r.scroll)
+        XCTAssertFalse(r.showJump)
+        XCTAssertTrue(f.pinned)
+    }
+
+    func testChatFollowStaysPinnedWhenContentJumpsByMoreThanAScreen() {
+        var f = ChatFollow()
+        f.scrolled(offset: 300, content: 800, viewport: 500)
+        // A long message arrives: the bottom is now far below, but the owner did not scroll.
+        f.scrolled(offset: 300, content: 3000, viewport: 500)
+        XCTAssertTrue(f.pinned)
+        XCTAssertTrue(f.contentChanged().scroll)
+        // The scroll to the bottom lands; still pinned.
+        f.scrolled(offset: 2500, content: 3000, viewport: 500)
+        XCTAssertTrue(f.pinned)
+        XCTAssertFalse(f.showsJump)
+    }
+
+    func testChatFollowUnpinsWhenTheOwnerScrollsUpAndRepinsNearTheBottom() {
+        var f = ChatFollow()
+        f.scrolled(offset: 1500, content: 2000, viewport: 500)
+        f.scrolled(offset: 900, content: 2000, viewport: 500)
+        XCTAssertFalse(f.pinned)
+        let r = f.contentChanged()
+        XCTAssertFalse(r.scroll)
+        XCTAssertTrue(r.showJump)
+        XCTAssertTrue(f.showsJump)
+        // A content size change never re-decides.
+        f.scrolled(offset: 900, content: 2600, viewport: 500)
+        XCTAssertFalse(f.pinned)
+        // Back within the threshold of the bottom: pinned, no button.
+        f.scrolled(offset: 2100 - ChatFollow.threshold + 4, content: 2600, viewport: 500)
+        XCTAssertTrue(f.pinned)
+        XCTAssertFalse(f.showsJump)
+        // Just outside it, moving up: not pinned.
+        f.scrolled(offset: 2100 - ChatFollow.threshold - 10, content: 2600, viewport: 500)
+        XCTAssertFalse(f.pinned)
+    }
+
+    func testChatFollowSentAndJumpedPinAndScroll() {
+        var f = ChatFollow()
+        f.scrolled(offset: 1500, content: 2000, viewport: 500)
+        f.scrolled(offset: 100, content: 2000, viewport: 500)
+        f.contentChanged()
+        XCTAssertTrue(f.sent())
+        XCTAssertTrue(f.pinned)
+        XCTAssertFalse(f.showsJump)
+        f.scrolled(offset: 50, content: 2000, viewport: 500)
+        f.contentChanged()
+        XCTAssertTrue(f.jumped())
+        XCTAssertTrue(f.pinned)
+        XCTAssertFalse(f.showsJump)
     }
 
     func testTheModelSendsQueuesAndFlushesOnTheTurnEnd() {

@@ -23,6 +23,7 @@ fn file(s: &mut Sim, blockers: Vec<TaskId>) -> TaskId {
         title: "secrets".into(),
         checklist: vec![item("A"), item("B")],
         blockers,
+        body: format!("the summary; mason task tick {} A", TASK_ID_MARK),
     });
     match fx[0] {
         Effect::TaskCreated { task } => task,
@@ -35,6 +36,11 @@ fn it_waits_on_the_owner_and_cannot_be_admitted() {
     let mut s = Sim::new();
     let t = file(&mut s, vec![]);
     assert_eq!(s.state(t), State::Queued);
+    // The reducer fills in the task's own id.
+    assert_eq!(
+        s.w.tasks[&t].body,
+        format!("the summary; mason task tick {} A", t.0)
+    );
     assert_eq!(
         s.activity(t),
         Activity::Waiting(WaitReason::On(OWNER_ACTION_WAIT.into()))
@@ -84,7 +90,8 @@ fn it_closes_with_closed_no_change_and_needs_a_checklist() {
             project: ProjectId(1),
             title: "x".into(),
             checklist: vec![],
-            blockers: vec![]
+            blockers: vec![],
+            body: String::new(),
         }),
         Err(ReduceError::EmptyChecklist)
     ));

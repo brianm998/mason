@@ -8,7 +8,7 @@
 //! (an `OwnerActionItemRevised` event), so the task view shows the fix at once.
 
 use crate::daemon::{now_ms, Daemon};
-use crate::owneraction::ItemStatus;
+use crate::owneraction::Row;
 use crate::usersession::session_json;
 use mason_adapter_api::contract::NoChecks;
 use mason_adapter_api::{ContractHandle, StepKind};
@@ -30,29 +30,27 @@ pub struct Seed<'a> {
     pub body: &'a str,
     pub project: &'a str,
     pub repository: &'a str,
-    pub items: &'a [ItemStatus],
+    pub items: &'a [Row],
     pub stuck: Option<&'a str>,
 }
 
-/// One item's status in words.
-fn status_words(i: &ItemStatus) -> String {
-    let mut t = match i.status {
-        "present" => "present".to_string(),
-        "missing" => "missing".to_string(),
-        _ if i.detail.is_empty() => "can't verify".to_string(),
-        _ => format!(
-            "can't verify ({})",
-            i.detail.trim_start_matches("can't verify: ")
-        ),
+/// One item's status in words, from the task page's own status (#2249).
+fn status_words(i: &Row) -> String {
+    let word = match i.status {
+        "present" => "present",
+        "missing" => "missing",
+        "ticked" => "ticked by the owner",
+        _ => "can't verify",
     };
-    if i.ticked {
-        t.push_str(", ticked by the owner");
+    if i.status_text.is_empty() {
+        word.to_string()
+    } else {
+        format!("{word} ({})", i.status_text)
     }
-    t
 }
 
 /// One item as a few lines of text.
-pub fn item_text(i: &ItemStatus) -> String {
+pub fn item_text(i: &Row) -> String {
     let it = &i.item;
     let mut t = format!(
         "- {} (scope {}): {}\n  how: {}",
@@ -155,7 +153,11 @@ fn open_task(w: &mason_engine::World, task: TaskId) -> Result<&Task, (u16, Strin
 pub fn prompt_for(d: &Daemon, task: TaskId, item: Option<&str>) -> Result<String, (u16, String)> {
     let w = d.world().map_err(|e| (500, e.to_string()))?;
     let t = open_task(&w, task)?;
-    let items = crate::owneraction::item_statuses(d, &w, task);
+    let items = w
+        .owner_actions
+        .get(&task)
+        .map(|items| crate::owneraction::rows(d, &w, task, items))
+        .unwrap_or_default();
     if let Some(n) = item {
         if !items.iter().any(|i| i.item.name == n) {
             return Err((404, format!("task #{} has no item {n:?}", task.0)));
@@ -405,9 +407,9 @@ mod tests {
     use super::*;
     use mason_core::owner_action::{ActionItem, ActionScope};
 
-    fn items() -> Vec<ItemStatus> {
+    fn items() -> Vec<Row> {
         vec![
-            ItemStatus {
+            Row {
                 item: ActionItem {
                     name: "APPLE_P12".into(),
                     scope: ActionScope::Env("release".into()),
@@ -415,11 +417,11 @@ mod tests {
                     encode: "base64".into(),
                     verify: "the release workflow signs".into(),
                 },
-                status: "cant_verify",
-                detail: "can't verify: no token".into(),
                 ticked: false,
+                status: "cant_verify",
+                status_text: "no token".into(),
             },
-            ItemStatus {
+            Row {
                 item: ActionItem {
                     name: "ASC_KEY_ID".into(),
                     scope: ActionScope::Var,
@@ -427,9 +429,9 @@ mod tests {
                     encode: String::new(),
                     verify: String::new(),
                 },
-                status: "present",
-                detail: String::new(),
                 ticked: true,
+                status: "ticked",
+                status_text: String::new(),
             },
         ]
     }
@@ -456,7 +458,7 @@ mod tests {
         );
         assert!(t.contains("- APPLE_P12 (scope env:release): can't verify (no token)"));
         assert!(t.contains("encode: base64"));
-        assert!(t.contains("- ASC_KEY_ID (scope var): present, ticked by the owner"));
+        assert!(t.contains("- ASC_KEY_ID (scope var): ticked by the owner"));
         assert!(t.contains("stuck on item APPLE_P12"));
         assert!(t.contains("mason; its repository is checked out at /r"));
         assert!(t.contains("revise_item") && t.contains("rotate"));

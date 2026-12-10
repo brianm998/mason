@@ -298,21 +298,43 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
                         out.push(AgentEvent::Text(t.to_string()));
                     }
                 }
-                Some("mcp_tool_call") => out.push(AgentEvent::ToolCall {
-                    name: format!(
+                Some("mcp_tool_call") => {
+                    let name = format!(
                         "mcp__{}__{}",
                         item["server"].as_str().unwrap_or("?"),
                         item["tool"].as_str().unwrap_or("?")
-                    ),
-                    summary: format!("Using {}", item["tool"].as_str().unwrap_or("?")),
-                }),
-                Some("command_execution") => out.push(AgentEvent::ToolCall {
-                    name: "command".into(),
-                    summary: clip(
-                        &format!("Running {}", item["command"].as_str().unwrap_or("")),
-                        200,
-                    ),
-                }),
+                    );
+                    out.push(AgentEvent::ToolCall {
+                        name: name.clone(),
+                        summary: format!("Using {}", item["tool"].as_str().unwrap_or("?")),
+                    });
+                    // A failed call (task 2273): its error's message, or the status alone.
+                    if item["status"].as_str() == Some("failed") {
+                        let text = item["error"]["message"]
+                            .as_str()
+                            .or(item["error"].as_str())
+                            .unwrap_or("failed");
+                        out.push(crate::tool_error::event(&name, None, None, text));
+                    }
+                }
+                Some("command_execution") => {
+                    let cmd = item["command"].as_str().unwrap_or("");
+                    out.push(AgentEvent::ToolCall {
+                        name: "command".into(),
+                        summary: clip(&format!("Running {cmd}"), 200),
+                    });
+                    let exit = item["exit_code"].as_i64();
+                    if exit.is_some_and(|n| n != 0)
+                        || matches!(item["status"].as_str(), Some("failed" | "declined"))
+                    {
+                        out.push(crate::tool_error::event(
+                            "command",
+                            Some(cmd),
+                            exit,
+                            item["aggregated_output"].as_str().unwrap_or(""),
+                        ));
+                    }
+                }
                 Some("file_change") => out.push(AgentEvent::ToolCall {
                     name: "file_change".into(),
                     summary: "Editing files".into(),
@@ -480,6 +502,43 @@ mod tests {
             .collect();
         assert_eq!(names, ["command", "mcp__mason__submit_plan"]);
         assert_eq!(final_outcome(&st, true, Some(0), ""), Outcome::Accepted);
+    }
+
+    #[test]
+    fn failed_codex_calls_are_tool_errors() {
+        // The real capture: three refused submit_plan calls.
+        let (ev, _) = parse("real_approval_refused.jsonl");
+        let errs: Vec<&AgentEvent> = ev
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolError { .. }))
+            .collect();
+        assert_eq!(errs.len(), 3);
+        assert_eq!(
+            errs[0],
+            &AgentEvent::ToolError {
+                tool: "mcp__mason__submit_plan".into(),
+                command: String::new(),
+                exit: None,
+                line: "MCP tool call requires approval, but approval policy is never".into(),
+            }
+        );
+        // A good command is none; a command that exits 4 is one, with its program.
+        let mut st = ParseState::new(Dialect::Codex);
+        let good = r#"{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"/bin/bash -lc 'cat a'","aggregated_output":"a\n","exit_code":0,"status":"completed"}}"#;
+        let bad = r#"{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"/bin/bash -lc 'gh pr view 3'","aggregated_output":"You are not logged into any GitHub hosts.\n","exit_code":4,"status":"failed"}}"#;
+        assert!(!crate::claude::parse_line(good, &mut st)
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolError { .. })));
+        let ev = crate::claude::parse_line(bad, &mut st);
+        assert!(
+            ev.contains(&AgentEvent::ToolError {
+                tool: "command".into(),
+                command: "gh".into(),
+                exit: Some(4),
+                line: "You are not logged into any GitHub hosts.".into(),
+            }),
+            "{ev:?}"
+        );
     }
 
     #[test]

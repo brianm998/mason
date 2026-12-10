@@ -504,40 +504,51 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn why_waiting(&self, t: &Task) -> String {
+        self.why_waiting_held(t).0
+    }
+
+    /// [`Self::why_waiting`], with the task a file hold holds it for when the sentence is the
+    /// file hold's (#2253), from one call of `file_hold`.
+    pub(crate) fn why_waiting_held(&self, t: &Task) -> (String, Option<TaskId>) {
+        let plain = |s: String| (s, None);
         // A session waiting at a provider limit says so, with when it should pass (task 1645).
         if let Some(l) = crate::moves::line(self.d, t.id.0) {
-            return l;
+            return plain(l);
         }
         if let Some(i) = self.own_command(t) {
-            return i.sentence;
+            return plain(i.sentence);
         }
         // The sentence comes with the structured wait, from the same plan.
         if let Some(i) = self.wait_view.tasks.get(&t.id.0) {
-            return crate::nodewait::line_for(self.d, i, self.now)
-                .unwrap_or_else(|| i.sentence.clone());
+            return plain(
+                crate::nodewait::line_for(self.d, i, self.now)
+                    .unwrap_or_else(|| i.sentence.clone()),
+            );
         }
         if let Some(w) = self.waits.get(&t.id) {
-            return w.clone();
+            return plain(w.clone());
         }
         if let Some(i) = self.red_wait(t) {
-            return i.sentence;
+            return plain(i.sentence);
         }
         if t.state == State::Proposed && !t.blockers.is_empty() {
-            return format!(
+            return plain(format!(
                 "Proposed, held behind {}",
                 t.blockers
                     .iter()
                     .map(|b| format!("#{}", b.0))
                     .collect::<Vec<_>>()
                     .join(", ")
-            );
+            ));
         }
-        match &t.activity {
-            Activity::Waiting(WaitReason::On(w)) => w.clone(),
-            Activity::Waiting(WaitReason::Slot) => self
+        if matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
+            return self
                 .d
-                .queued_wait_text(self.w, t)
-                .unwrap_or_else(|| "Waiting for an LLM session to be free".into()),
+                .queued_wait(self.w, t)
+                .unwrap_or_else(|| plain("Waiting for an LLM session to be free".into()));
+        }
+        plain(match &t.activity {
+            Activity::Waiting(WaitReason::On(w)) => w.clone(),
             Activity::Waiting(WaitReason::NotBefore(_)) => "Waiting for its start time".into(),
             Activity::Waiting(WaitReason::Owner) => "Waiting for your answer".into(),
             Activity::Held(_) if crate::blockers::held_line(self.w, t).is_some() => {
@@ -552,7 +563,7 @@ impl<'a> Ctx<'a> {
             ),
             Activity::Paused => "Paused".into(),
             _ => String::new(),
-        }
+        })
     }
 
     /// When the task entered its present state.
@@ -1835,6 +1846,7 @@ impl<'a> Ctx<'a> {
             definition: t.def.clone(),
             failure: t.failure.clone().unwrap_or_default(),
             body: t.body.clone(),
+            owner_action: crate::owneraction::items_proto(self.d, self.w, t.id),
             route: match t.route {
                 None => String::new(),
                 Some(Route::Explore) => "explored first".into(),

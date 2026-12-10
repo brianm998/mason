@@ -896,6 +896,12 @@ pub fn cycle(d: &Arc<Daemon>) -> Value {
             }
         }
     }
+    // Agents' failed tool calls, across every project's tasks (task 2273).
+    let (tool_filed, tool_known, tool_refused) = crate::toolerrors::pass(d, now);
+    found_total += (tool_filed.len() + tool_refused.len()) as u64 + tool_known;
+    filed.extend(tool_filed);
+    skipped += tool_known;
+    refused.extend(tool_refused);
     let closed_now = close_loops(d);
     // Rules that earn nothing, and eval cases from corrected tasks (task 2102).
     let mut learned: Vec<u64> = vec![];
@@ -1078,6 +1084,9 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                 // The fix's own landing attempt is stamped in the same millisecond
                 // as the Landed event; it is no evidence about the fix.
                 after_stats.attempts.retain(|a| a.at > landed_at);
+                if f.metric == "tool_error_tasks_per_day" {
+                    crate::toolerrors::after_fix(d, &mut after_stats, &f.subject, landed_at, now);
+                }
                 if f.metric == "correction_recurrence" {
                     after_stats.keys = crate::learning::keys_of(&f);
                     after_stats.corrections =
