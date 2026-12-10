@@ -567,6 +567,7 @@ fn check_project(p: &ProjectCfg, agents: Option<&serde_json::Value>, out: &mut V
     }
     check_unpushed_setup(p, out);
     check_landing(p, &base, out);
+    check_session_hook(p, out);
     out.push(agent_finding(p, agents));
 }
 
@@ -642,6 +643,21 @@ fn check_unpushed_setup(p: &ProjectCfg, out: &mut Vec<Finding>) {
             p.base,
             p.base_ref(),
             p.base
+        )));
+    }
+}
+
+/// A project whose `.claude/settings.json` registers a Bash hook other than `mason hook bash`
+/// keeps its sessions out of the queue and the refusals (#2201).
+fn check_session_hook(p: &ProjectCfg, out: &mut Vec<Finding>) {
+    let Ok(text) = std::fs::read_to_string(p.path.join(".claude/settings.json")) else {
+        return;
+    };
+    for c in crate::hookbash::foreign_bash_hooks(&text) {
+        out.push(warn(format!(
+            "project {}: .claude/settings.json registers a Bash hook other than `mason hook bash` ({c}); \
+             sessions of this project skip the shared queue and its refusals. Move what is specific to the project into `[hook.bash]` in .mason/mason.toml",
+            p.id
         )));
     }
 }

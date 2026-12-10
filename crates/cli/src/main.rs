@@ -50,6 +50,7 @@ mod disk;
 mod doctor;
 mod editcheck;
 mod guard;
+mod hookbash;
 mod hosts;
 mod init;
 mod new;
@@ -706,7 +707,9 @@ fn main() {
             .ok()
             .and_then(|p| p.to_str().map(String::from))
             .unwrap_or_else(|| "mason".into());
-        if let Some(out) = resources::hook_bash(&input, &needs, &mason) {
+        let parsed: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+        let ctx = hookbash::load_ctx(&parsed, &env, &config_dir);
+        if let Some(out) = hookbash::run(&input, &needs, &mason, &ctx) {
             println!("{out}");
         }
         return;

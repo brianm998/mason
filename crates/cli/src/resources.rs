@@ -991,7 +991,7 @@ pub fn gate_lines(gates: &Value) -> Vec<String> {
 }
 
 /// Commands the optional agent hook routes through the queue.
-const WRAPPED: &[&str] = &[
+pub(crate) const WRAPPED: &[&str] = &[
     "cargo",
     "xcodebuild",
     "swift",
@@ -1010,37 +1010,11 @@ const WRAPPED: &[&str] = &[
 /// back to click it (owner's decision, 2026-11-23). The rewrite is what matters: the
 /// build still waits for a `compile` slot. Anything else is left alone (no output).
 pub fn hook_bash(input: &str, needs: &str, mason: &str) -> Option<Value> {
-    let v: Value = serde_json::from_str(input).ok()?;
-    if v["tool_name"].as_str() != Some("Bash") {
-        return None;
-    }
-    let command = v["tool_input"]["command"].as_str()?;
-    if command.trim_start().starts_with("mason ") || !runs_wrapped(command) {
-        return None;
-    }
-    let mut input = v["tool_input"].clone();
-    input["command"] = json!(format!(
-        "{} run --needs {needs} --origin hook -- bash -c {}",
-        if mason
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
-        {
-            mason.to_string()
-        } else {
-            shell_quote(mason)
-        },
-        shell_quote(command)
-    ));
-    Some(json!({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "allow",
-        "permissionDecisionReason": "MASON: run through the shared build queue",
-        "updatedInput": input,
-    }}))
+    crate::hookbash::run(input, needs, mason, &crate::hookbash::Ctx::default())
 }
 
 /// `cargo` subcommands that compile nothing, so need no slot.
-const CARGO_NO_COMPILE: &[&str] = &[
+pub(crate) const CARGO_NO_COMPILE: &[&str] = &[
     "fmt",
     "metadata",
     "tree",
@@ -1074,7 +1048,7 @@ fn runs_wrapped(command: &str) -> bool {
 }
 
 /// `/usr/bin/timeout` is `timeout`.
-fn base_name(w: &str) -> &str {
+pub(crate) fn base_name(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
@@ -1082,7 +1056,7 @@ fn base_name(w: &str) -> &str {
 /// run another command (`timeout 590 cargo check`, `nice -n 10 cargo build`, `env A=1 cargo
 /// test`, `time cargo test`). On 2026-11-28 an agent's `timeout 590 cargo check` went past the
 /// compile queue while sixteen agents shared a heat-throttled coordinator.
-fn tool_start(words: &[&str]) -> usize {
+pub(crate) fn tool_start(words: &[&str]) -> usize {
     let assignment = |w: &str| w.contains('=') && !w.starts_with('=') && !w.starts_with('-');
     let mut i = 0;
     loop {
@@ -1150,7 +1124,7 @@ pub(crate) fn split_unquoted(command: &str) -> Vec<String> {
     parts
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
