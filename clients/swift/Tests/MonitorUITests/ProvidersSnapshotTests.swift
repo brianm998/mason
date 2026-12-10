@@ -92,9 +92,80 @@ final class ProvidersSnapshotTests: XCTestCase {
         XCTAssertNotEqual(wide, narrow)
         let first = render(ProviderCardView(model: model, card: cards[0], rank: ProviderCards.rankLabel(0)))
         let second = render(ProviderCardView(model: model, card: cards[0], rank: ProviderCards.rankLabel(1)))
-        let dragged = render(ProviderCardView(model: model, card: cards[0], rank: "2nd", dragStatus: "Top priority"))
+        let handled = render(ProviderCardView(model: model, card: cards[0], rank: "2nd", handle: AnyView(ProviderDragHandle(name: "a"))))
         XCTAssertNotEqual(first, second)
-        XCTAssertNotEqual(second, dragged)
+        XCTAssertNotEqual(second, handled)
+    }
+
+    private func image<V: View>(_ v: V) -> CGImage? {
+        let r = ImageRenderer(content: v.environment(\.theme, Theme(dark: false, scale: 1)))
+        r.scale = 1
+        return r.cgImage
+    }
+
+    // Task 2259: a long label wraps onto more lines and the card grows; nothing is cut off with "…".
+    func testLongLabelWrapsAndCardGrows() {
+        let model = MonitorModel()
+        func card(_ label: String, extra: Bool) -> some View {
+            var p = Mason_V1_ProviderStatus()
+            p.name = "claude"; p.label = label; p.adapterName = "claude"; p.billing = "subscription"
+            p.availability = "accepting"; p.costsExtraNow = extra
+            return ProviderCardView(model: model, card: ProviderCard(p))
+                .frame(width: 320).fixedSize(horizontal: false, vertical: true)
+        }
+        let long = String(repeating: "Work account for the long running batch ", count: 4)
+        for extra in [false, true] {
+            guard let short = image(card("Work", extra: extra)), let wrapped = image(card(long, extra: extra)) else {
+                return XCTFail("cards did not render")
+            }
+            XCTAssertEqual(wrapped.width, short.width)
+            // A truncated label stays one line, so the card would keep the short card's height;
+            // the long label takes at least two more lines.
+            XCTAssertGreaterThan(wrapped.height, short.height + 20, "extra: \(extra)")
+        }
+        // The header's drag hint shows for an owner with two or more cards, and wraps when narrow.
+        let owner = MonitorModel()
+        owner.isOwner = true
+        func header(_ n: Int, width: CGFloat) -> CGImage? {
+            image(ProvidersHeader(model: owner, cardCount: n).frame(width: width, alignment: .leading).fixedSize(horizontal: false, vertical: true))
+        }
+        guard let one = header(1, width: 900), let three = header(3, width: 900), let narrow = header(3, width: 300) else {
+            return XCTFail("header did not render")
+        }
+        XCTAssertNotEqual(png(one), png(three))
+        XCTAssertGreaterThan(narrow.height, three.height)
+    }
+
+    // Task 2259: a drag in progress draws a strip above every card, the dotted placeholder in the
+    // landing slot and the green strip with its label above it.
+    func testMidDragStripsAndPlaceholder() {
+        let model = MonitorModel()
+        model.isOwner = true
+        let cards = ["a", "b", "c"].map { n -> ProviderCard in
+            var p = Mason_V1_ProviderStatus()
+            p.name = n; p.adapterName = "claude"; p.billing = "subscription"; p.availability = "accepting"
+            return ProviderCard(p)
+        }
+        func layout(_ preview: (from: Int, to: Int)?) -> some View {
+            ProviderCardsLayout(model: model, cards: cards, preview: preview)
+                .frame(width: 1100, alignment: .topLeading).fixedSize(horizontal: false, vertical: true)
+        }
+        XCTAssertEqual(ProviderCards.stripState(index: 1, from: 2, to: 1).text, "Increase priority")
+        guard let idle = image(layout(nil)), let unmoved = image(layout((2, 2))), let moved = image(layout((2, 1))) else {
+            return XCTFail("layout did not render")
+        }
+        // The strips push every card down.
+        XCTAssertGreaterThan(unmoved.height, idle.height)
+        XCTAssertNotEqual(png(unmoved), png(moved))
+        XCTAssertNotEqual(png(idle), png(moved))
+        // The phone list draws the same drag.
+        let phone = image(ProviderCardsLayout(model: model, cards: cards, compact: true, preview: (2, 1))
+            .frame(width: 360, alignment: .topLeading).fixedSize(horizontal: false, vertical: true))
+        XCTAssertNotNil(phone)
+    }
+
+    private func png(_ cg: CGImage) -> Data? {
+        NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
     }
 
     // Task 2193: the header draws the routing picker and changes with the mode.
