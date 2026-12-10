@@ -960,6 +960,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.task-graph-card-fit]
+description = "Task graph cards: the project after the key on every card, fixed gaps between cards, padding under the bar, two-way scrolling with the controls always visible"
+swift = "done"
+ios = "done"
+compose = "todo"
+compose_reason = "The Compose task that follows #2213 brings the card fit and the fixed gaps to the Compose graph"
+android = "todo"
+android_reason = "The Compose task that follows #2213 brings the card fit and the fixed gaps to the Compose graph"
+
 [feature.task-graph-home-strip]
 description = "A condensed task graph strip at the top of Home (one small coloured rect per task, thin edges behind) whose '>' and a tap open the full graph page"
 swift = "done"

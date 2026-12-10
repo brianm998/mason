@@ -19,14 +19,14 @@ extension Theme {
 /// The colour of the arrows behind the cards.
 private func edgeColor(_ theme: Theme) -> Color { theme.text.opacity(0.55) }
 
-/// One card: key, title, a project tag when several projects are shown, a status dot. At the
-/// original size and below the title is one line; at larger sizes the card uses its room: the title
-/// wraps to as many lines as fit, then the status text, then the project.
+/// One card: the key line (key, then the project, cut with an ellipsis when it does not fit), the
+/// title, a status dot. At the original size and below the title is one line (none when it does not
+/// fit between the key line and the bar); at larger sizes the title wraps to as many lines as fit,
+/// then the status text.
 /// The fill is opaque, so an edge behind it never shows through.
 struct TaskGraphCard: View {
     @Environment(\.theme) var theme
     let node: Mason_V1_GraphNode
-    let showProject: Bool
     var scale: Double = 1
     var model: MonitorModel?
     var open: (UInt64) -> Void = { _ in }
@@ -62,10 +62,8 @@ struct TaskGraphCard: View {
 
     private var keyLine: some View {
         HStack(spacing: 4) {
-            Text(node.key).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-            if showProject && scale <= 1 {
-                Text(node.project).font(.system(size: 9)).lineLimit(1).opacity(0.85)
-            }
+            Text(node.key).font(.system(size: 11, weight: .semibold)).lineLimit(1).layoutPriority(1)
+            Text(node.project).font(.system(size: 9)).lineLimit(1).truncationMode(.tail).opacity(0.85)
         }
     }
 
@@ -73,16 +71,15 @@ struct TaskGraphCard: View {
     private func column(bar: GraphProgressBar?) -> some View {
         let showCount = bar != nil && scale >= GraphProgressBar.countFromScale && !(bar?.countText.isEmpty ?? true)
         let layout = TaskGraphGeometry.cardLayout(
-            scale: scale, titleLines: TaskGraphGeometry.titleLinesNeeded(node.title, scale: scale), hasStatus: !node.statusText.isEmpty, hasProject: showProject, hasCount: showCount)
+            scale: scale, titleLines: TaskGraphGeometry.titleLinesNeeded(node.title, scale: scale), hasStatus: !node.statusText.isEmpty, hasCount: showCount)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 1) {
                 keyLine
-                Text(node.title).font(.system(size: 10)).lineLimit(scale > 1 ? layout.titleLines : 1).truncationMode(.tail)
+                if layout.titleLines > 0 {
+                    Text(node.title).font(.system(size: 10)).lineLimit(layout.titleLines).truncationMode(.tail)
+                }
                 if layout.showStatus {
                     Text(node.statusText).font(.system(size: 9)).lineLimit(1).opacity(0.9)
-                }
-                if layout.showProject {
-                    Text(node.project).font(.system(size: 9)).lineLimit(1).opacity(0.85)
                 }
             }
             .padding(.leading, 6).padding(.top, TaskGraphGeometry.cardTopPad).padding(.trailing, 14)
@@ -125,7 +122,7 @@ struct GraphBarView: View {
             }
             .frame(height: GraphProgressBar.height * s)
         }
-        .padding(.horizontal, 6 * s).padding(.bottom, 2 * s)
+        .padding(.horizontal, 6 * s).padding(.bottom, TaskGraphGeometry.cardBottomPad)
         .accessibilityIdentifier("graph:bar")
     }
 }
@@ -190,7 +187,6 @@ struct TaskGraphCanvas: View {
     var body: some View {
         let g = TaskGraphGeometry(graph, scale: scale, vertical: vertical, textZoom: theme.scale)
         let size = g.canvasSize
-        let showProject = Set(graph.nodes.map(\.project)).count > 1
         let m = TaskGraphGeometry.margin
         ZStack(alignment: .topLeading) {
             ForEach(Array(graph.zones.enumerated()), id: \.offset) { i, z in
@@ -230,7 +226,7 @@ struct TaskGraphCanvas: View {
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
             ForEach(graph.nodes, id: \.id) { n in
                 let r = g.cardRect(n)
-                Button { open(n.id) } label: { TaskGraphCard(node: n, showProject: showProject, scale: scale, model: model, open: open) }
+                Button { open(n.id) } label: { TaskGraphCard(node: n, scale: scale, model: model, open: open) }
                     .buttonStyle(.plain)
                     .offset(x: r.minX, y: r.minY)
             }
@@ -289,8 +285,9 @@ struct TaskGraphPage: View {
             }
             .padding([.horizontal, .top], pad)
             .padding(.bottom, shown || !compact ? theme.spacing : 0)
+            .frame(maxWidth: .infinity)
             if let g = graph, shown, model.taskGraphVertical {
-                // Vertical: the graph scrolls down inside the page.
+                // Vertical: the graph scrolls down and sideways inside the page, never widening it.
                 GraphScroller(model: model, graph: g, scale: model.taskGraphScale, vertical: true,
                               fresh: model.history.restore <= 0, open: { model.go(.task($0)) },
                               openLanded: { model.go(.landed) })
@@ -313,6 +310,7 @@ struct TaskGraphPage: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     @ViewBuilder private func hidden(_ g: TaskGraphView) -> some View {
@@ -325,7 +323,7 @@ struct TaskGraphPage: View {
     }
 }
 
-/// The canvas in a scroll view (horizontal, or vertical for the vertical graph) that opens on the
+/// The canvas in a scroll view (both ways, in either orientation) that opens on the
 /// first running card. After a change of size or orientation the card that was nearest the scroll
 /// origin is brought back to it.
 private struct GraphScroller: View {
@@ -343,7 +341,7 @@ private struct GraphScroller: View {
     var body: some View {
         let g = TaskGraphGeometry(graph, scale: scale, vertical: vertical, textZoom: theme.scale)
         ScrollViewReader { proxy in
-            ScrollView(vertical ? .vertical : .horizontal) {
+            ScrollView([.horizontal, .vertical]) {
                 TaskGraphCanvas(model: model, graph: graph, scale: scale, vertical: vertical, open: open, openLanded: openLanded)
                     .background(alignment: .topLeading) {
                         // One anchor per slot, since cards are placed by offset.

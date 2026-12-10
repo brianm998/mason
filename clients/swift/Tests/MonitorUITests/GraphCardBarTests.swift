@@ -51,7 +51,7 @@ final class GraphCardBarTests: XCTestCase {
 
     func testBarDrawsInTheBottomInsetWithAQuarterFilled() throws {
         let m = model(cellsFor: [1])
-        let rep = try XCTUnwrap(render(TaskGraphCard(node: node(1), showProject: false, model: m)))
+        let rep = try XCTUnwrap(render(TaskGraphCard(node: node(1), model: m)))
         let y = Int(TaskGraphGeometry.cardHeight) - 4
         let card = rgb(rep, x: 48, y: 10)
         let filled = rgb(rep, x: 6 + 10, y: y), track = rgb(rep, x: 6 + 60, y: y)
@@ -66,7 +66,7 @@ final class GraphCardBarTests: XCTestCase {
 
     func testACardWithoutCellsHasNoBar() throws {
         let m = model(cellsFor: [])
-        let rep = try XCTUnwrap(render(TaskGraphCard(node: node(1), showProject: false, model: m)))
+        let rep = try XCTUnwrap(render(TaskGraphCard(node: node(1), model: m)))
         let y = Int(TaskGraphGeometry.cardHeight) - 4
         XCTAssertFalse(differs(rgb(rep, x: 16, y: y), rgb(rep, x: 48, y: 10)))
         XCTAssertFalse(differs(rgb(rep, x: 66, y: y), rgb(rep, x: 48, y: 10)))
@@ -108,8 +108,8 @@ final class GraphCardBarTests: XCTestCase {
             n.title = "Task graph cards: text overlaps above the progress bar; reserve space or drop text"
             n.statusText = "develop"
             for scale in [1.5, 2.0, 3.0] {
-                XCTAssertNotNil(render(TaskGraphCard(node: n, showProject: true, scale: scale, model: m)))
-                let l = TaskGraphGeometry.cardLayout(scale: scale, titleLines: 99, hasStatus: true, hasProject: true, hasCount: true)
+                XCTAssertNotNil(render(TaskGraphCard(node: n, scale: scale, model: m)))
+                let l = TaskGraphGeometry.cardLayout(scale: scale, titleLines: 99, hasStatus: true, hasCount: true)
                 let frames = TaskGraphGeometry.textFrames(scale: scale, layout: l, hasCount: true)
                 for (i, a) in frames.enumerated() {
                     for b in frames[(i + 1)...] { XCTAssertFalse(a.intersects(b), "\(id) at \(scale): \(a) \(b)") }
