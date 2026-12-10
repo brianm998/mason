@@ -32,7 +32,7 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
     /// The account's heading: providers.toml's `label`, else the name (task 2186).
     public var label: String
     /// The card level the clients all colour the same way (task 2186); "" from an older daemon.
-    public var level: ProviderLevel
+    public var level: ProviderLevels
     public var levelText: String
     /// The account's usage, drawn on the card without a fold (task 2190).
     public var usage: ProviderUsage
@@ -56,7 +56,7 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         priority = p.hasPriority_p ? Int(p.priority) : nil
         serving = p.serving.map { ProviderServingLine($0, now: now) }
         label = p.label.isEmpty ? p.name : p.label
-        level = ProviderLevel(rawValue: p.level) ?? .unknown
+        level = ProviderLevels(rawValue: p.level) ?? .unknown
         levelText = p.levelText
         usage = ProviderUsage(p, timeZone: timeZone)
     }
@@ -320,7 +320,7 @@ public struct AddProviderForm: Equatable, Sendable {
 
 
 /// The card level (task 2186): one colour band and symbol, the same on every client.
-public enum ProviderLevel: String, Equatable, Sendable {
+public enum ProviderLevels: String, Equatable, Sendable {
     case ok, low, extra, full, waiting, paused, down
     case notLoggedIn = "not_logged_in"
     case unknown
