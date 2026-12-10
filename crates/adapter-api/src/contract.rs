@@ -88,7 +88,20 @@ pub const HEALTH_ACTIONS: [&str; 5] = [
 /// tree. They have no side effects.
 pub const STATE_TOOLS: [&str; 3] = ["task_state", "batch_state", "node_state"];
 
-pub const ALL_TOOLS: [&str; 31] = [
+/// The tools every owner-chat agent has (task 2263): a clickable question card and the reply the
+/// owner is most likely to send next. Neither ends the turn.
+pub const CHAT_TOOLS: [&str; 2] = ["offer_choices", "suggest_reply"];
+
+/// The most options an `offer_choices` card has, and the least.
+pub const CHOICES_MAX: usize = 4;
+pub const CHOICES_MIN: usize = 2;
+/// The longest option label, question, option detail and suggested reply, in characters.
+pub const CHOICE_LABEL_MAX: usize = 120;
+pub const CHOICE_QUESTION_MAX: usize = 1000;
+pub const CHOICE_DETAIL_MAX: usize = 300;
+pub const SUGGESTION_MAX: usize = 500;
+
+pub const ALL_TOOLS: [&str; 33] = [
     "submit_blame",
     "submit_brief",
     "submit_critique",
@@ -120,6 +133,8 @@ pub const ALL_TOOLS: [&str; 31] = [
     "record_assessment",
     "propose_steps",
     "propose_tasks",
+    "offer_choices",
+    "suggest_reply",
 ];
 
 impl StepKind {
@@ -198,7 +213,7 @@ impl StepKind {
                 "node_state",
             ],
             StepKind::Validate => &["submit_validation", "report_progress"],
-            StepKind::Chat => &[],
+            StepKind::Chat => &["offer_choices", "suggest_reply"],
             StepKind::Health => &[
                 "submit_health",
                 "report_progress",
@@ -214,8 +229,8 @@ impl StepKind {
                 "node_state",
             ],
             StepKind::Critique => &["submit_critique", "report_progress"],
-            StepKind::Steps => &["revise_steps"],
-            StepKind::PipelineReview => &["file_review_tickets"],
+            StepKind::Steps => &["revise_steps", "offer_choices", "suggest_reply"],
+            StepKind::PipelineReview => &["file_review_tickets", "offer_choices", "suggest_reply"],
             StepKind::Refine => &["submit_brief", "report_progress"],
             StepKind::Judge => &["submit_blame", "report_progress"],
             StepKind::ReleaseSetup => &[
@@ -226,6 +241,8 @@ impl StepKind {
                 "task_state",
                 "batch_state",
                 "node_state",
+                "offer_choices",
+                "suggest_reply",
             ],
             StepKind::NewProject => &[
                 "assess_machines",
@@ -237,6 +254,8 @@ impl StepKind {
                 "report_progress",
                 "revise_steps",
                 "update_brief",
+                "offer_choices",
+                "suggest_reply",
             ],
         }
     }
@@ -816,6 +835,34 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                 "why": {"type": "string", "description": "What you changed and why, up to 1000 characters"}
             }),
             &["option", "steps", "why"],
+        ),
+        "offer_choices" => s(
+            "Show the owner a question card with 2 to 4 answers they can click, below your \
+             message. Use it when your message ends in a question with a small set of answers; \
+             the owner can still type something else. Mark the answer you recommend. The owner's \
+             choice arrives as their next message, carrying the chosen label (or their own \
+             text). If you do not also call suggest_reply, the recommended label is offered as \
+             their likely reply.",
+            json!({
+                "question": {"type": "string", "description": "The question, up to 1000 characters"},
+                "options": {"type": "array", "minItems": CHOICES_MIN, "maxItems": CHOICES_MAX, "items": {"type": "object", "properties": {
+                    "label": {"type": "string", "description": "The answer as the owner would send it, 1 to 120 characters"},
+                    "detail": {"type": "string", "description": "Optional. What follows from it, up to 300 characters"}},
+                    "required": ["label"]},
+                    "description": "2 to 4 answers"},
+                "recommended": {"type": "integer", "minimum": 0, "description": "The recommended option's index, from 0"},
+                "multi_select": {"type": "boolean", "description": "Optional. True if the owner may pick several"}
+            }),
+            &["question", "options", "recommended"],
+        ),
+        "suggest_reply" => s(
+            "Offer the one reply the owner is most likely to send next; their message box offers \
+             it on Tab. One owner message's worth, at most 500 characters, written as the owner \
+             would write it. Call it at most once a turn, after your message.",
+            json!({
+                "text": {"type": "string", "description": "The reply, 1 to 500 characters"}
+            }),
+            &["text"],
         ),
         "file_task" => s(
             "File a task for the project this setup chat is about, through the same path as \
@@ -1665,6 +1712,57 @@ fn propose_tasks_problems(a: &Value, p: &mut Vec<String>) {
     }
 }
 
+/// What is wrong with an `offer_choices` call: 2 to 4 options with non-empty labels of at most
+/// 120 characters, and `recommended` the index of one of them.
+fn offer_choices_problems(a: &Value, p: &mut Vec<String>) {
+    text(a, "question", CHOICE_QUESTION_MAX, p);
+    let n = match a.get("options") {
+        Some(Value::Array(opts)) => {
+            if !(CHOICES_MIN..=CHOICES_MAX).contains(&opts.len()) {
+                p.push(format!(
+                    "options: {} given, give {CHOICES_MIN} to {CHOICES_MAX}",
+                    opts.len()
+                ));
+            }
+            for (i, o) in opts.iter().enumerate() {
+                if !o.is_object() {
+                    p.push(format!("options[{i}]: must be an object with a label"));
+                    continue;
+                }
+                let mut q = vec![];
+                text(o, "label", CHOICE_LABEL_MAX, &mut q);
+                if o.get("detail").is_some_and(|d| !d.is_null()) {
+                    text(o, "detail", CHOICE_DETAIL_MAX, &mut q);
+                }
+                p.extend(q.into_iter().map(|m| format!("options[{i}].{m}")));
+            }
+            Some(opts.len())
+        }
+        Some(_) => {
+            p.push("options: must be a list of 2 to 4 {label, detail?}".into());
+            None
+        }
+        None => {
+            p.push("options: required, 2 to 4 {label, detail?}".into());
+            None
+        }
+    };
+    match (a.get("recommended").and_then(Value::as_u64), n) {
+        (Some(r), Some(n)) if (r as usize) < n => {}
+        (Some(r), Some(n)) => p.push(format!(
+            "recommended: {r} is not an option's index (0 to {})",
+            n.saturating_sub(1)
+        )),
+        (Some(_), None) => {}
+        (None, _) => p.push("recommended: required, the recommended option's index, from 0".into()),
+    }
+    if a.get("multi_select")
+        .is_some_and(|m| !m.is_boolean() && !m.is_null())
+    {
+        p.push("multi_select: must be true or false".into());
+    }
+}
+
 fn text<'a>(a: &'a Value, key: &str, max: usize, out: &mut Vec<String>) -> Option<&'a str> {
     match a.get(key) {
         None => out.push(format!("{key}: required")),
@@ -2273,6 +2371,10 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             }
         }
         "file_review_tickets" => review_tickets(a, &mut p),
+        "offer_choices" => offer_choices_problems(a, &mut p),
+        "suggest_reply" => {
+            text(a, "text", SUGGESTION_MAX, &mut p);
+        }
         "revise_steps" => {
             match a.get("option").and_then(Value::as_u64) {
                 Some(n) if n >= 1 => {}
@@ -3262,7 +3364,9 @@ impl ContractHandle {
             | "record_assessment"
             | "assess_machines"
             | "propose_steps"
-            | "propose_tasks" => {
+            | "propose_tasks"
+            | "offer_choices"
+            | "suggest_reply" => {
                 let bad = self.host_problems(tool, args);
                 if !bad.is_empty() {
                     return reject(&mut st, bad);
@@ -4750,7 +4854,10 @@ mod tests {
         ] {
             assert!(!k.tools().contains(&"file_review_tickets"), "{k:?}");
         }
-        assert_eq!(StepKind::PipelineReview.tools(), &["file_review_tickets"]);
+        assert_eq!(
+            StepKind::PipelineReview.tools(),
+            &["file_review_tickets", "offer_choices", "suggest_reply"]
+        );
         assert!(StepKind::PipelineReview.read_only());
         assert_eq!(
             StepKind::from_name("pipeline_review"),
@@ -4765,6 +4872,109 @@ mod tests {
         json!({"enqueue": false, "tickets": [
             {"title": "One", "body": "b"},
             {"title": "Two", "body": "b", "after": ["ticket:1", 5]}]})
+    }
+
+    const OWNER_CHATS: [StepKind; 5] = [
+        StepKind::Chat,
+        StepKind::Steps,
+        StepKind::PipelineReview,
+        StepKind::ReleaseSetup,
+        StepKind::NewProject,
+    ];
+
+    fn choices() -> Value {
+        json!({"question": "Which way?", "recommended": 1, "options": [
+            {"label": "Left"}, {"label": "Right", "detail": "shorter"}]})
+    }
+
+    #[test]
+    fn every_owner_chat_has_the_choice_tools_and_neither_is_terminal() {
+        for k in OWNER_CHATS {
+            for t in CHAT_TOOLS {
+                assert!(k.tools().contains(&t), "{t} in {k:?}");
+                assert!(!k.terminal_tools().contains(&t), "{t} terminal in {k:?}");
+                assert!(ALL_TOOLS.contains(&t));
+                assert!(tool_spec(t).is_some());
+            }
+        }
+        for k in [StepKind::Develop, StepKind::Explore, StepKind::Health] {
+            for t in CHAT_TOOLS {
+                assert!(!k.tools().contains(&t), "{t} in {k:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn offer_choices_takes_two_to_four_labelled_options_and_a_recommended_index() {
+        assert!(validate("offer_choices", &choices()).is_ok());
+        let mut multi = choices();
+        multi["multi_select"] = json!(true);
+        assert!(validate("offer_choices", &multi).is_ok());
+        let four = json!({"question": "q", "recommended": 3, "options": [
+            {"label": "a"}, {"label": "b"}, {"label": "c"}, {"label": "d"}]});
+        assert!(validate("offer_choices", &four).is_ok());
+        let long = "x".repeat(CHOICE_LABEL_MAX + 1);
+        for (bad, says) in [
+            (
+                json!({"question": "q", "recommended": 0, "options": [{"label": "a"}]}),
+                "options: 1 given",
+            ),
+            (
+                json!({"question": "q", "recommended": 0, "options": [
+                    {"label": "a"}, {"label": "b"}, {"label": "c"}, {"label": "d"}, {"label": "e"}]}),
+                "options: 5 given",
+            ),
+            (
+                json!({"question": "q", "recommended": 0, "options": [{"label": " "}, {"label": "b"}]}),
+                "options[0].label: must not be empty",
+            ),
+            (
+                json!({"question": "q", "recommended": 0, "options": [{"label": long}, {"label": "b"}]}),
+                "options[0].label: 121 characters",
+            ),
+            (
+                json!({"question": "q", "recommended": 2, "options": [{"label": "a"}, {"label": "b"}]}),
+                "recommended: 2 is not an option's index",
+            ),
+            (
+                json!({"question": "q", "options": [{"label": "a"}, {"label": "b"}]}),
+                "recommended: required",
+            ),
+            (
+                json!({"recommended": 0, "options": [{"label": "a"}, {"label": "b"}]}),
+                "question: required",
+            ),
+        ] {
+            let e = validate("offer_choices", &bad).expect_err(&bad.to_string());
+            assert!(e.iter().any(|m| m.starts_with(says)), "{bad}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn suggest_reply_is_one_message_of_at_most_500_characters() {
+        assert!(validate("suggest_reply", &json!({"text": "Yes, go ahead."})).is_ok());
+        let ok = "y".repeat(SUGGESTION_MAX);
+        assert!(validate("suggest_reply", &json!({"text": ok})).is_ok());
+        let long = "y".repeat(SUGGESTION_MAX + 1);
+        let e = validate("suggest_reply", &json!({"text": long})).unwrap_err();
+        assert!(e[0].contains("the limit is 500"), "{e:?}");
+        assert!(validate("suggest_reply", &json!({"text": ""})).is_err());
+    }
+
+    #[test]
+    fn a_chat_contract_routes_the_choice_tools_to_its_state_hook_and_rejects_bad_cards() {
+        let h = ContractHandle::new(StepKind::Chat, Box::new(NoChecks));
+        h.set_on_state(Arc::new(|t, _| Ok(format!("{t} stored"))));
+        let r = h.call("offer_choices", &choices());
+        assert!(r.ok && r.text == "offer_choices stored", "{}", r.text);
+        let r = h.call("suggest_reply", &json!({"text": "Right"}));
+        assert!(r.ok && r.text == "suggest_reply stored", "{}", r.text);
+        let r = h.call(
+            "offer_choices",
+            &json!({"question": "q", "recommended": 0, "options": [{"label": "a"}]}),
+        );
+        assert!(!r.ok && r.text.contains("rejected"), "{}", r.text);
+        assert!(h.state().accepted.is_none());
     }
 
     #[test]
@@ -4799,7 +5009,9 @@ mod tests {
                 "record_assessment",
                 "report_progress",
                 "revise_steps",
-                "update_brief"
+                "update_brief",
+                "offer_choices",
+                "suggest_reply"
             ]
         );
         assert!(StepKind::NewProject.terminal_tools().is_empty());

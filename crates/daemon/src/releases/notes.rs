@@ -56,6 +56,8 @@ impl NotesAgent for SessionAgent {
         std::fs::create_dir_all(&dir).map_err(|e| format!("no directory for the session: {e}"))?;
         let adapter = crate::jobs::adapter_for(d, p, &dir);
         let mut spec = SessionSpec::new(StepKind::Chat, prompt, &dir);
+        // Not an owner chat: no owner to offer choices to (task 2263).
+        spec.tools = Some(vec![]);
         spec.model = entry.model;
         spec.effort = entry.effort;
         spec.access = Some(mason_adapter_api::Access::ReadOnly);

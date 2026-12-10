@@ -142,7 +142,7 @@ mason: command-line client for the MASON pipeline
   mason task land-now <id> | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
-                                      | show <id> [--after N] | send <id> <text|-> [--no-wait] | end <id> | reopen <id>
+                                      | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
                                       | set <id> [--account A] [--model M] [--effort E] [--access read_only|write] | choices
                                       the owner's chat sessions with an agent (what the monitor's dialog does)
   mason health pipeline [--json] | health check | health history [--limit N]
@@ -2487,6 +2487,11 @@ fn main() {
                 "send" => {
                     let id = sid(&mut a);
                     let wait = !a.flag("--no-wait");
+                    let answers = a.opt("--answers").map(|v| {
+                        v.trim_start_matches('#')
+                            .parse::<u64>()
+                            .unwrap_or_else(|_| die(&format!("--answers {v:?} is not a message id")))
+                    });
                     let text = a
                         .pos()
                         .unwrap_or_else(|| die("send what? text, or - for stdin"));
@@ -2507,7 +2512,10 @@ fn main() {
                     or_die(d.call(
                         "POST",
                         &format!("/sessions/{id}/messages"),
-                        Some(&json!({"text": text})),
+                        Some(&match answers {
+                            Some(m) => json!({"text": text, "answers": m}),
+                            None => json!({"text": text}),
+                        }),
                     ));
                     if !wait {
                         return println!("sent");

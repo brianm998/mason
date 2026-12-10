@@ -236,6 +236,9 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
         match tool {
             "file_task" => file_task(&d, id, args),
             "setup_progress" => set_progress(&d, id, args),
+            t if crate::usersession::is_chat_tool(t) => {
+                crate::usersession::chat_tool(&d, id, t, args)
+            }
             _ => crate::statetools::answer(&d, tool, args),
         }
     }));
