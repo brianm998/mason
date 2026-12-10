@@ -36,6 +36,30 @@ pub struct GraphTask {
     /// The wait sentence, the failure or the step, in one line.
     pub text: String,
     pub step: String,
+    /// The tasks a file hold (s398) holds it back for: queued, and waiting for these to land
+    /// because they change a file it names. An edge each, but no group: the hold lapses by itself.
+    pub held_for: Vec<TaskId>,
+}
+
+impl Default for GraphTask {
+    fn default() -> Self {
+        GraphTask {
+            id: TaskId(0),
+            project: String::new(),
+            title: String::new(),
+            state: State::Queued,
+            attention: false,
+            waiting: false,
+            entered_ms: 0,
+            order: 0,
+            blockers: vec![],
+            priority: Priority::Normal,
+            stuck: None,
+            text: String::new(),
+            step: String::new(),
+            held_for: vec![],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,11 +95,31 @@ pub struct Node {
     pub text: String,
 }
 
+/// What an edge stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeKind {
+    /// An explicit blocker (`--after`).
+    Blocker,
+    /// A file hold (s398): the later task waits for the earlier to land, for a while.
+    Hold,
+}
+
+impl EdgeKind {
+    /// The protocol's name: empty for a blocker, `hold` for a file hold.
+    pub fn name(self) -> &'static str {
+        match self {
+            EdgeKind::Blocker => "",
+            EdgeKind::Hold => "hold",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edge {
     pub from: TaskId,
     pub to: TaskId,
     pub arc: bool,
+    pub kind: EdgeKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,9 +422,21 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
         })
         .collect();
 
-    let edges = pairs
+    // Hold edges come after the groups and lanes are set: a hold never moves a card.
+    let mut kinds: Vec<(TaskId, TaskId, EdgeKind)> = pairs
         .iter()
-        .map(|(a, b)| {
+        .map(|(a, b)| (*a, *b, EdgeKind::Blocker))
+        .collect();
+    for t in &order {
+        for h in &t.held_for {
+            if slot.contains_key(h) && *h != t.id {
+                kinds.push((*h, t.id, EdgeKind::Hold));
+            }
+        }
+    }
+    let edges = kinds
+        .iter()
+        .map(|(a, b, kind)| {
             let (sa, sb) = (slot[a], slot[b]);
             let (lo, hi) = (sa.min(sb), sa.max(sb));
             let lane = lane_of[a];
@@ -392,6 +448,7 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
                 from: *a,
                 to: *b,
                 arc,
+                kind: *kind,
             }
         })
         .collect();
@@ -444,6 +501,7 @@ mod tests {
             stuck: None,
             text: String::new(),
             step: String::new(),
+            ..Default::default()
         }
     }
 
@@ -782,5 +840,76 @@ mod tests {
         assert!(g.edges.is_empty());
         let g = layout(&[other, mine], &[], NOW, WINDOW_MS);
         assert_eq!(g.edges.len(), 1);
+    }
+
+    fn held(id: u64, state: State, for_: &[u64]) -> GraphTask {
+        let mut x = t(id, state);
+        x.held_for = for_.iter().map(|b| TaskId(*b)).collect();
+        x
+    }
+
+    #[test]
+    fn a_queued_task_held_for_a_landing_task_gets_one_hold_edge() {
+        let g = lay(&[t(1, State::Landing), held(2, State::Queued, &[1])]);
+        assert_eq!(g.edges.len(), 1);
+        let e = g.edges[0];
+        assert_eq!((e.from.0, e.to.0, e.kind), (1, 2, EdgeKind::Hold));
+        assert_eq!(e.kind.name(), "hold");
+        assert_eq!(EdgeKind::Blocker.name(), "");
+    }
+
+    #[test]
+    fn a_hold_moves_no_card() {
+        // Two developing tasks between them, and a group elsewhere, so lanes are not trivial.
+        let mut a = t(1, State::Developing);
+        a.entered_ms = NOW - 8 * H;
+        let mut b = blocked(2, State::Developing, &[1]);
+        b.entered_ms = NOW - 7 * H;
+        let without = vec![t(5, State::Landing), a, b, t(6, State::Queued)];
+        let mut with = without.clone();
+        with[3].held_for = vec![TaskId(5), TaskId(2)];
+        let (g0, g1) = (lay(&without), lay(&with));
+        let place = |g: &Graph| -> Vec<(u64, u32, u32)> {
+            g.nodes.iter().map(|n| (n.id.0, n.slot, n.lane)).collect()
+        };
+        assert_eq!(place(&g0), place(&g1));
+        assert_eq!(g0.bands, g1.bands);
+        assert_eq!(g1.edges.len(), g0.edges.len() + 2);
+        assert!(g1
+            .edges
+            .iter()
+            .filter(|e| e.to.0 == 6)
+            .all(|e| e.kind == EdgeKind::Hold));
+    }
+
+    #[test]
+    fn a_hold_on_a_task_not_shown_gives_no_edge() {
+        let g = lay(&[
+            t(1, State::Landed),
+            held(2, State::Queued, &[1, 99]),
+            held(3, State::Queued, &[3]),
+        ]);
+        assert!(g.edges.is_empty());
+        // Another project's task, filtered out.
+        let mut other = t(4, State::Landing);
+        other.project = "q".into();
+        let g = layout(
+            &[other, held(5, State::Queued, &[4])],
+            &["p".into()],
+            NOW,
+            WINDOW_MS,
+        );
+        assert!(g.edges.is_empty());
+    }
+
+    #[test]
+    fn a_blocker_and_a_hold_give_two_edges_of_the_two_kinds() {
+        let mut x = held(3, State::Queued, &[2]);
+        x.blockers = vec![TaskId(1)];
+        let g = lay(&[t(1, State::Developing), t(2, State::Landing), x]);
+        let mut e: Vec<(u64, u64, EdgeKind)> =
+            g.edges.iter().map(|e| (e.from.0, e.to.0, e.kind)).collect();
+        e.sort_by_key(|x| x.0);
+        assert_eq!(e, vec![(1, 3, EdgeKind::Blocker), (2, 3, EdgeKind::Hold)]);
     }
 }

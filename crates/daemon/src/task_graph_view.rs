@@ -84,6 +84,8 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                     | State::NeedsAttention
             );
             let waiting = is_waiting(t);
+            // The file hold (s398) is read once, for both the words and the edge (#2253).
+            let mut held_for = vec![];
             let text = if !scoped {
                 String::new()
             } else if t.state == State::Failed {
@@ -95,7 +97,9 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                     "waits for your approval".to_string()
                 }
             } else if live && (waiting || t.state == State::Queued) {
-                one_line(&ctx.why_waiting(t))
+                let (why, hold) = ctx.why_waiting_held(t);
+                held_for.extend(hold);
+                one_line(&why)
             } else if live {
                 if t.step.is_empty() {
                     mason_store::state_name(t.state).to_string()
@@ -129,6 +133,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 stuck: stuck.get(&t.id.0).cloned(),
                 text,
                 step: t.step.clone(),
+                held_for,
             }
         })
         .collect();
@@ -137,9 +142,12 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
         .iter()
         .filter_map(|gt| {
             let t = ctx.w.tasks.get(&gt.id)?;
+            // A task held for another lists it too, so the panel does not say "Needs nothing"
+            // under "Waits for #N".
             let needs = t
                 .needed
                 .iter()
+                .chain(gt.held_for.iter().filter(|h| !t.needed.contains(*h)))
                 .map(|b| match ctx.w.tasks.get(b) {
                     None => GraphNeed {
                         id: b.0,
@@ -204,6 +212,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 from: e.from.0,
                 to: e.to.0,
                 arc: e.arc,
+                kind: e.kind.name().to_string(),
             })
             .collect(),
         zones: g

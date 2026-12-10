@@ -1128,6 +1128,9 @@ message GraphEdge {
   uint64 to = 2;
   // Draw as an arc above the lane: another card of the same lane lies between the two ends.
   bool arc = 3;
+  // What the edge stands for: empty for a blocker (`--after`), "hold" for a file hold (the
+  // `to` task waits for `from` because both change a file; it lapses by itself).
+  string kind = 4;
 }
 
 // A heading over a run of slots.
