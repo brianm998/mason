@@ -63,6 +63,10 @@ level = "unit"
         log = log.display()
     );
     if slow {
+        d = d.replace(
+            "\"crates/**\" = [\"cargo\"]",
+            "\"crates/**\" = [\"cargo\", \"slow\"]",
+        );
         d.push_str(&format!(
             "\n[suite.slow]\ncommand = \"sh narrow.sh {log} slow whole\"\ndev_command = \"sh narrow.sh {log} slow {{tests_for_change}}\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\ntimeout = \"3s\"\n",
             log = log.display()
@@ -298,9 +302,11 @@ fn a_parked_task_no_test_reads_leaves_only_the_red_test_to_run() {
     assert!(picks.is_empty(), "{all}");
     let n = notes(&w);
     assert!(
-        n.contains("re-check narrowed to the 1 red test(s) alone"),
+        n.contains("red test(s) alone: no test reads the parked tasks' 1 file(s)"),
         "{n}"
     );
+    // Each test group of the red round named the red test once.
+    assert!(n.contains("re-check narrowed to the "), "{n}");
 }
 
 #[test]
