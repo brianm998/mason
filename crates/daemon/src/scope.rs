@@ -160,9 +160,101 @@ fn run_group(template: &str, g: &str, both: &dyn Fn(&str, &str) -> String) -> St
     }
 }
 
-/// `template` with its `{packages}` or `{tests_for_change}` filled in. Several target groups
-/// become several commands, one after the other: all run, and the whole passes only if each
-/// does (`build`: they are chained, as a build that fails stops the rest).
+/// The packages of a plain whole-package group (`-p a`, `--package a -p b`, `--package=a`): one
+/// that names packages and nothing else, no target, kind flag or filter. `None` for any other.
+pub fn plain_packages(group: &str) -> Option<Vec<String>> {
+    let mut out = vec![];
+    let mut words = group.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "-p" || w == "--package" {
+            out.push(words.next()?.to_string());
+        } else if let Some(name) = w.strip_prefix("--package=").filter(|n| !n.is_empty()) {
+            out.push(name.to_string());
+        } else {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `groups` with every plain whole-package group folded into one `-p a -p b ...` group, where the
+/// first of them stood (decision 2086): each cargo invocation re-resolves and relinks, so N plain
+/// groups as N commands built N times what one command builds once. Groups with a target, kind
+/// flag or filter stay their own.
+pub fn fold_plain(groups: &[String]) -> Vec<String> {
+    let plain: Vec<Vec<String>> = groups.iter().filter_map(|g| plain_packages(g)).collect();
+    if plain.len() < 2 {
+        return groups.to_vec();
+    }
+    let mut names: Vec<String> = vec![];
+    for n in plain.into_iter().flatten() {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    let folded = flags(&names);
+    let mut out = vec![];
+    let mut placed = false;
+    for g in groups {
+        if plain_packages(g).is_none() {
+            out.push(g.clone());
+        } else if !placed {
+            out.push(folded.clone());
+            placed = true;
+        }
+    }
+    out
+}
+
+/// The packages the plain whole-package groups of `n` run, sorted and without repeats.
+pub fn whole_packages(n: &Narrow) -> BTreeSet<String> {
+    match n {
+        Narrow::Packages(p) => p.iter().cloned().collect(),
+        Narrow::Targets(t) => t
+            .iter()
+            .filter_map(|g| plain_packages(g))
+            .flatten()
+            .collect(),
+    }
+}
+
+/// The names of the workspace's member packages, from `cargo metadata --no-deps` output.
+pub fn member_names(meta: &Value) -> Option<BTreeSet<String>> {
+    let members: BTreeSet<&str> = meta["workspace_members"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let names: BTreeSet<String> = meta["packages"]
+        .as_array()?
+        .iter()
+        .filter(|p| members.contains(p["id"].as_str().unwrap_or_default()))
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// [`member_names`] of the workspace at `wt`; `None` when cargo cannot say.
+pub fn workspace_members(wt: &Path) -> Option<BTreeSet<String>> {
+    let out = std::process::Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
+        .current_dir(wt)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    member_names(&serde_json::from_slice(&out.stdout).ok()?)
+}
+
+/// `template` with its `{packages}` or `{tests_for_change}` filled in. Plain whole-package groups
+/// are folded into one first ([`fold_plain`]). Several target groups become several commands,
+/// one after the other: all run, and the whole passes only if each does (`build`: they are
+/// chained, as a build that fails stops the rest).
 pub fn expand(template: &str, n: &Narrow, build: bool) -> String {
     let both = |s: &str, v: &str| s.replace("{packages}", v).replace(TESTS_FOR_CHANGE, v);
     // The doc-test flag with `--no-run` is an error ("can't skip running doc tests"): a build
@@ -182,6 +274,14 @@ pub fn expand(template: &str, n: &Narrow, build: bool) -> String {
         } else {
             g.to_string()
         }
+    };
+    let folded;
+    let n = match n {
+        Narrow::Targets(t) => {
+            folded = Narrow::Targets(fold_plain(t));
+            &folded
+        }
+        p => p,
     };
     match n {
         Narrow::Packages(p) => both(template, &flags(p)),
@@ -672,6 +772,92 @@ mod tests {
         assert_eq!(
             expand("cargo test {tests_for_change} --no-fail-fast", &n, false),
             "cargo test -p a --test it --no-fail-fast -- m::"
+        );
+    }
+
+    #[test]
+    fn s2311_expand_folds_plain_package_groups_into_one_run() {
+        let n = Narrow::Targets(vec![
+            "-p a".into(),
+            "-p b".into(),
+            "-p d --test it -- x::".into(),
+            "-p c".into(),
+        ]);
+        let out = expand("cargo test {tests_for_change}", &n, false);
+        assert_eq!(
+            out,
+            "mason_narrow_rc=0; ( cargo test -p a -p b -p c ) || mason_narrow_rc=1; ( cargo test -p d --test it -- x:: ) || mason_narrow_rc=1; [ $mason_narrow_rc -eq 0 ]"
+        );
+        assert_eq!(out.matches("( cargo test").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn s2311_expand_build_folds_plain_package_groups_into_one_no_run() {
+        let n = Narrow::Targets(vec![
+            "-p a".into(),
+            "-p b".into(),
+            "-p d --test it -- x::".into(),
+            "-p c".into(),
+        ]);
+        let out = expand("cargo test {tests_for_change} --no-run", &n, true);
+        assert_eq!(
+            out,
+            "( cargo test -p a -p b -p c --no-run ) && ( cargo test -p d --test it --no-run )"
+        );
+        assert_eq!(out.matches("--no-run").count(), 2, "{out}");
+        // Only plain groups: one command, no chain.
+        let only = Narrow::Targets(vec!["-p a".into(), "-p b".into(), "-p a".into()]);
+        assert_eq!(
+            expand("cargo test {tests_for_change} --no-run", &only, true),
+            "cargo test -p a -p b --no-run"
+        );
+        assert_eq!(
+            expand("cargo test {tests_for_change}", &only, false),
+            "cargo test -p a -p b"
+        );
+    }
+
+    #[test]
+    fn s2311_only_name_only_groups_are_plain() {
+        assert_eq!(plain_packages("-p a"), Some(vec!["a".to_string()]));
+        assert_eq!(
+            plain_packages("--package a -p b --package=c"),
+            Some(vec!["a".into(), "b".into(), "c".into()])
+        );
+        for g in [
+            "-p a --lib",
+            "-p a --doc",
+            "-p a --test it",
+            "-p a -- x::",
+            "-p",
+            "",
+        ] {
+            assert_eq!(plain_packages(g), None, "{g}");
+        }
+        let groups: Vec<String> = vec!["-p a --lib".into(), "-p b".into()];
+        assert_eq!(
+            fold_plain(&groups),
+            groups,
+            "one plain group stays as it is"
+        );
+    }
+
+    #[test]
+    fn s2311_member_names_are_the_workspace_members() {
+        let meta = serde_json::json!({
+            "workspace_members": ["a 0.1.0 (path+file:///w/a)", "b 0.1.0 (path+file:///w/b)"],
+            "packages": [
+                {"id": "a 0.1.0 (path+file:///w/a)", "name": "a"},
+                {"id": "b 0.1.0 (path+file:///w/b)", "name": "b"},
+                {"id": "z 1.0.0 (registry)", "name": "z"}
+            ]
+        });
+        let names: Vec<String> = member_names(&meta).unwrap().into_iter().collect();
+        assert_eq!(names, vec!["a", "b"]);
+        let n = Narrow::Targets(vec!["-p a".into(), "-p b --lib".into(), "-p b".into()]);
+        assert_eq!(
+            whole_packages(&n).into_iter().collect::<Vec<_>>(),
+            vec!["a", "b"]
         );
     }
 
