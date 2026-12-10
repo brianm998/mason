@@ -11222,6 +11222,21 @@ mod narrowed_shard_tests {
     }
 
     #[test]
+    fn a_pick_with_a_bin_group_splits_and_says_so_when_long() {
+        let n = Narrow::Targets(vec![
+            "-p a --bin masond -- x:: y::".into(),
+            "-p b --lib".into(),
+        ]);
+        let m = std::collections::BTreeMap::from([
+            ("masond".to_string(), 20 * 60_000),
+            ("b".to_string(), 10 * 60_000),
+        ]);
+        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m));
+        assert!(cmd.expect("split").contains("x:: y::"));
+        assert!(note.expect("note").contains("over 15"));
+    }
+
+    #[test]
     fn a_filtered_pick_splits_only_when_its_recorded_time_is_over_the_threshold() {
         let filtered = Narrow::Targets(vec![
             "-p a --lib -- some::module".into(),
