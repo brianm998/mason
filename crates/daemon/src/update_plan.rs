@@ -726,6 +726,58 @@ pub fn note_failure(p: &mut PlanState, target: &str, err: &str, now: u64) {
     p.running = None;
 }
 
+/// Pure: an update to `target` went through (built and proven): no retry is owed any more.
+pub fn note_success(p: &mut PlanState, target: &str) {
+    if p.retry.as_ref().is_some_and(|r| r.target == target) {
+        p.retry = None;
+    }
+}
+
+/// Pure: a newer target than the one waiting to be retried was filed: the old retry is moot.
+pub fn note_newer_target(p: &mut PlanState, target: &str) {
+    if p.retry.as_ref().is_some_and(|r| r.target != target) {
+        p.retry = None;
+    }
+}
+
+/// How many environmental failures of one target before the owner is told: by then the backoff
+/// has reached 10 minutes and the host has been away for over 15 (#2197).
+pub const RETRY_ALERT_TRIES: u32 = 3;
+
+/// Pure: the owner alert for an update that keeps failing because a host or the network is
+/// away, as (key, kind, text). `next_at` renders the time of the next try.
+pub fn retry_alert(
+    retry: Option<&Retry>,
+    next_at: impl Fn(u64) -> String,
+) -> Option<(String, String, String)> {
+    let r = retry.filter(|r| r.tries >= RETRY_ALERT_TRIES)?;
+    let short = &r.target[..r.target.len().min(8)];
+    let why = if r.why.is_empty() {
+        "no reason given"
+    } else {
+        r.why.as_str()
+    };
+    Some((
+        format!("update-retry:{short}"),
+        "needs_you".to_string(),
+        format!(
+            "Self-update to {short} has failed {} times because something is away: {why}. \
+             The old build keeps running; next try at {}. Bring the host back (restart the \
+             relay, wake the machine) or run `mason update` by hand",
+            r.tries,
+            next_at(r.at_ms)
+        ),
+    ))
+}
+
+/// The update planner's owner alerts (#2197).
+pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
+    let p = lock(&d.update_plan);
+    retry_alert(p.retry.as_ref(), update::clock_at)
+        .into_iter()
+        .collect()
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1130,6 +1182,7 @@ pub fn found_newer(d: &Arc<Daemon>, cfg: &UpdateCfg, target: &str) {
     if held_back(p.failed.as_ref(), p.retry.as_ref(), target, now_ms()) {
         return;
     }
+    note_newer_target(&mut p, target);
     if priority == Priority::None {
         p.none_target = Some((target.to_string(), reasons.join("; ")));
         // What waits already carries the newer build's changes: it is built from the newer target.
@@ -1287,6 +1340,7 @@ fn run_planned(d: &Arc<Daemon>, cur: Pending) {
             return;
         }
     };
+    note_success(&mut lock(&d.update_plan), &cur.target);
     std::thread::sleep(std::time::Duration::from_millis(500));
     let cap = update::drain_cap(d);
     lock(&d.update_plan).draining = Some((target.clone(), now_ms() + cap.as_secs() * 1000));
@@ -1332,9 +1386,10 @@ pub fn status_lines(d: &Daemon, now: u64) -> Vec<String> {
     let mut out = vec![];
     if let Some(r) = &p.retry {
         out.push(format!(
-            "auto-update to {}: {}, trying again at {}",
+            "auto-update to {}: {} ({} tries), trying again at {}",
             &r.target[..r.target.len().min(8)],
             r.why,
+            r.tries,
             update::clock_at(r.at_ms)
         ));
     }
@@ -1435,6 +1490,67 @@ mod tests {
             t0 + 3_600_000
         ));
         assert!(!held_back(p.failed.as_ref(), p.retry.as_ref(), "bbb", t0));
+    }
+
+    fn at(ms: u64) -> String {
+        format!("t{ms}")
+    }
+
+    #[test]
+    fn update_retry_alert_after_three_tries_names_target_and_reason() {
+        let mut p = PlanState::default();
+        let t0 = 1_000_000u64;
+        let target = "5f01deb3f0123456";
+        for _ in 0..2 {
+            note_failure(&mut p, target, "try again later: marmot unreachable", t0);
+        }
+        assert_eq!(retry_alert(p.retry.as_ref(), at), None);
+        note_failure(&mut p, target, "try again later: marmot unreachable", t0);
+        let (key, kind, text) = retry_alert(p.retry.as_ref(), at).unwrap();
+        assert_eq!(key, "update-retry:5f01deb3");
+        assert_eq!(kind, "needs_you");
+        assert!(text.contains("5f01deb3"), "{text}");
+        assert!(text.contains("marmot unreachable"), "{text}");
+        assert!(text.contains("3 times"), "{text}");
+        assert!(text.contains(&format!("t{}", t0 + backoff_ms(3))), "{text}");
+    }
+
+    #[test]
+    fn update_retry_alert_clears_on_success_real_failure_or_newer_target() {
+        let t0 = 1_000_000u64;
+        let failing = |p: &mut PlanState| {
+            for _ in 0..3 {
+                note_failure(p, "aaaaaaaa11", "try again later: marmot unreachable", t0);
+            }
+            assert!(retry_alert(p.retry.as_ref(), at).is_some());
+        };
+        // A later success.
+        let mut p = PlanState::default();
+        failing(&mut p);
+        note_success(&mut p, "aaaaaaaa11");
+        assert_eq!(retry_alert(p.retry.as_ref(), at), None);
+        // A failure that is not environmental.
+        let mut p = PlanState::default();
+        failing(&mut p);
+        note_failure(&mut p, "aaaaaaaa11", "self-test failed", t0);
+        assert_eq!(retry_alert(p.retry.as_ref(), at), None);
+        // A newer target filed; filing the same target again keeps it.
+        let mut p = PlanState::default();
+        failing(&mut p);
+        note_newer_target(&mut p, "aaaaaaaa11");
+        assert!(retry_alert(p.retry.as_ref(), at).is_some());
+        note_newer_target(&mut p, "bbbbbbbb22");
+        assert_eq!(retry_alert(p.retry.as_ref(), at), None);
+        // A newer target failing environmentally starts its own count.
+        let mut p = PlanState::default();
+        failing(&mut p);
+        note_failure(
+            &mut p,
+            "bbbbbbbb22",
+            "try again later: marmot unreachable",
+            t0,
+        );
+        assert_eq!(retry_alert(p.retry.as_ref(), at), None);
     }
 
     #[test]
