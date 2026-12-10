@@ -338,6 +338,12 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 });
             }
         }
+        // An urgent task holding a GitHub pool unit: a full pool behind it is saturation (s2310).
+        if t.priority == Priority::Urgent {
+            if let Some(since) = crate::remote_runs::on_github_of(&d.cfg.hosts_dir(), t.id.0) {
+                x.pool_urgent.push((t.id.0, now.saturating_sub(since)));
+            }
+        }
         if let Some(r) = wait {
             let ms = if t.state.is_step() {
                 since_run
