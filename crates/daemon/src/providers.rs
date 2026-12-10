@@ -1050,6 +1050,28 @@ pub fn resolve_project_account(
             ));
         }
     }
+    // Each adapter after the preferred one (task 2195) needs an account to run on, and a pin
+    // would keep the proxy from ever using it.
+    let listed = agent.adapters();
+    for p in &listed[1..] {
+        if agent.account.is_some() {
+            return Err(format!(
+                "`agents` lists {} but `account` pins the project to one account; drop `account` (use `accounts` to narrow the choice)",
+                adapter_name(*p)
+            ));
+        }
+        let has = accounts.iter().any(|a| {
+            a.adapter == *p && (agent.accounts.is_empty() || agent.accounts.contains(&a.name))
+        });
+        if !has {
+            return Err(format!(
+                "`agents` lists {0} but no account{1} uses the {0} adapter: add `[provider.<name>]` with adapter = {2:?} to providers.toml",
+                adapter_name(*p),
+                if agent.accounts.is_empty() { "" } else { " of `accounts`" },
+                adapter_name(*p)
+            ));
+        }
+    }
     if let Some(p) = &agent.account {
         if !agent.accounts.is_empty() && !agent.accounts.contains(p) {
             return Err(format!(

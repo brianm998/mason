@@ -1553,7 +1553,7 @@ impl Daemon {
             resume_on: self
                 .chosen_account(t.id)
                 .filter(|a| self.accounts.iter().any(|x| &x.name == a)),
-            adapter: agent.provider,
+            adapters: agent.adapters(),
             pin: agent.account,
             allowed: agent.accounts,
             policy: self.llm_policy_for(t.project),
@@ -1604,6 +1604,7 @@ impl Daemon {
                         free: free.get(a.name.as_str()).copied().unwrap_or(0),
                         extra,
                         free_at,
+                        no_usage: crate::usage::reports_no_usage(a),
                         windows: if routed {
                             self.routing_windows_of(a, now_s)
                         } else {

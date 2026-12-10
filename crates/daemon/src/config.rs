@@ -1980,7 +1980,15 @@ impl Default for Provider {
 /// validator need to know nothing of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentCfg {
+    /// The project's preferred adapter: the first of `agents` (task 2195), or `provider`.
+    /// Everything outside the task flow that needs one adapter reads this.
     pub provider: Provider,
+    /// `agents` in the overlay: every adapter the project's steps may run on, preferred first.
+    /// Never empty in a parsed config; the single `provider` is a list of one.
+    pub agents: Vec<Provider>,
+    /// `agents_ack` in the overlay: acknowledgements of protections a listed adapter lacks
+    /// (`codex-without-guard-hook`).
+    pub agents_ack: Vec<String>,
     /// `account` in the overlay: a name from providers.toml.
     pub account: Option<String>,
     /// `accounts` in the overlay: the accounts the provider proxy may pick from; empty means
@@ -2016,17 +2024,108 @@ pub struct AgentCfg {
     pub llm_routing: Option<crate::proxy::Routing>,
 }
 
+impl AgentCfg {
+    /// The adapters the project's steps may run on, preferred first; the single provider when
+    /// the config was not parsed (a default one has no list).
+    pub fn adapters(&self) -> Vec<Provider> {
+        if self.agents.is_empty() {
+            vec![self.provider]
+        } else {
+            self.agents.clone()
+        }
+    }
+}
+
 /// The allowlist of a project that names no `network_hosts`: the model API and GitHub.
 pub fn default_network_hosts(provider: Provider) -> Vec<String> {
     let api = crate::adapter_registry::desc(provider).default_host;
     vec![api.into(), "github.com".into()]
 }
 
+/// What `agents` and `agents_ack` of the project file say (task 2195): the adapters its steps
+/// may run on, preferred first, and the acknowledgements. A lone `provider` stays valid and is a
+/// list of one. Refused: an empty or repeated list, an unknown adapter, `provider` disagreeing
+/// with the first entry, and any later entry whose adapter lacks the command guard hook (a
+/// Claude step runs under MASON's guard, such a step only under its sandbox) without the
+/// acknowledgement `<adapter>-without-guard-hook`.
+fn parse_agents(
+    id: &str,
+    doc: &DocumentMut,
+    provider: Option<Provider>,
+) -> Result<(Vec<Provider>, Vec<String>), String> {
+    let ack: Vec<String> = match doc.get("agents_ack") {
+        None => vec![],
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| format!("{id}: `agents_ack` is a list of acknowledgements"))?
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(String::from)
+                    .ok_or_else(|| format!("{id}: `agents_ack` holds acknowledgements (strings)"))
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let Some(item) = doc.get("agents") else {
+        return Ok((vec![provider.unwrap_or_default()], ack));
+    };
+    let list = item.as_array().ok_or_else(|| {
+        format!(
+            "{id}: `agents` is a list of adapters: {}",
+            crate::adapter_registry::names_text()
+        )
+    })?;
+    let mut agents: Vec<Provider> = vec![];
+    for x in list {
+        let name = x.as_str().ok_or_else(|| {
+            format!(
+                "{id}: `agents` holds adapter names (strings): {}",
+                crate::adapter_registry::names_text()
+            )
+        })?;
+        let p = crate::adapter_registry::lookup(name).ok_or_else(|| {
+            format!(
+                "{id}: `agents` names {name:?}, an adapter that is not registered; the adapters are {}",
+                crate::adapter_registry::names_text()
+            )
+        })?;
+        if agents.contains(&p) {
+            return Err(format!("{id}: `agents` lists {name:?} twice"));
+        }
+        agents.push(p);
+    }
+    if agents.is_empty() {
+        return Err(format!(
+            "{id}: `agents` is empty; list at least one adapter"
+        ));
+    }
+    if let Some(p) = provider {
+        if p != agents[0] {
+            return Err(format!(
+                "{id}: `provider` is {} but `agents` starts with {}; the first of `agents` is the preferred adapter, so drop `provider` or make them agree",
+                p.name(),
+                agents[0].name()
+            ));
+        }
+    }
+    for p in &agents[1..] {
+        let caps = (crate::adapter_registry::desc(*p).bare)().capabilities();
+        let key = format!("{}-without-guard-hook", p.name());
+        if !caps.guard_hook && !ack.contains(&key) {
+            return Err(format!(
+                "{id}: `agents` lists {0}, whose steps run without MASON's command guard hook (only the {0} sandbox guards them); add `agents_ack = [\"{key}\"]` to accept that for this project",
+                p.name()
+            ));
+        }
+    }
+    Ok((agents, ack))
+}
+
 /// `network` and `network_hosts` of the project file.
 fn parse_network(
     id: &str,
     doc: &DocumentMut,
-    provider: Provider,
+    agents: &[Provider],
     sandbox: mason_adapters::sandbox::SandboxKind,
 ) -> Result<Option<Vec<String>>, String> {
     let hosts: Option<Vec<String>> = match doc.get("network_hosts") {
@@ -2055,9 +2154,18 @@ fn parse_network(
                     "{id}: `network = \"allowlist\"` needs `sandbox = \"sandbox-exec\"` (nothing else enforces it yet)"
                 ));
             }
-            Ok(Some(
-                hosts.unwrap_or_else(|| default_network_hosts(provider)),
-            ))
+            Ok(Some(hosts.unwrap_or_else(|| {
+                // Every listed adapter's model API, then GitHub once.
+                let mut v: Vec<String> = vec![];
+                for p in agents {
+                    for h in default_network_hosts(*p) {
+                        if !v.contains(&h) {
+                            v.push(h);
+                        }
+                    }
+                }
+                v
+            })))
         }
         Some(_) => Err(format!("{id}: `network` is `none` or `allowlist`")),
     }
@@ -2105,6 +2213,8 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
             )
         })?,
     };
+    let (agents, agents_ack) = parse_agents(id, doc, chosen.is_some().then_some(provider))?;
+    let provider = agents[0];
     let account = match doc.get("account") {
         None => None,
         Some(v) => Some(
@@ -2202,11 +2312,14 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
             mason_adapters::sandbox::SandboxKind::parse(&v).map_err(|e| format!("{id}: {e}"))?
         }
     };
+    let network_allow = parse_network(id, doc, &agents, sandbox)?;
     Ok(AgentCfg {
+        agents,
+        agents_ack,
         develop_attempts,
         llm_policy,
         llm_routing,
-        network_allow: parse_network(id, doc, provider, sandbox)?,
+        network_allow,
         user_skills_off: parse_user_skills_off(id, doc)?,
         provider,
         escalate_model,
@@ -3167,6 +3280,48 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
 }
 
 impl ProjectCfg {
+    /// One line per adapter the project's steps may run on, preferred first, saying which
+    /// protections its steps run under (task 2195). For `mason doctor` and `mason project show`.
+    pub fn agents_report(&self) -> Vec<String> {
+        let a = self.agent();
+        let sandbox = match a.sandbox {
+            mason_adapters::sandbox::SandboxKind::None => "no OS sandbox".to_string(),
+            k => format!("OS sandbox {k:?}"),
+        };
+        let egress = if a.network_allow.is_some() {
+            "egress allowlist on"
+        } else {
+            "egress open"
+        };
+        a.adapters()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let caps = (crate::adapter_registry::desc(*p).bare)().capabilities();
+                let hook = if caps.guard_hook {
+                    "command guard hook".to_string()
+                } else {
+                    let key = format!("{}-without-guard-hook", p.name());
+                    if a.agents_ack.contains(&key) {
+                        format!("no command guard hook (accepted by agents_ack {key:?})")
+                    } else {
+                        "no command guard hook".to_string()
+                    }
+                };
+                let read_only = if caps.read_only_mode {
+                    "read-only mode"
+                } else {
+                    "no read-only mode"
+                };
+                format!(
+                    "{}{}: {hook}; {read_only}; {sandbox}; {egress}",
+                    p.name(),
+                    if i == 0 { " (preferred)" } else { "" }
+                )
+            })
+            .collect()
+    }
+
     /// Provider, retry ladder and sandbox, from the overlay.
     pub fn agent(&self) -> AgentCfg {
         self.overlay_text
@@ -3822,6 +3977,60 @@ mod tests {
             (p.cont_after, p.kill_after),
             (Duration::from_secs(600), Duration::from_secs(1800))
         );
+    }
+
+    fn agents_of(extra: &str) -> Result<AgentCfg, String> {
+        parse_agent("p", &extra.parse::<DocumentMut>().unwrap())
+    }
+
+    #[test]
+    fn agents_is_a_list_of_adapters_preferred_first_and_one_provider_is_a_list_of_one() {
+        let a = agents_of("").unwrap();
+        assert_eq!(
+            (a.provider, a.adapters()),
+            (Provider::Claude, vec![Provider::Claude])
+        );
+        let a = agents_of("provider = \"codex\"").unwrap();
+        assert_eq!(a.adapters(), vec![Provider::Codex]);
+        let a = agents_of(
+            "agents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]",
+        )
+        .unwrap();
+        assert_eq!(a.provider, Provider::Claude);
+        assert_eq!(a.adapters(), vec![Provider::Claude, Provider::Codex]);
+        // A provider that agrees with the first entry is fine; the preferred one needs no ack.
+        let a = agents_of("provider = \"codex\"\nagents = [\"codex\", \"claude\"]").unwrap();
+        assert_eq!(a.provider, Provider::Codex);
+    }
+
+    #[test]
+    fn agents_refuses_what_cannot_run() {
+        let e = agents_of("agents = [\"claude\", \"nosuch\"]").unwrap_err();
+        assert!(e.contains("nosuch") && e.contains("not registered"), "{e}");
+        let e = agents_of("agents = []").unwrap_err();
+        assert!(e.contains("empty"), "{e}");
+        let e = agents_of("agents = \"claude\"").unwrap_err();
+        assert!(e.contains("list"), "{e}");
+        let e = agents_of("agents = [\"claude\", \"claude\"]").unwrap_err();
+        assert!(e.contains("twice"), "{e}");
+        let e = agents_of("provider = \"codex\"\nagents = [\"claude\"]").unwrap_err();
+        assert!(e.contains("preferred"), "{e}");
+        // Codex has no command guard hook: it needs the project's acknowledgement.
+        let e = agents_of("agents = [\"claude\", \"codex\"]").unwrap_err();
+        assert!(e.contains("codex-without-guard-hook"), "{e}");
+    }
+
+    #[test]
+    fn the_default_allowlist_names_every_listed_adapters_api_host_once() {
+        let a = agents_of(
+            "sandbox = \"sandbox-exec\"\nnetwork = \"allowlist\"\nagents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]",
+        )
+        .unwrap();
+        let hosts = a.network_allow.unwrap();
+        for p in [Provider::Claude, Provider::Codex] {
+            assert!(hosts.contains(&crate::adapter_registry::desc(p).default_host.to_string()));
+        }
+        assert_eq!(hosts.iter().filter(|h| *h == "github.com").count(), 1);
     }
 
     #[test]
