@@ -29,6 +29,7 @@ pub mod blamejudge;
 pub mod blockers;
 pub mod buildfeed;
 mod cargo_targets;
+pub mod challenge;
 pub mod checkcmd;
 pub mod ci_schedule;
 pub mod ci_watch;
