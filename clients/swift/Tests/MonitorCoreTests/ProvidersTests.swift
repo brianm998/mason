@@ -173,7 +173,7 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(c.label, "Work Claude")
         XCTAssertEqual(c.level, .extra)
         XCTAssertEqual(c.level.tone, .caution)
-        XCTAssertEqual(ProviderLevel.notLoggedIn.tone, .attention)
+        XCTAssertEqual(ProviderLevel.notLoggedIn.tone, .error)
     }
 
     func testUsageSubscriptionWithAndWithoutPercent() {
