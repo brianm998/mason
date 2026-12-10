@@ -21,3 +21,6 @@ that: the api-budget, usage and scheduling tests and the s56 exit test waited fo
 
 Rejected: writing the run-time choice back into `daemon.toml` (the file is the owner's, and the
 daemon does not edit it elsewhere).
+
+Renamed by decision 2004 (task 2187): `spending` is now fiscal restraint, written
+`fiscal-restraint`; the old name still reads.

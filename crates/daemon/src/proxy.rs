@@ -15,26 +15,34 @@ use crate::config::Provider;
 use crate::providers::{Account, Billing, Overage, Tier};
 use std::collections::BTreeMap;
 
-/// What the owner values (task 1642): `spending` never starts a session that costs extra money
-/// and waits for a free provider instead; `speed` uses every account when work is waiting.
+/// What the owner values (task 1642): fiscal restraint (`fiscal-restraint`) never starts a
+/// session that costs extra money and waits for a free account instead; `speed` uses every
+/// account when work is waiting, including ones that bill extra. Called `spending` before task
+/// 2187; [`Policy::parse`] still reads that name and `fiscal_restraint`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
     #[default]
-    Spending,
+    FiscalRestraint,
     Speed,
 }
 
 impl Policy {
     pub fn name(self) -> &'static str {
         match self {
-            Policy::Spending => "spending",
+            Policy::FiscalRestraint => "fiscal-restraint",
             Policy::Speed => "speed",
         }
     }
+    /// The policy a name means. Besides [`Policy::name`], `spending` (the name before task
+    /// 2187, still in older daemon.toml, project files, recorded interventions and clients) and
+    /// `fiscal_restraint` read as fiscal restraint.
     pub fn parse(s: &str) -> Option<Policy> {
-        [Policy::Spending, Policy::Speed]
-            .into_iter()
-            .find(|p| p.name() == s)
+        match s {
+            "spending" | "fiscal_restraint" => Some(Policy::FiscalRestraint),
+            _ => [Policy::FiscalRestraint, Policy::Speed]
+                .into_iter()
+                .find(|p| p.name() == s),
+        }
     }
 }
 
@@ -51,7 +59,7 @@ pub fn costs_extra(a: &Account, past_limit: bool) -> bool {
     }
 }
 
-const SPENDING_SKIP: &str = "spending policy: the next session costs extra";
+const RESTRAINT_SKIP: &str = "fiscal restraint: the next session costs extra";
 const FREE_AT: &str = " | free at ";
 
 /// What the daemon knows of one account right now.
@@ -152,7 +160,7 @@ pub fn wait_sentence(skipped: &[(String, String)]) -> String {
             !w.starts_with("the project is pinned") && !w.starts_with("not in the project")
         })
         .collect();
-    if relevant.iter().any(|(_, w)| w.starts_with(SPENDING_SKIP)) {
+    if relevant.iter().any(|(_, w)| w.starts_with(RESTRAINT_SKIP)) {
         let next = relevant.iter().find(|(_, w)| {
             ["held:", "paused:", "full:"]
                 .iter()
@@ -161,11 +169,11 @@ pub fn wait_sentence(skipped: &[(String, String)]) -> String {
         return match next {
             Some((name, w)) => match w.rsplit_once(FREE_AT) {
                 Some((_, at)) => {
-                    format!("waiting: spending policy, next free account {name} at {at}")
+                    format!("waiting: fiscal restraint, next free account {name} at {at}")
                 }
-                None => format!("waiting: spending policy, next free account {name}"),
+                None => format!("waiting: fiscal restraint, next free account {name}"),
             },
-            None => "waiting: spending policy, no free account".into(),
+            None => "waiting: fiscal restraint, no free account".into(),
         };
     }
     if let [(_, why)] = relevant.as_slice() {
@@ -268,8 +276,8 @@ fn skip_reason(
     }
     // A project pinned to this account is the owner's own choice of it, not the proxy's:
     // the policy only decides among accounts the proxy may pick.
-    if st.extra && req.policy == Policy::Spending && req.pin.as_deref() != Some(&a.name) {
-        return Some(SPENDING_SKIP.into());
+    if st.extra && req.policy == Policy::FiscalRestraint && req.pin.as_deref() != Some(&a.name) {
+        return Some(RESTRAINT_SKIP.into());
     }
     None
 }
@@ -353,7 +361,7 @@ mod tests {
             adapter: Provider::Claude,
             pin: None,
             allowed: vec![],
-            policy: Policy::Spending,
+            policy: Policy::FiscalRestraint,
         }
     }
 
@@ -535,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn spending_skips_an_account_that_costs_extra_and_speed_uses_it() {
+    fn fiscal_restraint_skips_an_account_that_costs_extra_and_speed_uses_it() {
         let accts = mixed();
         let mut s = free(&["sub", "api"]);
         s.get_mut("api").unwrap().extra = true;
@@ -546,7 +554,7 @@ mod tests {
         assert_eq!(c.account(), None);
         assert_eq!(
             wait_sentence(c.skipped()),
-            "waiting: spending policy, next free account sub at 14:00"
+            "waiting: fiscal restraint, next free account sub at 14:00"
         );
         r.policy = Policy::Speed;
         assert_eq!(select(&accts, &s, &r).account(), Some("api"));
@@ -556,18 +564,18 @@ mod tests {
     }
 
     #[test]
-    fn spending_with_nothing_else_says_no_free_account() {
+    fn fiscal_restraint_with_nothing_else_says_no_free_account() {
         let mut s = free(&["api"]);
         s.get_mut("api").unwrap().extra = true;
         let c = select(&mixed()[1..], &s, &req());
         assert_eq!(
             wait_sentence(c.skipped()),
-            "waiting: spending policy, no free account"
+            "waiting: fiscal restraint, no free account"
         );
     }
 
     #[test]
-    fn a_project_pinned_to_an_api_account_uses_it_under_spending() {
+    fn a_project_pinned_to_an_api_account_uses_it_under_fiscal_restraint() {
         let mut s = free(&["sub", "api"]);
         s.get_mut("api").unwrap().extra = true;
         let mut r = req();
@@ -578,9 +586,22 @@ mod tests {
     #[test]
     fn policy_names_round_trip() {
         assert_eq!(Policy::parse("speed"), Some(Policy::Speed));
-        assert_eq!(Policy::parse("spending"), Some(Policy::Spending));
+        assert_eq!(
+            Policy::parse("fiscal-restraint"),
+            Some(Policy::FiscalRestraint)
+        );
+        assert_eq!(Policy::FiscalRestraint.name(), "fiscal-restraint");
         assert_eq!(Policy::parse("fast"), None);
-        assert_eq!(Policy::default(), Policy::Spending);
+        assert_eq!(Policy::default(), Policy::FiscalRestraint);
+    }
+
+    #[test]
+    fn the_old_name_spending_and_the_underscore_spelling_read_as_fiscal_restraint() {
+        assert_eq!(Policy::parse("spending"), Some(Policy::FiscalRestraint));
+        assert_eq!(
+            Policy::parse("fiscal_restraint"),
+            Some(Policy::FiscalRestraint)
+        );
     }
 
     #[test]

@@ -158,7 +158,7 @@ pub static KEYS: &[K] = &[
     k(
         "llm_policy",
         "models",
-        Choice(&["spending", "speed"]),
+        Choice(&["fiscal-restraint", "speed"]),
         "null",
         Plain,
         Step,
@@ -1251,6 +1251,13 @@ fn to_item(k: &K, path: &str, v: &Value) -> Result<Item, Refused> {
         }
         Ty::Choice(c) => {
             let s = v.as_str().unwrap_or_default();
+            // An older client may still send the policy's old name `spending` (task 2187): the
+            // file always gets the current name.
+            if path == "llm_policy" {
+                if let Some(p) = crate::proxy::Policy::parse(s) {
+                    return Ok(value(p.name()));
+                }
+            }
             if !c.contains(&s) {
                 return Err(bad(format!("`{path}` is one of {}", c.join(", "))));
             }
@@ -1509,4 +1516,21 @@ pub fn touches_overlay(set: &Map<String, Value>) -> bool {
             || k == "build"
             || k == "max_test_rounds"
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_the_llm_policy_writes_fiscal_restraint_whatever_spelling_comes_in() {
+        let k = find("llm_policy").unwrap();
+        for name in ["spending", "fiscal-restraint", "fiscal_restraint"] {
+            let item = to_item(k, "llm_policy", &json!(name)).unwrap();
+            assert_eq!(item.as_str(), Some("fiscal-restraint"), "{name}");
+        }
+        let item = to_item(k, "llm_policy", &json!("speed")).unwrap();
+        assert_eq!(item.as_str(), Some("speed"));
+        assert!(to_item(k, "llm_policy", &json!("fast")).is_err());
+    }
 }

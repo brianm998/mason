@@ -171,7 +171,16 @@ public enum ProviderCards {
         r.account.isEmpty || accounts < 2 ? nil : r.account
     }
 
-    public static func otherPolicy(_ p: String) -> String { p == "speed" ? "spending" : "speed" }
+
+    /// The policy the switch turns to: `speed` <-> `fiscal-restraint`. A daemon from before task
+    /// 2187 says `spending`, the old name of fiscal restraint.
+    public static func otherPolicy(_ p: String) -> String {
+        switch p {
+        case "speed": return "fiscal-restraint"
+        case "fiscal-restraint", "fiscal_restraint", "spending": return "speed"
+        default: return "speed"
+        }
+    }
 }
 
 /// What `GET /providers/adapters` says of one adapter.

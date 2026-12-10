@@ -132,4 +132,10 @@ final class ProvidersTests: XCTestCase {
         r.account = ""
         XCTAssertNil(ProviderCards.accountLabel(r, accounts: 2))
     }
+
+    func testOtherPolicySwitchesBetweenSpeedAndFiscalRestraint() {
+        XCTAssertEqual(ProviderCards.otherPolicy("speed"), "fiscal-restraint")
+        XCTAssertEqual(ProviderCards.otherPolicy("fiscal-restraint"), "speed")
+        XCTAssertEqual(ProviderCards.otherPolicy("spending"), "speed")
+    }
 }

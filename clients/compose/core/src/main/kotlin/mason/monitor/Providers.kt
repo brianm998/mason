@@ -172,7 +172,15 @@ object ProviderCards {
         ProviderWaitRow(r.id, r.title, w.substring(start.length, end), w)
     }
 
-    fun otherPolicy(p: String): String = if (p == "speed") "spending" else "speed"
+    /**
+     * The policy the switch turns to: `speed` <-> `fiscal-restraint`. A daemon from before task
+     * 2187 says `spending`, the old name of fiscal restraint.
+     */
+    fun otherPolicy(p: String): String = when (p) {
+        "speed" -> "fiscal-restraint"
+        "fiscal-restraint", "fiscal_restraint", "spending" -> "speed"
+        else -> "speed"
+    }
 }
 
 /** What `GET /providers/adapters` says of one adapter. */

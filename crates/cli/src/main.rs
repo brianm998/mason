@@ -253,7 +253,9 @@ mason: command-line client for the MASON pipeline
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
-  mason llm policy [speed|spending]   show or set the spend policy: speed uses every account, spending never starts a session that costs extra
+  mason llm policy [speed|fiscal-restraint]   show or set the spend policy: fiscal-restraint never starts a session that costs
+                                      extra money, tasks wait for a free account; speed uses every account when work waits,
+                                      including ones that bill extra
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
@@ -2072,7 +2074,7 @@ fn main() {
         }
         "llm" => {
             if a.pos().as_deref() != Some("policy") {
-                die("usage: mason llm policy [speed|spending]");
+                die("usage: mason llm policy [speed|fiscal-restraint]");
             }
             let want = a.pos();
             finish(&a);
@@ -2081,14 +2083,25 @@ fn main() {
                     let r = or_die(d.call("GET", "/llm/policy", None));
                     println!("{}", r["policy"].as_str().unwrap_or("?"));
                 }
-                Some(p) if p == "speed" || p == "spending" => {
+                // `spending` is the policy's old name (task 2187); what is sent is the new one.
+                Some(p)
+                    if matches!(
+                        p.as_str(),
+                        "speed" | "fiscal-restraint" | "fiscal_restraint" | "spending"
+                    ) =>
+                {
+                    let p = if p == "speed" {
+                        "speed"
+                    } else {
+                        "fiscal-restraint"
+                    };
                     let by = std::env::var("MASON_AS")
                         .or_else(|_| std::env::var("USER"))
                         .unwrap_or_default();
                     or_die(d.call("POST", "/llm/policy", Some(&json!({"policy": p, "by": by}))));
                     println!("LLM policy is now {p}; the next admission uses it.");
                 }
-                Some(_) => die("usage: mason llm policy [speed|spending]"),
+                Some(_) => die("usage: mason llm policy [speed|fiscal-restraint]"),
             }
         }
         "lan" => {

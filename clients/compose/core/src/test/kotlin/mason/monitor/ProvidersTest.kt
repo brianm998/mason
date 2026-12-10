@@ -155,4 +155,10 @@ class ProvidersTest {
         assertEquals("Account: claude", ProviderServing.pageLine(TaskRow(id = 3, account = "claude")))
         assertNull(ProviderServing.pageLine(TaskRow(id = 3)))
     }
+
+    @Test fun otherPolicySwitchesBetweenSpeedAndFiscalRestraint() {
+        assertEquals("fiscal-restraint", ProviderCards.otherPolicy("speed"))
+        assertEquals("speed", ProviderCards.otherPolicy("fiscal-restraint"))
+        assertEquals("speed", ProviderCards.otherPolicy("spending"))
+    }
 }
