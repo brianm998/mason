@@ -6,6 +6,7 @@ import mason.v1.LandingView
 import mason.v1.FreezeLine
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
+import mason.v1.TaskLanding
 
 /** Plain logic of the Landing page's cards (#1570): order, the Waiting card, widths, the split and the planned groups. */
 object LandingCards {
@@ -70,6 +71,66 @@ object LandingCards {
     fun dragged(width: Double, dx: Double, leftEdge: Boolean): Double = clampWidth(if (leftEdge) width - dx else width + dx)
 
     fun widthKey(project: String) = "landing.card.width.$project"
+
+    // ---- task cards (#2223, the Compose port of #2220) ----
+    /** The width of a project card's drag strip, each side. */
+    const val EDGE_WIDTH = 8.0
+
+    /** The width a task card gets inside a project card: the card's width less its padding twice. */
+    fun innerWidth(cardWidth: Double, padding: Double): Double = maxOf(0.0, cardWidth - 2 * padding)
+
+    /**
+     * The task card size a project card's inner width gives: under 260 dp M, 260-339 L, 340-439 XL,
+     * 440 and up XXL. Widening the card shows more on each task card; there is no '-' or '+'.
+     */
+    fun taskCardSize(innerWidth: Double): TaskCardSize = when {
+        !innerWidth.isFinite() -> TaskCardSize.M
+        innerWidth >= 440 -> TaskCardSize.XXL
+        innerWidth >= 340 -> TaskCardSize.XL
+        innerWidth >= 260 -> TaskCardSize.L
+        else -> TaskCardSize.M
+    }
+
+    /**
+     * What a landing item's card says: the daemon's row when it sent one, else the item's own key, title
+     * and status (in a batch runs, queued waits).
+     */
+    fun taskContent(i: TaskLanding): TaskCardContent {
+        val row = i.row
+        val c = if (row != null) TaskCardContent.of(row) else TaskCardContent()
+        return c.copy(
+            id = if (c.id == 0L) i.task else c.id,
+            key = c.key.ifEmpty { i.key.ifEmpty { "#${i.task}" } },
+            title = c.title.ifEmpty { i.title },
+            project = c.project.ifEmpty { i.project },
+            status = if (row != null) c.status else if (i.status == "in_batch") "running" else "waiting",
+        )
+    }
+
+    /** The accessory line under a card: its standing in the batch, or its place in the queue and why. Empty when the item says neither. */
+    fun extras(i: TaskLanding): String = when {
+        i.status == "in_batch" -> i.standing
+        i.position > 0 -> if (i.why.isEmpty()) "queued #${i.position}" else "queued #${i.position}, ${i.why}"
+        else -> i.why
+    }
+
+    /** The card's item for a task, or one made from the id alone (a member or planned task the items lack). */
+    fun item(c: ProjectLanding, task: Long): TaskLanding =
+        c.items.firstOrNull { it.task == task } ?: TaskLanding(task = task, key = "#$task", project = c.project)
+
+    /** The members of a batch, in the batch's order: its member list when it has one, else the items in it. */
+    fun members(c: ProjectLanding, b: BatchLine): List<TaskLanding> =
+        if (b.members.isNotEmpty()) {
+            b.members.map { m -> item(c, m.task).let { if (m.standing.isNotEmpty()) it.copy(standing = m.standing) else it } }
+        } else {
+            c.items.filter { it.batch == b.id }
+        }
+
+    /** Queued tasks in no planned group, in queue order: the card's "Queued" list. */
+    fun unplanned(c: ProjectLanding): List<TaskLanding> {
+        val planned = c.planned.flatMap { it.tasks }.toSet()
+        return c.items.filter { it.status != "in_batch" && it.task !in planned }.sortedBy { it.position }
+    }
 
     // ---- split ----
     class Segment(val label: String, val tasks: List<Long>)
