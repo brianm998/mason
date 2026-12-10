@@ -23,6 +23,8 @@ public struct GraphHoverPanel: Equatable, Sendable {
     public let statusText: String
     public let tone: GraphTone
     public let needs: [Need]
+    /// The health badge, led with in the panel (#2209); nil when the task has none.
+    public let badge: TaskBadgeStyle?
 
     /// What the panel says when there is no need.
     public static let needsNothing = "Needs nothing"
@@ -34,6 +36,7 @@ public struct GraphHoverPanel: Equatable, Sendable {
         tone = GraphTone(status: n.status)
         statusWord = GraphHoverPanel.word(tone)
         statusText = n.statusText
+        badge = TaskBadgeStyle(n.hasBadge ? n.badge : nil)
         needs = n.needs.map { d in
             Need(id: d.id, line: d.title.isEmpty ? d.key : "\(d.key) \(d.title)", state: d.state)
         }

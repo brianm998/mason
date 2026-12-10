@@ -272,6 +272,10 @@ struct RowView: View, Equatable {
                     HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
                         Text(row.key).font(theme.body(.semibold)).linkLook().fixedSize()
                         Text(row.title).font(theme.body()).linkLook().lineLimit(2)
+                        if let b = TaskBadgeStyle(row.hasBadge ? row.badge : nil) {
+                            TaskBadgeView(style: b, diameter: 14)
+                                .accessibilityIdentifier("row:\(row.id):badge")
+                        }
                     }
                     Text("\(row.project), \(activity)")
                         .font(theme.small()).foregroundStyle(theme.muted).lineLimit(2)
@@ -322,7 +326,8 @@ struct RowView: View, Equatable {
         .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacingSmall + 1)
         .background(selected ? theme.accent.opacity(0.18) : Color.clear)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(row.key) \(row.title), \(row.project), \(row.state)")
+        .accessibilityLabel("\(row.key) \(row.title), \(row.project), \(row.state)"
+            + (TaskBadgeStyle(row.hasBadge ? row.badge : nil).map { ", " + $0.spoken } ?? ""))
         .accessibilityIdentifier("row:\(row.state):\(row.id)")
     }
 
