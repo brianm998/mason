@@ -32,6 +32,29 @@ public struct GraphEdgePath: Equatable, Sendable {
     /// The two outer corners of the arrowhead (its tip is `end`).
     public var wingA: CGPoint
     public var wingB: CGPoint
+    /// The daemon's edge kind: empty for a blocker, `hold` for a file hold (#2253).
+    public var kind: String = ""
+
+    /// A file hold: the waiting task holds back until the other lands, and the hold lapses by
+    /// itself, so it is drawn dashed rather than as a dependency.
+    public var isHold: Bool { kind == GraphEdgeKind.hold }
+}
+
+/// The edge kinds the daemon sends in `GraphEdge.kind`.
+public enum GraphEdgeKind {
+    /// A blocker: the waiting task needs the other.
+    public static let blocker = ""
+    /// A file hold: the waiting task waits for the other to land because both change a file.
+    public static let hold = "hold"
+}
+
+/// A segment of the Home strip: centre to centre, with the edge's kind.
+public struct GraphStripSegment: Equatable, Sendable {
+    public var from: CGPoint
+    public var to: CGPoint
+    public var kind: String
+
+    public var isHold: Bool { kind == GraphEdgeKind.hold }
 }
 
 /// The geometry of the task graph, from the daemon's `slot`, `lane` and `arc`: no layout decision
@@ -317,7 +340,9 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         for n in view.nodes { rects[n.id] = cardRect(n) }
         return view.edges.compactMap { e in
             guard let a = rects[e.from], let b = rects[e.to] else { return nil }
-            return edge(from: a, to: b, arc: e.arc)
+            var path = edge(from: a, to: b, arc: e.arc)
+            path.kind = e.kind
+            return path
         }
     }
 }
@@ -363,12 +388,13 @@ public struct TaskGraphStrip: Equatable, Sendable {
     public func rect(_ n: Mason_V1_GraphNode) -> CGRect { rect(slot: Int(n.slot), lane: Int(n.lane)) }
 
     /// Thin edges: a segment between the two rects' centres (an arc is a straight segment here).
-    public func segments(of view: TaskGraphView) -> [(CGPoint, CGPoint)] {
+    public func segments(of view: TaskGraphView) -> [GraphStripSegment] {
         var rects: [UInt64: CGRect] = [:]
         for n in view.nodes { rects[n.id] = rect(n) }
         return view.edges.compactMap { e in
             guard let a = rects[e.from], let b = rects[e.to] else { return nil }
-            return (CGPoint(x: a.midX, y: a.midY), CGPoint(x: b.midX, y: b.midY))
+            return GraphStripSegment(
+                from: CGPoint(x: a.midX, y: a.midY), to: CGPoint(x: b.midX, y: b.midY), kind: e.kind)
         }
     }
 }
