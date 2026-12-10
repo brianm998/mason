@@ -23,6 +23,7 @@ type = "test"
 category = "testing"
 suites = ["fast", "bad", "other", "late"]
 on_red = "develop"
+max_rounds = 1
 next = "land"
 
 [step.land]
