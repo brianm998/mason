@@ -282,11 +282,13 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             title,
             checklist,
             blockers,
+            body,
         } => {
             w.n(project.0)
                 .s(title)
                 .ids(blockers)
-                .list(&owner_action::items_to_fields(checklist));
+                .list(&owner_action::items_to_fields(checklist))
+                .s(body); // last, so logs written before bodies existed still decode
             "owner_action_filed"
         }
         OwnerActionTicked { task, item } => {
@@ -782,6 +784,7 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
                 owner_action::items_from_fields(&f)
                     .ok_or_else(|| CodecError("bad owner action checklist".into()))?
             },
+            body: r.opt_s()?,
         },
         "owner_action_ticked" => OwnerActionTicked {
             task: t(&mut r)?,
@@ -1213,6 +1216,7 @@ mod tests {
                     verify: nasty.into(),
                 }],
                 blockers: vec![TaskId(2)],
+                body: nasty.into(),
             },
             OwnerActionTicked {
                 task: t,
@@ -1711,6 +1715,30 @@ mod tests {
             }
             e => panic!("{e:?}"),
         }
+    }
+
+    /// An `owner_action_filed` written before the body field (#2249) still decodes, with an
+    /// empty body.
+    #[test]
+    fn an_owner_action_filed_payload_from_before_bodies_still_decodes() {
+        let k = EventKind::OwnerActionFiled {
+            project: ProjectId(1),
+            title: "keys".into(),
+            checklist: vec![owner_action::ActionItem {
+                name: "A".into(),
+                scope: owner_action::ActionScope::Manual,
+                how: "h".into(),
+                encode: String::new(),
+                verify: String::new(),
+            }],
+            blockers: vec![],
+            body: String::new(),
+        };
+        let (kind, payload) = encode(&k);
+        let old = payload
+            .strip_suffix('\t')
+            .expect("the empty body is the last field");
+        assert_eq!(decode(kind, old).unwrap(), k);
     }
 
     #[test]

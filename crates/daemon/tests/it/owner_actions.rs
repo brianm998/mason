@@ -113,7 +113,15 @@ fn items(names: &[&str]) -> Value {
 
 fn file(w: &W, names: &[&str]) -> TaskId {
     let list = owneraction::parse_checklist(&items(names)).unwrap();
-    owneraction::file(&w.d, w.pid, "add the secrets", list, vec![]).unwrap()
+    owneraction::file(
+        &w.d,
+        w.pid,
+        "add the secrets",
+        "The release needs them.",
+        list,
+        vec![],
+    )
+    .unwrap()
 }
 
 fn post(d: &Arc<mason_daemon::Daemon>, who: &str, path: &str, body: Value) -> (u16, Value) {
@@ -199,8 +207,9 @@ fn a_403_is_cant_verify_until_the_owner_ticks_and_a_readable_missing_item_cannot
     w.fake.lock().unwrap().status = 403;
     assert!(owneraction::recheck_all(&w.d).is_empty());
     let world_now = w.d.world().unwrap();
-    let v = owneraction::view(&world_now, t, &world_now.owner_actions[&t]);
+    let v = owneraction::view(&w.d, &world_now, t, &world_now.owner_actions[&t]);
     assert_eq!(v[0]["ticked"], false);
+    assert_eq!(v[0]["status"], "cant_verify", "{v}");
     owneraction::tick(&w.d, t, "A").unwrap();
     assert_eq!(open_items(&w, t), 1);
     assert_eq!(task_of(&w.d, t).state, State::Queued);
@@ -245,7 +254,8 @@ fn without_a_token_in_the_registration_only_ticks_close_the_task() {
 fn only_the_owner_files_or_ticks_and_a_value_is_refused() {
     let w = world(true);
     let owner = w.d.cfg.owner_names[0].clone();
-    let body = json!({"project": "scratch", "title": "keys", "owner_action": items(&["A"])});
+    let body = json!({"project": "scratch", "title": "keys", "summary": "The release needs it.",
+        "owner_action": items(&["A"])});
     for who in ["", "an-agent", "outside"] {
         let (code, _) = post(&w.d, who, "/tasks", body.clone());
         assert_eq!(code, 403, "{who:?}");
@@ -255,7 +265,7 @@ fn only_the_owner_files_or_ticks_and_a_value_is_refused() {
     assert_eq!(code, 200, "{v}");
     let t = TaskId(v["task"].as_u64().unwrap());
     // An item that carries a value is refused.
-    let with_value = json!({"project": "scratch", "title": "keys",
+    let with_value = json!({"project": "scratch", "title": "keys", "summary": "s",
         "owner_action": [{"name": "A", "scope": "repo", "how": "h", "value": "hunter2"}]});
     let (code, v) = post(&w.d, &owner, "/tasks", with_value);
     assert_eq!(code, 400, "{v}");

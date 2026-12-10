@@ -236,6 +236,39 @@ mod tests {
         );
     }
 
+    /// An owner-action checklist (#2249) is field 31 of the task page and round-trips through
+    /// both encodings.
+    #[test]
+    fn owner_action_items_are_field_31_of_the_task_page() {
+        let detail = TaskDetailView {
+            owner_action: vec![OwnerActionItem {
+                name: "KEY".into(),
+                scope: "manual".into(),
+                status: "cant_verify".into(),
+                tick_command: "mason task tick 3 KEY".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = prost::Message::encode_to_vec(&detail);
+        assert_eq!(
+            <TaskDetailView as prost::Message>::decode(&bytes[..]).unwrap(),
+            detail
+        );
+        let json = serde_json::to_vec(&detail).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<TaskDetailView>(&json).unwrap(),
+            detail
+        );
+        assert_eq!(
+            &prost::Message::encode_to_vec(&TaskDetailView {
+                owner_action: vec![OwnerActionItem::default()],
+                ..Default::default()
+            })[..],
+            [0xfa, 0x01, 0x00]
+        );
+    }
+
     /// The task health badge (#2206) round-trips through both encodings on a row and a graph
     /// node, and a client that never heard of it skips it.
     #[test]

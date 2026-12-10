@@ -209,7 +209,7 @@ Write the plan as one message to the owner first: the trains, each contract item
 will file, in dependency order. File only after the owner says yes (a card: "File these N tasks?").
 
 File with the `file_task` tool: `kind` `code` for a task an agent does in the repository, `kind`
-`owner_action` for what only the owner can do (with a `checklist`). Rules:
+`owner_action` for what only the owner can do (with a `summary` and a `checklist`). Rules:
 
 - **One concern per task**, sized for one develop session. Typical code tasks:
   1. `.mason/release.toml` for the train(s) (a protected file: the task says so, and it waits for the owner's
@@ -222,15 +222,22 @@ File with the `file_task` tool: `kind` `code` for a task an agent does in the re
   4. Step markers and exit codes in a script-based train (C6, C7, C8).
   5. The first **dry run** (`mason release start {project} --dry-run`: no tag, no draft, no uploads) and then
      the first real release, owner-watched.
-- **Owner tasks** (`kind` `owner_action`): one checklist item per secret or variable. Each item says, exactly:
+- **Owner tasks** (`kind` `owner_action`): a `summary` and one checklist item per secret, variable or step
+  by hand. A filing without a summary is refused.
+  - `summary`: one paragraph on what these items unlock (which train, which release step) and why only the
+    owner can do them. It opens the task's body; MASON adds below it how to mark each item done
+    (`mason task tick <id> <NAME>`), whether it can check the items itself, and every item.
   - `name`: the secret or variable name, and `scope`: `repo` (a repository secret), `var` (a repository
-    variable) or `env:<name>` (an environment secret of that environment);
+    variable), `env:<name>` (an environment secret of that environment), or `manual` for a step that is not
+    a secret or variable ("publish the draft on GitHub", "approve the TestFlight build"), with a short name;
   - `how`: how to obtain the value, step by step (which website, which role is needed, which menu), and where
-    to put it (`gh secret set NAME` or Settings → Secrets and variables → Actions);
+    to put it (`gh secret set NAME` or Settings → Secrets and variables → Actions); for `manual`, what to do;
   - `encode`: how to encode it (for example `base64 -i cert.p12 | pbcopy`);
-  - `verify`: how MASON checks it: `mason release secrets {project}` shows each name as present or missing,
-    and the task closes itself when every name it lists is present.
-  Never put a value in an item.
+  - `verify`: how the owner can tell it worked. MASON looks names up only through the project's
+    `[services.secrets]` token; without one, or before `.mason/release.toml` exists (`mason release secrets
+    {project}` needs it), the owner's tick is the only check, so do not point `verify` at a command that cannot
+    work yet. A `manual` item is never looked up: only the owner's tick marks it done.
+  Never put a value in an item or in the summary.
 - **Dependencies**: owner tasks block the first real release, not the code tasks. Code tasks that edit the same
   file wait on each other (`after`).
 - **No duplicates**: the OPEN TASKS block at the end of this message lists the project's open tasks. A gap
