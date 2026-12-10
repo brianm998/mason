@@ -24,7 +24,8 @@ if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_
   (cd clients/swift && swift test --filter MasonMascotTests)
   bash scripts/bundle-monitor.sh "$out/app"
   mv clients/swift/.build "$out/moved-build"
-  trap 'mv "$out/moved-build" clients/swift/.build 2>/dev/null || true; rm -rf "$out"' EXIT
-  "$out/app/MASON.app/Contents/MacOS/MasonMonitor" --mascot-check
+  # The bundle leaves the Launch Services database with the scratch directory (decision 2008).
+  trap 'if [ -d "$out/moved-build" ]; then mv "$out/moved-build" clients/swift/.build; fi; bash scripts/tests/lsunregister.sh "$out/app/MASON.app"; rm -rf "$out"' EXIT
+  MASON_MONITOR_NO_URL_CLAIM=1 "$out/app/MASON.app/Contents/MacOS/MasonMonitor" --mascot-check
 fi
 echo "s96 OK"

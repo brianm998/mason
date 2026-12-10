@@ -38,9 +38,22 @@ final class Session: ObservableObject {
             }
         }
         activity.hold()
+        Self.claimURLScheme()
         MainThreadWatchdog.shared.start()
         pulse = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak model] _ in
             Task { @MainActor in model?.pulse() }
+        }
+    }
+
+    /// Make this bundle the `mason://` handler when another one is (URLSchemeClaim). Off the main
+    /// thread: Launch Services reads its database from disk. Skipped under XCTest, with
+    /// `MASON_MONITOR_NO_URL_CLAIM=1`, and for a bare executable.
+    static func claimURLScheme() {
+        let own = Bundle.main.bundleURL
+        let id = Bundle.main.bundleIdentifier
+        DispatchQueue.global(qos: .utility).async {
+            let outcome = URLSchemeClaim.atLaunch(own: own, services: { URLSchemeClaim.system(bundleID: id) })
+            if let line = URLSchemeClaim.logLine(outcome, own: own) { NSLog("%@", line) }
         }
     }
 

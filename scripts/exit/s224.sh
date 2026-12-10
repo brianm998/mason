@@ -10,7 +10,9 @@ if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v sw
 fi
 out=$(mktemp -d /tmp/mason-s224.XXXXXX); mnt="$out/mnt"; mkdir "$mnt"
 cleanup() { hdiutil detach -quiet "$mnt" 2>/dev/null || true; rm -rf "$out"; }
-trap cleanup EXIT
+# The staged and mounted bundles leave the Launch Services database too (decision 2008).
+unregister_and_clean() { bash scripts/tests/lsunregister.sh "$mnt/MASON.app" "$out/dmg-stage/MASON.app"; cleanup; }
+trap unregister_and_clean EXIT
 bash scripts/package/macos-dmg.sh "$out" | tail -1
 version=$(bash -c 'awk "/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/[\" ]/,\"\"); sub(/^version=/,\"\"); print; exit}" Cargo.toml')
 dmg="$out/MASON-$version-macos.dmg"
