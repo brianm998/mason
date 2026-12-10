@@ -126,7 +126,7 @@ pub fn is_no_result(reason: &str) -> bool {
 // ---- metrics ------------------------------------------------------------------------------
 
 /// Every metric a finding may name.
-pub const METRICS: [&str; 10] = [
+pub const METRICS: [&str; 11] = [
     "retry_loop_rate",
     "no_result_rate",
     "repeat_failure_rate",
