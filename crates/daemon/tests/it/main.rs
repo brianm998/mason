@@ -266,6 +266,7 @@ mod update_finished_build;
 mod update_gap;
 mod update_release;
 mod usage;
+mod usage_resumed;
 mod version_flag;
 mod waits_snapshot;
 mod weakening_answer;

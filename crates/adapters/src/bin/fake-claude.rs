@@ -263,6 +263,19 @@ fn main() {
     let linger = turn
         .iter()
         .find_map(|a| a.get("linger_after_result_ms").and_then(Value::as_u64));
+    // `{"cost": {"usd": 6.0, "input": 1000, "output": 2000}}`: the figures this run's result
+    // reports in place of the stand-ins (task 2182).
+    let mut cost: Option<Value> = None;
+    let figures = |cost: &Option<Value>, is_error: bool| {
+        let c = cost.clone().unwrap_or(Value::Null);
+        (
+            c["usd"].as_f64().unwrap_or(0.001),
+            c["input"].as_u64().unwrap_or(4),
+            c["output"]
+                .as_u64()
+                .unwrap_or(if is_error { 0 } else { 50 }),
+        )
+    };
     for a in turn {
         if !inited
             && a.get("init").is_none()
@@ -411,15 +424,18 @@ fn main() {
             eprintln!("{s}");
         } else if let Some(code) = a.get("exit").and_then(Value::as_i64) {
             std::process::exit(code as i32);
+        } else if let Some(c) = a.get("cost") {
+            cost = Some(c.clone());
         } else if let Some(r) = a.get("result") {
             let is_error = r["is_error"].as_bool().unwrap_or(false);
+            // A refused session (login, limit, outage) produced no output.
+            let (usd, input, output) = figures(&cost, is_error);
             out(
                 &json!({"type": "result", "subtype": "success", "is_error": is_error, "duration_ms": 1,
                 "num_turns": 1, "result": r["text"], "api_error_status": r["api_error_status"],
-                "session_id": sid, "total_cost_usd": 0.001,
-                // A refused session (login, limit, outage) produced no output.
-                "usage": {"input_tokens": 4, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 2000,
-                    "output_tokens": if is_error { 0 } else { 50 }}}),
+                "session_id": sid, "total_cost_usd": usd,
+                "usage": {"input_tokens": input, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 2000,
+                    "output_tokens": output}}),
             );
             finished = true;
         }
@@ -428,10 +444,11 @@ fn main() {
         if !inited {
             init(&sid);
         }
+        let (usd, input, output) = figures(&cost, false);
         out(
             &json!({"type": "result", "subtype": "success", "is_error": false, "duration_ms": 1, "num_turns": 1,
-            "result": "done", "api_error_status": null, "session_id": sid, "total_cost_usd": 0.001,
-            "usage": {"input_tokens": 4, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 2000, "output_tokens": 50}}),
+            "result": "done", "api_error_status": null, "session_id": sid, "total_cost_usd": usd,
+            "usage": {"input_tokens": input, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 2000, "output_tokens": output}}),
         );
     }
     if let Some(ms) = linger {
