@@ -798,27 +798,86 @@ struct LandingCardFrame<Content: View>: View {
         .frame(width: CGFloat(w))
         .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
-        .overlay(alignment: .leading) { edge(sign: -1, id: "left") }
-        .overlay(alignment: .trailing) { edge(sign: 1, id: "right") }
+        .overlay(alignment: .leading) { edge(sign: -1, id: "left", grip: false) }
+        .overlay(alignment: .trailing) { edge(sign: 1, id: "right", grip: true) }
         .accessibilityIdentifier("landing-card:\(key)")
+        .environment(\.landingInnerWidth, LandingCards.innerWidth(cardWidth: w, padding: Double(theme.spacing)))
     }
 
-    private func edge(sign: Double, id: String) -> some View {
-        Color.clear.frame(width: 8).contentShape(Rectangle())
+    /// A drag strip. The right one draws a grip line like the sidebar divider and, on touch,
+    /// reaches the minimum touch target; the left one stays invisible as before.
+    private func edge(sign: Double, id: String, grip: Bool) -> some View {
+        Color.clear.frame(width: 8)
+            .overlay(alignment: .trailing) {
+                if grip {
+                    Rectangle().fill(theme.muted.opacity(0.6)).frame(width: 2)
+                        .padding(.vertical, 12).padding(.trailing, 2)
+                        .accessibilityIdentifier("landing-card:\(key):grip")
+                }
+            }
+            #if !canImport(AppKit)
+            .overlay(alignment: .trailing) {
+                if grip { Color.clear.frame(width: CGFloat(PlatformFeatures.minTouchTarget)).contentShape(Rectangle()).gesture(drag(sign)) }
+            }
+            #endif
+            .contentShape(Rectangle())
             #if canImport(AppKit)
             .onHover { over in if over { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
             #endif
-            .gesture(DragGesture(minimumDistance: 1)
-                .onChanged { v in
-                    let s = start ?? (width ?? model.landingCardWidth(key))
-                    start = s
-                    width = LandingCards.clampWidth(s + sign * Double(v.translation.width))
-                }
-                .onEnded { _ in
-                    if let w = width { model.setLandingCardWidth(w, for: key) }
-                    start = nil
-                })
+            .gesture(drag(sign))
             .accessibilityIdentifier("landing-card:\(key):\(id)-edge")
+    }
+
+    private func drag(_ sign: Double) -> some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { v in
+                let s = start ?? (width ?? model.landingCardWidth(key))
+                start = s
+                width = LandingCards.clampWidth(s + sign * Double(v.translation.width))
+            }
+            .onEnded { _ in
+                if let w = width { model.setLandingCardWidth(w, for: key) }
+                start = nil
+            }
+    }
+}
+
+/// The inner width of the project card a view sits in (nil outside one: Home's list).
+private struct LandingInnerWidthKey: EnvironmentKey { static let defaultValue: Double? = nil }
+extension EnvironmentValues {
+    var landingInnerWidth: Double? {
+        get { self[LandingInnerWidthKey.self] }
+        set { self[LandingInnerWidthKey.self] = newValue }
+    }
+}
+
+/// One task of the Landing page as a task card: fluid width, its extras (standing, place and
+/// why, Land now) in the accessory slot.
+struct LandingTaskCard: View {
+    let model: MonitorModel
+    let item: Mason_V1_TaskLanding
+    /// Overrides the item's own standing (a batch member's, from the batch line).
+    var standing: String? = nil
+    var size: TaskCardSize? = nil
+    @Environment(\.theme) private var theme
+    @Environment(\.landingInnerWidth) private var inner
+
+    var body: some View {
+        let w = inner ?? 260
+        let sz = size ?? LandingCards.taskCardSize(innerWidth: w)
+        var it = item
+        if let standing { it.standing = standing }
+        return card(it, size: sz, width: w)
+    }
+
+    private func card(_ it: Mason_V1_TaskLanding, size sz: TaskCardSize, width w: Double) -> some View {
+        let extra = LandingCards.extras(it)
+        return TaskCard(content: LandingCards.taskContent(it), size: sz, width: CGFloat(w), model: model,
+                        open: { model.go(.task($0)) },
+                        accessory: AnyView(VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                            if !extra.isEmpty { Text(extra).font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true) }
+                            LandNowButton(model: model, target: .task(item.task), shown: model.canLandNow(item))
+                        }))
     }
 }
 
@@ -844,8 +903,11 @@ struct ProjectLandingCard: View {
     let card: Mason_V1_ProjectLanding
     @Environment(\.theme) private var theme
 
-    private func title(_ task: UInt64) -> String {
-        card.items.first { $0.task == task }.map { "\($0.key) \($0.title)" } ?? "#\(task)"
+    /// The card's item for a task, or one made from the id alone (a member the items lack).
+    private func item(_ task: UInt64) -> Mason_V1_TaskLanding {
+        card.items.first { $0.task == task } ?? {
+            var i = Mason_V1_TaskLanding(); i.task = task; i.key = "#\(task)"; i.project = card.project; return i
+        }()
     }
 
     var body: some View {
@@ -919,16 +981,14 @@ struct ProjectLandingCard: View {
             let split = LandingCards.splitBranches(b)
             if split.isEmpty {
                 ForEach(b.members, id: \.task) { m in
-                    TaskLink(title: "\(title(m.task)): \(m.standing)", font: theme.body()) { model.go(.task(m.task)) }
+                    LandingTaskCard(model: model, item: item(m.task), standing: m.standing)
                 }
             } else {
                 ForEach(split, id: \.label) { br in
                     Text(br.label).font(theme.small(.semibold))
                         .foregroundStyle(br.kind == "parked" ? theme.attention : theme.muted)
                     ForEach(br.tasks, id: \.self) { t in
-                        TaskLink(title: "\(title(t))\(b.members.first { $0.task == t }.map { ": \($0.standing)" } ?? "")",
-                                 font: theme.body()) { model.go(.task(t)) }
-                            .padding(.leading, theme.spacingLarge)
+                        LandingTaskCard(model: model, item: item(t), standing: b.members.first { $0.task == t }?.standing)
                     }
                 }
             }
@@ -943,12 +1003,7 @@ struct ProjectLandingCard: View {
                 Text("\(g.heading) · \(g.size) · \(g.why)").font(theme.body(.semibold))
                 if !g.starts.isEmpty { Text("Starts: \(g.starts)").font(theme.small()).foregroundStyle(theme.muted) }
                 ForEach(g.tasks, id: \.self) { t in
-                    HStack(spacing: theme.spacing) {
-                        TaskLink(title: title(t), font: theme.body()) { model.go(.task(t)) }
-                        if let i = card.items.first(where: { $0.task == t }) {
-                            LandNowButton(model: model, target: .task(t), shown: model.canLandNow(i))
-                        }
-                    }
+                    LandingTaskCard(model: model, item: item(t))
                 }
             }
         }
@@ -956,7 +1011,7 @@ struct ProjectLandingCard: View {
         if !rest.isEmpty {
             Text("Queued").font(theme.body(.semibold))
             ForEach(rest, id: \.task) { i in
-                TaskLink(title: landingItemText(i), font: theme.body()) { model.go(.task(i.task)) }
+                LandingTaskCard(model: model, item: i)
             }
         }
     }
@@ -1227,28 +1282,19 @@ struct LandingItems: View {
                             Text(why).font(theme.body()).foregroundStyle(batchSeverityColor(grp.header?.severity ?? "", theme))
                         }
                         ForEach(grp.members, id: \.task) { i in
-                            HStack(spacing: theme.spacing) {
-                                TaskLink(title: landingItemText(i), font: theme.body()) { model.go(.task(i.task)) }
-                                LandNowButton(model: model, target: .task(i.task), shown: model.canLandNow(i))
-                            }
+                            LandingTaskCard(model: model, item: i, size: .s)
                         }
                         .padding(.leading, theme.spacingLarge)
                     }
                 }
                 ForEach(layout.loose, id: \.task) { i in
-                    HStack(spacing: theme.spacing) {
-                        TaskLink(title: landingItemText(i), font: theme.body()) { model.go(.task(i.task)) }
-                        LandNowButton(model: model, target: .task(i.task), shown: model.canLandNow(i))
-                    }
+                    LandingTaskCard(model: model, item: i, size: .s)
                 }
             }
             if !g.queued.isEmpty {
                 Text("Queued").font(theme.body()).foregroundStyle(theme.muted)
                 ForEach(g.queued, id: \.task) { i in
-                    HStack(spacing: theme.spacing) {
-                        TaskLink(title: landingItemText(i), font: theme.body()) { model.go(.task(i.task)) }
-                        LandNowButton(model: model, target: .task(i.task), shown: model.canLandNow(i))
-                    }
+                    LandingTaskCard(model: model, item: i, size: .s)
                 }
                 .padding(.leading, theme.spacingLarge)
             }
