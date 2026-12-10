@@ -4754,8 +4754,10 @@ impl Runner {
         let (local, stopped) = self.without_stopped(def, local);
         let mut notes = stopped;
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
+        let mut sized: Vec<crate::batch_progress::SuitePlan> = vec![];
         let mut not_run = vec![];
-        let narrowed = self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run);
+        let narrowed =
+            self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run, &mut sized);
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
         let reuse = narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
@@ -4780,8 +4782,21 @@ impl Runner {
                 }
             };
             let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // For the batch header's expected totals only (s1444).
-            crate::batch_progress::note_whole(&format!("{prefix}-{n}"), reuse);
+            // For the batch header's expected totals only (s1444, #2258): a suite landing did not
+            // narrow runs whole.
+            let plans: Vec<crate::batch_progress::SuitePlan> = local
+                .iter()
+                .map(|name| {
+                    sized.iter().find(|p| p.suite == *name).cloned().unwrap_or(
+                        crate::batch_progress::SuitePlan {
+                            suite: name.clone(),
+                            whole: true,
+                            expected: None,
+                        },
+                    )
+                })
+                .collect();
+            crate::batch_progress::note_run(&self.d.store, &format!("{prefix}-{n}"), &plans);
             let stop = std::sync::atomic::AtomicBool::new(false);
             let mut r = std::thread::scope(|sc| {
                 sc.spawn(|| self.mirror(&stop));
@@ -4825,6 +4840,7 @@ impl Runner {
     /// (a note says why), or no suite of `local` narrows. A suite whose pick is everything stays
     /// whole, with the reason in a note. Every rung of the red ladder runs through here, so a
     /// bisect step narrows to the union of its own subset.
+    #[allow(clippy::too_many_arguments)]
     fn narrowed_def(
         &self,
         def: &mason_definition::Definition,
@@ -4833,6 +4849,7 @@ impl Runner {
         base: &str,
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
+        sized: &mut Vec<crate::batch_progress::SuitePlan>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
         // Narrowing is driven by the changed files and the measured coverage alone; the last
@@ -4857,11 +4874,22 @@ impl Runner {
                 &extra,
                 medians.as_ref(),
             ) {
-                Ok((s, note)) => {
+                Ok((s, note, groups)) => {
                     if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
                         *slot = s;
                         any = true;
                         notes.push(note);
+                        // About how many tests the pick runs, for the batch header (#2258).
+                        sized.push(crate::batch_progress::SuitePlan {
+                            suite: name.clone(),
+                            whole: false,
+                            expected: crate::batch_progress::narrowed_expected(
+                                &self.d.store,
+                                &self.project().id,
+                                &suite.name,
+                                &groups,
+                            ),
+                        });
                     }
                 }
                 Err(why) if why.starts_with(crate::suites::BATCH_NOT_RUN) => {
