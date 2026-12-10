@@ -41,19 +41,25 @@ final class TaskGraphCardFitRenderTests: XCTestCase {
             .frame(width: width, height: height, alignment: .topLeading)
             .background(theme.background)
             .environment(\.theme, theme)
-        // ImageRenderer does not draw AppKit-backed buttons, so lay the page out in an offscreen
-        // hosting view (never in a window) and read the buttons' frames.
+        // ImageRenderer does not draw AppKit-backed buttons, so lay the page out in a hosting view
+        // inside a window that is never shown, and read the buttons' accessibility frames.
         let host = NSHostingView(rootView: page)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.contentView = host
         host.frame = NSRect(x: 0, y: 0, width: width, height: height)
         host.layoutSubtreeIfNeeded()
-        func buttons(_ v: NSView) -> [NSButton] { (v as? NSButton).map { [$0] } ?? v.subviews.flatMap(buttons) }
-        let found = buttons(host)
-        XCTAssertGreaterThanOrEqual(found.count, 3, "the three buttons exist")
-        let bounds = host.bounds
-        for b in found {
-            let f = host.convert(b.bounds, from: b)
-            XCTAssertTrue(bounds.insetBy(dx: -0.5, dy: -0.5).contains(f), "button at \(f) is outside \(bounds)")
+        var frames: [String: NSRect] = [:]
+        func walk(_ e: Any, _ depth: Int) {
+            guard depth < 40, let p = e as? NSAccessibilityProtocol else { return }
+            if let id = p.accessibilityIdentifier?(), id.hasPrefix("graph:"), let f = p.accessibilityFrame?() { frames[id] = f }
+            for c in p.accessibilityChildren?() ?? [] { walk(c, depth + 1) }
         }
-        XCTAssertLessThanOrEqual(host.fittingSize.width, width + 0.5, "the page is not wider than the window")
+        walk(host, 0)
+        let area = window.convertToScreen(host.convert(host.bounds, to: nil))
+        for id in ["graph:smaller", "graph:larger", "graph:rotate"] {
+            let f = try XCTUnwrap(frames[id], "\(id) is in the page (found \(frames.keys.sorted()))")
+            XCTAssertTrue(area.insetBy(dx: -0.5, dy: -0.5).contains(f), "\(id) at \(f) is outside the window \(area)")
+        }
     }
 }

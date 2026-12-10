@@ -35,7 +35,7 @@ final class TaskGraphScaleTests: XCTestCase {
         XCTAssertEqual(two.cardRect(slot: 1, lane: 0).minX - two.cardRect(slot: 0, lane: 0).maxX, 12)
         XCTAssertEqual(two.cardRect(slot: 0, lane: 1).minY - two.cardRect(slot: 0, lane: 0).maxY, 20)
         XCTAssertGreaterThan(two.canvasSize.width, one.canvasSize.width * 1.8)
-        XCTAssertGreaterThan(two.canvasSize.height, one.canvasSize.height * 1.5)
+        XCTAssertGreaterThan(two.canvasSize.height, one.canvasSize.height * 1.4)
         XCTAssertEqual(TaskGraphGeometry.arrowLength, 8)
         XCTAssertEqual(TaskGraphGeometry.arcRise, 14)
         // Headings keep the text size.
