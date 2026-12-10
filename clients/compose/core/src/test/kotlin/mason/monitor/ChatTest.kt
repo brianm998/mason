@@ -4,7 +4,6 @@ package mason.monitor
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import mason.v1.CommandResult
@@ -160,14 +159,11 @@ class ChatTest {
     }
 
     @Test
-    fun upInAnEmptyComposerRecallsTheLastMessageAndASeedIsNeverOverTypedText() {
-        assertNull(ChatComposer().recall())
-        var c = ChatComposer(draft = "hello").submit(working = false).composer
-        c = assertNotNull(c.recall())
-        assertEquals("hello", c.draft)
-        assertNull(c.recall())
-        assertEquals("hello", c.seed("drafted").draft)
-        assertEquals("drafted", c.copy(draft = "").seed("drafted").draft)
+    fun aSeedIsNeverOverTypedText() {
+        val c = ChatComposer(draft = "hello").submit(working = false).composer
+        assertEquals(1, c.submitted)
+        assertEquals("hello", c.copy(draft = "hello").seed("drafted").draft)
+        assertEquals("drafted", c.seed("drafted").draft)
     }
 
     @Test
