@@ -168,7 +168,7 @@ fn a_filing_selfguard_refuses_is_refused_and_no_task_is_made() {
 }
 
 #[test]
-fn a_setup_filing_is_not_held_to_the_weeks_allowance_for_agents() {
+fn a_setup_filing_is_not_held_to_the_weeks_allowance_or_the_step_limit_for_agents() {
     let gate = tempfile::tempdir().unwrap();
     let gate_file = gate.path().join("go");
     let hold =
@@ -177,7 +177,7 @@ fn a_setup_filing_is_not_held_to_the_weeks_allowance_for_agents() {
         "true",
         json!({"steps": {"release-setup": [[{"say": "ready"}]], "explore": [hold]}}),
     );
-    s.write_project("scratch", "true", "[self]\nper_week = 1\n");
+    s.write_project("scratch", "true", "[self]\nper_week = 1\nmax_steps = 1\n");
     let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
     // An agent has filed this week's whole allowance.
     file_task_as(
@@ -191,6 +191,12 @@ fn a_setup_filing_is_not_held_to_the_weeks_allowance_for_agents() {
     let pid = d.project_id_by_name("scratch").unwrap();
     let e = mason_daemon::selfguard::check_filing_as(&d, pid, TrustSource::OwnerAgent).unwrap_err();
     assert!(e.contains("filed this week"), "{e}");
+    // ...and once its explore step starts, the period's agent steps are at the limit too,
+    // which holds the health session's filings.
+    wait_for("the agent task's explore step counts", 120, || {
+        mason_daemon::selfguard::check_filing_health(&d, pid)
+            .is_err_and(|e| e.contains("agent steps"))
+    });
     let sid = sid_of(&rs::start(&d, "scratch", "brian").unwrap());
     wait_idle(&d, sid);
     let before = d.world().unwrap().tasks.len();
