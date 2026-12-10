@@ -81,7 +81,33 @@ private fun ProvidersHeader(model: MonitorModel) {
                 }
             }
         }
+        if (model.providerRouting.isNotEmpty()) RoutingPicker(model)
         if (model.canAct) Pill("+", modifier = Modifier.testTag("providers:add")) { model.openAddProvider() }
+    }
+}
+
+/** "Routing: <mode>" with hover help; owners who can act get a menu of the four modes, each with its help. */
+@Composable
+internal fun RoutingPicker(model: MonitorModel) {
+    val theme = LocalTheme.current
+    var open by remember { mutableStateOf(false) }
+    val mode = model.providerRouting
+    HoverHelp(ProviderRouting.help(mode)) {
+        Text(ProviderRouting.header(mode), style = theme.body(), modifier = Modifier.testTag("providers:routing"))
+    }
+    if (model.canAct) Box {
+        Pill("Change", modifier = Modifier.testTag("providers:routing-pick")) { open = true }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            ProviderRouting.modes.forEach { m ->
+                HoverHelp(ProviderRouting.help(m)) {
+                    DropdownMenuItem(
+                        text = { Text(ProviderRouting.title(m) + if (m == mode) "  ✓" else "") },
+                        modifier = Modifier.testTag("providers:routing-option:$m"),
+                        onClick = { open = false; if (m != mode) model.switchProviderRouting(m) },
+                    )
+                }
+            }
+        }
     }
 }
 
