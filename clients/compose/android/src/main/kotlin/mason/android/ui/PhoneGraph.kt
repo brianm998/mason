@@ -91,9 +91,9 @@ private fun NeedLink(need: GraphNeed, open: (Long) -> Unit) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Card(n: GraphNode, showProject: Boolean, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
+private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
     val ink = Color.White
-    val layout = TaskGraphGeometry.cardLayout(geo.scale, TaskGraphGeometry.titleLinesNeeded(n.title, geo.scale), n.status_text.isNotEmpty(), showProject, false)
+    val layout = TaskGraphGeometry.cardLayout(geo.scale, TaskGraphGeometry.titleLinesNeeded(n.title, geo.scale), n.status_text.isNotEmpty(), false)
     var panel by remember { mutableStateOf(false) }
     Column(
         Modifier.size(geo.cardWidth.dp, geo.cardHeight.dp)
@@ -106,11 +106,10 @@ private fun Card(n: GraphNode, showProject: Boolean, geo: TaskGraphGeometry, onO
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(n.key, color = ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            if (showProject && geo.scale <= 1.0) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
         }
-        Text(n.title, color = ink, fontSize = 10.sp, maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
+        if (layout.titleLines > 0) Text(n.title, color = ink, fontSize = 10.sp, maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
         if (layout.showStatus) Text(n.status_text, color = ink, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (layout.showProject) Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
     if (panel) GraphPanel(n, { panel = false; openGraphCard(it, onOpen) }) { panel = false }
 }
@@ -161,7 +160,6 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         return
     }
     val geo = remember(g, scale, vertical) { TaskGraphGeometry.of(g, scale, vertical) }
-    val showProject = remember(g) { g.nodes.map { it.project }.toSet().size > 1 }
     val edge = edgeColor()
     val sep = MaterialTheme.colorScheme.outlineVariant
     GraphControls(model)
@@ -197,7 +195,7 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         }
         for (n in g.nodes) {
             val r = geo.cardRect(n)
-            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { Card(n, showProject, geo, onOpen) }
+            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { Card(n, geo, onOpen) }
         }
     }
     if (g.hidden_history > 0) {

@@ -34,7 +34,7 @@ class TaskGraphGeometryTest {
         assertEquals(2, g.laneCount)
         assertEquals(4, (0 until 4).map { g.cardRect(it, 0).minX }.toSet().size)
         assertEquals(12.0, g.cardRect(1, 0).minX - g.cardRect(0, 0).maxX)
-        assertEquals(28.0, g.cardRect(0, 1).minY - g.cardRect(0, 0).maxY)
+        assertEquals(20.0, g.cardRect(0, 1).minY - g.cardRect(0, 0).maxY)
         assertEquals(96.0, g.cardRect(0, 0).width)
         assertEquals(44.0, g.cardRect(0, 0).height)
         assertTrue(g.cardRect(0, 0).minY > TaskGraphGeometry.HEADING_HEIGHT)
@@ -185,7 +185,7 @@ class TaskGraphGeometryTest {
         assertEquals(one.cardRect(0, 0).height * 2, two.cardRect(0, 0).height)
         // The gaps between cards do not scale.
         assertEquals(12.0, two.cardRect(1, 0).minX - two.cardRect(0, 0).maxX)
-        assertEquals(28.0, two.cardRect(0, 1).minY - two.cardRect(0, 0).maxY)
+        assertEquals(20.0, two.cardRect(0, 1).minY - two.cardRect(0, 0).maxY)
         val canvas = GRect(0.0, 0.0, two.canvasWidth, two.canvasHeight)
         for (n in fixture().nodes) assertTrue(canvas.contains(two.cardRect(n)))
     }
@@ -252,13 +252,43 @@ class TaskGraphGeometryTest {
     @Test fun cardTextColumnEndsAboveTheBarBlock() {
         for (scale in listOf(1.0, 1.5, 2.0, 3.0)) for (titleLines in listOf(1, 5)) for (hasStatus in listOf(true, false)) {
             val hasCount = scale >= TaskGraphGeometry.COUNT_FROM_SCALE
-            val l = TaskGraphGeometry.cardLayout(scale, titleLines, hasStatus, true, hasCount)
+            val l = TaskGraphGeometry.cardLayout(scale, titleLines, hasStatus, hasCount)
             val block = TaskGraphGeometry.barBlockHeight(scale, hasCount)
             val blockTop = TaskGraphGeometry.CARD_HEIGHT * scale - block
             assertTrue(TaskGraphGeometry.CARD_TOP_PAD + l.textHeight <= blockTop, "scale $scale title $titleLines")
             assertTrue(block >= (if (hasCount) TaskGraphGeometry.COUNT_LINE_HEIGHT else 0.0) + TaskGraphGeometry.BAR_HEIGHT * scale)
-            assertTrue(l.titleLines >= 1)
+            assertTrue(l.titleLines >= 0)
         }
+    }
+
+    /** Task #2214: the same cases as the Swift card-fit tests: fixed gaps, arc top, padding under the bar. */
+    @Test fun gapsAreFixedAtEverySizeAndAnArcStaysInTheGap() {
+        for (scale in TaskGraphGeometry.SCALES) for (vertical in listOf(false, true)) {
+            val g = TaskGraphGeometry.of(fixture(), scale, vertical)
+            val a = g.cardRect(0, 0)
+            val slotGap = if (vertical) g.cardRect(1, 0).minY - a.maxY else g.cardRect(1, 0).minX - a.maxX
+            val laneGap = if (vertical) g.cardRect(0, 1).minX - a.maxX else g.cardRect(0, 1).minY - a.maxY
+            // A vertical row is at least as tall as the stacked zone heading (#2174), as in the Swift
+            // test: there the slot gap is 12 only when the card is the taller of the two.
+            if (!vertical || g.cardHeight >= g.headingBlockHeight) assertEquals(12.0, slotGap, 0.001, "scale $scale vertical $vertical")
+            else assertEquals(g.headingBlockHeight - g.cardHeight + 12.0, slotGap, 0.001, "scale $scale vertical $vertical")
+            assertEquals(20.0, laneGap, 0.001, "scale $scale vertical $vertical")
+            val arc = g.edge(g.cardRect(0, 0), g.cardRect(1, 0), arc = true)
+            val c = arc.control!!
+            // A quadratic's top is halfway to the control point from the ends, which lie on the lane's edge.
+            val top = if (vertical) (arc.start.x + c.x) / 2 else (arc.start.y + c.y) / 2
+            val lane = if (vertical) a.minX else a.minY
+            assertTrue(lane - top <= 14.0 + 0.001, "scale $scale: arc top ${lane - top} above its lane")
+        }
+    }
+
+    @Test fun barPaddingIsFiveAtEverySizeAndTheTitleMayDropToNoLines() {
+        for (scale in TaskGraphGeometry.SCALES) for (hasCount in listOf(false, true)) {
+            val block = TaskGraphGeometry.barBlockHeight(scale, hasCount)
+            assertEquals((if (hasCount) 12.0 else 0.0) + 4.0 * scale + 5.0, block, 0.001, "scale $scale")
+        }
+        assertEquals(0, TaskGraphGeometry.cardLayout(0.75, 3, true, false).titleLines)
+        assertEquals(1, TaskGraphGeometry.cardLayout(1.0, 3, true, false).titleLines)
     }
 
     /** Task #2174: the same cases as the Swift geometry test of the stacked zone headings. */

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -176,6 +179,34 @@ class TaskGraphPageTest {
         onNodeWithTag("graph:bigger").assertIsNotEnabled()
         onNodeWithTag("graph:smaller").assertIsEnabled()
     }
+
+    @Test fun theProjectIsOnTheKeyLineOfEveryCardEvenWithOneProject() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view().let { v -> v.copy(nodes = v.nodes.map { it.copy(project = "mason") }) }
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        for (n in model.taskGraph!!.nodes) onNodeWithTag("graph:card:${n.id}:project", useUnmergedTree = true).assertExists()
+    }
+
+    @Test fun theControlsStayOnScreenWithACanvasWiderThanTheWindow() = runComposeUiTest {
+        val model = MonitorModel()
+        val wide = view().let { v -> v.copy(nodes = v.nodes + (5..40).map { mason.v1.GraphNode(id = it.toLong(), key = "#$it", slot = it, lane = 0, status = "running") }) }
+        model.taskGraph = wide
+        setContent {
+            CompositionLocalProvider(LocalTheme provides theme) {
+                Box(Modifier.size(400.dp, 300.dp)) { TaskGraphPage(model) }
+            }
+        }
+        for (vertical in listOf(false, true)) {
+            if (model.graphVertical != vertical) onNodeWithTag("graph:rotate").performClick()
+            val window = androidx.compose.ui.geometry.Rect(0f, 0f, 400f * density(), 300f * density())
+            for (tag in listOf("graph:smaller", "graph:bigger", "graph:rotate")) {
+                val b = onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+                assertEquals(true, b.left >= window.left && b.right <= window.right && b.top >= window.top && b.bottom <= window.bottom, "$tag in window, vertical=$vertical")
+            }
+        }
+    }
+
+    private fun androidx.compose.ui.test.ComposeUiTest.density() = 1f
 
     @Test fun rotateMakesQueuedSitAboveDeveloping() = runComposeUiTest {
         val model = MonitorModel()
