@@ -5330,6 +5330,11 @@ async fn provider_stats(
                 .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             // Task 2102: how often the measured preference agreed with the proxy's choice.
             v["shadowRouting"] = crate::learning::shadow_json(&d2);
+            // Task 2272: how often the challenger agreed with a card, and the owner with it.
+            v["challenges"] = crate::challenge::report_json(
+                &d2,
+                now_ms().saturating_sub(u64::from(days) * 86_400_000),
+            );
             Ok::<_, (StatusCode, Json<Value>)>(v)
         })
         .await
