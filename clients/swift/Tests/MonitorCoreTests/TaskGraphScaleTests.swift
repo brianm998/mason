@@ -32,12 +32,12 @@ final class TaskGraphScaleTests: XCTestCase {
     func testScaleTwoDoublesCardsAndGrowsTheCanvas() {
         let one = TaskGraphGeometry(fixture()), two = TaskGraphGeometry(fixture(), scale: 2)
         XCTAssertEqual(two.cardRect(slot: 0, lane: 0).size, CGSize(width: 192, height: 88))
-        XCTAssertEqual(two.cardRect(slot: 1, lane: 0).minX - two.cardRect(slot: 0, lane: 0).maxX, 24)
-        XCTAssertEqual(two.cardRect(slot: 0, lane: 1).minY - two.cardRect(slot: 0, lane: 0).maxY, 56)
+        XCTAssertEqual(two.cardRect(slot: 1, lane: 0).minX - two.cardRect(slot: 0, lane: 0).maxX, 12)
+        XCTAssertEqual(two.cardRect(slot: 0, lane: 1).minY - two.cardRect(slot: 0, lane: 0).maxY, 20)
         XCTAssertGreaterThan(two.canvasSize.width, one.canvasSize.width * 1.8)
-        XCTAssertGreaterThan(two.canvasSize.height, one.canvasSize.height * 1.5)
-        XCTAssertEqual(two.arrowLengthScaled, 16)
-        XCTAssertEqual(two.arcRiseScaled, 40)
+        XCTAssertGreaterThan(two.canvasSize.height, one.canvasSize.height * 1.4)
+        XCTAssertEqual(TaskGraphGeometry.arrowLength, 8)
+        XCTAssertEqual(TaskGraphGeometry.arcRise, 14)
         // Headings keep the text size.
         XCTAssertEqual(two.zoneRect(first: 0, last: 0).height, one.zoneRect(first: 0, last: 0).height)
     }

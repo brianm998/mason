@@ -36,12 +36,12 @@ public struct GraphEdgePath: Equatable, Sendable {
 
 /// The geometry of the task graph, from the daemon's `slot`, `lane` and `arc`: no layout decision
 /// is made here. A card is about 96 x 44 pt; slots are a card plus 12 pt apart, lanes a card plus
-/// 28 pt apart, with a heading row for the zone names on top.
+/// 20 pt apart, at every card size (the gaps never scale), with a heading row for the zone names on top.
 public struct TaskGraphGeometry: Equatable, Sendable {
     public static let cardWidth: CGFloat = 96
     public static let cardHeight: CGFloat = 44
     public static let slotGap: CGFloat = 12
-    public static let laneGap: CGFloat = 28
+    public static let laneGap: CGFloat = 20
     public static let slotPitch: CGFloat = cardWidth + slotGap
     public static let lanePitch: CGFloat = cardHeight + laneGap
     public static let margin: CGFloat = 8
@@ -52,8 +52,8 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public static let headingIconGap: CGFloat = 2
     /// The row of zone headings above the lanes: icon, gap, then the text line.
     public static let headingHeight: CGFloat = headingIconHeight + headingIconGap + headingTextHeight
-    /// How far an arc rises above the top of its lane.
-    public static let arcRise: CGFloat = 20
+    /// How far an arc's highest point is above the top of its lane; less than `laneGap`, so an arc stays in the gap.
+    public static let arcRise: CGFloat = 14
     public static let arrowLength: CGFloat = 8
     public static let arrowHalfWidth: CGFloat = 4
 
@@ -68,6 +68,8 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     /// A card's inner layout (#2173): the text column on top, the bar block under it, never sharing
     /// a pixel. Heights in points at the card's own scale; text sizes do not scale.
     public static let cardTopPad: CGFloat = 4
+    /// The padding under the bar, at every card size.
+    public static let cardBottomPad: CGFloat = 5
     public static let keyLineHeight: CGFloat = 13
     /// A title, status or project line plus the 1 pt gap above it.
     public static let textLineHeight: CGFloat = 13
@@ -76,7 +78,7 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     /// The bar block: the count line when shown, 1 pt, the bar, and the padding under it.
     public static func barBlockHeight(scale: Double, hasCount: Bool) -> CGFloat {
         let s = CGFloat(scale)
-        return (hasCount ? countLineHeight + 1 : 0) + GraphProgressBar.height * s + 2 * s
+        return (hasCount ? countLineHeight + 1 : 0) + GraphProgressBar.height * s + cardBottomPad
     }
 
     /// The room the text column has: the card, less the top padding and the bar block.
@@ -84,15 +86,14 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         cardHeight * CGFloat(scale) - cardTopPad - barBlockHeight(scale: scale, hasCount: hasCount)
     }
 
-    /// What of a card's text fits. Lines are cut in the order project, status text, title lines
-    /// (down to one); the key line always stays.
+    /// What of a card's text fits. Lines are cut in the order status text, title lines (down to
+    /// none); the key line (key and project) always stays.
     public struct CardLayout: Equatable, Sendable {
         public var titleLines: Int
         public var showStatus: Bool
-        public var showProject: Bool
         /// The height the shown text needs.
         public var textHeight: CGFloat {
-            keyLineHeight + textLineHeight * CGFloat(titleLines + (showStatus ? 1 : 0) + (showProject ? 1 : 0))
+            keyLineHeight + textLineHeight * CGFloat(titleLines + (showStatus ? 1 : 0))
         }
     }
 
@@ -103,7 +104,7 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         var y = cardTopPad
         var out = [CGRect(x: 6, y: y, width: w - 20, height: keyLineHeight)]
         y += keyLineHeight
-        for _ in 0..<(layout.titleLines + (layout.showStatus ? 1 : 0) + (layout.showProject ? 1 : 0)) {
+        for _ in 0..<(layout.titleLines + (layout.showStatus ? 1 : 0)) {
             out.append(CGRect(x: 6, y: y + 1, width: w - 20, height: textLineHeight - 1))
             y += textLineHeight
         }
@@ -120,12 +121,12 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         return max(1, (title.count + perLine - 1) / perLine)
     }
 
-    public static func cardLayout(scale: Double, titleLines: Int, hasStatus: Bool, hasProject: Bool, hasCount: Bool) -> CardLayout {
-        var l = CardLayout(titleLines: max(1, titleLines), showStatus: hasStatus && scale > 1, showProject: hasProject && scale > 1)
+    public static func cardLayout(scale: Double, titleLines: Int, hasStatus: Bool, hasCount: Bool) -> CardLayout {
+        // At scale 1 and below the title is one line; larger cards let it wrap.
+        var l = CardLayout(titleLines: scale > 1 ? max(1, titleLines) : min(1, max(1, titleLines)), showStatus: hasStatus && scale > 1)
         let room = textColumnHeight(scale: scale, hasCount: hasCount)
-        if l.textHeight > room { l.showProject = false }
         if l.textHeight > room { l.showStatus = false }
-        while l.titleLines > 1 && l.textHeight > room { l.titleLines -= 1 }
+        while l.titleLines > 0 && l.textHeight > room { l.titleLines -= 1 }
         return l
     }
 
@@ -151,7 +152,7 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public let gutter: CGFloat
     /// Whether a trailing "Landed N >" heading cell follows the last slot.
     public let landedCell: Bool
-    /// Card size, gaps, arc rise and arrowheads are multiplied by this; text sizes are not.
+    /// Card size is multiplied by this; text sizes, gaps, arc rise and arrowheads are not.
     public let scale: CGFloat
     /// Slots run top to bottom and lanes left to right (the transpose of the default).
     public let vertical: Bool
@@ -183,25 +184,20 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     public var cardW: CGFloat { Self.cardWidth * scale }
     public var cardH: CGFloat { Self.cardHeight * scale }
     public var cardSize: CGSize { CGSize(width: cardW, height: cardH) }
-    public var slotGapScaled: CGFloat { Self.slotGap * scale }
-    public var laneGapScaled: CGFloat { Self.laneGap * scale }
-    public var arcRiseScaled: CGFloat { Self.arcRise * scale }
-    public var arrowLengthScaled: CGFloat { Self.arrowLength * scale }
-    public var arrowHalfWidthScaled: CGFloat { Self.arrowHalfWidth * scale }
 
     /// The stacked heading (icon, gap, two text lines) at this text zoom, and the heading column's width.
     public var headingBlockHeight: CGFloat { Self.headingHeight * textZoom }
     public var headingColumnWidthScaled: CGFloat { Self.headingColumnWidth * textZoom }
 
     /// Distance between slot origins / lane origins, along their own axis.
-    public var slotStep: CGFloat { (vertical ? max(cardH, headingBlockHeight) : cardW) + slotGapScaled }
-    private var laneStep: CGFloat { (vertical ? cardW : cardH) + laneGapScaled }
+    public var slotStep: CGFloat { (vertical ? max(cardH, headingBlockHeight) : cardW) + Self.slotGap }
+    private var laneStep: CGFloat { (vertical ? cardW : cardH) + Self.laneGap }
 
     /// Where the cards start across the slot axis' perpendicular: lane 0's origin. Horizontal: under
     /// the heading row, with room for an arc above. Vertical: right of the heading column, with
     /// room for an arc to the left.
     private var laneOrigin: CGFloat {
-        vertical ? Self.margin + headingColumnWidthScaled + arcRiseScaled : Self.margin + headingBlockHeight + arcRiseScaled
+        vertical ? Self.margin + headingColumnWidthScaled + Self.arcRise : Self.margin + headingBlockHeight + Self.arcRise
     }
 
     /// Where slot 0 starts: after the band gutter (horizontal) or the band label row (vertical).
@@ -218,8 +214,8 @@ public struct TaskGraphGeometry: Equatable, Sendable {
 
     public var canvasSize: CGSize {
         let cols = slotCount + (landedCell ? 1 : 0)
-        let slotExtent = cols == 0 ? 0 : CGFloat(cols) * slotStep - slotGapScaled
-        let laneExtent = laneCount == 0 ? 0 : CGFloat(laneCount) * laneStep - laneGapScaled
+        let slotExtent = cols == 0 ? 0 : CGFloat(cols) * slotStep - Self.slotGap
+        let laneExtent = laneCount == 0 ? 0 : CGFloat(laneCount) * laneStep - Self.laneGap
         if vertical {
             return CGSize(width: laneOrigin + laneExtent + Self.margin, height: slotOrigin + slotExtent + Self.margin)
         }
@@ -256,16 +252,16 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     }
 
     /// Horizontal: the y of the separator above a band, the middle of the gap above its first lane.
-    public func bandSeparatorY(firstLane: Int) -> CGFloat { cardRect(slot: 0, lane: firstLane).minY - laneGapScaled / 2 }
+    public func bandSeparatorY(firstLane: Int) -> CGFloat { cardRect(slot: 0, lane: firstLane).minY - Self.laneGap / 2 }
 
     /// Vertical: the x of the separator left of a band's column.
-    public func bandSeparatorX(firstLane: Int) -> CGFloat { cardRect(slot: 0, lane: firstLane).minX - laneGapScaled / 2 }
+    public func bandSeparatorX(firstLane: Int) -> CGFloat { cardRect(slot: 0, lane: firstLane).minX - Self.laneGap / 2 }
 
     /// Horizontal: the x of the separator between a zone and the slot before it.
-    public func separatorX(beforeSlot slot: Int) -> CGFloat { cardRect(slot: slot, lane: 0).minX - slotGapScaled / 2 }
+    public func separatorX(beforeSlot slot: Int) -> CGFloat { cardRect(slot: slot, lane: 0).minX - Self.slotGap / 2 }
 
     /// Vertical: the y of that separator.
-    public func separatorY(beforeSlot slot: Int) -> CGFloat { cardRect(slot: slot, lane: 0).minY - slotGapScaled / 2 }
+    public func separatorY(beforeSlot slot: Int) -> CGFloat { cardRect(slot: slot, lane: 0).minY - Self.slotGap / 2 }
 
     /// The path of an edge between the blocker `from` and the waiting task `to`: it starts at the
     /// waiting task and the arrowhead points into the blocker.
@@ -273,11 +269,11 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         if arc {
             if vertical {
                 let s = CGPoint(x: to.minX, y: to.midY), e = CGPoint(x: from.minX, y: from.midY)
-                let c = CGPoint(x: min(s.x, e.x) - arcRiseScaled * 2, y: (s.y + e.y) / 2)
+                let c = CGPoint(x: min(s.x, e.x) - Self.arcRise * 2, y: (s.y + e.y) / 2)
                 return arrow(start: s, end: e, control: c, heading: CGPoint(x: e.x - c.x, y: e.y - c.y))
             }
             let s = CGPoint(x: to.midX, y: to.minY), e = CGPoint(x: from.midX, y: from.minY)
-            let c = CGPoint(x: (s.x + e.x) / 2, y: min(s.y, e.y) - arcRiseScaled * 2)
+            let c = CGPoint(x: (s.x + e.x) / 2, y: min(s.y, e.y) - Self.arcRise * 2)
             return arrow(start: s, end: e, control: c, heading: CGPoint(x: e.x - c.x, y: e.y - c.y))
         }
         let s: CGPoint, e: CGPoint
@@ -303,12 +299,12 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     private func arrow(start: CGPoint, end: CGPoint, control: CGPoint?, heading: CGPoint) -> GraphEdgePath {
         let len = max((heading.x * heading.x + heading.y * heading.y).squareRoot(), 0.0001)
         let d = CGPoint(x: heading.x / len, y: heading.y / len)
-        let base = CGPoint(x: end.x - d.x * arrowLengthScaled, y: end.y - d.y * arrowLengthScaled)
+        let base = CGPoint(x: end.x - d.x * Self.arrowLength, y: end.y - d.y * Self.arrowLength)
         let n = CGPoint(x: -d.y, y: d.x)
         return GraphEdgePath(
             start: start, end: end, control: control,
-            wingA: CGPoint(x: base.x + n.x * arrowHalfWidthScaled, y: base.y + n.y * arrowHalfWidthScaled),
-            wingB: CGPoint(x: base.x - n.x * arrowHalfWidthScaled, y: base.y - n.y * arrowHalfWidthScaled))
+            wingA: CGPoint(x: base.x + n.x * Self.arrowHalfWidth, y: base.y + n.y * Self.arrowHalfWidth),
+            wingB: CGPoint(x: base.x - n.x * Self.arrowHalfWidth, y: base.y - n.y * Self.arrowHalfWidth))
     }
 
     /// The edges of a view that have both ends among its nodes, with the card rects they join.
