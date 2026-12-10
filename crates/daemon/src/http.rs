@@ -5124,7 +5124,8 @@ async fn llm_policy_get(Shared(d): Shared<Arc<Daemon>>) -> Res {
     Ok(Json(json!({"policy": d.llm_policy().name()})))
 }
 
-/// Change it (`mason llm policy speed|spending`); recorded as an owner intervention.
+/// Change it (`mason llm policy speed|fiscal-restraint`); recorded as an owner intervention.
+/// The old name `spending` is still accepted; the answer and the record use `fiscal-restraint`.
 async fn llm_policy_set(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
     let policy = b["policy"]
         .as_str()
@@ -5132,7 +5133,7 @@ async fn llm_policy_set(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) ->
         .ok_or_else(|| {
             fail(
                 StatusCode::BAD_REQUEST,
-                "policy is speed or spending".to_string(),
+                "policy is speed or fiscal-restraint".to_string(),
             )
         })?;
     let who = account_actor(&d, &b);

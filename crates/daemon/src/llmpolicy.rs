@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The provider proxy's spend policy (task 1642): `spending` never starts a session that costs
-//! extra money, `speed` uses every account when work is waiting. `daemon.toml` `[llm] policy`
+//! The provider proxy's spend policy (task 1642): fiscal restraint (`fiscal-restraint`, called
+//! `spending` before task 2187) never starts a session that costs extra money, `speed` uses
+//! every account when work is waiting. `daemon.toml` `[llm] policy`
 //! sets it at start, a project's `llm_policy` overrides it for that project, and
-//! `mason llm policy speed|spending` changes the daemon's at run time: the choice is recorded as
+//! `mason llm policy speed|fiscal-restraint` changes the daemon's at run time: the choice is recorded as
 //! an owner intervention and kept in `<data dir>/llm-policy` so a restart keeps it.
 
 use crate::config::DaemonConfig;

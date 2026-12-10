@@ -109,4 +109,10 @@ class ProvidersTest {
         assertNull(ProviderTestResult.parse("{}"))
         assertTrue(AdapterInfo.list("not json").isEmpty())
     }
+
+    @Test fun otherPolicySwitchesBetweenSpeedAndFiscalRestraint() {
+        assertEquals("fiscal-restraint", ProviderCards.otherPolicy("speed"))
+        assertEquals("speed", ProviderCards.otherPolicy("fiscal-restraint"))
+        assertEquals("speed", ProviderCards.otherPolicy("spending"))
+    }
 }

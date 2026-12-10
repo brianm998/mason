@@ -58,8 +58,8 @@ pub struct DaemonConfig {
     pub node: NodeCfg,
     /// `[telemetry]`: OpenTelemetry export, off unless an endpoint is set. Read once at start.
     pub telemetry: TelemetryCfg,
-    /// `[llm] policy` in `daemon.toml`: `spending` (default) or `speed` (task 1642). Read once at
-    /// start; `mason llm policy` changes it live and the daemon keeps that choice.
+    /// `[llm] policy` in `daemon.toml`: `fiscal-restraint` (default; the old name `spending` still
+    /// reads) or `speed` (task 1642). Read once at start; `mason llm policy` changes it live and the daemon keeps that choice.
     pub llm_policy: crate::proxy::Policy,
     pub stall_threshold: Duration,
     /// How long a provider hold waits before the session is resumed.
@@ -379,7 +379,8 @@ pub fn parse_telemetry(text: &str) -> Result<TelemetryCfg, String> {
     Ok(out)
 }
 
-/// `[llm] policy = "spending" | "speed"` of `daemon.toml`; absent: `spending`.
+/// `[llm] policy = "fiscal-restraint" | "speed"` of `daemon.toml`; absent: `fiscal-restraint`.
+/// The old name `spending` reads as fiscal restraint (task 2187).
 pub fn parse_llm_policy(text: &str) -> Result<crate::proxy::Policy, String> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
     let Some(item) = doc.get("llm") else {
@@ -395,7 +396,7 @@ pub fn parse_llm_policy(text: &str) -> Result<crate::proxy::Policy, String> {
                 out = v
                     .as_str()
                     .and_then(crate::proxy::Policy::parse)
-                    .ok_or("daemon.toml: llm.policy must be \"spending\" or \"speed\"")?
+                    .ok_or("daemon.toml: llm.policy must be \"fiscal-restraint\" or \"speed\"")?
             }
             other => return Err(format!("daemon.toml: unknown setting llm.{other}")),
         }
@@ -2137,7 +2138,9 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
         Some(v) => Some(
             v.as_str()
                 .and_then(crate::proxy::Policy::parse)
-                .ok_or_else(|| format!("{id}: `llm_policy` is \"spending\" or \"speed\""))?,
+                .ok_or_else(|| {
+                    format!("{id}: `llm_policy` is \"fiscal-restraint\" or \"speed\"")
+                })?,
         ),
     };
     let sandbox = match s("sandbox") {
@@ -3850,6 +3853,40 @@ mod tests {
         assert_eq!(m("develop_attempts = false"), Ok(false));
         assert_eq!(m("develop_attempts = true"), Ok(true));
         assert!(m("develop_attempts = 2").is_err());
+    }
+
+    #[test]
+    fn the_old_policy_name_spending_still_reads_as_fiscal_restraint() {
+        use crate::proxy::Policy;
+        // daemon.toml
+        assert_eq!(parse_llm_policy(""), Ok(Policy::FiscalRestraint));
+        for name in ["spending", "fiscal-restraint", "fiscal_restraint"] {
+            assert_eq!(
+                parse_llm_policy(&format!("[llm]\npolicy = \"{name}\"\n")),
+                Ok(Policy::FiscalRestraint),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            parse_llm_policy("[llm]\npolicy = \"speed\"\n"),
+            Ok(Policy::Speed)
+        );
+        let bad = parse_llm_policy("[llm]\npolicy = \"fast\"\n").unwrap_err();
+        assert!(bad.contains("fiscal-restraint"), "{bad}");
+        // A project file.
+        let m =
+            |t: &str| parse_agent("p", &t.parse::<DocumentMut>().unwrap()).map(|a| a.llm_policy);
+        assert_eq!(m(""), Ok(None));
+        assert_eq!(
+            m("llm_policy = \"spending\""),
+            Ok(Some(Policy::FiscalRestraint))
+        );
+        assert_eq!(
+            m("llm_policy = \"fiscal-restraint\""),
+            Ok(Some(Policy::FiscalRestraint))
+        );
+        assert_eq!(m("llm_policy = \"speed\""), Ok(Some(Policy::Speed)));
+        assert!(m("llm_policy = \"fast\"").is_err());
     }
 
     #[test]

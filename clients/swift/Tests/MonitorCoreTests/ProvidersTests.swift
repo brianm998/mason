@@ -103,4 +103,10 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(t?.lines, ["a"])
         XCTAssertNil(ProviderTestResult(json: "{}"))
     }
+
+    func testOtherPolicySwitchesBetweenSpeedAndFiscalRestraint() {
+        XCTAssertEqual(ProviderCards.otherPolicy("speed"), "fiscal-restraint")
+        XCTAssertEqual(ProviderCards.otherPolicy("fiscal-restraint"), "speed")
+        XCTAssertEqual(ProviderCards.otherPolicy("spending"), "speed")
+    }
 }

@@ -25,7 +25,7 @@
 //! monthly_credit_usd = 100    # required for credits
 //! cycle_day = 15              # optional, 1-28, default 1
 //! purchased = true            # optional; the org has purchased credits, so past the amount
-//!                             # a session costs extra (the spending policy)
+//!                             # a session costs extra (fiscal restraint)
 //!
 //! [provider.local]
 //! adapter = "claude"
@@ -212,7 +212,7 @@ pub struct Account {
     pub monthly_credit_usd: Option<f64>,
     pub cycle_day: Option<u8>,
     /// `credits`: the owner says the organization has purchased credits, so a session past the
-    /// prepaid amount costs extra (the spending policy, task 1642).
+    /// prepaid amount costs extra (fiscal restraint, task 1642).
     pub purchased: bool,
     /// Passed as `SessionSpec.model` unless a step sets one.
     pub model: Option<String>,
