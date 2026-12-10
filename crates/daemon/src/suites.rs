@@ -5323,6 +5323,10 @@ pub fn narrow_for_batch(
     narrow_for_batch_plus(def, suite, wt, base, &[], None)
 }
 
+/// Starts the `Err` of [`narrow_for_batch_plus`] that says the suite has nothing to run for the
+/// batch: the rest of the text is the note to record.
+pub const BATCH_NOT_RUN: &str = "not run: ";
+
 /// [`narrow_for_batch`], running the target groups `extra` too: the red tests of a ticketed
 /// red full test (s1323). A suite whose `dev_command` takes no target groups cannot run them,
 /// so it runs whole.
@@ -5358,7 +5362,28 @@ pub fn narrow_for_batch_plus(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n");
-    let mut n = crate::scope::narrow_for(wt, &paths, crate::scope::wants_tests(dc), true, &named)?;
+    // A union whose only cargo-mapped paths are new stage, decision and exit files adds no smoke
+    // set, and when no test reads them the suite is not run at landing (decision 2056). Red
+    // tests to re-run (`extra`) keep today's behaviour.
+    let own_only = extra.is_empty()
+        && crate::scope::wants_tests(dc)
+        && crate::scope::only_new_own_files_since(wt, Some(base), &paths);
+    let mut n = match crate::scope::narrow_for(
+        wt,
+        &paths,
+        crate::scope::wants_tests(dc),
+        !own_only,
+        &named,
+    ) {
+        Ok(n) => n,
+        Err(why) if own_only && why == "no test target reads what changed" => {
+            return Err(format!(
+                "{BATCH_NOT_RUN}{}: only new stage/exit files and client paths changed; not run at landing; the nightly full test runs it",
+                suite.name
+            ));
+        }
+        Err(why) => return Err(why),
+    };
     if !extra.is_empty() {
         let crate::scope::Narrow::Targets(runs) = &mut n else {
             return Err(

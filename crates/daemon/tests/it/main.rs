@@ -24,6 +24,7 @@ mod base_check_narrow;
 mod base_probe_placement;
 mod base_red;
 mod batch_jobs;
+mod batch_own_files_only;
 mod batch_remote_hold;
 mod batch_reopen;
 mod batch_reopen_split;
