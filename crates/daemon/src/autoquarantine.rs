@@ -6,7 +6,11 @@
 //! quarantined and that its suite has been seen to pass, is quarantined for 14 days (owner
 //! `mason`, reason `auto: flaky in N tasks since <date>`), and one task, "flaky: <suite> <test>",
 //! is filed (normal priority, not filed again while one with that title is open). The
-//! quarantine is lifted when that task lands, and expires by itself otherwise. A quarantined test
+//! quarantine is not lifted when that task lands: it goes on probation (`[probation n/20]` in the
+//! reason) and is lifted once the test has passed in `PROBATION_PASSES` later green runs. Flakes
+//! from before the last landed fix task do not count toward a new quarantine, and a flake during
+//! probation (or a new quarantine of a test that had a fix) files a task that names the earlier
+//! fixes and says they did not hold. A quarantine expires by itself otherwise. A quarantined test
 //! still runs and is reported; it only stops deciding the step (`RedClass::Quarantined`).
 //!
 //! "Seen passing" is the guard against a parser that takes a log line for a test name: such a
@@ -24,6 +28,8 @@ pub const MIN_TASKS: usize = 3;
 pub const WINDOW_DAYS: u64 = 7;
 /// How long the quarantine lasts.
 pub const QUARANTINE_DAYS: u64 = 14;
+/// Green runs a test must pass after its fix landed before the quarantine is lifted.
+pub const PROBATION_PASSES: u32 = 20;
 /// The owner an automatic quarantine carries.
 pub const OWNER: &str = "mason";
 
@@ -40,15 +46,72 @@ pub fn flaked_in(
     test: &str,
     now: u64,
 ) -> (BTreeSet<u64>, Option<u64>) {
+    flaked_after(rows, suite, test, now, 0)
+}
+
+/// Like `flaked_in`, but only flakes after `fixed_at` (when the last fix task of this test
+/// landed; 0 for none): what happened before the fix says nothing about whether it held.
+pub fn flaked_after(
+    rows: &[(String, String, u64, u64)],
+    suite: &str,
+    test: &str,
+    now: u64,
+    fixed_at: u64,
+) -> (BTreeSet<u64>, Option<u64>) {
     let since = now.saturating_sub(WINDOW_DAYS * DAY_MS);
     let mine: Vec<&(String, String, u64, u64)> = rows
         .iter()
-        .filter(|r| r.0 == suite && r.1 == test && r.3 >= since)
+        .filter(|r| {
+            r.0 == suite && r.1 == test && r.3 >= since && (fixed_at == 0 || r.3 > fixed_at)
+        })
         .collect();
     (
         mine.iter().map(|r| r.2).collect(),
         mine.iter().map(|r| r.3).min(),
     )
+}
+
+/// The fix tasks of `(suite, test)` that landed: `(task, landed_at_ms)`, oldest first.
+pub fn landed_fixes(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    suite: &str,
+    test: &str,
+) -> Vec<(u64, u64)> {
+    let Ok(w) = d.world() else { return vec![] };
+    let title = title(suite, test);
+    let mut v: Vec<(u64, u64)> = w
+        .tasks
+        .values()
+        .filter(|t| t.project == project && t.state == State::Landed && t.title == title)
+        .map(|t| (t.id.0, t.state_entered_at.0))
+        .collect();
+    v.sort_by_key(|x| (x.1, x.0));
+    v
+}
+
+const PROBATION_MARK: &str = " [probation ";
+
+/// The passes counted so far when `reason` is on probation.
+pub fn probation_of(reason: &str) -> Option<u32> {
+    let rest = reason.rsplit_once(PROBATION_MARK)?.1;
+    rest.split('/').next()?.parse().ok()
+}
+
+/// `reason` with its probation mark replaced by `passes`/`PROBATION_PASSES`.
+pub fn with_probation(reason: &str, passes: u32) -> String {
+    format!(
+        "{}{PROBATION_MARK}{passes}/{PROBATION_PASSES}]",
+        without_probation(reason)
+    )
+}
+
+/// `reason` without any probation mark.
+pub fn without_probation(reason: &str) -> &str {
+    match reason.rsplit_once(PROBATION_MARK) {
+        Some((head, tail)) if tail.ends_with(']') => head,
+        _ => reason,
+    }
 }
 
 /// `YYYY-MM-DD` of a time in ms (UTC).
@@ -90,8 +153,23 @@ pub fn task_in(reason: &str) -> Option<u64> {
 /// Called after flakes were recorded for `tests` of `scope` (a suite, or a test step's name):
 /// quarantines each one that has reached the threshold.
 pub fn consider(d: &Arc<Daemon>, project: ProjectId, scope: &str, tests: &[String]) {
+    let fixes: Vec<Vec<(u64, u64)>> = tests
+        .iter()
+        .map(|t| landed_fixes(d, project, scope, t))
+        .collect();
+    consider_at(d, project, scope, tests, now_ms(), &fixes);
+}
+
+/// `consider` at a given time, with the landed fix tasks of each test (`(task, landed_at_ms)`).
+pub fn consider_at(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    scope: &str,
+    tests: &[String],
+    now: u64,
+    fixes: &[Vec<(u64, u64)>],
+) {
     let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
-    let now = now_ms();
     let Ok(rows) = d
         .store
         .flaky_tasks_since(now.saturating_sub(WINDOW_DAYS * DAY_MS))
@@ -99,11 +177,33 @@ pub fn consider(d: &Arc<Daemon>, project: ProjectId, scope: &str, tests: &[Strin
         return;
     };
     let active = d.store.quarantined(now).unwrap_or_default();
-    for test in tests {
-        if active.iter().any(|q| q.0 == scope && &q.1 == test) {
+    for (i, test) in tests.iter().enumerate() {
+        let prior = fixes.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        let fixed_at = prior.iter().map(|f| f.1).max().unwrap_or(0);
+        let (tasks, first) = flaked_after(&rows, scope, test, now, fixed_at);
+        if let Some(q) = active.iter().find(|q| q.0 == scope && &q.1 == test) {
+            // A flake during probation: the fix did not hold. Keep the quarantine, send the
+            // test back as a task that names the earlier fix.
+            if q.2 == OWNER && probation_of(&q.4).is_some() && !tasks.is_empty() {
+                let base = without_probation(&q.4).to_string();
+                let task = file_once(d, project, scope, test, &base, prior, &tasks);
+                let reason = match task {
+                    Some(t) => format!("{}; task #{}", strip_task(&base), t.0),
+                    None => base,
+                };
+                let _ = d.store.put_flaky_quarantine(
+                    scope,
+                    test,
+                    OWNER,
+                    now + QUARANTINE_DAYS * DAY_MS,
+                    &reason,
+                    "the fix did not hold: flaked during probation",
+                    now,
+                );
+                tracing::info!(%scope, %test, "flaked on probation: {reason}");
+            }
             continue;
         }
-        let (tasks, first) = flaked_in(&rows, scope, test, now);
         let Some(first) = first.filter(|_| tasks.len() >= MIN_TASKS) else {
             continue;
         };
@@ -123,7 +223,7 @@ pub fn consider(d: &Arc<Daemon>, project: ProjectId, scope: &str, tests: &[Strin
             tracing::warn!(%scope, %test, "automatic quarantine refused: {e}");
             continue;
         }
-        let task = file_once(d, project, scope, test, &q.reason);
+        let task = file_once(d, project, scope, test, &q.reason, prior, &tasks);
         let full = match task {
             Some(t) => format!("{}; task #{}", q.reason, t.0),
             None => q.reason.clone(),
@@ -144,13 +244,21 @@ pub fn consider(d: &Arc<Daemon>, project: ProjectId, scope: &str, tests: &[Strin
     }
 }
 
-/// The open task for this flake, or a new one at normal priority.
+/// `reason` without its `; task #N` tail.
+fn strip_task(reason: &str) -> &str {
+    reason.rsplit_once("; task #").map_or(reason, |x| x.0)
+}
+
+/// The open task for this flake, or a new one at normal priority. When fix tasks of this test
+/// had landed, the body names them and says they did not hold.
 fn file_once(
     d: &Arc<Daemon>,
     project: ProjectId,
     suite: &str,
     test: &str,
     why: &str,
+    prior: &[(u64, u64)],
+    since_fix: &BTreeSet<u64>,
 ) -> Option<TaskId> {
     let title = title(suite, test);
     if let Ok(w) = d.world() {
@@ -165,12 +273,35 @@ fn file_once(
             return Some(*t);
         }
     }
-    let body = format!(
-        "`{test}` of suite `{suite}` flaked in tasks that did not touch it ({why}). It is \
-         quarantined for {QUARANTINE_DAYS} days: it still runs and is reported, but it no longer \
-         decides a test step. Find why it flakes and fix it; the quarantine is lifted when this \
-         task lands.\n\nFiled by the automatic quarantine."
-    );
+    let body = if prior.is_empty() {
+        format!(
+            "`{test}` of suite `{suite}` flaked in tasks that did not touch it ({why}). It is \
+             quarantined for {QUARANTINE_DAYS} days: it still runs and is reported, but it no longer \
+             decides a test step. Find why it flakes and fix it; once this task has landed the \
+             quarantine stays on probation until the test has passed in {PROBATION_PASSES} later \
+             runs.\n\nFiled by the automatic quarantine."
+        )
+    } else {
+        let fixes = prior
+            .iter()
+            .map(|(t, at)| format!("#{t} (landed {})", date_of(*at)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let flakes = since_fix
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "`{test}` of suite `{suite}` flaked again after an earlier fix landed ({why}). The \
+             earlier fix did not hold. Earlier fix tasks: {fixes}. Flakes since the last one, in \
+             tasks: {flakes}. Read what those tasks changed (`git log --merges --grep` for their \
+             branch names `mason/mason/t<N>`) and find what they missed, rather than starting \
+             again. The test stays quarantined (it still runs and is reported, but does not \
+             decide a test step) and goes on probation again when this task lands.\n\nFiled by \
+             the automatic quarantine."
+        )
+    };
     let a = d
         .emit(EventKind::TaskFiled {
             project,
@@ -190,31 +321,76 @@ fn file_once(
     })
 }
 
-/// The automatic quarantines (`(suite, test, owner, expires, reason)`) whose task has landed.
-pub fn to_lift(
+/// The automatic quarantines (`(suite, test, owner, expires, reason)`) whose task has landed and
+/// that are not on probation yet.
+pub fn to_probation(
     quarantined: &[(String, String, String, u64, String)],
     landed: impl Fn(u64) -> bool,
 ) -> Vec<(String, String)> {
     quarantined
         .iter()
-        .filter(|q| q.2 == OWNER)
+        .filter(|q| q.2 == OWNER && probation_of(&q.4).is_none())
         .filter(|q| task_in(&q.4).is_some_and(&landed))
         .map(|q| (q.0.clone(), q.1.clone()))
         .collect()
 }
 
-/// Lift the automatic quarantines whose task has landed. Called from the sweep.
+/// Put the automatic quarantines whose task has landed on probation. Called from the sweep.
 pub fn lift_landed(d: &Arc<Daemon>) {
     let Ok(w) = d.world() else { return };
-    let q = d.store.quarantined(now_ms()).unwrap_or_default();
-    let lift = to_lift(&q, |t| {
+    start_probation(d, now_ms(), |t| {
         w.tasks
             .get(&TaskId(t))
             .is_some_and(|t| t.state == State::Landed)
     });
-    for (suite, test) in lift {
-        let _ = d.store.remove_quarantine(&suite, &test);
-        tracing::info!(%suite, %test, "quarantine lifted: its task landed");
+}
+
+/// `lift_landed` at a given time, with `landed` saying whether a task landed.
+pub fn start_probation(d: &Arc<Daemon>, now: u64, landed: impl Fn(u64) -> bool) {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = d.store.quarantined(now).unwrap_or_default();
+    for (suite, test) in to_probation(&q, landed) {
+        let Some(row) = q.iter().find(|r| r.0 == suite && r.1 == test) else {
+            continue;
+        };
+        let _ = d.store.put_flaky_quarantine(
+            &suite,
+            &test,
+            OWNER,
+            now + QUARANTINE_DAYS * DAY_MS,
+            &with_probation(&row.4, 0),
+            "its fix landed: on probation until it has passed in later runs",
+            now,
+        );
+        tracing::info!(%suite, %test, "fix landed: quarantine on probation for {PROBATION_PASSES} passes");
+    }
+}
+
+/// `names` of `scope` passed in a green run: count it for each test on probation, and lift the
+/// quarantine of those that reached `PROBATION_PASSES`. Called where passing runs are noted.
+pub fn count_passes(d: &Arc<Daemon>, scope: &str, names: &[String], now: u64) {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    for q in d.store.quarantined(now).unwrap_or_default() {
+        if q.0 != scope || q.2 != OWNER || !names.contains(&q.1) {
+            continue;
+        }
+        let Some(n) = probation_of(&q.4) else {
+            continue;
+        };
+        if n + 1 >= PROBATION_PASSES {
+            let _ = d.store.remove_quarantine(&q.0, &q.1);
+            tracing::info!(suite = %q.0, test = %q.1, "quarantine lifted: passed {PROBATION_PASSES} runs on probation after its fix");
+        } else {
+            let _ = d.store.put_flaky_quarantine(
+                &q.0,
+                &q.1,
+                OWNER,
+                q.3,
+                &with_probation(&q.4, n + 1),
+                "on probation after its fix",
+                now,
+            );
+        }
     }
 }
 
@@ -268,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn a_quarantine_is_lifted_when_its_task_has_landed_and_only_an_automatic_one() {
+    fn a_quarantine_goes_on_probation_when_its_task_has_landed_and_only_an_automatic_one() {
         let q = |owner: &str, why: &str| {
             (
                 "s".to_string(),
@@ -280,7 +456,7 @@ mod tests {
         };
         let landed = |n: u64| n == 5;
         assert_eq!(
-            to_lift(
+            to_probation(
                 &[q(
                     "mason",
                     "auto: flaky in 3 tasks since 2026-11-01; task #5"
@@ -290,7 +466,7 @@ mod tests {
             .len(),
             1
         );
-        assert!(to_lift(
+        assert!(to_probation(
             &[q(
                 "mason",
                 "auto: flaky in 3 tasks since 2026-11-01; task #6"
@@ -299,8 +475,8 @@ mod tests {
         )
         .is_empty());
         // The owner's own quarantine, even if it names a landed task, stays.
-        assert!(to_lift(&[q("brian", "fixed by; task #5")], landed).is_empty());
-        assert!(to_lift(
+        assert!(to_probation(&[q("brian", "fixed by; task #5")], landed).is_empty());
+        assert!(to_probation(
             &[q("mason", "auto: flaky in 3 tasks since 2026-11-01")],
             landed
         )
@@ -318,5 +494,35 @@ mod tests {
             reason: reason(3, now),
         };
         assert!(check_quarantine(&q, now, 30).is_ok());
+    }
+
+    #[test]
+    fn flakes_before_a_landed_fix_do_not_count_toward_the_threshold() {
+        let now = 100 * DAY_MS;
+        let rows = vec![
+            row("s", "a", 1, now - 5 * DAY_MS),
+            row("s", "a", 2, now - 4 * DAY_MS),
+            row("s", "a", 3, now - DAY_MS),
+        ];
+        let fixed = now - 2 * DAY_MS;
+        let (tasks, first) = flaked_after(&rows, "s", "a", now, fixed);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(first, Some(now - DAY_MS));
+        assert_eq!(flaked_after(&rows, "s", "a", now, 0).0.len(), 3);
+    }
+
+    #[test]
+    fn the_probation_mark_is_read_written_and_stripped_without_hiding_the_task() {
+        let base = "auto: flaky in 3 tasks since 2026-11-01; task #5";
+        assert_eq!(probation_of(base), None);
+        let p = with_probation(base, 7);
+        assert_eq!(probation_of(&p), Some(7));
+        assert_eq!(task_in(&p), Some(5));
+        assert_eq!(without_probation(&p), base);
+        assert_eq!(probation_of(&with_probation(&p, 8)), Some(8));
+        // Already on probation: not put there again.
+        let q = |why: &str| ("s".into(), "t".into(), "mason".into(), 1, why.to_string());
+        assert!(to_probation(&[q(&p)], |_| true).is_empty());
+        assert_eq!(to_probation(&[q(base)], |_| true).len(), 1);
     }
 }

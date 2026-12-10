@@ -3734,6 +3734,7 @@ fn run_suite(
                 let _ = d
                     .store
                     .note_passing(&suite.name, &j.results.names(), now_ms());
+                crate::autoquarantine::count_passes(d, &suite.name, &j.results.names(), now_ms());
                 // Each target this run built and ran is green on its input key (s707).
                 if let Some(plan) = who.reuse.as_ref().filter(|_| !who.fail_first) {
                     plan.record_green(
