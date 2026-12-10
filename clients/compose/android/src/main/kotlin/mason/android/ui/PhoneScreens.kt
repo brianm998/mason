@@ -40,7 +40,7 @@ fun SidebarScreen(model: MonitorModel, push: (Page) -> Unit) {
                 }
             }
             PhoneBlock.Landing -> item(key = "landing") { NavRow("Landing") { push(Page.Landing) } }
-            PhoneBlock.Usage -> item(key = "usage") { NavRow("Usage") { push(Page.Usage) } }
+            PhoneBlock.Usage -> item(key = "usage") { NavRow("LLM Providers") { push(Page.Usage) } }
         }
         // Not in `PhoneLayout.sidebarOrder`, which the conformance items hold equal to the Swift core's.
         item(key = "releases") { NavRow("Releases") { push(Page.Releases) } }
@@ -264,7 +264,7 @@ private fun UsagePage(model: MonitorModel, open: (Page) -> Unit) {
     if (u == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     if (u.note.isNotEmpty()) Text(u.note, Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)
     for (p in u.providers) {
-        Heading(p.name)
+        Heading(mason.monitor.ProviderUsage.heading(p))
         Text("${p.sessions_used} of ${p.sessions_limit} sessions  ·  ${p.status}", Modifier.padding(horizontal = 16.dp))
         // The tasks it serves now; each opens its task, those waiting at the gate muted (task 2181).
         mason.monitor.ProviderServing.heading(p)?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelMedium) }
