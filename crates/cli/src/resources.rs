@@ -1029,26 +1029,6 @@ pub(crate) const CARGO_NO_COMPILE: &[&str] = &[
     "help",
 ];
 
-/// Whether any part of a compound command (`cd x && cargo test`, `a; b`,
-/// `FOO=1 cargo build`) starts with a wrapped tool. Looking only at the first
-/// word let `cd dir && cargo test --workspace` straight past the queue. Quoted
-/// text is not split: `grep "a|cargo b"` runs grep, not cargo, and a slot taken
-/// for it is a slot every waiting task goes without.
-#[cfg(test)]
-fn runs_wrapped(command: &str) -> bool {
-    split_unquoted(command).iter().any(|part| {
-        let all: Vec<&str> = part.split_whitespace().collect();
-        let mut words = all[tool_start(&all)..].iter().copied();
-        match words.next().map(base_name) {
-            Some("cargo") => words
-                .find(|w| !w.starts_with('+'))
-                .is_none_or(|sub| !CARGO_NO_COMPILE.contains(&sub)),
-            Some(w) => WRAPPED.contains(&w),
-            None => false,
-        }
-    })
-}
-
 /// `/usr/bin/timeout` is `timeout`.
 pub(crate) fn base_name(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
