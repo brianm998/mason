@@ -101,7 +101,14 @@ fn run(edit: &str, names: &[&str]) -> Vec<String> {
         "project setup",
     );
     let d = s.start();
-    let t = file_task_as(&d, "Light", "Please do it.", true, TrustSource::Owner, false);
+    let t = file_task_as(
+        &d,
+        "Light",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
     wait_state(&d, t, State::Landed, 120);
     std::fs::read_to_string(ev.path())
         .unwrap_or_default()
