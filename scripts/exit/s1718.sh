@@ -20,9 +20,10 @@ def fail(msg):
 
 named = {}
 for kind in ("build", "unit"):
-    found = [n for n, s in suites.items() if s.get("check") == kind]
+    # #2237 adds the client suites (swift-*, compose-*); the cargo one is the one checked here.
+    found = [n for n, s in suites.items() if s.get("check") == kind and n.startswith("cargo-")]
     if len(found) != 1:
-        fail("expected one suite with check = %r, found %r" % (kind, found))
+        fail("expected one cargo suite with check = %r, found %r" % (kind, found))
     named[kind] = found[0]
 
 bound = set()
