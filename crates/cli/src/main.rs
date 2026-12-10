@@ -50,6 +50,7 @@ mod disk;
 mod doctor;
 mod editcheck;
 mod guard;
+mod hookbash;
 mod hosts;
 mod init;
 mod new;
@@ -65,6 +66,7 @@ mod remote;
 mod remove;
 mod resources;
 mod service;
+mod submit;
 mod testing;
 
 use client::{CallError, Daemon};
@@ -100,6 +102,9 @@ mason: command-line client for the MASON pipeline
   mason task brief <id>               the recovery brief a hand-off left on a failed or stuck task (what failed, what was tried, how to resume)
   mason task diagnosis <id> [apply|dismiss N]   what the diagnosis agent said about a failed task;
                                       apply (its recommended option) or dismiss a pending one
+  mason task submit <branch> --project P [--title T] [--body-file F] [--review|--no-review]
+                                      hand a pushed, finished branch to the pipeline: it starts at the test
+                                      step, is reviewed and lands like any task (--no-review: owner only)
   mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
                                       advance (holds = owner), or stop doing so
   mason task waive-weakening <id>           owner only: accept the branch's weakening findings for
@@ -261,6 +266,7 @@ mason: command-line client for the MASON pipeline
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
+  mason llm routing [preferred-always|preferred-normally|preferred|balanced]   show or set how new tasks are spread over accounts
   mason llm policy [speed|fiscal-restraint]   show or set the spend policy: fiscal-restraint never starts a session that costs
                                       extra money, tasks wait for a free account; speed uses every account when work waits,
                                       including ones that bill extra
@@ -706,7 +712,9 @@ fn main() {
             .ok()
             .and_then(|p| p.to_str().map(String::from))
             .unwrap_or_else(|| "mason".into());
-        if let Some(out) = resources::hook_bash(&input, &needs, &mason) {
+        let parsed: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+        let ctx = hookbash::load_ctx(&parsed, &env, &config_dir);
+        if let Some(out) = hookbash::run(&input, &needs, &mason, &ctx) {
             println!("{out}");
         }
         return;
@@ -2084,8 +2092,37 @@ fn main() {
             println!("Lifted {} pause(s)", r["lifted"]);
         }
         "llm" => {
-            if a.pos().as_deref() != Some("policy") {
-                die("usage: mason llm policy [speed|fiscal-restraint]");
+            let what = a.pos();
+            if what.as_deref() == Some("routing") {
+                let want = a.pos();
+                finish(&a);
+                match want {
+                    None => {
+                        let r = or_die(d.call("GET", "/llm/routing", None));
+                        println!("{}", r["routing"].as_str().unwrap_or("?"));
+                    }
+                    Some(m)
+                        if matches!(
+                            m.as_str(),
+                            "preferred-always" | "preferred-normally" | "preferred" | "balanced"
+                        ) =>
+                    {
+                        let by = std::env::var("MASON_AS")
+                            .or_else(|_| std::env::var("USER"))
+                            .unwrap_or_default();
+                        or_die(d.call(
+                            "POST",
+                            "/llm/routing",
+                            Some(&json!({"routing": m, "by": by})),
+                        ));
+                        println!("LLM routing is now {m}; the next admission uses it.");
+                    }
+                    Some(_) => die("usage: mason llm routing [preferred-always|preferred-normally|preferred|balanced]"),
+                }
+                return;
+            }
+            if what.as_deref() != Some("policy") {
+                die("usage: mason llm policy [speed|fiscal-restraint] | mason llm routing [preferred-always|preferred-normally|preferred|balanced]");
             }
             let want = a.pos();
             finish(&a);
@@ -4888,6 +4925,44 @@ fn main() {
                         Some(&json!({"note": note})),
                     ));
                     println!("Task #{id}: refining; the brief arrives as a note (see `mason task notes {id}`)");
+                }
+                "submit" => {
+                    let parsed =
+                        submit::parse(&std::mem::take(&mut a.rest)).unwrap_or_else(|e| die(&e));
+                    if !parsed.review {
+                        act_as_owner();
+                    }
+                    let body = parsed.body_file.as_ref().map_or_else(String::new, |f| {
+                        std::fs::read_to_string(f)
+                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")))
+                    });
+                    let project = parsed.project.clone().unwrap_or_else(|| {
+                        let s = or_die(d.call("GET", "/status", None));
+                        let ps: Vec<String> = s["projects"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect();
+                        match ps.as_slice() {
+                            [one] => one.clone(),
+                            [] => die("no projects are configured (see `mason doctor`)"),
+                            many => die(&format!(
+                                "which project? use --project with one of: {}",
+                                many.join(", ")
+                            )),
+                        }
+                    });
+                    let r = or_die(d.call(
+                        "POST",
+                        "/tasks/submit",
+                        Some(&submit::request(&parsed, &project, &body)),
+                    ));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    println!("{}", submit::done(&r, &project));
                 }
                 "approve-protected" => {
                     let id = task_id(&mut a);

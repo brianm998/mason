@@ -229,12 +229,15 @@ pub fn set_protected_approval(
     let p = d
         .project(t.project)
         .ok_or((404, "the task's project is gone".to_string()))?;
-    let Some(cfg) = p.self_cfg.as_ref() else {
+    // A submitted branch (`mason task submit`) is held for protected paths in any project.
+    let submitted = crate::submit::is_submitted(d, task.0);
+    let cfg = p.self_cfg.as_ref();
+    if cfg.is_none() && !submitted {
         return Err((
             409,
             "this project has no protected files (no [self] section)".into(),
         ));
-    };
+    }
     d.store
         .set_protected_approval(task.0, on, who, now_ms())
         .map_err(|e| (500, e.to_string()))?;
@@ -248,11 +251,13 @@ pub fn set_protected_approval(
     );
     d.landing().wake();
     d.poke();
-    Ok(if cfg.holds == crate::config::Holds::Owner {
-        "in effect: holds = owner"
-    } else {
-        "none: holds = review"
-    })
+    Ok(
+        if submitted || cfg.is_some_and(|c| c.holds == crate::config::Holds::Owner) {
+            "in effect: holds = owner"
+        } else {
+            "none: holds = review"
+        },
+    )
 }
 
 /// One finding as the agent reads it: file, line and rule.
@@ -268,6 +273,34 @@ pub fn gate(c: &Ctx) -> Gate {
     let Some(cfg) = c.project.self_cfg.clone() else {
         return Gate::Go;
     };
+    gate_with(c, cfg)
+}
+
+/// The gate for a branch handed over with `mason task submit` (task 2202), run before its test
+/// step in any project, `[self]` or not: a protected path (`.github/workflows/**` and the rest of
+/// [`protect::PROTECTED`]) waits for the owner whatever `holds` says, because from here on the
+/// branch's own workflows run in its checks (decision 2019). A project's `[self] protect` globs
+/// still count; one without a `[self]` section has none beyond the compiled list.
+pub fn gate_submitted(c: &Ctx) -> Gate {
+    let cfg = match c.project.self_cfg.clone() {
+        Some(cfg) => SelfCfg {
+            holds: crate::config::Holds::Owner,
+            ..cfg
+        },
+        None => SelfCfg {
+            protect: vec![],
+            max_open: 0,
+            per_week: 0,
+            max_steps: 0,
+            period_h: 0,
+            cooldown_h: 0,
+            holds: crate::config::Holds::Owner,
+        },
+    };
+    gate_with(c, cfg)
+}
+
+fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
     let d = &c.d;
     let owner_decides = cfg.holds == crate::config::Holds::Owner;
     let ch = match change_of(&c.project, &c.branch) {

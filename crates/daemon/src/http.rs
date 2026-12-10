@@ -124,6 +124,21 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .flatten()
             .map_or(Value::Null, |(b, _)| json!(b));
         v["body"] = json!(t.body);
+        // A branch handed over with `mason task submit`: from where, by whom, reviewed or not.
+        if let Some(branch) = crate::submit::branch_of(d, t.id.0) {
+            let o: HashMap<String, String> = d
+                .store
+                .task_overrides(t.id.0)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            v["submitted"] = json!({
+                "branch": branch,
+                "by": o.get(crate::submit::BY),
+                "tip": o.get(crate::submit::TIP),
+                "review": o.get(crate::submit::REVIEW).map(String::as_str) != Some("0"),
+            });
+        }
         let edits = crate::taskedit::history(d, t.id.0);
         if let Some(last) = edits.last() {
             v["edited"] = json!({"count": edits.len(), "at": last["at"], "who": last["who"],
@@ -557,6 +572,38 @@ async fn add_task(
             // Filed from the owner's own CLI.
             let (task, seq) = file_request(&d2, pid, &b, TrustSource::Owner)?;
             Ok(json!({"task": task, "seq": seq}))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
+/// `POST /tasks/submit` (task 2202): a finished hand-made branch becomes a task that starts at
+/// the test step. Body: `project`, `branch`, optional `title`, `body`, `review` (false is the
+/// owner's alone).
+async fn submit_task(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            let project = b["project"].as_str().unwrap_or_default();
+            let Some(pid) = d2.project_id_by_name(project) else {
+                return Err(fail(
+                    StatusCode::NOT_FOUND,
+                    format!("no project {project:?}"),
+                ));
+            };
+            let req =
+                crate::submit::parse_request(&b).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+            if !req.review {
+                owner_only(&d2, &who, "submit a branch without review")?;
+            }
+            crate::submit::submit(&d2, pid, &req, &who).map_err(|(c, m)| fail(code(c), m))
         })
         .await
         .map_err(pool_err)??;
@@ -5164,6 +5211,33 @@ async fn llm_policy_set(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) ->
     Ok(Json(json!({"policy": policy.name()})))
 }
 
+/// The daemon-wide LLM routing mode (task 2192).
+async fn llm_routing_get(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    Ok(Json(json!({"routing": d.llm_routing().name()})))
+}
+
+/// Change it (`mason llm routing <mode>`); recorded as an owner intervention.
+async fn llm_routing_set(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let mode = b["routing"]
+        .as_str()
+        .and_then(crate::proxy::Routing::parse)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "routing is preferred-always, preferred-normally, preferred or balanced"
+                    .to_string(),
+            )
+        })?;
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::llmpolicy::set_routing(&d2, &who, mode))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"routing": mode.name()})))
+}
+
 /// Resume a paused provider now.
 async fn provider_resume(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6657,6 +6731,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/releases/cleanup", post(releases_cleanup))
         .route("/releases/{id}", get(releases_show))
         .route("/tasks", get(list_tasks).post(add_task))
+        .route("/tasks/submit", post(submit_task))
         .route("/tasks/{id}", get(task_detail))
         .route("/tasks/{id}/cancel", post(cancel))
         .route("/tasks/{id}/move", post(move_task))
@@ -6782,6 +6857,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/account/hold", post(account_hold))
         .route("/account/release", post(account_release))
         .route("/llm/policy", get(llm_policy_get).post(llm_policy_set))
+        .route("/llm/routing", get(llm_routing_get).post(llm_routing_set))
         .route("/providers", get(providers_list).post(providers_add))
         .route("/providers/adapters", get(providers_adapters))
         .route("/providers/order", post(providers_order))
