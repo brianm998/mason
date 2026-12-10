@@ -20,6 +20,47 @@ public struct GraphProgressBar: Equatable, Sendable {
         /// 0...1, how much of the segment is filled.
         public let fraction: Double
         public let kind: Kind
+        /// Hairline positions (0...1, between a develop step's todo items); empty elsewhere.
+        public var ticks: [Double] = []
+        /// The bright edge of a running segment's fill.
+        public var tip: Tip?
+    }
+
+    /// The live tip of a running segment (#2209): at the edge of the fill (the segment's left edge
+    /// when there is no total), flashing when `updatedAtMs` moves and fading over `staleAfterMs`.
+    public struct Tip: Equatable, Sendable {
+        public let position: Double
+        public let updatedAtMs: UInt64
+        public let staleAfterMs: UInt64
+
+        /// How long the flash lasts, in ms.
+        public static let flashMs: UInt64 = 600
+
+        /// 1 at the update, falling linearly to 0 at `staleAfterMs` (0 when it never updated).
+        public func opacity(nowMs: UInt64) -> Double {
+            guard updatedAtMs > 0, staleAfterMs > 0 else { return 0 }
+            let age = nowMs > updatedAtMs ? nowMs - updatedAtMs : 0
+            return max(0, 1 - Double(age) / Double(staleAfterMs))
+        }
+
+        /// True for the moment after an update; false under Reduce Motion, where only `opacity` shows.
+        public func flashing(nowMs: UInt64, reduceMotion: Bool) -> Bool {
+            !reduceMotion && updatedAtMs > 0 && nowMs >= updatedAtMs && nowMs - updatedAtMs < Tip.flashMs
+        }
+    }
+
+    /// A develop step's todo items split its segment into equal shares; a running check's count
+    /// fills the current item's share. Never an estimate: without a count the item is empty.
+    static func todoFraction(_ c: ProgressCell) -> Double? {
+        let n = c.todo.count
+        guard c.step == "develop", n > 0 else { return nil }
+        let done = c.todo.filter { $0.status == "done" }.count
+        var share = 0.0
+        if c.checks.last(where: { $0.result.isEmpty }) != nil, c.todo.contains(where: { $0.status != "done" }),
+           let sub = c.subs.first(where: { $0.total > 0 }) {
+            share = min(1, Double(sub.done) / Double(sub.total))
+        }
+        return min(1, (Double(done) + share) / Double(n))
     }
 
     public let segments: [Segment]
@@ -39,16 +80,25 @@ public struct GraphProgressBar: Equatable, Sendable {
         let tone = GraphTone(status: status)
         guard !cells.isEmpty, tone == .running || tone == .waiting else { return nil }
         segments = cells.map { c in
+            var seg: Segment
             switch c.state {
-            case .filled: return Segment(fraction: 1, kind: .solid)
+            case .filled: seg = Segment(fraction: 1, kind: .solid)
             case .part:
                 switch c.fill {
-                case .proportional(let f): return Segment(fraction: f, kind: .solid)
-                case .typical(let f): return Segment(fraction: f, kind: .typical)
-                case .outline: return Segment(fraction: 0, kind: .track)
+                case .proportional(let f): seg = Segment(fraction: f, kind: .solid)
+                case .typical(let f): seg = Segment(fraction: f, kind: .typical)
+                case .outline: seg = Segment(fraction: 0, kind: .track)
                 }
-            default: return Segment(fraction: 0, kind: .track)
+                if let f = GraphProgressBar.todoFraction(c) {
+                    seg = Segment(fraction: f, kind: .solid)
+                    let n = c.todo.count
+                    seg.ticks = n > 1 ? (1..<n).map { Double($0) / Double(n) } : []
+                }
+                if c.updatedAtMs > 0 { seg.tip = Tip(position: seg.kind == .track ? 0 : seg.fraction,
+                              updatedAtMs: c.updatedAtMs, staleAfterMs: c.staleAfterMs) }
+            default: seg = Segment(fraction: 0, kind: .track)
             }
+            return seg
         }
         let run = cells.first { $0.state == .part }
         countText = run?.countText ?? ""

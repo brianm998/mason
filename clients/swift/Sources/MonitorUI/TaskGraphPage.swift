@@ -31,6 +31,8 @@ struct TaskGraphCard: View {
     var model: MonitorModel?
     var open: (UInt64) -> Void = { _ in }
 
+    private var style: TaskBadgeStyle? { TaskBadgeStyle(node.hasBadge ? node.badge : nil) }
+
     var body: some View {
         let tone = GraphTone(status: node.status)
         let w = TaskGraphGeometry.cardWidth * CGFloat(scale), h = TaskGraphGeometry.cardHeight * CGFloat(scale)
@@ -43,14 +45,24 @@ struct TaskGraphCard: View {
             } else {
                 column(bar: nil)
             }
-            Circle().fill(theme.background).frame(width: 6, height: 6)
-                .offset(x: w - 12, y: 6)
+            if style == nil {
+                Circle().fill(theme.background).frame(width: 6, height: 6)
+                    .offset(x: w - 12, y: 6)
+            }
         }
         .frame(width: w, height: h)
         .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(alignment: .topTrailing) {
+            if let style {
+                let d = TaskBadgeStyle.diameter * CGFloat(scale)
+                TaskBadgeView(style: style, diameter: d)
+                    .offset(x: d / 2, y: -d / 2)
+            }
+        }
         .graphHoverPanel(node: node, model: model, open: open)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(GraphHoverPanel(node).accessibilityLabel(key: node.key, running: spoken))
+        .accessibilityLabel(GraphHoverPanel(node).accessibilityLabel(key: node.key, running: spoken)
+            + (style.map { " " + $0.spoken + "." } ?? ""))
         .accessibilityIdentifier("graph:card:\(node.id)")
     }
 
@@ -116,6 +128,13 @@ struct GraphBarView: View {
                                 Rectangle().fill(theme.background.opacity(seg.kind == .typical ? 0.6 : 1))
                                     .frame(width: geo.size.width * CGFloat(seg.fraction))
                             }
+                            ForEach(Array(seg.ticks.enumerated()), id: \.offset) { _, t in
+                                Rectangle().fill(theme.background.opacity(0.55)).frame(width: 0.5)
+                                    .offset(x: geo.size.width * CGFloat(t))
+                            }
+                            if let tip = seg.tip {
+                                GraphTipView(tip: tip, width: geo.size.width, theme: theme)
+                            }
                         }
                     }
                 }
@@ -124,6 +143,60 @@ struct GraphBarView: View {
         }
         .padding(.horizontal, 6 * s).padding(.bottom, TaskGraphGeometry.cardBottomPad)
         .accessibilityIdentifier("graph:bar")
+    }
+}
+
+/// The bright 2 pt tip at the edge of a running segment's fill: flashes when the step updates and
+/// fades over its stale-after time. With Reduce Motion it does not flash; its opacity still follows
+/// the fade. Nothing is announced: the view is hidden from accessibility.
+struct GraphTipView: View {
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
+    let tip: GraphProgressBar.Tip
+    let width: CGFloat
+    let theme: Theme
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
+            let now = UInt64(max(0, ctx.date.timeIntervalSince1970 * 1000))
+            let flash = tip.flashing(nowMs: now, reduceMotion: reduceMotion)
+            let o = tip.opacity(nowMs: now)
+            if o > 0 {
+                Rectangle().fill(Color.white.opacity(flash ? 1 : o)).frame(width: flash ? 3 : 2)
+                    .offset(x: min(max(0, width * CGFloat(tip.position) - 2), max(0, width - 2)))
+                    .shadow(color: .white.opacity(flash ? 0.9 : 0), radius: 2)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// The task health badge (#2209): a circle ringed in the canvas colour, an icon per kind, or the
+/// number of problems when there is more than one. Amber warns, red asks for action, gray informs.
+struct TaskBadgeView: View {
+    @Environment(\.theme) var theme
+    let style: TaskBadgeStyle
+    var diameter: CGFloat = TaskBadgeStyle.diameter
+
+    var body: some View {
+        ZStack {
+            Circle().fill(theme.background)
+            Circle().fill(fill).padding(diameter * 0.12)
+            if let n = style.count {
+                Text("\(n)").font(.system(size: diameter * 0.5, weight: .bold)).foregroundStyle(.white)
+            } else {
+                Image(systemName: style.symbol).font(.system(size: diameter * 0.5, weight: .bold)).foregroundStyle(.white)
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .accessibilityHidden(true)
+    }
+
+    private var fill: Color {
+        switch style.level {
+        case .warn: return theme.slow
+        case .act: return theme.attention
+        case .info: return theme.muted
+        }
     }
 }
 
@@ -407,6 +480,10 @@ struct TaskGraphStripContent: View {
                 for n in graph.nodes {
                     let r = s.rect(n)
                     ctx.fill(Path(roundedRect: r, cornerRadius: 2), with: .color(theme.graph(GraphTone(status: n.status))))
+                    if let b = TaskBadgeStyle(n.hasBadge ? n.badge : nil), b.level != .info {
+                        let mark = CGRect(x: r.minX, y: r.minY, width: r.width, height: 2)
+                        ctx.fill(Path(mark), with: .color(b.level == .act ? theme.attention : theme.slow))
+                    }
                 }
             }
             .frame(maxWidth: .infinity).frame(height: TaskGraphStrip.height)

@@ -17,6 +17,16 @@ struct GraphHoverPanelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(panel.header).font(theme.small(.semibold)).foregroundStyle(theme.muted)
+            if let b = panel.badge {
+                HStack(alignment: .top, spacing: 6) {
+                    TaskBadgeView(style: b, diameter: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(b.text).font(theme.small(.semibold)).foregroundStyle(theme.text)
+                        if !b.detail.isEmpty { Text(b.detail).font(theme.small()).foregroundStyle(theme.muted) }
+                    }.fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("graph:badge-text")
+            }
             Text(panel.title).font(theme.body(.semibold)).foregroundStyle(theme.text)
                 .fixedSize(horizontal: false, vertical: true)
             if !panel.summary.isEmpty {

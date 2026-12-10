@@ -528,7 +528,13 @@ struct TaskDetailPage: View {
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                Text("\(r.key) \(r.title)").font(theme.title()).accessibilityIdentifier("detail:\(r.id)")
+                HStack(spacing: theme.spacingSmall) {
+                    Text("\(r.key) \(r.title)").font(theme.title()).accessibilityIdentifier("detail:\(r.id)")
+                    if let b = TaskBadgeStyle(r.hasBadge ? r.badge : nil) {
+                        TaskBadgeView(style: b, diameter: 18).accessibilityHidden(false)
+                            .accessibilityLabel(b.spoken).accessibilityIdentifier("detail:badge")
+                    }
+                }
                 Text("\(r.project), \(r.state.replacingOccurrences(of: "_", with: " ")), \(Format.duration(ms: r.inState(now: model.daemonNow()))) in this state")
                     .font(theme.body()).foregroundStyle(theme.muted)
                 if !r.whyWaiting.isEmpty {
