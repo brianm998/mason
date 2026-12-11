@@ -67,7 +67,7 @@ fn provider(script: &str, dispatch: bool) -> P {
         "o/r",
         TokenRef::File(tok),
     );
-    let p = GitHubRelease::new(gh, train(dispatch), d.path().join("scratch"));
+    let p = GitHubRelease::new(gh, train(dispatch), d.path().join("scratch"), "main".into());
     P { p, http, _d: d }
 }
 
@@ -246,6 +246,50 @@ fn dispatch_sends_the_trains_input_names_and_a_tag_push_sends_nothing() {
     let t = provider("dispatch.json", false);
     t.p.start(&r).unwrap();
     assert!(t.http.requests().is_empty());
+}
+
+fn dry_ref() -> ReleaseRef {
+    ReleaseRef {
+        version: "1.0".into(),
+        build: 7,
+        sha: SHA.into(),
+        tag: "v1.0-7".into(),
+    }
+}
+
+fn posts(t: &P) -> Vec<String> {
+    t.http
+        .requests()
+        .iter()
+        .filter(|r| r.url.ends_with("/dispatches"))
+        .map(|r| r.body.clone().unwrap())
+        .collect()
+}
+
+#[test]
+fn dry_run_dispatches_on_the_base_branch_never_a_sha() {
+    let t = provider("dry_run.json", true);
+    let run = t.p.start_dry_run(&dry_ref()).unwrap().unwrap();
+    let bodies = posts(&t);
+    assert_eq!(bodies.len(), 2);
+    for b in &bodies {
+        let v: serde_json::Value = serde_json::from_str(b).unwrap();
+        assert_eq!(v["ref"], "main", "{b}");
+        assert_ne!(v["ref"], SHA, "{b}");
+        assert_eq!(v["inputs"]["ref"], SHA, "{b}");
+        assert_eq!(v["inputs"]["dry_run"], "true", "{b}");
+    }
+    assert!(run.0.contains(SHA));
+    assert!(t.http.unused().is_empty());
+}
+
+#[test]
+fn dry_run_refuses_a_moved_branch_tip() {
+    let t = provider("dry_run_moved.json", true);
+    let e = t.p.start_dry_run(&dry_ref()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert!(e.detail.contains("main"), "{}", e.detail);
+    assert!(posts(&t).is_empty());
 }
 
 #[test]
