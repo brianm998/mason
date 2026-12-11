@@ -22,6 +22,7 @@ pub mod intake;
 pub mod introspect;
 pub mod notify;
 pub mod owner_action;
+pub mod pair_request;
 pub mod plan;
 pub mod progress;
 pub mod progress_text;

@@ -578,6 +578,12 @@ struct BannersView: View {
                 .accessibilityIdentifier(row.uiID + "-text")
                 .probe(row.uiID + "-text")
             if row.clientID == "daemon-update" { adviceView }
+            if row.daemonKind == PairRequest.kind, let b = row.bannerIndex.flatMap({ (model.header?.banners ?? []).indices.contains($0) ? model.header?.banners[$0] : nil }),
+               let id = PairRequest.id(target: b.target) {
+                Button("Owner") { model.allowPairRequest(id: id, role: "owner") }.accessibilityIdentifier("pair-request:\(id):owner")
+                Button("Viewer") { model.allowPairRequest(id: id, role: "viewer") }.accessibilityIdentifier("pair-request:\(id):viewer")
+                Button("Deny", role: .destructive) { model.denyPairRequest(id: id) }.accessibilityIdentifier("pair-request:\(id):deny")
+            }
             if let button = row.button {
                 let working = row.uiID.hasPrefix("notice:") && model.noticeWorking
                 Button(working ? "Working…" : button) { press(row) }.disabled(working).accessibilityIdentifier(row.uiID)

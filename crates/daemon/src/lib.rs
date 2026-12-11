@@ -139,6 +139,7 @@ pub mod ownernotes;
 pub mod ownersteps;
 pub mod ownwait;
 pub mod pacing;
+pub mod pair_request;
 pub mod place;
 pub mod placetimes;
 pub mod plan_view;

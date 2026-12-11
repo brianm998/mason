@@ -44,8 +44,32 @@ public struct PairingScreenState: Equatable, Sendable {
     public var code = ""
     public var error: String?
     public var busy = false
+    /// A pairing request is out and the owner has not answered on the Mac.
+    public var waiting = false
 
     public init() {}
+
+    /// Ask a nearby daemon to pair; the service to send the request to, or nil when one is out.
+    public mutating func beginRequest(_ s: ResolvedService) -> ResolvedService? {
+        guard !busy, !waiting else { return nil }
+        choose(s)
+        waiting = true
+        return s
+    }
+
+    /// The owner allowed it: the code arrives here and `PairingModel` pairs with it.
+    public mutating func requestAnswered(code: String) {
+        waiting = false
+        setCode(code)
+    }
+
+    public mutating func requestFailed(_ e: Error) {
+        waiting = false
+        error = PairRequest.message(e)
+    }
+
+    /// Cancel was pressed: nothing is shown as an error.
+    public mutating func cancelRequest() { waiting = false; error = nil }
 
     /// The caution under the Nearby list.
     public static let nearbyWarning =
@@ -130,6 +154,34 @@ public final class PairingModel: ObservableObject {
 
     /// A `mason://pair` link opened the app.
     public func open(url: URL) { state.scanned(url.absoluteString) }
+
+    private var requestTask: Task<Void, Never>?
+
+    /// "Request pairing" on a Nearby row: ask, wait for the owner on the Mac, then pair with the
+    /// code that comes back on this same connection.
+    public func requestPairing(_ s: ResolvedService) {
+        guard let target = state.beginRequest(s) else { return }
+        let name = deviceName
+        requestTask = Task { [weak self] in
+            do {
+                let code = try await Pairing.request(host: target.host, port: target.port,
+                                                     fingerprint: target.record.fingerprint, deviceName: name)
+                guard let self, !Task.isCancelled, self.state.waiting else { return }
+                self.state.requestAnswered(code: code)
+                await self.submit()
+            } catch {
+                guard let self, !Task.isCancelled, self.state.waiting else { return }
+                self.state.requestFailed(error)
+            }
+        }
+    }
+
+    /// Cancel while waiting: dropping the connection withdraws the request on the Mac.
+    public func cancelRequest() {
+        requestTask?.cancel()
+        requestTask = nil
+        state.cancelRequest()
+    }
 
     public func submit() async {
         guard let req = state.begin() else { return }

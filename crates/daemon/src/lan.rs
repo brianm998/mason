@@ -51,6 +51,8 @@ pub struct Info {
 pub struct LanState {
     pairing: Mutex<Pairing>,
     info: Mutex<Option<Info>>,
+    /// Phone-initiated pairing requests waiting for the owner.
+    pub requests: crate::pair_request::Requests,
     /// Ids of revoked devices, so open sockets can close.
     pub revoked: tokio::sync::broadcast::Sender<u64>,
 }
@@ -60,7 +62,14 @@ impl LanState {
         LanState {
             pairing: Mutex::new(Pairing::default()),
             info: Mutex::new(None),
+            requests: Default::default(),
             revoked: tokio::sync::broadcast::channel(64).0,
+        }
+    }
+    /// Record a code the owner approved (the same record `POST /pair/codes` makes).
+    pub(crate) fn issue(&self, code: String, role: Role, now_ms: u64) {
+        if let Ok(mut p) = self.pairing.lock() {
+            p.issue(code, role, now_ms);
         }
     }
     pub fn info(&self) -> Option<Info> {
@@ -298,14 +307,16 @@ async fn serve(
     use hyper_util::server::conn::auto::Builder;
     use hyper_util::service::TowerToHyperService;
     loop {
-        let tcp = match listener.accept().await {
-            Ok((t, _)) => t,
+        let (tcp, peer) = match listener.accept().await {
+            Ok(t) => t,
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
-        let (acceptor, app) = (acceptor.clone(), app.clone());
+        // The request route needs the source address, for its one-per-device limit.
+        let source = crate::pair_request::Source(peer.ip().to_string());
+        let (acceptor, app) = (acceptor.clone(), app.clone().layer(axum::Extension(source)));
         tokio::spawn(async move {
             let Ok(Ok(tls)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
@@ -367,6 +378,8 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .layer(axum::middleware::from_fn_with_state(d.clone(), guard));
     Router::new()
         .route("/pair", post(pair))
+        // Open like `/pair`, and grants nothing: a code exists only after the owner allows.
+        .route("/pair/request", post(crate::pair_request::request))
         .with_state(d)
         .merge(guarded)
 }
