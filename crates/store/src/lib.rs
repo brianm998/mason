@@ -1059,7 +1059,14 @@ pub struct LedgerRow {
     pub last_seen_ms: u64,
     pub at: u64,
     pub note: String,
+    /// How the test failed when first seen red at the base, normalised; empty when not recorded.
+    pub first_error: String,
+    /// The project it was seen in; empty on entries from before the column.
+    pub project: String,
 }
+
+/// How long a base-red ledger entry excuses anything before the owner must renew or fix it.
+pub const KNOWN_RED_TTL_MS: u64 = 14 * 86_400_000;
 
 impl Store {
     /// Open or create the database, migrate it, and bring projections up to
@@ -6571,8 +6578,7 @@ impl Store {
         })
     }
 
-    /// Note that `test` was seen red at `base`. Adds a ledger entry (source `base`, no
-    /// expiry) if there is none and returns `true`; otherwise only refreshes `last_seen_ms`.
+    /// Note that `test` was seen red at `base`, with no error recorded and the default expiry.
     pub fn ledger_seen_red(
         &self,
         suite: &str,
@@ -6581,27 +6587,93 @@ impl Store {
         base: &str,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let (s, t, src, b) = (
+        self.ledger_seen_red_with(
+            suite,
+            test,
+            source,
+            base,
+            now_ms,
+            "",
+            "",
+            now_ms.saturating_add(KNOWN_RED_TTL_MS),
+        )
+    }
+
+    /// Note that `test` was seen red at `base` with `first_error` (normalised) in `project`.
+    /// Adds a ledger entry expiring at `expires_at` if there is none and returns `true`;
+    /// otherwise only refreshes `last_seen_ms` (the expiry is never pushed out) and fills in an
+    /// error and project the entry lacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ledger_seen_red_with(
+        &self,
+        suite: &str,
+        test: &str,
+        source: &str,
+        base: &str,
+        now_ms: u64,
+        first_error: &str,
+        project: &str,
+        expires_at: u64,
+    ) -> Result<bool, StoreError> {
+        let (s, t, src, b, e, p) = (
             suite.to_string(),
             test.to_string(),
             source.to_string(),
             base.to_string(),
+            first_error.to_string(),
+            project.to_string(),
         );
         self.write(move |c| {
             let n = c.execute(
-                "UPDATE quarantine SET last_seen_ms = ?3 WHERE suite = ?1 AND test = ?2",
-                params![s, t, now_ms as i64],
+                "UPDATE quarantine SET last_seen_ms = ?3, \
+                 first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
+                 project = CASE WHEN project = '' THEN ?5 ELSE project END \
+                 WHERE suite = ?1 AND test = ?2",
+                params![s, t, now_ms as i64, e, p],
             )?;
             if n > 0 {
                 return Ok(false);
             }
             c.execute(
-                "INSERT INTO quarantine(suite, test, owner, expires_at, reason, at, source, first_base, last_seen_ms) \
-                 VALUES (?1,?2,'mason',?6,'red at the merge base',?3,?4,?5,?3)",
-                params![s, t, now_ms as i64, src, b, i64::MAX],
+                "INSERT INTO quarantine(suite, test, owner, expires_at, reason, at, source, first_base, last_seen_ms, first_error, project) \
+                 VALUES (?1,?2,'mason',?6,'red at the merge base',?3,?4,?5,?3,?7,?8)",
+                params![s, t, now_ms as i64, src, b, expires_at.min(i64::MAX as u64) as i64, e, p],
             )
             .map(|_| true)
         })
+    }
+
+    /// The unexpired base-red entries for `suite`: `(test, first_error)`. What may excuse a red.
+    pub fn ledger_base_reds(
+        &self,
+        suite: &str,
+        now_ms: u64,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let s = suite.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT test, first_error FROM quarantine WHERE suite = ?1 AND source = 'base' AND expires_at > ?2 ORDER BY test",
+            )?;
+            let rows = st.query_map(params![s, now_ms as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    /// Lift landing's known-red ceiling freeze. Another source's freeze stays.
+    pub fn clear_known_red_freeze(&self, project: &str) -> Result<bool, StoreError> {
+        self.clear_freeze_from("known-red-ceiling", project)
+    }
+
+    /// Freeze landing because the unexpired known-red entries exceed the ceiling. Never replaces
+    /// another source's freeze.
+    pub fn set_known_red_freeze(
+        &self,
+        project: &str,
+        reason: &str,
+        fix_task: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.set_freeze_from("known-red-ceiling", project, reason, fix_task, now_ms)
     }
 
     /// Set the fix task of a ledger entry (and clear the note).
@@ -6658,7 +6730,7 @@ impl Store {
     pub fn ledger(&self) -> Result<Vec<LedgerRow>, StoreError> {
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT suite, test, owner, expires_at, reason, source, fix_task, first_base, last_seen_ms, at, note \
+                "SELECT suite, test, owner, expires_at, reason, source, fix_task, first_base, last_seen_ms, at, note, first_error, project \
                  FROM quarantine ORDER BY suite, test",
             )?;
             let rows = st.query_map([], |r| {
@@ -6674,6 +6746,8 @@ impl Store {
                     last_seen_ms: r.get::<_, i64>(8)? as u64,
                     at: r.get::<_, i64>(9)? as u64,
                     note: r.get(10)?,
+                    first_error: r.get(11)?,
+                    project: r.get(12)?,
                 })
             })?;
             rows.collect()

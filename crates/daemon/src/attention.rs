@@ -944,12 +944,21 @@ fn ledger_alerts(d: &Daemon, w: &mason_engine::World, now: u64) -> Vec<(String, 
         out.push((
             format!("known-red:{}:{}", r.suite, r.test),
             "known_red".into(),
-            format!(
-                "{} :: {} has been red at the base for {} days and {fix}",
-                r.suite,
-                r.test,
-                now.saturating_sub(r.at) / 86_400_000
-            ),
+            if r.source == "base" && r.expires_at <= now {
+                format!(
+                    "{} :: {} has been red at the base for {} days, its known-red entry has expired and excuses nothing, and {fix}. Fix it, or quarantine it as the owner (source owner, with an expiry)",
+                    r.suite,
+                    r.test,
+                    now.saturating_sub(r.at) / 86_400_000
+                )
+            } else {
+                format!(
+                    "{} :: {} has been red at the base for {} days and {fix}",
+                    r.suite,
+                    r.test,
+                    now.saturating_sub(r.at) / 86_400_000
+                )
+            },
         ));
     }
     out
@@ -1032,10 +1041,99 @@ fn file_missing_fixes(d: &Arc<Daemon>, now: u64) {
     }
 }
 
-/// The periodic pass: file what a stale known-red entry lacks, then bring the alerts up to date.
+/// The periodic pass: file what a stale known-red entry lacks, hold landing to the known-red
+/// ceiling, then bring the alerts up to date.
 pub fn alert_pass(d: &Arc<Daemon>) -> (Vec<String>, Vec<String>) {
     file_missing_fixes(d, now_ms());
+    known_red_ceiling_pass(d, now_ms());
     sync_alerts(d)
+}
+
+/// The ceiling each project was last seen with (`known_red_max` of its landing.toml), for the
+/// header, which must not read the base branch on every call.
+static KNOWN_RED_MAX: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// `known_red_max` of `project` as the last pass read it; the default before the first pass.
+pub fn known_red_max_of(project: &str) -> usize {
+    KNOWN_RED_MAX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(project)
+        .copied()
+        .unwrap_or(mason_landing::config::DEFAULT_KNOWN_RED_MAX)
+}
+
+/// Unexpired base-red ledger entries per project name. An entry from before the ledger kept its
+/// project is placed by [`entry_project`]; one that cannot be placed counts for none.
+pub fn known_red_counts(
+    d: &Daemon,
+    w: &mason_engine::World,
+    now: u64,
+) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    for r in d.store.ledger().unwrap_or_default() {
+        if r.source != "base" || r.expires_at <= now {
+            continue;
+        }
+        let name = if r.project.is_empty() {
+            entry_project(d, w, &r).and_then(|pid| d.projects().get(&pid).map(|p| p.id.clone()))
+        } else {
+            Some(r.project.clone())
+        };
+        if let Some(n) = name {
+            *out.entry(n).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+/// Freeze landing for a project whose unexpired known-red entries exceed its `known_red_max`
+/// (source `known-red-ceiling`), and lift that freeze when the count is back at the ceiling.
+/// Another source's freeze is never replaced. The freeze names the oldest live fix task so that
+/// fixes can pass it.
+pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
+    let Ok(w) = d.world() else { return };
+    let counts = known_red_counts(d, &w, now);
+    for (pid, p) in d.projects() {
+        let n = counts.get(&p.id).copied().unwrap_or(0);
+        let cached = KNOWN_RED_MAX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&p.id);
+        let max = if n > 0 || !cached {
+            let m = crate::landing::load_config(d, pid)
+                .map_or(mason_landing::config::DEFAULT_KNOWN_RED_MAX, |c| {
+                    c.known_red_max
+                });
+            KNOWN_RED_MAX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p.id.clone(), m);
+            m
+        } else {
+            known_red_max_of(&p.id)
+        };
+        if n > max {
+            let reason = format!("{n} known-red entries exceed known_red_max = {max}");
+            let fix = d
+                .store
+                .ledger()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.source == "base" && r.expires_at > now && r.project == p.id)
+                .filter_map(|r| r.fix_task)
+                .find(|n| {
+                    w.tasks.get(&TaskId(*n)).is_some_and(|t| {
+                        !matches!(t.state, State::Landed | State::Canceled | State::Failed)
+                    })
+                });
+            let _ = d.store.set_known_red_freeze(&p.id, &reason, fix, now);
+            d.landing.wake();
+        } else if d.store.clear_known_red_freeze(&p.id).unwrap_or(false) {
+            d.landing.wake();
+        }
+    }
 }
 
 /// Free disk is below the floor, or a store write was just refused for want of it. Names the

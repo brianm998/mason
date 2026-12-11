@@ -25,6 +25,10 @@ parallel = 1
 narrow_past_red   = true
 request_full_test = false
 
+# At most this many unexpired known-red entries (tests red at the base, each with a fix task and a
+# 14-day expiry) before landing freezes and only fix tasks pass (#2387).
+known_red_max = 20
+
 # A conflict the known resolvers below leave goes to a short light-tier session (task 2099) before
 # the task is deferred or sent back to development; its result passes the marker check and the
 # dropped-line audit or is thrown away.
