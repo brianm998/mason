@@ -141,20 +141,25 @@ final class TaskGraphGeometryTests: XCTestCase {
         }
     }
 
-    func testStripScalesToWidth() {
-        let v = fixture()
-        for w in [160.0, 600.0] as [CGFloat] {
-            let s = TaskGraphStrip(v, width: w)
-            let r0 = s.rect(slot: 0, lane: 0), r3 = s.rect(slot: 3, lane: 1)
-            XCTAssertLessThanOrEqual(r3.maxX, w)
-            XCTAssertGreaterThanOrEqual(r0.minX, 0)
-            XCTAssertLessThan(r0.minX, r3.minX)
-            XCTAssertLessThan(r0.minY, r3.minY)
-            XCTAssertLessThanOrEqual(r3.maxY, TaskGraphStrip.height)
-            XCTAssertEqual(s.segments(of: v).count, 2)
+    func testMiniGraphIsXsHorizontalAndFixedHeight() {
+        XCTAssertEqual(TaskGraphMini.size, .xs)
+        XCTAssertFalse(TaskGraphMini.vertical)
+        XCTAssertEqual(TaskGraphMini.height(scale: 1), 180)
+        XCTAssertEqual(TaskGraphMini.height(scale: 2), 360)
+        // Two lanes of xs cards and the heading row fit in the height at text scale 1.
+        let g = TaskGraphGeometry(fixture(), vertical: false, textZoom: 1, size: TaskGraphMini.size)
+        XCTAssertLessThanOrEqual(g.canvasSize.height, TaskGraphMini.height + 1)
+        // Every card sits inside the canvas, and the height never shrinks below 0.5 scale.
+        for n in fixture().nodes {
+            let r = g.cardRect(n)
+            XCTAssertGreaterThanOrEqual(r.minX, 0)
+            XCTAssertLessThanOrEqual(r.maxX, g.canvasSize.width + 1)
+            XCTAssertLessThanOrEqual(r.maxY, g.canvasSize.height + 1)
         }
-        XCTAssertGreaterThan(TaskGraphStrip(v, width: 600).rect(slot: 3, lane: 0).minX,
-                             TaskGraphStrip(v, width: 160).rect(slot: 3, lane: 0).minX)
+        XCTAssertEqual(TaskGraphMini.height(scale: 0.1), TaskGraphMini.height(scale: 0.5))
+        XCTAssertEqual(TaskGraphMini.height(scale: 1), TaskGraphMini.height)
+        XCTAssertGreaterThan(g.canvasSize.width, 0)
+        XCTAssertGreaterThan(TaskGraphGeometry.headingHeight, 0)
     }
 
     func testStatusMapsToTone() {
@@ -197,8 +202,7 @@ final class TaskGraphGeometryTests: XCTestCase {
         }
     }
 
-    /// Task #2254: a blocker edge and a file-hold edge keep their kinds through the geometry, on
-    /// the page and on the Home strip.
+    /// Task #2254: a blocker edge and a file-hold edge keep their kinds through the geometry.
     func testEdgesCarryTheirKind() {
         var v = TaskGraphView()
         v.nodes = [node(1, slot: 0, lane: 0), node(2, slot: 1, lane: 0), node(3, slot: 2, lane: 0)]
@@ -209,8 +213,5 @@ final class TaskGraphGeometryTests: XCTestCase {
         XCTAssertEqual(paths.count, 2)
         XCTAssertEqual(paths.map(\.kind), ["", "hold"])
         XCTAssertEqual(paths.map(\.isHold), [false, true])
-        let segments = TaskGraphStrip(v, width: 300).segments(of: v)
-        XCTAssertEqual(segments.map(\.kind), ["", "hold"])
-        XCTAssertEqual(segments.map(\.isHold), [false, true])
     }
 }
