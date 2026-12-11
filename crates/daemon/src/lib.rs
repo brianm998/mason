@@ -201,6 +201,7 @@ pub mod shard_count;
 pub mod shards;
 pub mod shed;
 pub mod skills;
+pub mod slowcapture;
 pub mod ssh_keys;
 pub mod stable_app;
 pub mod stall;
