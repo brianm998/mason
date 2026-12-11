@@ -14,6 +14,7 @@ import SwiftUI
 ///     monitor-tool snapshot --port P --out DIR      render screenshots from `masond --demo-manual`
 ///     monitor-tool snapshot --ipad --port P --out DIR   the same at iPad landscape sizes (1366x1024, 1180x820), light and dark, via ImageRenderer
 ///     monitor-tool snapshot --phone [--landscape] --port P --out DIR   home, a task, a section and Landing at the phone sizes (portrait 393x852, 375x667; landscape 852x393, 932x430), light and dark, via ImageRenderer
+///     monitor-tool snapshot --appstore --port P --out DIR   App Store sets: iPhone 6.9" (1320x2868) and iPad 13" (2064x2752), portrait and landscape, via ImageRenderer
 ///     monitor-tool editor --port P --project NAME [--step S] --out DIR   dump what the pipeline editor shows
 ///     monitor-tool answer --port P --task N [--option 1 | --text WORDS] [--context TEXT] [--hash H]   answer a task's open question as the monitor does
 ///     monitor-tool approve --port P --task N [--diff HASH]   what the Approve button sends (the hold's diff hash, as shown)
@@ -72,7 +73,8 @@ struct Tool {
         case "conformance": await conformance(model, out)
         case "editor": await editor(model, args, out)
         case "snapshot":
-            if args.contains("--phone") { await phoneSnapshots(model, out, landscape: args.contains("--landscape")) }
+            if args.contains("--appstore") { await appStoreSnapshots(model, out) }
+            else if args.contains("--phone") { await phoneSnapshots(model, out, landscape: args.contains("--landscape")) }
             else if args.contains("--ipad") { await ipadSnapshots(model, out) }
             else { await snapshots(model, out) }
         case "task-page": await taskPage(model, args, out)
@@ -489,6 +491,21 @@ struct Tool {
             await until("task #1") { model.taskDetail?.row.id == 1 }
             await settle(model)
             for n in try IPadSnapshot.write(model, page: "task", to: out) { print("wrote \(n)") }
+        } catch { fail("cannot render: \(error)") }
+    }
+
+    /// Home and a task's page for the App Store sets (`AppStoreSnapshot`): `<device>-<orientation>-<page>.png`.
+    @MainActor
+    static func appStoreSnapshots(_ model: MonitorModel, _ out: URL) async {
+        for _ in 0..<4 { _ = await step(model) }
+        model.setExpanded("needs_attention", true)
+        await settle(model)
+        do {
+            for n in try AppStoreSnapshot.write(model, page: "home", pushed: [], to: out) { print("wrote \(n)") }
+            model.go(.task(1))
+            await until("task #1") { model.taskDetail?.row.id == 1 }
+            await settle(model)
+            for n in try AppStoreSnapshot.write(model, page: "task", pushed: [.task(1)], to: out) { print("wrote \(n)") }
         } catch { fail("cannot render: \(error)") }
     }
 

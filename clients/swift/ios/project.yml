@@ -24,7 +24,8 @@ targets:
       - path: MasonIOS
         excludes:
           - Info.plist
-          - MasonIOS.entitlements
+          - MasonIOS-Debug.entitlements
+          - MasonIOS-Release.entitlements
     dependencies:
       - package: MasonMonitor
         product: MonitorCore
@@ -38,11 +39,16 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(MASON_IOS_BUNDLE_ID)
         INFOPLIST_FILE: MasonIOS/Info.plist
-        CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
+    # Push environment per configuration: Debug is sandbox, Release is production (PushEnv.current).
+    configs:
+      Debug:
+        CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS-Debug.entitlements
+      Release:
+        CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS-Release.entitlements
   # Logic tests for the iOS-only branches (`#if os(iOS)`), host-less: no app is launched and no
   # window opens. Run by `make ios-test` (CI only). There is no UI-test bundle.
   MasonIOSTests:
