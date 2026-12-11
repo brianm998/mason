@@ -27,7 +27,7 @@ jf() {  # FILTER: a python expression over the parsed document `j` on stdin
   python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"
 }
 jq_state() { sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
-fail() { echo "FAILED: $*" >&2; set +e; m task show 0 >&2 2>&1; m node list >&2 2>&1; cat "$root/ran" >&2; tail -30 "$root/masond.log" >&2; tail -30 "$root/node.log" >&2; m task show 0 --json >&2 2>&1; for f in "$root"/d/t/0/suites-r*/* "$root"/d/t/0/test-notes.txt; do echo "--- $f" >&2; head -c 3000 "$f" >&2; done 2>/dev/null; grep -E "shard|split|node" "$root/masond.log" >&2 2>/dev/null; find "$root/d/t" | head -40 >&2; cat "$root/pushes.log" >&2 2>/dev/null; exit 1; }
+fail() { echo "FAILED: $*" >&2; set +e; m task show 0 >&2 2>&1; m node list >&2 2>&1; cat "$root/ran" >&2; cat "$root/pushes.log" >&2 2>/dev/null; for f in "$root"/d/t/0/suites-r*/* "$root"/d/t/0/test-notes.txt; do echo "FILE $(basename "$f"): $(head -c 700 "$f" | tr '\n\t' '  ')" >&2; done; echo "MASONDLOG: $(grep -E "shard|split|node" "$root/masond.log" | head -c 1500 | tr '\n' ' ')" >&2; exit 1; }
 landed() {  # TASK
   local end=$((SECONDS + 240))
   until [ "$(m task show "$1" --json 2>/dev/null | jq_state)" = landed ]; do
