@@ -29,8 +29,8 @@ Secret values cannot be read back from the star repository's settings, so re-ent
 - Developer ID certificate `.p12` (`APPLE_CERTIFICATE_P12_BASE64`) and its password
   (`APPLE_CERTIFICATE_PASSWORD`);
 - the keychain password (`KEYCHAIN_PASSWORD`);
-- the App Store Connect key (`APPLE_API_KEY_P8_BASE64`), its id (`APPLE_API_KEY_ID`) and issuer
-  (`APPLE_API_ISSUER_ID`);
+- the App Store Connect key (`ASC_KEY_P8`, the whole `.p8` text), its id (`ASC_KEY_ID`) and issuer
+  (`ASC_ISSUER_ID`);
 - the team id (`APPLE_TEAM_ID`);
 - the minisign key (`MINISIGN_SECRET_KEY`) and password (`MINISIGN_PASSWORD`);
 - the TestFlight credentials described in docs/ios-testflight.md.

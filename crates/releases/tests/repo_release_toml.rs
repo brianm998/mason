@@ -113,9 +113,6 @@ fn repo_release_toml_secrets_and_destinations() {
         "APPLE_CERTIFICATE_P12_BASE64",
         "APPLE_CERTIFICATE_PASSWORD",
         "KEYCHAIN_PASSWORD",
-        "APPLE_API_KEY_P8_BASE64",
-        "APPLE_API_KEY_ID",
-        "APPLE_API_ISSUER_ID",
         "APPLE_TEAM_ID",
         "MINISIGN_SECRET_KEY",
         "MINISIGN_PASSWORD",
@@ -135,7 +132,7 @@ fn repo_release_toml_secrets_and_destinations() {
         scope: SecretScope::Var,
     });
     assert_eq!(t.secrets, want);
-    assert_eq!(t.secrets.len(), 13);
+    assert_eq!(t.secrets.len(), 10);
     assert_eq!(
         t.destinations,
         vec![
@@ -163,4 +160,35 @@ fn repo_release_toml_assets_follow_release_yml() {
     assert!(want.len() >= 12, "block read: {want:?}");
     want.push("SHA256SUMS.minisig".into());
     assert_eq!(t.assets.patterns, want);
+}
+
+#[test]
+fn repo_release_toml_names_the_asc_key_like_the_workflows() {
+    let release = include_str!("../../../.github/workflows/release.yml");
+    let testflight = include_str!("../../../.github/workflows/ios-testflight.yml");
+    let t = train();
+    // A remote run before this change lands carries the base branch's workflows (the trust
+    // overlay, as in s1110 and s1631): release.yml is checked only where it is this tree's own.
+    let run_json = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.mason/run.json");
+    let own = !run_json.exists() || release.contains("secrets.ASC_KEY_P8");
+    for n in ["ASC_KEY_P8", "ASC_KEY_ID", "ASC_ISSUER_ID"] {
+        let want = format!("secrets.{n}");
+        assert!(!own || release.contains(&want), "release.yml reads {n}");
+        assert!(testflight.contains(&want), "ios-testflight.yml reads {n}");
+        assert!(
+            t.secrets.iter().any(|s| s.name == n),
+            "release.toml lists {n}"
+        );
+    }
+    for old in [
+        "APPLE_API_KEY_P8_BASE64",
+        "APPLE_API_KEY_ID",
+        "APPLE_API_ISSUER_ID",
+    ] {
+        assert!(
+            !own || !release.contains(&format!("secrets.{old}")),
+            "{old} retired"
+        );
+        assert!(t.secrets.iter().all(|s| s.name != old), "{old} retired");
+    }
 }

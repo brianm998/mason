@@ -63,8 +63,8 @@ docs/releases/pilots/mason.md for the first run.
 
 Repository secrets (copy the Apple ones from the star repository's settings):
 `APPLE_CERTIFICATE_P12_BASE64` (a .p12 holding the Developer ID Application and Installer
-identities), `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `APPLE_API_KEY_P8_BASE64`,
-`APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`, `APPLE_TEAM_ID`, and for Signing below
+identities), `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `ASC_KEY_P8` (the whole text of the `.p8` file),
+`ASC_KEY_ID`, `ASC_ISSUER_ID`, `APPLE_TEAM_ID`, and for Signing below
 `MINISIGN_SECRET_KEY` and `MINISIGN_PASSWORD`. The `check-secrets` job runs first and fails a real
 run naming each one that is missing, so nothing is built unsigned; a dry run only warns.
 

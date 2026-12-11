@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SECRETS = ["APPLE_CERTIFICATE_P12_BASE64", "APPLE_CERTIFICATE_PASSWORD", "KEYCHAIN_PASSWORD",
-           "APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID", "APPLE_TEAM_ID",
+           "APPLE_TEAM_ID",
            "MINISIGN_SECRET_KEY", "MINISIGN_PASSWORD"]
 FORBIDDEN = [r"action-gh-release", r"generate_release_notes", r"draft:\s*false", r"make_latest",
              r"--draft=false", r"--latest", r"gh release (create|edit|publish|delete)"]
@@ -127,6 +127,39 @@ def check(path):
         p.append("compose-msi-e2e must check runtime\\bin\\server\\jvm.dll")
     if "if ! " not in (ROOT / "clients/compose/packaging/name-installers.sh").read_text():
         p.append("name-installers.sh must make the .deb's xdg menu calls best-effort")
+
+    # One name set for the App Store Connect key, in every file that names it (task 2301).
+    asc = ["ASC_KEY_P8", "ASC_KEY_ID", "ASC_ISSUER_ID"]
+    toml = (ROOT / ".mason/release.toml").read_text()
+    other = ROOT / ".github/workflows/ios-testflight.yml"
+    # A remote run before this change lands carries the base branch's workflows (the trust
+    # overlay, as in s1110 and s1631): the workflow text is checked only where it is this tree's.
+    overlay = (ROOT / ".mason/run.json").exists() and "secrets.ASC_KEY_P8" not in text
+    if overlay:
+        print("release_workflow: base branch release.yml in this snapshot; its secret names not checked")
+    own = "" if overlay else text
+    for n in asc:
+        if not overlay and f"secrets.{n}" not in own:
+            p.append(f"release.yml does not read {n}")
+        if other.exists() and f"secrets.{n}" not in other.read_text():
+            p.append(f"ios-testflight.yml does not read {n}")
+        if f'name = "{n}"' not in toml:
+            p.append(f"release.toml does not list {n}")
+    for old in ("APPLE_API_KEY_P8_BASE64", "secrets.APPLE_API_KEY_ID", "secrets.APPLE_API_ISSUER_ID"):
+        if old in own or old in toml:
+            p.append(f"{old} is the retired name of an App Store Connect secret")
+
+    # Every secret the setup prompt's table lists is read by some workflow or template.
+    reads = set()
+    for f in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "templates/release").glob("*.yml")]:
+        reads.update(re.findall(r"secrets\.([A-Z0-9_]+)", f.read_text()))
+    for line in (ROOT / "prompts/release-setup.md").read_text().splitlines():
+        if line.startswith("| ") and "`" in line:
+            cells = line.split("|")
+            if len(cells) > 3 and re.fullmatch(r"[A-Z0-9_`, ]+", cells[2].strip()):
+                for n in re.findall(r"`([A-Z0-9_]+)`", cells[2]):
+                    if n not in reads:
+                        p.append(f"the release-setup prompt asks for {n}, which no workflow reads")
 
     for jn, j in jobs.items():
         for st in j.get("steps", []):
