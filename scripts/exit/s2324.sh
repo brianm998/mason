@@ -4,7 +4,7 @@
 # MainThreadWatchdog.swift and Notifications.swift.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)/clients/swift"
-if ! command -v swift >/dev/null 2>&1; then
+if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null 2>&1; then
   echo "s2324 SKIP: swift is not available here"
   exit 0
 fi
