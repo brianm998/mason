@@ -121,6 +121,8 @@ def check(path):
         js = json.dumps(jobs.get(job, {}))
         if re.search(r"bin[/\\]+java(\.exe)?(?![\w.])", js):
             p.append(f"{job} tests for bin/java, which jpackage strips from the runtime")
+    if "if dpkg -L" in json.dumps(jobs.get("compose-deb-e2e", {})).replace("\\n", "\n"):
+        p.append("compose-deb-e2e uses dpkg -L as the removal probe; dpkg -L succeeds for a removed package; use dpkg-query Status")
     if "libjvm.so" not in json.dumps(jobs.get("compose-deb-e2e", {})):
         p.append("compose-deb-e2e must check lib/runtime/lib/server/libjvm.so")
     if "jvm.dll" not in json.dumps(jobs.get("compose-msi-e2e", {})):
