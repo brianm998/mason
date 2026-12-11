@@ -42,13 +42,18 @@ fn seed(w: &W, after_min: u64) -> (u64, TaskId) {
         })
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let rows: Vec<TimingSample> = (0..6)
-        .map(|i| TimingSample {
-            at: now_ms() + i,
-            project: "scratch".into(),
-            series: "step".into(),
-            key: "test".into(),
-            value: after_min * MIN,
+    let rows: Vec<(String, TimingSample)> = (0..6)
+        .map(|i| {
+            (
+                format!("step:test:seed:{i}"),
+                TimingSample {
+                    at: now_ms() + i,
+                    project: "scratch".into(),
+                    series: "step".into(),
+                    key: "test".into(),
+                    value: after_min * MIN,
+                },
+            )
         })
         .collect();
     d.store.add_timing_samples(&rows).unwrap();
