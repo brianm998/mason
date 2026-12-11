@@ -43,3 +43,28 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
+  # Logic tests for the iOS-only branches (`#if os(iOS)`), host-less: no app is launched and no
+  # window opens. Run by `make ios-test` (CI only). There is no UI-test bundle.
+  MasonIOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: MasonIOSTests
+    dependencies:
+      - package: MasonMonitor
+        product: MonitorCore
+      - package: MasonMonitor
+        product: MonitorUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.brianm998.mason.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_TESTABILITY: YES
+schemes:
+  MasonIOS:
+    build:
+      targets:
+        MasonIOS: all
+    test:
+      targets:
+        - MasonIOSTests

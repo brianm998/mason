@@ -980,7 +980,7 @@ ios = "todo"
 android = "todo"
 
 [feature.providers-page]
-description = "The LLM Providers screen: cards side by side (a list on the phone), one per LLM account, highest priority first with a Preferred provider / 2nd / 3rd label and a Top / Increase / Reduce priority status while dragging, each with its label, level colour and symbol, adapter and model, price category, tier and speed given and measured, availability, costing-extra badge, usage windows, tokens, credit or budget left, sessions, pause or resume, the policy (Fiscal restraint or Speed) with a switch and hover help, a + dialog to add an account (adapter, install and login, billing, keys, Test, Save), and a Move to another provider button on a task waiting at a limit"
+description = "The LLM Providers screen: cards side by side (a list on the phone), one per LLM account, highest priority first with a Preferred provider / 2nd / 3rd label and a Top / Increase / Reduce priority status while dragging, each with its label, level colour and symbol, adapter and model, price category, tier and speed given and measured, availability, costing-extra badge, usage windows (each run-out line coloured by its own window's zone: green, yellow or red like the top-bar cards), tokens, credit or budget left, sessions, pause or resume, the policy (Fiscal restraint or Speed) with a switch and hover help, a + dialog to add an account (adapter, install and login, billing, keys, Test, Save), and a Move to another provider button on a task waiting at a limit"
 swift = "done"
 compose = "done"
 ios = "done"

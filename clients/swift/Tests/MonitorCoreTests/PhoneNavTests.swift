@@ -104,3 +104,22 @@ final class PhoneNavTests: XCTestCase {
         if case .setLimit(let l)? = sent[0].body { XCTAssertEqual(l.resource, "llm:claude") } else { XCTFail() }
     }
 }
+
+/// s2349: the phone's platform features and the task link it follows.
+final class PhoneFeaturesTests: XCTestCase {
+    func testPhoneFeaturesOfferNoTerminalNoEditingNoReleases() {
+        let p = PlatformFeatures.phone
+        XCTAssertFalse(p.agentSessions)
+        XCTAssertFalse(p.graphEditing)
+        XCTAssertFalse(p.releaseActions)
+        XCTAssertTrue(p.ownerChat)
+        XCTAssertFalse(p.allows(action: "open_session"))
+        XCTAssertTrue(PlatformFeatures.mac.releaseActions)
+    }
+
+    func testMasonTaskURLParsesToAPage() {
+        XCTAssertEqual(Page.from(url: URL(string: "mason://task/42")!), .task(42))
+        XCTAssertNil(Page.from(url: URL(string: "mason://task/abc")!))
+        XCTAssertNil(Page.from(url: URL(string: "https://example.com/task/42")!))
+    }
+}

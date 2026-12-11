@@ -13,6 +13,7 @@ import SwiftUI
 ///     monitor-tool conformance --port P --out DIR   dump what the client shows at every demo checkpoint
 ///     monitor-tool snapshot --port P --out DIR      render screenshots from `masond --demo-manual`
 ///     monitor-tool snapshot --ipad --port P --out DIR   the same at iPad landscape sizes (1366x1024, 1180x820), light and dark, via ImageRenderer
+///     monitor-tool snapshot --phone [--landscape] --port P --out DIR   home, a task, a section and Landing at the phone sizes (portrait 393x852, 375x667; landscape 852x393, 932x430), light and dark, via ImageRenderer
 ///     monitor-tool editor --port P --project NAME [--step S] --out DIR   dump what the pipeline editor shows
 ///     monitor-tool answer --port P --task N [--option 1 | --text WORDS] [--context TEXT] [--hash H]   answer a task's open question as the monitor does
 ///     monitor-tool approve --port P --task N [--diff HASH]   what the Approve button sends (the hold's diff hash, as shown)
@@ -70,7 +71,10 @@ struct Tool {
         switch cmd {
         case "conformance": await conformance(model, out)
         case "editor": await editor(model, args, out)
-        case "snapshot": args.contains("--ipad") ? await ipadSnapshots(model, out) : await snapshots(model, out)
+        case "snapshot":
+            if args.contains("--phone") { await phoneSnapshots(model, out, landscape: args.contains("--landscape")) }
+            else if args.contains("--ipad") { await ipadSnapshots(model, out) }
+            else { await snapshots(model, out) }
         case "task-page": await taskPage(model, args, out)
         case "answer": await answer(model, args)
         case "chat": await chat(model, args)
@@ -485,6 +489,29 @@ struct Tool {
             await until("task #1") { model.taskDetail?.row.id == 1 }
             await settle(model)
             for n in try IPadSnapshot.write(model, page: "task", to: out) { print("wrote \(n)") }
+        } catch { fail("cannot render: \(error)") }
+    }
+
+    /// The phone's home, a task, a section and Landing, at the portrait or landscape phone sizes,
+    /// light and dark (ImageRenderer, nothing on screen).
+    @MainActor
+    static func phoneSnapshots(_ model: MonitorModel, _ out: URL, landscape: Bool) async {
+        for _ in 0..<4 { _ = await step(model) }
+        model.setExpanded("needs_attention", true)
+        await settle(model)
+        let sizes = landscape ? PhoneSnapshot.landscapeSizes : PhoneSnapshot.portraitSizes
+        do {
+            for n in try PhoneSnapshot.write(model, name: "home", pushed: [], to: out, sizes: sizes) { print("wrote \(n)") }
+            model.go(.task(1))
+            await until("task #1") { model.taskDetail?.row.id == 1 }
+            await settle(model)
+            for n in try PhoneSnapshot.write(model, name: "task", pushed: [.task(1)], to: out, sizes: sizes) { print("wrote \(n)") }
+            model.go(.section("needs_attention"))
+            await settle(model)
+            for n in try PhoneSnapshot.write(model, name: "section", pushed: [.section("needs_attention")], to: out, sizes: sizes) { print("wrote \(n)") }
+            model.go(.landing)
+            await settle(model)
+            for n in try PhoneSnapshot.write(model, name: "landing", pushed: [.landing], to: out, sizes: sizes) { print("wrote \(n)") }
         } catch { fail("cannot render: \(error)") }
     }
 

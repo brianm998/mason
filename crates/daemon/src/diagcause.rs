@@ -25,6 +25,12 @@
 //! [`CAUSE_PER_DAY`] cause-keyed diagnoses per project per day, a session without a verdict counted,
 //! and each challenge of a card (`crate::challenge`, task 2272) counted with them.
 //!
+//! A fifth kind, `slow:<project>:<series>:<key>` (task 2270), has no failed task: the slowdown
+//! detector's finding starts a session with the playbook and facts of `diagslow.rs`
+//! ([`start_slowdown`]); the card is anchored to the finding's proposal task, and its `close`
+//! option closes the finding as a false alarm. `facts.json` and `answer.json` are kept under
+//! `<data dir>/diagnoses/<diagnosis id>/`.
+//!
 //! A `land_now` from a card is the owner's Land now with its debt, applied only after the owner
 //! chose it; nothing here lands anything by itself.
 
@@ -64,6 +70,11 @@ pub fn key_for_burst(project: &str, reason: &str) -> String {
         "burst:{project}:{}",
         reason.chars().take(100).collect::<String>()
     )
+}
+
+/// The cause key of a slowdown: the project, the series and its key (task 2270).
+pub fn key_for_slowdown(project: &str, series: &str, key: &str) -> String {
+    format!("slow:{project}:{series}:{key}")
 }
 
 /// Whether another cause-keyed diagnosis may start today, given how many the project had.
@@ -141,6 +152,8 @@ pub enum Trigger {
     Stuck { batch: u64 },
     /// Several tasks failed outside the code with one reason.
     Burst { reason: String },
+    /// The slowdown detector filed this finding (task 2270).
+    Slowdown { finding: u64 },
 }
 
 impl Trigger {
@@ -153,6 +166,9 @@ impl Trigger {
             ),
             Trigger::Burst { reason } => {
                 format!("several tasks failed outside the code with one reason: {reason}")
+            }
+            Trigger::Slowdown { finding } => {
+                format!("the slowdown detector reported finding #{finding}: a timing series got slower")
             }
         }
     }
@@ -902,9 +918,10 @@ pub fn tasks_of(r: &DiagnosisRow) -> Vec<u64> {
         .unwrap_or_else(|| vec![r.task])
 }
 
-/// Whether a cause card is served on this task: it is failed, or waiting in landing.
+/// Whether a cause card is served on this task: it is failed, or waiting in landing, or it is a
+/// slowdown finding's proposal (task 2270), the one task a slowdown card hangs on.
 pub fn serves(t: &Task) -> bool {
-    matches!(t.state, State::Failed | State::Landing)
+    matches!(t.state, State::Failed | State::Landing | State::Proposed)
 }
 
 /// The open cause card that speaks for `t`, if any.
@@ -1120,6 +1137,259 @@ pub fn start_cause(
         })
         .map(|_| Started::Began)
         .map_err(|e| e.to_string())
+}
+
+/// Start the investigation of a slowdown finding (task 2270), or join it to the one that has its
+/// key: a session running, or a card still open. At most one session per key; it counts in the
+/// project's daily cause budget. The card is anchored to the finding's proposal task.
+pub fn start_slowdown(d: &Arc<Daemon>, f: &mason_store::FindingRow) -> Result<Started, String> {
+    let (series, fkey) =
+        crate::diagslow::split_subject(&f.subject).ok_or("no series in the subject")?;
+    let key = key_for_slowdown(&f.project, series, fkey);
+    let pid = d.project_id_by_name(&f.project).ok_or("no such project")?;
+    let project = d.project(pid).ok_or("no such project")?.id.clone();
+    let sc = scope(d);
+    let _gate = lock(&GATE);
+    // A session that is running takes the finding in.
+    {
+        let mut live = lock(&LIVE);
+        if let Some(l) = live.iter_mut().find(|l| l.scope == sc && l.key == key) {
+            if !l.tasks.contains(&f.task) {
+                l.tasks.push(f.task);
+            }
+            return Ok(Started::Joined(format!(
+                "an investigation of this slowdown is running (finding #{})",
+                f.id
+            )));
+        }
+    }
+    // A card that is open takes it in too: closing it as a false alarm closes both findings.
+    for (row, mut a) in pending_causes(d) {
+        if a["cause_key"].as_str() == Some(key.as_str()) {
+            if let Some(s) = a["slowdown"].as_object_mut() {
+                let mut also: Vec<Value> = s
+                    .get("also")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if !also.contains(&json!(f.id)) && s.get("finding") != Some(&json!(f.id)) {
+                    also.push(json!(f.id));
+                }
+                s.insert("also".into(), Value::Array(also));
+            }
+            d.store
+                .set_diagnosis_args(row.id, &a.to_string())
+                .map_err(|e| e.to_string())?;
+            d.poke();
+            return Ok(Started::Joined(format!(
+                "diagnosis #{} has its card open",
+                row.id
+            )));
+        }
+    }
+    let now = now_ms();
+    let all = d.store.diagnoses(None).map_err(|e| e.to_string())?;
+    let today = all
+        .iter()
+        .filter_map(|r| serde_json::from_str::<Value>(&r.args).ok().map(|a| (r, a)))
+        .filter(|(r, a)| {
+            a["kind"] == "cause"
+                && a["project"].as_str() == Some(project.as_str())
+                && now.saturating_sub(r.at_ms) < DAY_MS
+        })
+        .count();
+    day_budget(today + crate::challenge::spent(d, &project, now))?;
+    if crate::agentbin::check(d, pid) {
+        return Err("the project's agent CLI cannot be started".into());
+    }
+    let mark = crate::diagnose::take_mark(d, f.task).ok_or("a diagnosis is already running")?;
+    lock(&LIVE).push(Live {
+        scope: sc.clone(),
+        key: key.clone(),
+        tasks: vec![f.task],
+        started: now,
+        ran_on: String::new(),
+    });
+    let guard = LiveGuard {
+        scope: sc,
+        key: key.clone(),
+    };
+    let (d, f) = (d.clone(), f.clone());
+    std::thread::Builder::new()
+        .name(format!("diagnose-slowdown-{}", f.id))
+        .spawn(move || {
+            let _mark = mark;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_slowdown(&d, &key, pid, &f, &guard)
+            }));
+            if r.is_err() {
+                tracing::error!(key, "the slowdown investigation panicked");
+            }
+        })
+        .map(|_| Started::Began)
+        .map_err(|e| e.to_string())
+}
+
+/// The folder a diagnosis keeps its `facts.json` and `answer.json` in.
+pub fn diagnosis_dir(d: &Daemon, id: u64) -> std::path::PathBuf {
+    d.cfg.data_dir.join("diagnoses").join(id.to_string())
+}
+
+fn save_json(dir: &std::path::Path, name: &str, v: &Value) {
+    let _ = std::fs::create_dir_all(dir);
+    let text = serde_json::to_string_pretty(v).unwrap_or_default();
+    if let Err(e) = std::fs::write(dir.join(name), text) {
+        tracing::warn!(dir = %dir.display(), name, "could not save: {e}");
+    }
+}
+
+fn run_slowdown(
+    d: &Arc<Daemon>,
+    key: &str,
+    pid: ProjectId,
+    f: &mason_store::FindingRow,
+    guard: &LiveGuard,
+) {
+    use mason_adapter_api::contract::{ContractHandle, NoChecks};
+    use mason_adapter_api::StepKind;
+    use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+    let Some(mut project) = d.project(pid).cloned() else {
+        return;
+    };
+    if let Some(t) = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(f.task)).cloned())
+    {
+        project.account = d.account_of_task(&t);
+    }
+    let now = now_ms();
+    let gathered = crate::diagslow::gather(d, f, now);
+    let facts = crate::diagslow::render(&gathered);
+    let trigger = Trigger::Slowdown { finding: f.id };
+    let text = crate::diagslow::prompt(key, &trigger.text(), &facts);
+    let checkout = make_checkout(d, f.task, &project);
+    let agent = project.agent();
+    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &project.overlay_text);
+    let (mut spec, ran_on) = crate::diagnose::session_spec(&text, &checkout, &project, &eff);
+    guard.ran_on(&ran_on);
+    let materials = vec![("the facts it was given".to_string(), facts.clone())];
+    let validator: mason_adapter_api::contract::Validator =
+        Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
+            ("submit_diagnosis", Some(q)) => {
+                mason_adapter_api::contract::check_quote(q, &materials)
+                    .map_err(|why| vec![format!("quote: {why}")])
+            }
+            _ => Ok(()),
+        });
+    let contract =
+        ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+    crate::statetools::attach(&contract, d);
+    let sock = format!("slow{}-{now}", f.id);
+    if contract
+        .serve(&d.cfg.sockets_dir().join(format!("{sock}.sock")))
+        .is_err()
+    {
+        remove_checkout(&project, Some(&checkout));
+        return;
+    }
+    spec.env = project.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.env.push(("MASON_TASK".into(), f.task.to_string()));
+    spec.tool_timeout = std::time::Duration::from_secs(120);
+    spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
+    spec.run_key = Some(sock);
+    let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&project.account));
+    let rank = mason_scheduler::Rank::new(false, 0, 3, now, f.task, false).debt();
+    let slot = d.broker.acquire(
+        TaskId(f.task),
+        &format!("#{} slowdown", f.task),
+        rank,
+        needs,
+        &|| true,
+        &mut |_why| {},
+    );
+    let Ok(slot) = slot else {
+        contract.shutdown();
+        remove_checkout(&project, Some(&checkout));
+        return;
+    };
+    let adapter = crate::jobs::adapter_for(d, &project, &checkout);
+    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let report = runner.run(spec, &contract);
+    drop(slot);
+    contract.shutdown();
+    if let Some(u) = &report.usage {
+        crate::usage::record_snapshot(d, &project.account, u);
+    }
+    remove_checkout(&project, Some(&checkout));
+    if let Some(said) = crate::agentbin::could_not_start(&report.end) {
+        crate::agentbin::launch_failed(d, pid, said);
+        return;
+    }
+    let facts_json = gathered.to_json();
+    let base = json!({"kind": "cause", "cause_key": key, "project": project.id,
+                      "tasks": [f.task], "ran_on": ran_on, "trigger": trigger.text(),
+                      "slowdown": {"finding": f.id, "series": gathered.series,
+                                   "key": gathered.key, "start": gathered.start, "also": []}});
+    let StepEnd::Accepted { submission, .. } = report.end else {
+        tracing::info!(key, "the slowdown investigation ended without a verdict");
+        // Counted all the same, so a session that never answers cannot start again at once.
+        if let Ok(id) =
+            d.store
+                .add_diagnosis(f.task, "none", &base.to_string(), "none", now_ms(), f.at)
+        {
+            save_json(&diagnosis_dir(d, id), "facts.json", &facts_json);
+        }
+        return;
+    };
+    let mut a = submission;
+    if let (Some(o), Some(b)) = (a.as_object_mut(), base.as_object()) {
+        for (k, v) in b {
+            o.insert(k.clone(), v.clone());
+        }
+        o.insert(
+            "facts".into(),
+            json!(facts.chars().take(30_000).collect::<String>()),
+        );
+    }
+    record_slowdown(d, f, a, &facts_json);
+}
+
+/// Store a submitted slowdown card as a pending diagnosis of the finding's proposal task, and
+/// keep `facts.json` and `answer.json` of it. Nothing is applied: the owner chooses.
+pub fn record_slowdown(
+    d: &Arc<Daemon>,
+    f: &mason_store::FindingRow,
+    mut a: Value,
+    facts: &Value,
+) -> Option<u64> {
+    let (verdict, _) = crate::diagnose::recommended(&a);
+    // Findings that joined while the session ran are on the card already; keep any that came
+    // in between by reading nothing: the card's own list is the source.
+    let now = now_ms();
+    let card_args = a.clone();
+    let task = f.task;
+    let id = d
+        .store
+        .add_diagnosis_with_card(
+            task,
+            &verdict,
+            &a.to_string(),
+            "pending",
+            (now, f.at),
+            move |id| crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string()),
+        )
+        .ok()?;
+    let dir = diagnosis_dir(d, id);
+    save_json(&dir, "facts.json", facts);
+    if let Some(o) = a.as_object_mut() {
+        // The facts text is in facts.json; the answer is the card as submitted and stored.
+        o.remove("facts");
+    }
+    save_json(&dir, "answer.json", &a);
+    d.poke();
+    Some(id)
 }
 
 /// Whether a failure starts a cause diagnosis: a landing failure that is not outside, and an
@@ -1839,6 +2109,11 @@ pub fn apply_all(
         let name = act["action"].as_str().unwrap_or("none").to_string();
         let mut act = act.clone();
         act["diagnosis"] = json!(row.id);
+        // On a slowdown card `close` is the false alarm: it closes the finding, not a task.
+        if name == "close" && a["slowdown"].is_object() {
+            said.push(close_slowdown(d, &a, &act)?);
+            continue;
+        }
         // A wait that names no task waits for the task filed just before it.
         if name == "wait_for" && act["task"].is_null() {
             act["task"] = json!(filed);
@@ -1879,6 +2154,65 @@ pub fn apply_all(
         }
     }
     Ok(said.join(" | "))
+}
+
+/// A slowdown card's `close`: the finding (and the findings that joined the card) is closed with
+/// the verdict `false_alarm` and the option's reason, and its proposal is canceled. Nothing else
+/// is done; no task failed.
+fn close_slowdown(d: &Arc<Daemon>, card: &Value, act: &Value) -> Result<String, String> {
+    let s = &card["slowdown"];
+    let mut ids: Vec<u64> = s["finding"].as_u64().into_iter().collect();
+    ids.extend(
+        s["also"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64),
+    );
+    let reason = s_of(act, "evidence").unwrap_or_else(|| "marked a false alarm".into());
+    let reason = reason
+        .strip_prefix("false alarm:")
+        .map_or(reason.clone(), |r| r.trim().to_string());
+    let rows = d.store.findings().map_err(|e| e.to_string())?;
+    let mut closed = vec![];
+    for id in ids {
+        let ok = d
+            .store
+            .close_finding(id, "false_alarm", &reason, (0.0, 0.0, 0), 0, now_ms())
+            .map_err(|e| e.to_string())?;
+        if ok {
+            closed.push(id);
+            // Its proposal has nothing left to propose.
+            if let Some(task) = rows.iter().find(|r| r.id == id).map(|r| r.task) {
+                let proposed = d
+                    .world()
+                    .ok()
+                    .and_then(|w| {
+                        w.tasks
+                            .get(&TaskId(task))
+                            .map(|t| t.state == State::Proposed)
+                    })
+                    .unwrap_or(false);
+                if proposed {
+                    let _ = d.emit(EventKind::Canceled {
+                        task: TaskId(task),
+                        delete_branch: false,
+                    });
+                }
+            }
+        }
+    }
+    if closed.is_empty() {
+        return Err("the finding is closed already".into());
+    }
+    Ok(format!(
+        "closed finding {} as a false alarm: {reason}",
+        closed
+            .iter()
+            .map(|i| format!("#{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 fn s_of(a: &Value, k: &str) -> Option<String> {
@@ -2159,6 +2493,31 @@ mod tests {
             )
         );
         assert_eq!(key_for_batch("trd", 9), "batch:trd:9");
+    }
+
+    #[test]
+    fn a_slowdown_is_keyed_by_project_series_and_key() {
+        assert_eq!(
+            key_for_slowdown("mason", "suite_run", "unit@marmot"),
+            "slow:mason:suite_run:unit@marmot"
+        );
+        assert_ne!(
+            key_for_slowdown("mason", "step", "test"),
+            key_for_slowdown("star", "step", "test")
+        );
+        assert_ne!(
+            key_for_slowdown("mason", "step", "test"),
+            key_for_slowdown("mason", "step", "develop")
+        );
+        let t = Trigger::Slowdown { finding: 12 };
+        assert!(t.text().contains("finding #12"), "{}", t.text());
+    }
+
+    #[test]
+    fn slowdown_sessions_count_in_the_daily_cause_budget() {
+        // The same budget as every cause: the fifth in a day is refused.
+        assert!(day_budget(CAUSE_PER_DAY - 1).is_ok());
+        assert!(day_budget(CAUSE_PER_DAY).is_err());
     }
 
     #[test]

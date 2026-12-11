@@ -27,6 +27,7 @@
         <RegistryValue Root="HKCU" Key="Software\MASON\MasonExe" Name="installed" Type="integer" Value="1" KeyPath="yes" />
         <Environment Id="UserPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="no" Permanent="no" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
       </Component>
       <!-- NEVER CHANGE: Windows Installer tracks components by this GUID. -->
       <Component Id="MasondExe" Guid="EDDA7440-5DE5-495D-886B-60B65506255F" Win64="yes">

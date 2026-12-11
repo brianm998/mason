@@ -234,6 +234,17 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(ProviderLevel.notLoggedIn.tone, .error)
     }
 
+    func testWindowZoneTones() {
+        var a = Mason_V1_UsageWindow(); a.id = "5h"; a.zone = "ok"
+        var b = Mason_V1_UsageWindow(); b.id = "wk"; b.zone = "low"
+        var c = Mason_V1_UsageWindow(); c.id = "x"; c.zone = "blocked"
+        var d = Mason_V1_UsageWindow(); d.id = "y"; d.zone = "sideways"
+        var p = status("idle")
+        p.windows = [a, b, c, d]
+        let w = ProviderCard(p, timeZone: utc).usage.windows
+        XCTAssertEqual(w.map(\.tone), [.ok, .caution, .error, .neutral])
+    }
+
     func testUsageSubscriptionWithAndWithoutPercent() {
         var p = status("idle")
         var w = Mason_V1_UsageWindow()

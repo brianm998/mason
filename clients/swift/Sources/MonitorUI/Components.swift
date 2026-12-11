@@ -852,7 +852,7 @@ struct ActionButtons: View {
         let all = Self.offered(row.allowedActions, features: features).filter { shown($0) }
         let hidden = all.filter { failedPage?.hidesUnderOther($0) ?? false }
         // Chat is for the owner, on every task (s1661).
-        if model.canAct {
+        if model.canAct, features.ownerChat {
             Button { model.openTaskChat(row.id) } label: { Text("Chat").font(theme.body()) }
                 .buttonStyle(.plain).touchTarget()
                 .accessibilityIdentifier("action:\(row.id):chat")

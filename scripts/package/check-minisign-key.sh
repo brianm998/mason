@@ -22,6 +22,9 @@ case "$line1" in
 esac
 hex=$(printf '%s' "$line2" | { base64 -d 2>/dev/null || base64 -D 2>/dev/null; } | od -An -v -tx1 | tr -d ' \n')
 n=$(( ${#hex} / 2 ))
+slh="this is a minisign 2 SLH-DSA key; make an Ed25519 key with \`minisign -G -E\` and set the secret again"
+case "$line1" in *minisign2*) fail "$slh" ;; esac
+[ "${hex:0:4}" = 534c ] && fail "$slh"
 [ "$n" = 158 ] || fail "line 2 decodes to $n bytes, expected 158"
 alg=${hex:0:4}
 [ "$alg" = 4564 ] || fail "algorithm tag is 0x$alg, expected 0x4564 (Ed)"

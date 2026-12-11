@@ -8,7 +8,7 @@ import XCTest
 
 @testable import MonitorUI
 
-/// s447: the monitor renders offscreen at both iPad landscape sizes, light and dark, and the top
+/// s447: the monitor renders offscreen at every iPad size, landscape and portrait, light and dark, and the top
 /// bar fits those widths. No window, no XCUITest, no timing.
 @MainActor
 final class IPadSnapshotTests: XCTestCase {
@@ -36,9 +36,9 @@ final class IPadSnapshotTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ipad-s447-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let names = try IPadSnapshot.write(model(), page: "home", to: dir)
-        XCTAssertEqual(names.count, 4)
-        XCTAssertEqual(Set(names).count, 4)
-        for size in IPadSnapshot.sizes {
+        XCTAssertEqual(names.count, 8)
+        XCTAssertEqual(Set(names).count, 8)
+        for size in IPadSnapshot.allSizes {
             for dark in [false, true] {
                 let name = IPadSnapshot.fileName("home", size: size, dark: dark)
                 XCTAssertTrue(names.contains(name), name)

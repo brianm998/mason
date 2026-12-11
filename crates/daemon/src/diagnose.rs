@@ -374,6 +374,13 @@ fn card_ask(task: u64, a: &Value) -> String {
         .as_array()
         .map(|l| l.iter().filter_map(Value::as_u64).collect())
         .unwrap_or_default();
+    if let Some(sl) = a["slowdown"].as_object() {
+        return format!(
+            "`{}` `{}` got slower: what should happen next?",
+            sl.get("series").and_then(Value::as_str).unwrap_or("?"),
+            sl.get("key").and_then(Value::as_str).unwrap_or("?")
+        );
+    }
     match tasks.as_slice() {
         [] | [_] => format!("Task #{task} failed: what should happen next?"),
         many => format!(

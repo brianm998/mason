@@ -394,6 +394,7 @@ struct RowView: View, Equatable {
 /// for the owner. Hidden when there are none. Clicking one opens its dialog.
 struct ActiveSessionsPanel: View {
     @Environment(\.theme) var theme
+    @Environment(\.features) var features
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     #endif
@@ -413,7 +414,7 @@ struct ActiveSessionsPanel: View {
 
     var body: some View {
         let sessions = model.header?.activeSessions ?? []
-        if let title = ActiveSessions.title(sessions) {
+        if features.agentSessions, let title = ActiveSessions.title(sessions) {
             VStack(alignment: .leading, spacing: 0) {
                 Divider()
                 Text(title).font(theme.small(.semibold)).foregroundStyle(theme.muted)

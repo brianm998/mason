@@ -6,14 +6,22 @@
 public struct PlatformFeatures: Equatable, Sendable {
     public var agentSessions: Bool
     public var graphEditing: Bool
+    /// Release-building actions (the Releases page's build and publish buttons); off on the phone.
+    public var releaseActions: Bool
+    /// The owner chat; on everywhere.
+    public var ownerChat: Bool
 
-    public init(agentSessions: Bool, graphEditing: Bool) {
+    public init(agentSessions: Bool, graphEditing: Bool, releaseActions: Bool = true, ownerChat: Bool = true) {
         self.agentSessions = agentSessions
         self.graphEditing = graphEditing
+        self.releaseActions = releaseActions
+        self.ownerChat = ownerChat
     }
 
     public static let mac = PlatformFeatures(agentSessions: true, graphEditing: true)
     public static let iPad = PlatformFeatures(agentSessions: false, graphEditing: false)
+    /// The iPhone layout: no terminal, a read-only graph, no release actions, chat on.
+    public static let phone = PlatformFeatures(agentSessions: false, graphEditing: false, releaseActions: false, ownerChat: true)
 
     /// The text scale an iPad starts at when the user has not chosen one. 0.9 makes the Mac layout
     /// (top bar, sidebar and page together) fit the 11" iPad's 1180 pt landscape width; a stored

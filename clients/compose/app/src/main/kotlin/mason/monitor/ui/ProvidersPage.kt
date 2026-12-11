@@ -501,7 +501,7 @@ private fun CardUsage(card: ProviderCard, p: ProviderStatus) {
                 )
             }
             if (w.reset.isNotEmpty()) Text(w.reset, style = theme.small(color = theme.muted))
-            if (w.runsOut.isNotEmpty()) Text(w.runsOut, style = theme.small(color = theme.attention))
+            if (w.runsOut.isNotEmpty()) Text(w.runsOut, style = theme.small(color = providerToneColor(theme, w.tone)))
         }
     }
     ProviderUsage.tokensLine(p).takeIf { it.isNotEmpty() }?.let { Text(it, style = theme.small()) }

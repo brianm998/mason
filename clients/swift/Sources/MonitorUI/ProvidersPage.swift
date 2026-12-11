@@ -566,7 +566,7 @@ struct ProviderUsageView: View {
                         ProgressView(value: p / 100).tint(w.blocked ? theme.attention : nil)
                     }
                     if !w.reset.isEmpty { Text(w.reset).font(theme.small()).foregroundStyle(theme.muted).wraps() }
-                    if !w.runsOut.isEmpty { Text(w.runsOut).font(theme.small()).foregroundStyle(theme.attention).wraps() }
+                    if !w.runsOut.isEmpty { Text(w.runsOut).font(theme.small()).foregroundStyle(providerToneColor(theme, w.tone)).wraps() }
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("usage-window:\(name):\(w.id)")
