@@ -270,6 +270,7 @@ mason: command-line client for the MASON pipeline
   mason node export-runtime --arch arm64|x86_64 --out DIR   the signed runtime and MASON Daemon.app for a node
                                       the coordinator's nodes: found, paired, whether each takes work
   mason lan status                    whether LAN access is on, its port and certificate fingerprint
+  mason lan doctor [--json]           check why a phone cannot find or reach the daemon (exit 1 on a failure)
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
   mason provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload
@@ -2194,8 +2195,38 @@ fn main() {
             }
         }
         "lan" => {
-            if !matches!(a.pos().as_deref(), Some("status") | None) {
-                die("usage: mason lan status");
+            let sub = a.pos();
+            if !matches!(sub.as_deref(), Some("status") | Some("doctor") | None) {
+                die("usage: mason lan status | mason lan doctor [--json]");
+            }
+            if sub.as_deref() == Some("doctor") {
+                finish(&a);
+                let r = or_die(d.call("GET", "/lan/doctor", None));
+                if json_out {
+                    println!("{r:#}");
+                } else {
+                    for c in r["checks"].as_array().cloned().unwrap_or_default() {
+                        let mark = if c["skipped"].as_bool() == Some(true) {
+                            "SKIP"
+                        } else if c["ok"].as_bool() == Some(true) {
+                            "ok"
+                        } else {
+                            "FAIL"
+                        };
+                        println!(
+                            "{mark:<4} {}: {}",
+                            c["name"].as_str().unwrap_or("?"),
+                            c["detail"].as_str().unwrap_or("")
+                        );
+                        if let Some(f) = c["fix"].as_str().filter(|f| !f.is_empty()) {
+                            println!("     fix: {f}");
+                        }
+                    }
+                }
+                if r["ok"].as_bool() != Some(true) {
+                    std::process::exit(1);
+                }
+                return;
             }
             finish(&a);
             let r = or_die(d.call("GET", "/lan", None));

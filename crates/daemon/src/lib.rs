@@ -92,6 +92,7 @@ pub mod inventory;
 pub mod jobs;
 pub mod knownred;
 pub mod lan;
+pub mod lan_doctor;
 pub mod landed_view;
 pub mod landing;
 pub mod launchview;

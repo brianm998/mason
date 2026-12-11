@@ -7,6 +7,7 @@
 //! environment variables (`git_blips`, `ssh_keys`) and those in `.mason/serial-tests.txt`.
 
 #[path = "../support/mod.rs"]
+mod lan_doctor;
 mod support;
 
 mod abandoned_run;

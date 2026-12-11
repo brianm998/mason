@@ -126,6 +126,8 @@ A phone paired on the home Wi-Fi finds the daemon as `<host>.local` (mDNS), whic
 
 3. Restart `masond`, run `mason lan status` to see the hosts and listening addresses, and pair the phone again with `mason pair`. The pairing URL now carries `host=<host>.local` and one `alt=` for each extra host, and the phone tries the local name first, then the others.
 
+If the phone shows "Looking for daemons on this network" forever or will not connect, run `mason lan doctor` (`--json` for a machine-readable list). It checks, from the daemon's side, that the listener is on and bound to a non-loopback address, that it serves the certificate it advertises, that the mDNS registration is visible with a matching `fp`, that each name in the pairing URL resolves and reaches the port, that `[apns]` is set, and which devices are paired. Each failing line is followed by a fix; the command exits 1 if any check fails.
+
 To listen on the Tailscale interface and loopback only, set `bind = ["127.0.0.1", "100.101.102.103"]`. The listener serves paired devices only, whichever address it is on.
 
 ## Where Add Project looks for repositories
