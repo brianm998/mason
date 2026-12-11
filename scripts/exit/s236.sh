@@ -156,12 +156,17 @@ $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
 sys.exit(0 if i and i[0] >= 1 and ws[i[0]]['priority'] == 1 else 1)"; }
 wait_for 120 "b3's request to wait behind another beta request" behind
+show() { res "
+$young
+print([(w['task'], w['priority'], w['since_ms'], w['interactive']) for w in ws])"; }
+echo "   waiting before: $(show)"
 before=$(res "
 $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
 print(i[0] if i else -1)")
 m task priority "$b3" urgent | tee "$root/prio.out"
 grep -q 're-ranked' "$root/prio.out" || fail "no re-rank was reported"
+echo "   waiting after:  $(show)"
 after=$(res "
 $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
