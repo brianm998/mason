@@ -96,6 +96,9 @@ repo beta <<'TOML'
 schema = 1
 start = "develop"
 
+[resource.test-suite]
+count = 1
+
 [step.develop]
 type = "agent"
 category = "developing"
