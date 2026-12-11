@@ -627,7 +627,11 @@ jobs:
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
           # Installer directory properties end in a backslash: compare entries with it trimmed.
           $entries = @($userPath -split ';' | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
-          if ($entries -notcontains $root.TrimEnd('\')) { $entries | ForEach-Object { "user PATH entry: $_" }; throw "user PATH lacks $root" }
+          if ($entries -notcontains $root.TrimEnd('\')) {
+            $entries | ForEach-Object { "user PATH entry: $_" }
+            if (Test-Path "$env:RUNNER_TEMP\msi.log") { Get-Content "$env:RUNNER_TEMP\msi.log" -Tail 80 }
+            throw "user PATH lacks $root"
+          }
           & "$root\mason.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'installed mason --version failed' }
           & "$root\masond.exe" --version
