@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SECRETS = ["APPLE_CERTIFICATE_P12_BASE64", "APPLE_CERTIFICATE_PASSWORD", "KEYCHAIN_PASSWORD",
-           "APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID", "APPLE_TEAM_ID",
+           "APPLE_TEAM_ID",
            "MINISIGN_SECRET_KEY", "MINISIGN_PASSWORD"]
 FORBIDDEN = [r"action-gh-release", r"generate_release_notes", r"draft:\s*false", r"make_latest",
              r"--draft=false", r"--latest", r"gh release (create|edit|publish|delete)"]
@@ -115,6 +115,33 @@ def check(path):
         p.append("bundle-monitor.sh does not set CFBundleVersion from MASON_BUILD_NUMBER")
     if "MASON_BUILD_NUMBER" not in json.dumps(jobs["macos-package"]):
         p.append("macos-package does not pass MASON_BUILD_NUMBER")
+
+    # One name set for the App Store Connect key, in every file that names it (task 2301).
+    asc = ["ASC_KEY_P8", "ASC_KEY_ID", "ASC_ISSUER_ID"]
+    toml = (ROOT / ".mason/release.toml").read_text()
+    other = ROOT / ".github/workflows/ios-testflight.yml"
+    for n in asc:
+        if f"secrets.{n}" not in text:
+            p.append(f"release.yml does not read {n}")
+        if other.exists() and f"secrets.{n}" not in other.read_text():
+            p.append(f"ios-testflight.yml does not read {n}")
+        if f'name = "{n}"' not in toml:
+            p.append(f"release.toml does not list {n}")
+    for old in ("APPLE_API_KEY_P8_BASE64", "secrets.APPLE_API_KEY_ID", "secrets.APPLE_API_ISSUER_ID"):
+        if old in text or old in toml:
+            p.append(f"{old} is the retired name of an App Store Connect secret")
+
+    # Every secret the setup prompt's table lists is read by some workflow or template.
+    reads = set()
+    for f in [*(ROOT / ".github/workflows").glob("*.yml"), *(ROOT / "templates/release").glob("*.yml")]:
+        reads.update(re.findall(r"secrets\.([A-Z0-9_]+)", f.read_text()))
+    for line in (ROOT / "prompts/release-setup.md").read_text().splitlines():
+        if line.startswith("| ") and "`" in line:
+            cells = line.split("|")
+            if len(cells) > 3 and re.fullmatch(r"[A-Z0-9_`, ]+", cells[2].strip()):
+                for n in re.findall(r"`([A-Z0-9_]+)`", cells[2]):
+                    if n not in reads:
+                        p.append(f"the release-setup prompt asks for {n}, which no workflow reads")
 
     al = shutil.which("actionlint")
     if al:
