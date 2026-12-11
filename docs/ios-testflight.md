@@ -12,8 +12,10 @@ uploads it to TestFlight once per MASON build: a pushed tag `vX.Y.Z-B` (MASON's 
 
 ## One-time steps for the owner
 
-1. **Bundle id.** In the Apple Developer portal, Identifiers, register an App ID for the bundle id you will use
-   (for example `dev.mason.ios`) with the **Push Notifications** capability.
+1. **Bundle id.** In the Apple Developer portal, Identifiers, register an App ID for the bundle id with the
+   **Push Notifications** capability. This project's bundle id is `com.brianm998.mason.ios` (the default in
+   `clients/swift/ios/project.yml` and the value of the `IOS_BUNDLE_ID` variable). A fork must register and set its own.
+   The APNs `[apns] topic` in `notify.toml` must be the same bundle id.
 2. **App record.** In App Store Connect, Apps, New App: iOS, that bundle id, any name and SKU.
 3. **API key.** App Store Connect, Users and Access, Integrations, App Store Connect API: create a key with the
    **App Manager** role. Note the Key ID and Issuer ID and download the `.p8` (it can be downloaded once).
