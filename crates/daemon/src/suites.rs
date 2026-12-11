@@ -3274,6 +3274,9 @@ fn baseline_noted(
     Some((failing, names))
 }
 
+/// What a run at the base found: each failure with its error, every name seen, tests run.
+type BaseRun = (Vec<(String, String)>, Vec<String>, usize);
+
 /// Run `cmd` in a checkout of `base`: what failed, every name seen, and how many tests ran.
 /// `None` if the checkout, the run or its time limit did not give a result (a signal, a
 /// timeout). `tag` names the run's job id: `b` for the whole suite, `t` for a targeted one.
@@ -3288,7 +3291,7 @@ fn run_on_base(
     dev: Option<&Dev>,
     cmd: &str,
     tag: &str,
-) -> Option<(Vec<(String, String)>, Vec<String>, usize)> {
+) -> Option<BaseRun> {
     let wt = who.log_dir.join(format!(
         "base-{}{}",
         suite.name,

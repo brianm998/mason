@@ -1011,10 +1011,10 @@ impl<'a> Ctx<'a> {
         }
         // Known-red debt: the count, and a banner when it is over the ceiling (#2387).
         let (known_red, known_red_max) = {
-            let counts = crate::attention::known_red_counts(self.d, &self.w, now_ms());
+            let counts = crate::attention::known_red_counts(self.d, self.w, now_ms());
             let mut n = 0u32;
             let mut max = 0u32;
-            for (_, p) in &self.d.projects() {
+            for p in self.d.projects().values() {
                 if !(project.is_empty() || p.id == project) {
                     continue;
                 }
