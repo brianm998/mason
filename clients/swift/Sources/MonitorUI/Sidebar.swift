@@ -11,7 +11,7 @@ import SwiftUI
 struct SidebarPane: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
-    let width: CGFloat
+    let width: CGFloat?
 
     #if DEBUG
     /// Body evaluations, for the offscreen test that counts them.
