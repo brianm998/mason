@@ -15,6 +15,15 @@ struct PhoneTabRoot: View {
     let improve: () -> Void
 
     var body: some View {
+        tabs
+            // The model's page follows what the selected tab shows.
+            .onChange(of: model.phoneTabs.selected) { _, _ in syncModel() }
+            .onChange(of: model.phoneTabs.current.stack) { _, _ in syncModel() }
+            .onChange(of: model.page) { _, page in model.phoneTabs.follow(page) }
+    }
+
+    #if canImport(UIKit)
+    private var tabs: some View {
         TabView(selection: $model.phoneTabs.selected) {
             ForEach(PhoneTab.allCases, id: \.self) { tab in
                 tabStack(tab)
@@ -23,11 +32,36 @@ struct PhoneTabRoot: View {
                     .tag(tab)
             }
         }
-        // The model's page follows what the selected tab shows.
-        .onChange(of: model.phoneTabs.selected) { _, _ in syncModel() }
-        .onChange(of: model.phoneTabs.current.stack) { _, _ in syncModel() }
-        .onChange(of: model.page) { _, page in model.phoneTabs.follow(page) }
     }
+    #else
+    /// macOS only draws the phone for tests and offscreen pictures, where a native tab view does
+    /// not render offscreen: the selected tab's stack over a plain bar with the same items.
+    private var tabs: some View {
+        VStack(spacing: 0) {
+            tabStack(model.phoneTabs.selected)
+            Divider()
+            HStack {
+                ForEach(PhoneTab.allCases, id: \.self) { tab in
+                    VStack(spacing: 2) {
+                        Image(systemName: tab.icon)
+                        Text(tab.title).font(.caption2)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if tab == .home, let n = PhoneTab.attentionBadge(model.attention) {
+                            Text("\(n)").font(.caption2).foregroundStyle(.white)
+                                .padding(.horizontal, 4).background(Capsule().fill(.red)).offset(x: 10, y: -4)
+                        }
+                    }
+                    .foregroundStyle(tab == model.phoneTabs.selected ? Color.accentColor : Color.secondary)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { model.phoneTabs.selected = tab }
+                }
+            }
+            .padding(.vertical, 6)
+        }
+    }
+    #endif
 
     private func syncModel() {
         let tab = model.phoneTabs.selected
