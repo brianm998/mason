@@ -109,11 +109,8 @@ private fun InstructionStepView(model: MonitorModel, index: Int, step: OwnerStep
             )
         }
         if (step.dir.isNotEmpty()) SelectionContainer { Text("in ${step.dir}", style = theme.mono()) }
-        SelectionContainer {
-            Text(step.run, style = theme.mono(theme.text), modifier = Modifier.fillMaxWidth().background(theme.surface, shape).padding(theme.spacingSmall))
-        }
+        CodeBox(model, step.run, copyTag = "instructions-step:$index:copy")
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-            Pill("Copy", modifier = Modifier.testTag("instructions-step:$index:copy")) { copy(step.run) }
             Pill("Copy as one line", modifier = Modifier.testTag("instructions-step:$index:copy-line")) { copy(OwnerStepsRules.oneLine(step)) }
         }
         if (step.why.isNotEmpty()) Text(step.why, style = theme.small())

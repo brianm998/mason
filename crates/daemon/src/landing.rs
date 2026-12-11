@@ -4676,7 +4676,8 @@ impl Runner {
     }
 
     /// The suites to run over this assembly's union diff: the batch tier's and the clients
-    /// tier's (#2234), selected by what changed. A clients suite the union does not pick is not
+    /// tier's (#2234), selected by what changed, then the `exit` tier's (decision 2161) unless the
+    /// union is docs only. A clients suite the union does not pick is not
     /// run (`clients_not_selected` names it in the batch's note).
     fn suites_for(
         &self,
@@ -4690,14 +4691,20 @@ impl Runner {
                 tier.push(s.clone());
             }
         }
-        if tier.is_empty() {
-            return vec![];
-        }
         let paths = batch.union_diff(a);
-        match def.testing.impact.select(&paths, &tier) {
-            Selection::All => tier,
-            Selection::Some(v) => v,
-        }
+        let mut picked = if tier.is_empty() {
+            vec![]
+        } else {
+            match def.testing.impact.select(&paths, &tier) {
+                Selection::All => tier,
+                Selection::Some(v) => v,
+            }
+        };
+        let exit: Vec<String> = self.cfg.exit_suites().unwrap_or_default().to_vec();
+        crate::suites::add_exit_tier(&mut picked, &exit, &paths, |n| {
+            def.testing.suite(n).is_some()
+        });
+        picked
     }
 
     /// The clients tier's suites (#2234) that `suites` (the batch's selection) leaves out, as
