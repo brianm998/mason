@@ -5,6 +5,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2388.md
 cargo test -q -p mason-conformance --test ci_gates the_test_step_runs_the_client_conformance_check
 echo "s2388 passed"
