@@ -354,6 +354,9 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
             "record_assessment" => crate::newproject_assess::record(&d, id, args),
             "revise_steps" => crate::newproject_steps::revise(&d, id, args),
             "update_brief" => update_brief(&d, id, args),
+            t if crate::usersession::is_chat_tool(t) => {
+                crate::usersession::chat_tool(&d, id, t, args)
+            }
             _ => Err(format!("{tool} is not available in a New Project chat")),
         }
     }));

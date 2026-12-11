@@ -1777,6 +1777,8 @@ fn make_fix(
         f["summary"].as_str().unwrap_or("")
     );
     let mut spec = SessionSpec::new(StepKind::Chat, &text, &dir);
+    // Not an owner chat: no owner to offer choices to (task 2263).
+    spec.tools = Some(vec![]);
     spec.env = p.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.tool_timeout = Duration::from_secs(120);

@@ -7,7 +7,8 @@
 //! (`task` now), who opened it and when, its last activity, its turn count and a state: `open`,
 //! `working` while a turn is in flight, or `ended`. Its messages are stored in order in one model
 //! for every provider (task 1620, docs/stages/s1617.md): a `kind` (`owner`, `agent`, `tool`,
-//! `edit`, `plan`, `status`, `notice`) and a JSON `meta`, with the older `role` kept.
+//! `edit`, `plan`, `status`, `notice`, and `choices` and `suggestion` from the chat tools of task
+//! 2263) and a JSON `meta`, with the older `role` kept.
 //!
 //! Each owner message is one adapter turn, through [`AgentAdapter`] and never a provider's
 //! binary by name: `resume` of the task agent's latest session when there is one (the same
@@ -663,12 +664,46 @@ fn transcript_line(m: &OwnerMessageRow) -> Option<String> {
         "agent" => Some(format!("Agent: {}", m.text.trim())),
         "status" | "plan" => None,
         "notice" => Some(format!("(notice) {}", one(&m.text))),
+        "choices" => Some(choices_line(m)),
+        // A suggested reply is for the owner's message box, not the conversation.
+        "suggestion" => None,
         // A tool call or edit, one line.
         _ => Some(format!(
             "(tool) {}",
             one(&m.text).chars().take(200).collect::<String>()
         )),
     }
+}
+
+/// A `choices` row as one transcript line: "(offered choices) <question>: 1. a 2. b (recommended)".
+fn choices_line(m: &OwnerMessageRow) -> String {
+    let one = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let meta: Value = serde_json::from_str(&m.meta).unwrap_or_else(|_| json!({}));
+    let Some(opts) = meta["options"].as_array() else {
+        return format!("(offered choices) {}", one(&m.text));
+    };
+    let rec = meta["recommended"].as_u64();
+    let list: Vec<String> = opts
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            format!(
+                "{}. {}{}",
+                i + 1,
+                one(o["label"].as_str().unwrap_or("")),
+                if rec == Some(i as u64) {
+                    " (recommended)"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    format!(
+        "(offered choices) {}: {}",
+        one(meta["question"].as_str().unwrap_or("")),
+        list.join(" ")
+    )
 }
 
 /// The stored transcript for an agent taking over: owner and agent messages in full, tool rows as
@@ -745,6 +780,19 @@ pub fn catch_up_prompt(transcript: &str, text: &str) -> String {
 /// The owner's message: stored at once, answered by a turn on its own thread. `Err` if the
 /// session is gone, ended or already replying.
 pub fn post(d: &Arc<Daemon>, id: u64, text: &str, who: &str) -> Result<(), String> {
+    post_answering(d, id, text, who, None)
+}
+
+/// [`post`] for a message that answers a question card: `answers` is the `choices` row's id, kept
+/// in the owner row's meta as `{"answers": id}`. `Err` if that row is not a `choices` row of this
+/// session.
+pub fn post_answering(
+    d: &Arc<Daemon>,
+    id: u64,
+    text: &str,
+    who: &str,
+    answers: Option<u64>,
+) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("the message is empty".into());
     }
@@ -765,6 +813,19 @@ pub fn post(d: &Arc<Daemon>, id: u64, text: &str, who: &str) -> Result<(), Strin
             }
         }
     }
+    if let Some(card) = answers {
+        let is_card = d
+            .store
+            .owner_messages(id, 0)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|m| m.id == card && m.kind == "choices");
+        if !is_card {
+            return Err(format!(
+                "message {card} is not a question card of this session"
+            ));
+        }
+    }
     let now = now_ms();
     // A New Project chat never keeps a secret the owner pasted: it is taken out of the stored
     // transcript and of what the agent is sent, and the owner is told.
@@ -774,15 +835,21 @@ pub fn post(d: &Arc<Daemon>, id: u64, text: &str, who: &str) -> Result<(), Strin
         (text.to_string(), 0)
     };
     let text = redacted.as_str();
+    let meta = answers.map_or_else(|| json!({}), |a| json!({"answers": a}));
+    let stored_meta = if answers.is_some() {
+        meta.to_string()
+    } else {
+        String::new()
+    };
     let mid = d
         .store
-        .add_owner_message_kind(id, "owner", "owner", text, "", now)
+        .add_owner_message_kind(id, "owner", "owner", text, &stored_meta, now)
         .map_err(|e| e.to_string())?;
     d.store
         .set_owner_session_state(id, "working", now)
         .map_err(|e| e.to_string())?;
     let _ = who;
-    let first = row(mid, "owner", "owner", text, &json!({}), now);
+    let first = row(mid, "owner", "owner", text, &meta, now);
     push(d, id, mid.saturating_sub(1), vec![first], true);
     if removed > 0 {
         notice(
@@ -1361,7 +1428,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     } else if review_chat {
         review_contract(d, id, s.turns)
     } else {
-        None
+        chat_contract(d, id, s.turns)
     };
     // An adapter session that has not heard the conversation is given it: a fresh one after a
     // switch of account (or of model, where the adapter cannot resume with another), or one
@@ -1567,6 +1634,8 @@ fn steps_contract(
         let d = weak.upgrade().ok_or("MASON is shutting down")?;
         if tool == "revise_steps" {
             crate::ownersteps::revise(&d, id, args)
+        } else if is_chat_tool(tool) {
+            chat_tool(&d, id, tool, args)
         } else {
             Err(format!("{tool} is not available in a steps chat"))
         }
@@ -1593,6 +1662,8 @@ fn review_contract(
         let d = weak.upgrade().ok_or("MASON is shutting down")?;
         if tool == "file_review_tickets" {
             crate::reviewchat::file_tickets(&d, id, args)
+        } else if is_chat_tool(tool) {
+            chat_tool(&d, id, tool, args)
         } else {
             Err(format!("{tool} is not available in a review chat"))
         }
@@ -1601,6 +1672,110 @@ fn review_contract(
         .serve(&d.cfg.sockets_dir().join(format!("review{id}x{turns}.sock")))
         .ok()?;
     Some(contract)
+}
+
+/// The contract a task chat's agent talks to: only the tools every owner chat has,
+/// `offer_choices` and `suggest_reply`. `None` if its socket could not be made.
+fn chat_contract(
+    d: &Arc<Daemon>,
+    id: u64,
+    turns: u32,
+) -> Option<mason_adapter_api::ContractHandle> {
+    use mason_adapter_api::contract::NoChecks;
+    let contract = mason_adapter_api::ContractHandle::new(StepKind::Chat, Box::new(NoChecks));
+    let weak = Arc::downgrade(d);
+    contract.set_on_state(Arc::new(move |tool, args| {
+        let d = weak.upgrade().ok_or("MASON is shutting down")?;
+        chat_tool(&d, id, tool, args)
+    }));
+    contract
+        .serve(&d.cfg.sockets_dir().join(format!("chat{id}x{turns}.sock")))
+        .ok()?;
+    Some(contract)
+}
+
+/// Whether `tool` is one every owner chat has (`offer_choices`, `suggest_reply`).
+pub(crate) fn is_chat_tool(tool: &str) -> bool {
+    mason_adapter_api::contract::CHAT_TOOLS.contains(&tool)
+}
+
+/// The row a choice tool stores: `(kind, text, meta)`. `choices` text is the question and the
+/// numbered options, so a client that does not know the kind still shows something readable.
+pub fn chat_tool_row(tool: &str, args: &Value) -> Result<(&'static str, String, Value), String> {
+    match tool {
+        "offer_choices" => {
+            let question = args["question"].as_str().unwrap_or("").trim().to_string();
+            let rec = args["recommended"].as_u64().unwrap_or(0);
+            let options: Vec<Value> = args["options"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| {
+                    let mut v = json!({"label": o["label"].as_str().unwrap_or("").trim()});
+                    if let Some(dt) = o["detail"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                    {
+                        v["detail"] = json!(dt);
+                    }
+                    v
+                })
+                .collect();
+            let mut text = question.clone();
+            for (i, o) in options.iter().enumerate() {
+                text.push_str(&format!(
+                    "\n{}. {}{}",
+                    i + 1,
+                    o["label"].as_str().unwrap_or(""),
+                    if rec == i as u64 {
+                        " (recommended)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            let meta = json!({
+                "question": question,
+                "options": options,
+                "recommended": rec,
+                "multi_select": args["multi_select"].as_bool().unwrap_or(false),
+            });
+            Ok(("choices", text, meta))
+        }
+        "suggest_reply" => {
+            let text = args["text"].as_str().unwrap_or("").trim().to_string();
+            Ok(("suggestion", text.clone(), json!({"text": text})))
+        }
+        other => Err(format!("{other} is not a chat tool")),
+    }
+}
+
+/// The shared handler of `offer_choices` and `suggest_reply` in every owner chat: the row is
+/// stored and pushed like every other. The contract has validated the arguments.
+pub(crate) fn chat_tool(d: &Daemon, id: u64, tool: &str, args: &Value) -> Result<String, String> {
+    let (kind, text, meta) = chat_tool_row(tool, args)?;
+    let at = now_ms();
+    let mid = d
+        .store
+        .add_owner_message_kind(id, "agent", kind, &text, &meta.to_string(), at)
+        .map_err(|e| e.to_string())?;
+    push(
+        d,
+        id,
+        mid.saturating_sub(1),
+        vec![row(mid, "agent", kind, &text, &meta, at)],
+        true,
+    );
+    d.poke();
+    Ok(if kind == "choices" {
+        "shown to the owner as a card below your message. Finish your reply; the owner's choice \
+         arrives as their next message."
+            .into()
+    } else {
+        "offered to the owner as their likely reply.".into()
+    })
 }
 
 /// A tool call as one line.
@@ -1950,6 +2125,28 @@ mod tests {
         );
         // Nothing the owner or the agent said: nothing to replay.
         assert_eq!(render_transcript(&rows[1..3], REPLAY_MAX_CHARS), "");
+    }
+
+    #[test]
+    fn the_transcript_renders_a_question_card_and_leaves_out_a_suggested_reply() {
+        let args = json!({"question": "Which  way?", "recommended": 1, "options": [
+            {"label": "Left"}, {"label": "Right", "detail": "shorter"}]});
+        let (kind, text, meta) = chat_tool_row("offer_choices", &args).unwrap();
+        assert_eq!(kind, "choices");
+        assert_eq!(text, "Which  way?\n1. Left\n2. Right (recommended)");
+        assert_eq!(meta["recommended"], 1);
+        assert_eq!(meta["multi_select"], false);
+        assert_eq!(meta["options"][1]["detail"], "shorter");
+        let card = row(2, "agent", kind, &text, &meta, 2);
+        let (skind, stext, smeta) =
+            chat_tool_row("suggest_reply", &json!({"text": "Right"})).unwrap();
+        assert_eq!((skind, stext.as_str()), ("suggestion", "Right"));
+        let suggestion = row(3, "agent", skind, &stext, &smeta, 3);
+        let rows = vec![msg(1, "agent", "Shall I?"), card, suggestion];
+        assert_eq!(
+            render_transcript(&rows, REPLAY_MAX_CHARS),
+            "Agent: Shall I?\n(offered choices) Which way?: 1. Left 2. Right (recommended)\n"
+        );
     }
 
     #[test]

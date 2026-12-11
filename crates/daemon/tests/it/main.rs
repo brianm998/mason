@@ -37,6 +37,7 @@ mod cancel_no_relaunch;
 mod card_rows;
 mod cargo_only_reuse;
 mod challenge;
+mod chat_choices;
 mod chat_model;
 mod chat_provider;
 mod ci_cancel;

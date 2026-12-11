@@ -4877,9 +4877,11 @@ async fn owner_session_post(
     let who = who_of(&headers);
     owner_only(&d, &who, "write in a session")?;
     let text = b["text"].as_str().unwrap_or_default().to_string();
+    // A reply to a question card names the card's row (task 2263).
+    let answers = b["answers"].as_u64();
     let d2 = d.clone();
     d.pool
-        .run(move || crate::usersession::post(&d2, id, &text, &who))
+        .run(move || crate::usersession::post_answering(&d2, id, &text, &who, answers))
         .await
         .map_err(pool_err)?
         .map_err(|e| fail(StatusCode::CONFLICT, e))?;

@@ -56,6 +56,8 @@ impl ConflictAgent for SessionResolver {
         );
         let adapter = crate::jobs::adapter_for(d, p, req.wt);
         let mut spec = SessionSpec::new(StepKind::Chat, &prompt, req.wt);
+        // Not an owner chat: no owner to offer choices to (task 2263).
+        spec.tools = Some(vec![]);
         spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
         spec.effort = entry.effort;
         spec.access = Some(Access::Write);

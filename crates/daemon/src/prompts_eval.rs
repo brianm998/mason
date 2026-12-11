@@ -666,6 +666,8 @@ pub fn run(
         let mut gspec = SessionSpec::new(StepKind::Chat, &grader_prompt(c, &b, &k), &gdir);
         gspec.env = p.agent_env.clone();
         gspec.env.retain(|(k, _)| k != "MASON_TASK");
+        // Not an owner chat: no owner to offer choices to (task 2263).
+        gspec.tools = Some(vec![]);
         gspec.deadline = Some(Duration::from_secs(600));
         match drive(adapter, gspec, None) {
             Ok((_, said, tokens)) => {
