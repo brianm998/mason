@@ -82,7 +82,7 @@ object OwnerAction {
 
     fun block(b: OwnerActionBlock): Block = when (b.kind) {
         "command" -> Block.Command(b.run, caption(b.host, b.dir))
-        "edit" -> Block.Edit(b.file, if (b.action == "replace") "replace the file with" else "add these lines", b.text)
+        "edit" -> Block.Edit(b.file_, if (b.action == "replace") "replace the file with" else "add these lines", b.text)
         "content" -> Block.Content(b.label, b.text)
         else -> Block.Text(inlineRuns(b.text))
     }

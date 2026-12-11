@@ -87,7 +87,7 @@ class OwnerActionTest {
         blocks = listOf(
             OwnerActionBlock(kind = "text", text = "Open `gh` now"),
             OwnerActionBlock(kind = "command", run = "ls -l", host = "marmot", dir = "~/x"),
-            OwnerActionBlock(kind = "edit", file = "/a/b.toml", text = "x = 1", action = "replace"),
+            OwnerActionBlock(kind = "edit", file_ = "/a/b.toml", text = "x = 1", action = "replace"),
             OwnerActionBlock(kind = "content", label = "Body", text = "hello"),
         ),
     )

@@ -25,7 +25,7 @@ class OwnerActionCardUiTest {
             blocks = listOf(
                 OwnerActionBlock(kind = "text", text = "Add the `KEY` secret"),
                 OwnerActionBlock(kind = "command", run = "gh secret set KEY"),
-                OwnerActionBlock(kind = "edit", file = "/etc/mason.toml", text = "a = 1", action = "add"),
+                OwnerActionBlock(kind = "edit", file_ = "/etc/mason.toml", text = "a = 1", action = "add"),
                 OwnerActionBlock(kind = "content", label = "the key", text = "-----BEGIN-----"),
             ),
         ),
