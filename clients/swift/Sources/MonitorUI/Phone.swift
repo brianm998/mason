@@ -184,6 +184,9 @@ struct PhoneStartView: View {
                 img.resizable().scaledToFit().frame(maxWidth: .infinity).accessibilityHidden(true)
             }
             Text(status).foregroundStyle(.white).accessibilityIdentifier("start-status")
+            if let retry = model.retryLink, model.linkStatus?.hasPrefix("Can't reach") == true {
+                Button("Retry") { retry() }.buttonStyle(.borderedProminent).accessibilityIdentifier("start-retry")
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 2 / 255, green: 46 / 255, blue: 134 / 255).ignoresSafeArea())

@@ -72,7 +72,18 @@ data class PairOffer(val code: String, val role: String, val url: String, val ho
         return State.Valid(((end - nowMs + 999) / 1000).toInt())
     }
 
+    /** The code as shown: `1234 5678`. */
+    val grouped: String get() = group(code)
+
+    /** "Expires in 1:59", or the expired line. */
+    fun countdownText(nowMs: Long): String = when (val s = state(nowMs)) {
+        is State.Valid -> "Expires in ${clock(s.secondsLeft)}"
+        State.Expired -> "This code has expired."
+    }
+
     companion object {
+        fun group(code: String): String = if (code.length == 8) code.substring(0, 4) + " " + code.substring(4) else code
+
         @Suppress("UNCHECKED_CAST")
         fun parse(json: String, nowMs: Long): PairOffer? {
             val v = Codec.json(json) ?: return null

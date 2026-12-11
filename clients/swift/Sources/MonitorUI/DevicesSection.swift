@@ -64,7 +64,9 @@ struct PairSheet: View {
     let model: MonitorModel
     let close: () -> Void
     @State private var viewer = false
-    @State private var now = Date()
+    var clock: () -> Date = Date.init
+    @State private var tick = 0
+    private var now: Date { _ = tick; return clock() }
 
     var body: some View {
         VStack(spacing: theme.spacingLarge) {
@@ -78,12 +80,13 @@ struct PairSheet: View {
                     Image(decorative: img, scale: 1).interpolation(.none).resizable().frame(width: 240, height: 240)
                         .accessibilityIdentifier("devices:qr")
                 }
-                Text(o.code).font(.system(size: 40, weight: .bold, design: .monospaced)).textSelection(.enabled)
+                Text(o.grouped).font(.system(size: 40, weight: .bold, design: .monospaced))
                     .accessibilityIdentifier("devices:code")
+                Button("Copy code") { copyToPasteboard(o.code) }.accessibilityIdentifier("devices:copy")
                 Text(o.hosts.joined(separator: ", ")).font(theme.small()).foregroundStyle(theme.muted)
                 switch o.state(nowMs: UInt64(now.timeIntervalSince1970 * 1000)) {
                 case .valid(let s):
-                    Text("Expires in \(PairOffer.clock(s))").font(theme.body()).accessibilityIdentifier("devices:countdown")
+                    Text(o.countdownText(nowMs: UInt64(now.timeIntervalSince1970 * 1000))).font(theme.body()).accessibilityIdentifier("devices:countdown")
                 case .expired:
                     Text("This code has expired.").font(theme.body()).foregroundStyle(theme.muted)
                     Button("New code") { model.issuePairCode(role: viewer ? "viewer" : "owner") }
@@ -101,10 +104,8 @@ struct PairSheet: View {
         .onChange(of: viewer) { _, _ in model.closePairing() }
         .task {
             if model.pairOffer == nil { model.issuePairCode(role: viewer ? "viewer" : "owner") }
-            var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                now = Date()
                 tick += 1
                 if tick % 3 == 0 { model.loadDevices() }
             }

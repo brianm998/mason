@@ -105,6 +105,7 @@ public struct PairingView: View {
         TextField("8-digit code", text: Binding(get: { model.state.code }, set: { model.state.setCode($0) }))
             #if os(iOS)
             .keyboardType(.numberPad)
+            .textContentType(.oneTimeCode)
             #endif
             .textFieldStyle(.roundedBorder)
             .accessibilityIdentifier("pair:code")

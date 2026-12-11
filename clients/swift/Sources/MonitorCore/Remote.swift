@@ -12,9 +12,12 @@ public struct PairedRecord: Equatable, Sendable {
     public var fingerprint: String
     public var role: String
     public var alternates: [String]
+    /// `host:port` of the endpoint that last connected; tried first on the next launch.
+    public var lastGood: String?
 
-    public init(host: String, port: UInt16, fingerprint: String, role: String, alternates: [String] = []) {
+    public init(host: String, port: UInt16, fingerprint: String, role: String, alternates: [String] = [], lastGood: String? = nil) {
         self.host = host; self.port = port; self.fingerprint = fingerprint; self.role = role; self.alternates = alternates
+        self.lastGood = lastGood
     }
 
     public init(_ d: PairedDaemon) {
@@ -53,11 +56,14 @@ public final class DefaultsPairedStore: PairedStore {
               let port = (d["port"] as? Int).flatMap({ UInt16(exactly: $0) }),
               let fp = (d["fp"] as? String)?.lowercased(), Pin.isFingerprint(fp),
               let role = d["role"] as? String else { return nil }
-        return PairedRecord(host: host, port: port, fingerprint: fp, role: role, alternates: d["alternates"] as? [String] ?? [])
+        return PairedRecord(host: host, port: port, fingerprint: fp, role: role, alternates: d["alternates"] as? [String] ?? [],
+                            lastGood: (d["lastGood"] as? String).flatMap { $0.isEmpty ? nil : $0 })
     }
 
     public func save(_ r: PairedRecord) {
-        defaults.set(["host": r.host, "port": Int(r.port), "fp": r.fingerprint, "role": r.role, "alternates": r.alternates] as [String: Any], forKey: Self.key)
+        var d: [String: Any] = ["host": r.host, "port": Int(r.port), "fp": r.fingerprint, "role": r.role, "alternates": r.alternates]
+        if let g = r.lastGood { d["lastGood"] = g }
+        defaults.set(d, forKey: Self.key)
     }
 
     public func clear() { defaults.removeObject(forKey: Self.key) }
@@ -97,10 +103,48 @@ public final class RemoteDiscovery: @unchecked Sendable {
     private var cursor = 0
     private var chosen: Endpoint?
     private var chooseHandler: (@Sendable (Endpoint, ServiceRecord?) -> Void)?
+    private var goodHandler: (@Sendable (String) -> Void)?
+    private var failures = 0
+    private let lastGood: String?
 
-    public init(paired: PairedDaemon, source: ServiceSource?) {
+    public init(paired: PairedDaemon, source: ServiceSource?, lastGood: String? = nil) {
         self.paired = paired
         self.source = source
+        self.lastGood = lastGood
+    }
+
+    /// Told with `host:port` each time an attempt was welcomed.
+    public func onGood(_ f: @escaping @Sendable (String) -> Void) {
+        lock.lock(); goodHandler = f; lock.unlock()
+    }
+
+    /// `host:port`, the form `lastGood` is kept in.
+    public static func key(host: String, port: UInt16) -> String { "\(host):\(port)" }
+
+    /// The order to try: the last endpoint that connected (when it still exists, or is not in
+    /// the list at all), then the rest as given. Pure.
+    public static func ordered(_ list: [Endpoint], lastGood: String?) -> [Endpoint] {
+        guard let g = lastGood, !g.isEmpty else { return list }
+        if let i = list.firstIndex(where: { key(host: $0.host, port: $0.port) == g }) {
+            var out = list
+            out.insert(out.remove(at: i), at: 0)
+            return out
+        }
+        guard let c = g.lastIndex(of: ":"), let p = UInt16(g[g.index(after: c)...]), p > 0 else { return list }
+        let host = String(g[..<c])
+        guard !host.isEmpty else { return list }
+        return [Endpoint(host: host, port: p, viaBonjour: false)] + list
+    }
+
+    /// Attempts in a row that never got a welcome.
+    public var failedAttempts: Int { lock.lock(); defer { lock.unlock() }; return failures }
+
+    /// Hosts tried, for the "can't reach" line.
+    public func triedHosts() -> [String] { candidates().map(\.host) }
+
+    /// Forget the attempt in hand without counting it (the app went to the background).
+    public func reset() {
+        lock.lock(); cursor = 0; chosen = nil; lock.unlock()
     }
 
     public func onChoose(_ f: @escaping @Sendable (Endpoint, ServiceRecord?) -> Void) {
@@ -115,10 +159,11 @@ public final class RemoteDiscovery: @unchecked Sendable {
     /// Every endpoint, in the order to try them.
     public func candidates() -> [Endpoint] {
         let found = match()
-        return Reach.order(paired: paired, bonjour: found?.host).map { h in
+        let list: [Endpoint] = Reach.order(paired: paired, bonjour: found?.host).map { h in
             if let f = found, f.host == h { return Endpoint(host: h, port: f.port, viaBonjour: true) }
             return Endpoint(host: h, port: paired.port, viaBonjour: false)
         }
+        return Self.ordered(list, lastGood: lastGood)
     }
 
     /// The endpoint for the attempt in hand: asked at its start and again while connected, and
@@ -141,9 +186,12 @@ public final class RemoteDiscovery: @unchecked Sendable {
     /// The attempt is over. After one that never got a welcome, the next tries the next endpoint.
     public func attemptEnded(welcomed: Bool) {
         lock.lock()
-        if welcomed { cursor = 0 } else { cursor += 1 }
+        let good = welcomed ? chosen : nil
+        if welcomed { cursor = 0; failures = 0 } else { cursor += 1; failures += 1 }
         chosen = nil
+        let f = goodHandler
         lock.unlock()
+        if let g = good { f?(Self.key(host: g.host, port: g.port)) }
     }
 }
 
@@ -151,6 +199,10 @@ public final class RemoteDiscovery: @unchecked Sendable {
 public enum LinkStatus {
     public static func looking(instance: String) -> String { "Looking for \(instance)…" }
     public static func reached(host: String) -> String { "Reached through \(host)" }
+    public static let revoked = "Revoked on the daemon: pair again"
+    public static func unreachable(instance: String, tried: [String]) -> String {
+        "Can't reach \(instance)" + (tried.isEmpty ? "" : " (tried \(tried.joined(separator: ", ")))")
+    }
     public static func instance(host: String, record: ServiceRecord?) -> String { record?.instance ?? "MASON on \(host)" }
 }
 
@@ -208,8 +260,12 @@ public final class RemoteSession: ObservableObject {
         state = .paired
         instance = LinkStatus.instance(host: d.host, record: nil)
         model.linkStatus = LinkStatus.looking(instance: instance)
-        let discovery = RemoteDiscovery(paired: d, source: source)
+        model.retryLink = { [weak self] in self?.pairingChanged() }
+        let discovery = RemoteDiscovery(paired: d, source: source, lastGood: store.load()?.lastGood)
         self.discovery = discovery
+        discovery.onGood { [weak self] key in
+            Task { @MainActor in self?.rememberGood(key) }
+        }
         discovery.onChoose { [weak self] e, rec in
             Task { @MainActor in self?.chose(e, rec) }
         }
@@ -217,7 +273,10 @@ public final class RemoteSession: ObservableObject {
         let c = MonitorConnection(
             model: model, discover: { discovery.current() }, timing: timing,
             makeSocket: { socketFor(d) },
-            onAttemptEnd: { discovery.attemptEnded(welcomed: $0) },
+            onAttemptEnd: { [weak self] w in
+                discovery.attemptEnded(welcomed: w)
+                if !w { Task { @MainActor in self?.attemptFailed(discovery) } }
+            },
             onRefused: { [weak self] _ in self?.revoked() })
         connection = c
         watchGeneration &+= 1
@@ -243,7 +302,21 @@ public final class RemoteSession: ObservableObject {
     public func deactivate() {
         connection?.suspend()
         // The next attempt looks again: the network may be another one by then.
-        discovery?.attemptEnded(welcomed: true)
+        discovery?.reset()
+    }
+
+    private func rememberGood(_ key: String) {
+        guard var r = store.load(), r.lastGood != key else { return }
+        r.lastGood = key
+        store.save(r)
+    }
+
+    /// Once every endpoint has failed in turn, say so, with the hosts tried.
+    private func attemptFailed(_ discovery: RemoteDiscovery) {
+        guard discovery === self.discovery, !model.connected else { return }
+        let tried = discovery.triedHosts()
+        guard discovery.failedAttempts >= max(1, tried.count) else { return }
+        model.linkStatus = LinkStatus.unreachable(instance: instance, tried: tried)
     }
 
     /// Pairing wrote a new daemon: connect to it instead.
@@ -281,6 +354,7 @@ public final class RemoteSession: ObservableObject {
         dropConnection()
         store.clear()
         model.linkStatus = nil
+        model.retryLink = nil
         state = .unpaired
     }
 
