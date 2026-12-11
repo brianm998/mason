@@ -42,6 +42,17 @@ data class ChatStatus(
         }
 }
 
+/** A `choices` row: the agent's question with a few options (`offer_choices`). */
+data class ChatQuestion(
+    val question: String,
+    val options: List<Option>,
+    /** The recommended option's index (the daemon defaults it to 0). */
+    val recommended: Int = 0,
+    val multiSelect: Boolean = false,
+) {
+    data class Option(val label: String, val detail: String = "")
+}
+
 /**
  * One stored message of the chat, whatever the provider: `kind` is `owner`, `agent`, `tool`,
  * `edit`, `plan`, `status` or `notice`; the typed field of its kind carries the `meta`.
@@ -59,6 +70,10 @@ data class ChatMessage(
     val status: ChatStatus? = null,
     /** A notice's `what`: `stopped`, `ended`, `retry`, `interrupted`, `failed`, `settings`, `reopened`. */
     val what: String = "",
+    /** A `choices` row's question and options. */
+    val choices: ChatQuestion? = null,
+    /** A `suggestion` row's text: the agent's likely next reply for the owner. */
+    val suggestion: String? = null,
     /** The row's `meta` object as the daemon sent it (a notice's details: the New Project wizard reads them). */
     val meta: Map<*, *> = emptyMap<String, Any?>(),
 ) {
@@ -110,6 +125,15 @@ data class ChatMessage(
                     ))
                 }
                 "notice" -> m.copy(what = meta["what"] as? String ?: "")
+                "choices" -> m.copy(choices = ChatQuestion(
+                    question = meta["question"] as? String ?: m.text,
+                    options = (meta["options"] as? List<*>)?.mapNotNull { it as? Map<*, *> }?.map {
+                        ChatQuestion.Option(it["label"] as? String ?: "", it["detail"] as? String ?: "")
+                    } ?: emptyList(),
+                    recommended = (meta["recommended"] as? Number)?.toInt() ?: 0,
+                    multiSelect = meta["multi_select"] as? Boolean ?: false,
+                ))
+                "suggestion" -> m.copy(suggestion = meta["text"] as? String ?: m.text)
                 else -> m
             }
         }
@@ -129,14 +153,18 @@ object ChatRows {
         data class Tool(val m: ChatMessage, val edit: ChatMessage? = null) : Row() { override val id get() = m.id }
         data class Edit(val m: ChatMessage) : Row() { override val id get() = m.id }
         data class Plan(val m: ChatMessage) : Row() { override val id get() = m.id }
+        /** A question with options; [answered] is the owner message after it, if any. */
+        data class Choices(val m: ChatMessage, val answered: ChatMessage? = null) : Row() { override val id get() = m.id }
         data class Notice(val m: ChatMessage) : Row() { override val id get() = m.id }
     }
 
     fun rows(messages: List<ChatMessage>): List<Row> {
         val latestPlan = messages.lastOrNull { it.kind == "plan" }?.id
         val out = ArrayList<Row>()
-        for (m in messages) {
+        for ((i, m) in messages.withIndex()) {
             when (m.kind) {
+                "choices" -> out.add(Row.Choices(m, messages.drop(i + 1).firstOrNull { it.isOwner }))
+                "suggestion" -> {}
                 "owner" -> out.add(Row.Owner(m))
                 "agent" -> out.add(Row.Agent(m))
                 "tool" -> out.add(Row.Tool(m))
@@ -341,10 +369,10 @@ data class ChatComposer(
     val historyIndex: Int? = null,
     val recalled: String? = null,
 ) {
-    data class Queued(val id: Long, val text: String)
+    data class Queued(val id: Long, val text: String, /** The `choices` row this answers, if it does. */ val answers: Long? = null)
 
-    /** The composer after a step, and the text to send now (null: nothing). */
-    data class Step(val composer: ChatComposer, val send: String? = null)
+    /** The composer after a step, the text to send now (null: nothing) and the card it answers. */
+    data class Step(val composer: ChatComposer, val send: String? = null, val answers: Long? = null)
 
     val canSend: Boolean get() = draft.isNotBlank()
     val canUndoFence: Boolean get() = unfenced != null
@@ -360,8 +388,25 @@ data class ChatComposer(
         return if (working) Step(cleared.copy(queued = queued + Queued(nextId, t), nextId = nextId + 1)) else Step(cleared, t)
     }
 
+    /**
+     * An answer to a choices card (a click, or Other's text): sent now, or queued while a turn is in
+     * flight, as a typed message is. The draft is left alone.
+     */
+    fun submitAnswer(text: String, card: Long, working: Boolean): Step {
+        val t = text.trim()
+        if (t.isEmpty()) return Step(this)
+        val next = copy(unfenced = null, historyIndex = null, recalled = null, submitted = submitted + 1)
+        return if (working) Step(next.copy(queued = queued + Queued(nextId, t, card), nextId = nextId + 1)) else Step(next, t, card)
+    }
+
+    /** Tab: in an empty draft with a suggestion, fill the draft with it (unsent). Null otherwise: Tab keeps its focus behaviour. */
+    fun useSuggestion(suggestion: String?): ChatComposer? {
+        if (draft.isNotEmpty() || suggestion.isNullOrEmpty()) return null
+        return copy(draft = suggestion, historyIndex = null, recalled = null)
+    }
+
     /** The turn ended: the next queued message to send, if any. */
-    fun turnEnded(): Step = if (queued.isEmpty()) Step(this) else Step(copy(queued = queued.drop(1)), queued.first().text)
+    fun turnEnded(): Step = if (queued.isEmpty()) Step(this) else Step(copy(queued = queued.drop(1)), queued.first().text, queued.first().answers)
 
     fun removeQueued(id: Long): ChatComposer = copy(queued = queued.filter { it.id != id })
     fun clearQueue(): ChatComposer = copy(queued = emptyList())
@@ -476,6 +521,33 @@ object ChatPaste {
 // ---- controls and header ----
 
 object ChatControls {
+    /**
+     * The card that takes clicks: the newest `choices` row, if no owner row follows it and the
+     * session is open. Every other card is read-only.
+     */
+    fun openCard(s: OwnerSessionTranscript): ChatMessage? {
+        if (s.ended || s.id == 0L) return null
+        val i = s.messages.indexOfLast { it.kind == "choices" }
+        if (i < 0 || s.messages.drop(i + 1).any { it.isOwner }) return null
+        return s.messages[i]
+    }
+
+    /**
+     * What Tab puts in an empty composer: the newest `suggestion` row's text, or else the open
+     * card's recommended label. Only while no owner row came after it and no turn is in flight.
+     */
+    fun currentSuggestion(s: OwnerSessionTranscript): String? {
+        if (s.working || s.ended) return null
+        val ms = s.messages
+        val i = ms.indexOfLast { it.kind == "suggestion" || it.kind == "choices" }
+        if (i < 0 || ms.drop(i + 1).any { it.isOwner }) return null
+        val m = ms[i]
+        if (m.kind == "suggestion") return m.suggestion?.trim()?.ifEmpty { null }
+        val c = m.choices ?: return null
+        if (c.multiSelect || c.recommended !in c.options.indices) return null
+        return c.options[c.recommended].label.ifEmpty { null }
+    }
+
     /** Stop (and Esc) are offered while a turn is in flight in a session that is still open. */
     fun canStop(s: OwnerSessionTranscript) = s.working && !s.ended
 
