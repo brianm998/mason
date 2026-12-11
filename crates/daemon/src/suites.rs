@@ -7864,6 +7864,42 @@ fn test_leaf(test: &str) -> &str {
     t.rsplit('.').next().unwrap_or(t).trim()
 }
 
+/// The commit on the base's first-parent line that holds the task's commit `landed`: a merge
+/// (its first parent is the base before the task) or the task's own commit when fast-forwarded.
+/// `None` when the history cannot be read.
+fn task_entry(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
+    if landed == tip {
+        return Some(landed.to_string());
+    }
+    let range = format!("{landed}..{tip}");
+    let l = git::run(
+        &p.path,
+        &["rev-list", "--first-parent", "--ancestry-path", &range],
+    )
+    .ok()?;
+    Some(match l.lines().last().map(str::trim) {
+        // Only a merge that took the task's commit as its second parent is the entry;
+        // otherwise the task's commit is itself on the line (fast-forwarded).
+        Some(c)
+            if git::run(&p.path, &["rev-parse", &format!("{c}^2")])
+                .is_ok_and(|x| x.trim() == landed) =>
+        {
+            c.to_string()
+        }
+        _ => landed.to_string(),
+    })
+}
+
+/// The files the debt's own task changed, one path per line; `None` when they cannot be read.
+fn task_files(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
+    let entry = task_entry(p, landed, tip)?;
+    git::run(
+        &p.path,
+        &["diff", "--name-only", &format!("{entry}^1"), &entry],
+    )
+    .ok()
+}
+
 /// Whether the debt's own task added or changed one of these tests: a line its diff against
 /// the base adds or removes names the test. Errs toward yes (an unreadable diff counts).
 fn task_touched(
@@ -7872,29 +7908,8 @@ fn task_touched(
     tip: &str,
     skipped: &[String],
 ) -> Option<String> {
-    // The first commit on the base's first-parent line that holds the task's commit: a merge
-    // (its first parent is the base before the task) or the task's own commit when fast-forwarded.
-    let range = format!("{landed}..{tip}");
-    let entry = if landed == tip {
-        landed.to_string()
-    } else {
-        match git::run(
-            &p.path,
-            &["rev-list", "--first-parent", "--ancestry-path", &range],
-        ) {
-            Ok(l) => match l.lines().last().map(str::trim) {
-                // Only a merge that took the task's commit as its second parent is the entry;
-                // otherwise the task's commit is itself on the line (fast-forwarded).
-                Some(c)
-                    if git::run(&p.path, &["rev-parse", &format!("{c}^2")])
-                        .is_ok_and(|x| x.trim() == landed) =>
-                {
-                    c.to_string()
-                }
-                _ => landed.to_string(),
-            },
-            Err(_) => return skipped.first().cloned(),
-        }
+    let Some(entry) = task_entry(p, landed, tip) else {
+        return skipped.first().cloned();
     };
     let Ok(diff) = git::run(&p.path, &["diff", "-U0", &format!("{entry}^1"), &entry]) else {
         return skipped.first().cloned();
@@ -7960,6 +7975,208 @@ fn suite_proof(
         ));
     }
     None
+}
+
+/// The tests a suite's note of a batch run says it set aside as known red.
+fn note_excused(note: &str) -> Vec<String> {
+    let mut out = vec![];
+    for marker in ["skipped, known red: ", "excused, quarantined: "] {
+        if let Some((_, rest)) = note.split_once(marker) {
+            out.extend(
+                rest.split(", ")
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty()),
+            );
+        }
+    }
+    out
+}
+
+/// Whether a kept landing-batch run (`filter`, `detail` as `landing.rs` writes them) ran
+/// `suite` whole: the full round (not a split or a delta), the suite in its list, not the fast
+/// tier, not narrowed (or narrowed off for this suite, as its note says), and no note says the
+/// owner or a force stopped it. The tests it set aside as known red are returned, for the
+/// caller to check against the task's own changes. `None`: it did not run it whole.
+fn batch_ran_whole(filter: &str, detail: &str, suite: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = filter.split('|').collect();
+    if parts.first() != Some(&"full") || !parts.get(1)?.split(',').any(|s| s == suite) {
+        return None;
+    }
+    if parts.contains(&"fast=true") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(detail).ok()?;
+    let strs = |x: &serde_json::Value| -> Vec<String> {
+        x.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect()
+    };
+    if strs(&v["timed_out"]).iter().any(|s| s == suite) {
+        return None;
+    }
+    let prefix = format!("{suite}: ");
+    let notes: Vec<String> = strs(&v["notes"])
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    if notes
+        .iter()
+        .any(|n| n.contains("by the owner") || n.contains("stopped") || n.contains("not selected"))
+    {
+        return None;
+    }
+    if parts.contains(&"narrow=narrow")
+        && !notes
+            .iter()
+            .any(|n| n.starts_with(&format!("{suite}: the batch runs it whole because")))
+    {
+        return None;
+    }
+    Some(notes.iter().flat_map(|n| note_excused(n)).collect())
+}
+
+/// The id of the landing batch that landed task `task` of `project`, if one is recorded.
+fn landing_batch_of(d: &Arc<Daemon>, project: &str, task: u64) -> Option<u64> {
+    let has = |list: &str| {
+        list.split(',')
+            .any(|t| t.trim().trim_start_matches('#').parse::<u64>().ok() == Some(task))
+    };
+    d.store
+        .batches(Some(project), 100_000)
+        .ok()?
+        .into_iter()
+        .find(|b| b.phase == "landed" && has(&b.tasks) && has(&b.landed))
+        .map(|b| b.id)
+}
+
+/// Settle rule 1 (#2359): the landing batch the debt's task was verified in ran `suite` whole,
+/// over the task's own head, and it was green (a known-red excuse counts unless the task itself
+/// touched an excused test). A green recorded over the task's head is a green of the very tree
+/// the debt's skip left unproved, so it cannot hide a red the task caused. Not settled when the
+/// batch was stopped, narrowed or split for that suite, or the head differs from the commit that
+/// landed (`landed`).
+fn batch_whole_proof(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    suite: &str,
+    landed: &str,
+    tip: &str,
+) -> Option<String> {
+    let runs = d.store.green_batch_runs_with(&row.project, row.task).ok()?;
+    for (tasks, filter, detail, _) in runs {
+        let head_ok = tasks.split(',').any(|e| {
+            e.split_once('@')
+                .is_some_and(|(i, h)| i.parse::<u64>().ok() == Some(row.task) && h == landed)
+        });
+        if !head_ok {
+            continue;
+        }
+        let Some(excused) = batch_ran_whole(&filter, &detail, suite) else {
+            continue;
+        };
+        if !excused.is_empty() && task_touched(p, landed, tip, &excused).is_some() {
+            continue;
+        }
+        let who = match landing_batch_of(d, &row.project, row.task) {
+            Some(b) => format!("landing batch b{b} ran it whole"),
+            None => "a landing batch ran it whole".to_string(),
+        };
+        return Some(format!(
+            "{who}: {suite} green over the task's head {}{}",
+            &landed[..landed.len().min(10)],
+            if excused.is_empty() {
+                String::new()
+            } else {
+                format!(", with known-red tests set aside: {}", excused.join(", "))
+            }
+        ));
+    }
+    None
+}
+
+/// Settle rule 2 (#2359): the suite's red record (a run at a base holding the task's commit)
+/// names tests that are all either known red (the quarantine ledger) or tests the task has no
+/// part in, and the task did not touch any of them. A test outside the task is one whose name
+/// is not in the task's diff, whose module is in none of the task's changed files, and that
+/// has failed on the same names in two debt runs in a row (`red_streak`); a red that names no
+/// test never settles. Known red tests need no repeat. Heuristic by name and path (there is
+/// no coverage map of the task here): it is why a red that the task did cause through code
+/// it changed in a module of another name, and that fails only once, stays open.
+fn red_excuse(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    suite: &str,
+    landed: &str,
+    tip: &str,
+) -> Option<String> {
+    let (base, tests, _) = d.store.suite_red(&row.project, suite).ok()??;
+    if tests.is_empty() || !git::is_ancestor(&p.path, landed, &base) {
+        return None;
+    }
+    let known = crate::knownred::known_for(&d.store, suite);
+    let (new, excused) = crate::knownred::split(&tests, &known);
+    if task_touched(p, landed, tip, &tests).is_some() {
+        return None;
+    }
+    let mut outside: Vec<String> = vec![];
+    if !new.is_empty() {
+        let mut sorted = tests.clone();
+        sorted.sort();
+        sorted.dedup();
+        if row.red_streak < 2 || row.red_tests != sorted.join("\n") {
+            return None;
+        }
+        let files = task_files(p, landed, tip)?;
+        for t in &new {
+            if touches_modules(&files, &red_modules(std::slice::from_ref(t))) {
+                return None;
+            }
+            outside.push(t.clone());
+        }
+    }
+    let mut parts = vec![];
+    if !excused.is_empty() {
+        parts.push(format!(
+            "known red: {}",
+            excused
+                .iter()
+                .map(|k| k.test.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !outside.is_empty() {
+        parts.push(format!(
+            "outside the task's files, same red in {} runs: {}",
+            row.red_streak,
+            outside.join(", ")
+        ));
+    }
+    Some(format!(
+        "red only on base reds / tests outside the task ({suite} at {}): {}",
+        &base[..base.len().min(10)],
+        parts.join("; ")
+    ))
+}
+
+/// How one suite stands for a debt, by any of the rules that settle it: a recorded green
+/// ([`suite_proof`]), the landing batch's whole run ([`batch_whole_proof`]) or a red that is
+/// not the task's ([`red_excuse`]).
+fn suite_settled(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    suite: &str,
+    landed: &str,
+    tip: &str,
+) -> Option<String> {
+    suite_proof(d, p, row, suite, landed, tip)
+        .or_else(|| batch_whole_proof(d, p, row, suite, landed, tip))
+        .or_else(|| red_excuse(d, p, row, suite, landed, tip))
 }
 
 /// Whether `name` is a suite the definition no longer has. A definition with no suites at all
@@ -8054,7 +8271,7 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
         };
         let mut proofs = vec![];
         for s in &suites {
-            match suite_proof(d, &p, &row, &s.name, &landed, &tip) {
+            match suite_settled(d, &p, &row, &s.name, &landed, &tip) {
                 Some(x) => proofs.push(x),
                 None => break,
             }
@@ -8067,6 +8284,7 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
             );
             if d.store.pay_debt(row.id, now_ms(), &how).unwrap_or(false) {
                 closed += 1;
+                tracing::info!(debt = row.id, "debt settled: {how}");
             }
         }
     }
@@ -8238,8 +8456,10 @@ fn red_blocks(
     }
 }
 
-/// Mark every open debt of the project that needs `suite` as tried: the suite was red.
-fn mark_tried_covering(d: &Arc<Daemon>, project: &str, suite: &str) {
+/// Mark every open debt of the project that needs `suite` as tried: the suite was red on
+/// `tests` (empty: the red named none). A debt whose last `debt_red_stop` runs failed on the
+/// same tests stops being retried (#2359); `stuck_debts` raises the one attention line.
+pub fn mark_tried_covering(d: &Arc<Daemon>, project: &str, suite: &str, tests: &[String]) {
     let Some(pid) = d.project_id_by_name(project) else {
         return;
     };
@@ -8251,9 +8471,51 @@ fn mark_tried_covering(d: &Arc<Daemon>, project: &str, suite: &str) {
                 .iter()
                 .any(|s| s.name == suite)
         {
-            let _ = d.store.debt_tried(row.id, now_ms());
+            let streak = d.store.debt_red_run(row.id, now_ms(), tests).unwrap_or(0);
+            let stop = u64::from(d.cfg.debt_red_stop);
+            if stop > 0 && streak >= stop {
+                let _ = d.store.set_debt_stuck(row.id, now_ms());
+            }
         }
     }
+}
+
+/// The open debts the idle pass stopped retrying, as one attention text: the debts and the
+/// tests they keep failing on. `None` when there are none.
+pub fn stuck_debts_text(d: &Daemon) -> Option<String> {
+    let rows: Vec<_> = d
+        .store
+        .debts(None, true)
+        .ok()?
+        .into_iter()
+        .filter(|r| r.stuck_at > 0)
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut tests: Vec<String> = rows
+        .iter()
+        .flat_map(|r| r.red_tests.lines().map(str::to_string))
+        .collect();
+    tests.sort();
+    tests.dedup();
+    let more = |n: usize, shown: usize| {
+        if n > shown {
+            format!(" and {} more", n - shown)
+        } else {
+            String::new()
+        }
+    };
+    let ids: Vec<String> = rows.iter().take(15).map(|r| format!("#{}", r.id)).collect();
+    Some(format!(
+        "{} skip debt(s) stopped retrying after {} red runs on the same tests: debts {}{}; tests {}{}",
+        rows.len(),
+        d.cfg.debt_red_stop,
+        ids.join(", "),
+        more(rows.len(), 15),
+        tests.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
+        more(tests.len(), 8)
+    ))
 }
 
 /// Whether the project's runs go to GitHub (a node uses no `gha` unit) and the `gha` pool has no idle unit: a debt run
@@ -8283,6 +8545,10 @@ fn next_pick(d: &Arc<Daemon>, ran: &[(String, String, String)]) -> Option<Result
     let rows = d.store.debts(None, true).ok()?;
     let now = now_ms();
     for row in rows {
+        // The idle pass gave up on it after repeated reds on the same tests (#2359).
+        if row.stuck_at > 0 {
+            continue;
+        }
         let Some(pid) = d.project_id_by_name(&row.project) else {
             continue;
         };
@@ -8313,7 +8579,7 @@ fn next_pick(d: &Arc<Daemon>, ran: &[(String, String, String)]) -> Option<Result
         }
         let backoff = d.cfg.debt_red_backoff.as_millis() as u64;
         for s in debt_suites(&d.current_def(pid), &landing_tier(d, pid), &row.scope) {
-            if suite_proof(d, &p, &row, &s.name, &landed, &tip).is_some() {
+            if suite_settled(d, &p, &row, &s.name, &landed, &tip).is_some() {
                 continue;
             }
             let key = (row.project.clone(), tip.clone(), s.name.clone());
@@ -8386,6 +8652,7 @@ pub fn run_idle_debts(d: &Arc<Daemon>) {
         let (row, tip) = (pick.row, pick.tip);
         let unit = pick.suite.clone().unwrap_or_else(|| row.scope.clone());
         ran.push((row.project.clone(), tip, unit.clone()));
+        let started = now_ms();
         match pay_with(d, row.id, pick.suite.as_deref()) {
             Ok(m) => tracing::info!(debt = row.id, "idle run: {m}"),
             Err(e) if e == PAY_CANCELLED || e == PAY_YIELDED => {
@@ -8396,7 +8663,12 @@ pub fn run_idle_debts(d: &Arc<Daemon>) {
             }
             Err(e) => {
                 if pick.suite.is_some() {
-                    mark_tried_covering(d, &row.project, &unit);
+                    // The tests this run found red; a record older than the run is not its.
+                    let tests = match d.store.suite_red(&row.project, &unit) {
+                        Ok(Some((_, t, at))) if at >= started => t,
+                        _ => vec![],
+                    };
+                    mark_tried_covering(d, &row.project, &unit, &tests);
                 } else {
                     let _ = d.store.debt_tried(row.id, now_ms());
                 }
@@ -12148,5 +12420,76 @@ mod ledger_reopen_tests {
             notes: t(&["s: excused, also failing at the merge base (abc): a::c, a::d Fix: #5."]),
         };
         assert_eq!(reopened(&t(&["a::b", "a::c"]), &excused), t(&["a::c"]));
+    }
+}
+
+#[cfg(test)]
+mod debt_settle_rules {
+    use super::*;
+
+    const WHOLE: &str = "full|checks,lint|fast=false|narrow=whole";
+
+    fn detail(notes: &[&str], timed_out: &[&str]) -> String {
+        serde_json::json!({"notes": notes, "timed_out": timed_out}).to_string()
+    }
+
+    #[test]
+    fn a_full_whole_round_that_listed_the_suite_counts() {
+        assert_eq!(
+            batch_ran_whole(WHOLE, &detail(&[], &[]), "checks"),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn a_suite_not_in_the_round_or_a_split_or_the_fast_tier_does_not_count() {
+        let d = detail(&[], &[]);
+        assert_eq!(batch_ran_whole(WHOLE, &d, "other"), None);
+        assert_eq!(
+            batch_ran_whole("split|alone=None|checks", &d, "checks"),
+            None
+        );
+        assert_eq!(
+            batch_ran_whole("full|checks|fast=true|narrow=whole", &d, "checks"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_suite_the_owner_stopped_or_that_timed_out_does_not_count() {
+        let stopped = detail(&["checks: skipped by the owner (debt #5)"], &[]);
+        assert_eq!(batch_ran_whole(WHOLE, &stopped, "checks"), None);
+        let late = detail(&[], &["checks"]);
+        assert_eq!(batch_ran_whole(WHOLE, &late, "checks"), None);
+        // Another suite's stop note says nothing of this one.
+        let other = detail(&["lint: skipped by the owner (debt #5)"], &[]);
+        assert!(batch_ran_whole(WHOLE, &other, "checks").is_some());
+    }
+
+    #[test]
+    fn a_narrowed_round_counts_only_for_a_suite_its_note_says_ran_whole() {
+        let f = "full|checks|fast=false|narrow=narrow";
+        assert_eq!(batch_ran_whole(f, &detail(&[], &[]), "checks"), None);
+        let whole = detail(
+            &["checks: the batch runs it whole because the pick is everything"],
+            &[],
+        );
+        assert_eq!(batch_ran_whole(f, &whole, "checks"), Some(vec![]));
+    }
+
+    #[test]
+    fn known_red_tests_a_round_set_aside_are_returned() {
+        let n = detail(
+            &["checks: green, 9 tests ran; skipped, known red: a::b, c::d"],
+            &[],
+        );
+        assert_eq!(
+            batch_ran_whole(WHOLE, &n, "checks"),
+            Some(vec!["a::b".to_string(), "c::d".to_string()])
+        );
+        assert_eq!(
+            note_excused("checks: excused, quarantined: x"),
+            vec!["x".to_string()]
+        );
     }
 }

@@ -27,6 +27,9 @@ pub struct DaemonConfig {
     /// After a suite was red on the base for a debt, the idle pass does not run it again for
     /// debts until a landing touched a module of the red tests or this long has passed (#774).
     pub debt_red_backoff: Duration,
+    /// After this many red runs in a row that failed on the same tests, the idle pass stops
+    /// retrying a debt and raises one attention line instead (#2359). 0: never stops.
+    pub debt_red_stop: u32,
     /// How long after a step run closes (and its hosts exited) the sweep leaves its host
     /// directories in `h/` before moving them to `t/<task>/hosts/` (default a day;
     /// `MASON_HOST_GRACE_MS` sets it for the exit script).
@@ -1696,6 +1699,7 @@ impl DaemonConfig {
             sweep_interval: Duration::from_secs(120),
             debt_interval: Duration::from_secs(3600),
             debt_red_backoff: Duration::from_secs(24 * 3600),
+            debt_red_stop: 3,
             host_grace: std::env::var("MASON_HOST_GRACE_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())

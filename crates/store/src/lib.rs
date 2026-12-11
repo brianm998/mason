@@ -340,6 +340,13 @@ pub struct DebtRow {
     pub waive_reason: String,
     /// When it was paid (0: not).
     pub paid_at: u64,
+    /// The failing tests of its last red run, sorted and joined by a newline (empty: that run
+    /// named none).
+    pub red_tests: String,
+    /// How many red runs in a row failed on exactly `red_tests`.
+    pub red_streak: u64,
+    /// When the idle pass gave up on it and raised the stuck notice (0: it has not).
+    pub stuck_at: u64,
 }
 
 /// A batch the landing engine formed.
@@ -3780,7 +3787,8 @@ impl Store {
         self.read(move |c| {
             let mut st = c.prepare(
                 "SELECT id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
-                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0) FROM debts
+                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
+                 red_tests, red_streak, stuck_at FROM debts
                  WHERE (?1 IS NULL OR task = ?1) AND (?2 = 0 OR status = 'open') ORDER BY id",
             )?;
             let rows =
@@ -3804,6 +3812,9 @@ impl Store {
                         waived_by: r.get(15)?,
                         waive_reason: r.get(16)?,
                         paid_at: r.get::<_, i64>(17)? as u64,
+                        red_tests: r.get(18)?,
+                        red_streak: r.get::<_, i64>(19)? as u64,
+                        stuck_at: r.get::<_, i64>(20)? as u64,
                     })
                 })?;
             rows.collect()
@@ -6310,6 +6321,77 @@ impl Store {
                 params![id as i64, now_ms as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// A run tried an open debt and its suite was red on `tests` (sorted here). Counts the runs in
+    /// a row that failed on exactly those tests; a red that named none, or other tests, starts
+    /// the count again. Returns the count.
+    pub fn debt_red_run(&self, id: u64, now_ms: u64, tests: &[String]) -> Result<u64, StoreError> {
+        let mut t = tests.to_vec();
+        t.sort();
+        t.dedup();
+        let joined = t.join("\n");
+        self.write(move |c| {
+            let (prev, streak): (String, i64) = c.query_row(
+                "SELECT red_tests, red_streak FROM debts WHERE id = ?1",
+                params![id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let next = if !joined.is_empty() && prev == joined {
+                streak + 1
+            } else if joined.is_empty() {
+                0
+            } else {
+                1
+            };
+            c.execute(
+                "UPDATE debts SET tried_at = ?2, attempts = attempts + 1, last_result = 'red',
+                 red_tests = ?3, red_streak = ?4 WHERE id = ?1",
+                params![id as i64, now_ms as i64, joined, next],
+            )?;
+            Ok(next as u64)
+        })
+    }
+
+    /// The idle pass gave up on an open debt: it raised the stuck notice at `now_ms`.
+    pub fn set_debt_stuck(&self, id: u64, now_ms: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE debts SET stuck_at = ?2 WHERE id = ?1 AND stuck_at = 0",
+                params![id as i64, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The green runs of landing batches of `project` whose task key names `task`: `(tasks,
+    /// filter, detail, at_ms)`, newest first.
+    pub fn green_batch_runs_with(
+        &self,
+        project: &str,
+        task: u64,
+    ) -> Result<Vec<(String, String, String, u64)>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT tasks, filter, detail, at_ms FROM batch_runs WHERE project = ?1 AND green = 1
+                 ORDER BY at_ms DESC",
+            )?;
+            let rows = st.query_map(params![p], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64))
+            })?;
+            let mut out = vec![];
+            for row in rows {
+                let row: (String, String, String, u64) = row?;
+                let has = row.0.split(',').any(|e| {
+                    e.split('@').next().and_then(|i| i.parse::<u64>().ok()) == Some(task)
+                });
+                if has {
+                    out.push(row);
+                }
+            }
+            Ok(out)
         })
     }
 

@@ -1373,6 +1373,11 @@ const STEPS: &[&str] = &[
          kind TEXT NOT NULL,
          what TEXT NOT NULL
      );",
+    // A debt's red streak (#2359): the failing tests of its last red run, how many red runs in a
+    // row failed on exactly those, and when the stuck notice was raised (0: not).
+    "ALTER TABLE debts ADD COLUMN red_tests TEXT NOT NULL DEFAULT '';
+     ALTER TABLE debts ADD COLUMN red_streak INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE debts ADD COLUMN stuck_at INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

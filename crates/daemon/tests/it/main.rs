@@ -59,6 +59,7 @@ mod credits_account;
 mod critic;
 mod deadline_extension;
 mod debt_moot;
+mod debt_settle;
 mod definitions;
 mod deps_schedule;
 mod develop_red;

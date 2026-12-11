@@ -3067,6 +3067,15 @@ pub fn debt_state(x: &mason_store::DebtRow, running: bool, task_landed: bool) ->
                 "its run was stopped to let waiting work through ({to}); it is paid again behind task work"
             ),
         )
+    } else if x.stuck_at > 0 {
+        (
+            "stopped retrying",
+            format!(
+                "{} red runs in a row failed on the same tests ({}); it is not run again by itself",
+                x.red_streak,
+                x.red_tests.replace('\n', ", ")
+            ),
+        )
     } else if x.last_result == "red" && x.tried_at > 0 {
         (
             "failed last attempt",
@@ -4547,6 +4556,7 @@ mod landing_card_tests {
             waived_by: String::new(),
             waive_reason: String::new(),
             paid_at: 0,
+            ..Default::default()
         }
     }
 
