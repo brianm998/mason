@@ -125,6 +125,10 @@ def check(path):
         p.append("compose-deb-e2e must check lib/runtime/lib/server/libjvm.so")
     if "jvm.dll" not in json.dumps(jobs.get("compose-msi-e2e", {})):
         p.append("compose-msi-e2e must check runtime\\bin\\server\\jvm.dll")
+    if re.search(r"if\s+dpkg\s+-L", text):
+        p.append("'if dpkg -L' is not an installed test: a removed package with kept config still lists files")
+    if "dpkg-query" not in json.dumps(jobs.get("compose-deb-e2e", {})):
+        p.append("compose-deb-e2e must test the dpkg-query Status after removal")
     if "if ! " not in (ROOT / "clients/compose/packaging/name-installers.sh").read_text():
         p.append("name-installers.sh must make the .deb's xdg menu calls best-effort")
 

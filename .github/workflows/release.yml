@@ -498,7 +498,9 @@ jobs:
           test -e "$root/lib/runtime/lib/server/libjvm.so"
           grep -E '\.desktop$' "$RUNNER_TEMP/files.txt"
           sudo dpkg -r mason-monitor
-          if dpkg -L mason-monitor 2>/dev/null; then echo "package still installed"; exit 1; fi
+          # dpkg -L still succeeds for a removed package whose config files are kept: test the status.
+          status=$(dpkg-query -W -f='${Status}' mason-monitor 2>/dev/null || true)
+          if [ "$status" = "install ok installed" ]; then echo "package still installed"; exit 1; fi
           test ! -e "$root"
 
   compose-msi-e2e:
@@ -622,7 +624,12 @@ jobs:
             if (-not (Test-Path "$root\$f")) { throw "installed folder lacks $f" }
           }
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (($userPath -split ';') -notcontains $root) { throw "user PATH lacks $root" }
+          $entries = ($userPath -split ';') | ForEach-Object { $_.TrimEnd('\') }
+          if ($entries -notcontains $root.TrimEnd('\')) {
+            Write-Host "user PATH entries:"; $userPath -split ';'
+            if (Test-Path "$env:RUNNER_TEMP\msi.log") { Get-Content "$env:RUNNER_TEMP\msi.log" -Tail 80 }
+            throw "user PATH lacks $root"
+          }
           & "$root\mason.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'installed mason --version failed' }
           & "$root\masond.exe" --version
@@ -645,7 +652,7 @@ jobs:
           Msi @('/x', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$env:RUNNER_TEMP\msi-uninstall.log`"") "$env:RUNNER_TEMP\msi-uninstall.log"
           if (Test-Path $root) { Get-ChildItem $root -Recurse; throw "$root left after uninstall" }
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (($userPath -split ';') -contains $root) { throw 'user PATH still lists the install folder' }
+          if ((($userPath -split ';') | ForEach-Object { $_.TrimEnd('\') }) -contains $root.TrimEnd('\')) { throw 'user PATH still lists the install folder' }
           if (Test-Path 'HKCU:\Software\MASON') { throw 'HKCU\Software\MASON left after uninstall' }
 
   # ── Upload: drops anything that was not proven, then fills the draft MASON made for the tag ──
