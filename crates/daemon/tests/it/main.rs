@@ -111,6 +111,7 @@ mod landed;
 mod landing;
 mod landing_blame_proof;
 mod landing_cards;
+mod ladder_base_first;
 mod landing_cheap_ladder;
 mod landing_client_tier;
 mod landing_collect;
