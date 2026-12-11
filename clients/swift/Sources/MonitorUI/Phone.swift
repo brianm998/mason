@@ -37,6 +37,7 @@ public struct PhoneRootView: View {
             }
         }
         .environment(\.theme, theme)
+        .environment(\.features, .phone)
         .foregroundStyle(theme.text)
         #if !canImport(AppKit)
         .onChange(of: scenePhase, initial: true) { _, phase in SharedTick.shared.setVisible(phase == .active) }
