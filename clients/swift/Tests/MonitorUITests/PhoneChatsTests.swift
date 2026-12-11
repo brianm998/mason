@@ -51,7 +51,7 @@ final class PhoneChatsUITests: XCTestCase {
             }
             m.header = h
             m.sessionHistory = []
-            return draw(NavigationStack { PhoneChatsScreen(model: m) })
+            return draw(PhoneChatsContent(model: m))
         }
         guard let none = screen(0), let two = screen(2) else { return XCTFail("the screen did not render") }
         XCTAssertNotEqual(none, two)
