@@ -30,7 +30,7 @@ cargo build -q --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-fail() { set +e; echo "FAILED: $*" >&2; m task list >&2 2>&1; m resources >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
+fail() { set +e; echo "FAILED: $*" >&2; m task list >&2 2>&1; m resources >&2 2>&1; tail -20 "$root/masond.log" >&2; echo "FAILED: $*" >&2; exit 1; }
 task_id() { sed -n 's/.*#\([0-9]*\).*/\1/p'; }
 wait_for() {  # SECONDS DESCRIPTION COMMAND...
   local end=$((SECONDS + $1)) what=$2; shift 2

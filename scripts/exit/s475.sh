@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s475 exit test: the daemon's integration tests build into a few executables (it plus the
-# separate ones), and the number of tests is the number before the merge (931).
+# separate ones), and the number of tests is the number before the merge (931). A new daemon test
+# goes under crates/daemon/tests/it/ as a module, never as a new top-level file (s2407, decision 2182).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 json=$(mktemp)
