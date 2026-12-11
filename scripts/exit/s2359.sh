@@ -24,7 +24,10 @@ run() { # name b64 password team expect-status expect-text
   case "$out" in *"$6"*) ;; *) echo "FAIL $1: missing '$6': $out"; fails=1 ;; esac
 }
 run good "$(b legacy.p12)" pw $T 0 "ok"
-run aes "$(b aes.p12)" pw $T 1 "PBES2/AES"
+# LibreSSL ignores -certpbe AES and prints no algorithms: only test AES where openssl shows it.
+if openssl pkcs12 -info -noout -in aes.p12 -passin pass:pw 2>&1 | grep -Eiq 'PBES2|AES'; then
+  run aes "$(b aes.p12)" pw $T 1 "PBES2/AES"
+fi
 run notb64 '!!!not base64!!!' pw $T 1 "not"
 cat app.crt app.key > pem.txt
 run pem "$(b pem.txt)" pw $T 1 "PEM"
