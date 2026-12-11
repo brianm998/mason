@@ -946,6 +946,24 @@ pub enum Verdict {
         before: f64,
         after: f64,
     },
+    /// A duration is back within [`RECOVERED_MARGIN`] of its baseline (task 2269).
+    Recovered {
+        before: f64,
+        after: f64,
+        baseline: f64,
+    },
+    /// A duration improved by at least [`PARTIAL_GAIN`] of its gap but is not back.
+    Partial {
+        before: f64,
+        after: f64,
+        baseline: f64,
+    },
+    /// A duration improved by less than that, or got worse.
+    NoChange {
+        before: f64,
+        after: f64,
+        baseline: f64,
+    },
     /// The metric has no windowed measure, so no verdict can be computed.
     Unmeasured,
 }
@@ -979,6 +997,75 @@ pub fn verdict(before: Option<Measure>, after: Option<Measure>, min_samples: u64
     }
 }
 
+/// A duration is recovered when the after-window median is at most this far above the baseline
+/// from before the regression: 10% is inside the day-to-day spread of a median, so a series back
+/// to its usual noise counts, and a regression of the 30% that `slowdown_rise` flags does not.
+pub const RECOVERED_MARGIN: f64 = 0.10;
+/// A duration is partly recovered when it closed at least this fraction of the gap between the
+/// regressed value and the baseline: a third is clearly more than noise, and below it the fix is
+/// treated as having done nothing, so a revert is proposed.
+pub const PARTIAL_GAIN: f64 = 1.0 / 3.0;
+
+/// Metrics that are durations and take [`duration_verdict`] instead of [`verdict`].
+pub fn is_duration_metric(metric: &str) -> bool {
+    metric == "duration_median_ms"
+}
+
+/// The baseline a slowdown finding carries in its `source_keys`, as `baseline:<value>`.
+pub fn baseline_key(v: f64) -> String {
+    format!("baseline:{v}")
+}
+
+/// The baseline stored by [`baseline_key`] in a finding's `source_keys` (one key per line).
+pub fn baseline_of(source_keys: &str) -> Option<f64> {
+    source_keys
+        .lines()
+        .find_map(|l| l.strip_prefix("baseline:"))
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v: &f64| v.is_finite() && *v > 0.0)
+}
+
+/// The verdict for a duration: the after-window median against the baseline from before the
+/// regression, not against the value when it was found. `found` is the value when found.
+pub fn duration_verdict(
+    found: Option<Measure>,
+    baseline: f64,
+    after: Option<Measure>,
+    min_samples: u64,
+) -> Verdict {
+    let (Some(b), Some(a)) = (found, after) else {
+        return Verdict::Unmeasured;
+    };
+    if a.n < min_samples {
+        return Verdict::Pending {
+            have: a.n,
+            need: min_samples,
+        };
+    }
+    let (before, after) = (b.rate(), a.rate());
+    if after <= baseline * (1.0 + RECOVERED_MARGIN) {
+        return Verdict::Recovered {
+            before,
+            after,
+            baseline,
+        };
+    }
+    let gap = before - baseline;
+    if gap > 0.0 && before - after >= gap * PARTIAL_GAIN {
+        Verdict::Partial {
+            before,
+            after,
+            baseline,
+        }
+    } else {
+        Verdict::NoChange {
+            before,
+            after,
+            baseline,
+        }
+    }
+}
+
 impl Verdict {
     pub fn sentence(&self, metric: &str) -> String {
         match self {
@@ -991,6 +1078,28 @@ impl Verdict {
             Verdict::DidntHelp { before, after } => {
                 format!("this fix didn't help: {metric} went from {before:.3} to {after:.3}")
             }
+            Verdict::Recovered {
+                before,
+                after,
+                baseline,
+            } => format!(
+                "this fix recovered it: {metric} went from {before:.0} to {after:.0}, baseline {baseline:.0}"
+            ),
+            Verdict::Partial {
+                before,
+                after,
+                baseline,
+            } => format!(
+                "this fix helped in part: {metric} went from {before:.0} to {after:.0}, baseline {baseline:.0}; {:.0} of the gap is left",
+                after - baseline
+            ),
+            Verdict::NoChange {
+                before,
+                after,
+                baseline,
+            } => format!(
+                "this fix changed little: {metric} went from {before:.0} to {after:.0}, baseline {baseline:.0}"
+            ),
             Verdict::Unmeasured => {
                 format!("{metric} is a snapshot and has no window to compare; check it by hand")
             }
@@ -1001,6 +1110,9 @@ impl Verdict {
             Verdict::Pending { .. } => "pending",
             Verdict::Worked { .. } => "worked",
             Verdict::DidntHelp { .. } => "didnt_help",
+            Verdict::Recovered { .. } => "recovered",
+            Verdict::Partial { .. } => "partial",
+            Verdict::NoChange { .. } => "no_change",
             Verdict::Unmeasured => "unmeasured",
         }
     }
@@ -1704,7 +1816,7 @@ pub fn slowdown_finding(
         }),
         impact: estimate("slowdown").0,
         cost: estimate("slowdown").1,
-        source_keys: vec![],
+        source_keys: vec![baseline_key(s.before.median as f64)],
     }
 }
 
@@ -2203,6 +2315,60 @@ mod tests {
         assert!(sample_for_review(7, 0, true));
         assert!(!sample_for_review(7, 0, false));
         assert!((0..50).all(|i| sample_for_review(i, 100, false)));
+    }
+
+    // ---- duration verdicts (task 2269) ----
+
+    fn dm(v: f64, n: u64) -> Option<Measure> {
+        Some(Measure {
+            num: v,
+            den: 1.0,
+            n,
+        })
+    }
+
+    #[test]
+    fn a_duration_back_to_baseline_is_recovered() {
+        // Found at 40, baseline 20: 22 is within 10%, though not a halving.
+        let v = duration_verdict(dm(40.0, 9), 20.0, dm(22.0, 9), 5);
+        assert!(matches!(v, Verdict::Recovered { .. }), "{v:?}");
+        assert_eq!(v.name(), "recovered");
+    }
+
+    #[test]
+    fn a_duration_halfway_is_partial_and_worse_or_flat_is_no_change() {
+        let v = duration_verdict(dm(40.0, 9), 20.0, dm(30.0, 9), 5);
+        assert!(matches!(v, Verdict::Partial { .. }), "{v:?}");
+        assert!(v.sentence("m").contains("10 of the gap"));
+        for after in [40.0, 55.0, 35.0] {
+            let v = duration_verdict(dm(40.0, 9), 20.0, dm(after, 9), 5);
+            assert!(matches!(v, Verdict::NoChange { .. }), "{after}: {v:?}");
+        }
+        assert!(matches!(
+            duration_verdict(dm(40.0, 2), 20.0, dm(30.0, 2), 5),
+            Verdict::Pending { .. }
+        ));
+    }
+
+    #[test]
+    fn a_rate_keeps_the_halving_rule() {
+        assert!(matches!(
+            verdict(dm(8.0, 8), dm(4.0, 8), 5),
+            Verdict::Worked { .. }
+        ));
+        assert!(matches!(
+            verdict(dm(8.0, 8), dm(5.0, 8), 5),
+            Verdict::DidntHelp { .. }
+        ));
+    }
+
+    #[test]
+    fn the_baseline_travels_in_the_source_keys() {
+        assert_eq!(baseline_of(&baseline_key(1200.0)), Some(1200.0));
+        assert_eq!(baseline_of("a\nbaseline:7\nb"), Some(7.0));
+        assert_eq!(baseline_of("lesson words"), None);
+        assert!(is_duration_metric("duration_median_ms"));
+        assert!(!is_duration_metric("retries_per_day"));
     }
 
     // ---- slowdowns (task 2268) ----

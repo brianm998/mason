@@ -84,10 +84,10 @@ pub fn file_revert(
         "Task #{task} landed a fix for \"{title}\" (finding #{id}, found by `{rule}`). {text}.\n\n\
          **Before:** {metric} was {b:.3} ({bn} of {bd}) when the problem was found.\n\
          **After:** {metric} is {a:.3} ({an} of {ad}) since the fix landed.\n\n\
-         The fix did not move the number by half or more. Either revert it (it adds cost and \
+         {moved} Either revert it (it adds cost and \
          did not help), or replace it with a different fix aimed at the same cause. Say which in \
          the plan, and why.\n\n\
-         _Filed by the introspection loop when the verdict `didnt_help` was recorded; project `{project}`._",
+         _Filed by the introspection loop when the verdict `didnt_help` or `no_change` was recorded; project `{project}`._",
         task = f.task,
         title = f.title,
         id = f.id,
@@ -99,6 +99,11 @@ pub fn file_revert(
         an = f.after_num,
         ad = f.after_den,
         project = f.project,
+        moved = if mason_core::introspect::is_duration_metric(&f.metric) {
+            "The fix did not bring the duration a third of the way back to its baseline."
+        } else {
+            "The fix did not move the number by half or more."
+        },
     );
     let evidence = format!(
         "crates/daemon/src/introspect.rs close_loops recorded didnt_help for finding #{}: {}",
