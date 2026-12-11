@@ -3511,6 +3511,27 @@ impl Runner {
                     && vr.failing.is_empty()
                     && !vr.unfinished.is_empty()
                     && vr.failed.iter().all(|n| vr.unfinished.contains_key(n));
+                // A runner that stopped itself ("not run: out of time") proved nothing about the
+                // tasks: it is not a red to rerun, blame or bisect (#2398).
+                let not_run_only = !floor
+                    && not_run_only(&vr.failing)
+                    && vr.failed.iter().all(|n| vr.failing.contains_key(n));
+                if not_run_only {
+                    let names: Vec<&String> = vr.failing.values().flatten().collect();
+                    let n = names.len();
+                    let why = format!(
+                        "batch #{batch_id}: {} did not finish: {n} script(s) were not run (out of time), so no task is blamed and the batch is held; the selection is owed to the nightly full run",
+                        vr.failed.iter().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    self.d.landing.raise(
+                        self.pid,
+                        "timeout",
+                        "landing",
+                        &format!("{}: {why}", self.project().id),
+                    );
+                    self.d.poke();
+                    break 'outer Err(why);
+                }
                 // A lint red (or a red only in the fmt/SPDX gate tests) names its files:
                 // the tasks whose diff touches one are sent back, the rest stay (s691).
                 if let Some(files) = self.lint_blame_files(
@@ -10149,9 +10170,36 @@ mod outage_tests {
     }
 }
 
+/// Is every failing name a script the runner never started (`(not run: ...)` or `NOT RUN`)?
+/// Such a red proves nothing about any task (#2398).
+fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bool {
+    !failing.is_empty()
+        && failing
+            .values()
+            .all(|t| !t.is_empty() && t.iter().all(|n| !crate::exhausted::ran(n)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_run_only_needs_every_name_unstarted() {
+        let mut f = std::collections::BTreeMap::new();
+        f.insert(
+            "exit-scripts-landing".to_string(),
+            vec![
+                "s1 (not run: out of time; run the check again to continue)".to_string(),
+                "NOT RUN s2 (killed)".to_string(),
+            ],
+        );
+        assert!(not_run_only(&f));
+        f.get_mut("exit-scripts-landing")
+            .unwrap()
+            .push("s3".to_string());
+        assert!(!not_run_only(&f));
+        assert!(!not_run_only(&Default::default()));
+    }
 
     fn red_with(notes: &[&str], failing: &[&str]) -> crate::suites::OverRun {
         let mut r = crate::suites::OverRun {
