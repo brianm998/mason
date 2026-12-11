@@ -533,7 +533,20 @@ fn masons_own_impact_map_selects_suites_by_path() {
             .map(String::from)
             .to_vec(),
     );
-    assert_eq!(pick(&["clients/tokens.toml"]), three);
+    // `clients/tokens.toml` also runs the conformance check that reads it.
+    assert_eq!(
+        pick(&["clients/tokens.toml"]),
+        Selection::Some(
+            [
+                "cargo-workspace",
+                "swift-clients",
+                "compose-clients",
+                "client-conformance"
+            ]
+            .map(String::from)
+            .to_vec()
+        )
+    );
     assert_eq!(pick(&["schemas/mason.proto"]), three);
     assert_eq!(
         pick(&["scripts/exit/s1.sh"]),
