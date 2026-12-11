@@ -3092,7 +3092,13 @@ impl TestChecks {
         // filter that names no test is answered now, not after a build and a lint.
         if kind.is_none() && !gating && scope.suite.is_none() && !scope.tests.is_empty() {
             let u = crate::filtercheck::universe(&self.wt);
-            let r = crate::filtercheck::resolve(&scope.tests, &u);
+            let mut r = crate::filtercheck::resolve(&scope.tests, &u);
+            // A tree with no test the scan can see (a fixture, another language): the names
+            // are unknown, not wrong, so they run as before.
+            if u.tests.is_empty() {
+                let names: Vec<String> = r.unknown.drain(..).map(|(f, _)| f).collect();
+                r.cargo.extend(names);
+            }
             if !r.exits.is_empty() || !r.unknown.is_empty() {
                 let words = r.dropped_text();
                 if r.nothing_to_run() {
