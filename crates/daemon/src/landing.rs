@@ -2867,7 +2867,37 @@ impl Runner {
         let int_branch = format!("mason/int/{}/b{batch_id}", p.id);
         let resolver_agent =
             crate::conflictagent::for_project(d, self.pid, self.cfg.agent_resolver);
+        // A conflict resolution is inspected like a change to the project's own rules (task 2393):
+        // a protected path or a weakening finding holds the task for the owner.
+        let protect_extra: Vec<String> = p
+            .self_cfg
+            .as_ref()
+            .map(|c| c.protect.clone())
+            .unwrap_or_default();
+        let resolution_check = |task: u64, files: &[String], diff: &str| -> Result<(), String> {
+            let found = crate::protect::inspect(files, diff, &protect_extra);
+            if found.clean() {
+                return Ok(());
+            }
+            let hash = crate::protect::diff_hash(diff);
+            if d.store
+                .hold(task)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash)
+            {
+                return Ok(());
+            }
+            let why = format!(
+                "{}{}",
+                crate::selfguard::RESOLUTION_HOLD,
+                found.short(&format!("mason task show {task}"))
+            );
+            let _ = d.store.put_hold(task, &hash, &why, now_ms());
+            Err(why)
+        };
         let batch = Batch {
+            check: Some(&resolution_check),
             repo: &p.path,
             int_wt: &int_wt,
             int_branch: &int_branch,
@@ -3144,9 +3174,31 @@ impl Runner {
             for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
+            for h in &asm.held {
+                if delivered.insert(h.id) {
+                    d.landing().raise(
+                        self.pid,
+                        &format!("self-hold:{}", h.id),
+                        "needs_you",
+                        &format!(
+                            "Task #{} resolved a merge conflict in a way that waits for your approval: {}. Approve with `mason task approve {}`.",
+                            h.id, h.text, h.id
+                        ),
+                    );
+                    deliver(d, TaskId(h.id), Verdict::Held);
+                }
+            }
             active.retain(|t| asm.merged.contains(&t.id));
             if !asm.resolved.is_empty() {
                 note = format!("conflicts in tasks {:?} were resolved", asm.resolved);
+            }
+            for o in &asm.outside {
+                note.push_str(&format!(
+                    "{}task #{}: resolver edited files outside the conflict: {}",
+                    if note.is_empty() { "" } else { "; " },
+                    o.id,
+                    o.what
+                ));
             }
             self.record(
                 batch_id, "merged", &landed, &parked, &note, &asm.head, false,

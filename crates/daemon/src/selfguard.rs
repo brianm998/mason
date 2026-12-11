@@ -268,6 +268,20 @@ pub fn describe_finding(f: &protect::Finding) -> String {
     }
 }
 
+/// Starts the reason of a hold put by landing on a conflict resolution (task 2393).
+pub const RESOLUTION_HOLD: &str = "conflict resolution: ";
+
+/// A task landing held for its conflict resolution waits here for the owner's approval of the
+/// diff that was held. `Gone` when the task left meanwhile; `Go` when there is nothing to wait for.
+pub fn wait_for_resolution_hold(c: &Ctx) -> Gate {
+    match c.d.store.hold(c.task.0).ok().flatten() {
+        Some(h) if h.approved_by.is_none() && h.reasons.starts_with(RESOLUTION_HOLD) => {
+            wait_for_owner(c, &h.reasons, &h.diff_hash, false)
+        }
+        _ => Gate::Go,
+    }
+}
+
 /// Run by the landing job before the task joins the queue.
 pub fn gate(c: &Ctx) -> Gate {
     let Some(cfg) = c.project.self_cfg.clone() else {
@@ -384,7 +398,7 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
 
 /// `flag_releases`: the owner's per-task "approve protected file changes" ends this wait when
 /// turned on (false for an unreadable change or one with a weakening finding).
-fn wait_for_owner(c: &Ctx, why: &str, hash: &str, flag_releases: bool) -> Gate {
+pub(crate) fn wait_for_owner(c: &Ctx, why: &str, hash: &str, flag_releases: bool) -> Gate {
     let d = &c.d;
     let hold = match d.store.put_hold(c.task.0, hash, why, now_ms()) {
         Ok(h) => h,

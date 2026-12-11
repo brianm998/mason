@@ -414,6 +414,7 @@ pub fn catch_up_with(
     if is_ancestor(wt, base_ref, "HEAD") {
         return Ok(CatchUp::UpToDate);
     }
+    let head = rev_parse(wt, "HEAD")?;
     match run(wt, &["merge", "--no-edit", base_ref]) {
         Ok(_) => Ok(CatchUp::Merged),
         Err(e) => {
@@ -429,8 +430,16 @@ pub fn catch_up_with(
                         crate::resolve::BaseSide::Theirs,
                     );
                 }
-                if left.is_empty() && run(wt, &["commit", "--no-edit"]).is_ok() {
-                    return Ok(CatchUp::Merged);
+                if left.is_empty() {
+                    // Only the conflicted files may differ from the clean merge (task 2393).
+                    let listed = crate::gate::file_list(&conflicts);
+                    if let Ok(theirs) = rev_parse(wt, base_ref) {
+                        if crate::gate::conclude(wt, &head, &theirs, &listed).is_ok() {
+                            return Ok(CatchUp::Merged);
+                        }
+                    }
+                    let _ = run(wt, &["reset", "--hard", "--quiet", &head]);
+                    let _ = run(wt, &["clean", "-fd", "--quiet"]);
                 }
                 conflicts = left.join("\n");
             }

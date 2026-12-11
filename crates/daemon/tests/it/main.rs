@@ -229,6 +229,7 @@ mod repin;
 mod replay;
 mod replies;
 mod report;
+mod resolver_scope;
 mod restart_limit;
 mod restart_rule;
 mod resume_loss;
