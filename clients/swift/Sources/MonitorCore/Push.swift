@@ -12,11 +12,15 @@ public enum PushEnv: String, Equatable, Sendable {
     /// From the compile-time flag: `DEBUG` is sandbox, anything else production.
     public static var current: PushEnv {
         #if DEBUG
-        return .sandbox
+        return forConfiguration(debug: true)
         #else
-        return .production
+        return forConfiguration(debug: false)
         #endif
     }
+
+    /// The environment for a build configuration: Debug is sandbox, Release is production. It matches
+    /// the `aps-environment` of that configuration's entitlements file in `ios/MasonIOS`.
+    public static func forConfiguration(debug: Bool) -> PushEnv { debug ? .sandbox : .production }
 }
 
 /// What a notification's `mason` dictionary says (the daemon's APNs payload: `kind`, `key`, `task`).
