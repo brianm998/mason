@@ -30,6 +30,24 @@ public struct PadRootView: View {
         .onAppear { SharedTick.shared.model = model }
     }
 
+    /// Hidden buttons carrying the shortcuts, so the ⌘-hold overlay lists them. ⌘[ and ⌘] live on
+    /// the top bar's own back and forward buttons; Esc closes sheets (their cancel action) and
+    /// cancels a providers drag (`onKeyPress` there).
+    private var shortcuts: some View {
+        ZStack {
+            Button("Search") {
+                if visibility == .detailOnly { visibility = .all }
+                model.searchFocusTick += 1
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            ForEach(Array(KeyboardCommands.sidebarPages.enumerated()), id: \.offset) { i, p in
+                Button(p.title) { model.go(p.page) }
+                    .keyboardShortcut(KeyEquivalent(Character(String(i + 1))), modifiers: .command)
+            }
+        }
+        .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+    }
+
     private var portrait: Bool { PadLayout.hidesSidebarOnSelection(width: size.width, height: size.height) }
 
     private var split: some View {
@@ -61,6 +79,7 @@ public struct PadRootView: View {
             }
             .navigationSplitViewStyle(.balanced)
         }
+        .background(shortcuts)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0; windowHeight = $0.height }
         .onChange(of: size, initial: true) { _, s in
             visibility = PadLayout.sidebarShownByDefault(width: s.width, height: s.height) ? .all : .detailOnly

@@ -123,15 +123,33 @@ extension View {
     func touchTarget() -> some View { modifier(TouchTarget()) }
 }
 
-/// The tooltip on the Mac (hover); on a touch screen the same words come from a long press.
+/// The tooltip on the Mac (hover); on a touch screen the same words come from a long press, and
+/// where a pointer is present (an iPad with a trackpad) from hovering, in a popover.
 struct Hint: ViewModifier {
     let text: String
+    #if !canImport(AppKit)
+    @State private var hovering = false
+    @State private var shown = false
+    #endif
 
     func body(content: Content) -> some View {
         #if canImport(AppKit)
         content.help(text)
         #else
-        content.contextMenu { Button(text) {} }
+        content
+            .onHover { over in
+                hovering = over
+                if over {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        if hovering { shown = true }
+                    }
+                } else {
+                    shown = false
+                }
+            }
+            .popover(isPresented: $shown) { Text(text).padding(8).presentationCompactAdaptation(.popover) }
+            .contextMenu { Button(text) {} }
         #endif
     }
 }

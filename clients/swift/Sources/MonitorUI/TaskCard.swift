@@ -43,10 +43,26 @@ struct TaskCard: View {
             .contentShape(Rectangle())
             .onTapGesture { open(content.id) }
             .pointingHand()
+            #if !canImport(AppKit)
+            .hoverEffect(.highlight)
+            #endif
+            .contextMenu { taskMenu }
             .accessibilityElement(children: accessory == nil && approve == nil ? .ignore : .contain)
             .accessibilityLabel(spokenLabel)
             .accessibilityAddTraits(.isButton)
             .accessibilityIdentifier("graph:card:\(content.id)")
+    }
+
+    /// Open, Land now and Cancel (when the device can act and the daemon offers them), Copy id, Copy link.
+    @ViewBuilder private var taskMenu: some View {
+        let items = TaskMenu.items(canAct: model?.canAct ?? false, allowedActions: content.allowedActions)
+        ForEach(items, id: \.title) { item in
+            Button(item.title) { run(item) }
+        }
+    }
+
+    private func run(_ item: TaskMenuItem) {
+        if let model { model.perform(item, task: content.id) } else if item == .open { open(content.id) }
     }
 
     @ViewBuilder private var card: some View {

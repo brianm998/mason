@@ -23,6 +23,10 @@ public struct PlatformFeatures: Equatable, Sendable {
     /// The iPhone layout: no terminal, a read-only graph, no release actions, chat on.
     public static let phone = PlatformFeatures(agentSessions: false, graphEditing: false, releaseActions: false, ownerChat: true)
 
+    /// The single source for the release pages' read-only state: an explicit override wins,
+    /// otherwise they are read-only exactly when `releaseActions` is off.
+    public func releasesReadOnly(override: Bool? = nil) -> Bool { override ?? !releaseActions }
+
     /// The text scale an iPad starts at when the user has not chosen one. 0.9 makes the Mac layout
     /// (top bar, sidebar and page together) fit the 11" iPad's 1180 pt landscape width; a stored
     /// preference always wins.

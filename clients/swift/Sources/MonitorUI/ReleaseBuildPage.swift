@@ -13,7 +13,9 @@ struct ReleaseBuildPage: View {
     @Environment(\.theme) private var theme
     let model: MonitorModel
     let id: UInt64
-    var readOnly = false
+    var readOnly: Bool?
+    @Environment(\.features) private var features
+    private var isReadOnly: Bool { features.releasesReadOnly(override: readOnly) }
     @State private var editing = false
     @State private var draftNotes = ""
     @State private var confirmRegenerate = false
@@ -78,7 +80,7 @@ struct ReleaseBuildPage: View {
                 ForEach(Array(f.messages.enumerated()), id: \.offset) { _, m in Text(m).font(theme.body()) }
                 logLines(f.lines)
                 Text(f.nextAction).font(theme.body()).accessibilityIdentifier(ReleaseBuild.id("next-action"))
-                if !readOnly {
+                if !isReadOnly {
                     HStack {
                         ForEach(ReleaseBuild.buttons(v), id: \.rawValue) { a in
                             Button(a.label) { model.pressRelease(a, v) }.accessibilityIdentifier(ReleaseBuild.id(a.rawValue))
@@ -130,7 +132,7 @@ struct ReleaseBuildPage: View {
             if v.notes.isEmpty { Text("No notes yet.").font(theme.small()).foregroundStyle(theme.muted) }
             else { Text(v.notes).font(theme.body()).accessibilityIdentifier(ReleaseBuild.id("notes")) }
             if v.notesEdited { Text("Edited by you.").font(theme.small()).foregroundStyle(theme.muted) }
-            if !readOnly {
+            if !isReadOnly {
                 if editing {
                     TextEditor(text: $draftNotes).frame(minHeight: 120).accessibilityIdentifier(ReleaseBuild.id("notes-editor"))
                     HStack {
@@ -182,7 +184,7 @@ struct ReleaseBuildPage: View {
                 }
                 .accessibilityIdentifier(ReleaseBuild.id("history:\(g.version)"))
             }
-            if !readOnly && model.isOwner { cleanup(v) }
+            if !isReadOnly && model.isOwner { cleanup(v) }
         }
     }
 

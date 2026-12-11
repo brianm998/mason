@@ -320,7 +320,8 @@ struct PhoneSidebarScreen: View {
                                 row: r, selected: false, canAct: model.canAct, clock: model.live, store: model.progress,
                                 approving: model.pendingLabel(task: r.id, action: "approve"), busy: model.isBusy(task: r.id),
                                 showMarks: true, account: ProviderCards.accountLabel(r, accounts: model.accountCount),
-                                go: { choose($0) }, approve: { [model] id in model.approve(id) }
+                                go: { choose($0) }, approve: { [model] id in model.approve(id) },
+                                menuAct: { [model] item, id in model.perform(item, task: id) }
                             )
                             .equatable()
                             .listRowSeparator(.hidden)
