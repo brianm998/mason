@@ -59,7 +59,9 @@ struct ConnectionPillView: View {
                 }
             }
             .padding()
+            #if os(iOS)
             .presentationCompactAdaptation(.popover)
+            #endif
         }
     }
 }
