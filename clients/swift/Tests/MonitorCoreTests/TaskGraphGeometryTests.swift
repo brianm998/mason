@@ -149,6 +149,17 @@ final class TaskGraphGeometryTests: XCTestCase {
         // Two lanes of xs cards and the heading row fit in the height at text scale 1.
         let g = TaskGraphGeometry(fixture(), vertical: false, textZoom: 1, size: TaskGraphMini.size)
         XCTAssertLessThanOrEqual(g.canvasSize.height, TaskGraphMini.height + 1)
+        // Every card sits inside the canvas, and the height never shrinks below 0.5 scale.
+        for n in fixture().nodes {
+            let r = g.cardRect(n)
+            XCTAssertGreaterThanOrEqual(r.minX, 0)
+            XCTAssertLessThanOrEqual(r.maxX, g.canvasSize.width + 1)
+            XCTAssertLessThanOrEqual(r.maxY, g.canvasSize.height + 1)
+        }
+        XCTAssertEqual(TaskGraphMini.height(scale: 0.1), TaskGraphMini.height(scale: 0.5))
+        XCTAssertEqual(TaskGraphMini.height(scale: 1), TaskGraphMini.height)
+        XCTAssertGreaterThan(g.canvasSize.width, 0)
+        XCTAssertGreaterThan(TaskGraphGeometry.headingHeight, 0)
     }
 
     func testStatusMapsToTone() {
