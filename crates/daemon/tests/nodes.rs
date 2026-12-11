@@ -1840,7 +1840,7 @@ fn a_node_that_lost_its_mirror_is_sent_everything_again_and_a_missing_commit_is_
 /// A node on another protocol is listed as incompatible, never used, and raises an alert.
 #[test]
 fn a_node_on_another_protocol_is_incompatible_and_never_used() {
-    let p = working_pair_with(2, "", "", |n| n.proto = 2);
+    let p = working_pair_with(2, "", "", |n| n.proto = node_serve::NODE_PROTO + 1);
     let n = listed(&p, "b");
     assert!(n["state"].as_str().unwrap().contains("incompatible"), "{n}");
     assert_eq!(n["usable"], false);
