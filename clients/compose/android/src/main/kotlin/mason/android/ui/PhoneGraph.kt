@@ -29,6 +29,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -225,7 +226,8 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                     if (c != null) quadraticBezierTo(c.x.toFloat() * d, c.y.toFloat() * d, e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                     else lineTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                 }
-                drawPath(line, edge, style = Stroke(width = 1.5f * d))
+                drawPath(line, edge, style = Stroke(width = 1.5f * d,
+                    pathEffect = if (e.isHold) PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d)) else null))
                 val head = Path().apply {
                     moveTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                     lineTo(e.wingA.x.toFloat() * d, e.wingA.y.toFloat() * d)
@@ -261,9 +263,12 @@ fun GraphStrip(model: MonitorModel, open: () -> Unit) {
             Canvas(Modifier.weight(1f).height(TaskGraphStrip.HEIGHT.dp)
                 .semantics { contentDescription = "Task graph, ${g.nodes.size} tasks" }) {
                 val s = TaskGraphStrip.of(g, size.width.toDouble() / density)
-                for ((a, b) in s.segments(g)) {
+                for (seg in s.segments(g)) {
+                    val a = seg.from
+                    val b = seg.to
                     drawLine(edge, Offset(a.x.toFloat() * density, a.y.toFloat() * density),
-                        Offset(b.x.toFloat() * density, b.y.toFloat() * density), strokeWidth = density)
+                        Offset(b.x.toFloat() * density, b.y.toFloat() * density), strokeWidth = density,
+                        pathEffect = if (seg.isHold) PathEffect.dashPathEffect(floatArrayOf(2f * density, 2f * density)) else null)
                 }
                 for (n in g.nodes) {
                     val r = s.rect(n)

@@ -38,6 +38,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -76,7 +77,8 @@ internal fun TaskGraphEdges(graph: TaskGraphView, geometry: TaskGraphGeometry, m
                 if (c != null) quadraticTo(c.x.toFloat() * d, c.y.toFloat() * d, e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                 else lineTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
             }
-            drawPath(line, color, style = Stroke(width = 1.5f * d))
+            drawPath(line, color, style = Stroke(width = 1.5f * d,
+                    pathEffect = if (e.isHold) PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d)) else null))
             val head = Path().apply {
                 moveTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                 lineTo(e.wingA.x.toFloat() * d, e.wingA.y.toFloat() * d)
@@ -366,7 +368,8 @@ internal fun TaskGraphStripContent(graph: TaskGraphView?, modifier: Modifier = M
     Canvas(modifier.fillMaxWidth().height(TaskGraphStrip.HEIGHT.dp).testTag("home:graph-strip")
         .semantics { contentDescription = "Task graph, ${graph.nodes.size} tasks" }) {
         val s = TaskGraphStrip.of(graph, size.width.toDouble() / d)
-        for ((a, b) in s.segments(graph)) drawLine(edge, a.offset(d), b.offset(d), strokeWidth = 1f * d)
+        for (seg in s.segments(graph)) drawLine(edge, seg.from.offset(d), seg.to.offset(d), strokeWidth = 1f * d,
+            pathEffect = if (seg.isHold) PathEffect.dashPathEffect(floatArrayOf(2f * d, 2f * d)) else null)
         for (n in graph.nodes) {
             val r = s.rect(n)
             drawRoundRect(tones.graph(GraphTone.of(n.status)), Offset(r.x.toFloat() * d, r.y.toFloat() * d),
