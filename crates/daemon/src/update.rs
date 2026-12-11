@@ -62,6 +62,10 @@ pub const DEFAULT_CHECK_INTERVAL_S: u64 = 600;
 /// The least time between two automatic self-updates: two hours (s473).
 pub const DEFAULT_MIN_GAP_S: u64 = 7200;
 
+/// The least time between two takeovers whatever the branch (`takeover_floor_s`, default 15 min;
+/// #2360). Urgent and idle updates used to go at once, so two builds minutes apart took over twice.
+pub const DEFAULT_TAKEOVER_FLOOR_S: u64 = 900;
+
 /// `<config dir>/update.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateCfg {
@@ -81,6 +85,9 @@ pub struct UpdateCfg {
     /// The least time between two automatic self-updates, in seconds (`min_gap_s`, default 2 h;
     /// 0 turns the gap off). `mason update` without `--auto` ignores it.
     pub min_gap_s: u64,
+    /// The floor between two automatic takeovers in every branch, urgent and idle ones included
+    /// (`takeover_floor_s`, default 15 min; 0 turns it off). Not applied after a failed takeover.
+    pub takeover_floor_s: u64,
     /// Run in a clean copy of the source to build the Swift monitor (replaces the default).
     pub monitor_swift_build: Option<String>,
     /// The same for the Compose monitor.
@@ -167,6 +174,10 @@ impl UpdateCfg {
                 .get("min_gap_s")
                 .and_then(|v| v.as_integer())
                 .map_or(DEFAULT_MIN_GAP_S, |n| n.max(0) as u64),
+            takeover_floor_s: doc
+                .get("takeover_floor_s")
+                .and_then(|v| v.as_integer())
+                .map_or(DEFAULT_TAKEOVER_FLOOR_S, |n| n.max(0) as u64),
             monitor_swift_build: s("monitor_swift_build"),
             monitor_compose_build: s("monitor_compose_build"),
             update_wait_max_s: doc
@@ -820,12 +831,18 @@ pub fn with_compile_lease<T>(
 }
 
 /// What decides whether an automatic self-update goes now (s473).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GapInput {
     /// When the daemon last took over to a new runtime; `None`: never, or unknown.
     pub last_update_ms: Option<u64>,
     pub now_ms: u64,
     pub min_gap_s: u64,
+    /// The floor between takeovers in every branch (`takeover_floor_s`); 0 is off.
+    pub floor_s: u64,
+    /// `[auto] urgent_min_gap_s`: the gap an urgent update keeps; `None` uses the floor.
+    pub urgent_min_gap_s: Option<u64>,
+    /// The last takeover failed or was rolled back: the floor does not hold the next one.
+    pub last_failed: bool,
     /// The waiting update fixes the updater or a takeover bug.
     pub urgent: bool,
     /// Pipeline tasks holding resources now.
@@ -846,7 +863,29 @@ pub enum Gap {
 /// Take the update, or wait. Urgent updates, a machine with no step running, a first update
 /// and a gap of 0 go at once; otherwise the update waits out the gap, except that from the
 /// gap's half-way mark a quiet moment is taken.
+///
+/// Before any of that, a takeover inside the floor (or, for an urgent update, inside its own
+/// gap) waits, unless the last takeover failed or was rolled back (#2360). A `min_gap_s` of 0
+/// turns the whole gap off, the floor too. Rollbacks never come here (`req.rollback` skips it).
 pub fn gap_decision(i: &GapInput) -> Gap {
+    let d = gap_decision_unfloored(i);
+    if let (Gap::Take(_), Some(last), false, true) =
+        (&d, i.last_update_ms, i.last_failed, i.min_gap_s > 0)
+    {
+        let floor_s = if i.urgent {
+            i.urgent_min_gap_s.unwrap_or(i.floor_s)
+        } else {
+            i.floor_s
+        };
+        let next_ms = last.saturating_add(floor_s.saturating_mul(1000));
+        if i.now_ms < next_ms {
+            return Gap::Wait { next_ms };
+        }
+    }
+    d
+}
+
+fn gap_decision_unfloored(i: &GapInput) -> Gap {
     if i.urgent {
         return Gap::Take("urgent");
     }
@@ -891,10 +930,17 @@ fn gap_input(d: &Daemon, cfg: &UpdateCfg, urgent: bool) -> GapInput {
         .find(|b| b.event == "start")
         .map(|b| b.at_ms);
     let (n, oldest) = d.broker.task_work(now);
+    let last_failed = match (last, rt.rollback()) {
+        (Some(l), Some((at, ..))) => at >= l,
+        _ => false,
+    };
     GapInput {
         last_update_ms: last,
         now_ms: now,
         min_gap_s: cfg.min_gap_s,
+        floor_s: cfg.takeover_floor_s,
+        urgent_min_gap_s: cfg.auto.urgent_min_gap_s,
+        last_failed,
         urgent,
         steps_running: n,
         quiet: oldest < 3_600_000 && d.landing.busy_projects().is_empty(),
@@ -3405,7 +3451,97 @@ mod tests {
             urgent,
             steps_running: steps,
             quiet,
+            floor_s: 900,
+            ..Default::default()
         })
+    }
+
+    fn floor_in(urgent: bool, steps: usize, failed: bool, since_s: u64) -> Gap {
+        let last = 50_000_000u64;
+        gap_decision(&GapInput {
+            last_update_ms: Some(last),
+            now_ms: last + since_s * 1000,
+            min_gap_s: 10800,
+            floor_s: 900,
+            urgent,
+            steps_running: steps,
+            last_failed: failed,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn the_five_recorded_pairs_now_take_over_once() {
+        // 2026-12-09/10 pairs, minutes of the day; the second build lands 2-3 minutes after.
+        let pairs = [
+            (514u64, 516u64),
+            (617, 619),
+            (232, 234),
+            (284, 287),
+            (1057, 1060),
+        ];
+        for (a, b) in pairs {
+            for urgent in [true, false] {
+                let g = gap_decision(&GapInput {
+                    last_update_ms: Some(a * 60_000),
+                    now_ms: b * 60_000,
+                    min_gap_s: 10800,
+                    floor_s: 900,
+                    urgent_min_gap_s: Some(7200),
+                    urgent,
+                    steps_running: if urgent { 4 } else { 0 },
+                    ..Default::default()
+                });
+                assert!(matches!(g, Gap::Wait { .. }), "{a}/{b} urgent={urgent}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_urgent_update_inside_the_floor_waits() {
+        assert_eq!(
+            floor_in(true, 3, false, 180),
+            Gap::Wait {
+                next_ms: 50_000_000 + 900_000
+            }
+        );
+        assert_eq!(floor_in(true, 3, false, 900), Gap::Take("urgent"));
+    }
+
+    #[test]
+    fn an_idle_update_inside_the_floor_waits() {
+        assert!(matches!(floor_in(false, 0, false, 120), Gap::Wait { .. }));
+        assert_eq!(
+            floor_in(false, 0, false, 901),
+            Gap::Take("no step is running")
+        );
+    }
+
+    #[test]
+    fn a_failed_previous_takeover_does_not_hold_the_next() {
+        assert_eq!(floor_in(true, 3, true, 60), Gap::Take("urgent"));
+        assert_eq!(
+            floor_in(false, 0, true, 60),
+            Gap::Take("no step is running")
+        );
+    }
+
+    #[test]
+    fn an_urgent_gap_replaces_the_floor_for_urgent_updates() {
+        let g = |urgent_gap| {
+            gap_decision(&GapInput {
+                last_update_ms: Some(1_000_000),
+                now_ms: 1_000_000 + 1_200_000,
+                min_gap_s: 10800,
+                floor_s: 900,
+                urgent: true,
+                urgent_min_gap_s: urgent_gap,
+                ..Default::default()
+            })
+        };
+        assert!(matches!(g(Some(7200)), Gap::Wait { .. }));
+        assert_eq!(g(Some(0)), Gap::Take("urgent"));
+        assert_eq!(g(None), Gap::Take("urgent"));
     }
 
     #[test]
@@ -3433,11 +3569,11 @@ mod tests {
         let h = 3_600_000u64;
         let last = 10 * h;
         assert_eq!(
-            gap(Some(last), last + 600_000, true, 3, false),
+            gap(Some(last), last + 1_200_000, true, 3, false),
             Gap::Take("urgent")
         );
         assert!(matches!(
-            gap(Some(last), last + 600_000, false, 0, false),
+            gap(Some(last), last + 1_200_000, false, 0, false),
             Gap::Take(_)
         ));
         assert!(matches!(gap(None, last, false, 3, false), Gap::Take(_)));
