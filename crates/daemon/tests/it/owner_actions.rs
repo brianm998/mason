@@ -233,7 +233,7 @@ fn a_403_is_cant_verify_until_the_owner_ticks_and_a_readable_missing_item_cannot
 }
 
 /// Move the daemon's clock past the close grace and run the scheduled re-check.
-fn pass_grace(d: &Arc<Daemon>) {
+fn pass_grace(d: &Arc<mason_daemon::Daemon>) {
     d.set_clock_ms(d.clock_ms() + d.owner_close_grace_ms() + 1);
     owneraction::close_graced(d);
 }
