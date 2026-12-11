@@ -435,6 +435,9 @@ fun BannersView(model: MonitorModel) {
                 updateRow(model, b.text, "Open session", "health-session:${b.session}", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
                     model.openOwnerSession(b.session)
                 }
+            } else if (b.kind == mason.monitor.PairRequest.KIND) {
+                // A phone asks to pair: Owner, Viewer or Deny, on owner monitors.
+                PairRequestRow(model, b, sep)
             } else if (b.kind == "paused") {
                 // The whole pause group is drawn once, where the first pause is.
                 if (i == model.header?.banners?.indexOfFirst { it.kind == "paused" }) PauseGroup(model, theme, sep)

@@ -58,6 +58,7 @@ pub fn decide(role: Role, method: &str, path: &str) -> Access {
     let admin = path == "/devices"
         || path.starts_with("/devices/")
         || path == "/pair/codes"
+        || path.starts_with("/pair/requests")
         || path.starts_with("/lan");
     match role {
         Role::Owner => Access::Allow,
@@ -170,6 +171,20 @@ mod tests {
         ));
         assert_eq!(
             decide(Role::Owner, "POST", "/tasks/3/cancel"),
+            Access::Allow
+        );
+    }
+
+    #[test]
+    fn only_an_owner_decides_a_pair_request() {
+        for m in ["GET", "POST"] {
+            assert!(matches!(
+                decide(Role::Viewer, m, "/pair/requests/3/allow"),
+                Access::Refuse(403, _)
+            ));
+        }
+        assert_eq!(
+            decide(Role::Owner, "POST", "/pair/requests/3/allow"),
             Access::Allow
         );
     }

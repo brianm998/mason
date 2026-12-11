@@ -210,6 +210,12 @@ extension MonitorModel {
             case "health":
                 rows.append(NotificationRow(key: key, kind: .health, uiID: "health-session:\(b.session)", text: b.text,
                     button: "Open session", icon: icon, daemonKind: b.kind, bannerIndex: i, collapsed: [], issue: nil, clientID: nil))
+            case PairRequest.kind:
+                // A phone asks to pair: Owner / Viewer / Deny, on owner monitors only (the row's
+                // buttons are drawn from `pairRequestID`; they send nothing from a viewer).
+                guard canAct, PairRequest.id(target: b.target) != nil else { continue }
+                rows.append(NotificationRow(key: key, kind: .banner, uiID: "pair-request:\(b.target.dropFirst(PairRequest.targetPrefix.count))", text: b.text,
+                    button: nil, icon: icon, daemonKind: b.kind, bannerIndex: i, collapsed: [], issue: nil, clientID: nil))
             case "paused":
                 guard i == firstPause else { continue }
                 for row in pauseRows() {

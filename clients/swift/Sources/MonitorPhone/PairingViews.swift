@@ -84,6 +84,18 @@ public struct PairingView: View {
                 Text("Looking for daemons on this network…").foregroundStyle(.secondary)
             }
             ForEach(nearby.services, id: \.record.instance) { s in
+                if model.state.waiting && model.state.chosen?.record.instance == s.record.instance {
+                    HStack {
+                        ProgressView()
+                        Text(PairRequest.waitingText).accessibilityIdentifier("pair:waiting")
+                        Spacer()
+                        Button("Cancel") { model.cancelRequest() }.accessibilityIdentifier("pair:cancel-request")
+                    }
+                } else {
+                    Button("Request pairing") { model.requestPairing(s) }
+                        .disabled(model.state.waiting || model.state.busy)
+                        .accessibilityIdentifier("pair:request")
+                }
                 Button { model.state.choose(s) } label: {
                     HStack {
                         VStack(alignment: .leading) {

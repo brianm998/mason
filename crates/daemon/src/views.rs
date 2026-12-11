@@ -960,6 +960,15 @@ impl<'a> Ctx<'a> {
                 ..Default::default()
             });
         }
+        // A phone asked to pair and the owner has not answered yet. The id rides in `target`.
+        for r in self.d.lan.requests.pending() {
+            banners.push(Banner {
+                kind: "pair_request".into(),
+                text: crate::pair_request::banner_text(&r.name),
+                target: format!("mason://pair-request/{}", r.id),
+                ..Default::default()
+            });
+        }
         for (_, _, text) in crate::ssh_keys::alerts(self.d) {
             banners.push(Banner {
                 kind: "push_auth".into(),
@@ -2848,8 +2857,8 @@ fn one_line(b: &mut Banner) {
 /// so a new producer shows in the bar until it is classified.
 pub fn banner_level(kind: &str) -> &'static str {
     match kind {
-        "push_auth" | "health" | "definition" | "credentials" | "provider_budget"
-        | "provider_hold" | "recovery_handoff" => "action",
+        "push_auth" | "pair_request" | "health" | "definition" | "credentials"
+        | "provider_budget" | "provider_hold" | "recovery_handoff" => "action",
         "provider_limit"
         | "provider_outage"
         | "provider_overage"
@@ -4409,6 +4418,7 @@ mod banner_level_tests {
     fn every_banner_kind_gets_its_level() {
         let table = [
             ("push_auth", "action"),
+            ("pair_request", "action"),
             ("health", "action"),
             ("definition", "action"),
             ("credentials", "action"),
