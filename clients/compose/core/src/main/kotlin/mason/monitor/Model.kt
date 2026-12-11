@@ -998,11 +998,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     /** Send a message now (the composer decides whether it is sent or queued: [submitChat]). */
-    fun sendOwnerMessage(text: String) {
+    fun sendOwnerMessage(text: String, answers: Long? = null) {
         val id = ownerSessionDialog ?: return
         if (text.isBlank()) return
         ownerSession = ownerSession?.copy(working = true)
-        raw("POST", "/sessions/$id/messages", id = "osession-send:$id", json = EditorJson.text(mapOf("text" to text)))
+        raw("POST", "/sessions/$id/messages", id = "osession-send:$id", json = EditorJson.text(if (answers == null) mapOf("text" to text) else mapOf("text" to text, "answers" to answers)))
     }
 
     /** Return in the composer: send the draft, or queue it while a turn is in flight. */
@@ -1012,6 +1012,26 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         val step = chatComposer.submit(working = s.working)
         chatComposer = step.composer
         step.send?.let { sendOwnerMessage(it) }
+    }
+
+    /**
+     * An option or Other text of a choices card: the same path as a typed message (queued while a
+     * turn is in flight), carrying the card's row id. Only the open card takes an answer, once.
+     */
+    fun answerChoices(card: Long, text: String) {
+        val s = ownerSession ?: return
+        if (ChatControls.openCard(s)?.id != card || chatComposer.queued.any { it.answers == card }) return
+        val step = chatComposer.submitAnswer(text, card, working = s.working)
+        chatComposer = step.composer
+        step.send?.let { sendOwnerMessage(it, step.answers) }
+    }
+
+    /** Tab in the composer: fill an empty draft with the suggested reply. True when it did. */
+    fun useChatSuggestion(): Boolean {
+        val s = ownerSession ?: return false
+        val next = chatComposer.useSuggestion(ChatControls.currentSuggestion(s)) ?: return false
+        chatComposer = next
+        return true
     }
 
     /** The composer's field changed (a paste of terminal output is fenced). */
@@ -1128,7 +1148,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (wasWorking && !s.working) {
             val step = chatComposer.turnEnded()
             chatComposer = step.composer
-            step.send?.let { sendOwnerMessage(it) }
+            step.send?.let { sendOwnerMessage(it, step.answers) }
         }
     }
 

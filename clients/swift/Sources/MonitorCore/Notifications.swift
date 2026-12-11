@@ -88,9 +88,9 @@ extension NotificationRow {
 }
 
 extension MonitorModel {
-    public static let visibleNotificationRows = 3
+    nonisolated public static let visibleNotificationRows = 3
     /// The longest one-line summary a row shows whole, in characters (#951).
-    public static let notificationTextLimit = 80
+    nonisolated public static let notificationTextLimit = 80
 
     /// A text as one short line and the rest: newlines become spaces and a text over the limit
     /// is cut at a word with an ellipsis; `detail` is the whole text when something was cut.
