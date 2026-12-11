@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Replay, `world()` and an append do not deep-copy the world. Counted, not timed.
-//! Alone in this file: the clone counter is per process, and tests share a process.
+//! Alone in this file: the clone counter is per process, and tests share a process
+//! (a test that holds a snapshot and appends clones on purpose: see held_snapshot.rs).
 
 use mason_core::*;
 use mason_engine::world_clones;
@@ -94,30 +95,4 @@ fn replay_world_and_append_copy_nothing() {
     s.verify().unwrap();
     s.world().unwrap().check_invariants().unwrap();
     assert!(s.world().unwrap().open_run(TaskId(0)).is_some());
-}
-
-#[test]
-fn a_held_snapshot_is_not_changed_by_a_later_append() {
-    let d = tempfile::tempdir().unwrap();
-    let s = Store::open(d.path().join("mason.db")).unwrap();
-    fill(&s, 3);
-    let held = s.world().unwrap();
-    let n = held.tasks.len();
-    ev(
-        &s,
-        500,
-        EventKind::TaskFiled {
-            project: ProjectId(1),
-            title: "more".into(),
-            body: String::new(),
-            priority: Priority::Normal,
-            trust: TrustSource::Owner,
-            explored: false,
-            proposed: false,
-            blockers: vec![],
-            not_before: None,
-        },
-    );
-    assert_eq!(held.tasks.len(), n);
-    assert_eq!(s.world().unwrap().tasks.len(), n + 1);
 }
