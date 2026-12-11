@@ -103,7 +103,7 @@ private fun ReadablePlan(model: MonitorModel, v: PlanView) {
             v.files.forEach { f ->
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                     SelectionContainer { Text(f, style = theme.mono(), modifier = Modifier.weight(1f)) }
-                    Text("⧉", style = theme.small(), modifier = Modifier.clickable { copyToClipboard(f) })
+                    CopyIconButton(model, f, "plan-file-copy")
                 }
             }
         }
