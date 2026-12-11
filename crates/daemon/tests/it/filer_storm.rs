@@ -49,22 +49,40 @@ fn tasks(d: &Arc<mason_daemon::Daemon>) -> Vec<Task> {
 fn twenty_failures_at_one_base_are_one_task_listing_them_all() {
     let d = daemon();
     let names: Vec<String> = (0..20).map(|i| format!("mod{i}::case")).collect();
-    let out = record_red(&d, "tests", &seen(&d, "aaaaaaaaaa01", "assertion failed"), &names);
+    let out = record_red(
+        &d,
+        "tests",
+        &seen(&d, "aaaaaaaaaa01", "assertion failed"),
+        &names,
+    );
     assert_eq!(out.len(), 20);
-    let filed: Vec<Task> = tasks(&d).into_iter().filter(|t| t.title.contains("fail")).collect();
+    let filed: Vec<Task> = tasks(&d)
+        .into_iter()
+        .filter(|t| t.title.contains("fail"))
+        .collect();
     assert_eq!(filed.len(), 1);
     for n in &names {
         assert!(filed[0].body.contains(n.as_str()));
     }
-    assert!(filer_alerts().iter().any(|a| a.2.contains("merged into one task")));
+    assert!(filer_alerts()
+        .iter()
+        .any(|a| a.2.contains("merged into one task")));
 }
 
 #[test]
 fn a_few_failures_with_output_are_still_filed_at_once() {
     let d = daemon();
     let names: Vec<String> = (0..3).map(|i| format!("few{i}::case")).collect();
-    record_red(&d, "tests", &seen(&d, "aaaaaaaaaa02", "assertion failed"), &names);
-    let n = tasks(&d).iter().filter(|t| t.title.contains("fail")).count();
+    record_red(
+        &d,
+        "tests",
+        &seen(&d, "aaaaaaaaaa02", "assertion failed"),
+        &names,
+    );
+    let n = tasks(&d)
+        .iter()
+        .filter(|t| t.title.contains("fail"))
+        .count();
     assert_eq!(n, 3);
 }
 
@@ -94,5 +112,10 @@ fn a_script_over_its_limit_is_a_normal_slow_task_and_not_in_the_ledger() {
     assert_eq!(slow.len(), 1);
     assert_eq!(slow[0].priority, Priority::Normal);
     assert!(slow[0].title.contains("s06 is slow (over 900 s at base"));
-    assert!(d.store.ledger().unwrap().iter().all(|r| !r.test.contains("s06")));
+    assert!(d
+        .store
+        .ledger()
+        .unwrap()
+        .iter()
+        .all(|r| !r.test.contains("s06")));
 }
