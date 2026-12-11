@@ -41,7 +41,6 @@ final class PhoneTaskPageTests: XCTestCase {
             o.label = "A"
             c.options = [o]
             d.card = c
-            d.hasCard = true
         }
         m.taskDetail = d
         return m
