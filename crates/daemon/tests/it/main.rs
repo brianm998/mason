@@ -7,7 +7,6 @@
 //! environment variables (`git_blips`, `ssh_keys`) and those in `.mason/serial-tests.txt`.
 
 #[path = "../support/mod.rs"]
-mod lan_doctor;
 mod support;
 
 mod abandoned_run;
@@ -103,6 +102,7 @@ mod intake_split;
 mod introspection_policy;
 mod keychain_alert;
 mod known_red_output;
+mod lan_doctor;
 mod landed;
 mod landing;
 mod landing_blame_proof;
