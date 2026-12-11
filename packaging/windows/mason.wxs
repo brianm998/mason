@@ -21,31 +21,44 @@
     </Directory>
 
     <DirectoryRef Id="INSTALLFOLDER">
-      <Component Id="MasonExe" Guid="*" Win64="yes">
+      <!-- NEVER CHANGE: Windows Installer tracks components by this GUID. -->
+      <Component Id="MasonExe" Guid="F830FF1A-F601-4979-8D74-30B346781F0F" Win64="yes">
         <File Id="mason.exe" Source="$(var.SourceDir)\mason.exe" KeyPath="no" />
-        <RegistryValue Root="HKCU" Key="Software\MASON" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\MASON\MasonExe" Name="installed" Type="integer" Value="1" KeyPath="yes" />
         <Environment Id="UserPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="no" Permanent="no" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
       </Component>
-      <Component Id="MasondExe" Guid="*" Win64="yes">
-        <File Id="masond.exe" Source="$(var.SourceDir)\masond.exe" />
+      <!-- NEVER CHANGE: Windows Installer tracks components by this GUID. -->
+      <Component Id="MasondExe" Guid="EDDA7440-5DE5-495D-886B-60B65506255F" Win64="yes">
+        <File Id="masond.exe" Source="$(var.SourceDir)\masond.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\MASON\MasondExe" Name="installed" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="StepHostExe" Guid="*" Win64="yes">
-        <File Id="step_host.exe" Name="step-host.exe" Source="$(var.SourceDir)\step-host.exe" />
+      <!-- NEVER CHANGE: Windows Installer tracks components by this GUID. -->
+      <Component Id="StepHostExe" Guid="84A4221F-87B0-4BA8-8950-FC3FB5C1FDA8" Win64="yes">
+        <File Id="step_host.exe" Name="step-host.exe" Source="$(var.SourceDir)\step-host.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\MASON\StepHostExe" Name="installed" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="MasonMcpExe" Guid="*" Win64="yes">
-        <File Id="mason_mcp.exe" Name="mason-mcp.exe" Source="$(var.SourceDir)\mason-mcp.exe" />
+      <!-- NEVER CHANGE: Windows Installer tracks components by this GUID. -->
+      <Component Id="MasonMcpExe" Guid="9F0FFD9D-0E90-4D4B-B6A9-3E9B880B9349" Win64="yes">
+        <File Id="mason_mcp.exe" Name="mason-mcp.exe" Source="$(var.SourceDir)\mason-mcp.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\MASON\MasonMcpExe" Name="installed" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="FakeClaudeExe" Guid="*" Win64="yes">
-        <File Id="fake_claude.exe" Name="fake-claude.exe" Source="$(var.SourceDir)\fake-claude.exe" />
+      <!-- NEVER CHANGE: Windows Installer tracks components by this GUID. -->
+      <Component Id="FakeClaudeExe" Guid="AA71991E-20E4-4CE1-95A3-CD7B14D82D4E" Win64="yes">
+        <File Id="fake_claude.exe" Name="fake-claude.exe" Source="$(var.SourceDir)\fake-claude.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\MASON\FakeClaudeExe" Name="installed" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="Askpass" Guid="*" Win64="yes">
-        <File Id="mason_askpass.cmd" Name="mason-askpass.cmd" Source="$(var.SourceDir)\mason-askpass.cmd" />
+      <!-- NEVER CHANGE: Windows Installer tracks components by this GUID. -->
+      <Component Id="Askpass" Guid="BFBD86F1-86CE-4EBB-9F46-5432D7EF5715" Win64="yes">
+        <File Id="mason_askpass.cmd" Name="mason-askpass.cmd" Source="$(var.SourceDir)\mason-askpass.cmd" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\MASON\Askpass" Name="installed" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="Docs" Guid="*" Win64="yes">
-        <File Id="LICENSE" Name="LICENSE" Source="$(var.SourceDir)\LICENSE" />
-        <File Id="LICENSE_ADD" Name="LICENSE-ADDITIONAL-PERMISSION" Source="$(var.SourceDir)\LICENSE-ADDITIONAL-PERMISSION" />
-        <File Id="README_MD" Name="README.md" Source="$(var.SourceDir)\README.md" />
+      <!-- NEVER CHANGE: Windows Installer tracks components by this GUID. -->
+      <Component Id="Docs" Guid="8DFFF226-82C9-4A88-A736-D4783A646CF0" Win64="yes">
+        <File Id="LICENSE" Name="LICENSE" Source="$(var.SourceDir)\LICENSE" KeyPath="no" />
+        <File Id="LICENSE_ADD" Name="LICENSE-ADDITIONAL-PERMISSION" Source="$(var.SourceDir)\LICENSE-ADDITIONAL-PERMISSION" KeyPath="no" />
+        <File Id="README_MD" Name="README.md" Source="$(var.SourceDir)\README.md" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\MASON\Docs" Name="installed" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </DirectoryRef>
 

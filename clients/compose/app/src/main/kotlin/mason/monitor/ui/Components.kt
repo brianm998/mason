@@ -656,7 +656,7 @@ fun ApprovalView(model: MonitorModel, task: Long, approval: Approval) {
 
 /** The actions a task offers now: exactly the daemon's `allowed_actions`. */
 @Composable
-fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = false, failedPage: FailedPage? = null) {
+fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = false, failedPage: FailedPage? = null, skipAllTesting: Boolean = true) {
     val theme = LocalTheme.current
     var otherOpen by remember { mutableStateOf(false) }
     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
@@ -666,7 +666,7 @@ fun ActionButtons(model: MonitorModel, row: TaskRow, hasApprovalView: Boolean = 
         // buttons at all for what only the owner may do.
         row.allowed_actions.filter {
             // Block and unblock are drawn by BlockersView, one control per blocker.
-            it != "answer" && it != "edit" && it != "block" && it != "unblock" &&
+            (skipAllTesting || it != "skip_all_tests") && it != "answer" && it != "edit" && it != "block" && it != "unblock" &&
                 !(hasApprovalView && (it == "approve" || it == "reject")) &&
                 !(!model.canAct && (it == "approve" || it == "reject"))
         }.partition { failedPage?.hidesUnderOther(it) == true }.let { (hidden, shown) ->

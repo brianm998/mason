@@ -92,10 +92,9 @@ android_phone = "phone.agent-sessions"
 
 [feature.chat-choices]
 description = "The agent's question in the owner chat is a card: one button per option (the recommended one prominent and marked), an Other field, checkboxes with a Send the checked options button for a multi-select, and keys (arrows move, Return sends, 1-4 pick); a click sends the label as the owner's message, queued like a typed one while the agent works; once answered, or in an ended session, and for every card but the newest, the card is read-only with the chosen option ticked; Tab in an empty composer fills in the agent's suggested reply (or the card's recommended option) without sending it"
-compose_reason = "The Compose client draws it in its own task, after this one (Compose chat choices task)"
 platform_reason = "The phone and iPad apps have no agent sessions (ipad.agent-sessions, phone.agent-sessions)"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "difference"
 ios_ipad = "ipad.agent-sessions"
 ios_iphone = "phone.agent-sessions"
@@ -306,8 +305,7 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.owner-action-checklist]
 description = "An owner-action task's page: the checklist with a status chip per item, Done per item, N of M done, Get help (task and item); no tests, placement or steps controls"
 swift = "done"
-compose = "todo"
-platform_reason = "Compose task #2252 follows this one"
+compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"

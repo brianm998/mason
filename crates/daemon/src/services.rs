@@ -120,6 +120,7 @@ pub fn release(
                 github(api, repo, token, None)?,
                 train.clone(),
                 std::env::temp_dir().join("mason-release"),
+                p.base.clone(),
             ),
         )),
     })
