@@ -323,23 +323,7 @@ struct ChatCodeBlock: View {
     let text: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(language.isEmpty ? "code" : language).font(theme.small()).foregroundStyle(theme.muted)
-                Spacer(minLength: 0)
-                Button("Copy") { (model.copier ?? copyToPasteboard)(text) }
-                    .buttonStyle(.plain).font(theme.small()).foregroundStyle(theme.link).touchTarget()
-                    .accessibilityIdentifier("chat-copy")
-            }
-            .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacing / 2)
-            Divider()
-            ScrollView(.horizontal) {
-                Text(text).font(theme.mono()).textSelection(.enabled)
-                    .padding(theme.spacing).fixedSize(horizontal: true, vertical: true)
-            }
-        }
-        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.background))
-        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
+        CodeBox(model: model, text: text, caption: language.isEmpty ? "code" : language, copyId: "chat-copy")
     }
 }
 

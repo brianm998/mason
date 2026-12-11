@@ -771,8 +771,8 @@ struct TaskDetailPage: View {
             if OwnerAction.isOwnerAction(d) {
                 OwnerActionChecklist(model: model, task: r.id, detail: d)
             }
-            if !d.body.isEmpty {
-                collapsible("Task") { LinkedText(model: model, text: d.body, selectable: true).accessibilityIdentifier("detail:body") }
+            if !OwnerAction.taskText(d).isEmpty {
+                collapsible("Task") { LinkedText(model: model, text: OwnerAction.taskText(d), selectable: true).accessibilityIdentifier("detail:body") }
             }
             if compact { LogTailView(model: model, live: model.live) }
             else { LiveLogSection(model: model, live: model.live) }
