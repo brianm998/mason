@@ -76,8 +76,11 @@ is pinned, `scripts/install.sh` and `mason update` (release channel) refuse a re
 unsigned, badly signed, or checked on a machine without `minisign`.
 
 1. Generate the pair once, on your own machine (`brew install minisign` / `apt install minisign`):
-   `minisign -G -p minisign.pub -s minisign.key` (it asks for a password). Keep `minisign.key`
-   and the password out of the repository.
+   `minisign -G -E -p minisign.pub -s minisign.key` (it asks for a password). Keep `minisign.key`
+   and the password out of the repository. `-E` matters: minisign 2 (Homebrew) makes SLH-DSA keys by
+   default (public key starts `U0`), which minisign 0.x (the runner, most Linux `install.sh` users)
+   cannot read. `-E` makes an Ed25519 key (`RW...`). Only minisign 2 accepts `-E`; with minisign 0.x
+   leave it out, its keys are already Ed25519.
 2. Add two repository secrets: `MINISIGN_SECRET_KEY` (the whole contents of `minisign.key`) and
    `MINISIGN_PASSWORD`. Set the key with
    `gh secret set MINISIGN_SECRET_KEY < minisign.key`; `check-secrets` checks its shape and test-signs with it. Without them a real run fails in `check-secrets`.
