@@ -122,7 +122,7 @@ struct HomePage: View {
                 versionLine
 
                 section("Task graph", theme: theme, open: { model.go(.graph) }) {
-                    TaskGraphStripView(model: model)
+                    TaskGraphMiniView(model: model)
                 }
 
                 if let h = model.home, h.hasQueueHold {

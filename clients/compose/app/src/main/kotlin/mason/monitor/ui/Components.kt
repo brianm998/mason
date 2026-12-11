@@ -16,6 +16,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -337,7 +343,13 @@ fun PendingPill(model: MonitorModel, task: Long, action: String, text: String, p
 @Composable
 fun CopyButton(label: String, value: String) {
     val theme = LocalTheme.current
-    Text("⧉ $label", style = theme.small(), modifier = Modifier.clickable { copyToClipboard(value) })
+    Row(
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier.clickable { copyToClipboard(value) },
+    ) {
+        androidx.compose.material3.Icon(CopyIcons.copy, contentDescription = "Copy", tint = theme.muted, modifier = Modifier.size(14.dp))
+        Text(label, style = theme.small())
+    }
 }
 
 /** One labelled copy button on the task detail page. */
@@ -893,4 +905,78 @@ private fun EditProposalDialog(model: MonitorModel, row: TaskRow, info: Proposal
         },
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
     )
+}
+
+/** Material's `ContentCopy` and `Check`, drawn here so the monitor needs no icon library. */
+object CopyIcons {
+    private fun icon(name: String, d: String): ImageVector =
+        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
+            .addPath(PathParser().parsePathString(d).toNodes(), fill = SolidColor(Color.Black))
+            .build()
+
+    val copy: ImageVector by lazy {
+        icon("ContentCopy", "M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z")
+    }
+    val check: ImageVector by lazy { icon("Check", "M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z") }
+}
+
+/** Copies [text] through `model.copier` (a test captures it) or the system clipboard. */
+fun copyText(model: MonitorModel, text: String) { (model.copier ?: ::copyToClipboard)(text) }
+
+/** The copy icon every copy button shares: `ContentCopy`, then `Check` for about 1.5 s; description "Copy". */
+@Composable
+fun CopyIconButton(model: MonitorModel, text: String, tag: String, modifier: Modifier = Modifier) {
+    val theme = LocalTheme.current
+    var clicks by remember { mutableStateOf(0) }
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(clicks) {
+        if (clicks > 0) {
+            copied = true
+            kotlinx.coroutines.delay(1_500)
+            copied = false
+        }
+    }
+    Box(
+        modifier.size(24.dp).clickable { copyText(model, text); clicks++ }.semantics { contentDescription = "Copy" }.testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) {
+        androidx.compose.material3.Icon(
+            if (copied) CopyIcons.check else CopyIcons.copy, contentDescription = null,
+            tint = if (copied) theme.accent else theme.muted, modifier = Modifier.size(14.dp),
+        )
+    }
+}
+
+/** Monospace text in a bordered, rounded box: scrolls sideways, copy icon at the top right. */
+@Composable
+fun CodeBox(model: MonitorModel, text: String, copyTag: String = "code-copy", caption: String = "", modifier: Modifier = Modifier) {
+    val theme = LocalTheme.current
+    val shape = RoundedCornerShape(theme.radius)
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+        if (caption.isNotEmpty()) Text(caption, style = theme.small())
+        Box(Modifier.fillMaxWidth().background(theme.background, shape).border(1.dp, theme.border, shape)) {
+            SelectionContainer {
+                Text(
+                    text, style = theme.mono(theme.text), softWrap = false,
+                    modifier = Modifier.horizontalScroll(rememberScrollState()).padding(start = theme.spacing, top = theme.spacing, bottom = theme.spacing, end = 32.dp),
+                )
+            }
+            CopyIconButton(model, text, copyTag, Modifier.align(Alignment.TopEnd).padding(theme.spacingSmall))
+        }
+    }
+}
+
+/** An inline `code` span: monospace chip with a thin border and a small copy icon; a click copies it. */
+@Composable
+fun CodeChip(model: MonitorModel, text: String, tag: String) {
+    val theme = LocalTheme.current
+    val shape = RoundedCornerShape(theme.radius / 2)
+    Row(
+        Modifier.border(1.dp, theme.border, shape).clickable { copyText(model, text) }
+            .padding(horizontal = theme.spacingSmall).semantics { contentDescription = "Copy" }.testTag(tag),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(text, style = theme.mono(theme.text))
+        androidx.compose.material3.Icon(CopyIcons.copy, contentDescription = null, tint = theme.muted, modifier = Modifier.size(12.dp))
+    }
 }
