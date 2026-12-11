@@ -320,6 +320,16 @@ fn changes(d: &Daemon, from: u64, to: u64, mut out: Vec<Change>) -> Vec<Change> 
     out
 }
 
+/// The changes recorded from 3 h before a slowdown's `start` to 1 h after it, nearest first
+/// kept (the detector's own candidate list), for the investigation of task 2270.
+pub fn candidates_near(d: &Daemon, start: u64, now: u64) -> Vec<Change> {
+    let from = start.saturating_sub(CAUSE_BEFORE_MS);
+    let self_name = crate::proposals::self_project(d).map(|(_, c)| c.id.clone());
+    let log = from_log(d, from, self_name);
+    let all = changes(d, from, now, log.changes);
+    candidates(&all, start)
+}
+
 /// What one pass did.
 #[derive(Default, Debug)]
 pub struct Pass {
@@ -386,12 +396,39 @@ pub fn pass(d: &Arc<Daemon>, now: u64) -> Pass {
                 .filter(same)
                 .max_by_key(|r| r.id)
                 .is_some_and(|r| r.verdict == "didnt_help");
-            if didnt_help || closed.iter().filter(same).any(|r| r.landed_at > s.start) {
+            // A false alarm the owner marked on the investigation's card stays closed.
+            let false_alarm = closed
+                .iter()
+                .filter(same)
+                .any(|r| r.verdict == "false_alarm" && r.closed_at >= s.start);
+            if didnt_help
+                || false_alarm
+                || closed.iter().filter(same).any(|r| r.landed_at > s.start)
+            {
                 p.skipped += 1;
                 continue;
             }
             match crate::introspect::file_finding(d, f, &Stats::default()) {
-                Ok(Some(t)) => p.filed.push(t.0),
+                Ok(Some(t)) => {
+                    p.filed.push(t.0);
+                    // Task 2270: a read-only session looks into why (once per series and key).
+                    if pc.diagnose {
+                        if let Some(row) = d
+                            .store
+                            .findings()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|r| r.task == t.0 && r.rule == "slowdown")
+                        {
+                            if let Err(why) = crate::diagcause::start_slowdown(d, &row) {
+                                tracing::debug!(
+                                    finding = row.id,
+                                    "no slowdown investigation: {why}"
+                                );
+                            }
+                        }
+                    }
+                }
                 Ok(None) => p.skipped += 1,
                 Err(why) => p.refused.push(why),
             }

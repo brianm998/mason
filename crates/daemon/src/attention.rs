@@ -57,6 +57,14 @@ pub fn card_of(d: &Daemon, t: &Task) -> Option<(Card, String)> {
     if matches!(t.state, State::Failed | State::Landing) {
         return crate::diagnose::pending_card(d, t).and_then(|r| crate::diagnose::row_card(&r));
     }
+    // A slowdown's card hangs on the finding's proposal (task 2270).
+    if t.state == State::Proposed {
+        if let Some(c) =
+            crate::diagnose::pending_card(d, t).and_then(|r| crate::diagnose::row_card(&r))
+        {
+            return Some(c);
+        }
+    }
     let w = d.world().ok()?;
     let id = t.decision?;
     let text = &w.decisions.get(&id)?.question;
