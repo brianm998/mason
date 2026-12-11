@@ -32,6 +32,26 @@ for c in comps:
     for f in c.iter(ns + "File"):
         if f.get("KeyPath") != "no":
             errors.append(f"{cid}: file {f.get('Id')} must have KeyPath=\"no\"")
+# ICE64: every Directory under LocalAppDataFolder needs a RemoveFolder (task 2338).
+removed = set()
+for ref in root.iter(ns + "DirectoryRef"):
+    for rf in ref.iter(ns + "RemoveFolder"):
+        removed.add(rf.get("Directory") or ref.get("Id"))
+for rf in root.iter(ns + "RemoveFolder"):
+    if rf.get("Directory"):
+        removed.add(rf.get("Directory"))
+
+
+def walk(d, under):
+    for sub in d.findall(ns + "Directory"):
+        if under and sub.get("Id") not in removed:
+            errors.append(f"directory {sub.get('Id')} under LocalAppDataFolder has no RemoveFolder (ICE64)")
+        walk(sub, under or sub.get("Id") == "LocalAppDataFolder")
+
+
+for top in root.iter(ns + "Directory"):
+    if top.get("Id") == "TARGETDIR":
+        walk(top, False)
 if errors:
     print("\n".join(errors))
     sys.exit(1)
