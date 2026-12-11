@@ -45,6 +45,7 @@ mod ci_cancel;
 mod ci_fetch;
 mod ci_infra;
 mod ci_jobs_pay;
+mod ci_required;
 mod ci_schedule;
 mod ci_stuck;
 mod ci_watch;

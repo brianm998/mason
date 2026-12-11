@@ -2550,6 +2550,8 @@ pub enum HostCfg {
         api: String,
         repo: String,
         token: String,
+        /// `required_checks`: check or status names a pull request needs green (PR modes).
+        required_checks: Vec<String>,
     },
     /// An approved project extension that provides `adapter:host:<name>` (`kind = "plugin:<name>"`).
     Plugin { name: String },
@@ -2577,6 +2579,10 @@ pub struct CiCfg {
     /// Tell infrastructure reds from real ones (`github-actions` only): only infrastructure
     /// is rerun, a real red goes back to the tasks at once. Off by default.
     pub infra_judge: bool,
+    /// `required`: the jobs a landing's CI must show passed, `<workflow name or file>/<job name>`
+    /// (a bare job name or a commit status context also counts). Empty: only `workflow` and
+    /// "something passed" are asked (`github-actions` only).
+    pub required: Vec<String>,
     /// Log phrases that also mean infrastructure, added to the built-in list.
     pub infra_patterns: Vec<String>,
     /// The largest file MASON fetches from CI for a task, in MB (`fetch_file_mb`, 50): an
@@ -2823,6 +2829,18 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             .and_then(|v| v.as_integer())
             .map_or(d, |n| n.max(1) as u64)
     };
+    let strings = |t: &dyn toml_edit::TableLike, k: &str| -> Vec<String> {
+        t.get(k)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let api = |t: &dyn toml_edit::TableLike| {
         get(t, "api").unwrap_or_else(|| "https://api.github.com".into())
     };
@@ -2857,6 +2875,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
                 api: api(t),
                 repo: need(t, "host", "repo")?,
                 token: token(t, "host")?,
+                required_checks: strings(t, "required_checks"),
             },
             "fake" => HostCfg::Fake {
                 dir: need(t, "host", "dir")?.into(),
@@ -2963,7 +2982,14 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
                 "{id}: `[ci] infra_patterns` needs `infra_judge = true`"
             ));
         }
+        let required = strings(t, "required");
+        if !required.is_empty() && !matches!(kind, CiKind::GithubActions { .. }) {
+            return Err(format!(
+                "{id}: `[ci] required` works only with `kind = \"github-actions\"`"
+            ));
+        }
         out.ci = Some(CiCfg {
+            required,
             infra_judge,
             infra_patterns,
             kind,

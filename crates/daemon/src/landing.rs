@@ -25,8 +25,8 @@ use crate::jobs::Ctx;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapter_api::service::{
-    BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, GitHostAdapter,
-    Observed, PollEvent, Poller, PrState, Review,
+    BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, CiVerdict,
+    GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
 };
 use mason_core::progress::{Change, Figure};
 use mason_core::*;
@@ -7172,6 +7172,13 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // What the configured workflow and required jobs must show, and the newest run already on
+        // the ref (read before the push, so only this push's runs count).
+        let rule = ci_rule(&cfg);
+        let mut floor = ci
+            .runs_floor(&name)
+            .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?;
+        let unverified_key = self.alert_key("ci-unverified");
         let (sha, mut ref_id) = self.push_candidate(wt, "ci", &name)?;
         let started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
@@ -7208,7 +7215,25 @@ impl Runner {
                     return Ok(Some(CiState::Green));
                 }
                 let (state, detail) = match &focus {
-                    None => ci.status_detail(&run)?,
+                    None => match ci.verdict(&run, &name, floor, &rule)? {
+                        CiVerdict::State(CiState::Pending) => {
+                            // The jobs by state are for the display and the stall watch only.
+                            let detail = ci.status_detail(&run).map(|d| d.1).unwrap_or_default();
+                            (CiState::Pending, detail)
+                        }
+                        CiVerdict::State(done) => (done, vec![]),
+                        CiVerdict::NotVerified(why) => {
+                            let text = format!(
+                                "{}: batch {batch}: CI on {name} could not be verified: {why}; no task is blamed and the batch waits",
+                                self.project().id
+                            );
+                            self.d
+                                .landing
+                                .raise(self.pid, &unverified_key, "landing", &text);
+                            self.d.poke();
+                            not_verified_state(&why)
+                        }
+                    },
                     Some(f) => focus_state(ci.focus_verdict(&run, &name, f)?, f),
                 };
                 if focus.is_some() && state != CiState::Pending {
@@ -7262,6 +7287,7 @@ impl Runner {
             let cancelled = self.cancel_ci(&run, &name);
             ci.disown(&run, &name);
             let next = next_name();
+            floor = ci.runs_floor(&next).unwrap_or(0);
             // A push that fails ends the batch; the old ref is left to the cleanup below.
             match self.push_candidate(wt, "ci", &next) {
                 Ok((_, id)) => {
@@ -7295,7 +7321,10 @@ impl Runner {
             .landing
             .clear(self.pid, &self.alert_key("ci-stuck-outside"));
         match &r {
-            Ok(CiState::Green) => self.d.landing.ci.finish(batch, "green"),
+            Ok(CiState::Green) => {
+                self.d.landing.clear(self.pid, &unverified_key);
+                self.d.landing.ci.finish(batch, "green")
+            }
             Ok(CiState::Red { .. }) => self.d.landing.ci.finish(batch, "red"),
             _ => {}
         }
@@ -9790,6 +9819,38 @@ fn focus_state(
         F::Red(j) => (red(j, "red"), vec![]),
         F::NotVerified(j) => (red(j, "gave no answer"), vec![]),
     }
+}
+
+/// What a landing's CI has to show, from `[ci]`.
+fn ci_rule(c: &crate::config::CiCfg) -> mason_adapter_api::service::CiRule {
+    mason_adapter_api::service::CiRule {
+        workflow: match &c.kind {
+            crate::config::CiKind::GithubActions { workflow, .. } => workflow.clone(),
+            _ => None,
+        },
+        required: c.required.clone(),
+    }
+}
+
+/// "Nothing was verified" as the state the CI wait reads: a red whose only job is infrastructure
+/// (`infra` set), so `ci_verify` holds the batch and blames no task, as for a focused job that
+/// gave no answer.
+fn not_verified_state(why: &str) -> (CiState, Vec<mason_adapter_api::service::CiRunJobs>) {
+    let text = format!("not verified: {why}");
+    (
+        CiState::Red {
+            failed: vec!["CI".into()],
+            summary: text.clone(),
+            jobs: vec![mason_adapter_api::service::JobFailure {
+                workflow: String::new(),
+                job: "CI".into(),
+                infra: Some(text),
+                log: None,
+                url: None,
+            }],
+        },
+        vec![],
+    )
 }
 
 fn judges(c: &crate::config::CiCfg) -> bool {

@@ -84,6 +84,19 @@
  },
  {
   "method": "GET",
+  "url": "/commits/aaa111/status",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "state": "pending",
+    "statuses": []
+   }
+  },
+  "repeat": true
+ },
+ {
+  "method": "GET",
   "url": "/pulls/7",
   "response": {
    "status": 200,
