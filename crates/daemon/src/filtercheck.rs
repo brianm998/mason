@@ -266,7 +266,7 @@ mod tests {
         let mut u = Universe::default();
         scan_file(
             "crates/daemon/src/jobs.rs",
-            "#[cfg(test)]\nmod t {\n    #[test]\n    fn foo_bar() {}\n\n    #[test]\n    #[ignore]\n    fn other_one() {}\n}\n",
+            "#[cfg(test)]\nmod t {\n    #[test]\n    fn foo_bar() {}\n\n    #[test]\n    #[inline]\n    fn other_one() {}\n}\n",
             &mut u.tests,
         );
         scan_file(
