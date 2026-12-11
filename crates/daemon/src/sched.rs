@@ -5246,7 +5246,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (b, held, rx, hs) = full_broker_with_waiters(dir.path(), 30);
         let base = b.pass_count.load(std::sync::atomic::Ordering::SeqCst);
-        let base_passes = lock(&b.st).passes;
+        let base_passes = lock(&b.st).passes as usize;
         let ticks = 5;
         for k in 1..=ticks {
             b.expire_pass_for_test();
@@ -5256,7 +5256,7 @@ pub(crate) mod tests {
             for _ in 0..6000 {
                 {
                     let st = lock(&b.st);
-                    if st.passes > base_passes + k - 1 && !st.pass_running {
+                    if st.passes as usize > base_passes + k - 1 && !st.pass_running {
                         ran = true;
                         break;
                     }
