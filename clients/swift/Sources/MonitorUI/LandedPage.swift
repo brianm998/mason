@@ -30,6 +30,8 @@ struct LandedPage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     var nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+    /// The phone: the projects stack in one column, no sideways scroll.
+    var compact = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
@@ -46,6 +48,15 @@ struct LandedPage: View {
                         Text("Nothing has landed yet.").font(theme.body()).foregroundStyle(theme.muted)
                     }
                     .frame(maxWidth: .infinity)
+                } else if compact {
+                    VStack(alignment: .leading, spacing: theme.spacing) {
+                        ForEach(l.columns, id: \.project) { c in
+                            LandingCardFrame(model: model, key: LandedRules.columnKey(c.project), compact: true) {
+                                LandedColumnView(model: model, column: c, nowMs: nowMs, compact: true)
+                            }
+                        }
+                    }
+                    .padding(theme.spacing)
                 } else {
                     ScrollView(.horizontal) {
                         HStack(alignment: .top, spacing: theme.spacingLarge) {
@@ -69,6 +80,9 @@ struct LandedColumnView: View {
     let model: MonitorModel
     let column: Mason_V1_LandedColumn
     let nowMs: UInt64
+    /// The phone: cards take the width the card frame measured.
+    var compact = false
+    @Environment(\.landingInnerWidth) private var inner
 
     var body: some View {
         let size = model.taskCardSize(view: TaskCardGrid.landedView, fallback: TaskCardGrid.landedDefault)
@@ -80,7 +94,7 @@ struct LandedColumnView: View {
                         .accessibilityIdentifier(LandedRules.headingId(column.project, g.release))
                 }
                 ForEach(g.cards, id: \.id) { card in
-                    TaskCard(content: LandedRules.content(card, nowMs: nowMs), size: size, width: LandedRules.columnWidth(size),
+                    TaskCard(content: LandedRules.content(card, nowMs: nowMs), size: size, width: compact ? CGFloat(inner ?? Double(LandedRules.columnWidth(size))) : LandedRules.columnWidth(size),
                              model: model, open: { model.go(.task($0)) })
                         .accessibilityIdentifier(LandedRules.cardId(card.id))
                 }

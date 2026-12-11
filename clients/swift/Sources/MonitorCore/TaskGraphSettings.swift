@@ -27,3 +27,14 @@ extension MonitorModel {
         prefsRevision &+= 1
     }
 }
+
+/// The phone graph's pinch: a finished pinch steps the card size once (never continuously).
+public enum TaskGraphPinch {
+    /// +1 for a pinch out past 1.25x, -1 for a pinch in below 0.8x, else 0.
+    public static func steps(scale: Double) -> Int {
+        guard scale.isFinite, scale > 0 else { return 0 }
+        if scale > 1.25 { return 1 }
+        if scale < 0.8 { return -1 }
+        return 0
+    }
+}
