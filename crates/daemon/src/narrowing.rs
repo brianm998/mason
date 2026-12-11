@@ -920,6 +920,7 @@ mod tests {
                 picked: 2,
                 causes: vec![],
                 whole: None,
+                folded: None,
                 tests: vec![
                     ("t_one".into(), vec!["changed functions".into()]),
                     (
