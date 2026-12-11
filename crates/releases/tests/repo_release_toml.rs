@@ -171,10 +171,20 @@ fn repo_release_toml_names_the_asc_key_like_the_workflows() {
         let want = format!("secrets.{n}");
         assert!(release.contains(&want), "release.yml reads {n}");
         assert!(testflight.contains(&want), "ios-testflight.yml reads {n}");
-        assert!(t.secrets.iter().any(|s| s.name == n), "release.toml lists {n}");
+        assert!(
+            t.secrets.iter().any(|s| s.name == n),
+            "release.toml lists {n}"
+        );
     }
-    for old in ["APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID"] {
-        assert!(!release.contains(&format!("secrets.{old}")), "{old} retired");
+    for old in [
+        "APPLE_API_KEY_P8_BASE64",
+        "APPLE_API_KEY_ID",
+        "APPLE_API_ISSUER_ID",
+    ] {
+        assert!(
+            !release.contains(&format!("secrets.{old}")),
+            "{old} retired"
+        );
         assert!(t.secrets.iter().all(|s| s.name != old), "{old} retired");
     }
 }
