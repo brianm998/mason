@@ -78,8 +78,13 @@ fn the_last_tick_waits_out_the_grace_and_an_undo_inside_it_keeps_the_task_open()
 fn an_untick_is_refused_for_an_unticked_item_an_unknown_one_and_a_closed_task() {
     let (_s, d, t) = world();
     let e = owneraction::untick(&d, t, "One").unwrap_err();
-    assert!(e.contains("not ticked") && e.contains("nothing to undo"), "{e}");
-    assert!(owneraction::untick(&d, t, "Nope").unwrap_err().contains("no item"));
+    assert!(
+        e.contains("not ticked") && e.contains("nothing to undo"),
+        "{e}"
+    );
+    assert!(owneraction::untick(&d, t, "Nope")
+        .unwrap_err()
+        .contains("no item"));
     owneraction::tick(&d, t, "One").unwrap();
     owneraction::tick(&d, t, "Two").unwrap();
     d.set_clock_ms(d.clock_ms() + d.owner_close_grace_ms());
