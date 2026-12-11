@@ -22,9 +22,6 @@ private func edgeColor(_ theme: Theme) -> Color { theme.text.opacity(0.55) }
 /// The dash of a file-hold edge on the graph page (#2254).
 let holdDash: [CGFloat] = [5, 3]
 
-/// The dash of a file-hold segment on the Home strip: short, so it still reads at 1 pt.
-let stripHoldDash: [CGFloat] = [2, 2]
-
 /// The bright 2 pt tip at the edge of a running segment's fill: flashes when the step updates and
 /// fades over its stale-after time. With Reduce Motion it does not flash; its opacity still follows
 /// the fade. Nothing is announced: the view is hidden from accessibility.
@@ -274,7 +271,7 @@ struct TaskGraphPage: View {
 /// The canvas in a scroll view (both ways, in either orientation) that opens on the
 /// first running card. After a change of size or orientation the card that was nearest the scroll
 /// origin is brought back to it.
-private struct GraphScroller: View {
+struct GraphScroller: View {
     var model: MonitorModel?
     let graph: TaskGraphView
     let size: TaskCardSize
@@ -329,53 +326,30 @@ private struct GraphScroller: View {
     }
 }
 
-/// The condensed graph of Home. It reads only the graph, so graph updates redraw nothing else.
-struct TaskGraphStripView: View {
-    let model: MonitorModel
-
-    var body: some View {
-        TaskGraphStripContent(graph: model.taskGraph)
-            .contentShape(Rectangle())
-            .onTapGesture { model.go(.graph) }
-    }
-}
-
-/// The strip itself: a rounded rect per node (no text), thin edges behind.
-struct TaskGraphStripContent: View {
+/// The miniature graph of Home: the page's canvas at `TaskCardSize.xs`, always horizontal, in a
+/// two-way scroll view of fixed height that opens on the first running card. It never writes the
+/// page's size, orientation or scroll history.
+struct TaskGraphMiniView: View {
     @Environment(\.theme) var theme
-    let graph: TaskGraphView?
+    let model: MonitorModel
+    var graph: TaskGraphView?
+
+    init(model: MonitorModel) { self.model = model; self.graph = model.taskGraph }
+    init(model: MonitorModel, graph: TaskGraphView?) { self.model = model; self.graph = graph }
+
+    /// What a click on a card does.
+    func openTask(_ id: UInt64) { model.go(.task(id)) }
 
     var body: some View {
+        let h = TaskGraphMini.height(scale: theme.scale)
         if let graph, !graph.nodes.isEmpty {
-            Canvas { ctx, size in
-                let s = TaskGraphStrip(graph, width: size.width)
-                var edges = Path(), holds = Path()
-                for seg in s.segments(of: graph) {
-                    if seg.isHold {
-                        holds.move(to: seg.from); holds.addLine(to: seg.to)
-                    } else {
-                        edges.move(to: seg.from); edges.addLine(to: seg.to)
-                    }
-                }
-                let stripColor = edgeColor(theme).opacity(0.6)
-                ctx.stroke(edges, with: .color(stripColor), lineWidth: 1)
-                ctx.stroke(holds, with: .color(stripColor), style: StrokeStyle(lineWidth: 1, dash: stripHoldDash))
-                for n in graph.nodes {
-                    let r = s.rect(n)
-                    ctx.fill(Path(roundedRect: r, cornerRadius: 2), with: .color(theme.graph(GraphTone(status: n.status))))
-                    if let b = TaskBadgeStyle(n.hasBadge ? n.badge : nil), b.level != .info {
-                        let mark = CGRect(x: r.minX, y: r.minY, width: r.width, height: 2)
-                        ctx.fill(Path(mark), with: .color(b.level == .act ? theme.attention : theme.slow))
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity).frame(height: TaskGraphStrip.height)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Task graph, \(graph.nodes.count) tasks")
-            .accessibilityIdentifier("home:graph-strip")
+            GraphScroller(model: model, graph: graph, size: TaskGraphMini.size, vertical: TaskGraphMini.vertical,
+                          fresh: true, open: { openTask($0) }, openLanded: { model.go(.landed) })
+                .frame(maxWidth: .infinity).frame(height: h)
+                .accessibilityIdentifier("home:graph-strip")
         } else {
             Text("Nothing to show").font(theme.small()).foregroundStyle(theme.muted)
-                .frame(maxWidth: .infinity, minHeight: TaskGraphStrip.height, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: h, alignment: .leading)
                 .accessibilityIdentifier("home:graph-strip")
         }
     }

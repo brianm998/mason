@@ -1043,11 +1043,12 @@ android = "todo"
 android_reason = "The phone graph still draws its own card and scale; it moves to the shared card in a later task"
 
 [feature.task-graph-home-strip]
-description = "A condensed task graph strip at the top of Home (one small coloured rect per task, thin edges behind) whose '>' and a tap open the full graph page"
+description = "A scrollable miniature of the task graph on Home (same zones, headings, cards, edges, hold dashes and badges as the full page, at the smallest card size, in a fixed-height two-way scroll view that opens on the first running card); its '>' opens the full graph page. Compose desktop and Android still draw the old condensed strip"
 swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
+platform_reason = "Swift and iOS first; Compose desktop and Android follow in their own tasks"
 
 [feature.task-health-badge]
 description = "A badge on a task card's top-right corner (graph card, sidebar row) when the daemon finds the task is not right: needs you, circling, quiet, waiting too long, slow, or held (TaskRow.badge and GraphNode.badge)"

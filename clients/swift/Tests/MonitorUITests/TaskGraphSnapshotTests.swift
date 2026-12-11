@@ -183,18 +183,32 @@ final class TaskGraphSnapshotTests: XCTestCase {
         XCTAssertEqual(m.page, .landed)
     }
 
-    func testStripRendersWithAFixedShortHeight() throws {
+    func testMiniGraphRendersXsCardsWithHeadingsAtAFixedHeight() throws {
         let v = fixture()
-        let rep = try XCTUnwrap(render(TaskGraphStripContent(graph: v).frame(width: 400).background(Color.white)))
+        let m = MonitorModel()
+        let rep = try XCTUnwrap(render(TaskGraphMiniView(model: m, graph: v).frame(width: 400).background(Color.white)))
         XCTAssertEqual(rep.pixelsWide, 400)
-        XCTAssertEqual(CGFloat(rep.pixelsHigh), TaskGraphStrip.height, accuracy: 1)
-        let s = TaskGraphStrip(v, width: 400)
-        let r = s.rect(v.nodes[1])
-        XCTAssertTrue(close(rgb(rep, CGPoint(x: r.midX, y: r.midY)), expected(theme.graph(.running))))
+        XCTAssertEqual(CGFloat(rep.pixelsHigh), TaskGraphMini.height, accuracy: 1)
+        let g = TaskGraphGeometry(v, vertical: false, textZoom: 1, size: .xs)
+        let r = g.cardRect(v.nodes[3])
+        XCTAssertEqual(r.width, 64, accuracy: 0.5)
+        XCTAssertEqual(r.height, 28, accuracy: 0.5)
+        // The heading row above the cards holds ink (icon and zone names).
+        var ink = false
+        for x in stride(from: 0, to: 400, by: 2) { for y in 0..<Int(g.cardRect(v.nodes[0]).minY) - 2 {
+            if rgb(rep, CGPoint(x: x, y: y)).contains(where: { $0 < 0.9 }) { ink = true }
+        } }
+        XCTAssertTrue(ink)
     }
 
     func testEmptyGraphSaysSo() {
-        XCTAssertNotNil(render(TaskGraphStripContent(graph: nil).frame(width: 300)))
+        XCTAssertNotNil(render(TaskGraphMiniView(model: MonitorModel(), graph: nil).frame(width: 300)))
+    }
+
+    func testClickingAMiniCardOpensThatTask() {
+        let m = MonitorModel()
+        TaskGraphMiniView(model: m, graph: fixture()).openTask(3)
+        XCTAssertEqual(m.page, .task(3))
     }
 }
 
