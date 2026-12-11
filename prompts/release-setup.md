@@ -289,7 +289,7 @@ the templates read; use the project's existing names when it already has some. W
 | Android signing | `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | The upload keystore (`.jks`) → `base64 -i upload.jks \| pbcopy`. Warn: a lost keystore cannot be recovered; keep a copy outside GitHub. |
 | Google Play | `PLAY_SERVICE_ACCOUNT_JSON` | Play Console → Setup → API access → a service account with release permission for the app. Play needs one manual first upload. |
 | Windows signing | `WINDOWS_CERT_PFX_B64`, `WINDOWS_CERT_PASSWORD` | The code-signing certificate as `.pfx` → `base64 -i cert.pfx \| pbcopy`. |
-| CLI archive signing | `MINISIGN_SECRET_KEY`, `MINISIGN_PUBLIC_KEY`, `MINISIGN_PASSWORD` | `minisign -G` makes the key pair; the secret key file's content, the public key text, and its password. |
+| CLI archive signing | `MINISIGN_SECRET_KEY`, `MINISIGN_PUBLIC_KEY`, `MINISIGN_PASSWORD` | `minisign -G -E -p minisign.pub -s minisign.key` makes the key pair (minisign 2 defaults to SLH-DSA keys, public key `U0...`, which minisign 0.x on the runner cannot read; `-E` makes an Ed25519 `RW...` key; minisign 0.x does not accept `-E`, leave it out there); the secret key file's content, the public key text, and its password. |
 
 ## 9. After setup: helping when something breaks
 
