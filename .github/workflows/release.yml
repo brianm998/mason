@@ -499,8 +499,9 @@ jobs:
           grep -E '\.desktop$' "$RUNNER_TEMP/files.txt"
           sudo dpkg -r mason-monitor
           # After dpkg -r the package stays known in state rc (config files), so dpkg -L exits 0.
-          st=$(dpkg-query -W -f='${db:Status-Abbrev}' mason-monitor 2>/dev/null || true)
-          case "$st" in ii*) echo "package still installed ($st)"; exit 1;; esac
+          if st=$(dpkg-query -W -f='${db:Status-Abbrev}' mason-monitor 2>/dev/null); then
+            case "$st" in ii*) echo "package still installed ($st)"; exit 1;; esac
+          fi
           test ! -e "$root"
 
   compose-msi-e2e:
