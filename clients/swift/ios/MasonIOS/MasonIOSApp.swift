@@ -52,6 +52,8 @@ struct MasonIOSApp: App {
 
     init() {
         let model = MonitorModel(preferences: DefaultsPreferences(), defaultTextScale: PlatformFeatures.defaultTextScale(iPad: UIDevice.current.userInterfaceIdiom == .pad, width: Double(UIScreen.main.bounds.width)))
+        model.copier = { UIPasteboard.general.string = $0 }
+        model.onOpenURL = { url in UIApplication.shared.open(url) }
         let store = DefaultsPairedStore()
         let tokens = KeychainTokenStore()
         let source = BonjourServiceSource()
