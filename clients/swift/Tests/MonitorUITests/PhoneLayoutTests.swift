@@ -133,10 +133,11 @@ final class PhoneLayoutTests: XCTestCase {
         }
     }
 
-    func testTheTopBarFitsEveryPhoneWidthInBothOrientations() {
+    func testThePhoneHeaderControlsFitEveryWidthInBothOrientations() {
         let m = model()
         for size in PhoneSnapshot.allSizes {
-            XCTAssertLessThanOrEqual(IPadSnapshot.topBarLeastWidth(m), size.width + 0.5, "top bar at \(size.width)")
+            // The phone has no top bar (the pad's); its header control is the session stepper.
+            XCTAssertLessThanOrEqual(needed(PhoneSessionStepper(model: m), width: size.width).width, size.width + 0.5, "stepper at \(size.width)")
         }
     }
 }
