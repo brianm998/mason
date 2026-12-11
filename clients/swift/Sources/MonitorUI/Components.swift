@@ -802,6 +802,8 @@ struct ActionButtons: View {
     var hasApprovalView = false
     /// Set on a failed task's page: which presentation it has, so the quiet actions fold away.
     var failedPage: FailedPage? = nil
+    /// False on an owner-action task's page, which has no tests to skip.
+    var skipAllTesting = true
     @State private var otherOpen = false
 
     /// The daemon's actions this platform may show: with agent sessions off there is no Open session.
@@ -887,6 +889,7 @@ struct ActionButtons: View {
 
     func shown(_ a: String) -> Bool {
         // Block and unblock are drawn by BlockersView, one control per blocker.
+        if a == "skip_all_tests" && !skipAllTesting { return false }
         if a == "answer" || a == "edit" || a == "block" || a == "unblock" { return false }
         if hasApprovalView && (a == "approve" || a == "reject") { return false }
         if !model.canAct && ["approve", "reject"].contains(a) { return false }
