@@ -59,6 +59,7 @@ pub mod demo;
 pub mod deps_schedule;
 pub mod diagcause;
 pub mod diagnose;
+pub mod diagslow;
 pub mod disk;
 pub mod diskhistory;
 pub mod dnssd;
