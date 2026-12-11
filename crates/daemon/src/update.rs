@@ -868,7 +868,10 @@ pub enum Gap {
 /// gap) waits, unless the last takeover failed or was rolled back (#2360). A `min_gap_s` of 0
 /// turns the whole gap off, the floor too. Rollbacks never come here (`req.rollback` skips it).
 pub fn gap_decision(i: &GapInput) -> Gap {
-    if let (Some(last), false, true) = (i.last_update_ms, i.last_failed, i.min_gap_s > 0) {
+    let d = gap_decision_unfloored(i);
+    if let (Gap::Take(_), Some(last), false, true) =
+        (&d, i.last_update_ms, i.last_failed, i.min_gap_s > 0)
+    {
         let floor_s = if i.urgent {
             i.urgent_min_gap_s.unwrap_or(i.floor_s)
         } else {
@@ -879,6 +882,10 @@ pub fn gap_decision(i: &GapInput) -> Gap {
             return Gap::Wait { next_ms };
         }
     }
+    d
+}
+
+fn gap_decision_unfloored(i: &GapInput) -> Gap {
     if i.urgent {
         return Gap::Take("urgent");
     }
