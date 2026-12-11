@@ -81,6 +81,14 @@ struct PhoneTabRoot: View {
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { setHeight($0) }
             .phoneChrome(model: model, title: tab == .home ? "MASON" : tab.title, open: openAttention, add: add, improve: improve)
+            .toolbar {
+                if tab == .home {
+                    ToolbarItem(placement: .secondaryAction) {
+                        NavigationLink { PhoneChatsScreen(model: model) } label: { Image(systemName: "bubble.left.and.bubble.right") }
+                            .accessibilityLabel("Chats").accessibilityIdentifier("phone-chats")
+                    }
+                }
+            }
             .navigationDestination(for: Page.self) { page in
                 PhoneDetailScreen(model: model, page: page)
                     .phoneChrome(model: model, title: phoneTitle(page, model: model), open: openAttention, add: add, improve: improve)
@@ -181,6 +189,10 @@ struct PhoneMoreScreen: View {
 
     var body: some View {
         List {
+            NavigationLink { PhoneChatsScreen(model: model) } label: {
+                Label("Chats", systemImage: "bubble.left.and.bubble.right")
+            }
+            .accessibilityIdentifier("more:chats")
             PhoneNavRow(title: "LLM Providers", icon: "gauge", id: "more:usage") { model.phoneTabs.show(.usage) }
             PhoneNavRow(title: "Releases", icon: "shippingbox", id: "more:releases") { model.phoneTabs.show(.releases) }
             PhoneNavRow(title: "Health", icon: "heart.text.square", id: "more:health") { model.phoneTabs.show(.health) }

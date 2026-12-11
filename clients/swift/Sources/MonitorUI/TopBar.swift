@@ -273,15 +273,7 @@ struct BannersView: View {
 
     var body: some View {
         bar
-            .sheet(isPresented: Binding(get: { model.sshKeyProject != nil }, set: { if !$0 { model.closeSSHKeys() } })) {
-                SSHKeySheet(model: model)
-            }
-            .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil && model.instructions == nil && model.newProject == nil }, set: { if !$0 { model.closeOwnerSession() } })) {
-                OwnerSessionSheet(model: model)
-            }
-            .sheet(isPresented: Binding(get: { model.sessionHistoryOpen }, set: { if !$0 { model.sessionHistoryOpen = false } })) {
-                SessionHistoryList(model: model)
-            }
+            .sessionSheets(model: model)
             .sheet(isPresented: Binding(get: { detailRow != nil }, set: { if !$0 { model.notificationDetailKey = nil } })) {
                 if let row = detailRow { detailSheet(row) }
             }

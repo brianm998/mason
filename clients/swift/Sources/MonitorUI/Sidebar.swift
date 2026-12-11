@@ -477,9 +477,11 @@ struct ActiveSessionsPanel: View {
 /// The owner-session dialog (s364, s1661): the chat, then End session and Close.
 struct OwnerSessionSheet: View {
     @Environment(\.theme) var theme
+    @Environment(\.features) var features
     let model: MonitorModel
 
     var body: some View {
+        let fit = ChatSheetFit.frame(for: features)
         VStack(alignment: .leading, spacing: theme.spacing) {
             ChatView(model: model)
             HStack {
@@ -493,7 +495,8 @@ struct OwnerSessionSheet: View {
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 600, minHeight: 520)
+        .frame(minWidth: fit.width, minHeight: fit.height)
+        .frame(maxWidth: fit.width == nil ? .infinity : nil, maxHeight: fit.height == nil ? .infinity : nil)
         .accessibilityIdentifier("owner-session-sheet")
     }
 }
