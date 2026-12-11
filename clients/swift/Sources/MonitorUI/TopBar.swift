@@ -114,13 +114,7 @@ struct TopBar: View {
                 .onChange(of: model.project) { _, _ in model.subscribe?() }
 
                 #if os(macOS)
-                // Desktop only: the iOS app shares this view and offers no way to add a project.
-                if model.canAddProject {
-                    Button { model.openAddProject() } label: { Image(systemName: "plus") }
-                        .buttonStyle(.bordered)
-                        .touchTarget().hint("Add a project").accessibilityIdentifier("add-project")
-                    NewProjectPickerMenu(model: model)
-                }
+                ProjectAddButtons(model: model)
                 #endif
             }
 
@@ -877,3 +871,24 @@ struct ProviderChipView: View {
         .accessibilityIdentifier("topbar-provider:\(chip.name)")
     }
 }
+
+#if os(macOS)
+/// Desktop only: the iOS app shares this bar and offers no way to add a project. Two plain
+/// buttons that carry their names; they keep their size so the provider cards squeeze first.
+struct ProjectAddButtons: View {
+    @Environment(\.openWindow) private var openWindow
+    let model: MonitorModel
+
+    var body: some View {
+        if model.canAddProject {
+            Button(NewProjectWords.addExistingButton) { model.openAddProject() }
+                .buttonStyle(.bordered).fixedSize()
+                .touchTarget().hint("Add a project that already exists").accessibilityIdentifier("add-project")
+            Button(NewProjectWords.newProjectButton) { openWindow(id: NewProjectWindowID) }
+                .buttonStyle(.bordered).fixedSize()
+                .disabled(!model.canStartNewProject)
+                .touchTarget().hint("Start a project from nothing").accessibilityIdentifier("new-project")
+        }
+    }
+}
+#endif
