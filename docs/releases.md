@@ -83,7 +83,7 @@ A build run goes through eight steps, in order: `releasable`, `gate`, `version`,
 | `releasable` | checks the train names no public destination and every secret it lists exists | public destination, secret missing | `failed-before-upload` | none exist yet; number spent |
 | `gate` | requires the base not red, the local base equal to the remote's, no build of the train running, and green CI on the sha (an owner override is logged with its reason) | any of them | `failed-before-upload` | none exist yet; number spent |
 | `version` | decides the version, allocates the build number | rule cannot decide | `failed-before-upload` | none exist yet; number spent |
-| `bump` | edits version and build files and lands the commit on the base (skipped on `tag-only`) | edit fails, the base moved first | `failed-before-upload` | removed (if created) |
+| `bump` | edits version and build files and lands the commit on the base (skipped on `tag-only`); a build whose files already hold its values makes no commit and the tag goes on the base | edit fails, the base moved first | `failed-before-upload` | removed (if created) |
 | `push` | creates the draft (MASON creates it; workflows only upload), then pushes the tag | draft not created, push rejected | `failed-before-upload` | removed |
 | `build` | CI builds artifacts from the tag | a job fails before any upload | `failed-before-upload` | removed |
 | `build` | same | a job fails after an upload started | `failed-after-upload` | stay, draft failed |
