@@ -173,7 +173,7 @@ public final class MainThreadWatchdog: @unchecked Sendable {
     public init(
         clock: @escaping @Sendable () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1e6 },
         post: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
-        appState: @escaping @Sendable () -> AppVisibility = MainThreadWatchdog.currentAppVisibility
+        appState: @escaping @Sendable () -> AppVisibility = { MainThreadWatchdog.currentAppVisibility() }
     ) {
         self.clock = clock
         self.post = post
