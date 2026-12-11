@@ -1255,6 +1255,11 @@ public final class MonitorModel {
     /// The Active sessions panel's History entry: the ended sessions.
     public func showSessionHistory() {
         sessionHistoryOpen = true
+        loadSessionHistory()
+    }
+
+    /// Fetch the ended sessions without opening the history sheet (the phone's Chats screen).
+    public func loadSessionHistory() {
         raw("GET", "/sessions?state=all", id: "osession-history")
     }
 
