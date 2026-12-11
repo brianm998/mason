@@ -263,6 +263,7 @@ fn file_fix(c: &Ctx, test: &str, base: &str, body: &str) -> Option<basecheck::Fi
         "exhausted",
         base,
         &[test.to_string()],
+        1,
         &c.step.name,
         "(the step's command)",
         body,
@@ -270,6 +271,7 @@ fn file_fix(c: &Ctx, test: &str, base: &str, body: &str) -> Option<basecheck::Fi
         return Some(f);
     }
     basecheck::note_filed(
+        &c.d,
         &basecheck::storm_key(c.project_id, "exhausted", base),
         &[test.to_string()],
     );
@@ -564,7 +566,7 @@ fn check_at_base(
                 let fix = if basecheck::has_evidence(&tail) {
                     file_fix(c, &basecheck::fix_name(scope, t), &base, &body)
                 } else {
-                    basecheck::no_evidence(&c.project.id, &base, std::slice::from_ref(t));
+                    basecheck::no_evidence(&c.d, &c.project.id, &base, std::slice::from_ref(t));
                     None
                 };
                 if let Some(f) = &fix {

@@ -64,7 +64,7 @@ fn twenty_failures_at_one_base_are_one_task_listing_them_all() {
     for n in &names {
         assert!(filed[0].body.contains(n.as_str()));
     }
-    assert!(filer_alerts()
+    assert!(filer_alerts(&d)
         .iter()
         .any(|a| a.2.contains("merged into one task")));
 }
@@ -94,7 +94,7 @@ fn no_kept_output_means_no_task_and_one_attention_line() {
     record_red(&d, "tests", &seen(&d, "aaaaaaaaaa03", tail), &names);
     record_red(&d, "tests", &seen(&d, "aaaaaaaaaa03", tail), &names);
     assert!(tasks(&d).iter().all(|t| !t.title.contains("lonely")));
-    let lines = filer_alerts()
+    let lines = filer_alerts(&d)
         .into_iter()
         .filter(|a| a.2.contains("lonely::case"))
         .count();

@@ -417,18 +417,22 @@ pub struct Seen<'a> {
     pub follows: Option<u64>,
 }
 
-/// Automatic filings of the known-red filers within the last hour, as `(key, test, at_ms)`,
-/// for the storm brake (task 2358). The key is project, filer and base.
-static RECENT_FILINGS: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
-/// Lines for the attention list: `(key, kind, text, at_ms)`. Each exists for a day.
-static FILER_NOTES: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new());
+/// What the known-red filers remember for the storm brake and the attention list (task 2358).
+#[derive(Default)]
+pub struct FilerState {
+    /// One entry per automatic filing in the last hour: `(key, tests, at_ms)`. The key is
+    /// project, filer and base.
+    recent: Mutex<Vec<(String, Vec<String>, u64)>>,
+    /// Lines for the attention list: `(key, kind, text, at_ms)`. Each exists for a day.
+    notes: Mutex<Vec<(String, String, String, u64)>>,
+}
 const HOUR_MS: u64 = 3_600_000;
 const NOTE_MS: u64 = 24 * HOUR_MS;
 
 /// Raise one attention line about the filer, once per key.
-pub(crate) fn filer_note(key: &str, kind: &str, text: &str) {
+pub(crate) fn filer_note(d: &crate::daemon::Daemon, key: &str, kind: &str, text: &str) {
     let now = crate::daemon::now_ms();
-    let mut n = FILER_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = d.filer.notes.lock().unwrap_or_else(|e| e.into_inner());
     n.retain(|x| now.saturating_sub(x.3) < NOTE_MS);
     if !n.iter().any(|x| x.0 == key) {
         n.push((key.to_string(), kind.to_string(), text.to_string(), now));
@@ -436,9 +440,10 @@ pub(crate) fn filer_note(key: &str, kind: &str, text: &str) {
 }
 
 /// The filer's attention lines that are still current, as `(key, kind, text)`.
-pub fn filer_alerts() -> Vec<(String, String, String)> {
+pub fn filer_alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     let now = crate::daemon::now_ms();
-    FILER_NOTES
+    d.filer
+        .notes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -464,9 +469,10 @@ pub(crate) fn has_evidence(log_tail: &str) -> bool {
 }
 
 /// Say a known-red task was not filed for want of output: logged, and one attention line.
-pub(crate) fn no_evidence(project: &str, base: &str, tests: &[String]) {
+pub(crate) fn no_evidence(d: &crate::daemon::Daemon, project: &str, base: &str, tests: &[String]) {
     tracing::warn!(project, base, tests = ?tests, "no known-red task filed: no failing output kept");
     filer_note(
+        d,
         &format!("knownred-no-output:{project}:{base}"),
         "needs_you",
         &format!(
@@ -477,8 +483,8 @@ pub(crate) fn no_evidence(project: &str, base: &str, tests: &[String]) {
     );
 }
 
-fn recent_for(key: &str, now: u64) -> Vec<String> {
-    let mut r = RECENT_FILINGS.lock().unwrap_or_else(|e| e.into_inner());
+fn recent_for(d: &crate::daemon::Daemon, key: &str, now: u64) -> Vec<Vec<String>> {
+    let mut r = d.filer.recent.lock().unwrap_or_else(|e| e.into_inner());
     r.retain(|x| now.saturating_sub(x.2) < HOUR_MS);
     r.iter()
         .filter(|x| x.0 == key)
@@ -486,12 +492,14 @@ fn recent_for(key: &str, now: u64) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn note_filed(key: &str, tests: &[String]) {
+/// One automatic filing of `tests` was made (or joined to a storm task).
+pub(crate) fn note_filed(d: &crate::daemon::Daemon, key: &str, tests: &[String]) {
     let now = crate::daemon::now_ms();
-    let mut r = RECENT_FILINGS.lock().unwrap_or_else(|e| e.into_inner());
-    for t in tests {
-        r.push((key.to_string(), t.clone(), now));
-    }
+    d.filer
+        .recent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((key.to_string(), tests.to_vec(), now));
 }
 
 pub(crate) fn storm_key(project: ProjectId, filer: &str, base: &str) -> String {
@@ -510,17 +518,19 @@ pub(crate) fn storm_task(
     filer: &str,
     base: &str,
     tests: &[String],
+    filings: usize,
     step: &str,
     cmd: &str,
     log_tail: &str,
 ) -> Option<Fix> {
     let key = storm_key(project, filer, base);
     let now = crate::daemon::now_ms();
-    let earlier = recent_for(&key, now);
+    let earlier_filings = recent_for(d, &key, now);
     let limit = d.cfg.filer_storm_limit;
-    if earlier.len() + tests.len() <= limit {
+    if earlier_filings.len() + filings <= limit {
         return None;
     }
+    let earlier: Vec<String> = earlier_filings.into_iter().flatten().collect();
     let marker = format!("<!-- known-red-storm:{key} -->");
     let open = d.world().ok().and_then(|w| {
         w.tasks
@@ -530,7 +540,7 @@ pub(crate) fn storm_task(
             .min()
     });
     if let Some(n) = open {
-        note_filed(&key, tests);
+        note_filed(d, &key, tests);
         return Some(Fix::Task(n));
     }
     let mut all: Vec<String> = earlier;
@@ -567,8 +577,9 @@ pub(crate) fn storm_task(
             not_before: None,
         })
         .ok()?;
-    note_filed(&key, tests);
+    note_filed(d, &key, tests);
     filer_note(
+        d,
         &format!("knownred-storm:{key}"),
         "needs_you",
         &format!(
@@ -697,7 +708,7 @@ fn file_group(
         }
     }
     if !has_evidence(s.log_tail) {
-        no_evidence(s.project_name, s.base, tests);
+        no_evidence(d, s.project_name, s.base, tests);
         return None;
     }
     if let Some(f) = storm_task(
@@ -707,13 +718,14 @@ fn file_group(
         "basecheck",
         s.base,
         tests,
+        1,
         s.step,
         s.cmd,
         s.log_tail,
     ) {
         return Some(f);
     }
-    note_filed(&storm_key(s.project, "basecheck", s.base), tests);
+    note_filed(d, &storm_key(s.project, "basecheck", s.base), tests);
     let found = if s.task == 0 {
         "a run over the base".to_string()
     } else {
@@ -936,6 +948,7 @@ pub fn record_red(
                 "basecheck",
                 s.base,
                 &all,
+                groups.len(),
                 s.step,
                 s.cmd,
                 s.log_tail,
