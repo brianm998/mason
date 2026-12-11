@@ -39,7 +39,7 @@ category = "landing"
 
 [suite.full]
 command = "echo RAN-FULL >> $EV; echo 'test full ... ok'"
-rerun = "echo RAN-FILTERED >> $EV; echo 'test filtered ... ok'"
+rerun = "echo RAN-FILTERED {tests} >> $EV; echo 'test filtered ... ok'"
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -95,11 +95,11 @@ fn run(filters: &[&str]) -> Vec<String> {
 #[test]
 fn a_filter_that_names_no_test_never_starts_the_filtered_run() {
     let ev = run(&["no_such_test", "s0001"]);
-    assert!(!ev.iter().any(|e| e == "RAN-FILTERED"), "{ev:?}");
+    assert!(!ev.iter().any(|e| e.starts_with("RAN-FILTERED")), "{ev:?}");
 }
 
 #[test]
 fn a_filter_that_names_a_test_still_runs() {
     let ev = run(&["real_one"]);
-    assert!(ev.iter().any(|e| e == "RAN-FILTERED"), "{ev:?}");
+    assert!(ev.iter().any(|e| e.starts_with("RAN-FILTERED")), "{ev:?}");
 }
