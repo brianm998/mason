@@ -475,13 +475,18 @@ jobs:
           set -euxo pipefail
           bash scripts/package/apt-update.sh
           sudo apt-get install -y ./dist/mason-monitor_*.deb
-          dpkg -L mason-monitor | head -40
-          launcher=$(dpkg -L mason-monitor | grep -E '/bin/[^/]+$' | head -1)
+          # No producer is piped into head: under pipefail head closing early fails the step
+          # (run 48718391692).
+          files=$(mktemp)
+          dpkg -L mason-monitor > "$files"
+          head -40 "$files"
+          launcher=$(grep -m1 -E '/bin/[^/]+$' "$files")
           test -x "$launcher"
           # jpackage strips the java launcher from the runtime (jlink --strip-native-commands);
           # the shipped runtime is identified by libjvm.
           root=$(dirname "$(dirname "$launcher")")
-          find "$root/lib/runtime" -maxdepth 3 | head -40
+          find "$root/lib/runtime" -maxdepth 3 > "$files.runtime"
+          head -40 "$files.runtime"
           test -e "$root/lib/runtime/lib/server/libjvm.so"
           dpkg -L mason-monitor | grep -E '\.desktop$'
           sudo dpkg -r mason-monitor
