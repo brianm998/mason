@@ -73,6 +73,18 @@ jobs:
               exit 1
             fi
           fi
+      # A set-but-broken key fails here, even in a dry run, not at the last job.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: MINISIGN_SECRET_KEY is a usable minisign key
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if [ -n "$MINISIGN_SECRET_KEY" ]; then
+            sudo apt-get update
+            sudo apt-get install -y minisign
+            bash scripts/package/check-minisign-key.sh --sign
+          fi
 
   # Fails the whole run early when the tag is malformed or differs from Cargo.toml.
   version:
@@ -175,7 +187,7 @@ jobs:
       - name: Install the .deb and run it
         run: |
           set -euxo pipefail
-          sudo apt-get update
+          bash scripts/package/apt-update.sh
           sudo apt-get install -y ./dist/mason_*.deb
           mason --version
           masond --version
@@ -453,7 +465,7 @@ jobs:
         with: { name: compose-deb, path: dist }
       - run: |
           set -euxo pipefail
-          sudo apt-get update
+          bash scripts/package/apt-update.sh
           sudo apt-get install -y ./dist/mason-monitor_*.deb
           dpkg -L mason-monitor | head -40
           launcher=$(dpkg -L mason-monitor | grep -E '/bin/[^/]+$' | head -1)
@@ -680,7 +692,7 @@ jobs:
           elif [ -z "$MINISIGN_SECRET_KEY" ]; then
             echo "::warning::MINISIGN_SECRET_KEY is not set: SHA256SUMS is NOT signed (dry run)"
           else
-            sudo apt-get update
+            bash scripts/package/apt-update.sh
             sudo apt-get install -y minisign
             key="$RUNNER_TEMP/minisign.key"
             umask 077
