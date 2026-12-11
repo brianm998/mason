@@ -517,6 +517,7 @@ struct TaskDetailPage: View {
 
     @ViewBuilder func content(_ d: TaskDetailView, loading: Bool = false) -> some View {
         let r = d.row
+        let ctl = OwnerAction.controls(d)
         VStack(alignment: .leading, spacing: theme.spacingLarge) {
             let header = compact
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing))
@@ -541,7 +542,7 @@ struct TaskDetailPage: View {
                 if !r.whyWaiting.isEmpty {
                     HStack(spacing: theme.spacing) {
                         if r.hasWait { WaitBadge(cause: r.wait.cause) }
-                        LinkedText(model: model, text: r.whyWaiting).accessibilityIdentifier("detail:why-waiting")
+                        LinkedText(model: model, text: OwnerAction.summaryText(r.whyWaiting, detail: d)).accessibilityIdentifier("detail:why-waiting")
                     }
                     if r.hasWait {
                         ForEach(Array(QueueWait.chain(r.wait, task: r.key).enumerated()), id: \.offset) { i, line in
@@ -553,12 +554,14 @@ struct TaskDetailPage: View {
                 if r.issue != 0 || !d.ciLinks.isEmpty {
                     CiLinksLine(links: d.ciLinks, issue: r.issue, issueURL: r.issueURL)
                 }
-                Text(Format.cpuTaskLine(permille: d.cpuPermille)).font(theme.body()).foregroundStyle(theme.muted)
-                    .accessibilityIdentifier("cpu")
-                if let on = Hosts.runningOn(d.runningOn, now: model.daemonNow(), known: !(model.home?.hosts.isEmpty ?? true)) {
+                if ctl.cpu {
+                    Text(Format.cpuTaskLine(permille: d.cpuPermille)).font(theme.body()).foregroundStyle(theme.muted)
+                        .accessibilityIdentifier("cpu")
+                }
+                if ctl.runsOn, let on = Hosts.runningOn(d.runningOn, now: model.daemonNow(), known: !(model.home?.hosts.isEmpty ?? true)) {
                     RunningOnLine(model: model, text: on, runs: d.runningOn)
                 }
-                PlacementControl(model: model, scope: .task(r.id))
+                if ctl.runsOn { PlacementControl(model: model, scope: .task(r.id)) }
                 if r.testImmune {
                     Text("Immune to testing: no tests run for it through landing (lint and the build still do). The full run is owed.")
                         .font(theme.small()).foregroundStyle(theme.slow)
@@ -579,14 +582,16 @@ struct TaskDetailPage: View {
             let progressRow = compact
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacingSmall))
                 : AnyLayout(HStackLayout(spacing: theme.spacing))
-            progressRow {
-                LiveProgress(live: model.progress.detail, fallback: r.progress) {
-                    ProgressCells(clock: model.live, cells: $0, slow: r.slow)
+            if ctl.stepSquares {
+                progressRow {
+                    LiveProgress(live: model.progress.detail, fallback: r.progress) {
+                        ProgressCells(clock: model.live, cells: $0, slow: r.slow)
+                    }
+                    if !r.typical.isEmpty { Text(r.typical).font(theme.small()).foregroundStyle(theme.muted) }
                 }
-                if !r.typical.isEmpty { Text(r.typical).font(theme.small()).foregroundStyle(theme.muted) }
-            }
-            LiveProgress(live: model.progress.detail, fallback: r.progress) { cells in
-                if let c = cells.running { ProgressDetail(model: model, cell: c) }
+                LiveProgress(live: model.progress.detail, fallback: r.progress) { cells in
+                    if let c = cells.running { ProgressDetail(model: model, cell: c) }
+                }
             }
 
             let failedPage: FailedPage? = r.state == "failed"
@@ -605,7 +610,7 @@ struct TaskDetailPage: View {
                     .font(theme.body()).foregroundStyle(theme.attention)
                     .accessibilityIdentifier("detail:diagnosing")
             }
-            ActionButtons(model: model, row: r, hasApprovalView: d.hasApproval, failedPage: failedPage)
+            ActionButtons(model: model, row: r, hasApprovalView: d.hasApproval, failedPage: failedPage, skipAllTesting: ctl.skipAllTesting)
             if !compact { AddToReleasePlanButton(model: model, task: r.id) }
             if loading {
                 Text("Loading details…").font(theme.body()).foregroundStyle(theme.muted)
@@ -667,7 +672,7 @@ struct TaskDetailPage: View {
                     }
                 }
             }
-            section("Steps", theme: theme) {
+            if ctl.steps { section("Steps", theme: theme) {
                 ForEach(d.steps, id: \.run) { s in
                     let stepRow = compact
                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
@@ -696,7 +701,7 @@ struct TaskDetailPage: View {
                             .padding(.leading, theme.spacingLarge)
                     }
                 }
-            }
+            } }
 
             if !d.closing.isEmpty {
                 section("Tests", theme: theme) { LinkedText(model: model, text: d.closing).accessibilityIdentifier("detail:closing") }
@@ -728,6 +733,9 @@ struct TaskDetailPage: View {
             }
             if !d.plan.isEmpty || d.hasPlanView {
                 section("Plan", theme: theme) { PlanSection(model: model, detail: d) }
+            }
+            if OwnerAction.isOwnerAction(d) {
+                OwnerActionChecklist(model: model, task: r.id, detail: d)
             }
             if !d.body.isEmpty {
                 section("Task", theme: theme) { LinkedText(model: model, text: d.body, selectable: true).accessibilityIdentifier("detail:body") }

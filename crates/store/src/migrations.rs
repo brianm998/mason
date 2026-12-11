@@ -1340,9 +1340,52 @@ const STEPS: &[&str] = &[
          at        INTEGER NOT NULL
      );
      CREATE INDEX wait_history_resource ON wait_history(project, resource, id);",
+    // Timing history for the slowdown detector (task 2268, decision 2070). `timing_samples`
+    // holds one row per recorded value (a run time, a wait, a CPU share), written as the timing
+    // tables are, or by the daily pass with a `src` so a value read twice is kept once; rows
+    // older than 30 days are pruned. `timing_rollups` keeps one row per day, project, series and
+    // key, and is never pruned. `change_log` notes changes the event log does not hold (project
+    // reloads, placement-mode changes), as candidate causes. Additive.
+    "CREATE TABLE timing_samples (
+         id      INTEGER PRIMARY KEY AUTOINCREMENT,
+         src     TEXT UNIQUE,
+         at      INTEGER NOT NULL,
+         project TEXT NOT NULL,
+         series  TEXT NOT NULL,
+         key     TEXT NOT NULL,
+         value   INTEGER NOT NULL
+     );
+     CREATE INDEX timing_samples_at ON timing_samples(at);
+     CREATE TABLE timing_rollups (
+         day       INTEGER NOT NULL,
+         project   TEXT NOT NULL,
+         series    TEXT NOT NULL,
+         key       TEXT NOT NULL,
+         n         INTEGER NOT NULL,
+         median_ms INTEGER NOT NULL,
+         p90_ms    INTEGER NOT NULL,
+         sum_ms    INTEGER NOT NULL,
+         PRIMARY KEY (day, project, series, key)
+     );
+     CREATE TABLE change_log (
+         id   INTEGER PRIMARY KEY AUTOINCREMENT,
+         at   INTEGER NOT NULL,
+         kind TEXT NOT NULL,
+         what TEXT NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
+
+/// The index of the first step whose text contains `text`: the version a database has just
+/// before that step runs. For tests that build a database from before one step, wherever later
+/// steps are appended.
+pub fn step_containing(text: &str) -> Option<u32> {
+    STEPS
+        .iter()
+        .position(|s| s.contains(text))
+        .map(|i| i as u32)
+}
 
 /// FNV-1a 64-bit hash of every step's text, in order: what `crates/store/migrations.lock`
 /// records, so a test can tell an edited, reordered or mid-list step from an appended one.

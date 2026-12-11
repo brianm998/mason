@@ -21,6 +21,7 @@ pub mod owner_sessions;
 pub mod owner_steps;
 mod releases;
 pub mod takeovers;
+pub mod timings;
 
 use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};
@@ -1923,6 +1924,8 @@ impl Store {
                 "INSERT INTO suite_times(project, suite, phase, ms, at_ms) VALUES (?1,?2,?3,?4,?5)",
                 params![p, s, ph, ms as i64, now_ms as i64],
             )?;
+            // Task 2268: kept as a timing sample too, past the ten kept here.
+            timings::insert_sample(c, now_ms, &p, "suite_phase", &format!("{s}/{ph}"), ms)?;
             c.execute(
                 "DELETE FROM suite_times WHERE project = ?1 AND suite = ?2 AND phase = ?3 AND rowid NOT IN \
                  (SELECT rowid FROM suite_times WHERE project = ?1 AND suite = ?2 AND phase = ?3 \
@@ -1954,6 +1957,11 @@ impl Store {
                  VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 params![p, s, h, ms as i64, wait_ms as i64, hit as i64, now_ms as i64],
             )?;
+            // Task 2268: the run time per suite and host, and GitHub's pickup delay.
+            timings::insert_sample(c, now_ms, &p, "suite_run", &format!("{s}@{h}"), ms)?;
+            if h == "github" {
+                timings::insert_sample(c, now_ms, &p, "pickup", &s, wait_ms)?;
+            }
             c.execute(
                 "DELETE FROM placement_times WHERE project = ?1 AND suite = ?2 AND host = ?3 AND rowid NOT IN \
                  (SELECT rowid FROM placement_times WHERE project = ?1 AND suite = ?2 AND host = ?3 \
@@ -5499,6 +5507,8 @@ impl Store {
                 "INSERT INTO wait_history(project, resource, waited_ms, at) VALUES (?1,?2,?3,?4)",
                 params![project, resource, waited_ms as i64, at_ms as i64],
             )?;
+            // Task 2268: kept as a timing sample too, past the 200 kept here.
+            timings::insert_sample(c, at_ms, &project, "wait", &resource, waited_ms)?;
             // Keep the newest 200 per resource: the usual wait follows recent conditions.
             c.execute(
                 "DELETE FROM wait_history WHERE project = ?1 AND resource = ?2 AND id NOT IN \

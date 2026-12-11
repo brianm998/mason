@@ -914,7 +914,8 @@ fn usage_parts_of_one_attempt_sum_and_a_replayed_part_does_not_double() {
     let (_d2, p2) = db();
     {
         let mut c = Connection::open(&p2).unwrap();
-        migrations::migrate_to(&mut c, migrations::SCHEMA_VERSION - 2).unwrap();
+        let before = migrations::step_containing("CREATE TABLE usage_run_parts").unwrap();
+        migrations::migrate_to(&mut c, before).unwrap();
         c.execute(
             "INSERT INTO usage_runs(attempt, task, project, step, account, cost_usd, at) \
              VALUES ('t9r4', 9, 'demo', 'develop', 'prepaid', 0.5, 5)",

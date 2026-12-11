@@ -505,6 +505,8 @@ public final class MonitorModel {
     public var sessionHistoryOpen = false
     public var chatStepRunning: UInt64?
     public var chatOpenError: String?
+    /// The daemon's refusal of a Done tick, by "task:item" (#2251).
+    public var ownerActionErrors: [String: String] = [:]
     /// The wand's Review tab (#2082): nil while the popup is closed.
     public var reviewPopup: ReviewPopup?
     /// The step selected in the pipeline editor (for its inspector).
@@ -1297,6 +1299,7 @@ public final class MonitorModel {
 
     func handleChat(result r: Mason_V1_CommandResult) {
         handleReview(result: r)
+        handleOwnerAction(result: r)
         if r.id == "osession-choices", r.ok { chatChoices = ChatChoices(json: r.json) }
         if r.id == "osession-history" { sessionHistory = r.ok ? SessionHistoryEntry.ended(json: r.json) : [] }
         if r.id.hasPrefix("osession:"), r.ok {

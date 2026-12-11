@@ -116,6 +116,16 @@ pub fn parse_cfg(id: &str, doc: &DocumentMut) -> Result<Cfg, String> {
                 "no_result_rate" => cfg.th.no_result_rate = flt()?,
                 "wait_share" => cfg.th.wait_share = flt()?,
                 "landing_idle_ms" => cfg.th.landing_idle_ms = int()?,
+                // Task 2268 (decision 2070): a rise above this share (0.3 is 30%)...
+                "slowdown_rise" => {
+                    cfg.th.slowdown_rise = v
+                        .as_float()
+                        .or_else(|| v.as_integer().map(|n| n as f64))
+                        .filter(|n| *n > 0.0 && *n <= 10.0)
+                        .ok_or_else(|| format!("{at} must be a number above 0, at most 10"))?
+                }
+                // ...and of at least this many milliseconds.
+                "slowdown_min_ms" => cfg.th.slowdown_min_ms = int()?,
                 other => return Err(format!("{id}: unknown key `[introspect] {other}`")),
             }
         }
@@ -896,6 +906,12 @@ pub fn cycle(d: &Arc<Daemon>) -> Value {
             }
         }
     }
+    // Timing history and slowdowns (task 2268).
+    let timing = crate::timings::pass(d, now);
+    found_total += timing.found;
+    filed.extend(timing.filed.iter().copied());
+    skipped += timing.skipped;
+    refused.extend(timing.refused.iter().cloned());
     // Agents' failed tool calls, across every project's tasks (task 2273).
     let (tool_filed, tool_known, tool_refused) = crate::toolerrors::pass(d, now);
     found_total += (tool_filed.len() + tool_refused.len()) as u64 + tool_known;
@@ -1084,6 +1100,10 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                 // The fix's own landing attempt is stamped in the same millisecond
                 // as the Landed event; it is no evidence about the fix.
                 after_stats.attempts.retain(|a| a.at > landed_at);
+                if f.metric == "duration_median_ms" {
+                    after_stats.durations =
+                        crate::timings::durations(d, &f, landed_at.saturating_add(1), now);
+                }
                 if f.metric == "tool_error_tasks_per_day" {
                     crate::toolerrors::after_fix(d, &mut after_stats, &f.subject, landed_at, now);
                 }

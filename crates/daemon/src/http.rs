@@ -2802,9 +2802,21 @@ async fn notices_list(
 async fn project_reload(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
     let pid = project_of(&d, &name)?;
     let d2 = d.clone();
+    let what = name.clone();
     let r = d
         .pool
-        .run(move || d2.reload_definition(pid))
+        .run(move || {
+            let r = d2.reload_definition(pid);
+            // A candidate cause for the slowdown detector (task 2268).
+            if let crate::defs::Reload::Applied { hash, .. } = &r {
+                let _ = d2.store.note_change(
+                    crate::daemon::now_ms(),
+                    "project_reload",
+                    &format!("{what}: definition {hash}"),
+                );
+            }
+            r
+        })
         .await
         .map_err(pool_err)?;
     Ok(Json(match r {
@@ -5581,9 +5593,22 @@ async fn remote_set(
     let d2 = d.clone();
     let r = d
         .pool
-        .run(move || match project {
-            Some(p) => crate::place::set_project_mode(&d2, &p, to),
-            None => crate::place::set_global(&d2, to, &who),
+        .run(move || {
+            let what = format!(
+                "{} to {to:?}",
+                project.as_deref().unwrap_or("every project")
+            );
+            let r = match project {
+                Some(p) => crate::place::set_project_mode(&d2, &p, to),
+                None => crate::place::set_global(&d2, to, &who),
+            };
+            // A candidate cause for the slowdown detector (task 2268).
+            if r.is_ok() {
+                let _ = d2
+                    .store
+                    .note_change(crate::daemon::now_ms(), "placement_mode", &what);
+            }
+            r
         })
         .await
         .map_err(pool_err)?;
