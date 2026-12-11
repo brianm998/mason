@@ -1119,7 +1119,15 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                 })
                 .filter(|_| f.before_n > 0 || f.before_den > 0.0);
                 let after = measure(&f.metric, &after_stats);
-                let v = verdict(before, after, min);
+                // A duration is judged against the baseline from before it regressed, stored
+                // on the finding (task 2269); a rate, and a duration with no baseline, keep
+                // the halving rule.
+                let v = match mason_core::introspect::baseline_of(&f.source_keys) {
+                    Some(base) if mason_core::introspect::is_duration_metric(&f.metric) => {
+                        mason_core::introspect::duration_verdict(before, base, after, min)
+                    }
+                    _ => verdict(before, after, min),
+                };
                 if matches!(v, Verdict::Pending { .. }) {
                     continue;
                 }
@@ -1137,7 +1145,24 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                         json!({"finding": f.id, "task": f.task, "verdict": v.name(), "text": text});
                     // A fix that did not help is followed by a proposal to revert it or try
                     // another, with the numbers (task 2102). The owner approves it as any other.
-                    if let Verdict::DidntHelp { before, after } = v {
+                    let revert = match v {
+                        Verdict::DidntHelp { before, after }
+                        | Verdict::NoChange { before, after, .. } => Some((before, after)),
+                        _ => None,
+                    };
+                    if let Verdict::Partial {
+                        after, baseline, ..
+                    } = v
+                    {
+                        let mut closed = f.clone();
+                        (closed.after_num, closed.after_den, closed.after_n) = (a.num, a.den, a.n);
+                        match remaining_gap(d, &closed, baseline, after, &text) {
+                            Ok(Some(t)) => line["remaining_finding"] = json!(t.0),
+                            Ok(None) => {}
+                            Err(why) => line["remaining_refused"] = json!(why),
+                        }
+                    }
+                    if let Some((before, after)) = revert {
                         let mut closed = f.clone();
                         (closed.after_num, closed.after_den, closed.after_n) = (a.num, a.den, a.n);
                         match crate::learning::file_revert(d, &closed, before, after, &text) {
@@ -1155,6 +1180,58 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
         d.poke();
     }
     out
+}
+
+/// A partly recovered duration: a new `slowdown` finding for the gap that is left, citing the
+/// finding it closes and the task that landed (task 2269). It keeps the original baseline.
+fn remaining_gap(
+    d: &Arc<Daemon>,
+    closed: &FindingRow,
+    baseline: f64,
+    after: f64,
+    text: &str,
+) -> Result<Option<TaskId>, String> {
+    let mut title = format!("Slowdown remains after #{}: {}", closed.task, closed.title);
+    if title.chars().count() > 120 {
+        title = title.chars().take(117).collect::<String>() + "...";
+    }
+    let body = format!(
+        "Task #{task} landed a fix for finding #{id} (\"{old}\") and the median recovered in part: {text}.\n\n\
+         **Baseline** (before the slowdown started): {baseline:.0} ms. **Now:** {after:.0} ms over {n} values since the fix landed. \
+         **Remaining gap:** {gap:.0} ms.\n\n\
+         Find what still holds `{subject}` above its baseline. The first finding is closed as `partial`; this one cites it and the landed task.",
+        task = closed.task,
+        id = closed.id,
+        old = closed.title,
+        n = closed.after_n,
+        gap = after - baseline,
+        subject = closed.subject,
+    );
+    file_finding(
+        d,
+        Finding {
+            rule: closed.rule.clone(),
+            subject: closed.subject.clone(),
+            project: closed.project.clone(),
+            title,
+            body,
+            evidence: format!(
+                "finding #{} closed partial after task #{}: crates/daemon/src/timings.rs",
+                closed.id, closed.task
+            ),
+            metric: closed.metric.clone(),
+            category: String::new(),
+            before: Some(Measure {
+                num: after,
+                den: 1.0,
+                n: closed.after_n,
+            }),
+            impact: mason_core::introspect::estimate("slowdown").0,
+            cost: mason_core::introspect::estimate("slowdown").1,
+            source_keys: vec![mason_core::introspect::baseline_key(baseline)],
+        },
+        &Stats::default(),
+    )
 }
 
 // ---- the pipeline review ------------------------------------------------------------------

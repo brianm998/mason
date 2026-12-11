@@ -386,7 +386,14 @@ pub fn pass(d: &Arc<Daemon>, now: u64) -> Pass {
                 .filter(same)
                 .max_by_key(|r| r.id)
                 .is_some_and(|r| r.verdict == "didnt_help");
-            if didnt_help || closed.iter().filter(same).any(|r| r.landed_at > s.start) {
+            // `no_change` (task 2269) does not block: the slowdown is still there and its
+            // investigation may be started again.
+            if didnt_help
+                || closed
+                    .iter()
+                    .filter(same)
+                    .any(|r| r.landed_at > s.start && r.verdict != "no_change")
+            {
                 p.skipped += 1;
                 continue;
             }

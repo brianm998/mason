@@ -22,7 +22,7 @@ pub struct FindingRow {
     pub before_den: f64,
     pub before_n: u64,
     pub at: u64,
-    /// `` (still open), `worked`, `didnt_help` or `unmeasured`. `pending` is never stored.
+    /// `` (still open), `worked`, `didnt_help`, `recovered`, `partial`, `no_change` or `unmeasured`. `pending` is never stored.
     pub verdict: String,
     pub verdict_text: String,
     pub after_num: f64,
