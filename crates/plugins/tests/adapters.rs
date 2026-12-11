@@ -74,7 +74,7 @@ fn a_plugin_host_passes_host_kit() {
     assert_eq!(host_kit(&h, &s), Vec::<String>::new());
     // An error code maps to its kind.
     assert_eq!(h.pr_status(77).unwrap_err().kind, ErrorKind::NotFound);
-    assert!(h.merge_pr(77).is_err());
+    assert!(h.merge_pr(77, "0").is_err());
 }
 
 #[test]

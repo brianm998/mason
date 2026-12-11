@@ -2002,6 +2002,26 @@ impl Chase {
     }
 }
 
+/// The note of a batch that was not promoted because the worktree changed after the verdict.
+fn tampered_note(expected: &str, found: &str, dirty: &[String]) -> String {
+    let mut parts = vec![];
+    if expected != found {
+        parts.push(format!(
+            "HEAD is {found}, not the verified {expected} (an extra commit was made in the integration worktree)"
+        ));
+    }
+    if !dirty.is_empty() {
+        parts.push(format!(
+            "uncommitted changes in the integration worktree: {}",
+            dirty.join(", ")
+        ));
+    }
+    format!(
+        "nothing landed: after verification {}; a suite or script changed the tree, so nobody is blamed automatically",
+        parts.join("; ")
+    )
+}
+
 fn base_busy_note(max_fold: u32) -> String {
     format!("the base moved more than {max_fold} times while landing")
 }
@@ -4459,6 +4479,14 @@ impl Runner {
                     base_busy = Some(base_busy_note(self.cfg.max_fold));
                     break Err(base_busy_note(self.cfg.max_fold));
                 }
+                Ok(Ok(Finish::Tampered {
+                    expected,
+                    found,
+                    dirty,
+                })) => {
+                    // A suite did it, not necessarily a task: nobody is blamed, the owner sees it.
+                    break Err(tampered_note(&expected, &found, &dirty));
+                }
                 Ok(Ok(Finish::LocalBaseCheckedOut(path))) => {
                     break Err(format!(
                     "the base branch is checked out at {}; use a remote, or the local-only mode",
@@ -5149,6 +5177,9 @@ impl Runner {
         if self.superseded().is_some() {
             return green();
         }
+        // The commit this verification judges: what CI and the pull request are given, whatever
+        // a suite does to the worktree afterwards (#2375).
+        let head0 = git::rev_parse(wt, "HEAD").ok();
         // The lint tier runs first (s691): it takes seconds and names the files, where a red
         // found after the batch suite cost 15-25 min and then a bisect of the whole suite.
         // A half of a split of a CI red is judged by the CI jobs that were red, and nothing else:
@@ -5213,9 +5244,15 @@ impl Runner {
         }
         r.notes.extend(l.notes);
         let outside = if self.cfg.mode.uses_candidate_ref() {
-            self.ci_verify(wt)
+            head0
+                .as_deref()
+                .ok_or_else(|| "the worktree has no HEAD".to_string())
+                .and_then(|h| self.ci_verify(wt, h))
         } else if self.cfg.mode.uses_pr() {
-            self.pr_verify(wt)
+            head0
+                .as_deref()
+                .ok_or_else(|| "the worktree has no HEAD".to_string())
+                .and_then(|h| self.pr_verify(wt, h))
         } else {
             // No suites for the batch and no CI: nothing has built what is about to land.
             if self.cfg.batch_suites().is_none() || land_now {
@@ -6793,10 +6830,25 @@ impl Runner {
 
     /// Push the worktree's HEAD to a branch of its own on the remote (never
     /// forced) and remember it, so that a crash cannot leave it behind unseen.
-    fn push_candidate(&self, wt: &Path, kind: &str, name: &str) -> Result<(String, u64), String> {
+    ///
+    /// The commit is the one the caller verified, not whatever `HEAD` is now: if a suite moved
+    /// `HEAD`, the push is refused rather than testing (and merging) an unverified commit.
+    fn push_candidate(
+        &self,
+        wt: &Path,
+        sha: &str,
+        kind: &str,
+        name: &str,
+    ) -> Result<(String, u64), String> {
         let remote = self.remote()?;
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
-        let sha = git::rev_parse(wt, "HEAD").map_err(|e| e.to_string())?;
+        let now_head = git::rev_parse(wt, "HEAD").map_err(|e| e.to_string())?;
+        if now_head != sha {
+            return Err(format!(
+                "the worktree's HEAD moved from {sha} to {now_head} while the batch was verified: nothing was pushed"
+            ));
+        }
+        let sha = sha.to_string();
         let id = self
             .d
             .store
@@ -7160,7 +7212,7 @@ impl Runner {
     /// A run that got no runner for `stuck_after_s` is cancelled and the same commit is pushed
     /// and triggered under the next `<n>`, once per batch (s1470, decision 1460). `timeout_s`
     /// counts from the first push.
-    fn ci_verify(&self, wt: &Path) -> Result<(bool, Vec<String>, Vec<String>), String> {
+    fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
         let (ci, cfg) = self.ci.clone().ok_or("the project has no [ci] section")?;
         self.real_ci_red
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -7172,7 +7224,7 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let (sha, mut ref_id) = self.push_candidate(wt, "ci", &name)?;
+        let (sha, mut ref_id) = self.push_candidate(wt, head, "ci", &name)?;
         let started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
         match &focus {
@@ -7263,7 +7315,7 @@ impl Runner {
             ci.disown(&run, &name);
             let next = next_name();
             // A push that fails ends the batch; the old ref is left to the cleanup below.
-            match self.push_candidate(wt, "ci", &next) {
+            match self.push_candidate(wt, head, "ci", &next) {
                 Ok((_, id)) => {
                     self.drop_candidate(&name, ref_id);
                     let note = match no_jobs.borrow_mut().take() {
@@ -7487,7 +7539,7 @@ impl Runner {
 
     /// The pull-request modes: push a branch, open a PR from it, wait for its checks.
     /// Red closes the PR; green keeps it (in `self.pr`) for the merge.
-    fn pr_verify(&self, wt: &Path) -> Result<(bool, Vec<String>, Vec<String>), String> {
+    fn pr_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
         let host = self
             .host
             .clone()
@@ -7503,7 +7555,7 @@ impl Runner {
         let poll = self.project().services.ci.as_ref().map_or(20, |c| c.poll_s);
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
         let name = format!("mason/pr/{}-b{batch}-{}", self.project().id, self.next_n());
-        let (_sha, ref_id) = self.push_candidate(wt, "pr", &name)?;
+        let (_sha, ref_id) = self.push_candidate(wt, head, "pr", &name)?;
         let started = Instant::now();
         let ids = self
             .fps
@@ -7709,50 +7761,42 @@ impl Runner {
                 self.nap(poll);
                 continue;
             }
-            match host.merge_pr(open.number) {
+            // Only the verified commit may merge: the PR's head must still be ours, and the base
+            // tip must already be in it (otherwise the host's own merge commit, base + PR, would
+            // land without ever being tested).
+            if st.head != last_head {
+                return Ok(PrEnd::Closed("the pull request's head moved".into()));
+            }
+            let remote = self.remote()?;
+            let _ = self.retried(|| git::run(&self.project().path, &["fetch", "--prune", &remote]));
+            let tip = git::rev_parse(&self.project().path, &base_ref).map_err(|e| e.to_string())?;
+            if !git::is_ancestor(int_wt, &tip, &last_head) {
+                if let Some(end) =
+                    self.fold_pr(int_wt, &base_ref, &open.branch, &mut last_head, &mut folds)?
+                {
+                    return Ok(end);
+                }
+                self.nap(poll);
+                continue;
+            }
+            match host.merge_pr(open.number, &last_head) {
                 Ok(()) => continue, // read Merged on the next look
                 Err(e) if e.permanent() => {
                     // Refused. Did the base move under us? Then fold it in and let checks run again.
-                    let remote = self.remote()?;
                     let _ = self
                         .retried(|| git::run(&self.project().path, &["fetch", "--prune", &remote]));
                     let tip = git::rev_parse(&self.project().path, &base_ref)
                         .map_err(|e| e.to_string())?;
-                    if git::is_ancestor(int_wt, &tip, "HEAD") {
+                    if git::is_ancestor(int_wt, &tip, &last_head) {
                         return Err(format!(
                             "the host refused to merge pull request #{}: {}",
                             open.number, e.detail
                         ));
                     }
-                    folds += 1;
-                    if folds > self.cfg.max_fold {
-                        return Ok(PrEnd::BaseKeptMoving);
-                    }
-                    if let git::CatchUp::Conflict(_) = git::catch_up_with(
-                        int_wt,
-                        &base_ref,
-                        &self.cfg.json_union,
-                        &self.cfg.resolve,
-                    )
-                    .map_err(|e| e.to_string())?
+                    if let Some(end) =
+                        self.fold_pr(int_wt, &base_ref, &open.branch, &mut last_head, &mut folds)?
                     {
-                        return Ok(PrEnd::Conflict);
-                    }
-                    let head = git::rev_parse(int_wt, "HEAD").map_err(|e| e.to_string())?;
-                    if head != last_head {
-                        self.over_network(|| {
-                            git::run(
-                                int_wt,
-                                &[
-                                    "push",
-                                    "--porcelain",
-                                    &remote,
-                                    &format!("{head}:refs/heads/{}", open.branch),
-                                ],
-                            )
-                        })
-                        .map_err(|e| format!("could not update {}: {e}", open.branch))?;
-                        last_head = head;
+                        return Ok(end);
                     }
                     self.nap(poll);
                 }
@@ -7768,6 +7812,46 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Fold the base's new tip into the PR's branch and push it (a plain push: the PR's own
+    /// branch only grows); the checks then run again. `Some` ends the batch.
+    fn fold_pr(
+        &self,
+        int_wt: &Path,
+        base_ref: &str,
+        branch: &str,
+        last_head: &mut String,
+        folds: &mut u32,
+    ) -> Result<Option<PrEnd>, String> {
+        let remote = self.remote()?;
+        *folds += 1;
+        if *folds > self.cfg.max_fold {
+            return Ok(Some(PrEnd::BaseKeptMoving));
+        }
+        if let git::CatchUp::Conflict(_) =
+            git::catch_up_with(int_wt, base_ref, &self.cfg.json_union, &self.cfg.resolve)
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(Some(PrEnd::Conflict));
+        }
+        let head = git::rev_parse(int_wt, "HEAD").map_err(|e| e.to_string())?;
+        if head != *last_head {
+            self.over_network(|| {
+                git::run(
+                    int_wt,
+                    &[
+                        "push",
+                        "--porcelain",
+                        &remote,
+                        &format!("{head}:refs/heads/{branch}"),
+                    ],
+                )
+            })
+            .map_err(|e| format!("could not update {branch}: {e}"))?;
+            *last_head = head;
+        }
+        Ok(None)
     }
 
     /// Take down whatever the batch put on the outside: close its PR, delete its refs.
