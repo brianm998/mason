@@ -99,9 +99,21 @@ fn upgrade(extra: &[(&str, &str)], host: &str) -> Vec<(String, String)> {
 }
 
 fn upgrade_status(port: u16, extra: &[(&str, &str)], host: &str) -> u16 {
-    let h = upgrade(extra, host);
-    let hs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    request(port, "GET", "/ws", &hs).0
+    use std::io::BufRead;
+    let mut req = String::from("GET /ws HTTP/1.1\r\n");
+    for (k, v) in upgrade(extra, host) {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    // The first line only: a completed upgrade keeps the connection open.
+    let mut line = String::new();
+    std::io::BufReader::new(s).read_line(&mut line).unwrap();
+    line.split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
 }
 
 #[test]
