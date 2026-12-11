@@ -93,13 +93,15 @@ fn an_owner_action_task_shows_its_items_until_the_last_tick_closes_it() {
         v.body
     );
     for want in [
-        format!("`mason task tick {t} SIGNING_KEY`"),
-        format!("`mason task tick {t} 'Publish the draft'`"),
+        "SIGNING_KEY".to_string(),
+        "Publish the draft".to_string(),
+        format!("mason task tick {t} <NAME>"),
         "no `[services.secrets]` token".to_string(),
         "Value encoding: base64".to_string(),
     ] {
         assert!(v.body.contains(&want), "{want}\n{}", v.body);
     }
+    assert!(!v.body.contains("- Done:"), "{}", v.body);
 
     // Every item can't be verified: no token can list names here.
     assert_eq!(
