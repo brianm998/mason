@@ -176,6 +176,27 @@ public enum PairingError: Error, Equatable {
 }
 
 public enum Pairing {
+    /// Ask the daemon to pair (`POST /pair/request`, open on the LAN listener). The daemon holds the
+    /// connection until the owner decides, up to 120 s, so this session waits longer than the
+    /// default 60 s. The code comes back only here, over the TLS link pinned to `fingerprint`.
+    public static func request(host: String, port: UInt16, fingerprint: String, deviceName: String) async throws -> String {
+        let delegate = PinningDelegate(pinned: fingerprint)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = PairRequest.waitSeconds
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var req = URLRequest(url: URL(string: "https://\(Reach.urlHost(host)):\(port)/pair/request")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["name": deviceName])
+        let (data, resp) = try await session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        guard status == 200 else { throw PairingError.refused(status, obj["error"] as? String ?? "refused") }
+        guard let code = obj["code"] as? String, Pin.isCode(code) else { throw PairingError.badAnswer }
+        return code
+    }
+
     /// Exchange the code for a token, over TLS pinned to the fingerprint in the URL, and keep it.
     public static func pair(_ url: PairURL, deviceName: String, store: TokenStore) async throws -> PairedDaemon {
         let delegate = PinningDelegate(pinned: url.fingerprint)

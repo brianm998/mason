@@ -14,6 +14,7 @@ fn item(name: &str) -> ActionItem {
         how: "add it".into(),
         encode: String::new(),
         verify: String::new(),
+        blocks: vec![],
     }
 }
 
@@ -76,6 +77,33 @@ fn a_blocked_one_is_held_and_ticks_are_recorded() {
 }
 
 #[test]
+fn an_untick_clears_a_ticked_item_and_refuses_the_rest() {
+    let mut s = Sim::new();
+    let t = file(&mut s, vec![]);
+    let un = |item: &str| E::OwnerActionUnticked {
+        task: t,
+        item: item.into(),
+    };
+    // Not ticked yet.
+    assert!(matches!(
+        s.try_ev(un("A")),
+        Err(ReduceError::UnknownChecklistItem(_))
+    ));
+    s.ok(E::OwnerActionTicked {
+        task: t,
+        item: "A".into(),
+    });
+    s.ok(un("A"));
+    assert!(!s.w.owner_ticks[&t].contains("A"));
+    // Twice, and an unknown item.
+    assert!(s.try_ev(un("A")).is_err());
+    assert!(matches!(
+        s.try_ev(un("Z")),
+        Err(ReduceError::UnknownChecklistItem(_))
+    ));
+}
+
+#[test]
 fn it_closes_with_closed_no_change_and_needs_a_checklist() {
     let mut s = Sim::new();
     let t = file(&mut s, vec![]);
@@ -107,12 +135,15 @@ fn a_revision_changes_only_the_fields_it_gives_and_never_ticks() {
         how: Some("add it as an environment secret".into()),
         encode: None,
         verify: Some("the workflow reads it".into()),
+        blocks: Some(vec![ActionBlock::Text { text: "t".into() }]),
     });
     let b = &s.w.owner_actions[&t][1];
     assert_eq!(b.how, "add it as an environment secret");
     assert_eq!(b.verify, "the workflow reads it");
     assert_eq!(b.encode, "");
+    assert_eq!(b.blocks, vec![ActionBlock::Text { text: "t".into() }]);
     assert_eq!(s.w.owner_actions[&t][0].how, "add it");
+    assert!(s.w.owner_actions[&t][0].blocks.is_empty());
     assert!(s.w.owner_ticks.get(&t).is_none_or(|x| x.is_empty()));
     assert!(matches!(
         s.try_ev(E::OwnerActionItemRevised {
@@ -121,6 +152,7 @@ fn a_revision_changes_only_the_fields_it_gives_and_never_ticks() {
             how: Some("x".into()),
             encode: None,
             verify: None,
+            blocks: None,
         }),
         Err(ReduceError::UnknownChecklistItem(_))
     ));

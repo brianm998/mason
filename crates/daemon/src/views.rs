@@ -960,6 +960,15 @@ impl<'a> Ctx<'a> {
                 ..Default::default()
             });
         }
+        // A phone asked to pair and the owner has not answered yet. The id rides in `target`.
+        for r in self.d.lan.requests.pending() {
+            banners.push(Banner {
+                kind: "pair_request".into(),
+                text: crate::pair_request::banner_text(&r.name),
+                target: format!("mason://pair-request/{}", r.id),
+                ..Default::default()
+            });
+        }
         for (_, _, text) in crate::ssh_keys::alerts(self.d) {
             banners.push(Banner {
                 kind: "push_auth".into(),
@@ -1847,6 +1856,12 @@ impl<'a> Ctx<'a> {
             failure: t.failure.clone().unwrap_or_default(),
             body: t.body.clone(),
             owner_action: crate::owneraction::items_proto(self.d, self.w, t.id),
+            owner_action_closes_at_ms: crate::owneraction::closes_at_ms(self.d, self.w, t.id),
+            owner_action_summary: if self.w.owner_actions.contains_key(&t.id) {
+                crate::owneraction::summary_of(&t.body)
+            } else {
+                String::new()
+            },
             route: match t.route {
                 None => String::new(),
                 Some(Route::Explore) => "explored first".into(),
@@ -2848,8 +2863,8 @@ fn one_line(b: &mut Banner) {
 /// so a new producer shows in the bar until it is classified.
 pub fn banner_level(kind: &str) -> &'static str {
     match kind {
-        "push_auth" | "health" | "definition" | "credentials" | "provider_budget"
-        | "provider_hold" | "recovery_handoff" => "action",
+        "push_auth" | "pair_request" | "health" | "definition" | "credentials"
+        | "provider_budget" | "provider_hold" | "recovery_handoff" => "action",
         "provider_limit"
         | "provider_outage"
         | "provider_overage"
@@ -3144,6 +3159,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         .to_string();
     let task = match kind {
         EventKind::OwnerActionTicked { task, .. }
+        | EventKind::OwnerActionUnticked { task, .. }
         | EventKind::OwnerActionItemRevised { task, .. }
         | EventKind::Approved { task }
         | EventKind::ApprovedRefined { task }
@@ -3184,6 +3200,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
             format!("owner action filed: {title} ({} items)", checklist.len())
         }
         EventKind::OwnerActionTicked { item, .. } => format!("owner ticked: {item}"),
+        EventKind::OwnerActionUnticked { item, .. } => format!("owner unticked: {item}"),
         EventKind::OwnerActionItemRevised { item, .. } => {
             format!("instructions revised: {item}")
         }
@@ -4409,6 +4426,7 @@ mod banner_level_tests {
     fn every_banner_kind_gets_its_level() {
         let table = [
             ("push_auth", "action"),
+            ("pair_request", "action"),
             ("health", "action"),
             ("definition", "action"),
             ("credentials", "action"),

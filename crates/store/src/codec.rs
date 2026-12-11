@@ -288,12 +288,18 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
                 .s(title)
                 .ids(blockers)
                 .list(&owner_action::items_to_fields(checklist))
-                .s(body); // last, so logs written before bodies existed still decode
+                .s(body)
+                // last, so logs written before blocks (#2327) still decode
+                .s(&owner_action::items_blocks_json(checklist));
             "owner_action_filed"
         }
         OwnerActionTicked { task, item } => {
             w.n(task.0).s(item);
             "owner_action_ticked"
+        }
+        OwnerActionUnticked { task, item } => {
+            w.n(task.0).s(item);
+            "owner_action_unticked"
         }
         OwnerActionItemRevised {
             task,
@@ -301,13 +307,19 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             how,
             encode,
             verify,
+            blocks,
         } => {
             let one = |o: &Option<String>| o.iter().cloned().collect::<Vec<_>>();
             w.n(task.0)
                 .s(item)
                 .list(&one(how))
                 .list(&one(encode))
-                .list(&one(verify));
+                .list(&one(verify))
+                // last, so logs written before blocks (#2327) still decode; empty is `None`
+                .s(&blocks
+                    .as_deref()
+                    .map(owner_action::blocks_to_json)
+                    .unwrap_or_default());
             "owner_action_item_revised"
         }
         Approved { task } => {
@@ -790,18 +802,30 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             not_before: r.ts()?,
             body: r.opt_s()?,
         },
-        "owner_action_filed" => OwnerActionFiled {
-            project: ProjectId(r.n()?),
-            title: r.s()?,
-            blockers: r.ids()?,
-            checklist: {
-                let f = r.list()?;
-                owner_action::items_from_fields(&f)
-                    .ok_or_else(|| CodecError("bad owner action checklist".into()))?
-            },
-            body: r.opt_s()?,
-        },
+        "owner_action_filed" => {
+            let project = ProjectId(r.n()?);
+            let title = r.s()?;
+            let blockers = r.ids()?;
+            let f = r.list()?;
+            let mut checklist = owner_action::items_from_fields(&f)
+                .ok_or_else(|| CodecError("bad owner action checklist".into()))?;
+            let body = r.opt_s()?;
+            let blocks = r.opt_s()?;
+            owner_action::items_set_blocks(&mut checklist, &blocks)
+                .ok_or_else(|| CodecError("bad owner action blocks".into()))?;
+            OwnerActionFiled {
+                project,
+                title,
+                blockers,
+                checklist,
+                body,
+            }
+        }
         "owner_action_ticked" => OwnerActionTicked {
+            task: t(&mut r)?,
+            item: r.s()?,
+        },
+        "owner_action_unticked" => OwnerActionUnticked {
             task: t(&mut r)?,
             item: r.s()?,
         },
@@ -818,12 +842,20 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             let how = one()?;
             let encode = one()?;
             let verify = one()?;
+            let blocks = match r.opt_s()?.as_str() {
+                "" => None,
+                j => Some(
+                    owner_action::blocks_from_json(j)
+                        .ok_or_else(|| CodecError("bad owner action blocks".into()))?,
+                ),
+            };
             OwnerActionItemRevised {
                 task,
                 item,
                 how,
                 encode,
                 verify,
+                blocks,
             }
         }
         "approved" => Approved { task: t(&mut r)? },
@@ -1250,11 +1282,32 @@ mod tests {
                     how: nasty.into(),
                     encode: String::new(),
                     verify: nasty.into(),
+                    blocks: vec![
+                        owner_action::ActionBlock::Text { text: nasty.into() },
+                        owner_action::ActionBlock::Command {
+                            run: nasty.into(),
+                            host: "marmot".into(),
+                            dir: String::new(),
+                        },
+                        owner_action::ActionBlock::Edit {
+                            file: "~/a.toml".into(),
+                            content: nasty.into(),
+                            action: owner_action::EditAction::Replace,
+                        },
+                        owner_action::ActionBlock::Content {
+                            label: String::new(),
+                            text: nasty.into(),
+                        },
+                    ],
                 }],
                 blockers: vec![TaskId(2)],
                 body: nasty.into(),
             },
             OwnerActionTicked {
+                task: t,
+                item: nasty.into(),
+            },
+            OwnerActionUnticked {
                 task: t,
                 item: nasty.into(),
             },
@@ -1264,6 +1317,7 @@ mod tests {
                 how: Some(nasty.into()),
                 encode: None,
                 verify: Some(String::new()),
+                blocks: Some(vec![owner_action::ActionBlock::Text { text: nasty.into() }]),
             },
             Approved { task: t },
             ApprovedRefined { task: t },
@@ -1623,6 +1677,7 @@ mod tests {
             EventKind::TaskFiled { .. } => {}
             EventKind::OwnerActionFiled { .. } => {}
             EventKind::OwnerActionTicked { .. } => {}
+            EventKind::OwnerActionUnticked { .. } => {}
             EventKind::OwnerActionItemRevised { .. } => {}
             EventKind::Approved { .. } => {}
             EventKind::ApprovedRefined { .. } => {}
@@ -1774,15 +1829,68 @@ mod tests {
                 how: "h".into(),
                 encode: String::new(),
                 verify: String::new(),
+                blocks: vec![],
             }],
             blockers: vec![],
             body: String::new(),
         };
         let (kind, payload) = encode(&k);
+        // Two empty trailing fields: the body and the blocks.
         let old = payload
-            .strip_suffix('\t')
-            .expect("the empty body is the last field");
+            .strip_suffix("\t\t")
+            .expect("the empty body and blocks are the last fields");
         assert_eq!(decode(kind, old).unwrap(), k);
+    }
+
+    /// Lines written before blocks (#2327) decode with none: a filing without the blocks field
+    /// and a revision without it.
+    #[test]
+    fn owner_action_lines_from_before_blocks_still_decode() {
+        let item = owner_action::ActionItem {
+            name: "A".into(),
+            scope: owner_action::ActionScope::Manual,
+            how: "h".into(),
+            encode: String::new(),
+            verify: String::new(),
+            blocks: vec![],
+        };
+        let k = EventKind::OwnerActionFiled {
+            project: ProjectId(1),
+            title: "keys".into(),
+            checklist: vec![item.clone()],
+            blockers: vec![],
+            body: "b".into(),
+        };
+        let (kind, payload) = encode(&k);
+        let old = payload.strip_suffix('\t').expect("blocks trail the body");
+        assert_eq!(decode(kind, old).unwrap(), k);
+        let with = EventKind::OwnerActionFiled {
+            project: ProjectId(1),
+            title: "keys".into(),
+            checklist: vec![owner_action::ActionItem {
+                blocks: vec![owner_action::ActionBlock::Command {
+                    run: "ls \"x\"\n".into(),
+                    host: String::new(),
+                    dir: "~/d".into(),
+                }],
+                ..item
+            }],
+            blockers: vec![],
+            body: "b".into(),
+        };
+        let (kind, payload) = encode(&with);
+        assert_eq!(decode(kind, &payload).unwrap(), with);
+        let rev = EventKind::OwnerActionItemRevised {
+            task: TaskId(3),
+            item: "A".into(),
+            how: Some("x".into()),
+            encode: None,
+            verify: None,
+            blocks: None,
+        };
+        let (kind, payload) = encode(&rev);
+        let old = payload.strip_suffix('\t').expect("blocks are last");
+        assert_eq!(decode(kind, old).unwrap(), rev);
     }
 
     #[test]

@@ -68,6 +68,15 @@ identities), `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `ASC_KEY_P8` (th
 `MINISIGN_SECRET_KEY` and `MINISIGN_PASSWORD`. The `check-secrets` job runs first and fails a real
 run naming each one that is missing, so nothing is built unsigned; a dry run only warns.
 
+To make `APPLE_CERTIFICATE_P12_BASE64`: in Keychain Access select both Developer ID identities
+(Application and Installer), File, Export Items, format .p12, set a password (that is
+`APPLE_CERTIFICATE_PASSWORD`), then `base64 -i certs.p12 | gh secret set APPLE_CERTIFICATE_P12_BASE64`.
+`check-secrets` runs `scripts/package/check-p12.sh` on it, in a dry run too: it must be base64 of a
+PKCS#12 (not a PEM, not base64 twice), open with the password, avoid PBES2/AES encryption (macOS
+`security import` refuses it; an OpenSSL 3 export needs `-legacy` or `-certpbe PBE-SHA1-3DES -keypbe
+PBE-SHA1-3DES -macalg sha1`), and hold one `Developer ID Application:` and one `Developer ID
+Installer:` certificate for `APPLE_TEAM_ID`.
+
 ### Signing
 
 `SHA256SUMS` proves a download matches the release, not that the release is yours. The

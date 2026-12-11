@@ -114,13 +114,7 @@ struct TopBar: View {
                 .onChange(of: model.project) { _, _ in model.subscribe?() }
 
                 #if os(macOS)
-                // Desktop only: the iOS app shares this view and offers no way to add a project.
-                if model.canAddProject {
-                    Button { model.openAddProject() } label: { Image(systemName: "plus") }
-                        .buttonStyle(.bordered)
-                        .touchTarget().hint("Add a project").accessibilityIdentifier("add-project")
-                    NewProjectPickerMenu(model: model)
-                }
+                ProjectAddButtons(model: model)
                 #endif
             }
 
@@ -279,15 +273,7 @@ struct BannersView: View {
 
     var body: some View {
         bar
-            .sheet(isPresented: Binding(get: { model.sshKeyProject != nil }, set: { if !$0 { model.closeSSHKeys() } })) {
-                SSHKeySheet(model: model)
-            }
-            .sheet(isPresented: Binding(get: { model.ownerSessionDialog != nil && model.instructions == nil && model.newProject == nil }, set: { if !$0 { model.closeOwnerSession() } })) {
-                OwnerSessionSheet(model: model)
-            }
-            .sheet(isPresented: Binding(get: { model.sessionHistoryOpen }, set: { if !$0 { model.sessionHistoryOpen = false } })) {
-                SessionHistoryList(model: model)
-            }
+            .sessionSheets(model: model)
             .sheet(isPresented: Binding(get: { detailRow != nil }, set: { if !$0 { model.notificationDetailKey = nil } })) {
                 if let row = detailRow { detailSheet(row) }
             }
@@ -584,6 +570,12 @@ struct BannersView: View {
                 .accessibilityIdentifier(row.uiID + "-text")
                 .probe(row.uiID + "-text")
             if row.clientID == "daemon-update" { adviceView }
+            if row.daemonKind == PairRequest.kind, let b = row.bannerIndex.flatMap({ (model.header?.banners ?? []).indices.contains($0) ? model.header?.banners[$0] : nil }),
+               let id = PairRequest.id(target: b.target) {
+                Button("Owner") { model.allowPairRequest(id: id, role: "owner") }.accessibilityIdentifier("pair-request:\(id):owner")
+                Button("Viewer") { model.allowPairRequest(id: id, role: "viewer") }.accessibilityIdentifier("pair-request:\(id):viewer")
+                Button("Deny", role: .destructive) { model.denyPairRequest(id: id) }.accessibilityIdentifier("pair-request:\(id):deny")
+            }
             if let button = row.button {
                 let working = row.uiID.hasPrefix("notice:") && model.noticeWorking
                 Button(working ? "Working…" : button) { press(row) }.disabled(working).accessibilityIdentifier(row.uiID)
@@ -877,3 +869,24 @@ struct ProviderChipView: View {
         .accessibilityIdentifier("topbar-provider:\(chip.name)")
     }
 }
+
+#if os(macOS)
+/// Desktop only: the iOS app shares this bar and offers no way to add a project. Two plain
+/// buttons that carry their names; they keep their size so the provider cards squeeze first.
+struct ProjectAddButtons: View {
+    @Environment(\.openWindow) private var openWindow
+    let model: MonitorModel
+
+    var body: some View {
+        if model.canAddProject {
+            Button(NewProjectWords.addExistingButton) { model.openAddProject() }
+                .buttonStyle(.bordered).fixedSize()
+                .touchTarget().hint("Add a project that already exists").accessibilityIdentifier("add-project")
+            Button(NewProjectWords.newProjectButton) { openWindow(id: NewProjectWindowID) }
+                .buttonStyle(.bordered).fixedSize()
+                .disabled(!model.canStartNewProject)
+                .touchTarget().hint("Start a project from nothing").accessibilityIdentifier("new-project")
+        }
+    }
+}
+#endif

@@ -173,6 +173,8 @@ public final class MonitorModel {
     /// What the remote link is doing ("Looking for MASON on studio…", "Reached through studio.local"),
     /// or nil for the loopback connection. The start and banner views say it when set.
     public var linkStatus: String?
+    /// Endpoints tried since the link was last good (counted by the remote session, cleared by the welcome).
+    public var linkAttempt = 0
     /// Set by the remote session: tries the link again (the Retry button on the start view).
     public var retryLink: (() -> Void)?
     /// Whether the daemon took this connection's identity for the owner's (its welcome says).
@@ -405,6 +407,8 @@ public final class MonitorModel {
     /// lives here, not in the phone view, so a switch between the phone and pad layouts (a rotation,
     /// a Split View resize) keeps the page: both layouts read and write `page` and this stack.
     public var phoneNav = PhoneNav()
+    /// The iPhone's tab bar and each tab's stack (#2313).
+    public var phoneTabs = PhoneTabNav()
 
     /// Sets the scale for this device and width when the user has not stored a choice; it is not
     /// stored itself, so a later width gets its own default. A stored choice is left alone.
@@ -579,6 +583,8 @@ public final class MonitorModel {
     // MARK: navigation
 
     public var page: Page { history.current }
+    /// Bumped by ⌘F; the sidebar search box takes focus when it changes.
+    public var searchFocusTick = 0
     public var canGoBack: Bool { history.canGoBack }
     public var canGoForward: Bool { history.canGoForward }
 
@@ -1249,6 +1255,11 @@ public final class MonitorModel {
     /// The Active sessions panel's History entry: the ended sessions.
     public func showSessionHistory() {
         sessionHistoryOpen = true
+        loadSessionHistory()
+    }
+
+    /// Fetch the ended sessions without opening the history sheet (the phone's Chats screen).
+    public func loadSessionHistory() {
         raw("GET", "/sessions?state=all", id: "osession-history")
     }
 
@@ -1773,6 +1784,7 @@ public final class MonitorModel {
         case .welcome(let w)?:
             if !connected { connected = true }
             if reconnecting { reconnecting = false }
+            if linkAttempt != 0 { linkAttempt = 0 }
             announcer.connectionRestored()
             if !pending.isEmpty { pending = [:] }
             if w.resume == .snapshot, lastSeq != 0 { lastSeq = 0 }

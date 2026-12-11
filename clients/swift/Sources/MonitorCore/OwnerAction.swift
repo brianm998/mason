@@ -23,6 +23,89 @@ public enum OwnerAction {
         public var done: Bool
         /// A Done button is offered only while the item is not done.
         public var canTick: Bool
+        /// Undo is offered when the daemon says the tick can be taken back (#2328).
+        public var canUndo: Bool = false
+        /// 1-based position in the checklist.
+        public var number: Int = 0
+        /// The instructions as typed blocks, ready to draw (#2327).
+        public var blocks: [Block] = []
+    }
+
+    /// A run of text: plain, or an inline `code` span.
+    public enum Run: Equatable, Sendable {
+        case plain(String)
+        case code(String)
+    }
+
+    /// One typed part of an item's instructions, as the card draws it.
+    public enum Block: Equatable, Sendable {
+        case text([Run])
+        /// A command to run; `caption` names host and dir ("on marmot in ~/x"), empty when neither.
+        case command(run: String, caption: String)
+        /// A file edit: the path, the action in words, the content.
+        case edit(file: String, action: String, content: String)
+        case content(label: String, text: String)
+    }
+
+    /// Splits text into plain and `code` runs. An unmatched backtick and an empty span stay plain.
+    public static func inlineRuns(_ s: String) -> [Run] {
+        var out: [Run] = []
+        var plain = ""
+        func flush() { if !plain.isEmpty { out.append(.plain(plain)); plain = "" } }
+        let chars = Array(s)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "`", i + 1 < chars.count, let j = chars[(i + 1)...].firstIndex(of: "`"), j > i + 1 {
+                flush()
+                out.append(.code(String(chars[(i + 1)..<j])))
+                i = j + 1
+            } else {
+                plain.append(chars[i])
+                i += 1
+            }
+        }
+        flush()
+        return out
+    }
+
+    public static func caption(host: String, dir: String) -> String {
+        switch (host.isEmpty, dir.isEmpty) {
+        case (true, true): return ""
+        case (false, true): return "on \(host)"
+        case (true, false): return "in \(dir)"
+        case (false, false): return "on \(host) in \(dir)"
+        }
+    }
+
+    public static func block(_ b: Mason_V1_OwnerActionBlock) -> Block {
+        switch b.kind {
+        case "command": return .command(run: b.run, caption: caption(host: b.host, dir: b.dir))
+        case "edit":
+            return .edit(file: b.file, action: b.action == "replace" ? "replace the file with" : "add these lines",
+                         content: b.text)
+        case "content": return .content(label: b.label, text: b.text)
+        default: return .text(inlineRuns(b.text))
+        }
+    }
+
+    /// A done card shows only its header unless the owner opened it.
+    public static func isCollapsed(_ r: Row, expanded: Bool) -> Bool { r.done && !expanded }
+
+    /// "All done: closes in 12 s" while the close grace runs; nil when there is none.
+    public static func closingText(closesAtMs: UInt64, nowMs: UInt64) -> String? {
+        guard closesAtMs > 0 else { return nil }
+        let left = closesAtMs > nowMs ? (closesAtMs - nowMs + 999) / 1000 : 0
+        return "All done: closes in \(left) s"
+    }
+
+    /// The progress line: the closing text during the grace, else "N of M done".
+    public static func progressLine(_ d: Mason_V1_TaskDetailView, nowMs: UInt64) -> String {
+        closingText(closesAtMs: d.ownerActionClosesAtMs, nowMs: nowMs) ?? progressLine(d)
+    }
+
+    /// What the page's "Task" section shows: an owner-action task shows the filer's summary only.
+    public static func taskText(_ d: Mason_V1_TaskDetailView) -> String {
+        isOwnerAction(d) ? d.ownerActionSummary : d.body
     }
 
     public static func isOwnerAction(_ d: Mason_V1_TaskDetailView) -> Bool { !d.ownerAction.isEmpty }
@@ -51,12 +134,13 @@ public enum OwnerAction {
     }
 
     public static func rows(_ d: Mason_V1_TaskDetailView) -> [Row] {
-        d.ownerAction.map { i in
+        d.ownerAction.enumerated().map { n, i in
             let done = isDone(i)
             return Row(
                 name: i.name, kind: kind(scope: i.scope), how: i.how,
                 encoding: i.encode.isEmpty ? "" : "Encoding: \(i.encode)",
-                verify: i.verify, chip: chip(i), done: done, canTick: !done)
+                verify: i.verify, chip: chip(i), done: done, canTick: !done,
+                canUndo: i.canUntick, number: n + 1, blocks: i.blocks.map(block))
         }
     }
 
@@ -101,6 +185,11 @@ public enum OwnerAction {
         ("POST", "/tasks/\(task)/tick", "{\"item\":\(json(item))}", "oa-tick:\(task):\(item)")
     }
 
+    /// Undo: takes a tick back. Its result id is a tick's, so a refusal shows on the same card.
+    public static func untickRequest(task: UInt64, item: String) -> (method: String, path: String, json: String, id: String) {
+        ("POST", "/tasks/\(task)/untick", "{\"item\":\(json(item))}", "oa-tick:\(task):\(item)")
+    }
+
     public static func helpRequest(task: UInt64, item: String? = nil) -> (method: String, path: String, json: String, id: String) {
         let body = item.map { "{\"item\":\(json($0))}" } ?? "{}"
         return ("POST", "/tasks/\(task)/help", body, "oa-help:\(task)")
@@ -123,6 +212,13 @@ extension MonitorModel {
     public func tickOwnerItem(task: UInt64, item: String) {
         ownerActionErrors[OwnerAction.errorKey(task: task, item: item)] = nil
         let r = OwnerAction.tickRequest(task: task, item: item)
+        raw(r.method, r.path, json: r.json, id: r.id)
+    }
+
+    /// Undo on one item: take its tick back.
+    public func untickOwnerItem(task: UInt64, item: String) {
+        ownerActionErrors[OwnerAction.errorKey(task: task, item: item)] = nil
+        let r = OwnerAction.untickRequest(task: task, item: item)
         raw(r.method, r.path, json: r.json, id: r.id)
     }
 

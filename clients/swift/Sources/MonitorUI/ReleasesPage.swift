@@ -9,7 +9,9 @@ import SwiftUI
 struct ReleasesPage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
-    var readOnly = false
+    var readOnly: Bool?
+    @Environment(\.features) private var features
+    private var isReadOnly: Bool { features.releasesReadOnly(override: readOnly) }
 
     var body: some View {
         let ask = model.releaseSetupAsk
@@ -27,7 +29,7 @@ struct ReleasesPage: View {
                     HStack(alignment: .top, spacing: theme.spacingLarge) {
                         ForEach(Releases.trains(r), id: \.name) { t in
                             ScrollView {
-                                ReleasesCard(model: model, project: r.project, train: t, readOnly: readOnly)
+                                ReleasesCard(model: model, project: r.project, train: t, readOnly: isReadOnly)
                                     .padding(theme.spacing).frame(maxWidth: .infinity, alignment: .topLeading)
                             }
                             .frame(width: CGFloat(LandingCards.initialWidth))

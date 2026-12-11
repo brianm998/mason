@@ -30,6 +30,7 @@ import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.ContentScale
 import mason.monitor.NewProjectWords
 import mason.monitor.ReviewPopup
+import mason.monitor.canStartNewProject
 import mason.monitor.openNewProjectWindow
 import mason.monitor.busiestState
 import mason.monitor.topBarMascot
@@ -131,8 +132,8 @@ private fun TopBarRow(
             ProjectFilter(model)
             // Desktop monitors only; the Android app draws its own bar and never this one.
             if (model.canAct && model.addProjectAvailable) {
-                NavButton("+", "add-project", true) { model.openAddProject() }
-                NavButton(NewProjectWords.pickerEntry, "new-project", true) { model.openNewProjectWindow() }
+                NavButton(NewProjectWords.addExistingButton, "add-project", true) { model.openAddProject() }
+                NavButton(NewProjectWords.newProjectButton, "new-project", model.canStartNewProject) { model.openNewProjectWindow() }
             }
         }
 
@@ -435,6 +436,9 @@ fun BannersView(model: MonitorModel) {
                 updateRow(model, b.text, "Open session", "health-session:${b.session}", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
                     model.openOwnerSession(b.session)
                 }
+            } else if (b.kind == mason.monitor.PairRequest.KIND) {
+                // A phone asks to pair: Owner, Viewer or Deny, on owner monitors.
+                PairRequestRow(model, b, sep)
             } else if (b.kind == "paused") {
                 // The whole pause group is drawn once, where the first pause is.
                 if (i == model.header?.banners?.indexOfFirst { it.kind == "paused" }) PauseGroup(model, theme, sep)

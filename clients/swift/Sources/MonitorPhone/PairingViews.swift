@@ -84,6 +84,18 @@ public struct PairingView: View {
                 Text("Looking for daemons on this network…").foregroundStyle(.secondary)
             }
             ForEach(nearby.services, id: \.record.instance) { s in
+                if model.state.waiting && model.state.chosen?.record.instance == s.record.instance {
+                    HStack {
+                        ProgressView()
+                        Text(PairRequest.waitingText).accessibilityIdentifier("pair:waiting")
+                        Spacer()
+                        Button("Cancel") { model.cancelRequest() }.accessibilityIdentifier("pair:cancel-request")
+                    }
+                } else {
+                    Button("Request pairing") { model.requestPairing(s) }
+                        .disabled(model.state.waiting || model.state.busy)
+                        .accessibilityIdentifier("pair:request")
+                }
                 Button { model.state.choose(s) } label: {
                     HStack {
                         VStack(alignment: .leading) {
@@ -109,37 +121,6 @@ public struct PairingView: View {
             #endif
             .textFieldStyle(.roundedBorder)
             .accessibilityIdentifier("pair:code")
-    }
-}
-
-/// The paired daemon, its role and the host last used, with Forget.
-public struct PairedDaemonSettingsView: View {
-    let record: PairedRecord?
-    let host: String?
-    let forget: () -> Void
-    let push: PushRegistrar?
-    public init(record: PairedRecord?, host: String?, push: PushRegistrar? = nil, forget: @escaping () -> Void) {
-        self.record = record; self.host = host; self.push = push; self.forget = forget
-    }
-
-    public var body: some View {
-        Form {
-            if let r = record {
-                Section("Paired daemon") {
-                    LabeledContent("Name", value: r.host)
-                    LabeledContent("Role", value: r.role)
-                    LabeledContent("Fingerprint", value: PairingScreenState.shortFingerprint(r.fingerprint))
-                    if let h = host { LabeledContent("Last used", value: h) }
-                }
-                if let push { PushSettingsSection(push: push) }
-                Section {
-                    Button("Forget this daemon", role: .destructive, action: forget)
-                        .accessibilityIdentifier("settings:forget")
-                }
-            } else {
-                Text("No daemon is paired.")
-            }
-        }
     }
 }
 
@@ -183,12 +164,14 @@ struct QRScannerView: UIViewControllerRepresentable {
 #endif
 
 /// Settings > Notifications: on or off for this device, and a test push.
-struct PushSettingsSection: View {
+public struct PushSettingsSection: View {
     @ObservedObject var push: PushRegistrar
     @State private var on = false
+    public init(push: PushRegistrar) { self.push = push }
 
-    var body: some View {
-        Section("Notifications") {
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Notifications").font(.headline)
             Toggle("Notify this device", isOn: Binding(get: { on }, set: { v in
                 on = v
                 Task { await push.setEnabled(v) }

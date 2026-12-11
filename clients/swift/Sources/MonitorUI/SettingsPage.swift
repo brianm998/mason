@@ -9,6 +9,8 @@ import SwiftUI
 struct SettingsPage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
+    /// The phone: one column, tighter padding (the sections are the same).
+    var compact = false
 
     var body: some View {
         RestoringScroll(model: model, ready: model.settings != nil) {
@@ -29,7 +31,7 @@ struct SettingsPage: View {
                 }
                 if let n = model.notifySettings { routes(n) }
                 DevicesSection(model: model)
-            }.padding(theme.spacingLarge)
+            }.padding(compact ? theme.spacing : theme.spacingLarge)
         }
         .onAppear { model.loadSettings(); model.loadDevices() }
     }

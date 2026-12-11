@@ -108,6 +108,8 @@ public struct TaskCardContent: Equatable, Sendable {
     public var issue: UInt64 = 0
     public var issueURL = ""
     public var canApprove = false
+    /// What the daemon offers on the task (the context menu reads land_now and cancel).
+    public var allowedActions: [String] = []
     public var summary = ""
     public var proposal = ""
     public var testImmune = false
@@ -145,6 +147,7 @@ public struct TaskCardContent: Equatable, Sendable {
         blocks = r.blocks.map { TaskCardLink(id: $0) }
         issue = r.issue; issueURL = r.issueURL
         canApprove = canAct && r.state == "proposed" && r.allowedActions.contains("approve")
+        allowedActions = Array(r.allowedActions)
         proposal = r.proposal
         testImmune = r.testImmune; diagnosis = r.diagnosis
         badge = r.hasBadge ? r.badge : nil

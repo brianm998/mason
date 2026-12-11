@@ -115,6 +115,7 @@ final class PhoneFeaturesTests: XCTestCase {
         XCTAssertTrue(p.ownerChat)
         XCTAssertFalse(p.allows(action: "open_session"))
         XCTAssertTrue(PlatformFeatures.mac.releaseActions)
+        XCTAssertTrue(PlatformFeatures.iPad.releaseActions)
     }
 
     func testMasonTaskURLParsesToAPage() {

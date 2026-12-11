@@ -59,6 +59,9 @@ pub fn item_text(i: &Row) -> String {
         status_words(i),
         it.how
     );
+    for b in &it.blocks {
+        t.push_str(&format!("\n  block {:?}", b));
+    }
     if !it.encode.is_empty() {
         t.push_str(&format!("\n  encode: {}", it.encode));
     }
@@ -96,7 +99,9 @@ pub fn seed_prompt(s: &Seed) -> String {
          something that looks like one, tell them to rotate it at once and do not repeat it.\n\
          - Ticking an item is the owner's (in the task view, or `mason task tick`); never yours.\n\
          - When an item's instructions are wrong or missing, call revise_item with its name and \
-         only the fields that change (how, encode, verify).",
+         only the fields that change (how, encode, verify, blocks). Put every command the owner \
+         runs in a `command` block and every file change in an `edit` block with the file's full \
+         path; prose only in `text` blocks.",
         task = s.task,
         title = s.title,
         project = s.project,
@@ -295,17 +300,25 @@ pub fn revise(d: &Arc<Daemon>, session: u64, args: &Value) -> Result<String, Str
     }
     let field = |k: &str| args[k].as_str().map(|v| v.trim().to_string());
     let (how, encode, verify) = (field("how"), field("encode"), field("verify"));
-    let changed: Vec<&str> = [("how", &how), ("encode", &encode), ("verify", &verify)]
+    let blocks = args
+        .get("blocks")
+        .map(|b| crate::owneraction::parse_blocks(b, "blocks"))
+        .transpose()?;
+    let mut changed: Vec<&str> = [("how", &how), ("encode", &encode), ("verify", &verify)]
         .iter()
         .filter(|(_, v)| v.is_some())
         .map(|(k, _)| *k)
         .collect();
+    if blocks.is_some() {
+        changed.push("blocks");
+    }
     d.emit(EventKind::OwnerActionItemRevised {
         task,
         item: name.clone(),
         how,
         encode,
         verify,
+        blocks,
     })
     .map_err(|e| e.to_string())?;
     let _ = d.store.add_owner_message(
@@ -416,6 +429,7 @@ mod tests {
                     how: "Export the certificate from Keychain Access".into(),
                     encode: "base64".into(),
                     verify: "the release workflow signs".into(),
+                    blocks: vec![],
                 },
                 ticked: false,
                 status: "cant_verify",
@@ -428,6 +442,7 @@ mod tests {
                     how: "Copy the key id from App Store Connect".into(),
                     encode: String::new(),
                     verify: String::new(),
+                    blocks: vec![],
                 },
                 ticked: true,
                 status: "ticked",

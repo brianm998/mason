@@ -49,6 +49,13 @@ pub struct Daemon {
     store_full: AtomicU64,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
     unblock_credit_ms: u64,
+    /// `[owner_action] close_grace_s` in ms, read at start (#2328).
+    pub(crate) owner_close_grace_ms: u64,
+    /// When the owner last ticked an item of each owner-action task (ms), for the close grace.
+    /// Not kept across a restart: the grace then starts when the re-check first sees it.
+    pub(crate) owner_tick_at: Mutex<HashMap<TaskId, u64>>,
+    /// A fixed "now" in ms for tests (0: the real clock); see [`Daemon::clock_ms`].
+    clock_override_ms: AtomicU64,
     pub disk_sizes: Arc<crate::disk::Sizes>,
     /// The measured sizes of the pipeline's worktrees (s1145).
     pub worktree_sizes: crate::worktrees::Sizes,
@@ -417,6 +424,9 @@ impl Daemon {
             silent: Mutex::default(),
             store_full: AtomicU64::new(0),
             unblock_credit_ms: rcfg.unblock_credit_s.saturating_mul(1000),
+            owner_close_grace_ms: rcfg.owner_close_grace_s.saturating_mul(1000),
+            owner_tick_at: Mutex::default(),
+            clock_override_ms: AtomicU64::new(0),
             disk_sizes: Default::default(),
             worktree_sizes: Default::default(),
             worst_stall_ms: AtomicU64::new(0),
@@ -588,6 +598,24 @@ impl Daemon {
     pub fn save_cpu_history(&self) {
         let ring = self.cpu_history.lock().unwrap_or_else(|e| e.into_inner());
         ring.save(&self.cfg.data_dir.join(crate::cpuhistory::FILE));
+    }
+
+    /// The time the owner-action grace reads: the real clock unless a test fixed it.
+    pub fn clock_ms(&self) -> u64 {
+        match self.clock_override_ms.load(Ordering::SeqCst) {
+            0 => now_ms(),
+            t => t,
+        }
+    }
+
+    /// The grace an owner-action task stays open after its last tick, in ms.
+    pub fn owner_close_grace_ms(&self) -> u64 {
+        self.owner_close_grace_ms
+    }
+
+    /// Fix the clock [`Daemon::clock_ms`] reads (tests); 0 gives the real one back.
+    pub fn set_clock_ms(&self, ms: u64) {
+        self.clock_override_ms.store(ms, Ordering::SeqCst);
     }
 
     /// The readings in the `span_ms` before `now_ms`, oldest first.

@@ -5,9 +5,8 @@ import MasonTokens
 import MonitorCore
 import SwiftUI
 
-/// The phone's root (Part 17, portrait): the sidebar is the first screen and choosing a row
-/// pushes its page, with Back to return. Count tiles scroll sideways above a Home row, then the
-/// state sections, Landing, Usage, Health and Settings. The navigation bar carries a compact
+/// The phone's root (Part 17, #2313): a tab bar (Home, Tasks, Landing, More), each tab its own
+/// stack; choosing a row pushes its page on the tab that owns it, with Back to return. The navigation bar carries a compact
 /// status line (connection, paused, the attention count); banners sit above the list.
 /// Every page the Mac monitor has is here but the pipeline editor (`PhoneLayout.phoneHasNo`).
 /// Speech is off on the phone: this app never installs a speech sink or claims to speak.
@@ -21,9 +20,10 @@ public struct PhoneRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     #endif
 
-    public init(model: MonitorModel, pushed: [Page] = []) {
+    public init(model: MonitorModel, pushed: [Page] = [], tab: PhoneTab? = nil) {
         self.model = model
-        if !pushed.isEmpty { model.phoneNav = PhoneNav(stack: pushed) }
+        if let tab { model.phoneTabs.selected = tab }
+        for page in pushed { model.phoneTabs.show(page) }
     }
 
     /// The model's navigation, shared with the pad layout.
@@ -45,35 +45,18 @@ public struct PhoneRootView: View {
         .onAppear {
             SharedTick.shared.model = model
             // Arriving from the pad layout: show the page it was on.
-            var n = model.phoneNav
+            var n = model.phoneTabs
             n.follow(model.page)
-            if n != model.phoneNav { model.phoneNav = n }
+            if n != model.phoneTabs { model.phoneTabs = n }
         }
-        .onOpenURL { url in if let p = Page.from(url: url) { model.open(url: url); model.phoneNav.follow(p) } }
+        .onOpenURL { url in if let p = Page.from(url: url) { model.open(url: url); model.phoneTabs.follow(p) } }
     }
 
     private var stack: some View {
-        NavigationStack(path: Binding(get: { model.phoneNav.stack }, set: { model.phoneNav.replace($0) })) {
-            VStack(spacing: 0) {
-                BannersView(model: model, windowHeight: windowHeight)
-                PhoneSidebarScreen(model: model) { select($0) }
-            }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
-            .phoneChrome(model: model, title: "MASON", open: openAttention, add: { adding = true }, improve: { improving = true })
-            .navigationDestination(for: Page.self) { page in
-                PhoneDetailScreen(model: model, page: page)
-                    .phoneChrome(model: model, title: phoneTitle(page, model: model), open: openAttention, add: { adding = true }, improve: { improving = true })
-            }
-        }
-        // The model's page follows the stack (it picks what the daemon sends), and a page the
-        // model opens itself (a link inside a page) is pushed.
-        .onChange(of: model.phoneNav.stack) { _, s in
-            let page = s.last ?? .home
-            if model.page != page { model.go(page) }
-        }
-        .onChange(of: model.page) { _, page in model.phoneNav.follow(page) }
-        .sheet(isPresented: $adding) { AddTaskSheet(model: model, isPresented: $adding) }
-        .sheet(isPresented: $improving) { ImprovePopup(model: model, isPresented: $improving, allowsReview: false) }
+        PhoneTabRoot(model: model, windowHeight: windowHeight, setHeight: { windowHeight = $0 },
+                     openAttention: openAttention, add: { adding = true }, improve: { improving = true })
+            .sheet(isPresented: $adding) { AddTaskSheet(model: model, isPresented: $adding) }
+            .sheet(isPresented: $improving) { ImprovePopup(model: model, isPresented: $improving, allowsReview: false) }
     }
 
     /// The attention count in the status line opens the first task that needs the owner.
@@ -81,7 +64,7 @@ public struct PhoneRootView: View {
         if let t = model.firstNeedingYou { select(.task(t)) } else { select(.home) }
     }
 
-    private func select(_ page: Page) { model.phoneNav.select(page) }
+    private func select(_ page: Page) { model.phoneTabs.show(page) }
 }
 
 /// The title of a pushed page.
@@ -153,6 +136,7 @@ struct PhoneChrome: ViewModifier {
     let open: () -> Void
     let add: () -> Void
     let improve: () -> Void
+    @Environment(\.iosChrome) var ios
 
     func body(content: Content) -> some View {
         content
@@ -161,6 +145,7 @@ struct PhoneChrome: ViewModifier {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
+                if ios != nil { ToolbarItem(placement: .navigation) { ConnectionPillView(model: model) } }
                 ToolbarItem(placement: .principal) { PhoneStatusLine(model: model, open: open) }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
@@ -288,95 +273,5 @@ struct PhoneTaskRow: View {
             Spacer(minLength: 0)
             PhoneStateIcon(state: row.state, trailing: true)
         }
-    }
-}
-
-struct PhoneSidebarScreen: View {
-    @Environment(\.theme) var theme
-    @Bindable var model: MonitorModel
-    let choose: (Page) -> Void
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            List {
-                // PhoneLayout.sidebarOrder: tiles, Home, sections, Landing, Usage; then morePages.
-                Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(model.header?.counts ?? [], id: \.state) { c in tile(c, proxy: proxy) }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
-                }
-                PhoneNavRow(title: "Home", icon: "house", id: "sidebar:home") { choose(.home) }
-                ForEach(model.sidebar?.sections ?? [], id: \.state) { sec in
-                    Section {
-                        ForEach(model.filteredRows(sec), id: \.id) { r in
-                            // Task #2218: the same card as the Mac sidebar, at the screen's width.
-                            RowView(
-                                row: r, selected: false, canAct: model.canAct, clock: model.live, store: model.progress,
-                                approving: model.pendingLabel(task: r.id, action: "approve"), busy: model.isBusy(task: r.id),
-                                showMarks: true, account: ProviderCards.accountLabel(r, accounts: model.accountCount),
-                                go: { choose($0) }, approve: { [model] id in model.approve(id) }
-                            )
-                            .equatable()
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets())
-                        }
-                    } header: {
-                        HStack(spacing: 4) {
-                            PhoneStateIcon(state: sec.state)
-                            Text("\(sec.title) (\(model.countText(sec)))").fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                            if let page = Page.sectionPage(sec.state) {
-                                Button { choose(page) } label: { Image(systemName: "chevron.right") }
-                                    .accessibilityLabel("Open \(sec.title)")
-                                    .accessibilityIdentifier("section-open:\(sec.state)")
-                            }
-                        }
-                        .id(sec.state)
-                    }
-                }
-                PhoneNavRow(title: "Landing", icon: "arrow.down.to.line", id: "sidebar:landing") { choose(.landing) }
-                PhoneNavRow(title: "LLM Providers", icon: "gauge", id: "sidebar:usage") { choose(.usage) }
-                PhoneNavRow(title: "Releases", icon: "shippingbox", id: "sidebar:releases") { choose(.releases) }
-                ForEach(PhoneLayout.morePages, id: \.self) { page in
-                    PhoneNavRow(title: phoneTitle(page, model: model), icon: page == .health ? "heart.text.square" : "gearshape",
-                                id: "sidebar:\(page == .health ? "health" : "settings")") { choose(page) }
-                }
-                Toggle("Mute", isOn: $model.muted).accessibilityIdentifier("sidebar:mute")
-            }
-        }
-    }
-
-    /// A count tile: a tap pushes the state's page (or its one task); a state without a page
-    /// scrolls to its section.
-    private func tile(_ c: StateCount, proxy: ScrollViewProxy) -> some View {
-        let wants = c.wantsYou && model.connected
-        return Button {
-            let rows = model.sectionRows(c.state).map(\.id)
-            if let page = PhoneLayout.tileTarget(state: c.state, rows: rows, connected: model.connected) {
-                choose(page)
-            } else {
-                model.reveal(state: c.state)
-                proxy.scrollTo(c.state, anchor: .top)
-            }
-        } label: {
-            VStack(spacing: 2) {
-                PhoneStateIcon(state: c.state)
-                Text(model.tileCount(c)).font(.title2.bold())
-                    .foregroundStyle(wants ? theme.attention : theme.text)
-                Text(model.tileLabel(c)).font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 8).fill(wants ? theme.attentionTint : theme.surface))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(wants ? theme.attention : theme.border, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(model.tileCount(c)) \(model.tileLabel(c))")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityIdentifier("tile:\(c.state)")
     }
 }

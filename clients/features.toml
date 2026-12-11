@@ -90,6 +90,17 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.phone-chats-screen]
+description = "The iPhone has a Chats screen listing owner chats and opens a chat in a phone-sized sheet"
+swift = "n/a"
+compose = "n/a"
+ios = "difference"
+ios_ipad = "ipad.chats-screen"
+ios_iphone = "done"
+android = "n/a"
+platform_reason = "Deliberate: on the iPad and desktop the chat opens beside the task, so no separate screen is needed"
+android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
+
 [feature.chat-choices]
 description = "The agent's question in the owner chat is a card: one button per option (the recommended one prominent and marked), an Other field, checkboxes with a Send the checked options button for a multi-select, and keys (arrows move, Return sends, 1-4 pick); a click sends the label as the owner's message, queued like a typed one while the agent works; once answered, or in an ended session, and for every card but the newest, the card is read-only with the chosen option ticked; Tab in an empty composer fills in the agent's suggested reply (or the card's recommended option) without sending it"
 platform_reason = "The phone and iPad apps have no agent sessions (ipad.agent-sessions, phone.agent-sessions)"
@@ -286,6 +297,17 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.phone-task-page]
+description = "The iPhone task page has full-screen decisions, a bottom action bar, swipe actions on rows and a log tail"
+swift = "n/a"
+compose = "n/a"
+ios = "difference"
+ios_ipad = "ipad.task-page"
+ios_iphone = "done"
+android = "n/a"
+platform_reason = "Deliberate: thumb-reach actions and full-screen decisions suit a phone; the wider pages keep the desktop layout"
+android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
+
 [feature.readable-plan]
 description = "A task's plan as a document: summary, numbered steps, files (copy each), acceptance criteria as a checklist, other keys; Copy plan (Markdown) and Copy JSON; no JSON on screen"
 swift = "done"
@@ -306,6 +328,15 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 description = "An owner-action task's page: the checklist with a status chip per item, Done per item, N of M done, Get help (task and item); no tests, placement or steps controls"
 swift = "done"
 compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.owner-action-cards]
+description = "An owner-action task's items as cards: header with number, name, kind, status chip and a Done button (Undo when the daemon allows it); a done card is muted and collapses to its header, and opens again on a click; typed blocks (text with inline-code chips that copy, command, edit, content) with every command, file edit and content in a bordered monospace box with a copy icon; 'How to tell it worked'; 'All done: closes in N s' during the close grace; the Task section shows the filer's summary, not the tick commands"
+platform_reason = "Compose follows in its own task (#2330)"
+swift = "done"
+compose = "todo"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
@@ -370,6 +401,17 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
+
+[feature.phone-compact-pages]
+description = "Landing, Landed, Health, Settings and the task graph have compact phone pages (one column, disclosure sections) instead of the wide pages"
+swift = "n/a"
+compose = "n/a"
+ios = "difference"
+ios_ipad = "ipad.compact-pages"
+ios_iphone = "done"
+android = "n/a"
+platform_reason = "Deliberate: the wide pages do not fit a phone; the iPad and desktop clients show them whole"
+android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
 
 [feature.landing-batch-ci]
 description = "The landing page shows each batch's CI under it: per workflow the jobs queued, running, passed and failed (failed in the alert colour), 'queued for a runner' while none has started, and a link that opens the run's http(s) address"
@@ -534,6 +576,17 @@ ios = "done"
 android = "n/a"
 android_reason = "A phone has no arrow keys; every option is a button and Other has its own box"
 
+[feature.pad-keyboard-pointer]
+description = "The iPad has keyboard shortcuts, pointer hover effects and context menus on task rows"
+swift = "n/a"
+compose = "n/a"
+ios = "difference"
+ios_ipad = "done"
+ios_iphone = "phone.keyboard-pointer"
+android = "n/a"
+platform_reason = "Deliberate: an iPad is used with a keyboard and trackpad; a phone is touch only, so the shortcuts and hover are not wired there"
+android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
+
 [feature.decision-card-multi-select]
 description = "A card that takes several answers shows a checkbox per option; Space toggles the highlighted one, Return sends the checked set (\"1,3\"), Other keeps its box; monitor tools take the same list"
 swift = "done"
@@ -623,6 +676,17 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.pad-release-actions]
+description = "The iPad task page offers the release actions (Release, Revive, Retry, Add blocker) with the owner-only release gate"
+swift = "n/a"
+compose = "n/a"
+ios = "difference"
+ios_ipad = "done"
+ios_iphone = "phone.release-actions"
+android = "n/a"
+platform_reason = "Deliberate: release needs the room of the iPad's detail pane; the phone shows the blockers and leaves release to the iPad or desktop"
+android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
+
 [feature.speech-queue]
 description = "A short sound, then one sentence naming the task, what is wrong and what to do; announcements queue and never overlap; three or more waiting at once are read as one summary line from the daemon (`[speech] summarize_from`, default 3, 0 = off); 'wants a decision' and 'broke' use different sounds; muting silences sound and speech and leaves every banner and the attention count"
 swift = "done"
@@ -662,6 +726,39 @@ compose = "done"
 ios = "done"
 android = "n/a"
 android_reason = "A phone has no side panel to drag wider: the sidebar is its own screen"
+
+[feature.phone-tab-layout]
+description = "On an iPhone the app is a tab bar (Home, Tasks, Landing, More) with search and an attention badge on the tab"
+swift = "n/a"
+compose = "n/a"
+ios = "difference"
+ios_ipad = "ipad.tab-layout"
+ios_iphone = "done"
+android = "n/a"
+platform_reason = "Deliberate: a phone is too narrow for the sidebar, so the tab bar replaces it; the desktop clients and the iPad keep the sidebar"
+android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
+
+[feature.pad-split-layout]
+description = "On an iPad the app is a NavigationSplitView (sidebar and detail) with its own portrait and landscape sidebar rules"
+swift = "n/a"
+compose = "n/a"
+ios = "difference"
+ios_ipad = "done"
+ios_iphone = "phone.split-layout"
+android = "n/a"
+platform_reason = "Deliberate: the split layout needs the iPad's width; the desktop clients have their own sidebar and the iPhone uses tabs"
+android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
+
+[feature.phone-landscape-split]
+description = "An iPhone wide enough in landscape shows the task list and the detail side by side; in portrait it is a list that pushes the detail"
+swift = "n/a"
+compose = "n/a"
+ios = "difference"
+ios_ipad = "ipad.landscape-split"
+ios_iphone = "done"
+android = "n/a"
+platform_reason = "Deliberate: only a phone needs this rule, the iPad is always split and the desktop clients have a sidebar"
+android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
 
 [feature.sidebar-task-cards]
 description = "The sidebar's task rows are task cards filled with the status colour, at the panel's width (no size buttons: the divider sets the width), a fixed 6 pt gap between them, an accent ring on the selected one; Approve, the issue link and the blockers sit under the card"
@@ -706,6 +803,46 @@ platform_reason = "The pipeline graph is read-only on the iPad; PlatformFeatures
 status = "deliberate-difference"
 description = "Opening, attaching to and typing into an agent's session"
 platform_reason = "A session needs a keyboard and a terminal-sized view, and a phone connection that drops would leave one half-driven"
+
+[ipad.tab-layout]
+status = "deliberate-difference"
+description = "The iPhone tab bar navigation"
+platform_reason = "The iPad uses the split layout, not tabs"
+
+[ipad.landscape-split]
+status = "deliberate-difference"
+description = "The iPhone wide-landscape list and detail rule"
+platform_reason = "The iPad is always split, so there is nothing to switch"
+
+[ipad.compact-pages]
+status = "deliberate-difference"
+description = "Phone compact pages"
+platform_reason = "The iPad has the room for the full pages"
+
+[ipad.chats-screen]
+status = "deliberate-difference"
+description = "The phone Chats screen and sheet"
+platform_reason = "The iPad opens a chat beside the task"
+
+[ipad.task-page]
+status = "deliberate-difference"
+description = "The phone task page's bottom action bar and swipe actions"
+platform_reason = "The iPad task page uses the wider layout"
+
+[phone.split-layout]
+status = "deliberate-difference"
+description = "The NavigationSplitView root"
+platform_reason = "A phone is too narrow for a sidebar and detail side by side in portrait; it uses tabs"
+
+[phone.keyboard-pointer]
+status = "deliberate-difference"
+description = "Keyboard shortcuts, pointer hover and context menus"
+platform_reason = "A phone is touch only; its actions are the swipe actions and the action bar"
+
+[phone.release-actions]
+status = "deliberate-difference"
+description = "Release, Revive, Retry and Add blocker on the task page"
+platform_reason = "The release gate and its blocker picker need the iPad's detail pane"
 
 [feature.mascot-start-image]
 description = "Until the first header arrives the window shows the start image (whole, never cropped, no progress bar) with the real connection status beneath it: looking for the daemon, connecting, or the reconnect text; it goes at the first header and later disconnects use the banners only"
@@ -1067,7 +1204,7 @@ android = "todo"
 platform_reason = "The Compose Landed page is task #2141 (Compose todo); Android follows it"
 
 [feature.new-project]
-description = "File > New Project… (and a 'Start a new project' entry in the project picker's + menu) opens a window to start a project from nothing: the owner chats with the setup agent (the same chat view as every owner session) on the left, and on the right sees the Brief as the agent fills it (each field changes only by asking in chat: a pencil puts 'Change <field> to ' in the composer), the Machines with a verdict badge per machine (builds and tests / builds only / cannot), why and what is missing and a Re-check button, with a blocking assessment shown in red and Create disabled, Setup ('N steps for you' opens the Instructions dialog for the session's own steps: Open in browser for a step with a url, the last result of its check as passed / failed with words / can't verify, Done runs the check, Skip, the chat below writes to the New Project session itself, revised steps replace the list with the revised marker; never a field for a secret), a Create button enabled once the agent said the brief is ready, no assessment blocks and every checked step passed or was skipped, with its progress notices and then the project id and path, and the Starter tasks as an ordered list with dependency indent, each expandable, with Remove, Edit, Approve all and Approve selected, then Open project; the window stays reachable from Active sessions while the session is open and Close keeps the session open"
+description = "File > New Project… (and the \"New Project\" button in the top bar) opens a window to start a project from nothing: the owner chats with the setup agent (the same chat view as every owner session) on the left, and on the right sees the Brief as the agent fills it (each field changes only by asking in chat: a pencil puts 'Change <field> to ' in the composer), the Machines with a verdict badge per machine (builds and tests / builds only / cannot), why and what is missing and a Re-check button, with a blocking assessment shown in red and Create disabled, Setup ('N steps for you' opens the Instructions dialog for the session's own steps: Open in browser for a step with a url, the last result of its check as passed / failed with words / can't verify, Done runs the check, Skip, the chat below writes to the New Project session itself, revised steps replace the list with the revised marker; never a field for a secret), a Create button enabled once the agent said the brief is ready, no assessment blocks and every checked step passed or was skipped, with its progress notices and then the project id and path, and the Starter tasks as an ordered list with dependency indent, each expandable, with Remove, Edit, Approve all and Approve selected, then Open project; the window stays reachable from Active sessions while the session is open and Close keeps the session open"
 platform_reason = "Swift monitor first (#2118); the Compose desktop wizard is #2119. The phone and iPad apps have no New Project window"
 swift = "done"
 compose = "todo"

@@ -130,6 +130,7 @@ fn name(k: &EventKind) -> &'static str {
         TaskFiled { .. } => "TaskFiled",
         OwnerActionFiled { .. } => "OwnerActionFiled",
         OwnerActionTicked { .. } => "OwnerActionTicked",
+        OwnerActionUnticked { .. } => "OwnerActionUnticked",
         OwnerActionItemRevised { .. } => "OwnerActionItemRevised",
         Approved { .. } => "Approved",
         ApprovedRefined { .. } => "ApprovedRefined",
@@ -308,6 +309,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | ReleasePlanBuildStarted { .. }
         | ReleasePlanCancelled { .. } => None,
         OwnerActionTicked { task, .. }
+        | OwnerActionUnticked { task, .. }
         | OwnerActionItemRevised { task, .. }
         | Approved { task }
         | TaskSplit { parent: task, .. }
@@ -615,12 +617,27 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             }
             w.owner_ticks.entry(*task).or_default().insert(item.clone());
         }
+        E::OwnerActionUnticked { task, item } => {
+            get(w, *task)?;
+            let known = w
+                .owner_actions
+                .get(task)
+                .is_some_and(|c| c.iter().any(|i| i.name == *item));
+            if !known {
+                return Err(ReduceError::UnknownChecklistItem(item.clone()));
+            }
+            let removed = w.owner_ticks.get_mut(task).is_some_and(|t| t.remove(item));
+            if !removed {
+                return Err(ReduceError::UnknownChecklistItem(item.clone()));
+            }
+        }
         E::OwnerActionItemRevised {
             task,
             item,
             how,
             encode,
             verify,
+            blocks,
         } => {
             get(w, *task)?;
             let items = w
@@ -637,6 +654,9 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 }
                 if let Some(v) = verify {
                     i.verify = v.clone();
+                }
+                if let Some(b) = blocks {
+                    i.blocks = b.clone();
                 }
             }
         }

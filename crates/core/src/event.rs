@@ -78,6 +78,11 @@ pub enum EventKind {
         task: TaskId,
         item: String,
     },
+    /// The owner took a tick back (#2328): the item is open again.
+    OwnerActionUnticked {
+        task: TaskId,
+        item: String,
+    },
     /// An owner-action help chat (task 2250) corrected the instructions of one checklist item:
     /// each field given replaces the item's own (`None` leaves it as it is). Every item named
     /// `item` is changed. Never a value: an item names a secret, it does not carry it.
@@ -87,6 +92,8 @@ pub enum EventKind {
         how: Option<String>,
         encode: Option<String>,
         verify: Option<String>,
+        /// Replaces the item's blocks whole (#2327); `None` leaves them.
+        blocks: Option<Vec<crate::owner_action::ActionBlock>>,
     },
     Approved {
         task: TaskId,

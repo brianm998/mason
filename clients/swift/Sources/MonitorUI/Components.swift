@@ -804,7 +804,10 @@ struct ActionButtons: View {
     var failedPage: FailedPage? = nil
     /// False on an owner-action task's page, which has no tests to skip.
     var skipAllTesting = true
+    /// The phone task page's bottom bar: Chat, up to three actions as buttons, or one Actions menu.
+    var asBottomBar = false
     @State private var otherOpen = false
+    @State private var confirm: String?
 
     /// The daemon's actions this platform may show: with agent sessions off there is no Open session.
     static func offered(_ actions: [String], features: PlatformFeatures) -> [String] {
@@ -813,9 +816,15 @@ struct ActionButtons: View {
 
     var body: some View {
         // One row when it fits; on a phone, too many buttons for the width stack in a column.
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: theme.spacing) { buttons }
-            VStack(alignment: .leading, spacing: theme.spacing) { buttons }
+        Group {
+            if asBottomBar {
+                bar
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: theme.spacing) { buttons }
+                    VStack(alignment: .leading, spacing: theme.spacing) { buttons }
+                }
+            }
         }
         .alert(OpenSession.confirmQuestion, isPresented: Binding(
             get: { model.sessionPrompt == row.id },
@@ -866,6 +875,10 @@ struct ActionButtons: View {
             .accessibilityIdentifier("action:\(row.id):other-actions")
             if otherOpen { ForEach(hidden, id: \.self) { a in button(a) } }
         }
+        errorLines
+    }
+
+    @ViewBuilder var errorLines: some View {
         if let why = model.actionError(task: row.id) {
             Text(why).font(theme.small()).foregroundStyle(theme.attention)
                 .accessibilityIdentifier("action:\(row.id):error")
@@ -878,6 +891,62 @@ struct ActionButtons: View {
             Text(notice).font(theme.small()).foregroundStyle(theme.attention)
                 .accessibilityIdentifier("action:\(row.id):open_session:notice")
         }
+    }
+
+    /// The bottom bar: destructive actions ask first; a viewer gets nothing.
+    @ViewBuilder var bar: some View {
+        let all = Self.offered(row.allowedActions, features: features).filter { shown($0) }
+        let layout = PhoneActions.group(allowed: all, canAct: model.canAct)
+        let chat = model.canAct && features.ownerChat
+        if layout != .none || chat {
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                errorLines
+                HStack(spacing: theme.spacing) {
+                    if chat {
+                        Button { model.openTaskChat(row.id) } label: { Text("Chat").pill() }
+                            .buttonStyle(.plain).touchTarget()
+                            .accessibilityIdentifier("action:\(row.id):chat")
+                    }
+                    switch layout {
+                    case .none: EmptyView()
+                    case .buttons(let list):
+                        ForEach(list, id: \.self) { a in barButton(a) }
+                    case .menu(let list):
+                        Menu {
+                            ForEach(list, id: \.self) { a in
+                                Button(role: PhoneActions.isDestructive(a) ? .destructive : nil) { tap(a) } label: { Text(label(a)) }
+                                    .disabled(model.isBusy(task: row.id))
+                                    .accessibilityIdentifier("action:\(row.id):\(a)")
+                            }
+                        } label: { Text("Actions").pill() }
+                            .touchTarget()
+                            .accessibilityIdentifier("action:\(row.id):menu")
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .confirmationDialog(confirm.map { label($0) } ?? "", isPresented: Binding(
+                get: { confirm != nil }, set: { if !$0 { confirm = nil } }
+            ), titleVisibility: .visible) {
+                if let a = confirm {
+                    Button(label(a), role: .destructive) { confirm = nil; run(a) }
+                }
+                Button("Cancel", role: .cancel) { confirm = nil }
+            } message: {
+                Text("This changes the task. Continue?")
+            }
+        }
+    }
+
+    func barButton(_ a: String) -> some View {
+        Button { tap(a) } label: { PendingLabel(text: label(a), pending: model.pendingCommand(task: row.id, action: a), prominent: a == "approve") }
+            .buttonStyle(.plain).touchTarget()
+            .disabled(model.isBusy(task: row.id))
+            .accessibilityIdentifier("action:\(row.id):\(a)")
+    }
+
+    func tap(_ a: String) {
+        if PhoneActions.isDestructive(a) { confirm = a } else { run(a) }
     }
 
     func button(_ a: String) -> some View {
@@ -1646,5 +1715,115 @@ struct PendingLabel: View {
         }
         .pill(prominent: prominent)
 
+    }
+}
+
+/// Copies `text` through `model.copier` (a test captures it) or the pasteboard.
+@MainActor
+func copyText(_ model: MonitorModel, _ text: String) {
+    (model.copier ?? copyToPasteboard)(text)
+}
+
+/// The copy icon every copy button in the monitor shares: `doc.on.doc`, a checkmark for about 1.5 s
+/// after the click, tooltip and accessibility label "Copy".
+struct CopyIconButton: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let text: String
+    var id: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            copyText(model, text)
+            copied = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(theme.small())
+                .foregroundStyle(copied ? theme.accent : theme.muted)
+        }
+        .buttonStyle(.plain).touchTarget()
+        .hint("Copy")
+        .accessibilityLabel("Copy")
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// Monospace text in a bordered, rounded box: scrolls sideways, copy icon at the top right.
+struct CodeBox: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let text: String
+    /// Shown above the box (language, host and dir, a label).
+    var caption: String = ""
+    var copyId: String = "code-copy"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            if !caption.isEmpty { Text(caption).font(theme.small()).foregroundStyle(theme.muted) }
+            ZStack(alignment: .topTrailing) {
+                ScrollView(.horizontal) {
+                    Text(text).font(theme.mono()).textSelection(.enabled)
+                        .padding(theme.spacing).padding(.trailing, theme.spacingLarge)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                CopyIconButton(model: model, text: text, id: copyId).padding(theme.spacingSmall)
+            }
+            .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.background))
+            .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
+        }
+    }
+}
+
+/// An inline `code` span: monospace chip with a thin border and a small copy icon; a click copies it.
+struct CodeChip: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let text: String
+    var id: String
+
+    var body: some View {
+        Button { copyText(model, text) } label: {
+            HStack(spacing: 3) {
+                Text(text).font(theme.mono())
+                Image(systemName: "doc.on.doc").font(theme.small()).foregroundStyle(theme.muted)
+            }
+            .padding(.horizontal, theme.spacingSmall)
+            .overlay(RoundedRectangle(cornerRadius: theme.radius / 2).stroke(theme.border))
+        }
+        .buttonStyle(.plain)
+        .hint("Copy")
+        .accessibilityLabel("Copy")
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// Lays children left to right and wraps to a new line when the row is full.
+struct WrapLayout: Layout {
+    var spacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let w = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, maxX: CGFloat = 0
+        for v in subviews {
+            let s = v.sizeThatFits(.unspecified)
+            if x > 0, x + s.width > w { x = 0; y += rowH + spacing; rowH = 0 }
+            x += s.width + spacing; rowH = max(rowH, s.height); maxX = max(maxX, x - spacing)
+        }
+        return CGSize(width: maxX, height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
+        for v in subviews {
+            let s = v.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + s.width > bounds.maxX { x = bounds.minX; y += rowH + spacing; rowH = 0 }
+            v.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
+            x += s.width + spacing; rowH = max(rowH, s.height)
+        }
     }
 }

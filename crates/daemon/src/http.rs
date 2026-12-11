@@ -108,6 +108,8 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
     }
     if let Some(items) = w.owner_actions.get(&t.id) {
         v["owner_action"] = crate::owneraction::view(d, w, t.id, items);
+        v["owner_action_summary"] = json!(crate::owneraction::summary_of(&t.body));
+        v["owner_action_closes_at_ms"] = json!(crate::owneraction::closes_at_ms(d, w, t.id));
     }
     if t.state == State::Failed {
         v["retry_to"] = json!(retry_default(&task_def(d, t), t));
@@ -1562,6 +1564,25 @@ async fn owner_action_tick(
     let d2 = d.clone();
     d.pool
         .run(move || crate::owneraction::tick(&d2, TaskId(id), &item))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The owner takes the tick of an owner-action item back (`{"item": NAME}`, #2328).
+async fn owner_action_untick(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<u64>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "untick an owner-action item")?;
+    let item = b["item"].as_str().unwrap_or_default().to_string();
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::owneraction::untick(&d2, TaskId(id), &item))
         .await
         .map_err(pool_err)?
         .map_err(|e| fail(StatusCode::CONFLICT, e))?;
@@ -6787,6 +6808,11 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/lan", get(crate::lan::status))
         .route("/lan/doctor", get(crate::lan_doctor::doctor))
         .route("/pair/codes", post(crate::lan::issue_code))
+        .route(
+            "/pair/requests/{id}/allow",
+            post(crate::pair_request::allow),
+        )
+        .route("/pair/requests/{id}/deny", post(crate::pair_request::deny))
         .route("/devices", get(crate::lan::devices))
         .route("/devices/{id}/revoke", post(crate::lan::revoke))
         .route(
@@ -6826,6 +6852,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/cancel", post(cancel))
         .route("/tasks/{id}/move", post(move_task))
         .route("/tasks/{id}/tick", post(owner_action_tick))
+        .route("/tasks/{id}/untick", post(owner_action_untick))
         .route("/tasks/{id}/help", post(owner_action_help))
         .route("/tasks/{id}/edits", get(task_edits))
         .route("/tasks/{id}/owner-notes", get(owner_notes))

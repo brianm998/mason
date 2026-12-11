@@ -149,17 +149,17 @@ struct ChatTranscriptContent: View {
 }
 
 /// What the transcript's scroll view measured: the content's offset from its top and its height.
-private struct ChatScrollMetrics: Equatable {
+struct ChatScrollMetrics: Equatable {
     var offset: CGFloat = 0
     var content: CGFloat = 0
 }
 
-private struct ChatScrollKey: PreferenceKey {
+struct ChatScrollKey: PreferenceKey {
     static let defaultValue = ChatScrollMetrics()
     static func reduce(value: inout ChatScrollMetrics, nextValue: () -> ChatScrollMetrics) { value = nextValue() }
 }
 
-private struct ChatViewportKey: PreferenceKey {
+struct ChatViewportKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
@@ -323,23 +323,7 @@ struct ChatCodeBlock: View {
     let text: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(language.isEmpty ? "code" : language).font(theme.small()).foregroundStyle(theme.muted)
-                Spacer(minLength: 0)
-                Button("Copy") { (model.copier ?? copyToPasteboard)(text) }
-                    .buttonStyle(.plain).font(theme.small()).foregroundStyle(theme.link).touchTarget()
-                    .accessibilityIdentifier("chat-copy")
-            }
-            .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacing / 2)
-            Divider()
-            ScrollView(.horizontal) {
-                Text(text).font(theme.mono()).textSelection(.enabled)
-                    .padding(theme.spacing).fixedSize(horizontal: true, vertical: true)
-            }
-        }
-        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.background))
-        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
+        CodeBox(model: model, text: text, caption: language.isEmpty ? "code" : language, copyId: "chat-copy")
     }
 }
 

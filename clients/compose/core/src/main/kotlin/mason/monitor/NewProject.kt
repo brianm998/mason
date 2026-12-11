@@ -23,6 +23,9 @@ object NewProjectWords {
     const val title = "New Project"
     const val menuItem = "New Project…"
     const val pickerEntry = "Start a new project"
+    /** The two top-bar buttons (the Swift client's, word for word). */
+    const val addExistingButton = "Add Existing Project"
+    const val newProjectButton = "New Project"
     const val brief = "Brief"
     const val machines = "Machines"
     const val setup = "Setup"

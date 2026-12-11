@@ -51,6 +51,8 @@ pub const EXCLUSIVE: &str = "exclusive";
 /// [disk]     # below this much free disk, no compile and no LLM session starts
 /// floor_gb = 20
 /// stall_ms = 2000        # no further compile while the build disk is this slow (0: off)
+/// [owner_action]
+/// close_grace_s = 60     # an owner-action task closes this long after its last tick (Undo works)
 /// [order]    # who goes first when work waits for a resource
 /// # Line order is fixed (#1273): priority, then when the task first started. `priority_first`
 /// # and `max_wait_s` are still read and ignored, so an older file loads.
@@ -108,7 +110,13 @@ pub struct ResourceCfg {
     /// Seconds a task that queued tasks are blocked on counts as started earlier
     /// (`[order] unblock_credit_s`, 0: off).
     pub unblock_credit_s: u64,
+    /// Seconds an owner-action task stays open after the owner ticked its last open item, so
+    /// an Undo still applies (`[owner_action] close_grace_s`, #2328).
+    pub owner_close_grace_s: u64,
 }
+
+/// The default `owner_action.close_grace_s`: one minute.
+pub const DEFAULT_OWNER_CLOSE_GRACE_S: u64 = 60;
 
 /// The default `order.unblock_credit_s`: half an hour.
 pub const DEFAULT_UNBLOCK_CREDIT_S: u64 = 1800;
@@ -246,6 +254,7 @@ impl Default for ResourceCfg {
             exclusive_origins: vec![],
             task_run_hold_max_s: DEFAULT_TASK_RUN_HOLD_MAX_S,
             unblock_credit_s: DEFAULT_UNBLOCK_CREDIT_S,
+            owner_close_grace_s: DEFAULT_OWNER_CLOSE_GRACE_S,
         }
     }
 }
@@ -283,6 +292,12 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
             if key == "order" && name == "unblock_credit_s" {
                 c.unblock_credit_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.unblock_credit_s must be a whole number".to_string()
+                })? as u64;
+                continue;
+            }
+            if key == "owner_action" && name == "close_grace_s" {
+                c.owner_close_grace_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                    "resources.toml: owner_action.close_grace_s must be a whole number".to_string()
                 })? as u64;
                 continue;
             }

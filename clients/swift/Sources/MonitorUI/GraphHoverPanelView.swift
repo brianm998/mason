@@ -69,7 +69,7 @@ struct GraphHoverPanelView: View {
 }
 
 /// Opens the panel after the pointer rests on the card, keeps it while the pointer is over the card
-/// or the panel, and closes it after it leaves both. On a touch screen a long press opens it.
+/// or the panel, and closes it after it leaves both. On a touch screen a long press opens it; a pointer on iOS hovers like the Mac.
 private struct GraphHoverPanelModifier: ViewModifier {
     let node: Mason_V1_GraphNode
     let model: MonitorModel?
@@ -81,16 +81,13 @@ private struct GraphHoverPanelModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            #if canImport(AppKit)
             .onHover { overCard = $0; settle() }
-            #else
+            #if !canImport(AppKit)
             .onLongPressGesture { shown = true }
             #endif
             .popover(isPresented: $shown, arrowEdge: .bottom) {
                 GraphHoverPanelView(panel: GraphHoverPanel(node), model: model, taskId: node.id, open: { shown = false; open($0) })
-                    #if canImport(AppKit)
                     .onHover { overPanel = $0; settle() }
-                    #endif
             }
     }
 

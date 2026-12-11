@@ -1725,6 +1725,12 @@ message TaskDetailView {
   // An owner-action task's checklist, one entry per item with its status now (#2249). Empty
   // for any other task. Additive.
   repeated OwnerActionItem owner_action = 31;
+  // For an owner-action task: the filer's summary only, without MASON's generated sections
+  // (how to mark items done, what MASON can check) (#2327). Empty for any other task. Additive.
+  string owner_action_summary = 32;
+  // For an owner-action task whose every item is done by a tick and that closes after a short
+  // wait: when (epoch ms) it closes unless the owner undoes a tick. 0 otherwise (#2328). Additive.
+  uint64 owner_action_closes_at_ms = 33;
 }
 
 // One item of an owner-action task's checklist (#2249). Names only: an item never carries a
@@ -1748,6 +1754,28 @@ message OwnerActionItem {
   string status_text = 8;
   // The command that ticks it: "mason task tick <id> <name>".
   string tick_command = 9;
+  // The instructions as typed blocks, in order (#2327). Always filled: for an item filed
+  // without blocks they are derived from `how` (fenced shell blocks become commands, other
+  // fences content, the rest text). Additive.
+  repeated OwnerActionBlock blocks = 10;
+  // The owner ticked it and the task is still open: it can be taken back with
+  // `mason task untick` (#2328). Additive.
+  bool can_untick = 11;
+}
+
+// One typed part of an owner-action item's instructions (#2327). `kind` says which fields are
+// used: "text" (text; inline `code` allowed), "command" (run, optional host and dir), "edit"
+// (file, text = the content, action "add" or "replace") or "content" (label, text: any other
+// text the owner copies). Never a secret's value.
+message OwnerActionBlock {
+  string kind = 1;
+  string text = 2;
+  string run = 3;
+  string host = 4;
+  string dir = 5;
+  string file = 6;
+  string action = 7;
+  string label = 8;
 }
 
 // One phase of a suite in a test step's run: "wait" (for a slot or runner), "fail-first",
