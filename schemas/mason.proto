@@ -2525,6 +2525,8 @@ message ReleasesView {
   SetupState setup = 2;
   repeated TrainReleases trains = 3;
   string problem = 4;
+  // The project's downloads, for a project with no trains; unset when it has no GitHub repo.
+  DownloadsSummary downloads = 5;
 }
 
 message ReleaseStepView {

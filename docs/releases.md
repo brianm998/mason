@@ -277,6 +277,12 @@ Each train's card shows "442 downloads · 23 last 7 days · 61 last 30 days" and
 days, and "as of <time> UTC" is the tooltip. The click that opens the Downloads page is disabled
 until D6. Decision 1905.
 
+A project with a GitHub repo and no release setup (no `release.toml`) shows the same line, tracking
+text and click under its "not set up" state, so its Downloads page is reachable without typing
+`mason://downloads`. The daemon fills `ReleasesView.downloads` (the project's releases together,
+CI data left out); it is unset for a project with no GitHub repo and for one with trains, whose
+cards carry their own. Decision 2211, stage s2436.
+
 ## Announcements
 
 Optional, per train, in the project's registration file (not the repository):

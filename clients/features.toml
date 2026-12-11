@@ -1155,6 +1155,14 @@ ios = "done"
 android = "todo"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
 
+[feature.release-downloads-unconfigured]
+description = "The downloads line on the Releases page of a project with a GitHub repo and no release setup (ReleasesView.downloads); its click opens the Downloads page"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
 [feature.task-graph-page]
 description = "The task dependency graph page: cards laid out left to right by pipeline place, blocker arrows, green/yellow/red by status (ViewKind TASK_GRAPH)"
 swift = "done"
