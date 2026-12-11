@@ -498,7 +498,8 @@ jobs:
           test -e "$root/lib/runtime/lib/server/libjvm.so"
           grep -E '\.desktop$' "$RUNNER_TEMP/files.txt"
           sudo dpkg -r mason-monitor
-          if dpkg -L mason-monitor 2>/dev/null; then echo "package still installed"; exit 1; fi
+          removed=$(dpkg-query -W -f='${db:Status-Status}' mason-monitor 2>/dev/null || true)
+          if [ "$removed" = installed ]; then echo "package still installed"; exit 1; fi
           test ! -e "$root"
 
   compose-msi-e2e:
