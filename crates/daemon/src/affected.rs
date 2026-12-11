@@ -510,6 +510,8 @@ pub struct BinPick {
     pub whole: Option<String>,
     /// Tests by cause; a test can have several.
     pub causes: Vec<(String, usize)>,
+    /// Set when the filter list was folded to module prefixes to fit: (prefixes, extra tests).
+    pub folded: Option<(usize, usize)>,
 }
 
 impl BinPick {
@@ -526,13 +528,17 @@ impl BinPick {
                     .map(|(c, n)| format!("{n} from {c}"))
                     .collect();
                 format!(
-                    "{id}: {} of {} tests, by the coverage map of {commit}{}",
+                    "{id}: {} of {} tests, by the coverage map of {commit}{}{}",
                     self.picked,
                     self.total,
                     if causes.is_empty() {
                         String::new()
                     } else {
                         format!(" ({})", causes.join("; "))
+                    },
+                    match self.folded {
+                        Some((p, x)) => format!(", folded to {p} module prefixes, {x} extra tests"),
+                        None => String::new(),
                     }
                 )
             }
@@ -674,6 +680,73 @@ fn compress(names: &BTreeSet<String>, all: &BTreeSet<&str>) -> BTreeSet<String> 
         .cloned()
         .chain(whole.iter().map(|m| format!("{m}::")))
         .collect()
+}
+
+fn filter_chars(names: &BTreeSet<String>) -> usize {
+    names.iter().map(|n| n.len() + 1).sum()
+}
+
+/// Fold a list that is still too long: replace the filters under a module path (`a::b::`, then
+/// `a::`) by that prefix, taking first the prefixes that add the fewest unpicked tests, until
+/// the list fits `max`. `picked` are the original filters. Returns the list and the number of
+/// prefixes used, or None when even the folds do not fit (the binary then runs whole).
+fn fold(
+    names: &BTreeSet<String>,
+    picked: &BTreeSet<String>,
+    all: &BTreeSet<&str>,
+    max: usize,
+) -> Option<(BTreeSet<String>, usize)> {
+    let hit: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|t| picked.iter().any(|n| picks(n, t)))
+        .collect();
+    let mut cands: BTreeSet<String> = BTreeSet::new();
+    for t in &hit {
+        let parts: Vec<&str> = t.split("::").collect();
+        for i in 1..parts.len() {
+            cands.insert(format!("{}::", parts[..i].join("::")));
+        }
+    }
+    let hit_set: BTreeSet<&str> = hit.iter().copied().collect();
+    let mut ranked: Vec<(usize, usize, String)> = cands
+        .into_iter()
+        .map(|c| {
+            let extra = all
+                .iter()
+                .filter(|t| t.starts_with(c.as_str()) && !hit_set.contains(**t))
+                .count();
+            (extra, c.len(), c)
+        })
+        .collect();
+    // Fewest extra tests first; among equals the shorter (higher-level) prefix saves more.
+    ranked.sort();
+    let mut cur = names.clone();
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for (_, _, c) in ranked {
+        if filter_chars(&cur) <= max {
+            break;
+        }
+        if used.iter().any(|u| c.starts_with(u.as_str())) {
+            continue;
+        }
+        let covered: Vec<String> = cur
+            .iter()
+            .filter(|n| n.starts_with(c.as_str()))
+            .cloned()
+            .collect();
+        let saved: usize = covered.iter().map(|n| n.len() + 1).sum();
+        if saved <= c.len() + 1 {
+            continue;
+        }
+        for n in covered {
+            cur.remove(&n);
+        }
+        cur.insert(c.clone());
+        used.retain(|u| !u.starts_with(c.as_str()));
+        used.insert(c);
+    }
+    (filter_chars(&cur) <= max).then_some((cur, used.len()))
 }
 
 /// The most characters of test filters one command carries; a longer list runs the binary whole
@@ -1116,13 +1189,25 @@ pub fn select_with(
             picked: n_picked,
             whole: None,
             causes,
+            folded: None,
         };
-        let names = if a.names.iter().map(|n| n.len() + 1).sum::<usize>() > MAX_FILTER_CHARS {
+        let mut names = if filter_chars(&a.names) > MAX_FILTER_CHARS {
             compress(&a.names, &all_tests)
         } else {
             a.names.clone()
         };
-        let too_long = names.iter().map(|n| n.len() + 1).sum::<usize>() > MAX_FILTER_CHARS;
+        if filter_chars(&names) > MAX_FILTER_CHARS && !a.whole {
+            if let Some((f, prefixes)) = fold(&names, &a.names, &all_tests, MAX_FILTER_CHARS) {
+                let extra = all_tests
+                    .iter()
+                    .filter(|t| f.iter().any(|n| picks(n, t)))
+                    .count()
+                    .saturating_sub(n_picked);
+                pick.folded = Some((prefixes, extra));
+                names = f;
+            }
+        }
+        let too_long = filter_chars(&names) > MAX_FILTER_CHARS;
         let every_one = budget.is_none() && !all_tests.is_empty() && n_picked == all_tests.len();
         if a.whole || too_long || every_one {
             match sel.strip_prefix("--bin ") {
@@ -2585,5 +2670,54 @@ mod tests {
             &paths(&["crates/daemon/tests/it/main.rs"]),
         );
         assert_eq!(out, vec!["-p daemon --lib"]);
+    }
+
+    fn synthetic(n_mods: usize, subs: usize, per: usize) -> Vec<String> {
+        let mut v = vec![];
+        for m in 0..n_mods {
+            for s in 0..subs {
+                for t in 0..per {
+                    v.push(format!(
+                        "module_number_{m:02}::submodule_number_{s}::a_rather_long_test_name_for_filters_{t:03}"
+                    ));
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn a_long_pick_folds_to_module_prefixes_and_still_lists_every_picked_test() {
+        let tests = synthetic(30, 4, 17);
+        let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        let picked: BTreeSet<String> = tests
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 5 == 0)
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert!(picked.len() >= 400);
+        assert!(filter_chars(&picked) > MAX_FILTER_CHARS);
+        let squeezed = compress(&picked, &all);
+        let (folded, n) = fold(&squeezed, &picked, &all, MAX_FILTER_CHARS).expect("fits");
+        assert!(filter_chars(&folded) <= MAX_FILTER_CHARS);
+        assert!(n > 0 && n < picked.len());
+        for t in &picked {
+            assert!(folded.iter().any(|f| picks(f, t)), "{t} lost");
+        }
+    }
+
+    #[test]
+    fn a_pick_of_nearly_everything_does_not_fit_even_folded() {
+        let tests = synthetic(30, 4, 17);
+        let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        let picked: BTreeSet<String> = tests
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 17 != 0)
+            .map(|(_, t)| t.clone())
+            .collect();
+        let squeezed = compress(&picked, &all);
+        assert!(fold(&squeezed, &picked, &all, 100).is_none());
     }
 }
