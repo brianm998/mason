@@ -320,7 +320,9 @@ fn answer_inner(
     // Read once: the diagnosis whose card is checked is the one carried out.
     let diagnosis = crate::diagnose::pending_card(d, t);
     let open = match t.state {
-        State::Failed | State::Landing => diagnosis.as_ref().and_then(crate::diagnose::row_card),
+        State::Failed | State::Landing | State::Proposed => {
+            diagnosis.as_ref().and_then(crate::diagnose::row_card)
+        }
         State::NeedsAttention => card_of(d, t),
         _ => None,
     };
