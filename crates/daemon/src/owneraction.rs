@@ -288,6 +288,7 @@ pub fn recheck_project(d: &Arc<Daemon>, pid: ProjectId) -> Vec<TaskId> {
             .is_none_or(|items| manual_done(&w, id, items));
         if manual
             && secrets::evaluate(&needs, &seen).complete
+            && grace_passed(d, &w, id)
             && d.emit(EventKind::ClosedNoChange {
                 task: id,
                 reason: "every item of the checklist is present or ticked".into(),
@@ -295,7 +296,70 @@ pub fn recheck_project(d: &Arc<Daemon>, pid: ProjectId) -> Vec<TaskId> {
             .is_ok()
         {
             closed.push(id);
+            d.owner_tick_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
         }
+    }
+    closed
+}
+
+/// A task the owner ticked into completion closes only after the grace (`[owner_action]
+/// close_grace_s`) since the last tick, so an Undo still applies (#2328). One completed only by
+/// presence (no tick) closes at once. After a restart the grace starts when this first looks.
+fn grace_passed(d: &Daemon, w: &World, task: TaskId) -> bool {
+    if w.owner_ticks.get(&task).is_none_or(|t| t.is_empty()) {
+        return true;
+    }
+    let now = d.clock_ms();
+    let mut m = d.owner_tick_at.lock().unwrap_or_else(|e| e.into_inner());
+    let at = *m.entry(task).or_insert(now);
+    now >= at.saturating_add(d.owner_close_grace_ms)
+}
+
+/// When an open owner-action task closes (ms): 0 unless every item is done, the owner ticked at
+/// least one, and the grace is running. From the presence cache, never a request.
+pub fn closes_at_ms(d: &Daemon, w: &World, task: TaskId) -> u64 {
+    let Some(items) = w.owner_actions.get(&task) else {
+        return 0;
+    };
+    if w.tasks.get(&task).is_none_or(|t| t.state != State::Queued)
+        || w.owner_ticks.get(&task).is_none_or(|t| t.is_empty())
+    {
+        return 0;
+    }
+    if !rows(d, w, task, items)
+        .iter()
+        .all(|r| matches!(r.status, "present" | "ticked"))
+    {
+        return 0;
+    }
+    let m = d.owner_tick_at.lock().unwrap_or_else(|e| e.into_inner());
+    m.get(&task)
+        .map_or(0, |at| at.saturating_add(d.owner_close_grace_ms))
+}
+
+/// Re-check the projects whose owner-action task is past its grace: the scheduled re-check at
+/// the grace's end (the periodic one may be minutes away).
+pub fn close_graced(d: &Arc<Daemon>) -> Vec<TaskId> {
+    let Ok(w) = d.world() else { return vec![] };
+    let now = d.clock_ms();
+    let due: Vec<ProjectId> = d
+        .owner_tick_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .copied()
+        .filter(|t| {
+            let at = closes_at_ms(d, &w, *t);
+            at != 0 && now >= at
+        })
+        .filter_map(|t| w.tasks.get(&t).map(|t| t.project))
+        .collect();
+    let mut closed = vec![];
+    for pid in due {
+        closed.extend(recheck_project(d, pid));
     }
     closed
 }
@@ -386,7 +450,40 @@ pub fn tick(d: &Arc<Daemon>, task: TaskId, item: &str) -> Result<(), String> {
         item: item.to_string(),
     })
     .map_err(|e| e.to_string())?;
+    d.owner_tick_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(task, d.clock_ms());
     recheck_project(d, pid);
+    Ok(())
+}
+
+/// The owner takes a tick back. Allowed only while the task is open and the owner ticked the
+/// item: an item done because the token found it is not ticked and has nothing to undo.
+pub fn untick(d: &Arc<Daemon>, task: TaskId, item: &str) -> Result<(), String> {
+    let w = d.world().map_err(|e| e.to_string())?;
+    let t = w
+        .tasks
+        .get(&task)
+        .filter(|_| w.owner_actions.contains_key(&task))
+        .ok_or_else(|| format!("task #{} is not an owner-action task", task.0))?;
+    if t.state != State::Queued {
+        return Err(format!("task #{} is already closed", task.0));
+    }
+    if !w.owner_actions[&task].iter().any(|i| i.name == item) {
+        return Err(format!("task #{} has no item {item:?}", task.0));
+    }
+    if !ticked(&w, task, item) {
+        return Err(format!(
+            "{item} is not ticked: it is done because MASON found it, or it is not done yet, \
+             so there is nothing to undo"
+        ));
+    }
+    d.emit(EventKind::OwnerActionUnticked {
+        task,
+        item: item.to_string(),
+    })
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -475,6 +572,7 @@ pub fn rows(d: &Daemon, w: &World, task: TaskId, items: &[ActionItem]) -> Vec<Ro
 
 /// The checklist of a task for clients: each item, whether the owner ticked it, and its status.
 pub fn view(d: &Daemon, w: &World, task: TaskId, items: &[ActionItem]) -> Value {
+    let open = w.tasks.get(&task).is_some_and(|t| t.state == State::Queued);
     json!(rows(d, w, task, items)
         .iter()
         .map(|r| json!({
@@ -485,6 +583,8 @@ pub fn view(d: &Daemon, w: &World, task: TaskId, items: &[ActionItem]) -> Value 
             "verify": r.item.verify,
             "blocks": r.item.view_blocks().iter().map(block_json).collect::<Vec<_>>(),
             "ticked": r.ticked,
+            "can_untick": r.ticked && open,
+            "untick": mason_core::owner_action::untick_command(&task.0.to_string(), &r.item.name),
             "status": r.status,
             "status_text": r.status_text,
             "tick": mason_core::owner_action::tick_command(&task.0.to_string(), &r.item.name),
@@ -538,6 +638,7 @@ pub fn items_proto(d: &Daemon, w: &World, task: TaskId) -> Vec<mason_protocol::O
     let Some(items) = w.owner_actions.get(&task) else {
         return vec![];
     };
+    let open = w.tasks.get(&task).is_some_and(|t| t.state == State::Queued);
     rows(d, w, task, items)
         .into_iter()
         .map(|r| mason_protocol::OwnerActionItem {
@@ -548,6 +649,7 @@ pub fn items_proto(d: &Daemon, w: &World, task: TaskId) -> Vec<mason_protocol::O
             encode: r.item.encode,
             verify: r.item.verify,
             ticked: r.ticked,
+            can_untick: r.ticked && open,
             status: r.status.into(),
             status_text: r.status_text,
             tick_command: mason_core::owner_action::tick_command(&task.0.to_string(), &r.item.name),
@@ -637,6 +739,7 @@ pub fn spawn(d: &Arc<Daemon>) {
             return false;
         };
         let now = crate::daemon::now_ms();
+        close_graced(&d);
         for (pid, p) in &d.projects() {
             if due.get(pid).is_some_and(|at| now < *at) {
                 continue;

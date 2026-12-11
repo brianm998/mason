@@ -182,3 +182,11 @@ fn unblock_credit_defaults_to_half_an_hour_and_can_be_turned_off() {
     assert_eq!(c.unblock_credit_s, 0);
     assert!(parse_resource_cfg("[order]\nunblock_credit_s = \"x\"\n").is_err());
 }
+
+#[test]
+fn the_owner_action_close_grace_defaults_to_a_minute_and_is_read_from_the_file() {
+    assert_eq!(parse_resource_cfg("").unwrap().owner_close_grace_s, 60);
+    let c = parse_resource_cfg("[owner_action]\nclose_grace_s = 5\n").unwrap();
+    assert_eq!(c.owner_close_grace_s, 5);
+    assert!(parse_resource_cfg("[owner_action]\nclose_grace_s = \"x\"\n").is_err());
+}

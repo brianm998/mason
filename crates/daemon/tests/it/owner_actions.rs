@@ -214,6 +214,9 @@ fn a_403_is_cant_verify_until_the_owner_ticks_and_a_readable_missing_item_cannot
     assert_eq!(open_items(&w, t), 1);
     assert_eq!(task_of(&w.d, t).state, State::Queued);
     owneraction::tick(&w.d, t, "B").unwrap();
+    // The last tick starts the grace (#2328); the task closes once it has passed.
+    assert_eq!(task_of(&w.d, t).state, State::Queued);
+    pass_grace(&w.d);
     assert_eq!(task_of(&w.d, t).state, State::Landed);
 
     // A token that can read the names: a missing item is not done, whatever is ticked.
@@ -227,6 +230,12 @@ fn a_403_is_cant_verify_until_the_owner_ticks_and_a_readable_missing_item_cannot
     assert!(e.contains("missing"), "{e}");
     assert_eq!(task_of(&w.d, t2).state, State::Queued);
     assert!(owneraction::tick(&w.d, t2, "nope").is_err());
+}
+
+/// Move the daemon's clock past the close grace and run the scheduled re-check.
+fn pass_grace(d: &Arc<Daemon>) {
+    d.set_clock_ms(d.clock_ms() + d.owner_close_grace_ms() + 1);
+    owneraction::close_graced(d);
 }
 
 #[test]
@@ -247,6 +256,7 @@ fn without_a_token_in_the_registration_only_ticks_close_the_task() {
     assert!(owneraction::recheck_all(&w.d).is_empty());
     assert!(w.fake.lock().unwrap().seen.is_empty());
     owneraction::tick(&w.d, t, "A").unwrap();
+    pass_grace(&w.d);
     assert_eq!(task_of(&w.d, t).state, State::Landed);
 }
 

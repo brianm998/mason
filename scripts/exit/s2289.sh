@@ -64,6 +64,8 @@ cat > "$root/script.json" <<'JSON'
   {"say": "Filed one owner-action task."}
 ]]}}
 JSON
+# No grace: the last tick closes the task at once (the default waits a minute, #2328).
+printf '[owner_action]\nclose_grace_s = 0\n' > "$root/c/resources.toml"
 cat > "$root/c/projects/scratch.toml" <<TOML
 path = "$root/repo"
 base = "main"

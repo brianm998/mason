@@ -1856,6 +1856,7 @@ impl<'a> Ctx<'a> {
             failure: t.failure.clone().unwrap_or_default(),
             body: t.body.clone(),
             owner_action: crate::owneraction::items_proto(self.d, self.w, t.id),
+            owner_action_closes_at_ms: crate::owneraction::closes_at_ms(self.d, self.w, t.id),
             owner_action_summary: if self.w.owner_actions.contains_key(&t.id) {
                 crate::owneraction::summary_of(&t.body)
             } else {
@@ -3158,6 +3159,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         .to_string();
     let task = match kind {
         EventKind::OwnerActionTicked { task, .. }
+        | EventKind::OwnerActionUnticked { task, .. }
         | EventKind::OwnerActionItemRevised { task, .. }
         | EventKind::Approved { task }
         | EventKind::ApprovedRefined { task }
@@ -3198,6 +3200,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
             format!("owner action filed: {title} ({} items)", checklist.len())
         }
         EventKind::OwnerActionTicked { item, .. } => format!("owner ticked: {item}"),
+        EventKind::OwnerActionUnticked { item, .. } => format!("owner unticked: {item}"),
         EventKind::OwnerActionItemRevised { item, .. } => {
             format!("instructions revised: {item}")
         }

@@ -77,6 +77,33 @@ fn a_blocked_one_is_held_and_ticks_are_recorded() {
 }
 
 #[test]
+fn an_untick_clears_a_ticked_item_and_refuses_the_rest() {
+    let mut s = Sim::new();
+    let t = file(&mut s, vec![]);
+    let un = |item: &str| E::OwnerActionUnticked {
+        task: t,
+        item: item.into(),
+    };
+    // Not ticked yet.
+    assert!(matches!(
+        s.try_ev(un("A")),
+        Err(ReduceError::UnknownChecklistItem(_))
+    ));
+    s.ok(E::OwnerActionTicked {
+        task: t,
+        item: "A".into(),
+    });
+    s.ok(un("A"));
+    assert!(!s.w.owner_ticks[&t].contains("A"));
+    // Twice, and an unknown item.
+    assert!(s.try_ev(un("A")).is_err());
+    assert!(matches!(
+        s.try_ev(un("Z")),
+        Err(ReduceError::UnknownChecklistItem(_))
+    ));
+}
+
+#[test]
 fn it_closes_with_closed_no_change_and_needs_a_checklist() {
     let mut s = Sim::new();
     let t = file(&mut s, vec![]);

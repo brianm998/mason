@@ -297,6 +297,10 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0).s(item);
             "owner_action_ticked"
         }
+        OwnerActionUnticked { task, item } => {
+            w.n(task.0).s(item);
+            "owner_action_unticked"
+        }
         OwnerActionItemRevised {
             task,
             item,
@@ -821,6 +825,10 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             task: t(&mut r)?,
             item: r.s()?,
         },
+        "owner_action_unticked" => OwnerActionUnticked {
+            task: t(&mut r)?,
+            item: r.s()?,
+        },
         "owner_action_item_revised" => {
             let task = t(&mut r)?;
             let item = r.s()?;
@@ -1299,6 +1307,10 @@ mod tests {
                 task: t,
                 item: nasty.into(),
             },
+            OwnerActionUnticked {
+                task: t,
+                item: nasty.into(),
+            },
             OwnerActionItemRevised {
                 task: t,
                 item: nasty.into(),
@@ -1665,6 +1677,7 @@ mod tests {
             EventKind::TaskFiled { .. } => {}
             EventKind::OwnerActionFiled { .. } => {}
             EventKind::OwnerActionTicked { .. } => {}
+            EventKind::OwnerActionUnticked { .. } => {}
             EventKind::OwnerActionItemRevised { .. } => {}
             EventKind::Approved { .. } => {}
             EventKind::ApprovedRefined { .. } => {}
