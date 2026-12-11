@@ -463,6 +463,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var sessionHistoryOpen by mutableStateOf(false)
     var chatStepRunning by mutableStateOf<Long?>(null)
     var chatOpenError by mutableStateOf<String?>(null)
+    /** An owner-action task's refused Done, by "task:item" (#2252). */
+    var ownerActionErrors by mutableStateOf<Map<String, String>>(emptyMap())
     /** The card option the Instructions dialog is open on (s1685), the ticks kept per card while the monitor runs, and the owner's first words to a steps session. */
     var instructions by mutableStateOf<InstructionsState?>(null)
     private val instructionTicks = HashMap<String, InstructionsState>()
@@ -1680,6 +1682,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 }
             }
             handleChat(r)
+            handleOwnerAction(r)
             handleInstructions(r)
             if (r.id.startsWith("release-")) handleReleases(r)
             if (r.id.startsWith("ssh-keys:")) { if (r.ok) sshKeys = SshKeyList.parse(r.json) else sshKeyResult = r.error }

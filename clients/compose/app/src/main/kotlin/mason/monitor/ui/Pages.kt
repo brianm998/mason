@@ -448,6 +448,7 @@ fun TaskDetailPage(model: MonitorModel, id: Long) {
 private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean = false) {
     val theme = LocalTheme.current
     val r = d.row ?: return
+    val ctl = OwnerAction.controls(d)
     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge), verticalAlignment = Alignment.Top) {
     // Chosen by the daemon's own state; an unknown state draws nothing. Decorative.
     remember(r.state) { Mascot.illustration(r.state) }?.let {
@@ -464,7 +465,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         if (r.why_waiting.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
                 r.wait?.let { WaitBadge(it.cause) }
-                LinkedText(model, r.why_waiting, theme.body(), Modifier.testTag("detail:why-waiting"))
+                LinkedText(model, OwnerAction.summaryText(r.why_waiting, d), theme.body(), Modifier.testTag("detail:why-waiting"))
             }
         }
         r.wait?.let { w ->
@@ -474,8 +475,8 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         }
         if (r.issue != 0L || d.ci_links.isNotEmpty()) CiLinksLine(d.ci_links, r.issue, r.issue_url)
         ProviderServing.pageLine(r)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("detail:account")) }
-        Text(cpuTaskLine(d.cpu_permille), style = theme.body(color = theme.muted), modifier = Modifier.testTag("cpu"))
-        PlacementControl(model, PlacementScope.Task(r.id))
+        if (ctl.cpu) Text(cpuTaskLine(d.cpu_permille), style = theme.body(color = theme.muted), modifier = Modifier.testTag("cpu"))
+        if (ctl.runsOn) PlacementControl(model, PlacementScope.Task(r.id))
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge)) {
             CopyButton(r.key, r.key)
             CopyTarget.detail(d.branch, d.worktree).forEach { t ->
@@ -484,11 +485,13 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         }
     }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-        ProgressCells(model, r.progress, r.slow)
-        if (r.typical.isNotEmpty()) Text(r.typical, style = theme.small())
+    if (ctl.stepSquares) {
+        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+            ProgressCells(model, r.progress, r.slow)
+            if (r.typical.isNotEmpty()) Text(r.typical, style = theme.small())
+        }
+        r.progress.running?.let { ProgressDetail(model, it) }
     }
-    r.progress.running?.let { ProgressDetail(model, it) }
     val failedPage = if (r.state == "failed") FailedPage.choose(d.card != null, d.diagnosis_running != null, r.allowed_actions) else null
     if (failedPage == FailedPage.Card) {
         // The diagnosis first: its summary is the card's why, the failure line under it.
@@ -500,7 +503,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
             Text(diagnosingLine(it.started_ms, it.ran_on, model.daemonNow()), style = theme.body(color = theme.attention), modifier = Modifier.testTag("detail:diagnosing"))
         }
     }
-    ActionButtons(model, r, hasApprovalView = d.approval != null, failedPage = failedPage)
+    ActionButtons(model, r, hasApprovalView = d.approval != null, failedPage = failedPage, skipAllTesting = ctl.skipAllTesting)
     AddToReleasePlanButton(model, r.id)
     ReleasePlanPickerUi(model)
     if (loading) Text("Loading details…", style = theme.body(color = theme.muted), modifier = Modifier.testTag("detail:loading"))
@@ -543,7 +546,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
     if (d.step_tokens.isNotEmpty()) Section("Tokens") {
         d.step_tokens.forEach { Text(tokenLineText(it), style = theme.body()) }
     }
-    Section("Steps") {
+    if (ctl.steps) Section("Steps") {
         d.steps.forEach { s ->
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.testTag("step:${s.run}")) {
                 Text("run ${s.run}", style = theme.body(color = theme.muted))
@@ -581,6 +584,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
             }
         }
     }
+    if (OwnerAction.isOwnerAction(d)) OwnerActionChecklist(model, r.id, d)
     if (d.plan.isNotEmpty() || d.plan_view != null) Section("Plan") { PlanSection(model, d) }
     if (d.body.isNotEmpty()) Section("Task") { LinkedText(model, d.body, theme.body(), Modifier.testTag("detail:body"), selectable = true) }
     if (model.liveLog.isNotEmpty()) Section("Log") {
