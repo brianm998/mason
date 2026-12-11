@@ -71,7 +71,8 @@ struct SidebarPane: View {
                 row: r, selected: model.page == .task(r.id), canAct: model.canAct, clock: model.live, store: model.progress,
                 approving: model.pendingLabel(task: r.id, action: "approve"), busy: model.isBusy(task: r.id),
                 account: ProviderCards.accountLabel(r, accounts: model.accountCount),
-                go: { [model] p in model.go(p) }, approve: { [model] id in model.approve(id) }
+                go: { [model] p in model.go(p) }, approve: { [model] id in model.approve(id) },
+                menuAct: { [model] item, id in model.perform(item, task: id) }
             ).equatable()
         case .rule: Divider().padding(.vertical, theme.spacing)
         case .releasesHint:
@@ -157,12 +158,15 @@ struct SidebarPane: View {
 struct SearchBox: View {
     @Environment(\.theme) var theme
     @Bindable var model: MonitorModel
+    @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(theme.muted)
                 TextField("Search: name, title, body", text: $model.search.text)
+                    .focused($focused)
+                    .onChange(of: model.searchFocusTick) { _, _ in focused = true }
                     .textFieldStyle(.plain)
                     .font(theme.body())
                     .accessibilityIdentifier("search")
@@ -251,6 +255,8 @@ struct RowView: View, Equatable {
     var account: String? = nil
     let go: (Page) -> Void
     let approve: (UInt64) -> Void
+    /// Land now and Cancel from the context menu.
+    var menuAct: (TaskMenuItem, UInt64) -> Void = { _, _ in }
 
     /// Rows are redrawn only when what they show changes; the closures and the clock do not count.
     static func == (a: RowView, b: RowView) -> Bool {
@@ -263,6 +269,17 @@ struct RowView: View, Equatable {
     /// Body evaluations, for the offscreen test that counts them.
     nonisolated(unsafe) static var evaluations = 0
     #endif
+
+    /// The menu's items that only need the row's own closures act here; the rest go to the model
+    /// through `act` (set by the sidebar), so the row stays free of the model.
+    private func run(_ item: TaskMenuItem) {
+        switch item {
+        case .open: go(.task(row.id))
+        case .copyId: CommandPasteboard.copy(String(row.id))
+        case .copyLink: CommandPasteboard.copy(TaskMenu.link(id: row.id))
+        case .landNow, .cancel: menuAct(item, row.id)
+        }
+    }
 
     var body: some View {
         #if DEBUG
@@ -328,6 +345,14 @@ struct RowView: View, Equatable {
             }
             .buttonStyle(.plain).touchTarget()
             .pointingHand()
+            #if !canImport(AppKit)
+            .hoverEffect(.highlight)
+            #endif
+            .contextMenu {
+                ForEach(TaskMenu.items(canAct: canAct, allowedActions: Array(row.allowedActions)), id: \.title) { item in
+                    Button(item.title) { run(item) }
+                }
+            }
             if row.issue != 0 || !row.blockers.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     if row.issue != 0 {

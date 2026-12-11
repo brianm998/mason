@@ -10,7 +10,9 @@ import SwiftUI
 struct DownloadsPage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
-    var readOnly = false
+    var readOnly: Bool?
+    @Environment(\.features) private var features
+    private var isReadOnly: Bool { features.releasesReadOnly(override: readOnly) }
     @State private var expanded: Set<String> = []
 
     var body: some View {
@@ -97,7 +99,7 @@ struct DownloadsPage: View {
     }
 
     @ViewBuilder private func table(_ d: Mason_V1_Downloads, other: Bool) -> some View {
-        let cols = readOnly ? [0, 2, 4] : Array(DownloadsRules.columns.indices)
+        let cols = isReadOnly ? [0, 2, 4] : Array(DownloadsRules.columns.indices)
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             HStack {
                 ForEach(cols, id: \.self) { i in
@@ -108,7 +110,7 @@ struct DownloadsPage: View {
             ForEach(DownloadsRules.groups(d, other: other), id: \.heading) { g in
                 if let h = g.heading { Text(h).font(theme.body(.semibold)).padding(.top, theme.spacingSmall) }
                 ForEach(g.rows, id: \.id) { r in
-                    Button { if !readOnly { toggle(r.tag) } } label: {
+                    Button { if !isReadOnly { toggle(r.tag) } } label: {
                         HStack {
                             ForEach(cols, id: \.self) { i in
                                 Text(r.cells[i]).font(theme.body()).monospacedDigit()
@@ -118,7 +120,7 @@ struct DownloadsPage: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier(DownloadsRules.releaseId(r.tag))
-                    if !readOnly && expanded.contains(r.tag) {
+                    if !isReadOnly && expanded.contains(r.tag) {
                         ForEach(r.assets, id: \.id) { a in
                             Text(DownloadsRules.assetLine(a)).font(theme.small()).foregroundStyle(theme.muted)
                                 .padding(.leading, theme.spacingLarge)

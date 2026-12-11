@@ -205,6 +205,13 @@ struct ProviderCardsLayout: View {
         #if canImport(AppKit)
         .onChange(of: drag == nil) { _, ended in if ended { stopEscape() } else { startEscape() } }
         .onDisappear { stopEscape() }
+        #else
+        .onKeyPress(.escape) {
+            guard drag != nil else { return .ignored }
+            cancelled = true
+            finish()
+            return .handled
+        }
         #endif
     }
 

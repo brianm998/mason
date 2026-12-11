@@ -583,6 +583,8 @@ public final class MonitorModel {
     // MARK: navigation
 
     public var page: Page { history.current }
+    /// Bumped by ⌘F; the sidebar search box takes focus when it changes.
+    public var searchFocusTick = 0
     public var canGoBack: Bool { history.canGoBack }
     public var canGoForward: Bool { history.canGoForward }
 
