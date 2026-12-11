@@ -173,6 +173,8 @@ public final class MonitorModel {
     /// What the remote link is doing ("Looking for MASON on studio…", "Reached through studio.local"),
     /// or nil for the loopback connection. The start and banner views say it when set.
     public var linkStatus: String?
+    /// Endpoints tried since the link was last good (counted by the remote session, cleared by the welcome).
+    public var linkAttempt = 0
     /// Set by the remote session: tries the link again (the Retry button on the start view).
     public var retryLink: (() -> Void)?
     /// Whether the daemon took this connection's identity for the owner's (its welcome says).
@@ -1773,6 +1775,7 @@ public final class MonitorModel {
         case .welcome(let w)?:
             if !connected { connected = true }
             if reconnecting { reconnecting = false }
+            if linkAttempt != 0 { linkAttempt = 0 }
             announcer.connectionRestored()
             if !pending.isEmpty { pending = [:] }
             if w.resume == .snapshot, lastSeq != 0 { lastSeq = 0 }

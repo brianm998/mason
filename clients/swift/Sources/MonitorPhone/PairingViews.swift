@@ -112,37 +112,6 @@ public struct PairingView: View {
     }
 }
 
-/// The paired daemon, its role and the host last used, with Forget.
-public struct PairedDaemonSettingsView: View {
-    let record: PairedRecord?
-    let host: String?
-    let forget: () -> Void
-    let push: PushRegistrar?
-    public init(record: PairedRecord?, host: String?, push: PushRegistrar? = nil, forget: @escaping () -> Void) {
-        self.record = record; self.host = host; self.push = push; self.forget = forget
-    }
-
-    public var body: some View {
-        Form {
-            if let r = record {
-                Section("Paired daemon") {
-                    LabeledContent("Name", value: r.host)
-                    LabeledContent("Role", value: r.role)
-                    LabeledContent("Fingerprint", value: PairingScreenState.shortFingerprint(r.fingerprint))
-                    if let h = host { LabeledContent("Last used", value: h) }
-                }
-                if let push { PushSettingsSection(push: push) }
-                Section {
-                    Button("Forget this daemon", role: .destructive, action: forget)
-                        .accessibilityIdentifier("settings:forget")
-                }
-            } else {
-                Text("No daemon is paired.")
-            }
-        }
-    }
-}
-
 #if canImport(VisionKit) && os(iOS)
 /// The camera, reading QR codes only. Not tested (it needs a camera); the text it reads goes
 /// through `PairingScreenState.scanned`.
@@ -183,12 +152,14 @@ struct QRScannerView: UIViewControllerRepresentable {
 #endif
 
 /// Settings > Notifications: on or off for this device, and a test push.
-struct PushSettingsSection: View {
+public struct PushSettingsSection: View {
     @ObservedObject var push: PushRegistrar
     @State private var on = false
+    public init(push: PushRegistrar) { self.push = push }
 
-    var body: some View {
-        Section("Notifications") {
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Notifications").font(.headline)
             Toggle("Notify this device", isOn: Binding(get: { on }, set: { v in
                 on = v
                 Task { await push.setEnabled(v) }

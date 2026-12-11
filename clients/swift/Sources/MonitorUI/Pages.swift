@@ -13,6 +13,7 @@ import AppKit
 struct MainPane: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
+    @Environment(\.iosChrome) var ios
 
     var body: some View {
         Group {
@@ -31,13 +32,16 @@ struct MainPane: View {
             case .pipeline: EditorPage(model: model)
             case .health: HealthPage(model: model)
             case .graph: TaskGraphPage(model: model)
-            case .settings: SettingsPage(model: model)
+            case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model) }
             case .section(let name): SectionPage(model: model, name: name)
             }
         }
         .id(model.history.visit)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(theme.background)
+        .overlay(alignment: .topTrailing) {
+            if ios != nil { ConnectionPillView(model: model).padding(theme.spacing) }
+        }
     }
 }
 
