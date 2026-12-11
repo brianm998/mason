@@ -72,12 +72,14 @@ impl W {
             "The step series got slower.\n\nIt moved at **{}**: the hour that best splits the values.",
             utc_minute(self.start)
         );
+        // Distinct words, so the proposals' own duplicate check lets both through.
+        let title = ["Slower step `test`", "Ratio of review waits grew sharply"][(n - 1) as usize];
         let t = mason_daemon::proposals::file(
             &self.d,
             &mason_daemon::proposals::Filing {
                 from_task: None,
                 project: self.pid(),
-                title: format!("Slower step `test` {n}"),
+                title: title.to_string(),
                 body,
                 evidence: "crates/daemon/src/timings.rs: timing_samples rows of step:test".into(),
                 blocks_task: false,
@@ -96,7 +98,7 @@ impl W {
                 subject: "step:test".into(),
                 project: "scratch".into(),
                 metric: "duration_median_ms".into(),
-                title: format!("Slower step `test` {n}"),
+                title: title.to_string(),
                 task: t.0,
                 at: self.start,
                 ..Default::default()
