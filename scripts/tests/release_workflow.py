@@ -116,6 +116,12 @@ def check(path):
     if "MASON_BUILD_NUMBER" not in json.dumps(jobs["macos-package"]):
         p.append("macos-package does not pass MASON_BUILD_NUMBER")
 
+    for line in text.splitlines():
+        if re.search(r"\bapt-get\s+update\b", line) and not line.lstrip().startswith("#"):
+            p.append("release.yml runs apt-get update directly; use scripts/package/apt-update.sh")
+    if not (ROOT / "scripts/package/apt-update.sh").exists():
+        p.append("scripts/package/apt-update.sh is missing")
+
     al = shutil.which("actionlint")
     if al:
         r = subprocess.run([al, str(path)], capture_output=True, text=True)
