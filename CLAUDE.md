@@ -98,4 +98,5 @@ A field added to a struct that several crates build literally (e.g. `AgentCaps` 
 
 - A conflict in crates/daemon/src/lib.rs is almost always two `pub mod` lines added at the same place: keep both in alphabetical order, then run `cargo fmt --all` and `cargo check -p mason-daemon` before you submit (#1601, #1611).
 - Add a new `[feature.<name>]` table to `clients/features.toml` right after the related feature's table, never at the end of the file: every client task appends there, so batch-mates conflict (#1649, #1690).
+- A `[feature.<name>]` table in clients/features.toml whose clients differ (one "done", another "todo" or "na") needs `platform_reason`, and android "todo"/"na" its own `android_reason`; only the landing lint tier checks it (conformance features), so add them before you submit (#2193, #2206, #2216, #2218-#2220, #2251).
 - A new `EventKind`: put its variant (crates/core/src/event.rs), its `encode`/`decode` arms and its `samples()` entry (crates/store/src/codec.rs) right after the kind it relates to, not after the last one; tasks that all append at the end conflict in every batch.
