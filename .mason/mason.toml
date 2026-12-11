@@ -50,7 +50,7 @@ count = 2
 type = "test"
 category = "testing"
 uses = { compile = 1, test-suite = 1 }
-suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy"]
+suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy", "client-conformance"]
 max_rounds = 3
 on_red = "develop"
 next = "land"
@@ -303,6 +303,19 @@ min_tests = 1
 level = "unit"
 uses = { compile = 1 }
 
+# The client parity check in the test step (#2346): a `[feature.*]` table without a `platform_reason`
+# went red only in the landing `lint` tier, parking seven tasks in a day. The same three commands as
+# the CI `lint` job. One pass/fail line like `fmt`. The landing `lint` tier still runs `features`.
+[suite.client-conformance]
+ci_jobs = ["lint"]
+command = '''if cargo run -q -p mason-conformance -- features clients/features.toml && cargo run -q -p mason-conformance -- tokens --check && cargo run -q -p mason-conformance -- mascot --check; then echo "test client_conformance ... ok"; else echo "test client_conformance ... FAILED"; exit 1; fi'''
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+level = "unit"
+uses = { compile = 1 }
+
 # Run by the landing `lint` tier (.mason/landing.toml) over every batch, not by the test step: six
 # lint errors and five unformatted files landed in two days because neither the batch's tests nor
 # the rebuild of a skipped batch ran them (s521).
@@ -334,13 +347,14 @@ when = ["development", "test_step"]
 # landing batch runs it whole.
 [impact]
 "crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit"]
+"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance"]
 "Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards"]
 "clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit"]
 "clients/compose/**" = ["compose-clients", "guards", "compose-build", "compose-unit"]
-"clients/features.toml" = ["cargo-workspace", "swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
-"clients/tokens.toml" = ["cargo-workspace", "swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
+"clients/features.toml" = ["client-conformance","swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
+"clients/tokens.toml" = ["client-conformance", "cargo-workspace","swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
 "schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
 "docs/**" = ["cargo-workspace"]
 "**/*.md" = ["cargo-workspace"]
@@ -368,7 +382,7 @@ when = ["development", "test_step"]
 # The releases crate's repo_release_toml test reads the mason train (include_str!, s2291).
 ".mason/release.toml" = ["cargo-workspace"]
 # The conformance crate reads the mascot art list.
-"clients/mascot.toml" = ["cargo-workspace", "swift-clients", "compose-clients"]
+"clients/mascot.toml" = ["client-conformance", "cargo-workspace","swift-clients", "compose-clients"]
 "scripts/*.sh" = ["exit-scripts", "guards"]
 "scripts/lib/**" = ["exit-scripts", "guards"]
 "scripts/tests/**" = ["exit-scripts", "guards"]
