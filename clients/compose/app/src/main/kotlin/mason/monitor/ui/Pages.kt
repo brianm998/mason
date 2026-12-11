@@ -586,7 +586,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
     }
     if (OwnerAction.isOwnerAction(d)) OwnerActionChecklist(model, r.id, d)
     if (d.plan.isNotEmpty() || d.plan_view != null) Section("Plan") { PlanSection(model, d) }
-    if (d.body.isNotEmpty()) Section("Task") { LinkedText(model, d.body, theme.body(), Modifier.testTag("detail:body"), selectable = true) }
+    if (OwnerAction.taskText(d).isNotEmpty()) Section("Task") { LinkedText(model, OwnerAction.taskText(d), theme.body(), Modifier.testTag("detail:body"), selectable = true) }
     if (model.liveLog.isNotEmpty()) Section("Log") {
         LinkedText(model, model.liveLog.joinToString("\n"), theme.mono(),
             Modifier.fillMaxWidth().background(theme.surface, RoundedCornerShape(theme.radius)).padding(theme.spacing),
