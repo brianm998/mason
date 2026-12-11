@@ -73,6 +73,7 @@ pub mod exitcov;
 pub mod exitcov_job;
 pub mod fdlimit;
 pub mod file_hold;
+pub mod filtercheck;
 pub mod fixsync;
 pub mod gha_hop;
 pub mod greenreuse;

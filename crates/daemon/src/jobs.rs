@@ -3088,6 +3088,47 @@ impl TestChecks {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let gating = gate_names.is_some();
+        // The `tests` filters are looked up in the worktree before anything queues (#2357): a
+        // filter that names no test is answered now, not after a build and a lint.
+        if kind.is_none() && !gating && scope.suite.is_none() && !scope.tests.is_empty() {
+            let u = crate::filtercheck::universe(&self.wt);
+            let mut r = crate::filtercheck::resolve(&scope.tests, &u);
+            // A tree with no test the scan can see (a fixture, another language): the names
+            // are unknown, not wrong, so they run as before.
+            if u.tests.is_empty() {
+                let names: Vec<String> = r.unknown.drain(..).map(|(f, _)| f).collect();
+                r.cargo.extend(names);
+            }
+            if !r.exits.is_empty() || !r.unknown.is_empty() {
+                let words = r.dropped_text();
+                if r.nothing_to_run() {
+                    return CheckRun::Done {
+                        passed: false,
+                        summary: format!(
+                            "NOT GREEN: no filter in `tests` names a test, so nothing was queued \
+                             or built.\n{words}\nName a test that exists, or call run_check \
+                             without `tests`."
+                        ),
+                    };
+                }
+                let kept = CheckScope {
+                    tests: r.cargo.clone(),
+                    ..scope.clone()
+                };
+                let n = crate::filtercheck::count_matching(&r.cargo, &u);
+                let mut out = self.run_suites_as(dev_in, &kept, light, kind);
+                let note = format!(
+                    "Dropped before queueing (the rest ran, matching {n} known test(s)):\n{words}\n"
+                );
+                match &mut out {
+                    CheckRun::Done { summary, .. } | CheckRun::Running { summary } => {
+                        *summary = format!("{note}{summary}");
+                    }
+                    _ => {}
+                }
+                return out;
+            }
+        }
         let (def, dev_own) = match (kind, &gate_names) {
             (Some(DIAG_KIND), _) => {
                 match scope.suite.as_deref().map(|n| diag_view(&def, dev_in, n)) {
