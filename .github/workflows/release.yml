@@ -485,7 +485,7 @@ jobs:
           set -euxo pipefail
           bash scripts/package/apt-update.sh
           sudo apt-get install -y ./dist/mason-monitor_*.deb
-          # No `| head` here: head closing the pipe makes the writer fail under pipefail.
+          # Listings go via files, not into head: an early-closed pipe fails the writer under pipefail.
           dpkg -L mason-monitor > "$RUNNER_TEMP/files.txt"
           head -40 "$RUNNER_TEMP/files.txt"
           launcher=$(grep -E -m1 '/bin/[^/]+$' "$RUNNER_TEMP/files.txt")
