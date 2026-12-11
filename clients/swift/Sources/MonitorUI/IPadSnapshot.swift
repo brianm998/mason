@@ -12,6 +12,9 @@ import UniformTypeIdentifiers
 public enum IPadSnapshot {
     /// The sizes in points: 12.9" and 11" iPad, landscape.
     public static let sizes: [CGSize] = [CGSize(width: 1366, height: 1024), CGSize(width: 1180, height: 820)]
+    /// The same iPads upright: 12.9" and 11", portrait.
+    public static let portraitSizes: [CGSize] = [CGSize(width: 1024, height: 1366), CGSize(width: 820, height: 1180)]
+    public static var allSizes: [CGSize] { sizes + portraitSizes }
     public static let scale: CGFloat = 2
 
     public static func sizeName(_ size: CGSize) -> String { "\(Int(size.width))x\(Int(size.height))" }
@@ -42,11 +45,11 @@ public enum IPadSnapshot {
         "\(page)-\(sizeName(size))-\(dark ? "dark" : "light").png"
     }
 
-    /// Render `page` at every size, light and dark, into `dir`. Returns the file names written.
+    /// Render `page` at every size (landscape and portrait), light and dark, into `dir`. Returns the file names written.
     public static func write(_ model: MonitorModel, page: String, to dir: URL) throws -> [String] {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var names: [String] = []
-        for size in sizes {
+        for size in allSizes {
             for dark in [false, true] {
                 guard let img = image(model, size: size, dark: dark), let png = png(img) else {
                     throw CocoaError(.fileWriteUnknown)
