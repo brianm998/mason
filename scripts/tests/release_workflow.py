@@ -169,6 +169,17 @@ def check(path):
             for line in run.splitlines():
                 if re.match(r"\s*masond\s", line) and "--demo" in line and "--data-dir" not in line:
                     p.append(f"job {jn}: masond started without --data-dir while MASON_DATA_DIR is set")
+            for line in run.splitlines():
+                if re.search(r"Start-Process\b.*masond", line) and "--data-dir" not in line:
+                    p.append(f"job {jn}: Start-Process masond without --data-dir while MASON_DATA_DIR is set")
+    for jn, j in jobs.items():
+        for st in j.get("steps", []):
+            run = st.get("run", "")
+            if st.get("shell", "bash") != "bash" or "pipefail" not in run:
+                continue
+            for line in run.splitlines():
+                if re.search(r"\|\s*head\b", line) and not line.lstrip().startswith("#"):
+                    p.append(f"job {jn}: '| head' under pipefail breaks the pipe: {line.strip()}")
     for jn in ("linux-e2e", "macos-pkg-e2e"):
         runs = [st.get("run", "") for st in jobs.get(jn, {}).get("steps", []) if "masond --demo" in st.get("run", "")]
         if not runs:
