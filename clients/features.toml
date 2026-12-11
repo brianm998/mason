@@ -306,8 +306,7 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.owner-action-checklist]
 description = "An owner-action task's page: the checklist with a status chip per item, Done per item, N of M done, Get help (task and item); no tests, placement or steps controls"
 swift = "done"
-compose = "todo"
-platform_reason = "Compose task #2252 follows this one"
+compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
