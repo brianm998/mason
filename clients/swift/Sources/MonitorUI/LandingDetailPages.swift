@@ -94,8 +94,9 @@ struct LandingBatchPage: View {
 
     @ViewBuilder private func section<C: View>(_ title: String, folded: Bool = false, @ViewBuilder _ c: () -> C) -> some View {
         if compact && folded {
+            let inner = c()
             DisclosureGroup {
-                VStack(alignment: .leading, spacing: theme.spacingSmall) { c() }
+                VStack(alignment: .leading, spacing: theme.spacingSmall) { inner }
                     .frame(maxWidth: .infinity, alignment: .leading)
             } label: {
                 Text(title).font(theme.body(.semibold))

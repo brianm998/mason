@@ -1240,8 +1240,9 @@ struct HealthPage: View {
     /// A section; on the phone a disclosure group, closed.
     @ViewBuilder private func foldable<C: View>(_ title: String, @ViewBuilder _ c: () -> C) -> some View {
         if compact {
+            let inner = c()
             DisclosureGroup {
-                VStack(alignment: .leading, spacing: theme.spacingSmall) { c() }
+                VStack(alignment: .leading, spacing: theme.spacingSmall) { inner }
                     .frame(maxWidth: .infinity, alignment: .leading)
             } label: {
                 Text(title).font(theme.body(.semibold))
