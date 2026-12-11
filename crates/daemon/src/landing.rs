@@ -36,7 +36,7 @@ use mason_landing::config::{self, LandingConfig, Rung};
 use mason_landing::git;
 use mason_landing::plan::{self, Candidate, Footprint, Formation};
 use mason_testing::Selection;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -2221,6 +2221,7 @@ fn run_batch(
                     ci_red_jobs: Default::default(),
                     ci_infra: Default::default(),
                     ci_focus: Default::default(),
+                    split_delta: Default::default(),
                     ci_red_first: Default::default(),
                     redispatched: Mutex::new(None),
                     ci_red_pages: Default::default(),
@@ -2402,6 +2403,9 @@ struct Runner {
     /// While a split of a red batch runs: the CI jobs that were red. Each half is judged by
     /// those jobs alone, and its local suites and lint (green over the whole batch) are not run.
     ci_focus: Mutex<Option<Vec<String>>>,
+    /// While the re-check after a split runs (#2262): each batch-tier suite's pick over what the
+    /// parked tasks changed, or `None` for a suite with nothing to run but the red tests.
+    split_delta: Mutex<Option<BTreeMap<String, Option<mason_testing::Suite>>>>,
     /// The CI jobs the batch's full verification was red in, kept before any rerun overwrites
     /// `ci_red_jobs` (a rerun may run a local suite of the same name and be red in that).
     ci_red_first: Mutex<Vec<String>>,
@@ -2940,6 +2944,10 @@ impl Runner {
         let mut went_red = false;
         let mut note = String::new();
         let mut split_note = String::new();
+        // What the round that split a red batch leaves for the next one (#2262).
+        let mut carry: Option<SplitCarry> = None;
+        // What the last such round's re-check ran, or why it ran the whole pick, for the note.
+        let mut recheck_note = String::new();
         // Tasks that landed ahead of the rest of a red batch (#1396), and what to say of them.
         let mut early_ids: Vec<u64> = vec![];
         let mut early_note = String::new();
@@ -3231,21 +3239,53 @@ impl Runner {
                     "batch #{batch_id}: running suites on top of batch #{n}"
                 ));
             }
-            let mut vr = self.verify_kept(
-                &def,
-                &suites,
-                &int_wt,
-                &asm.base_tip,
-                &log_dir,
-                &format!("b{batch_id}-r{rounds}"),
-                &run_key,
-                &format!(
-                    "full|{}|fast={}|narrow={}",
-                    suites.join(","),
-                    self.fast_tier.load(std::sync::atomic::Ordering::SeqCst),
-                    self.narrow_tag()
+            // A round after a split that only parked tasks re-checks what removing them could
+            // change (#2262); any other round verifies the union's whole pick.
+            let plan = match carry
+                .take()
+                .map(|c| self.plan_split_delta(c, &def, &suites, &int_wt, &asm, &active))
+            {
+                Some(Ok(pl)) => {
+                    recheck_note = pl.summary.clone();
+                    Some(pl)
+                }
+                Some(Err(why)) => {
+                    recheck_note =
+                        format!("the re-check after the split ran the whole pick: {why}");
+                    None
+                }
+                None => None,
+            };
+            if !recheck_note.is_empty() {
+                self.say(&format!("batch #{batch_id}: {recheck_note}"));
+            }
+            let mut vr = match &plan {
+                Some(pl) => self.verify_split_delta(
+                    &def,
+                    &suites,
+                    &int_wt,
+                    &asm.base_tip,
+                    &log_dir,
+                    &format!("b{batch_id}-r{rounds}"),
+                    &run_key,
+                    pl,
                 ),
-            );
+                None => self.verify_kept(
+                    &def,
+                    &suites,
+                    &int_wt,
+                    &asm.base_tip,
+                    &log_dir,
+                    &format!("b{batch_id}-r{rounds}"),
+                    &run_key,
+                    &format!(
+                        "full|{}|fast={}|narrow={}",
+                        suites.join(","),
+                        self.fast_tier.load(std::sync::atomic::Ordering::SeqCst),
+                        self.narrow_tag()
+                    ),
+                ),
+            };
             if !force {
                 vr.notes.extend(self.clients_not_selected(&suites));
             }
@@ -3314,6 +3354,14 @@ impl Runner {
                     split_note.clone()
                 } else {
                     format!("{split_note}; {note}")
+                };
+            }
+            // And what the round after it re-checked (#2262).
+            if !recheck_note.is_empty() && !note.contains(&recheck_note) {
+                note = if note.is_empty() {
+                    recheck_note.clone()
+                } else {
+                    format!("{note}; {recheck_note}")
                 };
             }
             if !vr.green {
@@ -3954,6 +4002,9 @@ impl Runner {
                                     if !early_note.is_empty() {
                                         n = format!("{early_note}; {n}");
                                     }
+                                    carry = Some(self.split_carry(
+                                        &def, &vr, alone, &asm, &suites, &tested, &active,
+                                    ));
                                     split_note = n.clone();
                                     note = n;
                                     continue 'outer;
@@ -4852,6 +4903,32 @@ impl Runner {
         sized: &mut Vec<crate::batch_progress::SuitePlan>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
+        // The re-check after a split (#2262): each tier suite runs its pick over what the parked
+        // tasks changed, worked out before the run; one with nothing to run is left out (the red
+        // tests run on their own after it).
+        let delta = self
+            .split_delta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(delta) = delta {
+            let mut out = def.clone();
+            let mut any = false;
+            for name in local.iter().filter(|s| tier.contains(s)) {
+                match delta.get(name) {
+                    Some(Some(s)) => {
+                        if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name)
+                        {
+                            *slot = s.clone();
+                            any = true;
+                        }
+                    }
+                    Some(None) => not_run.push(name.clone()),
+                    None => {}
+                }
+            }
+            return any.then_some(out);
+        }
         // Narrowing is driven by the changed files and the measured coverage alone; the last
         // full test's verdict and age play no part (the nightly files tickets for its reds).
         let extra: Vec<String> = vec![];
@@ -6427,6 +6504,7 @@ impl Runner {
             unfinished: Default::default(),
             // A run the network stopped is never kept (it is a service error).
             network: None,
+            timed_out: strs(&v["timed_out"]).into_iter().collect(),
         };
         self.floor_red.store(
             v["floor"].as_bool().unwrap_or(false),
@@ -6460,6 +6538,7 @@ impl Runner {
             "failed": r.failed,
             "notes": r.notes,
             "failing": r.failing,
+            "timed_out": r.timed_out,
             "floor": self.floor_red.load(std::sync::atomic::Ordering::SeqCst),
             "real_ci": self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst),
             "lint": *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()),
@@ -6502,6 +6581,190 @@ impl Runner {
         }
         let r = self.verify(def, suites, wt, base, log_dir, prefix);
         self.keep_run(base, key, filter, &r);
+        r
+    }
+
+    /// What the round that just split a red batch on its failing tests (`alone`) leaves for the
+    /// next round (#2262), with the reason when its run vouches for nothing beyond what it ran.
+    #[allow(clippy::too_many_arguments)]
+    fn split_carry(
+        &self,
+        def: &mason_definition::Definition,
+        vr: &crate::suites::OverRun,
+        alone: Option<&BTreeMap<String, Vec<String>>>,
+        asm: &Assembled,
+        suites: &[String],
+        tested: &HashMap<u64, String>,
+        active: &[BatchTask],
+    ) -> SplitCarry {
+        let project_test = self.legacy_cmd(def).map(|t| t.test);
+        let why_not = if !vr.unfinished.is_empty() || !vr.timed_out.is_empty() {
+            Some("a suite of the red round ran out of time".to_string())
+        } else if self.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
+            Some("the red round's build floor was red".to_string())
+        } else if alone.is_none() {
+            Some("the red round was not red only in named tests the bisect ran alone".to_string())
+        } else if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+            Some("CI reported a real failure in the red round".to_string())
+        } else {
+            vr.failed
+                .iter()
+                .find(|n| {
+                    def.testing.suite(n).is_some_and(|s| {
+                        crate::suites::stops_at_first_failure(s, project_test.as_deref())
+                    })
+                })
+                .map(|n| {
+                    format!(
+                        "{n} stops at its first failing test binary, so the red round did not run all of its tests"
+                    )
+                })
+        };
+        let mut rest: Vec<(u64, String)> = active
+            .iter()
+            .map(|t| (t.id, tested.get(&t.id).cloned().unwrap_or_default()))
+            .collect();
+        rest.sort();
+        SplitCarry {
+            base_tip: asm.base_tip.clone(),
+            tested_head: asm.head.clone(),
+            rest,
+            suites: suites.to_vec(),
+            failing: alone.cloned().unwrap_or_default(),
+            why_not,
+        }
+    }
+
+    /// The re-check of the round after a split (#2262), or why this round verifies the union's
+    /// whole pick instead. It narrows only when the base and the remaining tasks' heads are the
+    /// ones the red round tested, its run finished with no red but the tests the bisect ran
+    /// alone, and every batch-tier suite has a pick over what the parked tasks changed.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_split_delta(
+        &self,
+        c: SplitCarry,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        wt: &Path,
+        asm: &Assembled,
+        active: &[BatchTask],
+    ) -> Result<DeltaPlan, String> {
+        if let Some(why) = c.why_not {
+            return Err(why);
+        }
+        if asm.base_tip != c.base_tip {
+            return Err("the base moved since the red round".into());
+        }
+        let mut now: Vec<(u64, String)> = active.iter().map(|t| (t.id, t.head.clone())).collect();
+        now.sort();
+        if now != c.rest {
+            return Err(
+                "the remaining tasks are not the ones the red round tested, at the same heads"
+                    .into(),
+            );
+        }
+        let Some(tier) = self.cfg.batch_suites() else {
+            return Err("the project has no batch tier".into());
+        };
+        let mut picks = BTreeMap::new();
+        let mut groups = 0usize;
+        for name in suites.iter().filter(|s| tier.contains(s)) {
+            if !c.suites.contains(name) {
+                return Err(format!("{name} did not run in the red round"));
+            }
+            let Some(suite) = def.testing.suite(name) else {
+                continue;
+            };
+            let medians = self
+                .d
+                .store
+                .target_medians(&self.project().id, &suite.name)
+                .ok();
+            match crate::suites::narrow_for_split_delta(
+                def,
+                suite,
+                wt,
+                &c.tested_head,
+                medians.as_ref(),
+            ) {
+                Ok(crate::suites::DeltaPick::Run(s, _, n)) => {
+                    groups += n;
+                    picks.insert(name.clone(), Some(*s));
+                }
+                Ok(crate::suites::DeltaPick::Nothing(_)) => {
+                    picks.insert(name.clone(), None);
+                }
+                Err(why) => return Err(format!("{name}: {why}")),
+            }
+        }
+        let files = git::run(wt, &["diff", "--name-only", "HEAD", &c.tested_head])
+            .map(|d| d.lines().filter(|l| !l.is_empty()).count())
+            .map_err(|e| e.to_string())?;
+        let red: usize = c
+            .failing
+            .values()
+            .map(|v| v.iter().collect::<BTreeSet<_>>().len())
+            .sum();
+        let summary = if groups == 0 {
+            format!(
+                "re-check narrowed to the {red} red test(s) alone: no test reads the parked tasks' {files} file(s)"
+            )
+        } else {
+            format!(
+                "re-check narrowed to {groups} test groups over the parked tasks' {files} file(s), plus the {red} red test(s)"
+            )
+        };
+        Ok(DeltaPlan {
+            tested_head: c.tested_head,
+            picks,
+            failing: c.failing,
+            summary,
+        })
+    }
+
+    /// Run the re-check after a split (#2262) over the remaining union: the red tests alone
+    /// first, then the round's verification with each batch-tier suite narrowed to its pick over
+    /// what the parked tasks changed (lint, the other tiers and CI as in any round). Kept under a
+    /// `split-delta|` filter: never reused as a round's whole verification.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_split_delta(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+        key: &str,
+        plan: &DeltaPlan,
+    ) -> crate::suites::OverRun {
+        let filter =
+            split_delta_filter(suites, &plan.tested_head, &plan.failing, self.narrow_tag());
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(r) = self.cached_run(base, key, &filter, false) {
+            self.say(&format!(
+                "batch #{batch}: reusing the red result of an earlier re-check over the same tree"
+            ));
+            return r;
+        }
+        let red = self.run_alone(
+            def,
+            &plan.failing,
+            wt,
+            log_dir,
+            &format!("{prefix}-red"),
+            true,
+            false,
+        );
+        let mut r = if red.green {
+            *self.split_delta.lock().unwrap_or_else(|e| e.into_inner()) = Some(plan.picks.clone());
+            let _g = DeltaGuard(&self.split_delta);
+            self.verify(def, suites, wt, base, log_dir, prefix)
+        } else {
+            red
+        };
+        r.notes.insert(0, plan.summary.clone());
+        self.keep_run(base, key, &filter, &r);
         r
     }
 
@@ -9409,6 +9672,56 @@ pub(crate) fn suites_needs(
 /// Does this CI judge its failed jobs? GitHub Actions only when `infra_judge` is on (it
 /// lists failed jobs, with their logs, either way); another kind judges when it says so.
 /// Holds `ci_focus` for the length of a search and clears it however the search ends.
+/// What the round that split a red batch and parked tasks leaves for the next round (#2262): the
+/// tree it verified and what it found, so the next round can re-check only what removing the
+/// parked tasks could change.
+struct SplitCarry {
+    /// The base tip of the red round.
+    base_tip: String,
+    /// The union the red round verified.
+    tested_head: String,
+    /// The tasks still in the batch, with the heads the red round tested.
+    rest: Vec<(u64, String)>,
+    /// The suites the red round ran.
+    suites: Vec<String>,
+    /// The tests that were red, by suite: the bisect ran these alone.
+    failing: BTreeMap<String, Vec<String>>,
+    /// Why the red round vouches for nothing beyond what it ran, when it does not.
+    why_not: Option<String>,
+}
+
+/// The re-check after a split (#2262): each batch-tier suite's pick over what the parked tasks
+/// changed (`None`: nothing to run), and the red tests run on the remaining union.
+struct DeltaPlan {
+    tested_head: String,
+    picks: BTreeMap<String, Option<mason_testing::Suite>>,
+    failing: BTreeMap<String, Vec<String>>,
+    summary: String,
+}
+
+/// The `verify_kept` filter of a re-check after a split (#2262): `split-delta|...`, never equal to a
+/// round's `full|...` or a rerun's filter, so its result is never taken for a whole verification.
+pub fn split_delta_filter(
+    suites: &[String],
+    tested_head: &str,
+    failing: &BTreeMap<String, Vec<String>>,
+    narrow: &str,
+) -> String {
+    format!(
+        "split-delta|{}|from={tested_head}|failing={failing:?}|narrow={narrow}",
+        suites.join(",")
+    )
+}
+
+/// Clears [`Runner::split_delta`] when the re-check is over, however it ends.
+struct DeltaGuard<'a>(&'a Mutex<Option<BTreeMap<String, Option<mason_testing::Suite>>>>);
+
+impl Drop for DeltaGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 struct FocusGuard<'a>(&'a Mutex<Option<Vec<String>>>);
 
 impl<'a> FocusGuard<'a> {
