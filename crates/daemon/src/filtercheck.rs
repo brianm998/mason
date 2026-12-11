@@ -143,7 +143,7 @@ pub fn scan_file(rel: &str, text: &str, out: &mut Vec<Known>) {
                     continue;
                 }
             }
-            if !is_attr && !(t.starts_with("#[") || t.starts_with("//") || t.is_empty()) {
+            if !(is_attr || t.starts_with("#[") || t.starts_with("//") || t.is_empty()) {
                 pending = false;
             }
         }
