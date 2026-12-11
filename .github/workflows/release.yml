@@ -456,8 +456,15 @@ jobs:
           dpkg -L mason-monitor | head -40
           launcher=$(dpkg -L mason-monitor | grep -E '/bin/[^/]+$' | head -1)
           test -x "$launcher"
-          test -e "$(dirname "$(dirname "$launcher")")/lib/runtime/bin/java"
+          # jpackage strips the java launcher from the runtime (jlink --strip-native-commands);
+          # the shipped runtime is identified by libjvm.
+          root=$(dirname "$(dirname "$launcher")")
+          find "$root/lib/runtime" -maxdepth 3 | head -40
+          test -e "$root/lib/runtime/lib/server/libjvm.so"
+          dpkg -L mason-monitor | grep -E '\.desktop$'
           sudo dpkg -r mason-monitor
+          if dpkg -L mason-monitor 2>/dev/null; then echo "package still installed"; exit 1; fi
+          test ! -e "$root"
 
   compose-msi-e2e:
     needs: [version, compose-package]
@@ -474,7 +481,9 @@ jobs:
           # perUserInstall = true: the app lands under %LOCALAPPDATA%
           $root = Join-Path $env:LOCALAPPDATA 'MASON'
           if (-not (Test-Path (Join-Path $root 'MASON.exe'))) { Get-ChildItem $root -Recurse | Select-Object -First 40; throw "launcher missing" }
-          if (-not (Test-Path (Join-Path $root 'runtime\bin\java.exe'))) { throw "bundled runtime missing" }
+          # jpackage strips java.exe from the runtime (jlink --strip-native-commands); jvm.dll ships.
+          Get-ChildItem (Join-Path $root 'runtime') -Recurse | Select-Object -First 40 | ForEach-Object FullName
+          if (-not (Test-Path (Join-Path $root 'runtime\bin\server\jvm.dll'))) { throw "bundled runtime missing" }
 
   # ── Windows CLI + daemon: zip and per-user .msi, static CRT ────────────────────
   windows-package:
