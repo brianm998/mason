@@ -68,7 +68,12 @@ fn the_kinds_row_is_filled_on_first_open_and_grows_only_with_new_kinds() {
     assert_eq!(v, migrations::SCHEMA_VERSION);
     assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["tick"]);
     s.append(registered(2)).unwrap();
-    s.append(registered(3)).unwrap();
+    // A kind already in the set, appended again, leaves the set as it is.
+    s.append(Event {
+        at: Timestamp(3),
+        kind: EventKind::Tick,
+    })
+    .unwrap();
     let (_, kinds) = db_needs(&p).unwrap();
     assert_eq!(
         kinds.into_iter().collect::<Vec<_>>(),

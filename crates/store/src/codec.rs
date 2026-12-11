@@ -1997,11 +1997,10 @@ mod tests {
             ("nope", ""),
             ("approved", ""),
             ("approved", "x"),
-            ("approved", "1\t2"),
             ("sent_back", "1\tbad\\q"),
             ("retried", "1\tflying"),
             ("task_filed", "1\tt\tnormal\towner\t2\t0\t\t-"),
-            ("task_filed", "1\tt\tnormal\towner\t0\t0\t\t-\tb\textra"),
+            // (Fields past the ones a build knows are ignored since #2376, not garbage.)
         ] {
             assert!(decode(k, p).is_err(), "{k} {p:?}");
         }

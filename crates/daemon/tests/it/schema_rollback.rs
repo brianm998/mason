@@ -169,7 +169,10 @@ fn a_database_nothing_can_read_is_restored_from_the_takeover_backup() {
     let stranded: Vec<_> = std::fs::read_dir(s.data_dir.join("runtimes/backups"))
         .unwrap()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("stranded-"))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("stranded-") && n.ends_with(".db")
+        })
         .collect();
     assert_eq!(stranded.len(), 1, "the live database is kept, not deleted");
     let kept = rusqlite::Connection::open(stranded[0].path()).unwrap();
@@ -233,6 +236,7 @@ fn with_no_backup_nothing_runs_and_the_alert_names_both_schemas() {
 fn a_build_refuses_a_newer_schema_naming_both_numbers() {
     let s = Scratch::new("true", json!({"steps": {}}));
     let path = s.config().store_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     drop(mason_store::Store::open(&path).unwrap());
     let ours = mason_store::migrations::SCHEMA_VERSION;
     rusqlite::Connection::open(&path)
