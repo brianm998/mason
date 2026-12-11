@@ -85,6 +85,16 @@ jobs:
             sudo apt-get install -y minisign
             bash scripts/package/check-minisign-key.sh --sign
           fi
+      # A set-but-broken .p12 fails here, not four minutes later in macos-package's import.
+      - name: APPLE_CERTIFICATE_P12_BASE64 is a .p12 macOS can import
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE_P12_BASE64" ]; then
+            bash scripts/package/check-p12.sh
+          fi
 
   # Fails the whole run early when the tag is malformed or differs from Cargo.toml.
   version:
