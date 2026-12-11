@@ -6,7 +6,7 @@ cd "$(git rev-parse --show-toplevel)"
 python3 -I scripts/tests/release_workflow.py
 f=.github/workflows/release.yml
 ! grep -q 'if dpkg -L' "$f"
-grep -qF "dpkg-query -W -f='\${Status}'" "$f"
+grep -qF "dpkg-query -W -f='\${db:Status-Abbrev}'" "$f"
 grep -q "TrimEnd('\\\\\\\\')" "$f" || grep -qF "TrimEnd('\\')" "$f"
-grep -q 'user PATH entries' "$f"
+grep -q 'user PATH entry' "$f"
 echo "OK s2396"
