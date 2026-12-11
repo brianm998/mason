@@ -91,6 +91,8 @@ pub struct Daemon {
     pub(crate) agent_holds: crate::agentbin::Holds,
     /// What the extensions' notices last said (see `notices`).
     pub(crate) notices: crate::notices::Notices,
+    /// The known-red filers' storm brake and attention lines (task 2358).
+    pub(crate) filer: crate::basecheck::FilerState,
     /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
     pub(crate) parked: Mutex<std::collections::HashSet<TaskId>>,
     /// When each agent was last parked on a check, epoch ms (#1526).
@@ -402,6 +404,7 @@ impl Daemon {
             branch_files: Mutex::default(),
             agent_holds: Default::default(),
             notices: Default::default(),
+            filer: Default::default(),
             parked: Mutex::default(),
             parked_at: Mutex::default(),
             secret_presence: Default::default(),

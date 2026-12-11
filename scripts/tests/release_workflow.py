@@ -121,6 +121,8 @@ def check(path):
         js = json.dumps(jobs.get(job, {}))
         if re.search(r"bin[/\\]+java(\.exe)?(?![\w.])", js):
             p.append(f"{job} tests for bin/java, which jpackage strips from the runtime")
+    if "if dpkg -L" in json.dumps(jobs.get("compose-deb-e2e", {})).replace("\\n", "\n"):
+        p.append("compose-deb-e2e uses dpkg -L as the removal probe; dpkg -L succeeds for a removed package; use dpkg-query Status")
     if "libjvm.so" not in json.dumps(jobs.get("compose-deb-e2e", {})):
         p.append("compose-deb-e2e must check lib/runtime/lib/server/libjvm.so")
     if "jvm.dll" not in json.dumps(jobs.get("compose-msi-e2e", {})):
@@ -203,6 +205,19 @@ def check(path):
         if re.search(r"(^|[\s'\"(])\.?/?scripts/", runs, re.M) and not uses_checkout:
             p.append(f"{jn}: runs a scripts/ path but has no actions/checkout step")
 
+    e2e = jobs.get("windows-e2e", {})
+    e2e_steps = e2e.get("steps", [])
+    msi_run = "\n".join(str(s.get("run", "")) for s in e2e_steps if "msi" in str(s.get("name", "")).lower())
+    for needle in ("user PATH lacks", "-notcontains $root.TrimEnd", "reg query", "HKCU\\Environment"):
+        if needle not in msi_run:
+            p.append(f"windows-e2e: msi step must contain {needle!r}")
+    if not any(
+        str(s.get("uses", "")).startswith("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02")
+        and "always()" in str(s.get("if", ""))
+        and "msi.log" in str((s.get("with") or {}).get("path", ""))
+        for s in e2e_steps
+    ):
+        p.append("windows-e2e: needs a pinned upload-artifact step (if: always()) for msi.log")
     alltext = "\n".join(str(s.get("run", "")) for j in jobs.values() for s in j.get("steps", []))
     if re.search(r"dpkg -r[^\n]*\n\s*if dpkg -L ", alltext):
         p.append("dpkg -L used as a 'still installed' check after dpkg -r (state rc keeps exit 0); use dpkg-query Status-Abbrev")
