@@ -10,6 +10,7 @@
 #     requests waiting.
 #  2. `mason task priority <beta task> urgent` moves that task's waiting request ahead of the other
 #     beta requests in `mason resources --json`; a non-owner is refused.
+# The order is decision 1323's: priority, then when the task first started (no aging).
 # Waits poll the state; no fixed sleeps decide a result.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

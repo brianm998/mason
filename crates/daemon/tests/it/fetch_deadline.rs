@@ -3,7 +3,7 @@
 //! A remote that accepts connections and never answers stalls a fetch, but only up to
 //! its deadline, and not the cleanup of another task in the same repository.
 
-mod support;
+use crate::support;
 use mason_core::*;
 use mason_landing::git;
 use serde_json::json;

@@ -5,7 +5,7 @@
 //! served on `/disk/history` with each volume's name, and follows the file as it is rewritten.
 //! A project whose path is on a second volume adds that volume. The real disk is never read.
 
-mod support;
+use crate::support;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
